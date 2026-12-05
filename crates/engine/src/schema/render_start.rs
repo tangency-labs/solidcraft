@@ -86,7 +86,7 @@ fn read(params: &Value) -> Result<(), String> {
     }
     // A named saved job's kind is known only at execution. Inline jobs are
     // checked above. Lowering still rejects any non-GPU or absent saved job.
-    let saved_selector = params.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2")
+    let saved_selector = solidcraft_render::is_penumbra_selector(params.get("experimental_executor").and_then(Value::as_str))
         && (params.get("setup").is_some_and(|v| !v.is_null())
             || params.get("settings").and_then(|v| v.get("job")).is_some_and(|v| !v.is_null()));
     let progressive = saved_selector || params.get("progressive").and_then(Value::as_bool) == Some(true);
@@ -177,8 +177,8 @@ impl JsonSchema for RenderRequest {
         );
         put(
             "experimental_executor",
-            json!({"description": "Explicitly select the experimental Wavefront V2 image executor for a progressive request or saved gpu_path job. Saved options are authoritative. Never saved; no fallback.",
-            "type": ["string", "null"], "enum": ["wavefront_v2", null]}),
+            json!({"description": "Explicitly select the experimental Penumbra image executor for a progressive request or saved gpu_path job. Use penumbra for new requests; wavefront_v2 is a compatibility alias. Saved options are authoritative. Never saved; no fallback.",
+            "type": ["string", "null"], "enum": [solidcraft_render::PENUMBRA_EXECUTOR_ID, solidcraft_render::LEGACY_PENUMBRA_SELECTOR, null]}),
         );
         put(
             "integrator",

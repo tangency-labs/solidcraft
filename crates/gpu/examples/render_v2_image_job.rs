@@ -40,11 +40,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let plain = json!({"settings":{"width":128,"height":96}});
     let legacy = json!({"progressive":true,"samples":8,"settings":{"width":128,"height":96}});
     let saved_legacy = json!({"settings":{"width":128,"height":96,"job":{"method":"gpu_path"}}});
-    let opt_in = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":8,"settings":{"width":128,"height":96}});
+    let opt_in = json!({"progressive":true,"experimental_executor":"penumbra","samples":8,"settings":{"width":128,"height":96}});
     check_executor(&mut session, &plain, "cpu-product")?;
     session.register_render_job_host(path::host()?)?;
     check_executor(&mut session, &legacy, "gpu-path")?;
-    let no_v2 = refuse(&mut session, &opt_in, "experimental Wavefront V2 image executor is not installed")?;
+    let no_v2 = refuse(&mut session, &opt_in, "experimental Penumbra image executor is not installed")?;
 
     // A session with V2 but no legacy GPU cannot use V2 implicitly.
     let mut v2_only = Session::new(solidcraft_io::read_design(&saved)?);
@@ -59,20 +59,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     session.register_render_job_host(v2)?;
+    let mut alias = opt_in.clone();
+    alias["experimental_executor"] = json!("wavefront_v2");
+    assert_eq!(wavefront::EXECUTOR_ID, "penumbra");
+    check_executor(&mut session, &alias, "penumbra")?;
+
     check_executor(&mut session, &plain, "cpu-product")?;
     check_executor(&mut session, &legacy, "gpu-path")?;
     check_executor(&mut session, &saved_legacy, "gpu-path")?;
     let mut saved_v2 = saved_legacy;
-    saved_v2["experimental_executor"] = json!("wavefront_v2");
+    saved_v2["experimental_executor"] = json!("penumbra");
     check_executor(&mut session, &saved_v2, wavefront::EXECUTOR_ID)?;
+    let mut saved_alias=saved_v2.clone();
+    saved_alias["experimental_executor"] = json!("wavefront_v2");
+    assert_eq!(
+        check_executor(&mut session, &saved_alias, "penumbra")?["resolved"],
+        check_executor(&mut session, &saved_v2, "penumbra")?["resolved"],
+    );
     let mut wrong_form = saved_v2;
     wrong_form["samples"] = json!(16);
     refuse(&mut session, &wrong_form, "saved job already defines the active method")?;
-    refuse(&mut session, &json!({"experimental_executor":"wavefront_v2"}), "experimental_executor requires progressive rendering")?;
+    refuse(&mut session, &json!({"experimental_executor":"penumbra"}), "experimental_executor requires progressive rendering")?;
     refuse(&mut session, &json!({"progressive":true,"experimental_executor":"unrecognized"}), "unknown variant")?;
     let mut oversized = json!({"progressive":true,"samples":8,"settings":{"width":1100,"height":64}});
     check_executor(&mut session, &oversized, "gpu-path")?;
-    oversized["experimental_executor"] = json!("wavefront_v2");
+    oversized["experimental_executor"] = json!("penumbra");
     for command in ["render.preflight", "render.start"] {
         if session.execute(command, &oversized).is_ok() {
             return Err(format!("{command} silently fell back for an oversized V2 request").into());
@@ -82,7 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     unsupported["denoise"] = json!(true);
     let refusal = refuse(&mut session, &unsupported, "denoise requires the native gpu-path executor")?;
     let params = json!({
-        "progressive":true,"experimental_executor":"wavefront_v2","samples":48,"max_depth":4,"seed":37,"linear_exr":true,
+        "progressive":true,"experimental_executor":"penumbra","samples":48,"max_depth":4,"seed":37,"linear_exr":true,
         "lighting":{"environment":[0.11,0.12,0.17],"area_lights":[
             {"center":[-36,-35,62],"u":[0,18,0],"v":[20,0,0],"radiance":[5.8,4.7,4.2]},
             {"center":[45,35,52],"u":[0,13,0],"v":[14,0,0],"radiance":[3.2,4.1,5.7]}

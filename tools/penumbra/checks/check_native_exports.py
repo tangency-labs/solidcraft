@@ -23,7 +23,7 @@ def check_status(root, key):
     info=json.loads((root/(key+".json")).read_text())
     assert info["error"] is None and info["progress"]["phase"] == "completed"
     frame=info["frame"]
-    assert frame["executor"] == "wavefront-v2-experimental" and frame["alpha"] == "straight"
+    assert frame["executor"] == "penumbra" and frame["alpha"] == "straight"
     assert frame["png_sha256"] == digest(root/(key+".png"))
     assert frame["png_bytes"] == (root/(key+".png")).stat().st_size
     master=info["linear_master"]

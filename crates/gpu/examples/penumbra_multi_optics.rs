@@ -43,7 +43,7 @@ fn bind(label: &str, index: usize, extinction: [f64;3]) -> Value {
 }
 fn params(dielectrics: Vec<Value>) -> Value {
     json!({
-        "progressive":true, "experimental_executor":"wavefront_v2", "samples":12,
+        "progressive":true, "experimental_executor":"penumbra", "samples":12,
         "max_depth":12, "seed":37, "linear_exr":true,
         "lighting":{"environment":[1.0,1.0,1.0]},
         "settings":{"width":25,"height":25,"camera":{

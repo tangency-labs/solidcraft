@@ -64,7 +64,7 @@ fn make_stage(s: &mut Session, detail: u32) -> Result<(), Box<dyn Error>> {
 
 fn shot(yaw: f64, ordinal: usize) -> Value {
     json!({
-        "progressive":true,"experimental_executor":"wavefront_v2","samples":24,"max_depth":10,"seed":4619,"linear_exr":true,
+        "progressive":true,"experimental_executor":"penumbra","samples":24,"max_depth":10,"seed":4619,"linear_exr":true,
         "lighting":{"environment":[0.24,0.30,0.41],"area_lights":[
             {"center":[-47.,-38.,68.],"u":[32.,0.,0.],"v":[0.,-13.,0.],"radiance":[5.3,4.7,4.25]},
             {"center":[50.,6.,56.],"u":[15.,0.,0.],"v":[0.,-22.,0.],"radiance":[1.9,3.0,4.8]},

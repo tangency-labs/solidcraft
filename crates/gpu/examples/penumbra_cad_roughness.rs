@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             session.set_render_job_host(Some(CpuHost::cooperative()))?;
             session.register_render_job_host(host.clone())?;
             let document = session.doc.clone();
-            let req = json!({"progressive":true,"experimental_executor":"wavefront_v2","linear_exr":true,"transparent_background":true,
+            let req = json!({"progressive":true,"experimental_executor":"penumbra","linear_exr":true,"transparent_background":true,
                 "samples":256,"max_depth":3,"seed":37,"lighting":{"environment":[0.12,0.12,0.12],"area_lights":lights},
                 "settings":{"width":208,"height":208,"camera":{"target":[0.,0.,7.],"yaw":std::f64::consts::FRAC_PI_2,"pitch":0.0,"distance":31.0,"fov":0.0}}});
             let pre = session.execute("render.preflight", &req)?;

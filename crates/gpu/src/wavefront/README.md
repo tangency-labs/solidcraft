@@ -7,10 +7,10 @@ executor automatically. Use the example only to opt in.
 
     SOLIDCRAFT_GPU=hardware cargo run --locked -p solidcraft-gpu --example render_v2_image_job -- NEW_OUTPUT_DIR
 
-The smoke registers both the legacy GPU image host and Wavefront V2, then
+The smoke registers both the legacy GPU image host and Penumbra, then
 builds an authored CAD solid and executes preflight, start, status and export.
 For both preflight and start, pass `progressive: true` together with
-`experimental_executor: "wavefront_v2"` for this image only. Omission leaves
+`experimental_executor: "penumbra"` for this image only. Omission leaves
 existing executor selection intact. A typed saved `gpu_path` job remains on
 the legacy executor, and accepts no experimental override. V2 requests refuse
 an absent host or unsupported settings; they do not retry on a different

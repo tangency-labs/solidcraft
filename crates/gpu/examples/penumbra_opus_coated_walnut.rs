@@ -136,7 +136,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         assert_eq!(c["coat"]["roughness"], 0.12);
         assert!([0.70, 0.75].contains(&c["coat"]["weight"].as_f64().ok_or("coat weight")?));
     }
-    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":96,"max_depth":8,"seed":37,
+    let mut p = json!({"progressive":true,"experimental_executor":"penumbra","samples":96,"max_depth":8,"seed":37,
          "linear_exr":true,"metal_energy_compensation":true,
          "settings":{"width":368,"height":248,"camera":{"target":[-336,-5,18],"yaw":-0.31,"pitch":0.55,"distance":335,"fov":0.72},"background":[15,19,32]},
          "lighting":{"environment":[0.18,0.22,0.30],"area_lights":[

@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let n = brass_n.ok_or("original brass")?;
-    let mut brass = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":96,"max_depth":8,"seed":37,
+    let mut brass = json!({"progressive":true,"experimental_executor":"penumbra","samples":96,"max_depth":8,"seed":37,
          "linear_exr":true,"metal_energy_compensation":true,
          "settings":{"width":368,"height":262,"camera":{"target":[0,20,365],"yaw":-0.42,"pitch":0.55,"distance":420,"fov":0.60},"background":[15,19,32]},
          "lighting":{"environment":[0.21,0.25,0.33],"area_lights":[

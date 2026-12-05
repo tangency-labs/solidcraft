@@ -57,9 +57,9 @@ impl Default for EnvironmentRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
 enum ExperimentalExecutor {
-    WavefrontV2,
+    #[serde(rename = "penumbra", alias = "wavefront_v2")]
+    Penumbra,
 }
 
 #[derive(Default, Deserialize)]
@@ -164,7 +164,7 @@ struct Normalized {
 /// The saved job owns all of its options. The only optional engine selector
 /// is explicit Penumbra for a saved GPU path job, never raster or CPU jobs.
 fn job_companion_refusal(object: &serde_json::Map<String, Value>, gpu_path: bool) -> Option<String> {
-    let penumbra = gpu_path && object.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2");
+    let penumbra = gpu_path && solidcraft_render::is_penumbra_selector(object.get("experimental_executor").and_then(Value::as_str));
     let key = object.keys().find(|key| {
         !matches!(key.as_str(), "setup" | "settings" | "replace" | "studio_weights")
             && !(penumbra && key.as_str() == "experimental_executor")
@@ -742,9 +742,9 @@ fn requests_progressive_frames(
     mode: solidcraft_render::RenderMode,
     executors: &[solidcraft_render::ExecutorDescriptor],
 ) -> bool {
-    use solidcraft_render::{RenderMode, RenderOperation, EXPERIMENTAL_WAVEFRONT_V2_ID};
+    use solidcraft_render::{RenderMode, RenderOperation, PENUMBRA_EXECUTOR_ID};
     !(explicit_penumbra && mode == RenderMode::Final && executors.iter().any(|e| {
-        e.id.as_str() == EXPERIMENTAL_WAVEFRONT_V2_ID
+        e.id.as_str() == PENUMBRA_EXECUTOR_ID
             && e.profiles.iter().any(|p| p.mode == RenderMode::Final && p.operation == RenderOperation::Image)
             && !e.profiles.iter().any(|p| p.mode == RenderMode::Preview && p.operation == RenderOperation::Image)
     }))
@@ -765,18 +765,18 @@ fn prepare_progressive(
         return Err(bad(command, message));
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
-    let require_gpu_path = require_gpu_path && !explicit_v2;
-    let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    let explicit_penumbra = matches!(input.experimental_executor, Some(ExperimentalExecutor::Penumbra));
+    let require_gpu_path = require_gpu_path && !explicit_penumbra;
+    let penumbra_id = solidcraft_render::PENUMBRA_EXECUTOR_ID;
     let mut backend = s.render_backend();
-    if explicit_v2 {
-        backend.executors.retain(|executor| executor.id.as_str() == v2);
+    if explicit_penumbra {
+        backend.executors.retain(|executor| executor.id.as_str() == penumbra_id);
         if backend.executors.is_empty() {
-            return Err(bad(command, "experimental Wavefront V2 image executor is not installed"));
+            return Err(bad(command, "experimental Penumbra image executor is not installed"));
         }
     } else {
         // Registration permits explicit requests only, never automatic promotion or fallback.
-        backend.executors.retain(|executor| executor.id.as_str() != v2);
+        backend.executors.retain(|executor| executor.id.as_str() != penumbra_id);
     }
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     let inline_optics = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.optics));
@@ -917,7 +917,7 @@ fn prepare_progressive(
         features.push(solidcraft_render::RenderFeature::Hdri);
     }
     if input.progressive {
-        if requests_progressive_frames(explicit_v2, settings.mode, &backend.executors) {
+        if requests_progressive_frames(explicit_penumbra, settings.mode, &backend.executors) {
             features.push(solidcraft_render::RenderFeature::Progressive);
         }
         if scene.has_transmission() {
@@ -947,8 +947,8 @@ fn prepare_progressive(
     if require_gpu_path && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "saved gpu_path method requires the gpu-path executor; another progressive executor cannot substitute for it"));
     }
-    if explicit_v2 && resolved.executor.as_str() != v2 {
-        return Err(bad(command, "another executor cannot substitute for explicit Wavefront V2"));
+    if explicit_penumbra && resolved.executor.as_str() != penumbra_id {
+        return Err(bad(command, "another executor cannot substitute for explicit Penumbra"));
     }
     if options.denoise && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "denoise requires the native gpu-path executor"));
@@ -1312,12 +1312,12 @@ pub(crate) fn read_request(params: Value, progressive: bool) -> serde_json::Resu
 #[cfg(test)]
 mod tiled_final_profile_tests {
     use super::requests_progressive_frames;
-    use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, RenderMode};
+    use solidcraft_render::{PENUMBRA_EXECUTOR_ID, ExecutorId, RenderMode};
 
     #[test]
     fn only_explicit_penumbra_final_can_use_a_final_only_profile() {
         let mut executor = solidcraft_render::builtin_backend().executors.remove(0);
-        executor.id = ExecutorId::new(EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+        executor.id = ExecutorId::new(PENUMBRA_EXECUTOR_ID).unwrap();
         let mut profile = executor.profiles[0].clone();
         profile.mode = RenderMode::Final;
         executor.profiles = vec![profile.clone()];

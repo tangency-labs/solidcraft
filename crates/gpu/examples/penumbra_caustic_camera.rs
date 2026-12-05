@@ -104,7 +104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         session.register_render_job_host(fixture_host.clone())?;
         let ordinary = session.execute("render.preflight", &json!({"settings":{"width":128,"height":128}}))?;
         assert_eq!(ordinary["resolved"]["executor"], "cpu-product");
-        let p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":48,
+        let p = json!({"progressive":true,"experimental_executor":"penumbra","samples":48,
             "max_depth":2,"seed":37,"linear_exr":true,"transparent_background":true,"lighting":{"environment":[0.09,0.09,0.09]},
             "settings":{"width":208,"height":208,"camera":{"target":[14.34129,0.0,0.0],
             "yaw":std::f64::consts::FRAC_PI_2,"pitch":0.0,"distance":0.65,"fov":0.0}}});

@@ -53,7 +53,7 @@ fn wood(input:&Path,out:&Path)->R<()>{
  let shot=s.execute("render.settings.get",&json!({"name":name}))?;
  assert_eq!(shot["setup"]["surfaces"].as_array().ok_or("wood scan not embedded")?.len(),1);
  s.register_render_job_host(wavefront::host()?)?;
- let p=json!({"setup":name,"experimental_executor":"wavefront_v2"});
+ let p=json!({"setup":name,"experimental_executor":"penumbra"});
  let checked=select(&mut s,&p,wavefront::EXECUTOR_ID)?;
  let same=s.doc.clone();
  let mut capsule=prepare(s.scratch(),Kind::Start,p,CancelToken::default())?;
@@ -86,16 +86,16 @@ fn main()->R<()>{
  let bytes=solidcraft_io::write_design_container(&saved.doc)?;
  fs::write(out.join("saved-material-shot.sc"),&bytes)?;
  let mut s=load(&bytes)?;
- let p=json!({"setup":SHOT,"experimental_executor":"wavefront_v2"});
+ let p=json!({"setup":SHOT,"experimental_executor":"penumbra"});
  let legacy=json!({"setup":SHOT});
- let stronger=json!({"setup":SHOT,"experimental_executor":"wavefront_v2","samples":99});
+ let stronger=json!({"setup":SHOT,"experimental_executor":"penumbra","samples":99});
  s.register_render_job_host(path::host()?)?;
  select(&mut s,&legacy,"gpu-path")?;
- refuse(&mut s,&p,"experimental Wavefront V2 image executor is not installed")?;
+ refuse(&mut s,&p,"experimental Penumbra image executor is not installed")?;
  refuse(&mut s,&stronger,"saved job already defines the active method")?;
- let raster=json!({"settings":{"width":64,"height":64,"job":{"method":"raster"}},"experimental_executor":"wavefront_v2"});
+ let raster=json!({"settings":{"width":64,"height":64,"job":{"method":"raster"}},"experimental_executor":"penumbra"});
  refuse(&mut s,&raster,"saved job already defines the active method")?;
- let cpu=json!({"settings":{"width":64,"height":64,"job":{"method":"cpu_raytrace"}},"experimental_executor":"wavefront_v2"});
+ let cpu=json!({"settings":{"width":64,"height":64,"job":{"method":"cpu_raytrace"}},"experimental_executor":"penumbra"});
  refuse(&mut s,&cpu,"saved job already defines the active method")?;
  let v2=wavefront::host()?;
  s.register_render_job_host(v2.clone())?;
@@ -104,7 +104,7 @@ fn main()->R<()>{
  refuse(&mut lone,&legacy,"saved gpu_path method requires an installed gpu-path executor")?;
  select(&mut lone,&p,wavefront::EXECUTOR_ID)?;
  let settings=s.execute("render.settings.get",&json!({"name":SHOT}))?["setup"].clone();
- let inline=json!({"settings":settings,"experimental_executor":"wavefront_v2"});
+ let inline=json!({"settings":settings,"experimental_executor":"penumbra"});
  let vi=select(&mut s,&inline,wavefront::EXECUTOR_ID)?;
  let vf=select(&mut s,&p,wavefront::EXECUTOR_ID)?;
  for k in ["request","options","textures","coats"]{assert_eq!(vf[k],vi[k],"{k}");}

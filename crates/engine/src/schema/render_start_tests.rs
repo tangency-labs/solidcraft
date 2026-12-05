@@ -512,20 +512,28 @@ fn requests_the_contract_takes_run_as_before() {
 
 #[test]
 fn explicit_penumbra_saved_selector_does_not_replace_saved_options() {
-    for setup in [
-        json!({"setup":"Portable look","experimental_executor":"wavefront_v2"}),
-        json!({"settings":{"job":{"method":"gpu_path","options":{"samples":24}}},"experimental_executor":"wavefront_v2"}),
-    ] {
-        assert!(serde_json::from_value::<RenderRequest>(setup).is_ok());
+    for selector in [solidcraft_render::PENUMBRA_EXECUTOR_ID, solidcraft_render::LEGACY_PENUMBRA_SELECTOR] {
+        for setup in [
+            json!({"setup":"Portable look","experimental_executor":selector}),
+            json!({"settings":{"job":{"method":"gpu_path","options":{"samples":24}}},"experimental_executor":selector}),
+            json!({"progressive":true,"experimental_executor":selector,"samples":24}),
+        ] {
+            assert!(serde_json::from_value::<RenderRequest>(setup).is_ok());
+        }
+        for (setup, message) in [
+            (json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":selector,"samples":99}), "saved job already defines"),
+            (json!({"settings":{"job":{"method":"raster"}},"experimental_executor":selector}), "saved job already defines"),
+            (json!({"settings":{"job":{"method":"cpu_raytrace"}},"experimental_executor":selector}), "saved job already defines"),
+            (json!({"experimental_executor":selector}), "requires progressive rendering"),
+        ] {
+            let error = serde_json::from_value::<RenderRequest>(setup).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
-    for (setup, message) in [
-        (json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":"wavefront_v2","samples":99}), "saved job already defines"),
-        (json!({"settings":{"job":{"method":"raster"}},"experimental_executor":"wavefront_v2"}), "saved job already defines"),
-        (json!({"settings":{"job":{"method":"cpu_raytrace"}},"experimental_executor":"wavefront_v2"}), "saved job already defines"),
-        (json!({"experimental_executor":"wavefront_v2"}), "requires progressive rendering"),
-        (json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":"unknown"}), "saved job already defines"),
+    for p in [
+        json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":"unknown"}),
+        json!({"progressive":true,"experimental_executor":"unknown"}),
     ] {
-        let error = serde_json::from_value::<RenderRequest>(setup).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert!(serde_json::from_value::<RenderRequest>(p).is_err());
     }
 }

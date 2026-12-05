@@ -44,7 +44,7 @@ fn appearance(scene: &mut Session, color: &str) -> Result<(), Box<dyn Error>> {
 }
 fn params() -> Value {
     json!({
-        "progressive":true,"experimental_executor":"wavefront_v2","samples":48,"max_depth":8,"seed":37,"linear_exr":true,
+        "progressive":true,"experimental_executor":"penumbra","samples":48,"max_depth":8,"seed":37,"linear_exr":true,
         "lighting":{"environment":[0.12,0.16,0.23],"area_lights":[
             {"center":[-36,-35,62],"u":[0,18,0],"v":[20,0,0],"radiance":[5.8,4.7,4.2]},
             {"center":[45,35,52],"u":[0,13,0],"v":[14,0,0],"radiance":[3.2,4.1,5.7]}

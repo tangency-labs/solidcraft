@@ -64,7 +64,7 @@ pub(crate) mod live;
 mod penumbra;
 
 fn is_gpu_image_executor(id: &str) -> bool {
-    id == "gpu-path" || id == solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID
+    id == "gpu-path" || id == solidcraft_engine::render::PENUMBRA_EXECUTOR_ID
 }
 
 #[path = "render_workspace_prepare.rs"]

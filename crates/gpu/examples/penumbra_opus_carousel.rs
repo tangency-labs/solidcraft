@@ -59,7 +59,7 @@ fn over_cap(out: &Path) -> Result<(), Box<dyn Error>> {
         }
         bindings.push(b);
     }
-    let input = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":4,"max_depth":2,
+    let input = json!({"progressive":true,"experimental_executor":"penumbra","samples":4,"max_depth":2,
         "linear_exr":true,"lighting":{"environment":[0.13,0.18,0.21]},
         "settings":{"width":128,"height":80,"camera":{"target":[65,10,3],"yaw":-0.44,"pitch":0.65,"distance":190,"fov":0.75}},
         "raytrace":{"textures":bindings}});
@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(mapped.len(), 2);
     assert_eq!(atlas.len(), 7);
-    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":96,"max_depth":8,"seed":37,
+    let mut p = json!({"progressive":true,"experimental_executor":"penumbra","samples":96,"max_depth":8,"seed":37,
          "linear_exr":true,"metal_energy_compensation":true,
          "settings":{"width":368,"height":280,"camera":{"target":[-340,25,210],"yaw":-0.31,"pitch":0.26,"distance":520,"fov":0.53},"background":[13,17,29]},
          "lighting":{"environment":[0.19,0.22,0.30],"area_lights":[

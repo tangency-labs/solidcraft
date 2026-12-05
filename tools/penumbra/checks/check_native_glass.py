@@ -6,7 +6,7 @@ root=Path(sys.argv[1])
 
 def read(name, shape):
     e=root/f"{name}.exr"; p=root/f"{name}.png"; j=json.loads((root/f"{name}.json").read_text())
-    assert j["error"] is None and j["progress"]["phase"]=="completed" and j["frame"]["executor"]=="wavefront-v2-experimental"
+    assert j["error"] is None and j["progress"]["phase"]=="completed" and j["frame"]["executor"]=="penumbra"
     assert j["frame"]["png_sha256"]==hashlib.sha256(p.read_bytes()).hexdigest()
     assert j["linear_master"]["sha256"]==hashlib.sha256(e.read_bytes()).hexdigest()
     with OpenEXR.File(str(e),separate_channels=True) as f:

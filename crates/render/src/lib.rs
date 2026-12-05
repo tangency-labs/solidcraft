@@ -41,8 +41,20 @@ pub use backend::ExecutorDescriptor;
 pub use backend::ExecutorId;
 pub use backend::MAX_RENDER_ID_BYTES;
 
-/// The image executor that requires explicit, unsaved selection in render jobs.
-pub const EXPERIMENTAL_WAVEFRONT_V2_ID: &str = "wavefront-v2-experimental";
+/// Penumbra's canonical executor identity in registry and render job metadata.
+pub const PENUMBRA_EXECUTOR_ID: &str = "penumbra";
+
+/// Deprecated Rust symbol retained for source compatibility.
+#[deprecated(note = "use PENUMBRA_EXECUTOR_ID")]
+pub const EXPERIMENTAL_WAVEFRONT_V2_ID: &str = PENUMBRA_EXECUTOR_ID;
+
+/// Legacy input spelling kept for scripts and saved-job launches.
+pub const LEGACY_PENUMBRA_SELECTOR: &str = "wavefront_v2";
+
+/// Accept both wire spellings, while reporting only the canonical executor ID.
+pub fn is_penumbra_selector(s: Option<&str>) -> bool {
+    matches!(s, Some(PENUMBRA_EXECUTOR_ID | LEGACY_PENUMBRA_SELECTOR))
+}
 pub use backend::RenderFeature;
 pub use backend::RenderFormat;
 pub use backend::RenderLimits;

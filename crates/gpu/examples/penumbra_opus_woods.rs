@@ -146,7 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     assert!(a.get(5).is_none() || mixed);
     scene.register_render_job_host(if mixed { wavefront::large_atlas_benchmark_host()? } else { wavefront::host()? })?;
-    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":96,"max_depth":8,"seed":37,
+    let mut p = json!({"progressive":true,"experimental_executor":"penumbra","samples":96,"max_depth":8,"seed":37,
          "linear_exr":true,"metal_energy_compensation":true,
          "settings":{"width":368,"height":318,"camera":{"target":[-135,4,91],"yaw":-0.64,"pitch":0.32,"distance":245,"fov":0.55},"background":[19,23,34]},
          "lighting":{"environment":[0.27,0.31,0.39],"area_lights":[

@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     scene.execute("solid.box", &json!({"length":40,"width":40,"height":4,"body_name":"Ceramic tile"}))?;
     let color = "#c6a567";
     let roughness = 0.6;
-    let base = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":24,"max_depth":1,
+    let base = json!({"progressive":true,"experimental_executor":"penumbra","samples":24,"max_depth":1,
         "seed":37,"linear_exr":true,"metal_energy_compensation":true,
         "lighting":{"environment":[0,0,0],"directional_lights":[{"direction":[0.48,0,0.8772684879],"color":[1,0.9,0.8],"intensity":2.2}]},
         "settings":{"width":73,"height":73,"camera":{"target":[20,20,4],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,"distance":60,"fov":0.0}}});

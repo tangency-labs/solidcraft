@@ -661,7 +661,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     );
     let host = wavefront::tiled_final_host()?;
     reopen.register_render_job_host(host)?;
-    let input = json!({"setup":"Opus V","experimental_executor":"wavefront_v2"});
+    let input = json!({"setup":"Opus V","experimental_executor":"penumbra"});
     let attempted = match reopen.execute("render.preflight", &input) {
         Err(err) => {
             json!({"admitted":false,"actual_first_refusal":err.to_string(),"whole_render_started":false})

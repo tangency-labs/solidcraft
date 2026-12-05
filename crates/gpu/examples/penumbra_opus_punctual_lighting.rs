@@ -38,7 +38,7 @@ fn full_preflight(input:&Path,shot:&str,out:&Path,tiled:bool)->R<()>{
  let setup=session.execute("render.settings.get",&json!({"name":shot}))?;
  let before_features=[("surfaces",104),("coats",6),("optics",30)];
  for (k,v) in before_features {assert_eq!(setup["setup"][k].as_array().ok_or("missing authored binding")?.len(),v);}
- let result=match session.execute("render.preflight",&json!({"setup":shot,"experimental_executor":"wavefront_v2"})){
+ let result=match session.execute("render.preflight",&json!({"setup":shot,"experimental_executor":"penumbra"})){
     Ok(checked)=>json!({"admitted":true,"reported_executor":checked["resolved"]["executor"],"render_launched":false}),
     Err(e)=>json!({"admitted":false,"actual_first_refusal":e.to_string(),"render_launched":false}),
  };

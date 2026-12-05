@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     scene.execute("sketch.finish",&json!({}))?;
     scene.execute("solid.extrude",&json!({"distance":24.0,"body_name":"Optical prism"}))?;
     let mut params=json!({
-      "progressive":true,"experimental_executor":"wavefront_v2","samples":96,"max_depth":12,"seed":37,"linear_exr":true,
+      "progressive":true,"experimental_executor":"penumbra","samples":96,"max_depth":12,"seed":37,"linear_exr":true,
       "lighting":{"environment":[0.035,0.035,0.035],"area_lights":[
          {"center":[75.0,-45.02011032,12.0],"u":[0.0,0.7,0.0],"v":[0.0,0.0,-3.0],"radiance":[3.0,3.0,3.0]}
       ]},

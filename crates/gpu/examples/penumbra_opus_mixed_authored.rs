@@ -198,7 +198,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(atlas.len(), if full { 74 } else { 29 });
     let tris: u64 = actual.iter().map(|b| b["triangles"].as_u64().unwrap()).sum();
     assert_eq!(tris, triangle_count);
-    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":24,"max_depth":8,"seed":37,
+    let mut p = json!({"progressive":true,"experimental_executor":"penumbra","samples":24,"max_depth":8,"seed":37,
          "linear_exr":true,"metal_energy_compensation":true,
          "settings":{"width":432,"height":272,"camera":{"target":[-110,-30,145],"yaw":-0.31,"pitch":0.45,"distance":1660,"fov":0.60},"background":[13,17,29]},
          "lighting":{"environment":[0.19,0.22,0.30],"area_lights":[

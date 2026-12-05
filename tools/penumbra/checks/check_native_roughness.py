@@ -11,7 +11,7 @@ def frames(root):
         exr=root/(name+".exr"); png=root/(name+".png")
         j=json.loads((root/(name+".json")).read_text())
         assert j["error"] is None and j["progress"]["phase"]=="completed"
-        assert j["frame"]["executor"]=="wavefront-v2-experimental" and j["options"]["samples"]==256
+        assert j["frame"]["executor"]=="penumbra" and j["options"]["samples"]==256
         assert j["frame"]["png_sha256"]==hashlib.sha256(png.read_bytes()).hexdigest()
         assert j["linear_master"]["sha256"]==hashlib.sha256(exr.read_bytes()).hexdigest()
         with OpenEXR.File(str(exr),separate_channels=True) as f:

@@ -46,7 +46,7 @@ const COMBINED_BENCHMARK_TRIANGLES: u64 = 400_000;
 const EXTENDED_AUTHORED_TRIANGLES: u64 = 550_000;
 pub const LARGE_GEOMETRY_BENCHMARK_TRIANGLES: u64 = 750_000;
 const LARGE_GEOMETRY_BENCHMARK_BYTES: u64 = 768 << 20;
-pub use solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID as EXECUTOR_ID;
+pub use solidcraft_render::PENUMBRA_EXECUTOR_ID as EXECUTOR_ID;
 
 fn invalid(m: impl Into<String>) -> JobError {
     JobError::new(ErrorCode::InvalidRequest, m)

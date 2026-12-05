@@ -43,7 +43,7 @@ fn witness(maps: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     }
     let tex = json!({"body_index":2,"body_name":"Painted target","base_color_srgb":maps.join("quadrant.png"),"base_color_mode":"replace",
         "frame":{"origin":[50,0,0],"u":[0,40,0],"v":[0,0,40]}});
-    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":48,"max_depth":12,"seed":37,"linear_exr":true,
+    let mut p = json!({"progressive":true,"experimental_executor":"penumbra","samples":48,"max_depth":12,"seed":37,"linear_exr":true,
         "lighting":{"environment":[0,0,0],"directional_lights":[{"direction":[-0.15,0,0.9887],"color":[1,1,1],"intensity":5}]},
         "settings":{"width":73,"height":73,"camera":{"target":[20,20,20],"yaw":std::f64::consts::FRAC_PI_2,"pitch":0,"distance":96,"fov":0.22}},
         "raytrace":{"textures":[tex],"dielectrics":[
@@ -133,7 +133,7 @@ fn beauty(maps: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     let mut s = Session::new(solidcraft_io::read_design(&design)?);
     s.set_render_job_host(Some(CpuHost::cooperative()))?;
     s.register_render_job_host(wavefront::host()?)?;
-    let p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":96,"max_depth":14,"seed":37,"linear_exr":true,
+    let p = json!({"progressive":true,"experimental_executor":"penumbra","samples":96,"max_depth":14,"seed":37,"linear_exr":true,
         "lighting":{"environment":[0.22,0.25,0.33],"area_lights":[
          {"center":[-36,-35,68],"u":[0,18,0],"v":[20,0,0],"radiance":[5.8,4.7,4.2]},
          {"center":[60,54,64],"u":[0,13,0],"v":[16,0,0],"radiance":[3.5,4.5,6.0]},

@@ -21,7 +21,7 @@ fn request(plan: Plan, settings: &Value) -> Result<Value, &'static str> {
     obj.insert("width".to_owned(),json!(plan.size[0]));
     obj.insert("height".to_owned(),json!(plan.size[1]));
     Ok(json!({
-        "settings":settings,"progressive":true,"experimental_executor":"wavefront_v2",
+        "settings":settings,"progressive":true,"experimental_executor":"penumbra",
         "linear_exr":true,"samples":plan.samples,"max_depth":plan.bounces,"seed":37
     }))
 }

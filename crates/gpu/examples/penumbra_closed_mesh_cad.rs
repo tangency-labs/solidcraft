@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!((13..=128).contains(&tris), "{geometry}");
     fs::write(out.join("geometry.json"), serde_json::to_vec_pretty(&geometry)?)?;
     let mut params=json!({
-       "progressive":true,"experimental_executor":"wavefront_v2","samples":24,"max_depth":12,"seed":37,"linear_exr":true,
+       "progressive":true,"experimental_executor":"penumbra","samples":24,"max_depth":12,"seed":37,"linear_exr":true,
        "lighting":{"environment":[1,1,1]},
        "settings":{"width":65,"height":55,"camera":{"target":[16,12,9],"yaw":std::f64::consts::FRAC_PI_2,
            "pitch":0,"distance":90,"fov":0.34}},

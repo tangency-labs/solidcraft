@@ -77,7 +77,7 @@ fn synthetic_guard(host: &solidcraft_render::job::ImageHost, count: usize, repea
         }
         bindings.push(b);
     }
-    let input=json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":4,"max_depth":2,
+    let input=json!({"progressive":true,"experimental_executor":"penumbra","samples":4,"max_depth":2,
         "linear_exr":true,"lighting":{"environment":[0.13,0.18,0.21]},
         "settings":{"width":128,"height":80,"camera":{"target":[80,0,2],"yaw":-0.44,"pitch":0.65,"distance":190,"fov":0.75}},
         "raytrace":{"textures":bindings}});
@@ -169,7 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(a.get(5).is_none() || detail || timed);
     let atlas_host = wavefront::large_atlas_benchmark_host()?;
     scene.register_render_job_host(atlas_host.clone())?;
-    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":48,"max_depth":8,"seed":37,
+    let mut p = json!({"progressive":true,"experimental_executor":"penumbra","samples":48,"max_depth":8,"seed":37,
          "linear_exr":true,"metal_energy_compensation":true,
          "settings":{"width":432,"height":272,"camera":{"target":[-121,-33,185],"yaw":-0.27,"pitch":0.37,"distance":1450,"fov":0.59},"background":[13,17,29]},
          "lighting":{"environment":[0.19,0.22,0.30],"area_lights":[

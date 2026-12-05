@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     scene.register_render_job_host(wavefront::host()?)?;
     scene.execute("solid.box", &json!({"length":45,"width":32,"height":18,"body_name":"Optical solid"}))?;
     let mut params = json!({
-      "progressive":true,"experimental_executor":"wavefront_v2","samples":48,"max_depth":8,"seed":37,"linear_exr":true,
+      "progressive":true,"experimental_executor":"penumbra","samples":48,"max_depth":8,"seed":37,"linear_exr":true,
       "lighting":{"environment":[1.0,1.0,1.0]},
       "settings":{"width":65,"height":65,"camera":{"target":[22.5,16.0,9.0],"yaw":0.0,"pitch":0.0,"distance":85.0,"fov":0.25},"background":[15,20,28]},
       "raytrace":{"dielectrics":[{"body_index":0,"body_name":"Optical solid","boundary":"closed_box","ior":1.0,"absorption_per_mm":[0.0,0.0,0.0],"thickness_mm":0}]}
@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     scene.execute("solid.box", &json!({"length":160,"width":160,"height":2,"corner":[-57,-64,-3],"body_name":"Studio plinth"}))?;
     scene.execute("appearance.assign", &json!({"bodies":["Studio plinth"],"color":"#3f5276","opacity":1.0}))?;
     let mut visual = json!({
-      "progressive":true,"experimental_executor":"wavefront_v2","samples":48,"max_depth":12,"seed":37,"linear_exr":true,
+      "progressive":true,"experimental_executor":"penumbra","samples":48,"max_depth":12,"seed":37,"linear_exr":true,
       "lighting":{"environment":[0.13,0.19,0.26],"area_lights":[
          {"center":[-36,-35,62],"u":[0,18,0],"v":[20,0,0],"radiance":[5.8,4.7,4.2]},
          {"center":[45,35,52],"u":[0,13,0],"v":[14,0,0],"radiance":[3.2,4.1,5.7]},

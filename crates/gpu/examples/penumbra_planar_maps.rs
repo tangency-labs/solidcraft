@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     s.register_render_job_host(host)?;
     s.execute("solid.box", &json!({"length":40,"width":40,"height":4,"body_name":"Ceramic tile"}))?;
     finish(&mut s, "#ffffff", 0.0, 0.5)?;
-    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":24,"max_depth":3,"seed":37,"linear_exr":true,
+    let mut p = json!({"progressive":true,"experimental_executor":"penumbra","samples":24,"max_depth":3,"seed":37,"linear_exr":true,
          "lighting":{"environment":[0,0,0],"directional_lights":[{"direction":[0.8,0,0.6],"color":[1,1,1],"intensity":3.0}]},
          "settings":{"width":73,"height":73,"camera":{"target":[20,20,4],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,"distance":60,"fov":0.0}}});
     let white = capture(&mut s, &p, &out, "white")?;

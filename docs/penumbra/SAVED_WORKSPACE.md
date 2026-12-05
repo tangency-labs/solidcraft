@@ -3,8 +3,13 @@
 A typed saved SolidCraft `gpu_path` shot can now opt into the registered experimental Penumbra executor without clearing its job or recreating a looser transient approximation. The selector is request-only; it is not saved and it does not change the default.
 
 ```json
-{"setup":"Penumbra Material Library","experimental_executor":"wavefront_v2"}
+{"setup":"Penumbra Material Library","experimental_executor":"penumbra"}
 ```
+
+`penumbra` is the canonical selector and executor identity. Existing
+`wavefront_v2` requests remain valid as an input alias; responses use
+`penumbra`. This does not select Penumbra by default or rewrite saved
+designs. The wavefront scheduler is still an implementation detail.
 
 Use the request with `render.preflight` or `render.start`. The named saved job owns the camera, frame size, samples, seed, depth, lighting, export options, textures, and coats. The equivalent inline typed GPU setup is supported as well. A second runtime value such as `samples` is refused; edit and save the shot to change it. Raster and CPU raytrace jobs cannot opt into this selection. Without the selector a saved GPU path job still uses the legacy GPU path executor. If the experimental host is missing or refuses a feature, the request fails explicitly rather than quietly using a different engine.
 

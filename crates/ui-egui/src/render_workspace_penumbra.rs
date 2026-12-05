@@ -30,7 +30,7 @@ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
         && v.clean_persisted
         && app.session.doc.render.setups.get(&v.name).is_some_and(|s| matches!(s.job, Some(RenderJob::GpuPath { .. })))
     {
-        return Ok(json!({"setup":v.name,"experimental_executor":"wavefront_v2"}));
+        return Ok(json!({"setup":v.name,"experimental_executor":solidcraft_engine::render::PENUMBRA_EXECUTOR_ID}));
     }
     // Keep saved/open shape, camera, bindings and feature intent; make only
     // this launch explicit. The host is the authority on unsupported effects.
@@ -38,7 +38,7 @@ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     materials::overlay_coats(app, &mut setup)?;
     let mut request = json!({
         "settings":setup, "transparent_background":v.transparent, "progressive":true,
-        "experimental_executor":"wavefront_v2","samples":if manual {v.samples} else {144},
+        "experimental_executor":solidcraft_engine::render::PENUMBRA_EXECUTOR_ID,"samples":if manual {v.samples} else {144},
         "max_depth":if manual {v.max_depth} else {8}, "seed":v.seed
     });
     studio::params(app, &mut request)?;
