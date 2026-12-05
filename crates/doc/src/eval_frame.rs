@@ -2481,28 +2481,77 @@ pub(crate) fn member_section(
     trimming::section(doc, vals, f, st, line, original)
 }
 
-fn untrimmed_member_section(
+/// A member's section as [`member_section`] gives it: its plane, length, profile and open ends.
+pub(crate) type MemberSection = (Plane, f64, Region2, [bool; 2]);
+
+/// The direction of the line of each of `lines` of `f` (the normal of its [`member_section`]), the
+/// frame laid out once (per group of a grouped frame) rather than once per line. A trim moves a
+/// member's section along its line but never turns it, so the untrimmed section has it, and no
+/// trimmed member is built to find it.
+pub(crate) fn member_axes(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, lines: &[&str]) -> Vec<Result<Vec3>> {
+    untrimmed_member_sections(doc, vals, f, st, lines).into_iter().map(|r| r.map(|(section, ..)| section.normal())).collect()
+}
+
+fn untrimmed_member_section(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<MemberSection> {
+    untrimmed_member_sections(doc, vals, f, st, &[line])
+        .pop()
+        .unwrap_or_else(|| Err(DocError::Unknown(format!("line `{line}` of the member feature"))))
+}
+
+/// The untrimmed [`member_section`] of each of `lines` (one answer each, in order).
+fn untrimmed_member_sections(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     f: &Feature,
     st: &ModelState,
-    line: &str,
-) -> Result<(Plane, f64, Region2, [bool; 2])> {
-    if paths::uses(st, &f.kind)? {
-        return paths::member_section(doc, vals, f, st, line);
+    lines: &[&str],
+) -> Vec<Result<MemberSection>> {
+    let all = |e: DocError| lines.iter().map(|_| Err(e.clone())).collect();
+    match paths::uses(st, &f.kind) {
+        // ponytail: a path frame (continuous stock or arcs) is still laid out once per line.
+        Ok(true) => return lines.iter().map(|line| paths::member_section(doc, vals, f, st, line)).collect(),
+        Ok(false) => {}
+        Err(e) => return all(e),
     }
-    if !frame::groups_joined(&f.kind)
-        && let Some(groups) = frame::group_features(f)?
-    {
-        let group = groups
-            .into_iter()
-            .find(|g| {
-                matches!(&g.kind,
-            FeatureKind::FrameMember { lines, .. } if lines.is_empty() || lines.iter().any(|id| id == line))
-            })
-            .ok_or_else(|| DocError::Unknown(format!("line `{line}` of the member feature")))?;
-        return untrimmed_member_section(doc, vals, &group, st, line);
+    if !frame::groups_joined(&f.kind) {
+        match frame::group_features(f) {
+            Ok(Some(groups)) => {
+                // Each line from its own group, each group laid out once for its lines.
+                let of = |line: &str| {
+                    groups.iter().position(|g| {
+                        matches!(&g.kind,
+                    FeatureKind::FrameMember { lines, .. } if lines.is_empty() || lines.iter().any(|id| id == line))
+                    })
+                };
+                let mut out: Vec<Result<MemberSection>> =
+                    lines.iter().map(|line| Err(DocError::Unknown(format!("line `{line}` of the member feature")))).collect();
+                for (g, group) in groups.iter().enumerate() {
+                    let mine: Vec<usize> = (0..lines.len()).filter(|&i| lines.get(i).and_then(|l| of(l)) == Some(g)).collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    let asked: Vec<&str> = mine.iter().filter_map(|&i| lines.get(i).copied()).collect();
+                    for (i, r) in mine.into_iter().zip(untrimmed_member_sections(doc, vals, group, st, &asked)) {
+                        if let Some(slot) = out.get_mut(i) {
+                            *slot = r;
+                        }
+                    }
+                }
+                return out;
+            }
+            Ok(None) => {}
+            Err(e) => return all(e),
+        }
     }
+    match laid_sections(doc, vals, f, st) {
+        Ok(section) => lines.iter().map(|line| section(line)).collect(),
+        Err(e) => all(e),
+    }
+}
+
+/// The frame `f` (one group, not laid along paths) laid out, and the untrimmed section of any of
+/// its lines from that one layout.
+fn laid_sections(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<impl Fn(&str) -> Result<MemberSection>> {
     let FeatureKind::FrameMember { corner, corners, gap, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
@@ -2515,37 +2564,41 @@ fn untrimmed_member_section(
     let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
     let (ats, group_turns, own) = member_placing(&lines, &placing, (at, turn), &turns, centre);
     let (segments, planes, drawn) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
-    // A piece split off where another tube overlaps it (`L>X`) lies along L, never from L's start: its ends at the cuts
-    // lie inside L, so only L's end may be open.
-    let ids: Vec<String> = segments.iter().map(|s| s.0.clone()).collect();
-    let (m, later) = match ids.iter().position(|id| id == line) {
-        Some(m) => (Some(m), false),
-        None => (overlap_parent(&ids, line).and_then(|l| ids.iter().position(|id| id == l)), true),
-    };
-    let m = m.ok_or_else(|| DocError::Unknown(format!("line `{line}` of the member feature")))?;
     let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, up)?;
-    let (x, y) = axes.get(m).copied().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
-    let (a, b) = segments.get(m).map(|s| (s.1, s.2)).ok_or_else(|| DocError::Unknown(format!("line `{line}` of the member feature")))?;
-    let placed = placer(&axes, &ats);
     // Each end where the member is cut, when the cut is square to its line (a mitre is not: End
     // Cap refuses it from the face itself).
     // ponytail: a corner or chain corner Fit Ends turns Free (inside a tube) is read here as jointed, as is an end
     // fitted to a tube as open; finding them builds every earlier tool, which End Cap would pay on every pick.
-    let ends = frame_ends(&f.kind, corners, &segments, &regions, &placed, (plan.or(crossing), &planes, &overlaps), (sketch_x, &drawn), gap)?;
-    let dir = (b - a).normalized().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
-    let [start, end] = ends.get(m).copied().unwrap_or([None, None]);
-    let square = |e: Option<CutEnd>, p: Vec3| match e {
-        Some((Some(c), _, _, _)) if c.normal.dot(dir).abs() > 1.0 - 1e-9 => (c.origin - p).dot(dir),
-        _ => 0.0,
+    let ends = {
+        let placed = placer(&axes, &ats);
+        frame_ends(&f.kind, corners, &segments, &regions, &placed, (plan.or(crossing), &planes, &overlaps), (sketch_x, &drawn), gap)?
     };
-    let (lo, hi) = (square(start, a), square(end, b));
-    let at = ats.get(m).copied().unwrap_or(at);
-    let plane =
-        Plane::new(a + dir * lo - x * at.x - y * at.y, x, y).ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
-    let (plane, sections) = along(plane, &regions, dir);
-    let region = sections.first().cloned().ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
-    let open = |e: Option<CutEnd>| e.is_none_or(|e| e.2);
-    Ok((plane, a.dist(b) + hi - lo, region, [open(start) && !later, open(end)]))
+    // A piece split off where another tube overlaps it (`L>X`) lies along L, never from L's start: its ends at the cuts
+    // lie inside L, so only L's end may be open.
+    let ids: Vec<String> = segments.iter().map(|s| s.0.clone()).collect();
+    Ok(move |line: &str| {
+        let (m, later) = match ids.iter().position(|id| id == line) {
+            Some(m) => (Some(m), false),
+            None => (overlap_parent(&ids, line).and_then(|l| ids.iter().position(|id| id == l)), true),
+        };
+        let m = m.ok_or_else(|| DocError::Unknown(format!("line `{line}` of the member feature")))?;
+        let (x, y) = axes.get(m).copied().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
+        let (a, b) = segments.get(m).map(|s| (s.1, s.2)).ok_or_else(|| DocError::Unknown(format!("line `{line}` of the member feature")))?;
+        let dir = (b - a).normalized().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
+        let [start, end] = ends.get(m).copied().unwrap_or([None, None]);
+        let square = |e: Option<CutEnd>, p: Vec3| match e {
+            Some((Some(c), _, _, _)) if c.normal.dot(dir).abs() > 1.0 - 1e-9 => (c.origin - p).dot(dir),
+            _ => 0.0,
+        };
+        let (lo, hi) = (square(start, a), square(end, b));
+        let at = ats.get(m).copied().unwrap_or(at);
+        let plane =
+            Plane::new(a + dir * lo - x * at.x - y * at.y, x, y).ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
+        let (plane, sections) = along(plane, &regions, dir);
+        let region = sections.first().cloned().ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
+        let open = |e: Option<CutEnd>| e.is_none_or(|e| e.2);
+        Ok((plane, a.dist(b) + hi - lo, region, [open(start) && !later, open(end)]))
+    })
 }
 
 /// The point member `line` of `f` turns about, halfway along it: the centre of the profile's

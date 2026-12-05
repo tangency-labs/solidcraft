@@ -140,10 +140,10 @@ crates/doc/src/eval_frame.rs:add_corner dot,normalized
 crates/doc/src/eval_frame.rs:along dot
 crates/doc/src/eval_frame.rs:built dot
 crates/doc/src/eval_frame.rs:cut_members dot
+crates/doc/src/eval_frame.rs:laid_sections dot,normalized
 crates/doc/src/eval_frame.rs:ordered dot
 crates/doc/src/eval_frame.rs:plane_up cross,dot,normalized
 crates/doc/src/eval_frame.rs:section_view normalized
-crates/doc/src/eval_frame.rs:untrimmed_member_section dot,normalized
 crates/doc/src/eval_more.rs:FaceSlice::outline dot,triangles
 crates/doc/src/eval_more.rs:chain_loops cross
 crates/doc/src/eval_more.rs:cone cross,normalized

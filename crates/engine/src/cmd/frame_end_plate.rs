@@ -96,13 +96,28 @@ pub struct MemberEndFace {
 /// never an end. What [`fitting`] tries, and what the view picks while the Endplate Connector
 /// picks ends.
 pub fn member_end_faces<'a>(doc: &'a solidcraft_doc::Document, st: &'a solidcraft_doc::ModelState) -> impl Iterator<Item = MemberEndFace> + 'a {
-    st.bodies.iter().enumerate().flat_map(move |(i, b)| {
-        let member = doc.feature(b.feature).filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. })).and_then(|source| {
-            let line = frame::member_of_body(doc, st, source, &b.name).ok()??;
-            let member = end_cap::Member { feature: source.id.into(), line };
-            let axis = end_cap::member_axis(doc, st, &member).ok()?;
-            Some((member, axis))
-        });
+    // Each body's member and the direction of its line, each Frame Member feature laid out once
+    // for all its bodies (once per body made it O(members²)).
+    let mut by_feature = std::collections::BTreeMap::<u64, Vec<usize>>::new();
+    for (i, b) in st.bodies.iter().enumerate() {
+        if doc.feature(b.feature).is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. })) {
+            by_feature.entry(b.feature).or_default().push(i);
+        }
+    }
+    let mut members: Vec<Option<(end_cap::Member, Vec3)>> = vec![None; st.bodies.len()];
+    for (feature, bodies) in by_feature {
+        let Some(source) = doc.feature(feature) else { continue };
+        let names: Vec<&str> = bodies.iter().filter_map(|&i| st.bodies.get(i)).map(|b| b.name.as_str()).collect();
+        let Ok(lines) = frame::members_of_bodies(doc, st, source, &names) else { continue };
+        let named: Vec<(usize, String)> = bodies.into_iter().zip(lines).filter_map(|(i, line)| Some((i, line?))).collect();
+        let asked: Vec<&str> = named.iter().map(|(_, line)| line.as_str()).collect();
+        for ((i, line), axis) in named.iter().zip(end_cap::member_axes(doc, st, source, &asked)) {
+            if let (Ok(axis), Some(slot)) = (axis, members.get_mut(*i)) {
+                *slot = Some((end_cap::Member { feature: source.id.into(), line: line.clone() }, axis));
+            }
+        }
+    }
+    st.bodies.iter().zip(members).enumerate().flat_map(|(i, (b, member))| {
         let faces = member.map(|(member, axis)| {
             (0..b.body.face_count()).filter_map(move |index| {
                 let normal = b.body.planar_face(index)?.normal();
