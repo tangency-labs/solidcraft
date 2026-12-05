@@ -15813,3 +15813,342 @@ fn sequential_fillet_over_acute_convex_mitre_seam() {
         }
     }
 }
+
+/// Mixed-convexity valence-3 corners between planes (`2 convex + 1 concave` V-notch and
+/// the dual `2 concave + 1 convex` boss on a plate) must produce the exact ring torus of
+/// major radius `R + r` and minor radius `r` across all wedge angles and vertical radii
+/// `R < R_fold`, `R == R_fold`, and `R > R_fold` (where `R_fold = r sin(theta) / (1 - sin(theta))`),
+/// including record round-trip validation and multi-corner `blend_with_turns` selections.
+#[test]
+fn mixed_valence3_saddle_torus_exact_volume() {
+    use solidcore_ops::blend::{blend_with_turns, EdgeTurn};
+    use solidcore_ops::Contract;
+
+    let l = 30.0_f64;
+    let w = 12.0_f64;
+    let back_x = 25.0_f64;
+    let h = 10.0_f64;
+    let r = 2.0_f64;
+    let pi = PI;
+
+    let rel = |got: f64, want: f64| (got - want).abs() / want.abs().max(1.0);
+    let dist_to_surface = |b: &Body, p: [f64; 3]| -> f64 {
+        let (rec, order) = b.to_record().unwrap();
+        let faces: Vec<usize> = (0..rec.faces.len()).collect();
+        b.closest_to_point(&order, &faces, &[], p)
+            .unwrap()
+            .unwrap()
+            .distance
+    };
+
+    // Square-ended V-notched prism: notch vertex at (0, 0) opening toward -X with interior
+    // wedge angle `wedge_deg`, notch walls of length `l` ending square (90 deg) onto side
+    // walls of width `w`.
+    let make_v_notch = |wedge_deg: f64| -> Body {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let p1 = [-l * ct, l * st, 0.0];
+        let p2 = [-l * ct, -l * st, 0.0];
+        let q1 = [p1[0] + w * st, p1[1] + w * ct, 0.0];
+        let q2 = [p2[0] + w * st, p2[1] - w * ct, 0.0];
+        let pts = [
+            p1,
+            [0.0, 0.0, 0.0],
+            p2,
+            q2,
+            [back_x, q2[1], 0.0],
+            [back_x, q1[1], 0.0],
+            q1,
+        ];
+        let profile: Vec<Curve> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    // Exact Pappus volume delta for rounding the vertical edge (radius `big_r`) and the two
+    // square-ended horizontal walls of length `l` (radius `r`):
+    //   delta_vert   = H * R^2 * (cot(theta) - (pi - 2*theta)/2)
+    //   delta_legs   = 2 * (L - R * cot(theta)) * r^2 * (1 - pi/4)
+    //   delta_saddle = (pi - 2*theta) * (R * r^2 * (1 - pi/4) + r^3 * (5/6 - pi/4))
+    // Concave notch: V0 + delta_vert - delta_legs - delta_saddle.
+    // Dual boss:     V0 - delta_vert + delta_legs + delta_saddle.
+    let saddle_deltas = |wedge_deg: f64, big_r: f64| -> (f64, f64, f64) {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let alpha = pi - 2.0 * theta;
+        let cot = theta.cos() / theta.sin();
+        let dv_vert = h * big_r * big_r * (cot - 0.5 * alpha);
+        let dv_legs = 2.0 * (l - big_r * cot) * r * r * (1.0 - 0.25 * pi);
+        let dv_saddle =
+            alpha * (big_r * r * r * (1.0 - 0.25 * pi) + r * r * r * (5.0 / 6.0 - 0.25 * pi));
+        (dv_vert, dv_legs, dv_saddle)
+    };
+
+    // 1. Concave V-notch across acute, right, and obtuse angles, including:
+    //    - 30 deg / 45 deg for R < R_fold, R > R_fold (R < r, R = r, R > r)
+    //    - 60 deg at R = 2.0 (exact R == R_fold singularity)
+    //    - 90 deg at R = 5.0 (past right-angle R_fold = 2*(sqrt(2)+1) = 4.8284)
+    //    - 120 deg obtuse
+    let notch_cases: &[(f64, &[f64])] = &[
+        (30.0, &[1.0, 2.0, 3.0]),
+        (45.0, &[1.0, 1.5, 2.0, 3.0]),
+        (60.0, &[1.0, 2.0, 3.0]),
+        (90.0, &[1.0, 2.0, 5.0]),
+        (120.0, &[2.0, 3.0]),
+    ];
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    for &(deg, radii) in notch_cases {
+        let theta = (0.5 * deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let base_vol = make_v_notch(deg).volume(1e-10).unwrap();
+        for &big_r in radii {
+            let b = make_v_notch(deg);
+            let edges = [
+                edge_at(&b, [-0.5 * l * ct, 0.5 * l * st, h]),
+                edge_at(&b, [-0.5 * l * ct, -0.5 * l * st, h]),
+                edge_at(&b, [0.0, 0.0, 0.5 * h]),
+            ];
+            let contract = if (deg - 45.0).abs() < 1e-9 && (big_r - 2.0).abs() < 1e-9 {
+                Contract::Proved
+            } else {
+                Contract::Closed
+            };
+            blend_with(
+                &b,
+                Blend::Round,
+                &edges,
+                &[r, r, big_r],
+                &[],
+                Corners::Filled,
+                BlendOptions {
+                    contract,
+                    ..BlendOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("notch {deg}deg R={big_r}: {e:?}"));
+
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "notch {deg}deg R={big_r}: CheckLevel::All invalid"
+            );
+            assert_eq!(
+                b.counts().unwrap(),
+                [13, 31, 20],
+                "notch {deg}deg R={big_r}: topology counts"
+            );
+
+            // Round-trip through record to catch non-monotonic B-spline control points.
+            let (rec, _) = b.to_record().unwrap();
+            let (rt, _) = Body::from_record(&rec, false).unwrap();
+            assert!(
+                rt.check(CheckLevel::All).unwrap().is_valid(),
+                "notch {deg}deg R={big_r}: record round-trip invalid"
+            );
+
+            let (dv_vert, dv_legs, dv_saddle) = saddle_deltas(deg, big_r);
+            let want = base_vol + dv_vert - dv_legs - dv_saddle;
+            let got = b.volume(1e-10).unwrap();
+            assert!(
+                rel(got, want) < 1e-9,
+                "notch {deg}deg R={big_r}: volume {got:.9} vs exact {want:.9}"
+            );
+
+            // Probe exact concave vertical cylinder and exact saddle torus crest.
+            let c_x = -big_r / st;
+            let p_cyl = [c_x + big_r, 0.0, 0.5 * h];
+            let p_torus = [
+                c_x + big_r + r * (1.0 - inv_sqrt2),
+                0.0,
+                h - r * (1.0 - inv_sqrt2),
+            ];
+            assert!(
+                dist_to_surface(&b, p_cyl) < 1e-6,
+                "notch {deg}deg R={big_r}: cylinder probe miss"
+            );
+            assert!(
+                dist_to_surface(&b, p_torus) < 1e-6,
+                "notch {deg}deg R={big_r}: saddle torus probe miss"
+            );
+        }
+    }
+
+    // 2. Dual acute boss standing on a plate (2 concave floor rounds r=2 + 1 convex vertical R):
+    //    kite profile has exact 90-degree far corners at P1 and P2 so the Pappus formula is exact.
+    let make_boss_on_plate = |wedge_deg: f64| -> Body {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let plate = make_box([-20.0, -35.0, -5.0], [80.0, 70.0, 5.0]).unwrap();
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [l * ct, -l * st, 0.0],
+            [l / ct, 0.0, 0.0],
+            [l * ct, l * st, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        let boss = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        solidcore_ops::boolean::boolean(plate, boss, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+
+    for &(deg, big_r) in &[(45.0_f64, 1.0_f64), (45.0, 2.0), (45.0, 3.0), (60.0, 2.0)] {
+        let theta = (0.5 * deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let base_vol = make_boss_on_plate(deg).volume(1e-10).unwrap();
+        let b = make_boss_on_plate(deg);
+        let edges = [
+            edge_at(&b, [0.5 * l * ct, -0.5 * l * st, 0.0]),
+            edge_at(&b, [0.5 * l * ct, 0.5 * l * st, 0.0]),
+            edge_at(&b, [0.0, 0.0, 0.5 * h]),
+        ];
+        blend_with(
+            &b,
+            Blend::Round,
+            &edges,
+            &[r, r, big_r],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                contract: Contract::Proved,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("boss {deg}deg R={big_r}: {e:?}"));
+
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "boss {deg}deg R={big_r}: CheckLevel::All invalid"
+        );
+        let (rec, _) = b.to_record().unwrap();
+        let (rt, _) = Body::from_record(&rec, false).unwrap();
+        assert!(
+            rt.check(CheckLevel::All).unwrap().is_valid(),
+            "boss {deg}deg R={big_r}: record round-trip invalid"
+        );
+
+        let (dv_vert, dv_legs, dv_saddle) = saddle_deltas(deg, big_r);
+        let want = base_vol - dv_vert + dv_legs + dv_saddle;
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            rel(got, want) < 1e-9,
+            "boss {deg}deg R={big_r}: volume {got:.9} vs exact {want:.9}"
+        );
+
+        let c_x = big_r / st;
+        let p_cyl = [c_x - big_r, 0.0, 0.5 * h];
+        let p_torus = [
+            c_x - (big_r + r * (1.0 - inv_sqrt2)),
+            0.0,
+            r * (1.0 - inv_sqrt2),
+        ];
+        assert!(
+            dist_to_surface(&b, p_cyl) < 1e-6,
+            "boss {deg}deg R={big_r}: cylinder probe miss"
+        );
+        assert!(
+            dist_to_surface(&b, p_torus) < 1e-6,
+            "boss {deg}deg R={big_r}: saddle torus probe miss"
+        );
+    }
+
+    // 3. Multi-corner `blend_with_turns` selection combining the 45-degree concave V-notch
+    //    saddle corner with adjacent 2-edge mitred turns and 3-edge convex corners simultaneously.
+    for &big_r in &[1.0_f64, 2.0, 3.0] {
+        let deg = 45.0_f64;
+        let theta = (0.5 * deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let p1 = [-l * ct, l * st, 0.0];
+        let p2 = [-l * ct, -l * st, 0.0];
+        let q1 = [p1[0] + w * st, p1[1] + w * ct, 0.0];
+        let q2 = [p2[0] + w * st, p2[1] - w * ct, 0.0];
+        let b = make_v_notch(deg);
+        let edges = [
+            edge_at(&b, [0.5 * p1[0], 0.5 * p1[1], h]),
+            edge_at(&b, [0.5 * p2[0], 0.5 * p2[1], h]),
+            edge_at(&b, [0.5 * (p1[0] + q1[0]), 0.5 * (p1[1] + q1[1]), h]),
+            edge_at(&b, [0.5 * (p2[0] + q2[0]), 0.5 * (p2[1] + q2[1]), h]),
+            edge_at(&b, [0.0, 0.0, 0.5 * h]),
+            edge_at(&b, [p1[0], p1[1], 0.5 * h]),
+        ];
+        let sizes = [r, r, r, r, big_r, 2.0];
+        let turns = [
+            EdgeTurn {
+                turn: Turn::Mitre,
+                group: 1,
+            },
+            EdgeTurn {
+                turn: Turn::Mitre,
+                group: 1,
+            },
+            EdgeTurn {
+                turn: Turn::Mitre,
+                group: 1,
+            },
+            EdgeTurn {
+                turn: Turn::Mitre,
+                group: 1,
+            },
+            EdgeTurn {
+                turn: Turn::Auto,
+                group: 2,
+            },
+            EdgeTurn {
+                turn: Turn::Auto,
+                group: 3,
+            },
+        ];
+        blend_with_turns(
+            &b,
+            Blend::Round,
+            &edges,
+            &sizes,
+            &turns,
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                contract: Contract::Proved,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("multi-corner R={big_r}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "multi-corner R={big_r}: CheckLevel::All invalid"
+        );
+        let c_x = -big_r / st;
+        let p_torus = [
+            c_x + big_r + r * (1.0 - inv_sqrt2),
+            0.0,
+            h - r * (1.0 - inv_sqrt2),
+        ];
+        assert!(
+            dist_to_surface(&b, p_torus) < 1e-6,
+            "multi-corner R={big_r}: saddle torus probe miss"
+        );
+    }
+}

@@ -41,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
+use solidcore::blend::blend_corner::mixed_saddle::{mixed_saddle_plan, MixedSaddlePlan};
 use solidcore::blend::blend_corner::rollover::{
     chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, RollOver,
     RollOverKind,
@@ -1769,6 +1770,126 @@ fn crossing_end_passes(
         pass_or_refuse(k, b, p).map(|result| result.map(|_| ()))
     };
     passes.build(k, b, pass_group).map(Some)
+}
+
+/// Mixed-convexity valence-3 corners of constant-radius rounds between planes, built in
+/// two passes ([`solidcore::blend::blend_corner::mixed_saddle`]): odd-convexity vertical
+/// edges first, then remaining edges plus the new tangent arc edges joining each pair;
+/// `None` where no qualifying mixed valence-3 corner is present.
+#[allow(clippy::too_many_arguments)]
+fn mixed_saddle_passes(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    options: BlendOptions,
+    expect: Expect,
+    dropped: &mut [bool],
+    crossing: &mut Vec<[usize; 2]>,
+) -> solidcore::Result<Option<Result<Blended>>> {
+    let MixedSaddlePlan::Passes(plan) = mixed_saddle_plan(k, b, picked, sizes)? else {
+        return Ok(None);
+    };
+    plan.tag_before_first(k, b)?;
+    let (first_edges, first_sizes) = plan.first_pass();
+    let first_made = match pass_or_refuse(
+        k,
+        b,
+        together(
+            &first_edges,
+            Section::Round(&first_sizes),
+            Turn::Mitre,
+            &[],
+            &[],
+            options.contract,
+        ),
+    )? {
+        Ok(made) => made,
+        Err(e) => return Ok(Some(Err(e))),
+    };
+    let Some(second) = plan.prepare_second_pass(k, b, &first_made.faces)? else {
+        return Ok(Some(Err(Error::NoRoom)));
+    };
+    for pick_idx in second.dropped_picks {
+        if let Some(flag) = dropped.get_mut(pick_idx) {
+            *flag = true;
+        }
+    }
+    let edge_list = b.edge_list();
+    let mut pass2_indices = Vec::new();
+    let mut pass2_sizes = Vec::new();
+    let mut pass2_origin = Vec::new();
+    let mut pass2_turns = Vec::new();
+    for (((&e, &size), &origin), &turn_src) in second
+        .edges
+        .iter()
+        .zip(&second.sizes)
+        .zip(&second.origin_pick)
+        .zip(&second.turn_pick)
+    {
+        let Some(pos) = edge_list.iter().position(|&x| x == e) else {
+            return Ok(Some(Err(Error::Exception)));
+        };
+        pass2_indices.push(pos);
+        pass2_sizes.push(size);
+        pass2_origin.push(origin);
+        if !edge_turns.is_empty() {
+            if let Some(&et) = edge_turns.get(turn_src) {
+                pass2_turns.push(et);
+            }
+        }
+    }
+    if pass2_indices.is_empty() {
+        return Ok(Some(done(k, b, expect, options.contract)?.map(|()| {
+            Blended {
+                dropped: dropped.to_vec(),
+                holes: Vec::new(),
+                made: Vec::new(),
+            }
+        })));
+    }
+    let mut pass2_crossing = Vec::new();
+    let pass2 = blend_on_body_inner(
+        k,
+        b,
+        None,
+        Blend::Round,
+        &pass2_indices,
+        &pass2_sizes,
+        &pass2_turns,
+        &[],
+        Corners::Filled,
+        options,
+        &mut pass2_crossing,
+        Some(expect),
+        false,
+    )?;
+    for [a, z] in pass2_crossing {
+        if let (Some(Some(oa)), Some(Some(oz))) =
+            (pass2_origin.get(a).copied(), pass2_origin.get(z).copied())
+        {
+            crossing.push([oa, oz]);
+        }
+    }
+    let pass2_blended = match pass2 {
+        Ok(blended) => blended,
+        Err(e) => return Ok(Some(Err(e))),
+    };
+    for (&was_dropped, &origin) in pass2_blended.dropped.iter().zip(&pass2_origin) {
+        if was_dropped {
+            if let Some(pick_idx) = origin {
+                if let Some(flag) = dropped.get_mut(pick_idx) {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    Ok(Some(Ok(Blended {
+        dropped: dropped.to_vec(),
+        holes: Vec::new(),
+        made: Vec::new(),
+    })))
 }
 
 /// The rounds of [`blend`] when blends of several edges overflow their faces (the first call
@@ -3525,7 +3646,7 @@ fn blend_session(
 /// finished as the result. Where the first call is refused only for bands that cross past free
 /// ends of their edges, `crossing` takes those pairs, as places in `edges`
 /// ([`Stopped::crossing`]; [`crossing_in_turns`] builds them).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn blend_on_body(
     k: &mut Kernel,
     b: &mut Brep,
@@ -3538,6 +3659,28 @@ fn blend_on_body(
     corners: Corners,
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
+) -> solidcore::Result<Result<Blended>> {
+    blend_on_body_inner(
+        k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing, None,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn blend_on_body_inner(
+    k: &mut Kernel,
+    b: &mut Brep,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+    crossing: &mut Vec<[usize; 2]>,
+    expect_override: Option<Expect>,
+    allow_mixed_saddle: bool,
 ) -> solidcore::Result<Result<Blended>> {
     let turn = options.turn;
     let has_swept = any_swept(turn, edge_turns);
@@ -3563,7 +3706,10 @@ fn blend_on_body(
         return Ok(Err(Error::Argument));
     }
     let contract = options.contract;
-    let expect = Expect::under(k, b, Proof::default(), contract)?;
+    let expect = match expect_override {
+        Some(e) => e,
+        None => Expect::under(k, b, Proof::default(), contract)?,
+    };
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -3608,6 +3754,26 @@ fn blend_on_body(
                     made: Vec::new(),
                 }));
             }
+        }
+    }
+    if allow_mixed_saddle
+        && kind == Blend::Round
+        && back.is_empty()
+        && corners == Corners::Filled
+        && picked.len() >= 3
+    {
+        if let Some(res) = mixed_saddle_passes(
+            k,
+            b,
+            &picked,
+            each,
+            edge_turns,
+            options,
+            expect,
+            &mut dropped,
+            crossing,
+        )? {
+            return Ok(res);
         }
     }
     let section: fn(&[f64]) -> Section<'_> = match kind {
