@@ -28350,6 +28350,15 @@ fn world_state_placed(
         };
         threads_by_comp.entry(owner).or_default().push((t, offset));
     }
+    // A modelled thread is the body's groove: it travels with its body like a cosmetic one.
+    let mut modelled_by_comp: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+    for t in st.modelled_threads.values().flatten() {
+        let (owner, offset) = match first_body.get(t.body.as_str()) {
+            Some((body, owner)) => (*owner, doc.model_body_offset(body)),
+            None => (comp_of_feature(t.feature), None),
+        };
+        modelled_by_comp.entry(owner).or_default().push((t, offset));
+    }
     for (comp, path, m) in &placements {
         for b in bodies_of(*comp) {
             let bm = body_matrix(b, m);
@@ -28452,6 +28461,15 @@ fn world_state_placed(
             t2.axis_point = crate::apply_point(&frame, t.axis_point);
             t2.axis = crate::apply_vector(&frame, *t.axis).unit().ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
             out.threads.push(t2);
+        }
+        // A modelled thread is real geometry, so each occurrence carries its record too.
+        for (t, offset) in modelled_by_comp.get(&comp).into_iter().flatten().copied() {
+            let mut t2 = t.clone();
+            t2.body = names.name(&t.body, comp, &path);
+            let frame = offset.map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
+            t2.axis_point = crate::apply_point(&frame, t.axis_point);
+            t2.axis = crate::apply_vector(&frame, *t.axis).unit().ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
+            out.modelled_threads.entry(t.feature).or_default().push(t2);
         }
     }
     *placed_before = placed_now;

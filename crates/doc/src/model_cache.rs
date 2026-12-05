@@ -1231,7 +1231,13 @@ impl SavedModel {
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
                 // Older saved models have none: they were cut before the thread was recorded.
                 modelled_threads: match s.get("modelled_threads") {
-                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<ThreadInfo>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|threads| threads.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: modelled threads"));
+                        }
+                        map
+                    }
                     None => BTreeMap::new(),
                 },
                 // Kept since frame trims (#4003); a model saved before keeps no members.
