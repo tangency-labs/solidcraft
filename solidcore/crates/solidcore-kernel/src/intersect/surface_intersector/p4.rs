@@ -1501,8 +1501,14 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
         }
 
-        // no good point even with smaller steps - quit
+        // no good point even with smaller steps - quit (not upstream, #18488: unless the
+        // trace stalled beside a C0 knot line, where it turns the corner, the last step it
+        // tried being 1.5 times this one)
         if !st.found_good_point {
+            if turn_corner_at_stall(v, k, tsp, step_size * 1.5)? {
+                step_size = 0.0;
+                continue;
+            }
             break;
         }
 
@@ -1623,6 +1629,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         let dist_moved = next_pos.distance(tsp_pos);
         let tol = EFF_ZERO * 100.0 * (1.0 + tsp_pos.max_dimension());
         if dist_moved < tol {
+            // (not upstream, #18488: unless the trace stalled beside a C0 knot line)
+            if turn_corner_at_stall(v, k, tsp, step_size)? {
+                step_size = 0.0;
+                continue;
+            }
             // (bDone = TRUE: done tracing)
             break;
         }
@@ -1683,6 +1694,26 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         }
     }
     Ok(())
+}
+
+/// Not upstream (#18488): when the trace stalled at its last point `tsp` beside a `C0`
+/// knot line, after a step `reach` long ([`SurfaceIntersector::corner_at_stall`]), `tsp` is
+/// put on the line and the point the trace goes on from, `tsp` seen from the line's other
+/// side, follows it at the same curve parameter: the curve turns a corner there
+/// (`flush_curve` starts the next span at the second point). `false` when there is no
+/// such line, and nothing is changed.
+fn turn_corner_at_stall<'s, V: IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    tsp: TsectId,
+    reach: f64,
+) -> Result<bool> {
+    let Some(corner) = v.intersector_mut().corner_at_stall(k, tsp, reach)? else {
+        return Ok(false);
+    };
+    let id = v.intersector_mut().alloc_point(corner);
+    v.intersector_mut().add_point_to_curve(id)?;
+    Ok(true)
 }
 
 /// Fix WR-76: a trace stopped because its first span from `tsp`, the curve's last point,

@@ -23,6 +23,12 @@
 //! parameter zero. No other kind is given lines: an analytic surface is evaluated from
 //! its definition, which has no such line.
 //!
+//! **In the marcher.** Where the surface/surface trace stalls beside a line across which
+//! a first derivative jumps, the curve turns a corner on it ([`KnotLines::of_trace`],
+//! `intersect::surface_intersector`, `corner_at_stall`; #18488). There a surface of
+//! extrusion has the lines of its B-spline base, whose knots in the profile's direction
+//! are the profile's.
+//!
 //! **On a line.** A parameter within the kernel's parameter zero ([`EFF_ZERO_PARAM`]) of
 //! a knot, relative to the surface's knot range in that direction, is the knot
 //! ([`KnotLines::settle`]): only at the knot itself do the surface's evaluators answer
@@ -51,7 +57,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO_PARAM, EFF_ZERO_SQRT};
-use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p1::evaluate_1st_derivatives;
 use crate::surface::surface::p2::SurfaceKind;
@@ -97,6 +103,44 @@ impl KnotLine {
             uv.y - self.knot
         }
     }
+
+    /// `uv` with its parameter in this line's direction put on the knot.
+    #[must_use]
+    pub fn put_on(&self, uv: Point2) -> Point2 {
+        if self.direction == SurfParamType::U {
+            Point2::new(self.knot, uv.y)
+        } else {
+            Point2::new(uv.x, self.knot)
+        }
+    }
+
+    /// Whether a first derivative of `surface` jumps across this line at `uv` (put on the
+    /// line): its two sides differ by more than [`JUMP`] of the longer one, as in
+    /// [`KnotLines::settle`] (#18488). Where a side cannot be evaluated, nothing is known to
+    /// jump.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::SolidError::Unported`] and cancellation from the evaluations.
+    pub fn jumps_at(&self, k: &Kernel, surface: &Surface, uv: Point2) -> Result<bool> {
+        let on = self.put_on(uv);
+        let across = if self.direction == SurfParamType::U {
+            (Side::Right, Side::Left)
+        } else {
+            (Side::Left, Side::Right)
+        };
+        let ahead = ignored(evaluate_1st_derivatives(
+            k,
+            surface,
+            on,
+            Side::Left,
+            Side::Left,
+        ))?;
+        let behind = ignored(evaluate_1st_derivatives(k, surface, on, across.0, across.1))?;
+        Ok(ahead.zip(behind).is_some_and(|((_, au, av), (_, bu, bv))| {
+            derivative_jumps(au, bu) || derivative_jumps(av, bv)
+        }))
+    }
 }
 
 /// The `C0` knot lines of a drop surface inside its drop domain (module docs), with the
@@ -131,6 +175,25 @@ impl KnotLines {
         let SurfaceKind::BSpline(b) = surface.kind() else {
             return Ok(Self::none());
         };
+        Self::of_net(b, uv_domain)
+    }
+
+    /// The lines of `surface` inside `uv_domain` where a surface/surface trace may turn a
+    /// corner (module docs): those of [`KnotLines::of`], and for a surface of extrusion
+    /// those of its B-spline base, from which it is evaluated (#18488).
+    ///
+    /// # Errors
+    ///
+    /// As [`KnotLines::of`].
+    pub fn of_trace(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+        match surface.kind() {
+            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(e.base(), uv_domain),
+            _ => Self::of(surface, uv_domain),
+        }
+    }
+
+    /// The lines of the B-spline surface `b` inside `uv_domain`.
+    fn of_net(b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
         let mut lines = Self::none();
         for (direction, inside) in [
             (SurfParamType::U, uv_domain.u_interval()),
@@ -259,6 +322,16 @@ impl KnotLines {
             }
         }
         first.map(|(_, line)| line)
+    }
+
+    /// The line a trace step from `from` to `to` crosses first, when `from` is within the
+    /// parameter zero of it ([`KnotLines::is_within_zero`]): the line a trace that stalls
+    /// at `from` stalls beside (#18488). `None` when the step crosses no line, or when
+    /// `from` is further from the first than that.
+    #[must_use]
+    pub fn reached_within_zero(&self, from: Point2, to: Point2) -> Option<KnotLine> {
+        self.crossed(from, to)
+            .filter(|&line| self.is_within_zero(line, from))
     }
 }
 
@@ -402,5 +475,39 @@ mod tests {
         assert_eq!(step([0.5, 0.2], [1.0, 0.4]), None);
         assert_eq!(U_LINE.offset(Point2::new(0.5, 7.0)), -0.5);
         assert_eq!(V_LINE.offset(Point2::new(7.0, 1.25)), 0.25);
+    }
+
+    /// The surface/surface trace turns a corner where it stalls beside a line across which
+    /// a first derivative jumps (#18488). With `jump` one does across both lines of the
+    /// patch, flat or folded; without, the patch is `C1` across them and nothing jumps. A
+    /// trace stalls beside a line when its last point is within the parameter zero of it
+    /// (4.8e-8 over the knot range 4) and the step it tried crosses it; a point on the
+    /// line, further from it, or stepping away from it, stalls beside none.
+    #[test]
+    fn a_derivative_jumps_across_a_line_and_a_stalled_step_reaches_it() {
+        let k = Kernel::default();
+        let at = Point2::new(0.3, 0.6);
+        assert_eq!(U_LINE.put_on(at), Point2::new(1.0, 0.6));
+        assert_eq!(V_LINE.put_on(at), Point2::new(0.3, 1.0));
+        for (fold_degrees, jump) in [(0.0, true), (2.0, true), (0.0, false)] {
+            let surface = patch(fold_degrees, jump);
+            for line in [U_LINE, V_LINE] {
+                let jumps = line.jumps_at(&k, &surface, at).unwrap();
+                assert_eq!(jumps, jump, "folded {fold_degrees}, {line:?}");
+            }
+        }
+
+        let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
+        let flat = patch(0.0, true);
+        let lines = KnotLines::of(&flat, &whole).unwrap();
+        assert_eq!(KnotLines::of_trace(&flat, &whole).unwrap(), lines);
+        let p = |x: f64, y: f64| Point2::new(x, y);
+        let reach = |from: Point2, to: Point2| lines.reached_within_zero(from, to);
+        assert_eq!(reach(p(1.0 - 1e-9, 0.4), p(1.1, 0.4)), Some(U_LINE));
+        assert_eq!(reach(p(1.0 + 1e-9, 0.4), p(0.9, 0.4)), Some(U_LINE));
+        assert_eq!(reach(p(0.4, 1.0 - 1e-9), p(0.4, 1.1)), Some(V_LINE));
+        assert_eq!(reach(p(1.0 - 1e-7, 0.4), p(1.1, 0.4)), None);
+        assert_eq!(reach(p(1.0, 0.4), p(1.1, 0.4)), None);
+        assert_eq!(reach(p(1.0 - 1e-9, 0.4), p(0.9, 0.4)), None);
     }
 }
