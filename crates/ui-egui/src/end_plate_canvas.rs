@@ -243,9 +243,12 @@ fn mating_hole(params: &Value, vals: &Vals) -> (f64, f64, f64, f64) {
     (r, get("slot").unwrap_or(0.0), get("hole_top").unwrap_or(0.0), get("hole_bottom").unwrap_or(0.0))
 }
 
-/// A point `f` of the way from `a` to `b`.
-fn lerp(a: [f64; 2], b: [f64; 2], f: f64) -> [f64; 2] {
-    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+/// The point `t` of the way from `a` to `b`, as the kernel evaluates that line
+/// ([`segment_point`](solidcraft_kernel::affine::segment_point)).
+fn on_line(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    use solidcore_record::{Seg2, Vec2};
+    let p = solidcraft_kernel::affine::segment_point(&Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }, t);
+    [p.x, p.y]
 }
 
 fn point(v: &Value) -> Option<[f64; 2]> {
@@ -271,7 +274,7 @@ fn runs(kind: &Value) -> Vec<(&str, [f64; 2], [f64; 2])> {
         for (j, &(from, verdict)) in at.iter().enumerate() {
             let to = at.get(j + 1).map_or(1.0, |r| r.0);
             if verdict != "flat" && to > from {
-                out.push((verdict, lerp(a, b, from), lerp(a, b, to)));
+                out.push((verdict, on_line(a, b, from), on_line(a, b, to)));
             }
         }
     }
@@ -319,8 +322,8 @@ fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t:
         let long = solidcraft_kernel::planar::distance(a, b);
         match labels.iter_mut().find(|l| l.0 == label) {
             Some(l) if l.1 >= long => {}
-            Some(l) => (l.1, l.2) = (long, lerp(a, b, 0.5)),
-            None => labels.push((label, long, lerp(a, b, 0.5), line)),
+            Some(l) => (l.1, l.2) = (long, on_line(a, b, 0.5)),
+            None => labels.push((label, long, on_line(a, b, 0.5), line)),
         }
     }
     let micro = FontId::proportional(t.font_micro);
@@ -335,21 +338,38 @@ fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t:
     painter.text(rect.left_bottom() + vec2(8.0, -6.0), egui::Align2::LEFT_BOTTOM, what, FontId::proportional(t.font_small), ink);
 }
 
-/// The selected hole `i`'s clearance to the nearest area that isn't flat plate on `kind`, as a
-/// dimension from its edge toward the nearest such run's end.
+/// The selected hole `i`'s clearance to the nearest area that isn't flat plate on `kind`: a
+/// dimension from its edge toward the nearest point of those areas' runs, and its text,
+/// `26.5 to root radius`.
 // ponytail: from the round hole's edge, so a slot's starts a little off its outline; the value
 // is the engine's either way.
-fn clearance_dim(params: &Value, vals: &Vals, kind: &Value, i: usize) -> Option<Dim> {
+fn clearance_dim(params: &Value, vals: &Vals, kind: &Value, i: usize, t: &Tokens) -> Option<(Dim, String)> {
     let c = kind["holes"].get(i)?["clearance"].as_f64().filter(|c| c.is_finite() && *c >= 0.0)?;
     let h = holes(params, vals).get(i).copied().flatten()?;
     let centre = [h.x, h.y];
-    let ends = runs(kind).into_iter().flat_map(|(_, a, b)| [a, b]);
-    let near = ends.min_by(|a, b| solidcraft_kernel::planar::distance(centre, *a).total_cmp(&solidcraft_kernel::planar::distance(centre, *b)))?;
-    let dir = solidcraft_kernel::planar::unit_between(centre, near)?;
+    let nearest = runs(kind).into_iter().filter_map(|(verdict, a, b)| {
+        let (d, at) = solidcraft_kernel::points::polyline_2d_closest_point(centre, &[a, b]).ok().flatten()?;
+        Some((d, at, verdict))
+    });
+    let (d, near, verdict) = nearest.min_by(|a, b| a.0.total_cmp(&b.0))?;
     let r = mating_hole(params, vals).0;
-    let along = |d: f64| [centre[0] + dir[0] * d, centre[1] + dir[1] * d];
-    let (from, to) = (along(r), along(r + c));
-    Some(Dim { key: "clear", value: c, from, to, line: [from, to], hole: Some(i), away: dir })
+    if !d.is_finite() || d <= r {
+        return None;
+    }
+    let (from, to) = (on_line(centre, near, r / d), on_line(centre, near, (r + c) / d));
+    let away = solidcraft_kernel::planar::unit_between(centre, near)?;
+    let text = match verdict_look(verdict, t).1 {
+        Some(kind) => tr!("ui.end_plate.clearance_to", d = &fmt(c), kind = &kind).to_string(),
+        None => fmt(c),
+    };
+    Some((Dim { key: "clear", value: c, from, to, line: [from, to], hole: Some(i), away }, text))
+}
+
+/// `n other mating faces in conflict`: the kinds other than the one shown (`shown`) that have
+/// conflicts, when there are any.
+pub(crate) fn others_in_conflict(inspect: Option<&Value>, shown: usize) -> Option<String> {
+    let n = mating_faces(inspect).iter().enumerate().filter(|(i, f)| *i != shown && f.conflicts > 0).count();
+    (n > 0).then(|| tr!("ui.end_plate.other_faces_in_conflict", n = &n.to_string()).to_string())
 }
 
 /// The dimensions shown: over the Mating Surface, not the plate's hole size and slot (the
@@ -672,7 +692,7 @@ fn arrow(painter: &egui::Painter, tip: Pos2, dir: Vec2, ink: Color32) {
     painter.add(Shape::convex_polygon(vec![tip, tip - dir * 7.0 + side, tip - dir * 7.0 - side], ink, Stroke::NONE));
 }
 
-fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &Tokens) {
+fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &Tokens, text: Option<&str>) {
     let (from, to) = (view.screen(d.from), view.screen(d.to));
     let [a, b] = d.line.map(|q| view.screen(q));
     let label = label_rect(d, view);
@@ -700,9 +720,10 @@ fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &To
             arrow(painter, b, along, ink);
         }
     }
-    let text = match d.key {
-        "cor" => format!("{} × 45°", fmt(d.value)),
-        "dia" => format!("Ø{}", fmt(d.value)),
+    let text = match (text, d.key) {
+        (Some(text), _) => text.to_string(),
+        (_, "cor") => format!("{} × 45°", fmt(d.value)),
+        (_, "dia") => format!("Ø{}", fmt(d.value)),
         _ => fmt(d.value.abs()),
     };
     let galley = painter.layout_no_wrap(text, FontId::monospace(t.font_small), ink);
@@ -862,7 +883,7 @@ fn paint(
         } else {
             t.dimension
         };
-        paint_dim(painter, view, d, ink, &t);
+        paint_dim(painter, view, d, ink, &t, None);
     }
 }
 
@@ -984,8 +1005,8 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     let shown = Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: true, mating: kind };
     paint(&painter, rect, &view, &shown, &section, &painted, sel, guide);
     // The selected hole's clearance to the nearest area that isn't flat plate.
-    if let Some(d) = kind.zip(sel).and_then(|(kind, i)| clearance_dim(drawn, &vals, kind, i)) {
-        paint_dim(&painter, &view, &d, t.end_plate_mating, &t);
+    if let Some((d, text)) = kind.zip(sel).and_then(|(kind, i)| clearance_dim(drawn, &vals, kind, i, &t)) {
+        paint_dim(&painter, &view, &d, t.end_plate_mating, &t, Some(&text));
     }
     // The dimension being typed, over its value. Enter and Esc are its own while it is open:
     // they don't also run OK or Cancel. Clicking elsewhere takes the value too. A hole's value is
@@ -1049,8 +1070,10 @@ fn snap_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
 
 /// The Mating Faces strip, over the Mating Surface: ‹, a chip per kind of mating face (its ends
 /// ×n and its conflicts, or ✓; a click shows that face), ›, and Make EP-n… while the face shown
-/// has conflicts. It reads the preview's last answer: switching faces asks nothing again.
-fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
+/// has conflicts (greyed while the dialog's OK is not `can_apply`: it applies the type first);
+/// under it, how many other faces are in conflict. It reads the preview's last answer: switching
+/// faces asks nothing again.
+fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, can_apply: bool) {
     let faces = mating_faces(k.inspect.as_ref());
     if !mating_view(k) || faces.is_empty() {
         return;
@@ -1076,9 +1099,15 @@ fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
             to = (shown + 1) % n;
         }
         if let Some((_, label)) = &offer {
-            split = button(ui, label.as_str(), Button::Small).clicked();
+            split = ui.add_enabled_ui(can_apply, |ui| button(ui, label.as_str(), Button::Small)).inner.clicked();
         }
     });
+    if let Some(line) = others_in_conflict(k.inspect.as_ref(), shown) {
+        ui.horizontal(|ui| {
+            ui.add_space(t.space_8);
+            status_line(ui, &line, StatusTone::Warning);
+        });
+    }
     set_shown_kind(k, to);
     // The ends move only once OK has applied the type as edited (`split_due`).
     if let Some((ends, _)) = offer.filter(|_| split) {
@@ -1218,7 +1247,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
 /// The Edit Plate window, while it is open: a large sketch of the same plate between the browser
 /// and the editor's dialog, with the prototype's tools, a caption saying what it shows, the plate's
 /// summary and its edge profile. Drawn after the dialog, whose place it takes its own from.
-pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
+pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, can_apply: bool) {
     let dialog = app.viewport.dialog_rect.filter(|_| k.canvas.window && k.params.get("plate").is_some());
     let Some(dialog) = dialog else {
         k.canvas.window_rect = None;
@@ -1278,7 +1307,7 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
             crate::ui_kit::text(ui, tr!(app, "ui.snap"), crate::ui_kit::Text::Inline);
             ui.allocate_ui(vec2(10.0 * t.space_16, t.control_height), |ui| snap_switch(app, ui, k));
         });
-        strip(app, ui, k);
+        strip(app, ui, k, can_apply);
         // The sketch takes what the edge profile and the text beside it leave (as high as they
         // were last frame; until they are drawn, a guess).
         let below = k.canvas.below.unwrap_or(PROFILE_HEIGHT + 2.0 * t.control_height);

@@ -7211,7 +7211,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let was = (placed_around, plate_window(&d));
     if let Kind::EndPlate(k) = &mut d.kind {
-        crate::end_plate_canvas::show_window(app, ctx, k);
+        crate::end_plate_canvas::show_window(app, ctx, k, ok_enabled);
         // Make EP-n… applies the type as edited first: its ends move once that is in.
         if crate::end_plate_canvas::split_asks_ok(k) && ok_enabled {
             ok = true;

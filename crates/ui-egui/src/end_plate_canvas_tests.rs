@@ -1718,3 +1718,120 @@ fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
     }
     assert_ne!(cmds(&h), asked, "a hole moved asks again");
 }
+
+#[test]
+fn end_plate_mating_other_faces_in_conflict_line() {
+    crate::i18n::install();
+    let mut inspect = mating_inspect();
+    // The flange shown is the only face in conflict: nothing else to say.
+    assert_eq!(others_in_conflict(Some(&inspect), 0), None);
+    // The web shown: the flange is the other one.
+    assert_eq!(others_in_conflict(Some(&inspect), 1).as_deref(), Some("1 other mating faces in conflict"));
+    // A third kind in conflict: two others.
+    let mut third = inspect["mating"][0].clone();
+    third["label"] = json!("Rafter web");
+    inspect["mating"].as_array_mut().unwrap().push(third);
+    assert_eq!(others_in_conflict(Some(&inspect), 1).as_deref(), Some("2 other mating faces in conflict"));
+    assert_eq!(others_in_conflict(None, 0), None);
+}
+
+/// [`editor_on`] two posts, both tops picked (ends 1 and 2), with the window open on the
+/// Mating Surface of a preview's answer where end 2's face is in conflict and shown.
+fn two_ends_on_the_mating_surface() -> crate::scenario::Harness {
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
+    h.app.fit_view();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [118.5, 0.0, 300.0]}})).unwrap();
+    h.frames_after_preview(30);
+    assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.len()), Some(2), "both tops picked");
+    open_window(&mut h);
+    let mut kinds = mating_answer();
+    kinds[0]["ends"] = json!([2]);
+    kinds[1]["ends"] = json!([1]);
+    match h.app.preview.report.as_mut() {
+        Some(r) => r["mating"] = kinds,
+        None => panic!("no preview reply"),
+    }
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.canvas.mating = true;
+    }
+    h.frames(3);
+    h
+}
+
+/// The design's Endplate Connectors: (id, mark, number of ends).
+fn types(h: &crate::scenario::Harness) -> Vec<(u64, String, usize)> {
+    let features = &h.app.session.doc.features;
+    features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::FrameEndPlate { mark, ends, .. } => Some((f.id, mark.clone(), ends.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Make EP-2 applies the type as edited (OK), then moves the face's end to EP-2 and opens EP-2's
+/// editor.
+#[test]
+fn end_plate_make_type_applies_then_splits_then_opens_the_new_type() {
+    let mut h = two_ends_on_the_mating_surface();
+    let at = h.widget("Make EP-2 for this end…").expect("the Make button on the face in conflict");
+    assert!(types(&h).is_empty(), "nothing applied yet");
+    h.step(&json!({"click": at})).unwrap();
+    for _ in 0..120 {
+        h.frames_after_preview(1);
+        if types(&h).len() == 2 && h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()) {
+            break;
+        }
+    }
+    let made = types(&h);
+    assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);
+    let editing = h.app.dialog.as_ref().and_then(|d| d.editing).map(|e| e.0);
+    assert_eq!(editing, made.iter().find(|t| t.1 == "EP-2").map(|t| t.0), "EP-2's editor is open");
+}
+
+/// Make EP-2 on an OK that is refused applies nothing and moves no ends: the split is
+/// forgotten, so the OK that later applies the type keeps both ends in it. OK is held computing
+/// while the inputs stop making a type (a saved end not found, not yet left out): it is refused.
+#[test]
+fn end_plate_make_type_on_a_refused_ok_moves_no_ends() {
+    let mut h = two_ends_on_the_mating_surface();
+    let at = h.widget("Make EP-2 for this end…").expect("the Make button");
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"click": at})).unwrap();
+    assert!(h.app.applying.is_some(), "the click runs OK");
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.unresolved = vec![9];
+    }
+    finish.send(()).unwrap();
+    for _ in 0..30 {
+        h.frames_after_preview(1);
+        if h.app.applying.is_none() {
+            break;
+        }
+    }
+    h.app.apply_gate = None;
+    assert!(types(&h).is_empty(), "nothing applied: {:?}", types(&h));
+    match h.app.dialog.as_mut().map(|d| (&mut d.kind, d.editing, d.error.clone())) {
+        Some((Kind::EndPlate(k), editing, error)) => {
+            assert!(error.is_some(), "OK was refused");
+            assert!(editing.is_none(), "still the new type's editor");
+            assert!(k.canvas.split.is_none(), "the split is forgotten");
+            k.unresolved.clear();
+        }
+        k => panic!("{k:?}"),
+    }
+    // Put right and applied with OK: one type, both ends.
+    h.frames_after_preview(30);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    for _ in 0..120 {
+        h.frames_after_preview(1);
+        if !types(&h).is_empty() && h.app.dialog.is_none() {
+            break;
+        }
+    }
+    assert_eq!(types(&h).into_iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [("EP-1".to_string(), 2)], "{:?}", h.app.status);
+}
