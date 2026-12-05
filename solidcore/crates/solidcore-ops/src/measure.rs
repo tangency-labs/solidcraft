@@ -3,6 +3,10 @@
 //! application's picks compare, and each face's area, centroid and plane normal and each edge's
 //! length and middle. Every number is the kernel's; ops converts and compares.
 
+// ops' own checks here still report a kernel status (`Error::Status`, RFC 0024 §6.2: each
+// becomes `Argument` or a named cause when the status goes)
+#![allow(deprecated)]
+
 use solidcore::curve::from_parameters;
 use solidcore::error::EntityRef;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
