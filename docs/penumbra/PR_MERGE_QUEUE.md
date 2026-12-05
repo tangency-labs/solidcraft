@@ -65,9 +65,12 @@ branch, not the aggregate umbrella diff.
   a contract and control-reuse plan; #26815 provides native read-only
   pose evaluation. Neither qualifies a production animation workspace,
   default switch, finished temporal denoise, or final 4K video.
-- Both animation drafts reported `UNSTABLE` with failing **PR checks**
-  and skipped build jobs at the snapshot. Investigate the check rather
-  than calling the focused local tests a substitute for CI.
+- Both animation drafts initially failed only the description's default
+  declaration check. With `Changes a default: no` recorded, the
+  [#26810 PR checks](https://github.com/tangency-labs/solidcraft/actions/runs/47529213590/job/145702421379)
+  and [#26815 PR checks](https://github.com/tangency-labs/solidcraft/actions/runs/47529217489/job/145702432635)
+  passed on the same commits. Draft build jobs were skipped. Do not treat
+  these metadata checks or the focused local tests as a full CI run.
 - Require saved-project cold reopening, unchanged legacy/default and
   unsupported-feature refusals, desktop Live/Final registration tests,
   and app-level image/EXR parity on Radeon and software before default
