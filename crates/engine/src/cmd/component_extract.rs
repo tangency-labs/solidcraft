@@ -4,8 +4,11 @@
 //!
 //! The new design is this one cut down to the component: its features, sketches and bodies move
 //! to the new design's root, and its subcomponents, their placements and the joints among them
-//! come along, all keeping their ids and names, with the parameters they use. It is evaluated on
-//! its own and has to build the bodies the component has here. Then the component's history is
+//! come along, all keeping their ids and names, with the parameters they use. A linked part placed
+//! inside the component and elsewhere too (a part file that other assemblies use as well) goes into
+//! the new design as a link of its own and stays here for its other placements; one defined inside
+//! the component and placed outside too stays here, moved up out of it. The new design is evaluated
+//! on its own and has to build the bodies the component has here. Then the component's history is
 //! replaced by an Import feature of those bodies, linked to the file, and this design has to look
 //! as it did before. A body of the component that a feature outside it built (a mirror or
 //! pattern into it, a body moved in) takes that history along when nothing else outside depends
@@ -307,7 +310,8 @@ struct Scope {
     /// Its features and its subcomponents', and the features outside that built its bodies: they
     /// all leave this design.
     inside: BTreeSet<u64>,
-    /// Sketches outside that those features use: copied to the new design, kept here.
+    /// Sketches outside that those features use, and the Import features of the linked parts that
+    /// go along ([`Scope::along`]): copied to the new design, kept here.
     carried: BTreeSet<u64>,
     /// The features outside that built its bodies.
     pulled: BTreeSet<u64>,
@@ -318,6 +322,26 @@ struct Scope {
     /// Placements in this design to placements in its own: the subcomponents' keep their ids, and
     /// the component's own, when it has only one, becomes the new design's root.
     occurrences: BTreeMap<u64, u64>,
+    /// Linked parts placed inside the component and also elsewhere: they go into the new design
+    /// as links of their own, with their placements inside it, and stay here for the others.
+    along: BTreeSet<u64>,
+    /// Their bodies.
+    along_bodies: BTreeSet<String>,
+    /// Linked parts defined inside the component and placed outside it too: they stay here,
+    /// moved up to the component's parent.
+    stay: BTreeSet<u64>,
+}
+
+/// Whether component `c` is a linked part that can be placed in two designs at once: a link to a
+/// design or STEP file that keeps no components of its own here, with nothing defined or placed
+/// inside it.
+fn shareable(s: &Session, c: u64) -> bool {
+    let doc = &s.doc;
+    doc.links.get(&c).is_some_and(|l| l.tree.is_none() && !l.path.trim().is_empty())
+        && !doc.parts.contains_key(&c)
+        && !doc.components.iter().any(|k| k.parent == c)
+        && !doc.occurrences.iter().any(|o| o.parent == c)
+        && super::kept_component_refusal(s, c).is_none()
 }
 
 /// The bodies `after` has that `before` did not have the same, and those it lost: what a feature
@@ -407,19 +431,41 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if !s.uncaptured_moves().is_empty() {
         return Err(bad(cmd, "capture or revert the moved components first"));
     }
-    let subtree: BTreeSet<u64> = source.components.iter().filter(|c| source.component_within(c.id, comp)).map(|c| c.id).collect();
-    let children: Vec<u64> = subtree.iter().copied().filter(|c| *c != comp).collect();
+    let mut subtree: BTreeSet<u64> = source.components.iter().filter(|c| source.component_within(c.id, comp)).map(|c| c.id).collect();
     let own: BTreeSet<u64> = source.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
     let inner: BTreeSet<u64> = source.occurrences.iter().filter(|o| subtree.contains(&o.parent)).map(|o| o.id).collect();
-    if let Some(o) = source.occurrences.iter().find(|o| children.contains(&o.component) && !subtree.contains(&o.parent)) {
-        return Err(bad(cmd, format!("{} is placed outside {name} too", o.name)));
+    let part_name = |c: u64, or: &str| source.components.iter().find(|x| x.id == c).map_or(or.to_string(), |x| x.name.clone());
+    // A linked part placed inside and outside goes along as a link of its own and stays here: one
+    // file, placed in both designs. Anything else would have to be in two places at once.
+    let placed_out = |o: &&solidcraft_doc::Occurrence| o.component != comp && subtree.contains(&o.component) && !subtree.contains(&o.parent);
+    let placed_in = |o: &&solidcraft_doc::Occurrence| subtree.contains(&o.parent) && !subtree.contains(&o.component);
+    if let Some(o) = source.occurrences.iter().filter(placed_out).find(|o| !shareable(s, o.component)) {
+        return Err(bad(
+            cmd,
+            format!(
+                "{} is placed outside {name} too: extract {} to a file of its own first, and it goes with {name} as a link",
+                o.name,
+                part_name(o.component, &o.name)
+            ),
+        ));
     }
     // A component placed inside and outside keeps its parent outside, so it would be left out of
     // the new design and the placement inside lost
-    if let Some(o) = source.occurrences.iter().find(|o| subtree.contains(&o.parent) && !subtree.contains(&o.component)) {
-        let shared = source.components.iter().find(|c| c.id == o.component).map_or(o.name.clone(), |c| c.name.clone());
-        return Err(bad(cmd, format!("{shared} is placed inside {name} and elsewhere in the design, so it can't go with {name}")));
+    if let Some(o) = source.occurrences.iter().filter(placed_in).find(|o| !shareable(s, o.component)) {
+        let shared = part_name(o.component, &o.name);
+        return Err(bad(
+            cmd,
+            format!(
+                "{shared} is placed inside {name} and elsewhere in the design, so it can't go with {name}: extract {shared} to a file of its own first, and it goes with {name} as a link"
+            ),
+        ));
     }
+    let stay: BTreeSet<u64> = source.occurrences.iter().filter(placed_out).map(|o| o.component).collect();
+    subtree.retain(|c| !stay.contains(c));
+    let along: BTreeSet<u64> =
+        source.occurrences.iter().filter(|o| subtree.contains(&o.parent) && !subtree.contains(&o.component)).map(|o| o.component).collect();
+    let children: Vec<u64> = subtree.iter().copied().filter(|c| *c != comp).collect();
+    let along_features: BTreeSet<u64> = source.features.iter().filter(|f| along.contains(&f.component)).map(|f| f.id).collect();
     let mut inside: BTreeSet<u64> = source.features.iter().filter(|f| subtree.contains(&f.component)).map(|f| f.id).collect();
     let state = s.model.state();
     let owners: BTreeMap<String, u64> = state.bodies.iter().map(|b| (b.name.clone(), source.model_body_component(b))).collect();
@@ -435,6 +481,8 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
             todo.extend(source.feature(id).map(|f| f.kind.input_sketches()).unwrap_or_default());
         }
     }
+    // The Import features of the linked parts that go along are copied too, and kept here
+    carried.extend(along_features.iter().copied());
     if let Some(f) = source.features.iter().find(|f| inside.contains(&f.id) && s.model.result(f.id).is_some_and(|r| r.error.is_some())) {
         return Err(bad(cmd, format!("{} fails; fix it first", f.name)));
     }
@@ -460,6 +508,7 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
         return Err(bad(cmd, format!("joint {} connects a part of {name} to the rest of the design", j.name)));
     }
     let mut bodies = BTreeSet::new();
+    let mut along_bodies = BTreeSet::new();
     for b in &state.bodies {
         let owned = owned(&b.name);
         if owned != inside.contains(&b.feature) {
@@ -471,23 +520,41 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
                 },
             ));
         }
-        if owned && b.body.is_mesh() {
+        let goes_along = owners.get(&b.name).is_some_and(|c| along.contains(c));
+        if (owned || goes_along) && b.body.is_mesh() {
             return Err(bad(cmd, format!("mesh body {} can't be linked", b.name)));
         }
         if owned {
             bodies.insert(b.name.clone());
+        } else if goes_along {
+            // Built by the link's own Import feature: a body changed by a feature here stays here
+            if !along_features.contains(&b.feature) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "body {} of linked part {} is changed in this design, so it can't go with {name}",
+                        b.name,
+                        part_name(owners[&b.name], &b.name)
+                    ),
+                ));
+            }
+            along_bodies.insert(b.name.clone());
         }
     }
-    Ok(Scope { comp, name, subtree, children, own, inner, inside, carried, pulled, bodies, owners, occurrences })
+    Ok(Scope { comp, name, subtree, children, own, inner, inside, carried, pulled, bodies, owners, occurrences, along, along_bodies, stay })
 }
 
 /// The design `sc` makes on its own, called `stem`, evaluated and checked to build the bodies it
 /// has here, with notes on what stays behind and where its link belongs in the original timeline.
 fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Session, Vec<String>, usize)> {
     let source = &s.doc;
-    let (comp, name, bodies) = (sc.comp, &sc.name, &sc.bodies);
-    // Features from outside that built its bodies come along at the new design's root
-    let to_root = |c: u64| if c == comp || !sc.subtree.contains(&c) { 0 } else { c };
+    let (comp, name) = (sc.comp, &sc.name);
+    // Its bodies, and those of the linked parts placed inside it and elsewhere
+    let bodies: &BTreeSet<String> = &sc.bodies.union(&sc.along_bodies).cloned().collect();
+    // Features from outside that built its bodies come along at the new design's root; linked
+    // parts placed inside it and elsewhere come along as they are
+    let goes = |c: &u64| sc.subtree.contains(c) || sc.along.contains(c);
+    let to_root = |c: u64| if c == comp || !goes(&c) { 0 } else { c };
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
@@ -566,7 +633,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     }
     // A body moved in from outside is already at the root
     part.features.retain(|f| !matches!(f.kind, FeatureKind::BodyTransfer { from: 0, to: 0, .. }));
-    part.components.retain(|c| sc.children.contains(&c.id));
+    part.components.retain(|c| sc.children.contains(&c.id) || sc.along.contains(&c.id));
     for c in &mut part.components {
         c.parent = to_root(c.parent);
     }
@@ -576,8 +643,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     }
     part.parts.retain(|c, _| sc.children.contains(c));
     part.gears.retain(|c, _| sc.children.contains(c));
-    part.links.retain(|c, _| sc.children.contains(c));
-    part.body_components = part.body_components.iter().filter(|(_, c)| sc.subtree.contains(c)).map(|(b, c)| (b.clone(), to_root(*c))).collect();
+    part.links.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
+    part.body_components = part.body_components.iter().filter(|(_, c)| goes(c)).map(|(b, c)| (b.clone(), to_root(*c))).collect();
     let moved = part.body_components.clone();
     part.body_offsets.retain(|b, _| moved.contains_key(b));
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
@@ -588,12 +655,12 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     // A later body can reuse the name and have its own look. Discard that override before
     // giving the removed body the look it inherited from the component being extracted.
     keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
-    part.appearances.components.retain(|c, _| sc.children.contains(c));
-    part.canvases.retain(|c| sc.subtree.contains(&c.component));
+    part.appearances.components.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
+    part.canvases.retain(|c| goes(&c.component));
     for c in &mut part.canvases {
         c.component = to_root(c.component);
     }
-    part.browser_groups.retain(|g| sc.subtree.contains(&g.component));
+    part.browser_groups.retain(|g| goes(&g.component));
     for g in &mut part.browser_groups {
         g.component = to_root(g.component);
     }
@@ -602,7 +669,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         .iter()
         .filter_map(|(key, items)| {
             let (c, folder) = key.split_once('/')?;
-            let c = c.parse::<u64>().ok().filter(|c| sc.subtree.contains(c))?;
+            let c = c.parse::<u64>().ok().filter(|c| goes(c))?;
             Some((format!("{}/{folder}", to_root(c)), items.clone()))
         })
         .collect();
@@ -679,6 +746,26 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
             return Err(bad(cmd, format!("body {b} comes out differently on its own: something outside {name} changes it")));
         }
     }
+    let names = |ids: Vec<&u64>| {
+        ids.iter()
+            .map(|c| source.components.iter().find(|x| x.id == **c).map_or_else(|| c.to_string(), |x| x.name.clone()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (only, also): (Vec<&u64>, Vec<&u64>) =
+        sc.along.iter().partition(|c| !source.occurrences.iter().any(|o| o.component == **c && !sc.inner.contains(&o.id)));
+    if !also.is_empty() {
+        notices.push(format!("linked parts placed inside {name} and elsewhere go into {stem} as links of their own and stay here: {}", names(also)));
+    }
+    if !only.is_empty() {
+        notices.push(format!("linked parts now placed only in {stem}, with no placements left here: {}", names(only)));
+    }
+    if !sc.stay.is_empty() {
+        notices.push(format!(
+            "linked parts defined in {name} and placed outside it stay in this design, moved up out of it: {}",
+            names(sc.stay.iter().collect())
+        ));
+    }
     Ok((part, notices, at))
 }
 
@@ -694,6 +781,11 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     let (children, inner) = (&sc.children, &sc.inner);
     keep_component_looks(d, &sc.owners, &children.iter().copied().collect());
     d.components.retain(|c| !children.contains(&c.id));
+    // A linked part defined inside and placed outside too stays, where the component is
+    let up = d.components.iter().find(|c| c.id == comp).map_or(0, |c| c.parent);
+    for c in d.components.iter_mut().filter(|c| sc.stay.contains(&c.id)) {
+        c.parent = up;
+    }
     d.remove_configuration_components(children);
     d.occurrences.retain(|o| !inner.contains(&o.id));
     d.body_components.retain(|_, c| !sc.subtree.contains(c));
@@ -927,6 +1019,18 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
         solids.extend((1..=pieces).map(|n| if n == 1 { b.name.clone() } else { format!("{} ({n})", b.name) }));
     }
     let state = s.model.state();
+    // The bodies of linked parts that went along are here too, under the names the new design
+    // gives them: the link's take the next free ones
+    if !sc.along_bodies.is_empty() {
+        let mut taken: BTreeSet<String> = state.bodies.iter().filter(|b| !sc.bodies.contains(&b.name)).map(|b| b.name.clone()).collect();
+        for n in &mut solids {
+            if taken.contains(n.as_str()) {
+                let base = solidcraft_doc::disambiguated_body_name_base(n).unwrap_or(n).to_string();
+                *n = (2..).map(|i| format!("{base} ({i})")).find(|c| !taken.contains(c)).unwrap_or(base);
+            }
+            taken.insert(n.clone());
+        }
+    }
     let before = Before::take(s)?;
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, &sc);
@@ -2392,6 +2496,119 @@ mod tests {
         let err = s.execute("component.replace_with_link", &json!({"component": "Bare", "with": linked})).unwrap_err().to_string();
         assert!(err.contains("not the same"), "{err}");
         assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The links of `s` by component name: the file each resolves to, and whether it is there.
+    fn link_files(s: &mut Session) -> BTreeMap<String, (String, bool)> {
+        let listed = run(s, "component.links", json!({}));
+        listed["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["name"].as_str().unwrap_or_default().to_string(), (l["file"].as_str().unwrap_or_default().to_string(), l["found"] == true)))
+            .collect()
+    }
+
+    /// A part file that other assemblies use too: Block, extracted to block.sc, is placed at the
+    /// root and inside Holder. Holder goes to a file of its own with Block placed in it as a link
+    /// of its own to the same block.sc, and this design keeps Block for its placement at the root.
+    /// With history of its own, Block can't be in two designs at once, and Holder is refused.
+    #[test]
+    fn a_linked_part_placed_inside_and_elsewhere_goes_along_as_a_link_of_its_own() {
+        let dir = folder("shared-link");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BlockBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let holder = run(&mut s, "component.create", json!({"name": "Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 2, "body_name": "Base"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "Block", "translate": [30, 0, 0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.reparent", json!({"occurrence": copy, "parent": holder}));
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let block = s.doc.components.iter().find(|c| c.name == "Block").map(|c| c.id).unwrap();
+
+        // Linked to a file of its own, Block goes along
+        run(&mut s, "component.extract", json!({"component": "Block", "path": dir.join("block.sc")}));
+        let world = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component": "Holder", "path": dir.join("holder.sc")}));
+        assert!(out["notices"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("stay here: Block")), "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert_eq!(shapes(&s), world, "the design looks as it did");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == block).count(), 1, "Block keeps its placement at the root");
+        assert!(s.doc.links.contains_key(&block) && s.doc.links.contains_key(&holder));
+        let state = s.model.state();
+        let holder_link = s.doc.links[&holder].feature;
+        let mut names: Vec<&str> = state.bodies.iter().filter(|b| b.feature == holder_link).map(|b| b.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Base", "BlockBody (2)"], "the link's copy of Block takes the next free name");
+        assert!(state.body("BlockBody").is_some_and(|b| s.doc.model_body_component(b) == block));
+        let here = link_files(&mut s);
+        assert!(here["Block"].1 && here["Holder"].1, "{here:?}");
+
+        // holder.sc places its own link to the same block.sc
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("holder.sc")}));
+        assert!(part.model.results.iter().all(|r| r.error.is_none()));
+        let inner = part.doc.components.iter().find(|c| c.name == "Block").map(|c| c.id).unwrap();
+        assert!(part.doc.links.contains_key(&inner));
+        assert_eq!(part.doc.occurrences.iter().filter(|o| o.component == inner).count(), 1);
+        assert_eq!(part.world_state().unwrap().bodies.len(), 2);
+        let there = link_files(&mut part);
+        assert_eq!(there["Block"], here["Block"], "both designs link the one block.sc");
+
+        // Block with history of its own can't be in two designs at once
+        let mut asm = Session::default();
+        run(&mut asm, "doc.open", json!({"path": dir.join("asm.sc")}));
+        let before = serde_json::to_value(&*asm.doc).unwrap();
+        let err = asm.execute("component.extract", &json!({"component": "Holder", "path": dir.join("holder2.sc")})).unwrap_err().to_string();
+        assert!(err.contains("Block is placed inside Holder and elsewhere") && err.contains("extract Block to a file of its own first"), "{err}");
+        assert_eq!(serde_json::to_value(&*asm.doc).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A linked part defined inside the component and placed outside it too stays in this design,
+    /// moved up out of it, and goes along as a link of its own for its placement inside. With
+    /// history of its own, it can't, and Holder is refused.
+    #[test]
+    fn a_linked_part_defined_inside_and_placed_outside_too_stays_and_goes_along() {
+        let dir = folder("shared-link-inside");
+        let mut s = Session::default();
+        let holder = run(&mut s, "component.create", json!({"name": "Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 2, "body_name": "Base"}));
+        run(&mut s, "component.create", json!({"name": "Block", "parent": holder}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BlockBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "Block", "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.reparent", json!({"occurrence": copy, "parent": 0}));
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let block = s.doc.components.iter().find(|c| c.name == "Block").map(|c| c.id).unwrap();
+
+        run(&mut s, "component.extract", json!({"component": "Block", "path": dir.join("block.sc")}));
+        let world = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component": "Holder", "path": dir.join("holder.sc")}));
+        assert!(out["notices"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("moved up out of it: Block")), "{out}");
+        assert_eq!(shapes(&s), world);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let parent = s.doc.components.iter().find(|c| c.id == block).map(|c| c.parent);
+        assert_eq!(parent, Some(0), "Block stays here, at the root");
+        assert!(s.doc.links.contains_key(&block));
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == block).map(|o| o.id).collect::<Vec<_>>(), [copy]);
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("holder.sc")}));
+        assert!(part.model.results.iter().all(|r| r.error.is_none()));
+        let inner = part.doc.components.iter().find(|c| c.name == "Block").unwrap();
+        assert_eq!(inner.parent, 0);
+        assert!(part.doc.links.contains_key(&inner.id));
+        assert_eq!(link_files(&mut part)["Block"], link_files(&mut s)["Block"]);
+
+        let mut asm = Session::default();
+        run(&mut asm, "doc.open", json!({"path": dir.join("asm.sc")}));
+        let err = asm.execute("component.extract", &json!({"component": "Holder", "path": dir.join("holder2.sc")})).unwrap_err().to_string();
+        assert!(err.contains("is placed outside Holder too: extract Block to a file of its own first"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
