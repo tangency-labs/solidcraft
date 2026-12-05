@@ -17,7 +17,7 @@ mod core;
 mod film;
 mod hdr_environment;
 #[doc(hidden)]
-pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit};
+pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass};
 #[doc(hidden)]
 pub use tile_capture::{CompletedTileCapture, TileCaptureAudit};
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
@@ -998,6 +998,9 @@ struct OpticalVolume {
     curved_opaque_occurrence: Option<u32>,
     mesh: bool,
     straight_shadow: bool,
+    // Keep the saved shadow intent, but do not switch on the legacy
+    // unbent visibility approximation for the area-light path estimator.
+    physical_area_shadow: bool,
     finite_slab: bool,
     authored_large: bool,
     extended_placement: bool,
@@ -1141,6 +1144,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         curved_opaque_occurrence: None,
         mesh,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
+        physical_area_shadow: false,
         finite_slab,
         authored_large,
         extended_placement,
@@ -1557,7 +1561,7 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
 }
 
 fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4], origin: Vec3) -> Result<Vec<u8>> {
-    if glass.iter().any(|g| g.straight_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
+    if glass.iter().any(|g| g.straight_shadow && !g.physical_area_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
     }
     for g in glass {
@@ -1605,7 +1609,7 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
     }
     let mut shadow_slots=[0u32;2];
     for (slot,g) in glass.iter().enumerate() {
-        if g.straight_shadow {shadow_slots[slot/32] |= 1u32 << (slot%32);}
+        if g.straight_shadow && !g.physical_area_shadow {shadow_slots[slot/32] |= 1u32 << (slot%32);}
     }
     for v in [
         glass.len() as u32,

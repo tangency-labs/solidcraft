@@ -124,17 +124,17 @@ fn body(name: &str, faces: Vec<[Vec3; 3]>, finish: OpaqueSurface, glass: bool) -
 }
 fn main() -> R<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if !matches!(args.len(), 1 | 3) {
+    if !matches!(args.len(), 1 | 3 | 4) {
         return Err(
-            "usage: penumbra_tiled_curved_contact OUT_DIR [GLASS_PACKET SUPPORT_PACKET]".into(),
+            "usage: penumbra_tiled_curved_contact OUT_DIR [GLASS_PACKET SUPPORT_PACKET [SAVED_SETUP_RECTANGLES_ONLY]]".into(),
         );
     }
     let out = Path::new(&args[0]);
     fs::create_dir(out)?;
     let bulk = OpaqueSurface::new(Vec3::new(0.52, 0.53, 0.55), 1., 0.53, 1.5)?;
-    let g = body(
+    let mut g = body(
         "Qualified glass",
-        if args.len() == 3 {
+        if args.len() >= 3 {
             read_triangles(Path::new(&args[1]))?
         } else {
             rounded_shell()
@@ -144,7 +144,7 @@ fn main() -> R<()> {
     )?;
     let m = body(
         "Qualified support",
-        if args.len() == 3 {
+        if args.len() >= 3 {
             read_triangles(Path::new(&args[2]))?
         } else {
             box_faces()
@@ -176,9 +176,37 @@ fn main() -> R<()> {
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(4);
+    let mut light_rig = json!({"environment":[0.8,0.85,0.96]});
+    let mut original_delta = None;
+    if let Some(path) = args.get(3) {
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        let source = saved
+            .pointer("/setup/job/options/lighting")
+            .ok_or("saved shot has no lighting")?;
+        let rectangles = source["area_lights"]
+            .as_array()
+            .ok_or("saved shot has no rectangular lamps")?;
+        let delta = source["punctual_lights"]
+            .as_array()
+            .ok_or("saved shot has no delta inventory")?;
+        if rectangles.is_empty() || delta.is_empty() {
+            return Err("expected separate rectangular and delta sources in the saved shot".into());
+        }
+        // This is a true subset fixture: all rectangle values are exact
+        // copies, never placed or recolored to make the test pass. Keep the
+        // author's complete settings for a separate, explicit refusal check.
+        light_rig = json!({"area_lights":rectangles,"environment":source["environment"]});
+        original_delta = Some((source.clone(), delta.len()));
+        let t = g.transmission.ok_or("fixture lost its glass")?;
+        g.transmission = Some(t.with_shadow_transmission(true));
+        println!(
+            "SAVED_RECTANGULAR_SUBSET rectangles={} unchanged",
+            rectangles.len()
+        );
+    }
     let opt: JobOptions = serde_json::from_value(json!({
          "samples":samples,"seed":1371,"max_depth":12,"linear_exr":true,
-         "lighting":{"environment":[0.8,0.85,0.96]}
+         "lighting":light_rig
     }))?;
     let scene = |reversed| ProductScene {
         bounds,
@@ -207,16 +235,35 @@ fn main() -> R<()> {
         .err()
         .ok_or("ambiguous conductor admitted")?;
     assert!(problem.message.contains("ambiguous"), "{problem}");
-    let mut shadow_scene = scene(false);
-    let transmission = shadow_scene.meshes[0]
-        .transmission
-        .ok_or("fixture lost its glass")?;
-    shadow_scene.meshes[0].transmission = Some(transmission.with_shadow_transmission(true));
-    let problem = test
-        .prepare_submission(shadow_scene, r.clone(), opt, None, CancelToken::default())
-        .err()
-        .ok_or("unsupported transparent shadows were silently altered")?;
-    assert!(problem.message.contains("straight-shadow"), "{problem}");
+    if let Some((lighting, count)) = original_delta {
+        let mut complete = serde_json::to_value(opt)?;
+        complete["lighting"] = lighting;
+        let problem = test
+            .prepare_submission(
+                scene(false),
+                r.clone(),
+                serde_json::from_value(complete)?,
+                None,
+                CancelToken::default(),
+            )
+            .err()
+            .ok_or("unqualified saved delta lights were admitted")?;
+        assert!(
+            problem.message.contains(&format!("{count} point/spot")),
+            "{problem}"
+        );
+    } else {
+        let mut shadow_scene = scene(false);
+        let transmission = shadow_scene.meshes[0]
+            .transmission
+            .ok_or("fixture lost its glass")?;
+        shadow_scene.meshes[0].transmission = Some(transmission.with_shadow_transmission(true));
+        let problem = test
+            .prepare_submission(shadow_scene, r.clone(), opt, None, CancelToken::default())
+            .err()
+            .ok_or("unsupported transparent shadows were silently altered")?;
+        assert!(problem.message.contains("straight-shadow"), "{problem}");
+    }
     let different = wavefront::tiled_final_host_with_curved_contact(CurvedContactPair {
         conductor: probe_model,
         ..pair

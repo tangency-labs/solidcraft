@@ -293,3 +293,48 @@ transparent shadows instead of disabling those flags. Arbitrary
 curved contacts, texture/aging integration in this lane, and
 physical visibility with the authored finite lights remain outside
 this qualification. The full Opus V shot has not been rendered.
+
+## Authored finite rectangle subset and delta-light reference
+
+The experimental tiled host can now honor the saved mesh-glass shadow
+intent with a rectangle-only finite rig. It selects a physically bent
+BSDF continuation, not the directional compatibility approximation:
+a straight receiver-to-light visibility sample stops on glass, while
+a separately sampled reflected/refracted path can reach the same
+rectangle only through its actual boundaries. Legacy/default behavior
+is unchanged; point/spot emitters with the saved transmissive intent
+still refuse rather than silently produce opaque shadows. This slice
+does not qualify HDRI + authored transparent shadows.
+
+The native rectangle receiver test isolates the refracted contribution
+using an absorptive closed mesh between the rectangle and the receiver.
+With all straight connections blocked, subtracting a black receiver
+control leaves positive linear RGB with wavelength-dependent
+extinction. Both adapters match numerically (maximum aggregate-channel
+difference below 3e-8), double emitted radiance doubles the result,
+and the zero-light result is exactly black. Selecting the physical path
+with the saved flag gives the same linear master as the corresponding
+explicit path-only control.
+
+On the retained real toroid/cradle geometry, a private 480×300/16-SPP
+Radeon fixture renders with the four original Opus rectangles copied
+without moving, recoloring or scaling them. It keeps the captured
+glass shadow intent; it is not the whole scene or original camera.
+The original rig and archive are unchanged. Reintroducing the saved
+five point and two spot lights is refused before tracing.
+
+The separate CPU delta-light reference solves stationary optical
+length for a supplied, ordered pair of glass facets, differentiates
+the solution for the source area/receiver solid-angle conversion, and
+applies polarized Fresnel, RGB Beer extinction and the authored spot
+cone. It passes a closed-form parallel slab, index-matched inverse
+square, wedge reciprocity, finite-difference Jacobian and invalid
+geometry tests. Independent forward/reverse paths using the retained
+toroid and its support agree for all five original point sources to
+within 4e-12 mm in both BVH orders; the finite on-axis receiver probes
+are qualification geometry, not authored receivers. The two spot
+cones miss the toroid's enclosing sphere on a direct path; that does
+not exclude illumination elsewhere or indirect transport. The renderer
+still needs candidate enumeration, complete visibility, sampling
+weights, and a native implementation before the full original shot
+can be qualified.

@@ -548,6 +548,7 @@ fn probe(
         curved_opaque_occurrence: None,
         mesh: true,
         straight_shadow: false,
+        physical_area_shadow: false,
         finite_slab: false,
         authored_large: false,
         extended_placement: true,

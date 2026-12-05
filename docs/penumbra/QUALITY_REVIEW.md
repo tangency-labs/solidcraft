@@ -6,6 +6,14 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Finite glass lighting: saved rectangles run; delta integration pending
+
+The actual toroid/support fragment renders through the four unchanged
+Opus V rectangles. [The qualification](TOROID_CRADLE_NATIVE_TRACE.md#authored-finite-rectangle-subset-and-delta-light-reference)
+preserves glass shadow intent and includes a receiver-energy control
+and a separate point/spot solver reference. The full saved rig is
+not admitted while delta-source transport is unimplemented.
+
 ## Registered tiled host renders the retained toroid/cradle contact
 
 The [opt-in native path](TOROID_CRADLE_NATIVE_TRACE.md#registered-tiled-curved-contact)

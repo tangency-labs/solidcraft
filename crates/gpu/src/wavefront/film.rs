@@ -33,7 +33,7 @@ impl CurvedContactPair {
         }
         let finish = body.surface.ok_or_else(|| scene_error("Penumbra curved contact support needs an authored bulk finish"))?;
         self.conductor.accepts_bulk_finish(finish)?;
-        if glass.iter().any(|g| g.straight_shadow || g.finite_slab) {
+        if glass.iter().any(|g| (g.straight_shadow && !g.physical_area_shadow) || g.finite_slab) {
             return Err(scene_error("Penumbra curved contact does not accept a slab or straight-shadow glass approximation"));
         }
         let shell = glass.iter_mut().find(|g| g.body == owner && g.mesh)
@@ -72,6 +72,28 @@ impl CurvedContactPair {
     }
 }
 
+
+#[derive(Default)]
+enum TiledOptics {
+    #[default]
+    Existing,
+    RectangularPaths { contact: Option<CurvedContactPair> },
+}
+impl TiledOptics {
+    fn contact(&self) -> Option<&CurvedContactPair> {
+        match self {
+            Self::Existing => None,
+            Self::RectangularPaths { contact } => contact.as_ref(),
+        }
+    }
+
+    fn prepare_lighting(&self, glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3) -> Result<()> {
+        match self {
+            Self::Existing => Ok(()),
+            Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb),
+        }
+    }
+}
 
 const DEFAULT_TILE: [u32; 2] = [256, 128];
 
@@ -306,7 +328,7 @@ fn prepare_trace_inputs(
     origin: Vec3,
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
-    curved_contact: Option<&CurvedContactPair>,
+    optics: &TiledOptics,
 ) -> Result<FilmTraceInputs> {
     let limits = executor.admit_at_with_geometry(scene, tile_request, options, origin, geometry_budget)?;
     if raw_only {
@@ -327,6 +349,8 @@ fn prepare_trace_inputs(
         &executor.gpu,
     )?;
     let mut glass = optical_volumes_at(scene, tile_request, options, executor.workload, origin)?;
+    optics.prepare_lighting(&mut glass, &studio, rgb)?;
+    let curved_contact = optics.contact();
     let geometry = lower_scene_profile_finish(
         scene,
         origin,
@@ -389,7 +413,7 @@ fn prepare_run(
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let inputs = prepare_trace_inputs(
         executor, scene, request, tile_request, options, plan, raw_only, cancel,
-        origin, geometry_budget, layered_metallic, None,
+        origin, geometry_budget, layered_metallic, &TiledOptics::Existing,
     )?;
     run_from_inputs(executor, scene.meshes.len(), request, options, plan, cancel, origin, inputs, None)
 }
@@ -490,12 +514,12 @@ pub fn tiled_final_host_with_layered_metallic() -> Result<ImageHost> {
 #[doc(hidden)]
 pub fn tiled_final_host_with_dispatch_audit() -> Result<(ImageHost, TileCaptureAudit)> {
     let audit = TileCaptureAudit::default();
-    let host = configured_tiled_host(None, GeometryBudget::Fixed, false, Some(audit.clone()), None)?;
+    let host = configured_tiled_host(None, GeometryBudget::Fixed, false, Some(audit.clone()), TiledOptics::Existing)?;
     Ok((host, audit))
 }
 
 fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget, layered_metallic: bool) -> Result<ImageHost> {
-    configured_tiled_host(origin, geometry_budget, layered_metallic, None, None)
+    configured_tiled_host(origin, geometry_budget, layered_metallic, None, TiledOptics::Existing)
 }
 
 /// Opt-in registered producer for the narrow curved mesh / certified box
@@ -503,11 +527,39 @@ fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget, 
 /// checked by the ordinary tiled gates.
 #[doc(hidden)]
 pub fn tiled_final_host_with_curved_contact(contact: CurvedContactPair) -> Result<ImageHost> {
-    configured_tiled_host(None, GeometryBudget::Fixed, false, None, Some(contact))
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::RectangularPaths { contact: Some(contact) })
+}
+
+/// Opt-in finite rectangle transport for authored mesh-glass shadow intent.
+/// No straight-ray attenuation masquerades as a refracted connection.
+#[doc(hidden)]
+pub fn tiled_final_host_with_rectangular_glass() -> Result<ImageHost> {
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::RectangularPaths { contact: None })
+}
+
+fn select_rectangular_transport(glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3) -> Result<()> {
+    if !glass.iter().any(|g| g.straight_shadow) || studio.lights.is_empty() {
+        return Ok(());
+    }
+    let punctual = studio.lights.iter().filter(|l| matches!(l, Light::Punctual {..})).count();
+    if punctual != 0 || sun_rgb.iter().any(|&v| v > 0.0) {
+        return Err(scene_error(format!(
+            "Penumbra physical glass lighting cannot connect delta emitters through dielectric boundaries ({punctual} point/spot, {} directional); finite rectangles use transported paths",
+            u32::from(sun_rgb.iter().any(|&v| v > 0.0)),
+        )));
+    }
+    // Ordinary opaque NEE sees a glass boundary as blocked; those sampled
+    // straight segments receive no refracted energy. The independent BSDF
+    // continuation sees the rectangle after traversing the actual refractive
+    // boundaries, without duplicate direct-light contribution.
+    for g in glass.iter_mut().filter(|g| g.straight_shadow) {
+        g.physical_area_shadow = true;
+    }
+    Ok(())
 }
 
 fn configured_tiled_host(origin: Option<Vec3>, geometry_budget: GeometryBudget, layered_metallic: bool,
-    capture_audit: Option<TileCaptureAudit>, curved_contact: Option<CurvedContactPair>) -> Result<ImageHost> {
+    capture_audit: Option<TileCaptureAudit>, optics: TiledOptics) -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
     let base = Executor {
         gpu,
@@ -516,7 +568,7 @@ fn configured_tiled_host(origin: Option<Vec3>, geometry_budget: GeometryBudget, 
         brush: Vec::new(),
         layout: None,
     };
-    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget, layered_metallic, capture_audit, curved_contact }))
+    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget, layered_metallic, capture_audit, optics }))
 }
 struct TiledExecutor {
     base: Executor,
@@ -524,7 +576,7 @@ struct TiledExecutor {
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
     capture_audit: Option<TileCaptureAudit>,
-    curved_contact: Option<CurvedContactPair>,
+    optics: TiledOptics,
 }
 impl TiledExecutor {
     fn trace_origin(&self, request: &ImageRequest) -> Vec3 {
@@ -594,7 +646,7 @@ impl ImageExecutor for TiledExecutor {
         {
             return Err(invalid("Penumbra layered-metallic qualification is opaque-only and does not combine textures, aging or metal compensation"));
         }
-        if self.curved_contact.is_some() && (request.textures.is_some() || options.aging.active()
+        if self.optics.contact().is_some() && (request.textures.is_some() || options.aging.active()
             || options.metal_energy_compensation) {
             return Err(invalid("Penumbra curved contact qualification requires an unmapped homogeneous bulk finish"));
         }
@@ -655,7 +707,7 @@ impl ImageExecutor for TiledExecutor {
             self.trace_origin(request),
             self.geometry_budget,
             self.layered_metallic,
-            self.curved_contact.as_ref(),
+            &self.optics,
         )?;
         cancel.check()?;
         Ok(Some(Box::new(inputs)))
@@ -712,7 +764,7 @@ impl TiledExecutor {
             Some(inputs) => inputs,
             None => prepare_trace_inputs(
                 &self.base, &scene, &request, &tile, local_options, plan, false, &cancel,
-                origin, self.geometry_budget, self.layered_metallic, self.curved_contact.as_ref(),
+                origin, self.geometry_budget, self.layered_metallic, &self.optics,
             )?,
         };
         let mesh_count = scene.meshes.len();
