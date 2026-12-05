@@ -512,10 +512,10 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                     && !sc.inside.contains(&consumer.id)
                 {
                     removed.insert((f.id, b.name.as_str()), consumer.id);
+                    removed_owners.insert(b.name.clone(), source.model_body_component(b));
                     // Settings keyed by name belong to the present body if the name has been reused.
                     if !sc.owners.contains_key(&b.name) {
                         property_bodies.insert(b.name.clone());
-                        removed_owners.insert(b.name.clone(), source.model_body_component(b));
                     }
                 }
             }
@@ -581,11 +581,13 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let moved = part.body_components.clone();
     part.body_offsets.retain(|b, _| moved.contains_key(b));
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
-    keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
+    // A later body can reuse the name and have its own look. Discard that override before
+    // giving the removed body the look it inherited from the component being extracted.
+    keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
     part.appearances.components.retain(|c, _| sc.children.contains(c));
     part.canvases.retain(|c| sc.subtree.contains(&c.component));
     for c in &mut part.canvases {
@@ -647,8 +649,18 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
             if b.body.is_mesh() {
                 return Err(bad(cmd, format!("mesh body {} can't be linked", b.name)));
             }
-            // The outside feature must see the link's body when the parent history replays.
-            at = at.min(index);
+            // An outside feature may read this body and keep it before a later feature removes it.
+            let first_reader = source.feature_index(b.feature).and_then(|start| {
+                source
+                    .features
+                    .get(start + 1..index)?
+                    .iter()
+                    .position(|f| {
+                        !sc.inside.contains(&f.id) && positions.get(&f.id).is_some_and(|(_, r)| !r.skipped) && f.kind.input_bodies().contains(&b.name)
+                    })
+                    .map(|offset| start + 1 + offset)
+            });
+            at = at.min(first_reader.unwrap_or(index));
             used_up += 1;
         }
     }
@@ -2166,16 +2178,45 @@ mod tests {
         let mut s = holder_with_a_spare();
         run(&mut s, "solid.box", json!({"corner":[40,0,0],"length":2,"width":2,"height":2,"operation":"new","body_name":"Spare"}));
         run(&mut s, "material.assign", json!({"bodies":["Spare"],"material":"Steel"}));
+        run(&mut s, "appearance.assign", json!({"components":["Holder"],"color":"#123456"}));
+        run(&mut s, "appearance.assign", json!({"bodies":["Spare"],"color":"#fedcba"}));
         let before = shapes(&s);
         let out = run(&mut s, "component.extract", json!({"component":"Holder","path":file}));
         assert_eq!(out["warnings"], json!([]));
         assert_eq!(shapes(&s), before);
         assert_eq!(volumes(&s).get("Spare"), Some(&8_000));
         assert_eq!(s.doc.body_material("Spare"), "Steel");
+        assert_eq!(s.doc.appearances.bodies["Spare"].color, [254, 220, 186]);
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path":file}));
         assert_eq!(volumes(&part).get("Spare"), Some(&125_000));
         assert_eq!(part.doc.body_material("Spare"), solidcraft_doc::DEFAULT_MATERIAL);
+        assert_eq!(part.doc.appearances.bodies["Spare"].color, [18, 52, 86]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extract_places_the_link_before_a_cut_that_keeps_the_tool_for_a_later_remove() {
+        let dir = folder("read-before-remove");
+        let file = dir.join("holder.sc");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name":"Holder"}));
+        run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"body_name":"Spare"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":"Block"}));
+        run(&mut s, "solid.combine", json!({"target":"Block","tools":["Spare"],"operation":"cut","keep_tools":true}));
+        run(&mut s, "solid.remove", json!({"bodies":["Spare"]}));
+        run(&mut s, "component.activate", json!({"component":"Holder"}));
+        run(&mut s, "solid.box", json!({"corner":[30,0,0],"length":2,"width":2,"height":2,"operation":"new","body_name":"Kept"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        let before = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component":"Holder","path":file}));
+        assert_eq!(out["warnings"], json!([]));
+        assert_eq!(shapes(&s), before);
+        assert_eq!(volumes(&s).get("Block"), Some(&875_000));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        assert_eq!(volumes(&part).get("Spare"), Some(&125_000));
         let _ = std::fs::remove_dir_all(dir);
     }
 
