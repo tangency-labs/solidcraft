@@ -806,6 +806,10 @@ mod smlib {
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
             ),
             (
+                typed(Why::VoidsTouch { face: Some(7), at: [0.0, 0.0, 23.0] }),
+                "the kernel refuses the offset: the wall is exactly half the radius of the dome of face 7: its inset ball, kept as a void of its own above that wall, would touch the main cavity at one point (0.0000, 0.0000, 23.0000)",
+            ),
+            (
                 typed(Why::SeamIncidence { face: Some(2), ends: 1, rims: 1 }),
                 "the kernel refuses the offset: the offset of face 2 loses its surface's seam, which meets the face's boundary at 1 end on 1 rim",
             ),
