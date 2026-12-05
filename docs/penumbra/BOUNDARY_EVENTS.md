@@ -395,3 +395,33 @@ The native cut reduced one checked interference to zero while retaining
 the full opaque carrier and keeping the source mesh document unchanged.
 This verifies an initial curved-case CAD partition but not matching
 renderer tessellation, material transfers, or a full design derivative.
+
+### Portable bounded anchor construction
+
+`filtered::make_anchor` computes a continuation enclosure from the
+retained incident origin, direction and triangle, without moving along
+its normal or accepting an externally chosen point. The strict incident
+test supplies travel and orientation. Outward-rounded f64 intervals
+independently enclose local coordinates via barycentric reconstruction
+and the incoming ray; the intersection of those enclosures constrains
+each component. The binary32 high/low output carries a conservative
+per-axis radius, including the packing residual. Exact edge, zero or
+ambiguous events return no fast constructor result rather than guessing
+a previous surface. It still needs immutable topology/provenance checks
+and access to exact refinement.
+
+`rustc --edition=2024 -O anchor_f64_cli.rs && python3 run_anchor_f64.py`
+from the reference directory cross-checks the constructor against exact
+rational incident hits. Across 7,579 axes, oblique, grazing and degenerate
+trials it produced 2,024 certified anchors and 5,555 non-admissions, with
+zero enclosure/orientation contradictions. 1,885 certified records had
+a nonzero low word. The maximum tested local radius was 3.91e-10 scene
+units. The non-admission rate in this sample is not a render rate: it
+includes misses, parallel rays, and deliberate edge cases. This is a
+portable precision-lane producer, not a GPU hot-path constructor.
+
+Both actual incident tapes from the live control also passed this producer
+without supplying a saved intersection point. Loading its generated words
+into the private native control selected the same opaque and dielectric
+events again. This test passes words through the current live path but
+does not yet use the residual to drive live ambiguity handling.

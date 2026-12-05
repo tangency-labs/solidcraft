@@ -102,3 +102,48 @@ pub fn order(a:Bounds,b:Bounds)->Order {
         }
     }
 }
+
+/// A triangle-local origin constructor from retained incident data, no point
+/// projection or epsilon. Geometry/primitive identity remains caller-owned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub base: [f32;3],
+    pub high: [f32;3],
+    pub low: [f32;3],
+    pub radius: [f32;3],
+    pub entry: bool,
+}
+pub fn make_anchor(hi:[f32;3], lo:[f32;3], direction:[f32;3], tri:[[f32;3];3])->Option<Anchor> {
+    let Candidate::Hit{travel,entry}=intersect(hi,lo,direction,tri) else {return None;};
+    let cv=|v:[f32;3]|v.map(|s|Bounds::exact(f64::from(s)));
+    let [a,b,c]=tri.map(cv); let d=cv(direction);
+    let rel=add(sub(cv(hi),a),cv(lo));
+    let e=sub(b,a); let f=sub(c,a);
+    let p=cross(d,f); let q=cross(rel,e);
+    let orient=|x:Bounds|if entry{x}else{x.neg()};
+    let det=orient(dot(e,p));
+    let u=orient(dot(rel,p)).over_positive(det)?;
+    let v=orient(dot(d,q)).over_positive(det)?;
+    let mut out=Anchor{base:tri[0],high:[0.;3],low:[0.;3],radius:[0.;3],entry};
+    for k in 0..3 {
+        // Both independently enclose the same exact local component.
+        let bary=e[k].mul(u).add(f[k].mul(v));
+        let path=rel[k].add(d[k].mul(travel));
+        let lower=bary.low.max(path.low);
+        let upper=bary.high.min(path.high);
+        if !lower.is_finite() || !upper.is_finite() || lower>upper {return None;}
+        let middle=lower+(upper-lower)*0.5;
+        let h=middle as f32;
+        let l=(middle-f64::from(h)) as f32;
+        if !h.is_finite() || !l.is_finite() {return None;}
+        // Account for f64 rounding of the split center as well as coordinate
+        // evaluation so the radius stays valid for very small residual words.
+        let center=Bounds::exact(f64::from(h)).add(Bounds::exact(f64::from(l)));
+        let radius=(center.high-lower).max(upper-center.low).max(0.).next_up();
+        let err0=radius as f32;
+        let err=if f64::from(err0)<radius {err0.next_up()}else{err0};
+        if !err.is_finite() {return None;}
+        out.high[k]=h;out.low[k]=l;out.radius[k]=err;
+    }
+    Some(out)
+}
