@@ -1446,32 +1446,57 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
     read(last, 1.0)
 }
 
-/// How many pieces [`facing_out`] samples a path in to find its plane and its middle.
-const PATH_SAMPLES: u32 = 16;
+/// How many even steps [`path_directions`] first reads a path in.
+const PATH_STEPS: u32 = 16;
+/// At most this many steps in all, however many are halved.
+const PATH_STEPS_MAX: usize = 256;
 
-/// The normal of a plane that lies along the path `run` at `p`, where it runs along `tangent`:
-/// square to the tangent and in the path's own plane (the plane its points span, by Newell's
-/// sum over points spread along it), pointing away from the path's middle. On the rim of an
-/// upright wall, the wall's normal there. A path that spans no plane, measured against its own
-/// size, is straight and is refused.
-fn facing_out(run: &PathRun, p: Vec3, tangent: Vec3) -> Result<Vec3> {
-    let mut points = Vec::with_capacity(PATH_SAMPLES as usize + 1);
-    for k in 0..=PATH_SAMPLES {
-        points.push(path_at(run, f64::from(k) / f64::from(PATH_SAMPLES))?.0);
+/// The path's direction at steps along it: [`PATH_STEPS`] even steps, each step that turns by a
+/// right angle or more halved (up to [`PATH_STEPS_MAX`] steps in all), so that no step's turn
+/// reads the wrong way round.
+fn path_directions(run: &PathRun) -> Result<Vec<Vec3>> {
+    let at = |t: f64| -> Result<(f64, Vec3)> {
+        let (_, d) = path_at(run, t)?;
+        Ok((t, d.normalized().ok_or_else(|| bad("the path has no direction at one point"))?))
+    };
+    let mut steps = (0..=PATH_STEPS).map(|k| at(f64::from(k) / f64::from(PATH_STEPS))).collect::<Result<Vec<_>>>()?;
+    let mut k = 0;
+    while let (Some(&(t0, a)), Some(&(t1, b))) = (steps.get(k), steps.get(k + 1)) {
+        // A corner between sketch curves stays sharp however small the step: stop halving there.
+        if a.dot(b) <= 0.0 && t1 - t0 > 1e-6 && steps.len() < PATH_STEPS_MAX {
+            steps.insert(k + 1, at(0.5 * (t0 + t1))?);
+        } else {
+            k += 1;
+        }
     }
-    let middle = kernel::datum::centroid(&points)?;
-    let reach = points.iter().map(|q| q.dist(middle)).fold(0.0, f64::max);
-    let mut spanned = Vec3::ZERO;
-    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
-        spanned = spanned + (*a - middle).cross(*b - middle);
-    }
-    let straight = || bad("a straight path spans no plane for the plane to lie in: pick a curved edge or sketch curve, or a chain of edges");
+    Ok(steps.into_iter().map(|(_, d)| d).collect())
+}
+
+/// The normal of a plane that lies along the path `run` where it runs along `tangent`: square to
+/// the tangent and to the path's own plane, facing out of the way the path turns. The path's
+/// plane is square to its turns, each step's turn counted the same way round, so a path that
+/// bends both ways (an S) has one too. The path turns anticlockwise in all about the normal it
+/// keeps, so on a loop the plane faces out of the loop on every stretch, a hollow one too: on
+/// the rim of an upright wall it touches the wall, facing away from it. An open path that turns
+/// as much each way faces out of its first bend. A straight path has no plane and is refused.
+fn facing_out(run: &PathRun, tangent: Vec3) -> Result<Vec3> {
+    let directions = path_directions(run)?;
+    let turns: Vec<(Vec3, f64)> = directions.iter().zip(directions.iter().skip(1)).map(|(a, b)| (a.cross(*b), a.dot(*b))).collect();
+    let widest = turns.iter().fold(Vec3::ZERO, |w, (c, _)| if c.len() > w.len() { *c } else { w });
+    let spanned = turns.iter().fold(Vec3::ZERO, |sum, (c, _)| if c.dot(widest) < 0.0 { sum - *c } else { sum + *c });
     let size = spanned.len();
-    if !(size.is_finite() && reach.is_finite() && size > 1e-9 * reach * reach && reach > 0.0) {
-        return Err(straight());
+    if !(size.is_finite() && size > 1e-9) {
+        return Err(bad("a straight path spans no plane for the plane to lie in: pick a curved edge or sketch curve, or a chain of edges"));
     }
-    let out = tangent.cross(spanned * (1.0 / size)).normalized().ok_or_else(straight)?;
-    Ok(if out.dot(p - middle) < 0.0 { out * -1.0 } else { out })
+    let normal = spanned * (1.0 / size);
+    let angles: Vec<f64> = turns.iter().map(|(c, cos)| c.dot(normal).atan2(*cos)).collect();
+    let total: f64 = angles.iter().sum();
+    let sense = if total.abs() > 1e-9 { total } else { angles.iter().copied().find(|a| a.abs() > 1e-9).unwrap_or(1.0) };
+    let normal = if sense < 0.0 { normal * -1.0 } else { normal };
+    tangent
+        .cross(normal)
+        .normalized()
+        .ok_or_else(|| bad("the path runs square to its own plane here, so no plane lies along it here: pick another position, or Across"))
 }
 
 /// What a tangent plane touches: a surface of one of the analytic kinds, or a face of any other
@@ -1792,17 +1817,12 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (_, d) = line(ctx, l)?;
             Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
         }
-        PlaneRef::AlongPath { path, t, chain, lie_along: true } => {
+        PlaneRef::AlongPath { path, t, chain, lie_along } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             let run = resolve_path(ctx, path, *chain)?;
-            let (p, tan) = path_at(&run, t)?;
-            let out = facing_out(&run, p, tan)?;
-            Plane::from_normal(p, out).ok_or_else(degenerate)
-        }
-        PlaneRef::AlongPath { path, t, chain, .. } => {
-            let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
-            let (p, tan) = along(ctx, path, t, *chain)?;
-            Plane::from_normal(p, tan).ok_or_else(degenerate)
+            let (p, tangent) = path_at(&run, t)?;
+            let normal = if *lie_along { facing_out(&run, tangent)? } else { tangent };
+            Plane::from_normal(p, normal).ok_or_else(degenerate)
         }
         PlaneRef::ThroughPoint { base, point: at } => {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;

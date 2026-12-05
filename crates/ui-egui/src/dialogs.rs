@@ -1576,9 +1576,10 @@ impl Dialog {
                 let chain = along.then_some(false);
                 Dialog::new(Kind::Construct { command, title, keys, t, chain }, inputs)
             }
-            "construct.plane.along_path" => {
-                Dialog::new(Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false }, vec![SelInput::new("Path", CURVES | EDGES, false)])
-            }
+            "construct.plane.along_path" => Dialog::new(
+                Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
+                vec![SelInput::new("Path", CURVES | EDGES, false)],
+            ),
             "solid.split_body" => Dialog::new(
                 Kind::Split { sheet: 0 },
                 vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | AXES | CURVES, false)],

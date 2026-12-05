@@ -842,9 +842,55 @@ fn plane_along_a_chain_lies_against_the_back_wall_halfway_round() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
-    run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [20, 0, 20]}, "t": 0.5, "chain": true, "orientation": "along", "name": "Back"}));
+    run(
+        &mut s,
+        "construct.plane.along_path",
+        json!({"path": {"edge": [20, 0, 20]}, "t": 0.5, "chain": true, "orientation": "along", "name": "Back"}),
+    );
     let p = plane(&s, "Back");
     assert!(parallel(p.normal(), Vec3::Y) && p.normal().y > 0.0 && on_plane(&p, Vec3::new(20.0, 30.0, 0.0)), "{p:?}");
+}
+
+#[test]
+fn plane_along_an_s_curve_lies_in_its_plane() {
+    // An S (a cubic Bézier, point-symmetric about (15, 0)) bends one way and then the other as
+    // much, but it still lies in one plane: a plane along it there stands square to that plane.
+    // At its middle it runs along (2, -1, 0), so the plane faces along ±(1, 2, 0) (#26900).
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let curve = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "S", "curve": curve}, "t": 0.5, "orientation": "along", "name": "Mid"}));
+    let p = plane(&s, "Mid");
+    assert!(near(p.origin, Vec3::new(15.0, 0.0, 0.0)) && parallel(p.normal(), Vec3::new(1.0, 2.0, 0.0)), "{p:?}");
+}
+
+#[test]
+fn plane_along_a_loop_faces_out_on_a_hollow_stretch_too() {
+    // A U, 60 × 40 with a notch 20 wide and 25 deep, all its upright edges rounded (radius 4), so
+    // its top rim is one closed chain. On the notch's floor the rim runs closer to the U's middle
+    // than its ends do, and the plane along it there still faces out of the U, into the notch
+    // (+Y), not into the part (#26900). The chain starts on the picked edge (the floor, 20 - 2 × 4
+    // long), so the floor's middle is at 6 of the rim's 186 + 16π.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40], [40, 40], [40, 15], [20, 15], [20, 40], [0, 40], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "U", "profiles": [0], "distance": 20, "body_name": "U"}));
+    let upright = [[0, 0, 10], [60, 0, 10], [60, 40, 10], [40, 40, 10], [40, 15, 10], [20, 15, 10], [20, 40, 10], [0, 40, 10]];
+    run(&mut s, "solid.fillet", json!({"edges": upright, "radius": 4}));
+    let t = 6.0 / (186.0 + 16.0 * std::f64::consts::PI);
+    run(
+        &mut s,
+        "construct.plane.along_path",
+        json!({"path": {"edge": [30, 15, 20]}, "t": t, "chain": true, "orientation": "along", "name": "Floor"}),
+    );
+    let p = plane(&s, "Floor");
+    assert!(near(p.origin, Vec3::new(30.0, 15.0, 20.0)), "{p:?}");
+    assert!(parallel(p.normal(), Vec3::Y) && p.normal().y > 0.0, "{p:?}");
 }
 
 #[test]
