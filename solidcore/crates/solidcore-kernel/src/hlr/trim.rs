@@ -42,9 +42,8 @@ pub(crate) struct Trim {
     chords: Vec<(Vec3, Vec3)>,
     /// The straight edges and circular arcs, kept as themselves ([`Exact`]).
     exact: Vec<Exact>,
-    /// The arcs of `exact` in pieces, as the grid holds them after `chords`: each its arc's index
-    /// in `exact` and its angle range (from, turn).
-    pieces: Vec<(usize, f64, f64)>,
+    /// The arcs of `exact` in pieces, as the grid holds them after `chords`.
+    pieces: Vec<Piece>,
     /// Largest distance between a boundary curve and the chords its samples make, an edge kept as
     /// itself's too: the margin near the boundary is as wide as the samples make it.
     pub chord_error: f64,
@@ -75,6 +74,20 @@ struct Exact {
     /// What its distance is measured on.
     shape: Shape,
 }
+
+/// A stretch of a circular [`Exact`] edge, as the boundary's grid holds it: the edge's index, and
+/// the directions (cosine and sine of the angle) its stretch starts and ends at, at most an eighth
+/// of a [`C3::breaks`] piece apart, so the test of which side of them a point lies takes no
+/// trigonometry.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    edge: usize,
+    start: [f64; 2],
+    end: [f64; 2],
+}
+
+/// The stretches a [`C3::breaks`] piece of a circle is cut into for the grid ([`Piece`]).
+const PIECE_SPLIT: usize = 8;
 
 /// What an [`Exact`] edge is, for measuring distances to it.
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +205,30 @@ impl Exact {
         }
     }
 
+    /// How far `p` is from its stretch from direction `start` to direction `end` (cosine and sine
+    /// of their angles, less than half a turn apart); for a segment, from the whole of it.
+    fn dist_piece(&self, p: Vec3, start: [f64; 2], end: [f64; 2]) -> f64 {
+        let Shape::Arc { o, x, y, r, .. } = self.shape else {
+            return p.dist_to_segment(self.ends.0, self.ends.1);
+        };
+        let d = p - o;
+        let (u, v) = (x.dot(d), y.dot(d));
+        let h = x.cross(y).dot(d);
+        let radial = det::hypot(u, v);
+        // On the axis, every point of the circle is as far.
+        if radial <= 1e-300 {
+            return det::hypot(h, r);
+        }
+        // Between the two directions: past the start turning towards `y`, and not past the end.
+        let [c0, s0] = start;
+        let [c1, s1] = end;
+        if c0 * v - s0 * u >= 0. && u * s1 - v * c1 >= 0. {
+            return det::hypot(h, radial - r);
+        }
+        let at = |[cos, sin]: [f64; 2]| o + x * (r * cos) + y * (r * sin);
+        at(start).dist(p).min(at(end).dist(p))
+    }
+
     /// How far `p` is from it.
     fn dist(&self, p: Vec3) -> f64 {
         match self.shape {
@@ -200,28 +237,43 @@ impl Exact {
         }
     }
 
-    /// Its stretches between `breaks` that a grid holds: each an angle range and a box holding it.
-    /// A segment is none: it is checked on its own.
-    fn pieces(&self) -> Vec<(f64, f64, Vec3, Vec3)> {
+    /// Its stretches the boundary's grid holds, each [`PIECE_SPLIT`] to a [`C3::breaks`] piece, as
+    /// a [`Piece`] of edge `edge` and a box holding it. A segment is none: it is checked on its own.
+    fn pieces(&self, edge: usize) -> Vec<(Piece, Vec3, Vec3)> {
         let Shape::Arc { o, x, y, r, .. } = self.shape else {
             return Vec::new();
         };
-        let at = |a: f64| {
-            let (sin, cos) = det::sin_cos(a);
-            o + x * (r * cos) + y * (r * sin)
-        };
-        self.breaks
-            .windows(2)
-            .filter_map(|w| {
-                let (a0, a1) = (*w.first()?, *w.get(1)?);
-                let (p, q) = (at(a0), at(a1));
-                // The arc lies within its sagitta of its chord, so the chord's box grown by it
-                // holds the arc.
-                let sag = r * (1. - det::cos(0.5 * (a1 - a0))) * (1. + 1e-9) + 1e-12 * r;
-                let grow = Vec3::new(sag, sag, sag);
-                Some((a0, a1 - a0, p.min(q) - grow, p.max(q) + grow))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for w in self.breaks.windows(2) {
+            let (Some(a0), Some(a1)) = (w.first().copied(), w.get(1).copied()) else {
+                continue;
+            };
+            let step = (a1 - a0) / PIECE_SPLIT as f64;
+            // The arc lies within its sagitta of its chord, so the chord's box grown by it holds it.
+            let sag = r * (1. - det::cos(0.5 * step)) * (1. + 1e-9) + 1e-12 * r;
+            let grow = Vec3::new(sag, sag, sag);
+            for k in 0..PIECE_SPLIT {
+                let from = a0 + step * k as f64;
+                let to = if k + 1 == PIECE_SPLIT {
+                    a1
+                } else {
+                    from + step
+                };
+                let (s0, c0) = det::sin_cos(from);
+                let (s1, c1) = det::sin_cos(to);
+                let (p, q) = (
+                    o + x * (r * c0) + y * (r * s0),
+                    o + x * (r * c1) + y * (r * s1),
+                );
+                let piece = Piece {
+                    edge,
+                    start: [c0, s0],
+                    end: [c1, s1],
+                };
+                out.push((piece, p.min(q) - grow, p.max(q) + grow));
+            }
+        }
+        out
     }
 }
 
@@ -684,8 +736,8 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
     let mut pieces = Vec::new();
     let mut boxes: Vec<(Vec3, Vec3)> = chords.iter().map(|(a, b)| (a.min(*b), a.max(*b))).collect();
     for (i, e) in exact.iter().enumerate() {
-        for (from, turn, low, high) in e.pieces() {
-            pieces.push((i, from, turn));
+        for (piece, low, high) in e.pieces(i) {
+            pieces.push(piece);
             boxes.push((low, high));
         }
     }
@@ -753,7 +805,7 @@ impl Trim {
                 .iter()
                 .map(|e| e.breaks.capacity() * size_of::<f64>() + e.curve.heap_bytes())
                 .sum::<usize>()
-            + self.pieces.capacity() * size_of::<(usize, f64, f64)>()
+            + self.pieces.capacity() * size_of::<Piece>()
             + index
             + grid
     }
@@ -870,8 +922,12 @@ impl Trim {
                 None => i
                     .checked_sub(self.chords.len())
                     .and_then(|k| self.pieces.get(k))
-                    .and_then(|(e, from, turn)| {
-                        Some(self.exact.get(*e)?.dist_along(p, *from, *turn))
+                    .and_then(|piece| {
+                        Some(
+                            self.exact
+                                .get(piece.edge)?
+                                .dist_piece(p, piece.start, piece.end),
+                        )
                     })
                     .is_some_and(|d| d <= tol),
             }
