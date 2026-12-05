@@ -18,8 +18,8 @@ pub const INVALID_INPUT: i32 = solidcore::error::SM_ERR_INVALID_INPUT;
 pub enum Error {
     /// The kernel's own status (1001 `SM_ERR`, 1007 `SM_ERR_INVALID_INPUT`, …).
     ///
-    /// Read it through [`Error::is_generic_kernel_failure`]. The variant goes when no reader of
-    /// the number is left (RFC 0024 §7.4).
+    /// Read it through [`Error::is_generic_kernel_failure`] or, where a reader needs more, a
+    /// typed cause. The variant goes when no reader of the number is left (RFC 0024 §7.4).
     #[deprecated(
         note = "read `is_generic_kernel_failure()` or a typed cause; the status number goes (RFC 0024 §7.4)"
     )]
@@ -1750,14 +1750,17 @@ pub fn is_no_answer(e: &SolidError) -> bool {
 ///   surface routine's; a sweep, curve or offset routine's that replaced one): its status;
 /// - a failure of the Boolean engine (a `boolean::` stage) that is a status answer
 ///   ([`SolidError::is_status_answer`]): its status. A stage that failed because a call is not
-///   ported is not one.
+///   ported, or because it was cancelled, is not one.
 ///
-/// A blend failure gives `None`: the caller types it with [`crate::blend::failure`]. This
-/// function goes when the status variant goes (RFC 0024 §7.4).
+/// A blend failure that [`crate::blend::failure`] types gives `None`, because the caller takes
+/// that first. This function goes when the status variant goes (RFC 0024 §7.4).
 #[must_use]
 pub fn passed_status(e: &SolidError) -> Option<i32> {
     use solidcore::error::nurbs::NurbsFailure;
     use solidcore::error::SM_ERR;
+    if crate::blend::failure(e).is_some() {
+        return None;
+    }
     if let SolidError::Upstream { code, .. } = e {
         return Some(*code);
     }
@@ -1767,12 +1770,15 @@ pub fn passed_status(e: &SolidError) -> Option<i32> {
         || e.mass_failure().is_some()
         || e.heal_failure().is_some()
         || e.geom_failure().is_some()
-        || e.sweep_failure().is_some_and(|w| w.replaces_upstream_status())
+        || e.sweep_failure()
+            .is_some_and(|w| w.replaces_upstream_status())
         || e.query_failure().is_some()
         || e.topology_failure().is_some()
-        || e.curve_failure().is_some_and(|c| c.replaces_upstream_status())
+        || e.curve_failure()
+            .is_some_and(|c| c.replaces_upstream_status())
         || e.surface_failure().is_some()
-        || e.offset_failure().is_some_and(|o| o.replaces_upstream_status());
+        || e.offset_failure()
+            .is_some_and(|o| o.replaces_upstream_status());
     if stands_for_status {
         return Some(e.sm_status().unwrap_or(SM_ERR));
     }
@@ -2146,6 +2152,8 @@ mod no_answer_tests {
         assert_eq!(passed_status(&boolean(Some(inner))), Some(1001));
         let unported = SolidError::unported("test::callee", "test.unit");
         assert_eq!(passed_status(&boolean(Some(unported))), None);
+        let cancelled = SolidError::cancelled("test::callee");
+        assert_eq!(passed_status(&boolean(Some(cancelled))), None);
         let intersect = |f| Failure::new("intersect::point_class", f).into_error();
         let failed = IntersectFailure::Failed("no point");
         assert_eq!(passed_status(&intersect(failed)), Some(1001));
@@ -2161,12 +2169,61 @@ mod no_answer_tests {
         assert_eq!(passed_status(&primitive(helix)), Some(1021));
         let mass = Failure::new("mass::integrator", Reason::Mass(MassFailure::StepControl));
         assert_eq!(passed_status(&mass.into_error()), Some(1001));
-        let heal = Failure::new("heal::stitch::p1", Reason::Heal(HealFailure::NotYetHealable));
+        let heal = Failure::new(
+            "heal::stitch::p1",
+            Reason::Heal(HealFailure::NotYetHealable),
+        );
         assert_eq!(passed_status(&heal.into_error()), Some(1040));
         let geom = |f| Failure::new("geom::matrix", Reason::Geom(f)).into_error();
         assert_eq!(passed_status(&geom(GeomFailure::CoincidentPoints)), Some(0));
         let small = GeomFailure::ToleranceTooSmall { tolerance: 0.0 };
         assert_eq!(passed_status(&geom(small)), Some(1007));
+        // one failure of each other family the consumer's tests pin (crates/smlib/src/core/blend.rs)
+        use solidcore::error::nurbs::BSplineFailure;
+        let op = "nurbs::b_spline_surface::p2::BSplineSurface::split_at";
+        let b_spline = Failure::new(op, NurbsFailure::BSpline(BSplineFailure::ZeroAxis));
+        assert_eq!(passed_status(&b_spline.into_error()), Some(1007));
+        let sweep = |w| Failure::new("sweep::topology_sweep", w).into_error();
+        assert_eq!(passed_status(&sweep(SweepFailure::NullTarget)), Some(1006));
+        let curve =
+            |c| Failure::new("curve::curve::p2::Curve::create_by_split_curve", c).into_error();
+        let missing = CurveFailure::Missing("the curve's cache");
+        assert_eq!(passed_status(&curve(missing)), Some(1006));
+        let query = QueryFailure::InvalidValue("a vector of zero length has no direction");
+        let query = Failure::new("query::edge", query).into_error();
+        assert_eq!(passed_status(&query), Some(1007));
+        let topology = TopologyFailure::Inconsistent("two outer loops");
+        let topology = Failure::new("topology::edge", topology).into_error();
+        assert_eq!(passed_status(&topology), Some(1005));
+        let surface = SurfaceFailure::OutsideDomain("the point is outside the sweep");
+        let surface =
+            Failure::new("surface::surface::p2::Surface::step_inversion", surface).into_error();
+        assert_eq!(passed_status(&surface), Some(1020));
+        let offset = |o| Failure::new("offset::offset_executive::crossing_loops", o).into_error();
+        assert_eq!(
+            passed_status(&offset(OffsetFailure::Inconsistent("x"))),
+            Some(1005)
+        );
+        // the refusals of those families that replaced no status
+        let cap = SweepFailure::RailPastStationCap {
+            asked: 1e-6,
+            reached: 1e-3,
+            wires: 64,
+        };
+        assert_eq!(passed_status(&sweep(cap)), None);
+        let floor = CurveFailure::LengthBelowFloor {
+            asked: 1e-12,
+            floor: 1e-10,
+            pieces: 8,
+        };
+        assert_eq!(passed_status(&curve(floor)), None);
+        let folds = OffsetFailure::Folds {
+            face: FaceId::from_index(1),
+            distance: 2.0,
+            largest: 1.0,
+            at: None,
+        };
+        assert_eq!(passed_status(&offset(folds)), None);
         // what the consumer types itself: a stage of another family that only failed, input the
         // kernel refuses, a refusal of what is not supported or ported, a blend failure, a stop
         let offset = Failure::new(
