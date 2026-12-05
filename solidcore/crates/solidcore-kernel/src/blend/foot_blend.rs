@@ -3422,9 +3422,10 @@ struct RimEdge<'a> {
 /// form's rounding, a few nanometres on a plane's wide net), that distance is at most
 /// `2 FOOT_ROOT_GAP + tol`, and the point lies on the face's side. So a foot taken here is
 /// proved within `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely
-/// on ([`FootStation::feet`]); a support with no NURBS form, a foot
-/// not proved and a foot further past the edge are no toe, as before. Inside the domain the
-/// feet stay solved to rounding: this reads only the edge.
+/// on ([`FootStation::feet`]); a support with no NURBS form, a support whose form is only a
+/// net near it ([`form_is_the_surface`]), a foot not proved and a foot further past the edge
+/// are no toe, as before. Inside the domain the feet stay solved to rounding: this reads only
+/// the edge.
 ///
 /// # Errors
 ///
@@ -3465,6 +3466,9 @@ fn rim_foot(
     let Some(support) = support else {
         return Ok(None);
     };
+    if !form_is_the_surface(k, surface)? {
+        return Ok(None);
+    }
     let Some(x0) = support.place(k, p, None)? else {
         return Ok(None);
     };
@@ -3504,6 +3508,23 @@ fn rim_foot(
         && off <= 2.0 * gap + edge.tol + spread
         && off <= 2.0 * FOOT_ROOT_GAP + edge.tol;
     Ok(near.then_some((p, uv)))
+}
+
+/// Whether `surface`'s NURBS form ([`ProofSupport::of`]) is the surface itself, to rounding,
+/// so that a foot proved on the form is a foot on the surface. A procedural blend's form and
+/// a ball patch's are their nets, only near their definitions (a procedural blend's within
+/// its bound): near a tangency a foot on the net can lie farther from the definition's foot
+/// than that bound, so [`rim_foot`] proves no foot on them.
+///
+/// # Errors
+///
+/// Those of reading the surface's kind.
+fn form_is_the_surface(k: &Kernel, surface: &Surface) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    Ok(!matches!(
+        surface.kind_with_nurb(k)?,
+        SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+    ))
 }
 
 /// How far from the root [`FootBlend::of_faces`] steps along a side to read whether the face
@@ -5762,6 +5783,32 @@ mod tests {
         assert!(
             take(2.0 * FOOT_ROOT_GAP, gap, support.as_ref()).is_none(),
             "the root off the support"
+        );
+    }
+
+    /// A foot at a face's edge is proved only on a NURBS form that is the face: a procedural
+    /// blend has a form, but it is its net, only near its definition, so no foot is proved on
+    /// it there; a plane's form is the plane.
+    #[test]
+    fn a_foot_at_the_edge_is_proved_only_on_a_form_that_is_the_face() {
+        use super::{form_is_the_surface, ProofSupport};
+        use crate::geom::vector3d::{Point3, Vec3};
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        let (k, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let blend = Surface::from(pb);
+        assert!(
+            ProofSupport::of(&k, &blend).unwrap().is_some(),
+            "a procedural blend has a form: its net"
+        );
+        assert!(
+            !form_is_the_surface(&k, &blend).unwrap(),
+            "its net is not it"
+        );
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0)));
+        assert!(
+            form_is_the_surface(&k, &plane).unwrap(),
+            "a plane's form is the plane"
         );
     }
 
