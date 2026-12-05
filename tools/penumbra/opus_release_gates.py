@@ -8,7 +8,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import re
+import stat
 
 import opus_v_vehicle
 
@@ -26,6 +29,13 @@ BASE = {
 }
 OUTPUT = {"width": 3840, "height": 2160, "samples": 256, "depth": 16, "tone_map": "aces_fitted"}
 GROUPS = {"optical", "materials", "mechanical", "vehicle", "backdrop"}
+
+DEFAULT_EVIDENCE = Path(__file__).with_name("evidence").resolve()
+SOURCE_AUTHORITY_NAME = "opus-full-original-audit.json"
+SOURCE_AUTHORITY_PIN = "9afc569e239b7b7eb25362c186e8e2b58499338a6ce443fbe6ee3158e5d0bc28"
+CAPTURE_LIMIT = 16 << 20
+AUTHORITY_LIMIT = 256 << 10
+SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 
 
 class Refused(ValueError):
@@ -45,11 +55,33 @@ def object_without_duplicate_keys(pairs):
     return out
 
 
-def read(path):
+def read(path, trusted_pin=None, *, limit=CAPTURE_LIMIT):
+    """Hash and decode one bounded snapshot, never hash then reopen by path."""
+    if trusted_pin is not None:
+        need(type(trusted_pin) is str and SHA256.fullmatch(trusted_pin), "invalid capture pin")
+    need(path.is_file() and not path.is_symlink(), "capture is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as file:
+        meta = os.fstat(file.fileno())
+        need(stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= limit, "capture exceeds its byte budget")
+        raw = file.read(limit + 1)
+    need(len(raw) <= limit and len(raw) == meta.st_size, "capture length changed or exceeds its byte budget")
+    if trusted_pin is not None:
+        need(hashlib.sha256(raw).hexdigest() == trusted_pin, "capture does not match the authorized pin")
+
     def bad(_):
         raise Refused("nonfinite JSON value")
-    return json.loads(path.read_bytes(), object_pairs_hook=object_without_duplicate_keys,
-                      parse_constant=bad)
+
+    def finite_float(value):
+        answer = float(value)
+        need(math.isfinite(answer), "nonfinite JSON value")
+        return answer
+
+    answer = json.loads(raw, object_pairs_hook=object_without_duplicate_keys,
+                        parse_constant=bad, parse_float=finite_float)
+    need(type(answer) is dict, "capture must be a JSON object")
+    return answer
 
 
 def pin(value):
@@ -192,7 +224,25 @@ def vehicle(directory):
             "scope": "generator_and_archived_clearance_only", "render_qualified": False}
 
 
-def main():
+def compare_captures(source_inventory, source_setup, trial_inventory, trial_setup, kind,
+                     evidence=DEFAULT_EVIDENCE, authority_pin=None,
+                     trial_inventory_pin=None, trial_setup_pin=None):
+    """Authorize source pins independently of a caller-selected evidence directory."""
+    if authority_pin is None:
+        need(evidence.resolve() == DEFAULT_EVIDENCE, "custom source authority requires a trusted pin")
+        authority_pin = SOURCE_AUTHORITY_PIN
+    original = read(evidence / SOURCE_AUTHORITY_NAME, authority_pin, limit=AUTHORITY_LIMIT)
+    source_pins = [original[k] for k in ("inventory_sha256", "setup_sha256")]
+    need(all(type(p) is str and SHA256.fullmatch(p) for p in source_pins), "invalid source pin")
+    need((trial_inventory_pin is None) == (trial_setup_pin is None), "candidate pins must be paired")
+    result = compare(read(source_inventory, source_pins[0]), read(source_setup, source_pins[1]),
+                     read(trial_inventory, trial_inventory_pin), read(trial_setup, trial_setup_pin), kind)
+    return result | {"source_capture_pins_verified": True,
+                     "candidate_capture_pins_verified": trial_inventory_pin is not None}
+
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="op", required=True)
     public = modes.add_parser("public")
@@ -201,21 +251,20 @@ def main():
     private.add_argument("kind", choices=("iv","v"))
     for name in ("source_inventory", "source_setup", "trial_inventory", "trial_setup"):
         private.add_argument(name, type=Path)
-    private.add_argument("--evidence", type=Path, default=Path(__file__).with_name("evidence"),
+    private.add_argument("--evidence", type=Path, default=DEFAULT_EVIDENCE,
                          help="directory with the public digest pins for both source captures")
-    p = parser.parse_args()
+    private.add_argument("--authority-pin", help="trusted SHA-256 required for a custom evidence directory")
+    private.add_argument("--trial-inventory-pin", help="optional trusted candidate inventory SHA-256")
+    private.add_argument("--trial-setup-pin", help="optional trusted candidate setup SHA-256")
+    p = parser.parse_args(argv)
     try:
         if p.op == "public":
             result = evidence(p.evidence) | {"perimeter": vehicle(p.evidence)}
         else:
-            original = read(p.evidence / "opus-full-original-audit.json")
-            for path, key in ((p.source_inventory, "inventory_sha256"), (p.source_setup, "setup_sha256")):
-                need(hashlib.sha256(path.read_bytes()).hexdigest() == original[key],
-                     "source capture does not match the authorized archive pins")
-            result = compare(*(read(getattr(p,k)) for k in
-                ("source_inventory","source_setup","trial_inventory","trial_setup")), p.kind)
-            result["source_capture_pins_verified"] = True
-    except (Refused, KeyError, TypeError, ValueError, AssertionError, OSError):
+            result = compare_captures(p.source_inventory, p.source_setup, p.trial_inventory,
+                                      p.trial_setup, p.kind, p.evidence, p.authority_pin,
+                                      p.trial_inventory_pin, p.trial_setup_pin)
+    except (Refused, KeyError, TypeError, ValueError, AssertionError, OSError, RecursionError):
         # Private paths, raw identities, IDs and coordinates are not a summary.
         parser.exit(2, "Opus evidence refused; check the input contract and capture provenance.\n")
     print(json.dumps(result, indent=2, allow_nan=False))

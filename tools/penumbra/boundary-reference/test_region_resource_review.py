@@ -96,6 +96,46 @@ class ResourceTests(unittest.TestCase):
         with self.assertRaisesRegex(review.gate.Refused,"incomplete"):
             review.project_output_ladder(repo,manifest,save(incomplete))
 
+    def test_headroom_is_maximal_and_names_exact_budget_deficits(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = Path(__file__).resolve().parents[3]
+        manifest = root/"capacity.json"
+        case=dict(schema="penumbra-capacity-inventory-v1", scope="authored_opus",
+                  build_sha256="b"*64, scene_sha256="c"*64, bodies=981, triangles=1_204_191,
+                  vertices=3_612_573, faces=0, glass=True, binding_bytes=256*review.MIB,
+                  preparation_extra_bytes=0)
+        def run():
+            raw=json.dumps(case,sort_keys=True).encode()
+            manifest.write_bytes(raw)
+            return review.project_output_ladder(repo,manifest,hashlib.sha256(raw).hexdigest())
+        def host_arithmetic(w,h,s):
+            # Independently derive fixed charges; these candidate sizes use
+            # the full 256 x 128 output-pixel tile and no extras.
+            return (case["triangles"] * 796 + case["vertices"] * 48 + 145*review.MIB
+                    + 256*128*s*s*280 + w*h*28 + w*128*16 + (w+h)*16
+                    + 2*65536 + 2*4096)
+        result=run()
+        for row in result["projection_headroom"]:
+            scale=row["scale"]
+            w,h=row["largest_16_9_output_within_projection"]
+            self.assertEqual(w*9,h*16)
+            self.assertLessEqual(host_arithmetic(w,h,scale),review.TILED_HOST_LIMIT)
+            self.assertGreater(host_arithmetic(w+16,h+9,scale),review.TILED_HOST_LIMIT)
+        self.assertLess(result["projection_headroom"][1]["largest_16_9_output_within_projection"],
+                        result["projection_headroom"][0]["largest_16_9_output_within_projection"])
+        for row in result["rows"]:
+            w,h=row["output"]
+            self.assertEqual(row["modeled_additional_host_bytes"],
+                             max(0,host_arithmetic(w,h,row["scale"])-review.TILED_HOST_LIMIT))
+            self.assertEqual(row["modeled_additional_binding_bytes"],0)
+
+        case["binding_bytes"]=128*review.MIB
+        blocked=run()
+        self.assertTrue(all(x["largest_16_9_output_within_projection"] is None
+                            for x in blocked["projection_headroom"]))
+        self.assertEqual(blocked["rows"][0]["modeled_additional_binding_bytes"],
+                         144*case["triangles"] - 128*review.MIB)
+
     def test_large_or_untrusted_region_manifest_refused_before_hashing_full_file(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         oversized = root/"large-manifest.json"

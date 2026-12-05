@@ -11,12 +11,15 @@ silently treated as zero. A fitting estimate alone grants no execution.
 from dataclasses import dataclass
 import argparse
 import json
+from math import isqrt
 import re
 from pathlib import Path
 
 import qualify_opus_regions as gate
 
 MIB = 1 << 20
+OUTPUT_SIDE_LIMIT = 8192
+OUTPUT_PIXEL_LIMIT = 33_554_432
 TILE_SIDE_LIMIT = 1024
 TILE_PIXEL_LIMIT = 131_072
 TRIANGLE_LIMIT = 1_250_000
@@ -68,7 +71,7 @@ class FilmEnvelope:
         if any(type(n) is not int or not 0 <= n < 2**64 for n in values) or type(self.glass) is not bool:
             raise ValueError("resource inputs require unsigned integer counts and a boolean glass flag")
         w,h,s,t = self.width,self.height,self.scale,self.triangles
-        if not (0<w<=8192 and 0<h<=8192 and w*h<=33554432 and s in (1,2)):
+        if not (0<w<=OUTPUT_SIDE_LIMIT and 0<h<=OUTPUT_SIDE_LIMIT and w*h<=OUTPUT_PIXEL_LIMIT and s in (1,2)):
             raise ValueError("outside supported output envelope")
         if self.tile_width<1 or self.tile_height<1:
             raise ValueError("invalid tile")
@@ -113,8 +116,7 @@ def project_output_ladder(repo, inventory, trusted_pin):
     if not 0 < binding <= 256 * MIB:
         raise gate.Refused("invalid negotiated Tiled Final binding size")
     stride = verify_current_source(repo)
-    rows = []
-    for w,h,s in LADDER:
+    def project(w,h,s):
         envelope = FilmEnvelope(w,h,s,case["triangles"],case["vertices"],case["faces"],case["glass"])
         b = envelope.bytes(stride,case["preparation_extra_bytes"],0)
         reasons = []
@@ -129,11 +131,34 @@ def project_output_ladder(repo, inventory, trusted_pin):
             reasons.append("base_tile_host_ledger")
         if b["projected_host_admission"] > TILED_HOST_LIMIT:
             reasons.append("whole_still_host_ledger")
-        rows.append({"output": [w,h], "scale": s, "sampled_output": [w*s,h*s],
-                     "resource_bytes": b, "projected_refusal_reasons": reasons})
+        return {"output": [w,h], "scale": s, "sampled_output": [w*s,h*s],
+                "resource_bytes": b, "projected_refusal_reasons": reasons,
+                "modeled_additional_host_bytes": max(0, b["required_base_admission"] - TILED_HOST_LIMIT,
+                                                      b["projected_host_admission"] - TILED_HOST_LIMIT),
+                "modeled_additional_binding_bytes": max(0, b["triangle_binding_upper"] - binding,
+                                                         b["node_binding_upper"] - binding)}
+
+    def find_headroom(scale):
+        # Restrict to exact 16:9 integer rasters. All modeled charges are
+        # nondecreasing along this lattice, including clamping tile extents.
+        # Zero is a sentinel; it is not submitted to the film estimator.
+        hi = min(OUTPUT_SIDE_LIMIT // 16, OUTPUT_SIDE_LIMIT // 9,
+                 isqrt(OUTPUT_PIXEL_LIMIT // (16 * 9)))
+        lo = 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if project(16*mid,9*mid,scale)["projected_refusal_reasons"]:
+                hi = mid - 1
+            else:
+                lo = mid
+        return {"scale": scale,
+                "largest_16_9_output_within_projection": [16*lo,9*lo] if lo else None}
+
     return {"scope": case["scope"], "kind": "capacity_projection_with_raw_exr",
             "limits": {"host_bytes": TILED_HOST_LIMIT, "binding_bytes": binding},
-            "rows": rows, "native_execution_authorized": False, "render_qualified": False,
+            "rows": [project(*args) for args in LADDER],
+            "projection_headroom": [find_headroom(scale) for scale in (1,2)],
+            "native_execution_authorized": False, "render_qualified": False,
             "export_permitted": False, "denoise_permitted": False}
 
 
@@ -165,7 +190,9 @@ def verify_current_source(repo:Path):
         "pixels * (240 + core::PATH_EXTRA_BYTES)",
         "(128 << 20) + triangles * 144 + (16 << 20)",
         "triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes")
-    pin("crates/render/src/job/linear_exr.rs","Ok(w * h * 16 + h * 16 + 4096)")
+    pin("crates/render/src/job/linear_exr.rs","Ok(w * h * 16 + h * 16 + 4096)",
+        "w > 8192 || h > 8192 || w * h > super::MAX_OUTPUT_PIXELS")
+    pin("crates/render/src/job/quality.rs","MAX_OUTPUT_PIXELS: u64 = 33_554_432;")
     core=pin("crates/gpu/src/wavefront/core.rs","PATH_BYTES - 144",
              "TRIANGLE_BYTES: u64 = 144;","NODE_BYTES: u64 = 32;", ".min(256 << 20);")
     if core.count("PATH_BYTES: u64 = 11 * 16;")!=1:

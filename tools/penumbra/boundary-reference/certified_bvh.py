@@ -11,7 +11,7 @@ import hashlib
 
 import numpy as np
 
-from boundary import Event, Ray, Triangle, Unresolved, classify, intersection_before
+from boundary import Event, Hit, Ray, Triangle, Unresolved, classify, cross, dot, intersection_before
 from continuation import Continuation
 
 MAX_TRIANGLES = 1_250_000
@@ -34,6 +34,15 @@ class CandidatePacket:
 class FirstEvent:
     candidates: CandidatePacket
     event: Event | None
+
+
+@dataclass(frozen=True)
+class FiniteVisibility:
+    candidates: CandidatePacket
+    # "clear", "opaque-blocked", or "needs-optical-transport"
+    state: str
+    event: Event | None
+    blocker: tuple[Hit, ...] = ()
 
 
 def intersects_box(ray, low, high, end):
@@ -151,6 +160,26 @@ class CertifiedBvh:
         return Triangle(index,int(raw_owner),"dielectric" if ior>0 else "opaque",
             tuple(tuple(map(float,record[k:k+3])) for k in (0,4,8)))
 
+    def _boundary_candidates(self, ray, continuation, end, max_nodes, max_candidates):
+        if continuation is not None and (not isinstance(continuation,Continuation) or
+                continuation.revision!=self.revision or continuation.ray!=ray):
+            raise Unresolved("stale or different continuation")
+        previous=continuation.previous if continuation else None
+        if continuation is not None and (
+                not isinstance(previous,Event) or not previous.hits or previous.point!=ray.origin
+                or type(continuation.medium) is not int
+                or continuation.medium not in (previous.medium_before,previous.medium_if_transmitted)):
+            raise Unresolved("invalid exact source event or medium")
+        packet=self.enumerate(ray,end=end,max_nodes=max_nodes,max_candidates=max_candidates)
+        by_slot={i:self._triangle(i) for i in packet.triangles}
+        if previous is not None and any(by_slot.get(h.triangle.primitive)!=h.triangle for h in previous.hits):
+            raise Unresolved("enumeration lost the owned exact source")
+        limit=None if end is None else Q(end)
+        hits=[intersection_before(ray,t,limit) for t in by_slot.values()]
+        if previous is None and any(h is not None and not h.t for h in hits):
+            raise Unresolved("initial ray touches an unowned boundary")
+        return packet, hits, previous
+
     def first_event(self,ray,*,continuation=None,end=None,max_nodes=20000,max_candidates=8192):
         """Resolve the complete enumerated packet, with no nominal hit supplied.
 
@@ -159,19 +188,49 @@ class CertifiedBvh:
         Bonded co-hits require a separate material/geometry authority and
         therefore refuse in this minimal path.
         """
-        if continuation is not None and (not isinstance(continuation,Continuation) or
-                continuation.revision!=self.revision or continuation.ray!=ray):
-            raise Unresolved("stale or different continuation")
-        packet=self.enumerate(ray,end=end,max_nodes=max_nodes,max_candidates=max_candidates)
-        by_slot={i:self._triangle(i) for i in packet.triangles}
-        previous=continuation.previous if continuation else None
-        if previous is not None and any(by_slot.get(h.triangle.primitive)!=h.triangle for h in previous.hits):
-            raise Unresolved("enumeration lost the owned exact source")
-        limit=None if end is None else Q(end)
-        hits=[intersection_before(ray,t,limit) for t in by_slot.values()]
-        if previous is None and any(h is not None and not h.t for h in hits):
-            raise Unresolved("initial ray touches an unowned boundary")
+        packet,hits,previous=self._boundary_candidates(ray,continuation,end,max_nodes,max_candidates)
         event=classify(ray,hits,occupied=continuation.medium if continuation else 0,previous=previous)
         if event is None and continuation is not None and continuation.medium:
             raise Unresolved("path has no boundary while still occupying a medium")
         return FirstEvent(packet,event)
+
+
+    def finite_visibility(self, ray, *, end, continuation=None, max_nodes=20000,
+                          max_candidates=8192):
+        """Geometric visibility up to an exclusive finite source/receiver.
+
+        An unambiguous front-facing opaque contact can block light inside a
+        dielectric without claiming any opaque-in-medium surface BSDF. A
+        dielectric crossing does not mean clear: it requires another
+        certified segment along the transported ray. A segment that ends in
+        a medium also needs optical context; this does not certify a light
+        embedded in a dielectric, coincident owners, bonded interfaces, or
+        complete bent connections.
+        """
+        if end is None:
+            raise Unresolved("finite visibility requires an exclusive endpoint")
+        packet,hits,previous=self._boundary_candidates(ray,continuation,end,max_nodes,max_candidates)
+        medium=continuation.medium if continuation else 0
+        if medium:
+            # Do not silently drop a positive source hit. _boundary_candidates
+            # has checked membership/revision; only proven group zeroes are
+            # removed, just as in the material event classifier.
+            used={h.triangle for h in previous.hits}
+            survivors=tuple(h for h in hits if h is not None and not (h.t==0 and h.triangle in used))
+            if any(h.t==0 for h in survivors):
+                raise Unresolved("continuation touches an unconsumed interface")
+            if survivors:
+                t=min(h.t for h in survivors)
+                nearest=tuple(h for h in survivors if h.t==t)
+                first=nearest[0]
+                if all(h.entry and h.triangle.material=="opaque"
+                       and h.triangle.owner==first.triangle.owner
+                       and not any(cross(h.normal,first.normal)) and dot(h.normal,first.normal)>0
+                       for h in nearest):
+                    return FiniteVisibility(packet,"opaque-blocked",None,nearest)
+        event=classify(ray,hits,occupied=medium,previous=previous)
+        if event is None:
+            return FiniteVisibility(packet,"needs-optical-transport" if medium else "clear",None)
+        if event.kind=="opaque-reflection":
+            return FiniteVisibility(packet,"opaque-blocked",event,event.hits)
+        return FiniteVisibility(packet,"needs-optical-transport",event)

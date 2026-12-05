@@ -1,9 +1,13 @@
+import contextlib
 import copy
+import hashlib
+import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from opus_release_gates import BASE, Refused, compare, evidence, read, vehicle
+from opus_release_gates import (BASE, SOURCE_AUTHORITY_NAME, Refused, compare, evidence, main, read, vehicle)
 
 PUBLIC = Path(__file__).with_name("evidence")
 
@@ -84,6 +88,70 @@ class ArchiveGates(unittest.TestCase):
                 p.write_text(value)
                 with self.assertRaises(Refused):
                     read(p)
+
+    def test_cli_source_and_optional_candidate_snapshots_are_independently_pinned(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        priv = root / "operator-authority"
+        priv.mkdir()
+        def install(path, value):
+            raw = json.dumps(value, sort_keys=True).encode()
+            path.write_bytes(raw)
+            return hashlib.sha256(raw).hexdigest()
+        source_inventory = root / "source-inventory.json"
+        source_setup = root / "source-setup.json"
+        trial_inventory = root / "candidate-I-private.json"
+        trial_setup = root / "candidate-S-private.json"
+        i0, s0 = install(source_inventory, self.x), install(source_setup, self.s)
+        i1, s1 = install(trial_inventory, self.y), install(trial_setup, self.t)
+        auth = priv / SOURCE_AUTHORITY_NAME
+        authority = install(auth, {"inventory_sha256": i0, "setup_sha256": s0})
+        args = ["compare", "iv", *map(str,(source_inventory,source_setup,trial_inventory,trial_setup)),
+                "--evidence", str(priv)]
+        def refused(extra):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                main(args+extra)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("evidence refused", err.getvalue())
+            self.assertNotIn(str(root), err.getvalue())
+            self.assertNotIn("candidate-I-private", err.getvalue())
+        def accepted(extra):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(args+extra)
+            return json.loads(out.getvalue())
+
+        refused([])  # caller-provided authority is no longer self-validating
+        trusted = ["--authority-pin",authority]
+        candidate = ["--trial-inventory-pin",i1,"--trial-setup-pin",s1]
+        self.assertFalse(accepted(trusted)["candidate_capture_pins_verified"])
+        result = accepted(trusted+candidate)
+        self.assertTrue(result["source_capture_pins_verified"])
+        self.assertTrue(result["candidate_capture_pins_verified"])
+        self.assertFalse(result["render_qualified"])
+        refused(trusted+candidate[:2])  # either both or neither
+        trial_inventory.write_bytes(trial_inventory.read_bytes()+b" ")
+        refused(trusted+candidate)  # same JSON value, different capture
+        source_inventory.write_bytes(source_inventory.read_bytes()+b" ")
+        forged_i = hashlib.sha256(source_inventory.read_bytes()).hexdigest()
+        install(auth, {"inventory_sha256": forged_i, "setup_sha256": s0})
+        refused(trusted)  # recomputing private source pins cannot replace authority
+
+    def test_capture_is_bounded_and_regular_and_decoded_values_stay_finite(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        p = root/"capture.json"
+        p.write_text('{"x":1e309}')
+        with self.assertRaisesRegex(Refused, "nonfinite"):
+            read(p)
+        with p.open("wb") as file:
+            file.truncate(128<<20)
+        with self.assertRaisesRegex(Refused, "byte budget"):
+            read(p)
+        p.write_text("{}")
+        link = root/"alias.json"
+        link.symlink_to(p)
+        with self.assertRaisesRegex(Refused, "regular file"):
+            read(link)
 
     def test_real_sanitized_evidence_and_live_generation(self):
         result = evidence(PUBLIC)

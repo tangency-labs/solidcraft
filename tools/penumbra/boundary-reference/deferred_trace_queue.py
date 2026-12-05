@@ -4,7 +4,7 @@ Workers are local/trusted. An immutable captured scene stays leased until the
 worker releases its claim, including after cancellation or tile rollover.
 Results can never enter a different tile, sample, bounce, or scene capture.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction as Q
 import hashlib
 from itertools import islice
@@ -87,12 +87,26 @@ class Claim:
     attempt:int
 
 
+@dataclass(frozen=True, slots=True)
+class _Completion:
+    # Private local-worker witness, not authentication across process or GPU.
+    claim:Claim
+    state:str
+    receipt:FirstEvent|None
+    detail:str|None
+
+
 @dataclass(frozen=True)
 class Result:
     claim:Claim
     state:str
     receipt:FirstEvent|None = None
     detail:str|None = None
+    _exact:_Completion|None = field(default=None,repr=False,compare=False)
+
+
+def _completed(claim,state,receipt=None,detail=None):
+    return Result(claim,state,receipt,detail,_Completion(claim,state,receipt,detail))
 
 
 def resolve(claim, *, max_nodes=20000, max_candidates=8192):
@@ -101,11 +115,11 @@ def resolve(claim, *, max_nodes=20000, max_candidates=8192):
     try:
         hit=r.lease.bvh.first_event(r.ray,continuation=r.source,end=r.end,
                                     max_nodes=max_nodes,max_candidates=max_candidates)
-        return Result(claim,"hit" if hit.event is not None else "miss",hit)
+        return _completed(claim,"hit" if hit.event is not None else "miss",hit)
     except CandidateBudgetExceeded as e:
-        return Result(claim,"retry",detail=str(e))
+        return _completed(claim,"retry",detail=str(e))
     except Unresolved as e:
-        return Result(claim,"refused",detail=str(e))
+        return _completed(claim,"refused",detail=str(e))
 
 
 class DeferredQueue:
@@ -207,6 +221,14 @@ class DeferredQueue:
                     raise Unresolved("inconsistent fallback event or ray")
             elif result.receipt is not None:
                 raise Unresolved("nonterminal/refused work cannot carry an event")
+            # A matching geometry revision does not prove which exclusive
+            # horizon or captured ray produced a receipt. Keep the emitted
+            # immutable result associated with its original live claim.
+            exact=result._exact
+            if (type(exact) is not _Completion or exact.claim is not c
+                    or exact.state!=result.state or exact.receipt is not result.receipt
+                    or exact.detail!=result.detail):
+                raise Unresolved("result is not the exact completion of this claim")
             del self._active[r.address]
             if result.state=="retry":
                 self._ready[r.address]=(r,c.attempt)
