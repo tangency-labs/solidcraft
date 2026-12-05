@@ -1192,13 +1192,12 @@ fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
     let state = model.state();
     let solved = state.sketches.iter().find(|s| s.feature == lug).expect("the projected sketch should rebuild");
     assert_eq!(solved.sketch.offsets.len(), 2);
-    for offset in &solved.sketch.offsets {
+    let near = |actual: Vec2, expected: Vec2| (actual.x - expected.x).abs() < 1e-8 && (actual.y - expected.y).abs() < 1e-8;
+    for (offset, sign) in solved.sketch.offsets.iter().zip([1., -1.]) {
         for (id, radius) in [(&offset.sources[0].0, 9.), (&offset.outputs[0], 10.)] {
             let geom = solved.sketch.curve_link_geom(solved.sketch.curve_index(id).unwrap()).unwrap();
-            assert!(
-                matches!(geom, LinkGeom::Arc { c, a, b } if (a.dist(c) - radius).abs() < 1e-8 && (b.dist(c) - radius).abs() < 1e-8),
-                "{id}: {geom:?}"
-            );
+            let LinkGeom::Arc { c, a, b } = geom else { panic!("{id}: expected an arc, got {geom:?}") };
+            assert!(near(c, Vec2::ZERO) && near(a, Vec2::new(sign * radius, 0.)) && near(b, Vec2::new(-sign * radius, 0.)), "{id}: {geom:?}");
         }
     }
 
