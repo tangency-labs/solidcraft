@@ -1723,7 +1723,7 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),
         Item::sep(),
         act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": [id] })),
-        act("ui.rename", "Rename", "rename").with(json!({ "joint": id })),
+        act("ui.rename", "Rename", "rename").key("F2").with(json!({ "joint": id })),
         Item::sep(),
         // Hiding a joint hides only its glyph: it still constrains and moves the parts.
         act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "joints": joints, "visible": hidden })),
@@ -2476,12 +2476,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // #8131: a point that curves share, or that a coincident constraint holds, alone, detaches
     // here too, not only from the badge that shows beside it while one of its curves is
     // selected. Each click detaches one curve, the last drawn, and moves its end 10 px along it
-    // so the gap shows.
+    // so the gap shows. An offset's output is passed over, as `sketch.detach_point` refuses it.
     if let ([], [point]) = (curves.as_slice(), points.as_slice())
         && let Some(pi) = ss.sketch.resolve_point(point)
         && let Some(curve) = ss.sketch.curves.iter().enumerate().rev().find_map(|(ci, c)| {
             (!ss.sketch.is_linked_curve(ci)
                 && ss.sketch.group_refusal(&c.id).is_none()
+                && !ss.sketch.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &c.id))
+                && !ss.sketch.freeform_offsets.iter().any(|o| o.output == c.id)
                 && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
             .then(|| c.id.clone())
         })
@@ -3614,18 +3616,32 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     }
 }
 
-/// Rename what is selected (F2): one body, sketch or feature, construction plane, component
-/// picked in the browser, canvas, or a group whose Browser row was clicked.
+/// Rename what is selected (F2): one body, sketch or feature, construction plane, component,
+/// canvas or joint picked in the browser, or a group or saved view whose Browser row was clicked.
 pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
-    // A clicked group row takes precedence, as it does for V: groups have no selection of their own.
+    // A clicked group or saved view row takes precedence, as it does for V: they have no
+    // selection of their own.
     if let Some(g) = crate::browser::picked_group(app) {
         start_rename(app, RenameWhat::Group(g), at);
+        return true;
+    }
+    if let Some(v) = crate::browser::picked_view(app) {
+        start_rename(app, RenameWhat::View(v), at);
         return true;
     }
     // A clicked History folder too, as a double-click on it does: folders are not in the
     // selection either (#16213).
     if let ([], [g]) = (app.session.selection.as_slice(), app.tree.picked_timeline_groups.as_slice()) {
         start_rename(app, RenameWhat::TimelineGroup(*g), at);
+        return true;
+    }
+    // One joint picked in the browser or the History, with nothing else selected.
+    if app.session.selection.is_empty()
+        && app.tree.picked_components.is_empty()
+        && app.tree.picked_canvases.is_empty()
+        && let [j] = app.tree.picked_joints.as_slice()
+    {
+        start_rename(app, RenameWhat::Joint(*j), at);
         return true;
     }
     let what = match (app.session.selection.as_slice(), app.tree.picked_components.as_slice(), app.tree.picked_canvases.as_slice()) {
@@ -3728,7 +3744,13 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::Group(g) => app.run("browser.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
-        RenameWhat::View(v) => app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ()),
+        RenameWhat::View(v) => {
+            let renamed = app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_view(app, v, &name);
+            }
+            renamed
+        }
         RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
         RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
@@ -5117,6 +5139,40 @@ mod tests {
         let gap = moved.dist(corner);
         assert!(gap > 0.1 && gap < 10.0, "its end moved a few pixels along it: {gap} mm");
         assert!((moved.x - 25.0).abs() < 1e-6 && moved.y > 5.0, "along the line, toward its other end: {moved:?}");
+    }
+
+    /// #8131: `sketch.detach_point` refuses an offset's output, so the corner two offset lines
+    /// share offers no Detach Sketch Point, while the corner of the lines they follow still does.
+    #[test]
+    fn offset_corner_context_menu_offers_no_detach() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
+        let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let offset = h.app.run("sketch.offset", json!({"curves":lines,"distance":3,"chain":true})).unwrap();
+        let outputs: Vec<String> = offset["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let sid = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let ids = |line: &str| sk.curves[sk.curve_index(line).unwrap()].kind.point_ids();
+        let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
+        let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
+        let corner = sk.point(corner).unwrap();
+        assert!((corner.x - 25.0).hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+
+        h.step(&json!({"click":{"world":[corner.x,corner.y,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        assert!(items(&h.app, &Target::Viewport).iter().all(|item| item.id != "sketch.detach_point"), "an offset corner");
+        close(&mut h.app);
+
+        h.step(&json!({"click":{"world":[25,5,0]},"button":"right"})).unwrap();
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|item| item.id == "sketch.detach_point").expect("the lines' own corner still offers it");
+        assert_eq!(item.params.as_ref().and_then(|p| p["curve"].as_str()), Some(lines[1].as_str()));
     }
 
     #[test]
