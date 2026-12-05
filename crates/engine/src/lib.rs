@@ -19,6 +19,7 @@ pub mod control_auth;
 pub mod control_pending;
 pub mod cosmetic_threads;
 pub mod crash;
+pub mod crash_share;
 #[cfg(not(target_arch = "wasm32"))]
 mod crash_symbols;
 pub mod drawing_balloon_paper;
@@ -3663,8 +3664,8 @@ impl Session {
         }
     }
 
-    /// Only persistent render intent, part properties, appearances, the browser's groups or drawings
-    /// changed. Never evaluate or clear a stale model here.
+    /// Only persistent render intent, part properties, appearances, the browser's groups, drawings
+    /// or sketches' own colours changed. Never evaluate or clear a stale model here.
     fn render_only_change(&self, before: &Snapshot) -> bool {
         self.active_sketch == before.active_sketch
             && self.sketching_view == before.sketching_view
@@ -3675,7 +3676,8 @@ impl Session {
                 || self.doc.differs_only_in_part_properties(&before.doc)
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
-                || self.doc.differs_only_in_drawings(&before.doc))
+                || self.doc.differs_only_in_drawings(&before.doc)
+                || self.doc.differs_only_in_sketch_colors(&before.doc))
     }
 
     /// Only what is hidden or shown changed (`browser.visibility`): the document and the model

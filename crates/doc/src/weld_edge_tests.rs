@@ -1,7 +1,8 @@
 //! Edge welds: the cap along a line and along a line and an arc against their closed-form volumes,
 //! the flush mark, a corner wrapped round; and the weld on plates standing side by side: the cap
 //! read from the stack, a step and a gap within and beyond the tolerance, each refusal, the plates
-//! unchanged.
+//! unchanged; the weld along a flush joint found between two plates (as on its picks, following the
+//! plates turned, moved and read back; an inside corner or a third part refused).
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -10,6 +11,7 @@ use solidcraft_kernel::{SmlibCheck, box_solid, validity};
 
 use super::*;
 use crate::weld::WeldSettings;
+use crate::weld_joints::{DEFAULT_REACH_MM, find_joints};
 use crate::weld_seam::Turn;
 use crate::weld_tolerance::Level;
 
@@ -274,4 +276,57 @@ fn one_plate_is_refused() {
         edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C),
         Err(EdgeRefusal::OnePlate)
     ));
+}
+
+/// The joint `find_joints` finds between the two parts whose run's middle is `mid`.
+fn found_at(parts: [&Body; 2], mid: [f64; 3]) -> FoundJoint {
+    find_joints(parts, DEFAULT_REACH_MM)
+        .unwrap()
+        .into_iter()
+        .find(|j| (0..3).all(|i| ((j.path[0][i] + j.path[1][i]) / 2.0 - mid[i]).abs() < 1e-6))
+        .unwrap()
+}
+
+#[test]
+fn the_weld_on_a_flush_joint_found_between_two_plates_is_the_one_on_its_picks() {
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let found = edge_weld_found([&a, &b], &found_at([&a, &b], [3.0, 15.0, 0.0]), None, &WeldSettings::default(), Level::C).unwrap();
+    let picked = on_two(0.0, 0.0, None).unwrap();
+    check(&found.body, "found");
+    close(volume(&found.body), volume(&picked.body), 1e-9, "found against picked");
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+}
+
+/// T216: the weld on the joint found between two plates, both turned 37° about (1, 2, 3), moved by
+/// (10, -20, 5) and read back from their records, is the weld here moved.
+#[test]
+fn the_weld_on_a_found_joint_follows_the_plates_turned_and_read_back() {
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
+    let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
+    let moved = |p: &Body| Body::from_record(solidcraft_kernel::transform_matrix(p, m).unwrap().record().clone()).unwrap();
+    let weld = |a: &Body, b: &Body, mid: [f64; 3]| edge_weld_found([a, b], &found_at([a, b], mid), None, &WeldSettings::default(), Level::C).unwrap();
+    let here = weld(&a, &b, [3.0, 15.0, 0.0]);
+    let there = weld(&moved(&a), &moved(&b), solidcraft_kernel::affine::apply_point(&m, [3.0, 15.0, 0.0]));
+    close(volume(&there.body), volume(&here.body), 1e-9, "moved");
+    let (p, q) = (moved(&here.body).exact_bounds().unwrap(), there.body.exact_bounds().unwrap());
+    for (u, v) in [(p.min, q.min), (p.max, q.max)] {
+        assert!((u.x - v.x).abs() < 1e-6 && (u.y - v.y).abs() < 1e-6 && (u.z - v.z).abs() < 1e-6, "{p:?} against {q:?}");
+    }
+}
+
+#[test]
+fn an_inside_corner_or_a_joint_naming_a_third_part_is_refused() {
+    // a plate standing on another: an inside corner, a fillet's joint
+    let base = box_solid(Vec3::new(-20.0, 0.0, -5.0), Vec3::new(20.0, 30.0, 0.0)).unwrap();
+    let stem = plate(-1.5, 1.5, 15.0);
+    let corner = found_at([&base, &stem], [1.5, 15.0, 0.0]);
+    assert_eq!(corner.kind, JointKind::InsideCorner);
+    let got = edge_weld_found([&base, &stem], &corner, None, &WeldSettings::default(), Level::C);
+    assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let mut joint = found_at([&a, &b], [3.0, 15.0, 0.0]);
+    joint.faces[1].part = 2;
+    let got = edge_weld_found([&a, &b], &joint, None, &WeldSettings::default(), Level::C);
+    assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
 }
