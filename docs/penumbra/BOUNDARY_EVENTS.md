@@ -464,3 +464,33 @@ independent exhaustive control. A prior source triangle was retained for
 exact ownership. The experimental reducer does not yet traverse the
 production BVH or resume shading; these counts do not measure throughput
 or qualify an Opus frame.
+
+### One planar contact mesh, with explicit uncovered regions
+
+The exact `face_overlay.py` reference intersects two opposing triangle
+sets in a common rational chart. It checks exact support, winding and
+same-side overlap first. On that support it partitions positive-area
+intersections, splits shared edges at every junction, and emits one
+canonically ordered set of contact facets plus separate uncovered regions
+for both shells. Area must close independently on each side. Equal total
+area is not enough to certify equal footprints, and approximate support
+alignment is not accepted. The common facets are lifted once; the second
+side consumes the opposite winding. This is a planar reference, not a weld
+for independently rounded meshes or a replacement for CAD face identity.
+
+Eight unit tests include 125 independently subdivided and 100 partially
+overlapping exact oblique footprints, order invariance, opposite
+diagonals, and rejection of thin offsets, overlap, holes, and exhausted
+budgets. The full boundary Python suite reports 48 passing tests.
+
+A private diagnostic examined the 12 preliminary opposed face pairs on the
+retessellated curved glass/carrier cut. All 12 had a positive projected
+intersection, and each intersection almost entirely covered the smaller
+face, but covered only 0.43% to 98.76% of its larger partner. None of the
+12 passed the exact common support test on the independently tessellated
+binary64 meshes. Those ratios are projected diagnostics, not distances,
+and do not certify a contact. The result rejects welding whole face pairs
+under a tolerance. The CAD preparation must instead transfer the shared
+trimmed patch explicitly, tessellate it once, and preserve each shell's
+remaining exposed area. Quantization and neighboring shell topology must
+also be validated before the renderer can consume such a patch.
