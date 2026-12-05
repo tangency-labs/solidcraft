@@ -1,6 +1,6 @@
 //! Canvas to Sketch: traces a canvas image into a sketch lying exactly on it.
 //!
-//! The image is reduced to at most `WORK_RES` pixels, the drawing is told from the background
+//! The image is reduced to the requested resolution (512 pixels by default), the drawing is told from the background
 //! automatically (Otsu threshold; inverted when the border is dark), its outlines are found with
 //! interpolated marching squares, simplified, and written as lines (straight runs, with sharp
 //! corners rebuilt) and cubic Bézier splines (curved runs). Holes stay holes.
@@ -33,7 +33,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("canvas.to_sketch", "Ca
         "or the reverse) into a new sketch on the canvas plane, lying exactly on the image: lines, splines and holes. ",
         "at?: [x, y] a point on the canvas plane (mm), or a list of such points; given, only the region joined to each point whose colour is within ",
         "tolerance of the colour there is traced, the regions of all the points together as one sketch; tolerance?: colour difference 0-100 (default 20), with at. ",
-        "regions?: [{at: [x, y], tolerance: 0-100}, ...] (1-64 regions) traces regions with independent tolerances; cannot be combined with at or tolerance"
+        "regions?: [{at: [x, y], tolerance: 0-100}, ...] (1-64 regions) traces regions with independent tolerances; cannot be combined with at or tolerance. ",
+        "resolution?: longest working side in pixels, 1-40000000 (default 512); never enlarges the source image"
     ))];
 
 const WORK_RES: u32 = 512;
@@ -68,7 +69,8 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if keep_small_contours && p.get("regions").is_none_or(Value::is_null) {
         return Err(bad(cmd, "`keep_small_contours` requires `regions`"));
     }
-    let Loaded { w, h, ink, rgb } = load(bytes, canvas.orientation).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
+    let resolution = resolution_params(p, cmd)?;
+    let Loaded { w, h, ink, rgb } = load(bytes, canvas.orientation, resolution).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
     // An anchored canvas is traced where its frame shows it: into its sketch's plane, each pixel
     // placed through the frame's corners (stretched, turned and mirrored as shown).
     let anchored = canvas.anchor.as_ref().and_then(|a| {
@@ -187,6 +189,17 @@ pub(crate) fn shown_picture(bytes: &[u8], orientation: u8, limits: image::Limits
     Ok(img)
 }
 
+fn resolution_params(p: &Value, cmd: &str) -> Result<u32> {
+    match p.get("resolution") {
+        None | Some(Value::Null) => Ok(WORK_RES),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=MAX_PIXELS).contains(n))
+            .map(|n| n as u32)
+            .ok_or_else(|| bad(cmd, "`resolution` must be a whole number from 1 to 40000000")),
+    }
+}
+
 /// The picture at working size: its size, the ink (below) and each pixel's colour.
 struct Loaded {
     w: usize,
@@ -247,21 +260,36 @@ fn region_params(p: &Value, cmd: &str) -> Result<Option<Vec<(Vec2, f64)>>> {
 /// Clones share the reduced pixels; preview updates only run the connected-region flood.
 #[derive(Clone, Debug)]
 pub struct PreparedTrace {
+    resolution: u32,
     w: usize,
     h: usize,
     rgb: std::sync::Arc<[[f64; 3]]>,
 }
 
 impl PreparedTrace {
-    /// Read a PNG or JPEG using the command's existing 512-pixel working limit, turned by the
-    /// canvas's `orientation` as `canvas.to_sketch` reads it, so a preview's pixels are the traced ones.
+    pub const DEFAULT_RESOLUTION: u32 = WORK_RES;
+    /// Request every source pixel, still subject to the 40 megapixel decode limit.
+    pub const SOURCE_RESOLUTION: u32 = MAX_PIXELS as u32;
+
+    /// Read a PNG or JPEG at the default working resolution, turned by the canvas's `orientation` as
+    /// `canvas.to_sketch` reads it, so a preview's pixels are the traced ones.
     pub fn new(bytes: &[u8], orientation: u8) -> Option<Self> {
+        Self::with_resolution(bytes, orientation, WORK_RES)
+    }
+
+    /// Read once at the requested longest side, without enlarging a smaller source.
+    pub fn with_resolution(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Self> {
         let (_, [w, h]) = image_info(bytes)?;
-        if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if !(1..=Self::SOURCE_RESOLUTION).contains(&resolution) || u64::from(w) * u64::from(h) > MAX_PIXELS {
             return None;
         }
-        let Loaded { w, h, rgb, .. } = load(bytes, orientation)?;
-        Some(Self { w, h, rgb: rgb.into() })
+        let Loaded { w, h, rgb, .. } = load(bytes, orientation, resolution)?;
+        Some(Self { resolution, w, h, rgb: rgb.into() })
+    }
+
+    /// The requested limit, used to distinguish cached previews at different resolutions.
+    pub fn resolution(&self) -> u32 {
+        self.resolution
     }
 
     /// Width and height of the reduced image.
@@ -269,7 +297,7 @@ impl PreparedTrace {
         [self.w, self.h]
     }
 
-    /// A row-major mask using the command's colour and connectivity rules.
+    /// A row-major mask (1 inside, 0 outside), using the command's colour and connectivity rules.
     /// Invalid seeds or tolerances return an empty mask.
     pub fn mask(&self, [x, y]: [usize; 2], tolerance: f64) -> Vec<f64> {
         if x >= self.w || y >= self.h || !(0.0..=100.0).contains(&tolerance) {
@@ -375,9 +403,9 @@ fn flood(rgb: &[[f64; 3]], w: usize, h: usize, seed: (usize, usize), tolerance: 
     mask
 }
 
-/// Ink (0 background … 1 drawing) and each pixel's colour at working resolution, row-major, as
-/// the canvas shows it ([`shown_picture`], at most `MAX_PIXELS`).
-fn load(bytes: &[u8], orientation: u8) -> Option<Loaded> {
+/// Ink (0 background … 1 drawing) and each pixel's colour at the requested resolution, row-major,
+/// as the canvas shows it ([`shown_picture`], at most `MAX_PIXELS`).
+fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 4 + (1 << 20));
     let img = shown_picture(bytes, orientation, limits).ok()?.to_rgba8();
@@ -385,7 +413,7 @@ fn load(bytes: &[u8], orientation: u8) -> Option<Loaded> {
     if iw == 0 || ih == 0 {
         return None;
     }
-    let k = (WORK_RES as f64 / iw.max(ih) as f64).min(1.0);
+    let k = (resolution as f64 / iw.max(ih) as f64).min(1.0);
     let (w, h) = (((iw as f64 * k).round() as u32).max(1), ((ih as f64 * k).round() as u32).max(1));
     let img = if k < 1.0 { image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle) } else { img };
     // Colour on white paper (transparent counts as white), 0-255 per channel.
@@ -1146,6 +1174,27 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         assert_eq!(super::PreparedTrace::new(out.get_ref(), 1).unwrap().dimensions(), [512, 128]);
+    }
+
+    #[test]
+    fn requested_resolution_preserves_source_pixels_without_upscaling() {
+        let img = image::RgbaImage::from_pixel(1280, 640, image::Rgba([20, 40, 60, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        for (resolution, dimensions) in
+            [(512, [512, 256]), (1024, [1024, 512]), (2048, [1280, 640]), (super::PreparedTrace::SOURCE_RESOLUTION, [1280, 640])]
+        {
+            let prepared = super::PreparedTrace::with_resolution(out.get_ref(), 1, resolution).unwrap();
+            assert_eq!(prepared.dimensions(), dimensions);
+            assert_eq!(prepared.resolution(), resolution);
+        }
+        assert!(super::PreparedTrace::with_resolution(out.get_ref(), 1, 0).is_none());
+        assert!(super::PreparedTrace::with_resolution(out.get_ref(), 1, u32::MAX).is_none());
+        for value in [json!(0), json!(-1), json!(1.5), json!(40000001), json!("1024")] {
+            assert!(super::resolution_params(&json!({"resolution": value}), "canvas.to_sketch").is_err());
+        }
+        assert_eq!(super::resolution_params(&json!({}), "canvas.to_sketch").unwrap(), 512);
+        assert_eq!(super::resolution_params(&json!({"resolution": null}), "canvas.to_sketch").unwrap(), 512);
     }
 
     #[test]

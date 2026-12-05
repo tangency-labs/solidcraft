@@ -291,6 +291,7 @@ pub struct WorkCounters {
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
+    fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
     fitted_trim_bisections: Cell<u64>,
@@ -694,6 +695,15 @@ impl WorkCounters {
         self.split_face_classifications.get()
     }
 
+    /// Points a fillet's split-face update classifies on the two faces a target face was
+    /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
+    /// for each vertex or rail the update reaches that is not proved apart from the
+    /// split-off face (#2811). Not the fork's.
+    #[must_use]
+    pub fn fillet_split_face_classifications(&self) -> u64 {
+        self.fillet_split_face_classifications.get()
+    }
+
     /// Pairs of faces of the two B-reps a boolean intersected (`FaceIntersect`): the
     /// pairs of [`WorkCounters::face_pairs`] that neither the box test nor the exact tests
     /// of `intersect_topology` showed apart: a planar face's plane, the edges of two planar
@@ -871,6 +881,7 @@ impl WorkCounters {
         self.uv_trim_builds.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
+        self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
         self.fitted_trim_bisections.set(0);
@@ -974,6 +985,16 @@ impl WorkCounters {
     pub(crate) fn add_split_face_classification(&self) {
         self.split_face_classifications
             .set(self.split_face_classifications.get().saturating_add(1));
+    }
+
+    /// Counts one point a fillet's split-face update classifies on the two faces a
+    /// target face was split into.
+    pub fn add_fillet_split_face_classification(&self) {
+        self.fillet_split_face_classifications.set(
+            self.fillet_split_face_classifications
+                .get()
+                .saturating_add(1),
+        );
     }
 
     /// Counts one pair of faces intersected.

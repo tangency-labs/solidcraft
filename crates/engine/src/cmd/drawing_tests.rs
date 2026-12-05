@@ -745,6 +745,43 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
 }
 
+/// A drawing chooses whether its views draw tangent edges: hide when nothing chooses, so an older
+/// drawing draws as before. `drawing.set` changes it as one undo step and every view that doesn't
+/// choose follows it; a view's own choice wins. A template keeps it, so every drawing made from the
+/// template gets it, and the design saves it.
+#[test]
+fn a_drawings_tangent_edges_reach_its_views_and_its_templates() {
+    let folder = Folder::new("drawing-tangent-edges");
+    let (mut s, [front, top, _]) = crate::cmd::drawing_view::tests::three_views();
+    let edges = |s: &mut Session, view: u64| run(s, "drawing.view.inspect", json!({"view": ids::encode(view)}))["settings"]["tangent_edges"].clone();
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["tangent_edges"], "hide");
+    assert_eq!((&edges(&mut s, front)["value"], &edges(&mut s, front)["from"]), (&json!("hide"), &json!("default")));
+
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, "drawing.set", json!({"tangent_edges": "show"}))["tangent_edges"], "show");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!((&edges(&mut s, front)["value"], &edges(&mut s, front)["from"]), (&json!("show"), &json!("drawing")));
+    // A view that chooses keeps its choice.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"tangent_edges": "hide"}}));
+    assert_eq!((&edges(&mut s, top)["value"], &edges(&mut s, top)["from"]), (&json!("hide"), &json!("this")));
+
+    let path = folder.path("shop-a3.scdwg");
+    run(&mut s, "drawing.template.save", json!({"path": path}));
+    run(&mut s, "file.save", json!({"path": folder.path("block.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("block.solidcraft")}));
+    assert_eq!(opened.doc.drawings[0].tangent_edges, Some(solidcraft_doc::drawing_view::TangentEdges::Show));
+    let mut fresh = design();
+    assert_eq!(run(&mut fresh, "drawing.create", json!({"template": path}))["tangent_edges"], "show", "the template's choice");
+    assert_eq!(run(&mut design(), "drawing.create", json!({"tangent_edges": "show"}))["tangent_edges"], "show");
+    assert_eq!(run(&mut design(), "drawing.create", json!({}))["tangent_edges"], "hide", "the built-ins hide them");
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["tangent_edges"], "hide");
+    assert!(refused(&mut s, "drawing.set", json!({"tangent_edges": "thin"})).contains("thin"));
+}
+
 const LINE_GROUP_REFUSED: &str = "`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2";
 
 /// A line group that isn't one of ISO 128's is refused in one wording, after its key, whether the
