@@ -135,6 +135,9 @@ pub struct State {
     /// An agent card's picker asked for this listing (with the agent whose key goes along).
     #[cfg(not(target_arch = "wasm32"))]
     card_listing: Option<(ListingKey, String)>,
+    /// Draft custom model IDs typed into each agent card's visible-models filter popup.
+    #[cfg(not(target_arch = "wasm32"))]
+    visible_model_draft: std::collections::HashMap<String, String>,
 }
 
 /// Forget requests queued with an endpoint's revoked permission, without touching a started listing.
@@ -952,6 +955,8 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut retimed: Option<(String, u64)> = None;
     let mut reeffort: Option<(String, String)> = None;
     let mut picked_model: Option<(String, ui_kit::Picked)> = None;
+    let mut picked_option: Option<(String, String, String)> = None;
+    let mut picked_tier: Option<(agents::Entry, agents::ServiceTier)> = None;
     let t = solidcraft_theme::Tokens::get();
     ui_kit::settings_section_count(ui, "agents", tr!("ui.ai_agents"), Some(&all.len().to_string()), |ui| {
         if app.agent_chat.detecting.is_some() {
@@ -968,6 +973,15 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let detail = entry.detail();
                 let gate = crate::ui_kit::settings_search::block_gate(ui, &entry.name, Some(&format!("{} {detail}", entry.id)));
                 let before = crate::ui_kit::settings_search::hits(ui);
+                let harness_options = super::effective_config_options(app, &entry.id);
+                let api_tiers = if harness_options.iter().any(super::panel::is_service_tier_option) { &[][..] } else { entry.service_tiers() };
+                let current_tier = app
+                    .preferences
+                    .agent_service_tiers
+                    .get(&entry.id)
+                    .copied()
+                    .filter(|tier| api_tiers.contains(tier))
+                    .unwrap_or_else(|| app.agent_chat.service_tier(entry));
                 let mut paint = |ui: &mut egui::Ui| {
                     let card = ui_kit::settings_card(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1022,12 +1036,23 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 },
                             );
                             ui_kit::settings_short_note(ui, &detail).backing_on_hover_text(&entry.id);
-                            // Wide enough for an endpoint's "Request timeout" or "Reasoning effort" too,
-                            // so all rows line up.
-                            let label_w = [tr!("ui.ai_permissions"), tr!("ui.ai_request_timeout"), tr!("ui.ai_reasoning_effort")]
+                            // Wide enough for an endpoint's "Request timeout", "Reasoning effort",
+                            // or any harness option label so all rows in the card line up.
+                            let mut label_w = [tr!("ui.ai_permissions"), tr!("ui.ai_request_timeout"), tr!("ui.ai_reasoning_effort")]
                                 .iter()
                                 .map(|label| ui_kit::ContentWidth::label(ui, label) + t.space_4)
                                 .fold(0.0, f32::max);
+                            for option in &harness_options {
+                                let name = if super::panel::is_service_tier_option(option) {
+                                    tr!("ui.agent_chat_service_tier")
+                                } else {
+                                    super::panel::config_name(option)
+                                };
+                                label_w = label_w.max(ui_kit::ContentWidth::label(ui, name) + t.space_4);
+                            }
+                            if !api_tiers.is_empty() {
+                                label_w = label_w.max(ui_kit::ContentWidth::label(ui, tr!("ui.agent_chat_service_tier")) + t.space_4);
+                            }
                             ui_kit::settings_form(ui, label_w, |ui| {
                                 let locked = app.policy.locks("ai_permissions");
                                 ui_kit::row(ui, tr!("ui.ai_permissions"), |ui| {
@@ -1069,7 +1094,133 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             }
                                             None => {}
                                         }
-                                    })
+                                    });
+                                    let known = {
+                                        let mut models: Vec<(String, String)> = Vec::new();
+                                        let mut push_model = |id: &str, name: &str| {
+                                            let trimmed = id.trim();
+                                            if trimmed.is_empty() || models.iter().any(|(existing, _)| existing == trimmed) {
+                                                return;
+                                            }
+                                            let label = if name.trim().is_empty() { trimmed.to_owned() } else { name.trim().to_owned() };
+                                            models.push((trimmed.to_owned(), label));
+                                        };
+                                        if app.agent_chat.state().running()
+                                            && app.agent_chat.running_id == entry.id
+                                            && !app.agent_chat.models.is_empty()
+                                        {
+                                            for m in &app.agent_chat.models {
+                                                push_model(&m.id, &m.name);
+                                            }
+                                        } else if let Some(cached) = app.preferences.agent_model_cache.get(&entry.id)
+                                            && !cached.is_empty()
+                                        {
+                                            for m in cached {
+                                                push_model(&m.id, &m.name);
+                                            }
+                                        } else if entry.kind.is_api()
+                                            && !entry.base_url.is_empty()
+                                            && let Some(cached) = app.agent_chat.models_cache.get(&entry.base_url)
+                                        {
+                                            for m in cached {
+                                                push_model(&m.id, &m.name);
+                                            }
+                                        } else if let Some(protocol) = entry.kind.protocol()
+                                            && let Some(key) = listing_key(protocol, &entry.base_url, entry.key, entry.allow_insecure_http)
+                                            && let Some(Ok(listed)) = app.agent_chat.settings.endpoint_models.get(&key)
+                                        {
+                                            for m in listed {
+                                                push_model(&m.id, &m.name);
+                                            }
+                                        }
+                                        if !entry.model.trim().is_empty() {
+                                            push_model(&entry.model, &entry.model);
+                                        }
+                                        if let Some(allowed) = app.preferences.agent_visible_models.get(&entry.id) {
+                                            for id in allowed {
+                                                push_model(id, id);
+                                            }
+                                        }
+                                        models
+                                    };
+                                    let selected = app.preferences.agent_visible_models.get(&entry.id).cloned().unwrap_or_default();
+                                    let models_shown = if selected.is_empty() {
+                                        tr!("ui.ai_visible_models_all").to_owned()
+                                    } else if selected.len() == 1 {
+                                        let id = &selected[0];
+                                        known.iter().find(|(k, _)| k == id).map_or_else(|| id.clone(), |(_, label)| label.clone())
+                                    } else {
+                                        tr!("ui.ai_visible_models_count", count = &selected.len().to_string())
+                                    };
+                                    ui.add_space(t.space_4);
+                                    let filter_w = (t.space_24 * 8.5 + t.space_4).min(ui.available_width().max(t.space_24 * 5.0));
+                                    let popup_w = filter_w.clamp(240.0, 300.0);
+                                    let filter_resp = ui_kit::settings_control_width(ui, filter_w, |ui| {
+                                        ui_kit::dropdown_menu_with_close_behavior(
+                                            ui,
+                                            ("sc_ai_visible_models", &entry.id),
+                                            &models_shown,
+                                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                                            |ui| {
+                                                ui.set_width(popup_w);
+                                                ui.set_max_width(popup_w);
+                                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                                if ui_kit::list_picker(ui, "all_models", tr!("ui.ai_visible_models_all"), selected.is_empty())
+                                                    .clicked()
+                                                {
+                                                    app.preferences.agent_visible_models.remove(&entry.id);
+                                                }
+                                                ui.separator();
+                                                if known.is_empty() {
+                                                    ui_kit::settings_short_note(ui, tr!("ui.ai_visible_models_empty"));
+                                                } else {
+                                                    egui::ScrollArea::vertical().max_height(220.0).max_width(popup_w).show(ui, |ui| {
+                                                        for (id, label) in &known {
+                                                            let is_selected = selected.iter().any(|s| s == id);
+                                                            if ui_kit::list_picker(ui, id, label, is_selected).clicked() {
+                                                                let list = app.preferences.agent_visible_models.entry(entry.id.clone()).or_default();
+                                                                if let Some(pos) = list.iter().position(|s| s == id) {
+                                                                    list.remove(pos);
+                                                                    if list.is_empty() {
+                                                                        app.preferences.agent_visible_models.remove(&entry.id);
+                                                                    }
+                                                                } else {
+                                                                    list.push(id.clone());
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                ui.separator();
+                                                ui.horizontal(|ui| {
+                                                    let draft = app.agent_chat.settings.visible_model_draft.entry(entry.id.clone()).or_default();
+                                                    let add_w =
+                                                        (ui_kit::ContentWidth::label(ui, tr!("ui.ai_add")) + t.space_16).max(t.space_24 * 2.5);
+                                                    let field_w = (popup_w - add_w - t.space_8).max(110.0);
+                                                    let (enter, _) = ui
+                                                        .allocate_ui(egui::vec2(field_w, t.control_height), |ui| {
+                                                            ui_kit::text_field(ui, draft, tr!("ui.ai_visible_models_add_hint"))
+                                                        })
+                                                        .inner;
+                                                    let add_btn = ui_kit::button(ui, tr!("ui.ai_add"), ui_kit::Button::Small);
+                                                    if (enter || add_btn.clicked()) && !draft.trim().is_empty() {
+                                                        let trimmed = draft.trim().to_owned();
+                                                        let list = app.preferences.agent_visible_models.entry(entry.id.clone()).or_default();
+                                                        if !list.iter().any(|s| s == &trimmed) {
+                                                            list.push(trimmed);
+                                                        }
+                                                        draft.clear();
+                                                    }
+                                                });
+                                                solidcraft_ui_registry::publish_rect(
+                                                    &format!("prefs:ai_visible_models_popup:{}", entry.id),
+                                                    ui.min_rect(),
+                                                );
+                                            },
+                                        )
+                                    });
+                                    solidcraft_ui_registry::publish_target(&format!("prefs:ai_visible_models:{}", entry.id), filter_resp.rect);
+                                    filter_resp.backing_on_hover_text(tr!("ui.ai_visible_models_tip"));
                                 });
                             });
                             if entry.kind == Kind::Api
@@ -1091,6 +1242,113 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             reeffort = Some((entry.id.clone(), effort));
                                         }
                                     });
+                                });
+                            }
+                            if !harness_options.is_empty() || !api_tiers.is_empty() {
+                                ui_kit::settings_form(ui, label_w, |ui| {
+                                    for option in &harness_options {
+                                        let service_tier = super::panel::is_service_tier_option(option);
+                                        let name = if service_tier { tr!("ui.agent_chat_service_tier") } else { super::panel::config_name(option) };
+                                        let current_choice = option.options.iter().find(|c| c.value == option.current_value);
+                                        let current_label = super::panel::config_value(option, current_choice);
+                                        ui_kit::row(ui, name, |ui| {
+                                            let mut option_values: Vec<String> = vec![name.to_owned(), current_label.to_owned()];
+                                            for choice in &option.options {
+                                                option_values.push(super::panel::config_choice_name(option, choice).to_owned());
+                                            }
+                                            crate::ui_kit::settings_search::note_current(ui, &option_values.join(" "));
+                                            let response = ui_kit::settings_control_width(ui, t.space_24 * 9.0 + t.space_4, |ui| {
+                                                ui_kit::dropdown_menu(ui, ("sc_ai_opt", &entry.id, &option.id), current_label, |ui| {
+                                                    let mut previous_group: Option<&str> = None;
+                                                    for choice in &option.options {
+                                                        let group = choice.group.as_deref().filter(|g| !g.is_empty());
+                                                        if let Some(group) = group
+                                                            && previous_group != Some(group)
+                                                        {
+                                                            if previous_group.is_some() {
+                                                                ui.separator();
+                                                            }
+                                                            ui.label(egui::RichText::new(group).color(t.text_dim).size(t.font_small));
+                                                            previous_group = Some(group);
+                                                        }
+                                                        let label = super::panel::config_choice_name(option, choice);
+                                                        let item =
+                                                            ui_kit::list_picker(ui, &choice.value, label, choice.value == option.current_value);
+                                                        solidcraft_ui_registry::publish_handle(
+                                                            &format!("prefs:ai_opt:{}:{}:{}", entry.id, option.id, choice.value),
+                                                            item.rect.center(),
+                                                        );
+                                                        let item = if choice.description.is_empty() {
+                                                            item
+                                                        } else {
+                                                            item.backing_on_hover_text(&choice.description)
+                                                        };
+                                                        if item.clicked() && choice.value != option.current_value {
+                                                            picked_option = Some((entry.id.clone(), option.id.clone(), choice.value.clone()));
+                                                        }
+                                                    }
+                                                })
+                                            });
+                                            solidcraft_ui_registry::publish_target(
+                                                &format!("prefs:ai_opt:{}:{}", entry.id, option.id),
+                                                response.rect,
+                                            );
+                                            let query = crate::ui_kit::settings_search::query(ui);
+                                            if let Some(hit) = option_values.iter().find(|val| val.to_lowercase() == query).or_else(|| {
+                                                option_values.iter().find(|val| crate::ui_kit::settings_search::texts_hit(ui, &[val.as_str()]))
+                                            }) {
+                                                crate::ui_kit::settings_search::remember(ui, hit, response.rect);
+                                            }
+                                            for val in &option_values {
+                                                crate::ui_kit::settings_search::follow(ui, val, response.rect);
+                                            }
+                                            let tip = [option.description.as_str(), current_choice.map_or("", |c| c.description.as_str())]
+                                                .into_iter()
+                                                .filter(|s| !s.is_empty())
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            if !tip.is_empty() {
+                                                response.backing_on_hover_text(tip);
+                                            } else if option.category == "mode" {
+                                                response.backing_on_hover_text(tr!("ui.ai_agent_mode_tip"));
+                                            } else if service_tier {
+                                                response.backing_on_hover_text(tr!("ui.agent_chat_service_tier_tip"));
+                                            }
+                                        });
+                                    }
+                                    if !api_tiers.is_empty() {
+                                        ui_kit::row(ui, tr!("ui.agent_chat_service_tier"), |ui| {
+                                            let tier_names: Vec<&str> = api_tiers.iter().map(|tier| tier.label()).collect();
+                                            crate::ui_kit::settings_search::note_current(ui, &tier_names.join(" "));
+                                            let response = ui_kit::settings_control_width(ui, t.space_24 * 9.0 + t.space_4, |ui| {
+                                                ui_kit::dropdown_menu(ui, ("sc_ai_service_tier", &entry.id), current_tier.label(), |ui| {
+                                                    for &tier in api_tiers {
+                                                        let item = ui_kit::list_picker(ui, tier.id(), tier.label(), tier == current_tier);
+                                                        solidcraft_ui_registry::publish_handle(
+                                                            &format!("prefs:ai_service_tier:{}:{}", entry.id, tier.id()),
+                                                            item.rect.center(),
+                                                        );
+                                                        if item.clicked() && tier != current_tier {
+                                                            picked_tier = Some((entry.clone(), tier));
+                                                        }
+                                                    }
+                                                })
+                                            });
+                                            solidcraft_ui_registry::publish_target(&format!("prefs:ai_service_tier:{}", entry.id), response.rect);
+                                            let query = crate::ui_kit::settings_search::query(ui);
+                                            if let Some(hit) = tier_names
+                                                .iter()
+                                                .find(|val| val.to_lowercase() == query)
+                                                .or_else(|| tier_names.iter().find(|val| crate::ui_kit::settings_search::texts_hit(ui, &[*val])))
+                                            {
+                                                crate::ui_kit::settings_search::remember(ui, hit, response.rect);
+                                            }
+                                            for val in &tier_names {
+                                                crate::ui_kit::settings_search::follow(ui, val, response.rect);
+                                            }
+                                            response.backing_on_hover_text(tr!("ui.agent_chat_service_tier_tip"));
+                                        });
+                                    }
                                 });
                             }
                             if app.preferences.agent_permissions.get(&entry.id) == Some(&Mode::All) {
@@ -1180,12 +1438,14 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             if ui_kit::button(ui, tr!("ui.agent_chat_refresh"), ui_kit::Button::Enabled(app.agent_chat.detecting.is_none())).clicked() {
                 refresh(app, &ui.ctx().clone());
+                super::probe_missing_agents(app);
             }
             if !app.preferences.agent_hidden_discovered.is_empty()
                 && ui_kit::button(ui, tr!("ui.ai_restore_discovered"), ui_kit::Button::Small).clicked()
             {
                 app.preferences.agent_hidden_discovered.clear();
                 refresh(app, &ui.ctx().clone());
+                super::probe_missing_agents(app);
             }
         });
     });
@@ -1230,6 +1490,12 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         b.set_reasoning_effort(&effort);
     }
+    if let Some((agent_id, option_id, value)) = picked_option {
+        super::set_agent_config_option(app, &agent_id, &option_id, &value);
+    }
+    if let Some((entry, tier)) = picked_tier {
+        super::set_agent_service_tier(app, &entry, tier);
+    }
     if let Some(id) = remove {
         remove_agent(app, &id);
     }
@@ -1250,6 +1516,10 @@ pub(super) fn remove_agent(app: &mut SolveApp, id: &str) {
         app.preferences.agents.retain(|a| a.id != id);
         app.preferences.agent_permissions.remove(id);
         app.preferences.agent_always_allow.remove(id);
+        app.preferences.agent_model_cache.remove(id);
+        app.preferences.agent_config_cache.remove(id);
+        app.preferences.agent_config_values.remove(id);
+        app.preferences.agent_service_tiers.remove(id);
         if let Some(s) = &app.services.secrets {
             let _ = s.delete(id);
         }
@@ -2841,5 +3111,131 @@ mod card_tests {
         assert_eq!((s.preset, s.name.as_str()), (custom, ""), "an emptied address leaves no stale name");
         follow_url_edit(&mut s);
         assert_eq!(s.preset, custom, "Custom stays Custom");
+    }
+
+    #[test]
+    fn visible_models_popup_stays_bounded_on_wide_screen_with_long_model_ids() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 900}));
+        h.app.home.open = false;
+        h.app.preferences.ai_features = true;
+        h.app.agent_chat.detection = Some(Default::default());
+        let long_model = format!("very-long-provider-name/{}-model-identifier", "segment-".repeat(18));
+        h.app.preferences.agents.push(AgentConfig {
+            id: "antigravity-custom".into(),
+            name: "Google Antigravity".into(),
+            kind: Kind::Acp,
+            command: "antigravity-acp".into(),
+            ..Default::default()
+        });
+        h.app.preferences.agent_model_cache.insert(
+            "antigravity-custom".into(),
+            vec![agents::CachedAgentModel { id: long_model.clone(), name: long_model, description: String::new() }],
+        );
+        h.step(&json!({"call":"ui.prefs","params":{"open":"AI"}})).unwrap();
+        h.frames(4);
+        reveal_card_action(&mut h, "prefs:ai_visible_models:antigravity-custom").unwrap();
+        h.step(&json!({"click":{"handle":"prefs:ai_visible_models:antigravity-custom"}})).unwrap();
+        h.frames(3);
+        let popup_rect = solidcraft_ui_registry::rect_of("prefs:ai_visible_models_popup:antigravity-custom")
+            .expect("visible models popup should publish its rect");
+        assert!(popup_rect.width() <= 340.0, "popup must stay bounded instead of spanning the screen: {popup_rect:?}");
+    }
+
+    #[test]
+    fn harness_options_and_service_tier_render_in_preferences_and_persist() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.ai_features = true;
+        h.app.agent_chat.detection = Some(Default::default());
+        h.app.preferences.agents.push(AgentConfig {
+            id: "claude-custom".into(),
+            name: "Claude Code".into(),
+            kind: Kind::Acp,
+            command: "claude-agent-acp".into(),
+            ..Default::default()
+        });
+        h.app.preferences.agents.push(AgentConfig {
+            id: "openai-custom".into(),
+            name: "OpenAI".into(),
+            kind: Kind::Api,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.4".into(),
+            openai_responses: true,
+            ..Default::default()
+        });
+        h.app.preferences.agent_config_cache.insert(
+            "claude-custom".into(),
+            vec![
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Session mode".into(),
+                    description: String::new(),
+                    category: "mode".into(),
+                    current_value: "default".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "acceptEdits".into(), name: "Auto-edit".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "bypassPermissions".into(), name: "YOLO".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "fast-mode".into(),
+                    name: "Fast mode".into(),
+                    description: String::new(),
+                    category: "speed".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "effort".into(),
+                    name: "Effort".into(),
+                    description: String::new(),
+                    category: "thought_level".into(),
+                    current_value: "medium".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "medium".into(), name: "Medium".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "max".into(), name: "Ultra".into(), description: String::new(), group: None },
+                    ],
+                },
+            ],
+        );
+
+        h.step(&json!({"call":"ui.prefs","params":{"open":"AI"}})).unwrap();
+        h.frames(4);
+
+        reveal_card_action(&mut h, "prefs:ai_opt:claude-custom:mode").unwrap();
+        h.step(&json!({"click":{"handle":"prefs:ai_opt:claude-custom:mode"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"prefs:ai_opt:claude-custom:mode:bypassPermissions"}})).unwrap();
+        h.frames(2);
+        assert_eq!(
+            h.app.preferences.agent_config_values.get("claude-custom").and_then(|m| m.get("mode")).map(String::as_str),
+            Some("bypassPermissions")
+        );
+
+        reveal_card_action(&mut h, "prefs:ai_opt:claude-custom:fast-mode").unwrap();
+        h.step(&json!({"click":{"handle":"prefs:ai_opt:claude-custom:fast-mode"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"prefs:ai_opt:claude-custom:fast-mode:on"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.agent_config_values.get("claude-custom").and_then(|m| m.get("fast-mode")).map(String::as_str), Some("on"));
+
+        reveal_card_action(&mut h, "prefs:ai_opt:claude-custom:effort").unwrap();
+        h.step(&json!({"click":{"handle":"prefs:ai_opt:claude-custom:effort"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"prefs:ai_opt:claude-custom:effort:max"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.agent_config_values.get("claude-custom").and_then(|m| m.get("effort")).map(String::as_str), Some("max"));
+
+        reveal_card_action(&mut h, "prefs:ai_service_tier:openai-custom").unwrap();
+        h.step(&json!({"click":{"handle":"prefs:ai_service_tier:openai-custom"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"prefs:ai_service_tier:openai-custom:ultrafast"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.agent_service_tiers.get("openai-custom").copied(), Some(agents::ServiceTier::Ultrafast));
     }
 }
