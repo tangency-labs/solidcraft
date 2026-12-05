@@ -304,8 +304,18 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// Whether `s` spells New Component: a New Body that goes into a component of its own, which
+    /// `solid.extrude` makes. [`Self::parse`] reads it as New Body.
+    pub fn names_new_component(s: &str) -> bool {
+        Self::spelling(s) == "newcomponent"
+    }
+
+    fn spelling(s: &str) -> String {
+        s.to_ascii_lowercase().replace([' ', '_', '-'], "")
+    }
+
     pub fn parse(s: &str) -> Option<Operation> {
-        Some(match s.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        Some(match Self::spelling(s).as_str() {
             "new" | "newbody" | "newcomponent" => Operation::NewBody,
             "join" | "union" | "add" => Operation::Join,
             "cut" | "subtract" | "difference" => Operation::Cut,

@@ -1373,7 +1373,7 @@ pub(crate) fn extrusion_target_error(s: &Session, cmds: &[(String, Value)], befo
     for (id, params) in cmds {
         let params = extrusion_params(id, params)?;
         let op = params.get("operation").and_then(Value::as_str).unwrap_or("new");
-        if op == "new" {
+        if op == "new" || solidcraft_engine::doc::Operation::names_new_component(op) {
             continue;
         }
         let targets = params
@@ -1621,7 +1621,7 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         }
         let p = if p.get("command").is_some() { p.get_mut("params")? } else { p };
         if let Some(op) = p.get_mut("operation")
-            && let Some(o) = op.as_str().filter(|o| *o != "new").map(str::to_string)
+            && let Some(o) = op.as_str().filter(|o| *o != "new" && !solidcraft_engine::doc::Operation::names_new_component(o)).map(str::to_string)
         {
             *op = Value::from("new");
             changed = Some(o);

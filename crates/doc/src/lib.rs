@@ -26,6 +26,7 @@ pub use clipboard::remap_topology_faces;
 pub mod component_color;
 mod component_removal;
 pub use component_removal::RemovedTree;
+mod component_start;
 pub mod config;
 pub mod construct;
 pub mod csv;

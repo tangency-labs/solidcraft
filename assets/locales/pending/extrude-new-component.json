@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.component_name": "Component",
+    "ui.component_name_hint": "Default name",
+    "ui.new_component_one_extrude": "New Component takes profiles or faces, not both together"
+  },
+  "ar": {
+    "ui.component_name": "المكوّن",
+    "ui.component_name_hint": "الاسم الافتراضي",
+    "ui.new_component_one_extrude": "يأخذ «مكوّن جديد» المقاطع أو الأوجه، لا كليهما معًا"
+  },
+  "de": {
+    "ui.component_name": "Komponente",
+    "ui.component_name_hint": "Standardname",
+    "ui.new_component_one_extrude": "Neue Komponente nimmt Profile oder Flächen, nicht beides zusammen"
+  },
+  "he": {
+    "ui.component_name": "רכיב",
+    "ui.component_name_hint": "שם ברירת המחדל",
+    "ui.new_component_one_extrude": "רכיב חדש מקבל פרופילים או פאות, לא את שניהם יחד"
+  },
+  "ja": {
+    "ui.component_name": "コンポーネント",
+    "ui.component_name_hint": "既定の名前",
+    "ui.new_component_one_extrude": "新規コンポーネントでは、プロファイルか面のどちらか一方を選択してください"
+  },
+  "ko": {
+    "ui.component_name": "구성 요소",
+    "ui.component_name_hint": "기본 이름",
+    "ui.new_component_one_extrude": "새 구성 요소는 프로파일 또는 면 중 하나만 받습니다"
+  },
+  "vi": {
+    "ui.component_name": "Cụm chi tiết",
+    "ui.component_name_hint": "Tên mặc định",
+    "ui.new_component_one_extrude": "Tạo mới Cụm chi tiết nhận biên dạng hoặc mặt, không nhận cả hai cùng lúc"
+  },
+  "zh": {
+    "ui.component_name": "组件",
+    "ui.component_name_hint": "默认名称",
+    "ui.new_component_one_extrude": "“新建组件”只能使用轮廓或面，不能同时使用两者"
+  }
+}

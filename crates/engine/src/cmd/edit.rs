@@ -3834,6 +3834,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
+    // What the edit does to the component an extrude belongs to (New Component).
+    let ownership = if cid == "solid.extrude" && matches!(old.kind, FeatureKind::Extrude { .. }) {
+        super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
+    } else {
+        super::extrude_component::Change::Stay(None)
+    };
     if matches!(old.kind, FeatureKind::Stitch { form_seam: Some(_), .. }) {
         return Err(bad(cmd, "remove the refined Weld and create a new seam to change its source rims"));
     }
@@ -4165,6 +4171,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let shared = kept.clone().unwrap_or_default();
     trial.model.keep(Some(shared.clone()));
     trial.active_component = old.component;
+    // An extrude leaving the component it started is rebuilt where it goes.
+    if let super::extrude_component::Change::Leave { to, .. } = &ownership {
+        trial.active_component = *to;
+        trial.active_occurrence_path = None;
+    }
     let first_end = match &old.kind {
         FeatureKind::FrameEndCap { ends, .. } => ends.first().map(|e| &e.plane),
         FeatureKind::FrameEndPlate { ends, .. } => ends.first().map(|e| &e.plane),
@@ -4423,6 +4434,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, removed)) = &cap_names {
         trial.doc_mut().reserved_body_names.extend(removed.iter().cloned());
     }
+    let left_frame = new.profile_frame;
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = old.suppressed;
         if params.get("body_name").is_some() || params.get("body_names").is_some() {
@@ -4460,6 +4472,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
+    super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
     trial.refresh();
     if let Some(e) = trial.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
@@ -4507,6 +4520,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
     s.doc = trial.doc;
+    // The component left behind may have been the active one, and gone with the edit.
+    if let super::extrude_component::Change::Leave { from, to } = &ownership
+        && s.active_component == *from
+        && !s.doc.components.iter().any(|c| c.id == *from)
+    {
+        s.active_component = *to;
+        s.active_occurrence_path = None;
+    }
     s.model.keep(Some(shared));
     s.refresh();
     s.model.keep(kept);

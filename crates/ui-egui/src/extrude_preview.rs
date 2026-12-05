@@ -85,7 +85,9 @@ impl StraightPreview {
         if !distance.is_finite() || distance.abs() > 1e6 {
             return None;
         }
+        // New Component builds the same material as New Body.
         let operation = params.get("operation").and_then(Value::as_str).unwrap_or("new");
+        let operation = if solidcraft_engine::doc::Operation::names_new_component(operation) { "new" } else { operation };
         if !matches!(operation, "new" | "join" | "cut" | "intersect") {
             return None;
         }
