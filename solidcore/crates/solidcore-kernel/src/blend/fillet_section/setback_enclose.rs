@@ -799,9 +799,13 @@ pub fn crossing(k: &Kernel, edge: &NurbsCurve, foot: &FootTube, at: Span) -> Res
 /// `face` on the wedge's side over the span (module docs): the range over the tubes of
 /// `side (P_j − P_i) · (S_u × S_v)(u_i, v_i)`, `side` (±1) the wedge's side along the
 /// B-spline's `S_u × S_v`. Above 0 for every s, the chord leaves the support at its foot into
-/// the wedge; at or below 0 for every s, it enters the support there (the chamfer would gouge
-/// it). `S_u × S_v` is not normalised: only its sign along the chord matters, and where it
-/// vanishes (a pole) the range holds 0 and nothing is proved.
+/// the wedge: `Holds`. `Fails` where it enters the support at some station of the span (the
+/// chamfer would gouge it there): at or below 0 for every s, or, where the range holds 0, at
+/// the span's middle or either end, each enclosed at its one t. A chord that dips into the
+/// support between two stations that pass changes sign twice, and a span holding a sign
+/// change is never decided by its range; its middle is, once the halving lands a span's middle
+/// in the dip. `S_u × S_v` is not normalised: only its sign along the chord matters, and where
+/// it vanishes (a pole) the range holds 0 and nothing is proved.
 ///
 /// # Errors
 ///
@@ -823,12 +827,11 @@ pub fn chord_leaves(
         return Ok(Proof::NotProved);
     };
     let normal = cross(p.at(1, 0), p.at(0, 1));
-    let g = dot(sub(other.point, foot.point), normal)
-        .scale(Ivl::from(side))
-        .range();
+    let model = dot(sub(other.point, foot.point), normal).scale(Ivl::from(side));
+    let g = model.range();
     Ok(if g.lo > 0.0 {
         Proof::Holds
-    } else if g.hi <= 0.0 {
+    } else if g.hi <= 0.0 || [-1.0, 0.0, 1.0].iter().any(|&t| model.at(t).hi <= 0.0) {
         Proof::Fails
     } else {
         Proof::NotProved
@@ -2175,7 +2178,9 @@ pub fn prove_setback_feet_reading(
                 held = false;
                 break;
             }
-            let Some(sigma) = wedge_side(k, support, face, x_m, side)? else {
+            // (the sign read at the proved foot, the tube's middle, not at its seed)
+            let at_foot = [foot.uv[0].c[0].mid(), foot.uv[1].c[0].mid()];
+            let Some(sigma) = wedge_side(k, support, face, at_foot, side)? else {
                 held = false;
                 break;
             };
@@ -3161,12 +3166,13 @@ mod tests {
     /// e(30°) and e(−60°)), `g_c = 5 cos 75° − 2.5 = −1.21`. On the end sub-spans v in
     /// [0.1, 0.15] (φ ≥ 11.1 degrees) and [0.85, 0.9] the chord leaves the cylinder; on the
     /// middle one, v in [0.45, 0.55] (φ ≤ −14.4 degrees), it enters it at every station; on
-    /// v in [0.18, 0.3], across the sign change, neither is proved; over the whole span it is
-    /// not proved to hold. On the plate, along the side of the cylinder's foot,
+    /// v in [0.18, 0.3], across the sign change, its range holds 0 but its end v = 0.3 lies in
+    /// the dip, proved there at its one t: it fails; over the whole span its middle fails. On
+    /// the plate, along the side of the cylinder's foot,
     /// `(F_c − F_p) · (−sin φ, cos φ, 0) = 5 (sin(60° − φ) + sin φ) = 5 cos(30° − φ)`,
     /// above 0 for φ in (−60, 120) degrees: it holds on every sub-span.
     #[test]
-    fn a_chord_that_dips_into_its_support_inside_a_span_is_not_proved() {
+    fn a_chord_that_dips_into_its_support_inside_a_span_fails_at_a_station_in_the_dip() {
         use crate::nurbs::b_spline_curve::KnotType;
         use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, CanonicalSurfaceData};
         let k = Kernel::default();
@@ -3276,19 +3282,23 @@ mod tests {
                 "[{t0}, {t1}] on the plate"
             );
         }
-        // a sub-span across the sign change (v = 0.2412 is t = -0.647): neither
+        // a sub-span across the sign change (v = 0.2412 is t = -0.647), v in [0.18, 0.30]: its
+        // range holds 0, and its end at v = 0.30 lies in the dip (g_c = 5 cos(phi - 60°) - 2.5
+        // < 0 there), proved at that one station: it fails
         let span = sub(-0.8, -0.5);
+        let (_, _, _, phi_end) = w_at(span.m + span.delta);
+        assert!(g_c(phi_end) < -0.1, "{}", g_c(phi_end));
         let (fp, fc) = feet(span);
         assert_eq!(
             chord_leaves(&k, &cyl, &fc, &fp, sigma_c, span).unwrap(),
-            Proof::NotProved
+            Proof::Fails
         );
-        // the whole span: its ends hold, its middle does not; not proved to hold (its tubes
-        // themselves may not be enclosed over so long a span: then nothing is proved either)
+        // the whole span: its ends hold and its middle (v = 0.5, g_c = -1.21) does not: proved
+        // to fail at the middle station, where its tubes are enclosed over so long a span
         if let Some((fp, fc)) = try_feet(at) {
-            assert_ne!(
+            assert_eq!(
                 chord_leaves(&k, &cyl, &fc, &fp, sigma_c, at).unwrap(),
-                Proof::Holds
+                Proof::Fails
             );
         }
     }
