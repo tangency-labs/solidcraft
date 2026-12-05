@@ -839,18 +839,41 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
 }
 
-/// [`sketch_lines_with_sampler`] in the colours of `p`.
+/// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
+/// the caller reads from the design ([`solidcraft_doc::Document::sketch_color`]): the model's
+/// solved copy may still hold an older one, as a colour rebuilds nothing.
+pub fn sketch_lines_in_own_color(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+}
+
+/// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
+/// takes the place of the finished-sketch colour while the sketch is not being edited: its
+/// ordinary curves and drawn 3D curves. Projected, lost, locked, construction and centreline
+/// curves keep the palette's colours, and an edited sketch keeps its state colours, which tell
+/// what is still free.
 fn sketch_lines_in(
     sk: &Sketch,
     plane: &Plane,
     active: bool,
     determined: &[bool],
+    own: Option<[u8; 3]>,
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    let done = match own {
+        Some([r, g, b]) if !active => Rgb(r, g, b),
+        _ => p.sketch_done,
+    };
     let mut out = Vec::new();
     let in_group: std::collections::HashSet<&str> =
         sk.groups.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis))).map(String::as_str).collect();
@@ -878,7 +901,7 @@ fn sketch_lines_in(
         } else if c.construction {
             if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
-            p.sketch_done
+            done
         } else if determined_now {
             p.sketch_fixed
         } else {
@@ -904,7 +927,7 @@ fn sketch_lines_in(
         } else if active {
             p.sketch
         } else {
-            p.sketch_done
+            done
         };
         out.push((w.pts.clone(), col, false));
     }
@@ -1426,7 +1449,8 @@ fn build_scene(
         if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
             tracked_ok = false;
         }
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
+        let own = s.doc.sketch_color(ss.feature);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {

@@ -140,7 +140,9 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::crv_fit::p1::ParamMethod;
-use crate::surface::surface::p2::{CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs};
+use crate::surface::surface::p2::{
+    CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome,
+};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1::{
@@ -152,12 +154,6 @@ use crate::topology::edgeuse::p2::BinormalEval;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle};
 
 const OP: &str = "topology::edgeuse::p3";
-
-// `SM_SUCCESS` (`SmMessages.h`).
-use crate::error::SM_SUCCESS;
-
-// `SM_ERR_UNKNOWN`.
-use crate::error::SM_ERR_UNKNOWN;
 
 // `UNSURE` of `SmBoolean`.
 use crate::error::SM_UNSURE as UNSURE;
@@ -1517,7 +1513,7 @@ fn set_create_fail(
     curve_handle: ObjectHandle,
 ) {
     fail.set(&DropCurveFailArgs {
-        fail_status: SM_SUCCESS,
+        outcome: DropOutcome::Dropped,
         from_call: 3,
         create_path_type: path,
         has_context: true,
@@ -2310,6 +2306,9 @@ fn refit_raising_trim(
 /// B-rep check's limit: never decreasing in `B`, and at least `B`, up to that limit (past it,
 /// `2 * upstream`, below `B`: the unproved fallback below).
 ///
+/// If the resulting raise would take a recordable edge past the record limit, keep its zone
+/// when it is proved to cover the new trim, rounding, and the other uses of the edge.
+///
 /// A `B` above twice `upstream` raises the edge only where the B-rep check accepts the
 /// tolerance it leaves ([`within_edge_tolerance_limit`]); past that, upstream's raise. A bound
 /// that far above upstream's sampled distance is where the enclosure did not converge (a
@@ -2343,57 +2342,40 @@ pub fn trim_raise_distance(
     if !raises || !k.caches.prove_lazy_trim_raise {
         return Ok(upstream);
     }
-    // (the bounds are as tight as the tolerance the trim is fitted at asks: a tolerance the
-    // healer raised to cover a gap leaves them as they are, as it leaves the fit)
+    // A tolerance the healer raised to cover a gap leaves the fit as it was.
     let fit = fit_tolerance(k, b, e)?;
-    // (a bound at most half the tolerance raises nothing, whatever its value: the bisection
-    // stops tightening it there; a bound strictly above both `2 * upstream` and the check's
-    // edge tolerance limit falls back to `upstream` below anyway, so `over` cuts off early
-    // without bisecting to `MAX_PIECES`)
-    // (a UV line, as `MateEdges` attaches between two planes (WR-495), is bounded as its NURB
-    // plus its evaluation's slack, as the stitch's cover bounds it: [`line_trim_bound`])
+    // A bound above both twice the drop distance and the check's edge tolerance limit
+    // falls back to the drop distance, so stop the enclosure there.
     let over = (crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()).max(2.0 * upstream);
-    let bounds = [0.5 * tol, over];
-    let bound = match trim.kind() {
-        CurveKind::Line(l) => line_trim_bound(k, b, eu, l, fit, bounds)?,
-        _ => trim_deviation_bound(k, b, eu, trim, fit, bounds, None)?,
+    let bound_at = |enough| match trim.kind() {
+        CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
+        _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], None),
     };
-    let raise_by = match bound {
-        Some(bound) if bound.is_finite() => bound,
-        _ => return Ok(upstream),
+    // Reduce a raise only when the zone it leaves covers the new trim, its rounding,
+    // and other trims or untrimmed faces that may rely on the larger zone.
+    let covers = |bound, zone| -> Result<bool> {
+        Ok(lowered_covers_rounding(b, e, bound, zone)?
+            && other_trims_bound(k, b, eu, fit, zone)?.is_some_and(|gap| gap <= zone))
     };
-    if raise_by > 2.0 * upstream {
-        // UNPROVED fallback (#18166): a `B` the B-rep check refuses as an edge tolerance is
-        // the enclosure's limit, not a distance to raise to. The raise is upstream's, from
-        // its sampled distance: the edge is not proved to cover the trim.
-        if !within_edge_tolerance_limit(b, raise_by) {
-            return Ok(upstream);
+
+    let distance = match bound_at(0.5 * tol)?.filter(|bound| bound.is_finite()) {
+        Some(bound) if bound > 2.0 * upstream && within_edge_tolerance_limit(b, bound) => {
+            // SetUVTrimCurve doubles this back to the bound.
+            0.5 * bound
         }
-        // (doubled by `SetUVTrimCurve` back to `B`, exactly: halving a double is exact for
-        // any `B` of at least `2 * f64::MIN_POSITIVE` (normal halves), far below a tolerance)
-        return Ok(0.5 * raise_by);
+        Some(bound) if bound < upstream && covers(bound, tol.max(2.0 * bound))? => bound,
+        _ => upstream,
+    };
+    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
+    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
+    if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
+        return Ok(distance);
     }
-    if raise_by >= upstream {
-        return Ok(upstream);
-    }
-    // A smaller raise than upstream's must still leave the edge covering its other trims:
-    // a trim set without a raise (read from a file, or attached by an operation that does
-    // not raise) may be covered by upstream's larger raise only, and the smaller one must
-    // not uncover it. Where the lowered tolerance does not cover each other trim's proved
-    // distance (or one is not enclosed), the raise is upstream's.
-    let lowered = tol.max(2.0 * raise_by);
-    // The lowered tolerance must also cover what an evaluation of the edge curve can observe:
-    // `B` plus the evaluation's own rounding where the curve lies (`sqrt 3` times
-    // [`Curve::point_error_bound`] at its interval's ends, the larger: a line's grows with its
-    // parameter). Where that rounding is not bounded, or the lowered tolerance does not cover
-    // it (a curve far from the origin for its bound), the raise is upstream's.
-    if !lowered_covers_rounding(b, e, raise_by, lowered)? {
-        return Ok(upstream);
-    }
-    match other_trims_bound(k, b, eu, fit, lowered)? {
-        Some(others) if others <= lowered => Ok(raise_by),
-        _ => Ok(upstream),
-    }
+    // A readable record can keep its existing zone when the bound fits inside it.
+    let Some(bound) = bound_at(tol)?.filter(|bound| bound.is_finite() && *bound <= tol) else {
+        return Ok(distance);
+    };
+    Ok(if covers(bound, tol)? { 0.0 } else { distance })
 }
 
 /// Not upstream (#18166): whether the tolerance `lowered` covers the proved distance `bound`
@@ -3194,7 +3176,12 @@ fn other_trims_bound(
         let Some(other) = b.edgeuse(x)?.uv_trim_curve.as_ref() else {
             continue;
         };
-        match trim_deviation_bound_exact(k, b, x, other, fit, [lowered, lowered], None)? {
+        let bounds = [lowered, lowered];
+        let bound = match other.kind() {
+            CurveKind::Line(line) => line_trim_bound(k, b, x, line, fit, bounds)?,
+            _ => trim_deviation_bound_exact(k, b, x, other, fit, bounds, None)?,
+        };
+        match bound {
             Some(bound) if bound.is_finite() => worst = worst.max(bound),
             _ => return Ok(None),
         }
@@ -4138,12 +4125,10 @@ pub(crate) fn existing_uv_trim_curve(
     // `m_pDropCurveFail` itself, not `GetDropCurveFail()`: the record of this edge
     // use only (`SetUVTrimCurve` nulls the non-owner's)
     if let Some(f) = b.edgeuse(eu)?.drop_curve_fail.as_deref() {
-        if f.fail_status != SM_SUCCESS {
+        if let Some(stop) = f.outcome.stop() {
             out.status = Err(SolidError::topology(
                 OP,
-                TopologyFailure::DropFailed {
-                    status: f.fail_status,
-                },
+                TopologyFailure::DropFailed { stop },
             ));
         }
     }
@@ -4366,15 +4351,15 @@ pub fn evaluate_binormal_uv(
 
     // If we already have a uv trim curve, then we can assume it's valid. [B556]
     let has_trim = uv_trim_curve(b, eu)?.0.is_some();
-    let fail_status = drop_curve_fail(b, eu)?.0.map(|f| f.fail_status);
+    let outcome = drop_curve_fail(b, eu)?.0.map(|f| f.outcome);
 
     // Work in UV Space when good pUVTrimCurve is available
-    if has_trim && fail_status.is_none_or(|s| s != SM_SUCCESS && s != SM_ERR_UNKNOWN) {
+    if has_trim && outcome.is_none_or(|o| !matches!(o, DropOutcome::Dropped | DropOutcome::Unset)) {
         use_3d_only = false;
     }
 
     // when trying to work in UVSpace - make sure to get a UVTrimCurve
-    if !has_trim && !use_3d_only && fail_status.is_none_or(|s| s != SM_ERR_UNKNOWN) {
+    if !has_trim && !use_3d_only && outcome.is_none_or(|o| o != DropOutcome::Unset) {
         // Get our uv trim curve. Create it if necessary. [B438] Note: a bit of a
         // hack. (Besides the non-const cast.) CreateUVTrimCurve() can call this method
         // (EvaluateBinormal), which would seem to invite infinite recursion. However,
