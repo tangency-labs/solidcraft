@@ -4,6 +4,7 @@ use crate::eval::ray_tensor::{zip, Interval};
 use crate::hlr::spline;
 use crate::math::Vec3;
 use crate::nurbs::math::CPoint as HPoint;
+mod enclosure;
 mod prepare;
 mod screen;
 pub use prepare::FaceBuilder;
@@ -12,11 +13,8 @@ pub use screen::{
     contains, project_hull, segment_touches_box, visibility_outside, Region, RegionBoundary,
 };
 
-fn project_controls(
-    proj: &Proj,
-    controls: &[HPoint],
-) -> std::result::Result<Option<Vec<[f64; 3]>>, &'static str> {
-    project_hull(proj, controls.iter().map(|p| p.to_array()))
+fn enclosed_control(point: &HPoint) -> [Interval; 4] {
+    point.to_array().map(Interval::point)
 }
 /// A visibility callback can cancel an entire selection, including its remaining roots.
 pub const CANCELLED: &str = "Form selection cancelled";
@@ -35,7 +33,48 @@ impl RationalControl for HPoint {
         self.to_array().iter().all(|v| v.is_finite())
     }
 }
-type Result<T> = std::result::Result<T, String>;
+/// Why a native face selection could not be decided.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QueryError {
+    /// The caller stopped this selection.
+    #[error("Form selection cancelled")]
+    Cancelled,
+    /// A required operation exceeds the remaining selection budget.
+    #[error("Form face selection exceeded its work budget")]
+    Budget,
+    /// A surface, projection or trim did not qualify for an exact decision.
+    #[error("{0}")]
+    Geometry(String),
+    /// The display visibility query could not certify a witness or hull.
+    #[error("{0}")]
+    Callback(String),
+    /// An interval restriction failed during trim subdivision.
+    #[error("Form trim clearance subdivision failed: {0}")]
+    Subdivision(#[source] crate::eval::ray_tensor::ProofError),
+    /// The kernel's rational trim parity proof failed.
+    #[error("Form trim parity could not be certified: {0}")]
+    TrimProof(#[source] crate::eval::ray_spline::SplineError),
+}
+impl From<crate::eval::form_guide_curves::RestrictionError<String>> for QueryError {
+    fn from(error: crate::eval::form_guide_curves::RestrictionError<String>) -> Self {
+        use crate::eval::form_guide_curves::RestrictionError;
+        match error {
+            RestrictionError::Budget => Self::Budget,
+            RestrictionError::Geometry(message) => Self::Geometry(message),
+        }
+    }
+}
+impl From<&str> for QueryError {
+    fn from(message: &str) -> Self {
+        Self::Geometry(message.into())
+    }
+}
+impl From<String> for QueryError {
+    fn from(message: String) -> Self {
+        Self::Geometry(message)
+    }
+}
+type Result<T> = std::result::Result<T, QueryError>;
 const MAX_CONTROLS: usize = 16_384;
 const MAX_DEGREE: usize = 32;
 const MAX_DEPTH: usize = 28;
@@ -46,6 +85,74 @@ struct Tile {
     degree: [usize; 2],
     uv: [[f64; 2]; 2],
     controls: Vec<HPoint>,
+    enclosed: Option<Vec<[Interval; 4]>>,
+}
+impl Tile {
+    /// None means every stored nominal homogeneous control is already exact.
+    fn restriction(
+        points: &[HPoint],
+        bounds: Vec<[Interval; 4]>,
+    ) -> Result<Option<Vec<[Interval; 4]>>> {
+        if points.len() != bounds.len()
+            || bounds
+                .iter()
+                .any(|p| p.iter().any(|x| !x.is_finite()) || p[3].lo <= 0.)
+        {
+            return Err("unresolved native Form coefficient enclosure".into());
+        }
+        let exact = points.iter().zip(&bounds).all(|(p, b)| {
+            p.to_array()
+                .into_iter()
+                .zip(b)
+                .all(|(x, b)| x == b.lo && x == b.hi)
+        });
+        Ok((!exact).then_some(bounds))
+    }
+
+    fn bounded_controls(&self) -> impl ExactSizeIterator<Item = [Interval; 4]> + '_ {
+        self.controls
+            .iter()
+            .enumerate()
+            .map(|(i, point)| self.bounded_control(i, point))
+    }
+
+    fn bounded_control(&self, index: usize, point: &HPoint) -> [Interval; 4] {
+        self.enclosed
+            .as_ref()
+            .and_then(|bounds| bounds.get(index))
+            .copied()
+            .unwrap_or_else(|| enclosed_control(point))
+    }
+
+    fn occluded<O>(&self, remaining: &mut usize, occluded: &mut O) -> Result<bool>
+    where
+        O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
+    {
+        let Some(bounds) = &self.enclosed else {
+            return occluded(&self.controls, remaining);
+        };
+        // Positive rational weights place the complete tensor in the convex
+        // hull of its Cartesian controls. Eight corners span their outward AABB.
+        spend(remaining, 8 * bounds.len() + 8)?;
+        let mut world = None;
+        for &[x, y, z, w] in bounds {
+            let cartesian = [x, y, z].map(|v| v.div(w));
+            if cartesian.iter().any(|v| !v.is_finite()) {
+                return Ok(false);
+            }
+            world = Some(world.map_or(cartesian, |b| zip(b, cartesian, Interval::hull)));
+        }
+        let [x, y, z] = world.ok_or("empty native Form occlusion box")?;
+        let corners: [HPoint; 8] = std::array::from_fn(|i| {
+            HPoint::new(
+                if i & 1 == 0 { x.lo } else { x.hi },
+                if i & 2 == 0 { y.lo } else { y.hi },
+                if i & 4 == 0 { z.lo } else { z.hi },
+                1.,
+            )
+        });
+        occluded(&corners, remaining)
+    }
 }
 #[derive(Clone)]
 struct JoinBand {
@@ -64,9 +171,7 @@ pub struct PreparedFace {
     joins: Vec<JoinBand>,
 }
 fn spend(remaining: &mut usize, work: usize) -> Result<()> {
-    *remaining = remaining
-        .checked_sub(work)
-        .ok_or("Form face selection exceeded its work budget")?;
+    *remaining = remaining.checked_sub(work).ok_or(QueryError::Budget)?;
     Ok(())
 }
 fn valid_controls(controls: &[HPoint]) -> bool {
@@ -206,7 +311,7 @@ impl PreparedFace {
                                 uncertain = error;
                             }
                         }
-                        Err(error) if error == CANCELLED => return Err(error),
+                        Err(error) if error == QueryError::Cancelled => return Err(error),
                         Err(error) => uncertain = Some(error),
                     }
                 }
@@ -243,7 +348,7 @@ impl PreparedFace {
                     .checked_mul(tile.degree[0] + tile.degree[1] + 2)
                     .ok_or("native Form reconstruction work overflowed")?;
                 spend(search.remaining, work)?;
-                FaceVisibilityNode::Split(split_tile(tile, visit.depth % 2)?)
+                FaceVisibilityNode::Split(split_tile(tile, visit.depth % 2, search.remaining)?)
             }
             None => self.visible_tile(
                 proj,
@@ -297,7 +402,7 @@ impl PreparedFace {
                                 uncertain = error;
                             }
                         }
-                        Err(error) if error == CANCELLED => return Err(error),
+                        Err(error) if error == QueryError::Cancelled => return Err(error),
                         Err(error) => uncertain = Some(error),
                     }
                 }
@@ -350,19 +455,18 @@ impl PreparedFace {
         let work = tile
             .controls
             .len()
-            .checked_mul(2 * (p + q + 2) + 16)
+            .checked_mul(3 * (p + q + 2) + 16)
             .and_then(|work| {
-                work.checked_add(region.vertices().len() * (2 + witnesses) + 4 * witnesses + 12)
+                work.checked_add(region.vertices().len() * (2 + 2 * witnesses) + 4 * witnesses + 12)
             })
             .ok_or("Form visibility work size overflowed")?;
         spend(remaining, work)?;
         if !valid_controls(&tile.controls) {
             return Err("invalid prepared Form visibility coefficients".into());
         }
-        let Some(projected) = project_tile(proj, tile)? else {
+        let Some(bbox) = project_tile(proj, tile)? else {
             return Ok(FaceVisibilityNode::Hidden);
         };
-        let bbox = bounds(&projected)?;
         if visibility_outside(region, bbox) {
             return Ok(FaceVisibilityNode::Hidden);
         }
@@ -385,19 +489,22 @@ impl PreparedFace {
                 continue;
             }
             material = true;
-            let world = match corner {
-                Some(index) => *tile
-                    .controls
-                    .get(index)
-                    .ok_or("missing Form material corner")?,
-                None => eval_tile(tile, local)?,
+            let (world, enclosed) = match corner {
+                Some(index) => {
+                    let point = tile
+                        .controls
+                        .get(index)
+                        .ok_or("missing Form material corner")?;
+                    (*point, tile.bounded_control(index, point))
+                }
+                None => (eval_tile(tile, local)?, enclosed_tile_value(tile, local)?),
             };
-            if witness_visible(proj, region, world, remaining, visible)? {
+            if witness_visible(proj, region, world, enclosed, remaining, visible)? {
                 return Ok(FaceVisibilityNode::Visible);
             }
         }
         if (!material && self.empty_tile(tile, remaining)?)
-            || occluded_hull(&tile.controls, remaining)?
+            || tile.occluded(remaining, occluded_hull)?
         {
             return Ok(FaceVisibilityNode::Hidden);
         }
@@ -410,7 +517,7 @@ impl PreparedFace {
         if visit.depth == MAX_DEPTH {
             return Err("Form face visibility remains unresolved; move the selection boundary or view slightly".into());
         }
-        let children = split_tile(tile, visit.depth % 2)?;
+        let children = split_tile(tile, visit.depth % 2, remaining)?;
         Ok(FaceVisibilityNode::Split(children))
     }
 
@@ -441,17 +548,24 @@ impl PreparedFace {
                     if self.inside(uv, &mut work)? != Some(true) {
                         continue;
                     }
-                    spend(&mut work, tensor + region.vertices().len() + 16)?;
-                    if witness_visible(proj, region, eval_tile(tile, local)?, &mut work, visible)? {
+                    spend(&mut work, 2 * tensor + region.vertices().len() * 2 + 16)?;
+                    if witness_visible(
+                        proj,
+                        region,
+                        eval_tile(tile, local)?,
+                        enclosed_tile_value(tile, local)?,
+                        &mut work,
+                        visible,
+                    )? {
                         return Ok(true);
                     }
                 }
             }
-            Ok::<_, String>(false)
+            Ok::<_, QueryError>(false)
         })();
         spend(remaining, allowance - work)?;
         match found {
-            Err(error) if error == CANCELLED => Err(error),
+            Err(error) if error == QueryError::Cancelled => Err(error),
             Ok(found) => Ok(found),
             Err(_) => Ok(false),
         }
@@ -486,8 +600,8 @@ impl PreparedFace {
                     let probe = (|| -> Result<Option<bool>> {
                         spend(
                             &mut remaining,
-                            tile.controls.len() * (tile.degree[0] + tile.degree[1] + 2)
-                                + region.vertices().len()
+                            2 * tile.controls.len() * (tile.degree[0] + tile.degree[1] + 2)
+                                + region.vertices().len() * 2
                                 + 4,
                         )?;
                         if self.inside(uv, &mut remaining)? != Some(true) {
@@ -496,13 +610,11 @@ impl PreparedFace {
                         root_material += 1;
                         material += 1;
                         let world = eval_tile(tile, local)?;
-                        let projected =
-                            project_controls(proj, &[world, world]).map_err(str::to_owned)?;
-                        let Some(screen) = projected.as_ref().and_then(|points| points.first())
-                        else {
-                            return Ok(None);
-                        };
-                        if !contains(region, [screen[0] / screen[2], screen[1] / screen[2]]) {
+                        let screen = screen::project_bounds(
+                            proj,
+                            std::iter::once(enclosed_tile_value(tile, local)?),
+                        )?;
+                        if !screen.is_some_and(|bounds| region_contains_box(region, bounds)) {
                             return Ok(None);
                         }
                         root_region += 1;
@@ -527,7 +639,7 @@ impl PreparedFace {
                     }
                 }
             }
-            let certificate = occluded_hull(&tile.controls, &mut remaining);
+            let certificate = tile.occluded(&mut remaining, occluded_hull);
             certified += usize::from(certificate == Ok(true));
             roots += 1;
             if index < 8 {
@@ -560,12 +672,11 @@ impl PreparedFace {
             .controls
             .len()
             .checked_mul(p + q + 2)
-            .and_then(|work| work.checked_add(region.vertices().len() * 6))
+            .and_then(|work| work.checked_add(region.vertices().len() * 12))
             .ok_or("Form face work size overflowed")?;
         spend(remaining, work)?;
-        let projected = project_tile(proj, tile)?
+        let bounds = project_tile(proj, tile)?
             .ok_or("Form face projection changed its near-plane coverage")?;
-        let bounds = bounds(&projected)?;
         let rect = region.rect_bounds();
         let crossing = region.crossing() && region.vertices().len() == 0;
         if disjoint(bounds, rect) && (crossing || self.empty_tile(tile, remaining)?) {
@@ -582,18 +693,16 @@ impl PreparedFace {
                 tile.uv[1][0] * (1.0 - local[1]) + tile.uv[1][1] * local[1],
             ];
             if self.inside(uv, remaining)? == Some(true) {
-                let world = eval_tile(tile, local)?;
-                let screen = project_controls(proj, &[world, world])
-                    .map_err(str::to_owned)?
-                    .ok_or("Form material witness is behind the camera")?;
-                let point = screen.first().ok_or("missing projected Form witness")?;
-                let point = [point[0] / point[2], point[1] / point[2]];
-                if point.iter().any(|value| !value.is_finite()) {
-                    return Err("Form material witness projection overflowed".into());
+                let screen = screen::project_bounds(
+                    proj,
+                    std::iter::once(enclosed_tile_value(tile, local)?),
+                )?
+                .ok_or("Form material witness is behind the camera")?;
+                if crossing && region_contains_box(region, screen) {
+                    return Ok(true);
                 }
-                let inside = contains(region, point);
-                if inside == crossing {
-                    return Ok(inside);
+                if !crossing && visibility_outside(region, screen) {
+                    return Ok(false);
                 }
             }
         }
@@ -611,7 +720,7 @@ impl PreparedFace {
                     .into(),
             );
         }
-        let children = split_tile(tile, depth % 2)?;
+        let children = split_tile(tile, depth % 2, remaining)?;
         let left = self.classify(proj, region, &children[0], remaining, depth + 1);
         if left == Ok(crossing) {
             return left;
@@ -640,10 +749,10 @@ impl PreparedFace {
                     })
                 })
                 .collect();
-            let Some(projected) = project_controls(proj, &corners).map_err(str::to_owned)? else {
+            let Some(box_) = screen::project_bounds(proj, corners.iter().map(enclosed_control))?
+            else {
                 continue;
             };
-            let box_ = bounds(&projected)?;
             if !region_contains_box(region, box_) && !visibility_outside(region, box_) {
                 return Err(
                     "selection boundary crosses a native Form vertex's recorded trim uncertainty"
@@ -709,7 +818,7 @@ enum FaceVisibilityNode {
 enum FaceVisibilityPass {
     Visible,
     Hidden,
-    Cutoff(Option<String>),
+    Cutoff(Option<QueryError>),
 }
 
 #[derive(Clone, Copy)]
@@ -765,15 +874,30 @@ impl FaceVisibilitySearch<'_> {
             .map(|entry| entry.proof))
     }
     fn remember(&mut self, visit: FaceVisibilityVisit, proof: FaceVisibilityProof) -> Result<()> {
-        spend(self.remaining, 1)?;
         let slot = Self::slot(visit);
+        let directory = if self.pages.is_empty() {
+            Self::SLOTS / Self::PAGE
+        } else {
+            0
+        };
+        let page = if self
+            .pages
+            .get(slot / Self::PAGE)
+            .and_then(Option::as_ref)
+            .is_none()
+        {
+            Self::PAGE
+        } else {
+            0
+        };
+        // A memo is optional even if the previous proof spent the last unit.
+        // Charge only a write that can run to completion.
+        if *self.remaining < 1 + directory + page {
+            return Ok(());
+        }
+        spend(self.remaining, 1)?;
         if self.pages.is_empty() {
             let count = Self::SLOTS / Self::PAGE;
-            // Memoization is optional. A small remaining work account can
-            // continue the exact traversal without initializing a cache.
-            if *self.remaining < count {
-                return Ok(());
-            }
             spend(self.remaining, count)?;
             self.pages
                 .try_reserve_exact(count)
@@ -785,9 +909,6 @@ impl FaceVisibilitySearch<'_> {
             .get_mut(slot / Self::PAGE)
             .ok_or("native Form visibility memo page is missing")?;
         if page.is_none() {
-            if *self.remaining < Self::PAGE {
-                return Ok(());
-            }
             spend(self.remaining, Self::PAGE)?;
             let mut entries = Vec::new();
             entries
@@ -863,6 +984,12 @@ fn ray_crosses(
             a[0] > query[0] && (a[1] > query[1]) != (b[1] > query[1]),
         ));
     }
+    // A strict comparison to a representable query survives correctly rounded
+    // division. Equality is inconclusive, including at a rounded endpoint.
+    let bounds = projected_bounds(controls)?;
+    if bounds[2] < query[0] || bounds[1] > query[1] || bounds[3] < query[1] {
+        return Ok(Some(false));
+    }
     for endpoint in [controls.first(), controls.last()].into_iter().flatten() {
         let point = endpoint
             .project()
@@ -883,7 +1010,7 @@ fn ray_crosses(
         MAX_DEPTH.saturating_sub(depth),
         remaining,
     )
-    .map_err(|error| format!("Form trim parity could not be certified: {error:?}"))
+    .map_err(QueryError::TrimProof)
 }
 fn curve_clear(
     controls: &[HPoint],
@@ -892,24 +1019,28 @@ fn curve_clear(
     depth: usize,
 ) -> Result<bool> {
     spend(remaining, controls.len() * (controls.len() + 1) / 2)?;
-    let bbox = projected_bounds(controls)?;
-    if disjoint(bbox, rect) {
-        return Ok(true);
+    if let Some([a, b]) = axis_aligned_trim(controls) {
+        return Ok(disjoint(
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ],
+            rect,
+        ));
     }
-    if axis_aligned_trim(controls).is_some()
-        || depth == 12
-        || (bbox[0] >= rect[0] && bbox[1] >= rect[1] && bbox[2] <= rect[2] && bbox[3] <= rect[3])
-    {
-        return Ok(false);
-    }
-    let (left, right) = split_curve(controls)?;
-    Ok(curve_clear(&left, rect, remaining, depth + 1)?
-        && curve_clear(&right, rect, remaining, depth + 1)?)
+    let enclosed = controls
+        .iter()
+        .map(|p| p.to_array().map(Interval::point))
+        .collect::<Vec<_>>();
+    enclosure::curve_clear(&enclosed, rect, remaining, depth)
 }
 fn witness_visible<V>(
     proj: &Proj,
     region: &impl RegionBoundary,
     world: HPoint,
+    enclosed: [Interval; 4],
     remaining: &mut usize,
     visible: &mut V,
 ) -> Result<bool>
@@ -919,42 +1050,60 @@ where
     let point = world
         .project()
         .ok_or("invalid exact Form material visibility witness")?;
-    let screen = project_controls(proj, &[world, world])
-        .map_err(str::to_owned)?
+    let screen = screen::project_bounds(proj, std::iter::once(enclosed))?
         .ok_or("Form material visibility witness changed camera coverage")?;
-    let screen = screen
-        .first()
-        .ok_or("missing Form material visibility projection")?;
-    if screen[2] < f64::MIN_POSITIVE {
-        return Err("Form material visibility witness has a vanishing projected weight".into());
-    }
-    let screen = [screen[0] / screen[2], screen[1] / screen[2]];
-    if screen.iter().any(|v| !v.is_finite()) {
-        return Err("Form material visibility projection overflowed".into());
-    }
-    if contains(region, screen) {
+    if region_contains_box(region, screen) {
         visible(point, remaining)
     } else {
         Ok(false)
     }
 }
-fn split_curve(controls: &[HPoint]) -> Result<(Vec<HPoint>, Vec<HPoint>)> {
+fn split_curve(controls: &[HPoint], fraction: f64) -> Result<(Vec<HPoint>, Vec<HPoint>)> {
     if !valid_controls(controls) {
         return Err("invalid Form Bezier coefficients".into());
     }
     let raw: Vec<_> = controls.iter().map(|p| p.to_array()).collect();
-    let (a, b) = crate::eval::query::halves(&raw);
+    let (a, b) = crate::eval::query::split_at(&raw, fraction);
     Ok((
         a.into_iter().map(control).collect(),
         b.into_iter().map(control).collect(),
     ))
 }
-fn split_tile(tile: &Tile, axis: usize) -> Result<[Tile; 2]> {
+fn split_tile(tile: &Tile, axis: usize, remaining: &mut usize) -> Result<[Tile; 2]> {
+    let [start, end] = *tile
+        .uv
+        .get(axis)
+        .ok_or("invalid Form tensor split direction")?;
+    let middle = start.midpoint(end);
+    if !(start < middle && middle < end) {
+        return Err("Form surface has no representable interior cut in its native interval".into());
+    }
+    let sum = crate::geom::expansion::two_sum;
+    let fraction = if sum(middle, -start) == sum(end, -middle) {
+        Interval::point(0.5)
+    } else {
+        // The rounded middle can lie at another fraction of the parent. Use
+        // that very UV cut for both restrictions; scale first for huge spans.
+        let [a, b, m] = [start, end, middle].map(Interval::point);
+        let [a, b, m] = if (end - start).is_finite() {
+            [a, b, m]
+        } else {
+            [a, b, m].map(|x| x.scale(0.5))
+        };
+        m.sub(a)
+            .div(b.sub(a))
+            .intersect(Interval::UNIT)
+            .ok_or("unresolved Form tensor split fraction")?
+    };
+    if !fraction.is_finite() || fraction.lo <= 0.0 || fraction.hi >= 1.0 {
+        return Err("unresolved Form tensor split fraction".into());
+    }
+    let nominal = fraction.lo.midpoint(fraction.hi);
     let [p, q] = tile.degree;
     let mut nets = [Vec::new(), Vec::new()];
     if axis == 0 {
         for row in tile.controls.chunks_exact(p + 1) {
-            let (left, right) = split_curve(row)?;
+            let (left, right) = split_curve(row, nominal)?;
             nets[0].extend(left);
             nets[1].extend(right);
         }
@@ -972,7 +1121,7 @@ fn split_tile(tile: &Tile, axis: usize) -> Result<[Tile; 2]> {
                         .ok_or("missing Form surface column")
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let (left, right) = split_curve(&column)?;
+            let (left, right) = split_curve(&column, nominal)?;
             for (net, points) in nets.iter_mut().zip([left, right]) {
                 for (j, point) in points.into_iter().enumerate() {
                     *net.get_mut(j * (p + 1) + i)
@@ -981,11 +1130,6 @@ fn split_tile(tile: &Tile, axis: usize) -> Result<[Tile; 2]> {
             }
         }
     }
-    let [start, end] = *tile
-        .uv
-        .get(axis)
-        .ok_or("invalid Form tensor split direction")?;
-    let middle = start * 0.5 + end * 0.5;
     let mut low = tile.uv;
     let mut high = tile.uv;
     low.get_mut(axis)
@@ -993,15 +1137,32 @@ fn split_tile(tile: &Tile, axis: usize) -> Result<[Tile; 2]> {
     high.get_mut(axis)
         .ok_or("invalid Form tensor split direction")?[0] = middle;
     let [left, right] = nets;
+    let enclosed;
+    let source = if let Some(bounds) = &tile.enclosed {
+        bounds.as_slice()
+    } else {
+        enclosed = tile.bounded_controls().collect::<Vec<_>>();
+        &enclosed
+    };
+    let [a, b] = crate::eval::ray_tensor::split_native_tensor(
+        source,
+        [p + 1, q + 1],
+        axis,
+        fraction,
+        remaining,
+    )
+    .map_err(QueryError::Subdivision)?;
     Ok([
         Tile {
             degree: tile.degree,
             uv: low,
+            enclosed: Tile::restriction(&left, a)?,
             controls: left,
         },
         Tile {
             degree: tile.degree,
             uv: high,
+            enclosed: Tile::restriction(&right, b)?,
             controls: right,
         },
     ])
@@ -1023,42 +1184,29 @@ fn eval_tile(tile: &Tile, local: [f64; 2]) -> Result<HPoint> {
         .collect::<Result<Vec<_>>>()?;
     eval_curve(&rows, local[1])
 }
-fn project_tile(proj: &Proj, tile: &Tile) -> Result<Option<Vec<[f64; 3]>>> {
-    let mut projected = Vec::new();
-    let mut front = 0;
-    let mut behind = 0;
-    for row in tile.controls.chunks_exact(tile.degree[0] + 1) {
-        match project_controls(proj, row).map_err(str::to_owned)? {
-            Some(row) => {
-                front += 1;
-                projected.extend(row);
-            }
-            None => behind += 1,
+/// Enclose the material point of the stored tensor before perspective division.
+fn enclosed_tile_value(tile: &Tile, local: [f64; 2]) -> Result<[Interval; 4]> {
+    use crate::eval::ray_tensor::value_in_place;
+    let [u, v] = local.map(Interval::point);
+    let mut rows = [[Interval::ZERO; 4]; MAX_DEGREE + 1];
+    let outputs = rows
+        .get_mut(..=tile.degree[1])
+        .ok_or("invalid Form witness degree")?;
+    let mut row = [[Interval::ZERO; 4]; MAX_DEGREE + 1];
+    let controls = row
+        .get_mut(..=tile.degree[0])
+        .ok_or("invalid Form witness degree")?;
+    let mut source = tile.bounded_controls();
+    for out in outputs.iter_mut() {
+        for enclosed in controls.iter_mut() {
+            *enclosed = source.next().ok_or("missing Form witness coefficient")?;
         }
+        *out = value_in_place(controls, u).ok_or("missing Form witness row")?;
     }
-    if front != 0 && behind != 0 {
-        return Err("the Form face crosses the camera near plane; rotate or zoom out".into());
-    }
-    if front == 0 {
-        return Ok(None);
-    }
-    if projected.iter().any(|point| point[2] < f64::MIN_POSITIVE) {
-        return Err("Form surface projection has vanishing rational weights".into());
-    }
-    Ok(Some(projected))
+    value_in_place(outputs, v).ok_or_else(|| "missing Form witness controls".into())
 }
-fn bounds(controls: &[[f64; 3]]) -> Result<[f64; 4]> {
-    projected_bounds(
-        &controls
-            .iter()
-            .map(|point| HPoint {
-                x: point[0],
-                y: point[1],
-                z: 0.0,
-                w: point[2],
-            })
-            .collect::<Vec<_>>(),
-    )
+fn project_tile(proj: &Proj, tile: &Tile) -> Result<Option<[f64; 4]>> {
+    screen::project_bounds(proj, tile.bounded_controls())
 }
 fn disjoint(a: [f64; 4], b: [f64; 4]) -> bool {
     a[2] < b[0] || a[3] < b[1] || a[0] > b[2] || a[1] > b[3]

@@ -1,5 +1,6 @@
 //! Screen-space predicates for projected rational tensor hulls.
-use super::{Proj, Result, MAX_DEGREE};
+use super::{Interval, Proj, Result, MAX_DEGREE};
+use std::cmp::Ordering;
 /// Screen-space selection, with a rectangular enclosure for the optional lasso.
 pub struct Region {
     /// Left, top, right, bottom.
@@ -93,6 +94,73 @@ pub fn project_hull(
     Ok(Some(result))
 }
 
+/// Positive clip weights make the projection of the rational patch a convex
+/// combination of the projected controls. Enclose each matrix product and sum,
+/// perspective division and viewport mapping before taking their coordinate hull.
+pub(super) fn project_bounds(
+    proj: &Proj,
+    controls: impl ExactSizeIterator<Item = [Interval; 4]>,
+) -> Result<Option<[f64; 4]>> {
+    if controls.len() == 0
+        || controls.len() > (MAX_DEGREE + 1) * (MAX_DEGREE + 1)
+        || proj.origin.iter().chain(&proj.size).any(|x| !x.is_finite())
+        || proj.size.iter().any(|x| *x <= 0.0)
+        || proj.matrix.iter().flatten().any(|x| !x.is_finite())
+    {
+        return Err("invalid Form face projection input".into());
+    }
+    let mut bounds: Option<[Interval; 2]> = None;
+    let mut behind = false;
+    for world in controls {
+        if world.iter().any(|v| !v.is_finite()) || world[3].lo < f64::MIN_POSITIVE {
+            return Err("invalid Form surface projection coefficients".into());
+        }
+        let clip = |row: [f64; 4]| {
+            world
+                .into_iter()
+                .zip(row)
+                .fold(Interval::ZERO, |sum, (v, coefficient)| {
+                    sum.add(v.scale(coefficient))
+                })
+        };
+        let cx = clip(proj.matrix.map(|[x, _, _, _]| x));
+        let cy = clip(proj.matrix.map(|[_, y, _, _]| y));
+        let cw = clip(proj.matrix.map(|[_, _, _, w]| w));
+        let near = world[3].scale(1e-9);
+        if cw.hi <= near.lo {
+            behind = true;
+            continue;
+        }
+        if cw.lo <= near.hi {
+            return Err("the Form face crosses the camera near plane; rotate or zoom out".into());
+        }
+        // Centre + (clip coordinate / w) * half size. Keeping the viewport
+        // centre independent of the clip coordinate preserves small offsets
+        // when an identity projection is centred at screen zero.
+        let screen = |v: Interval, origin: f32, size: f32, flip: f64| {
+            let half = f64::from(size) * 0.5;
+            let origin = f64::from(origin);
+            let centre = Interval::point(origin).sub(Interval::point(-half));
+            centre.add(v.div(cw).scale(flip * half))
+        };
+        let point = [
+            screen(cx, proj.origin[0], proj.size[0], 1.0),
+            screen(cy, proj.origin[1], proj.size[1], -1.0),
+        ];
+        if point.iter().any(|v| !v.is_finite()) {
+            return Err("Form surface projection overflowed".into());
+        }
+        bounds = Some(match bounds {
+            None => point,
+            Some([x, y]) => [x.hull(point[0]), y.hull(point[1])],
+        });
+    }
+    if behind && bounds.is_some() {
+        return Err("the Form face crosses the camera near plane; rotate or zoom out".into());
+    }
+    Ok(bounds.map(|[x, y]| [x.lo, y.lo, x.hi, y.hi]))
+}
+
 /// The rectangle encloses the complete projected image. No polygon boundary in
 /// that connected rectangle makes membership constant; an outside probe then
 /// proves that the whole image misses even a concave or self-intersecting lasso.
@@ -135,48 +203,62 @@ pub fn contains(region: &impl RegionBoundary, point: [f64; 2]) -> bool {
     }
     let mut inside = false;
     for (a, b) in region.vertices().zip(region.vertices().cycle().skip(1)) {
-        if (a[1] > point[1]) != (b[1] > point[1])
-            && point[0] < (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0]
-        {
-            inside = !inside;
+        if (a[1] > point[1]) != (b[1] > point[1]) && point[0] < a[0].max(b[0]) {
+            // Half-open vertical range and a strict rightward ray: a zero
+            // orientation is no crossing, in either traversal direction.
+            if point[0] < a[0].min(b[0]) || orientation(a, b, point) == b[1].total_cmp(&a[1]) {
+                inside = !inside;
+            }
         }
     }
     inside
 }
 pub(super) fn region_contains_box(region: &impl RegionBoundary, bounds: [f64; 4]) -> bool {
-    if !contains(region, [bounds[0], bounds[1]]) || !contains(region, [bounds[2], bounds[3]]) {
+    let rect = region.rect_bounds();
+    if bounds[0] < rect[0] || bounds[1] < rect[1] || bounds[2] > rect[2] || bounds[3] > rect[3] {
         return false;
     }
     if region.vertices().len() == 0 {
         return true;
     }
-    region
-        .vertices()
-        .zip(region.vertices().cycle().skip(1))
-        .all(|(a, b)| !segment_touches_box(a, b, bounds))
+    // With no boundary touching the connected rectangle, the membership
+    // of one corner proves membership of every point in the rectangle.
+    contains(region, [bounds[0], bounds[1]])
+        && region
+            .vertices()
+            .zip(region.vertices().cycle().skip(1))
+            .all(|(a, b)| !segment_touches_box(a, b, bounds))
 }
-/// Whether a closed line segment intersects the closed screen rectangle.
-pub fn segment_touches_box(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> bool {
-    let (mut low, mut high) = (0.0_f64, 1.0_f64);
-    for ((start, end), [min, max]) in a
-        .into_iter()
-        .zip(b)
-        .zip([[rect[0], rect[2]], [rect[1], rect[3]]])
-    {
-        let delta = end - start;
-        if delta == 0.0 {
-            if start < min || start > max {
-                return false;
-            }
-        } else {
-            let x = (min - start) / delta;
-            let y = (max - start) / delta;
-            low = low.max(x.min(y));
-            high = high.min(x.max(y));
-            if low > high {
-                return false;
-            }
-        }
+// Sign of (b-a) x (c-a). A clear interval sign is cheap. At an ambiguous
+// or overflowed determinant compare the exact six signed binary64 products.
+fn orientation(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Ordering {
+    let [ax, ay] = a.map(Interval::point);
+    let [bx, by] = b.map(Interval::point);
+    let [cx, cy] = c.map(Interval::point);
+    let det = bx.sub(ax).mul(cy.sub(ay)).sub(by.sub(ay).mul(cx.sub(ax)));
+    if det.lo > 0.0 {
+        return Ordering::Greater;
     }
-    true
+    if det.hi < 0.0 {
+        return Ordering::Less;
+    }
+    // Validation excludes nonfinite vertices. An undecidable orientation
+    // in the stand-alone contact predicate must still allow contact.
+    crate::geom::expansion::orient2d_sign(a, b, c).unwrap_or(Ordering::Equal)
+}
+
+/// The segment and the box have three possible separating axes: the two
+/// coordinate axes and the normal to the segment. Strict separation leaves
+/// boundary contact intact, including for a zero-length segment or thin box.
+pub fn segment_touches_box(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> bool {
+    let [l, t, r, d] = rect;
+    if a[0].max(b[0]) < l || a[0].min(b[0]) > r || a[1].max(b[1]) < t || a[1].min(b[1]) > d {
+        return false;
+    }
+    // The extrema of orientation over the rectangle lie at opposite
+    // corners selected by the signs of its x and y coefficients.
+    let (xmin, xmax) = if b[1] >= a[1] { (r, l) } else { (l, r) };
+    let (ymin, ymax) = if b[0] >= a[0] { (t, d) } else { (d, t) };
+    orientation(a, b, [xmin, ymin]) != Ordering::Greater
+        && orientation(a, b, [xmax, ymax]) != Ordering::Less
 }

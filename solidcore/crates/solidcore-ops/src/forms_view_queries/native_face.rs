@@ -1,20 +1,18 @@
 //! Assemble one kernel region query from the canonical face, edge uses and shared vertices.
 use super::pcurve_pieces;
 pub use solidcore::eval::forms_view_queries::native_face::{
-    contains, project_hull, segment_touches_box, visibility_outside, PreparedFace, Region,
-    RegionBoundary, CANCELLED,
+    contains, project_hull, segment_touches_box, visibility_outside, PreparedFace, QueryError,
+    Region, RegionBoundary, CANCELLED,
 };
 use solidcore::eval::{forms_view_queries::native_face::FaceBuilder, SurfaceEval};
 /// Homogeneous coefficients of a surface visibility hull.
 pub use solidcore::nurbs::math::CPoint as Control;
 use solidcore_convert::vec3;
 use solidcore_record::brep::{Brep, Loop, Surface};
-type Result<T> = std::result::Result<T, String>;
+type Result<T> = std::result::Result<T, QueryError>;
 const MAX_CONTROLS: usize = solidcore::eval::form_guide_curves::MAX_CONTROLS;
 fn spend(remaining: &mut usize, work: usize) -> Result<()> {
-    *remaining = remaining
-        .checked_sub(work)
-        .ok_or("Form face selection exceeded its work budget")?;
+    *remaining = remaining.checked_sub(work).ok_or(QueryError::Budget)?;
     Ok(())
 }
 fn tensor_work<T>(u: &[f64], v: &[f64], rows: &[Vec<T>]) -> Result<usize> {
@@ -164,12 +162,31 @@ mod tests {
             knots: vec![0.0, 0.0, 1.0, 1.0],
             points: vec![[0.0, 0.0], [1.0, 0.0]],
         };
-        assert!(pcurve_pieces(&curve, [0.0, 1.0], &mut 0).is_err());
+        assert_eq!(
+            pcurve_pieces(&curve, [0.0, 1.0], &mut 0),
+            Err(QueryError::Budget)
+        );
+        // The record passes its 12-unit conversion; extracting the span then exhausts the same account.
+        assert_eq!(
+            pcurve_pieces(&curve, [0.0, 1.0], &mut 12),
+            Err(QueryError::Budget)
+        );
+        let count = MAX_CONTROLS - 1;
+        let mut knots = vec![0.0, 0.0];
+        knots.extend((1..count - 1).map(|k| k as f64));
+        knots.extend([count as f64 - 1.0; 2]);
         let oversized = Curve2::Spline {
-            knots: vec![0.0; MAX_CONTROLS + 1],
-            points: Vec::new(),
+            knots: knots.clone(),
+            points: (0..count).map(|k| [k as f64, 0.0]).collect(),
         };
-        assert!(pcurve_pieces(&oversized, [0.0, 1.0], &mut 0).is_err());
+        let mut budget = usize::MAX;
+        assert_eq!(
+            pcurve_pieces(&oversized, [0.0, 1.0], &mut budget)
+                .unwrap_err()
+                .to_string(),
+            "raw Form pcurve exceeds its borrowed-size budget"
+        );
+        assert_eq!(budget, usize::MAX);
         let plane = Surface::Plane {
             origin: [0.0; 3],
             u_axis: [1.0, 0.0, 0.0],
@@ -177,17 +194,31 @@ mod tests {
         };
         assert!(preflight_surface(&plane, &mut 0).is_err());
         let oversized = Surface::Spline {
-            u_knots: vec![0.0; MAX_CONTROLS + 1],
-            v_knots: Vec::new(),
-            points: Vec::new(),
+            u_knots: knots,
+            v_knots: vec![0., 0., 1., 1.],
+            points: (0..count)
+                .map(|k| vec![[k as f64, 0., 0.], [k as f64, 1., 0.]])
+                .collect(),
         };
-        assert!(preflight_surface(&oversized, &mut 0).is_err());
+        assert_eq!(
+            preflight_surface(&oversized, &mut budget)
+                .unwrap_err()
+                .to_string(),
+            "raw Form tensor exceeds its borrowed-size budget"
+        );
+        assert_eq!(budget, usize::MAX);
         let ragged = Surface::Spline {
             u_knots: vec![0.0, 0.0, 1.0, 1.0],
             v_knots: vec![0.0, 0.0, 1.0, 1.0],
             points: vec![vec![[0.0; 3]], vec![[0.0; 3]; 2]],
         };
-        assert!(preflight_surface(&ragged, &mut 1_000_000).is_err());
+        assert_eq!(
+            preflight_surface(&ragged, &mut budget)
+                .unwrap_err()
+                .to_string(),
+            "raw Form tensor has an invalid or excessive coefficient shape"
+        );
+        assert_eq!(budget, usize::MAX);
     }
 
     #[test]

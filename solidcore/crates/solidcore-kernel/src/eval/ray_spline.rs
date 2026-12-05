@@ -11,11 +11,14 @@ const MAX_KNOTS: usize = MAX_CONTROLS + MAX_DEGREE + 1;
 pub const MAX_SPANS: usize = 4_096;
 const MAX_TRIM_DEPTH: usize = 24;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SplineError {
+    #[error("invalid spline")]
     InvalidSpline,
+    #[error("spline proof budget exhausted")]
     Budget,
-    Proof(ProofError),
+    #[error("spline proof failed: {0}")]
+    Proof(#[source] ProofError),
 }
 impl From<ProofError> for SplineError {
     fn from(error: ProofError) -> Self {

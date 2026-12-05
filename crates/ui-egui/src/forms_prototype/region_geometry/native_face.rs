@@ -1,23 +1,42 @@
 //! Convert viewport inputs and display-occlusion callbacks for the native-face query.
 use super::super::curves::projection;
 use crate::{selection::BoxSel, viewport::Proj};
-pub(super) use exact::{Control, PreparedFace};
+pub(super) use exact::{Control, PreparedFace, QueryError};
 use solidcraft_engine::doc::kernel::Body;
 use solidcraft_kernel::{api::Vec3, services::forms_view_queries::native_face as exact};
 
 type Result<T> = std::result::Result<T, String>;
 pub(super) fn prepare(body: &Body, native_face: usize, remaining: &mut usize) -> Result<PreparedFace> {
-    exact::prepare(body.record(), native_face, remaining)
+    exact::prepare(body.record(), native_face, remaining).map_err(|error| error.to_string())
 }
 pub(super) fn group_has_visible(
     faces: &[PreparedFace],
     proj: &Proj,
     area: &BoxSel,
     remaining: &mut usize,
+    cancelled: impl Fn() -> bool,
     visible: &mut impl FnMut(Vec3, &mut usize) -> Result<bool>,
     occluded: &mut impl FnMut(&[Control], &mut usize) -> Result<bool>,
 ) -> Result<bool> {
-    PreparedFace::group_has_visible(faces, &projection(proj), area, remaining, &mut |p, budget| visible(Vec3::new(p.x, p.y, p.z), budget), occluded)
+    PreparedFace::group_has_visible(
+        faces,
+        &projection(proj),
+        area,
+        remaining,
+        &mut |p, budget| {
+            if cancelled() {
+                return Err(QueryError::Cancelled);
+            }
+            visible(Vec3::new(p.x, p.y, p.z), budget).map_err(QueryError::Callback)
+        },
+        &mut |controls, budget| {
+            if cancelled() {
+                return Err(QueryError::Cancelled);
+            }
+            occluded(controls, budget).map_err(QueryError::Callback)
+        },
+    )
+    .map_err(|error| error.to_string())
 }
 #[cfg(test)]
 pub(super) fn diagnostic(
@@ -28,7 +47,13 @@ pub(super) fn diagnostic(
     visible: &mut impl FnMut(Vec3, &mut usize) -> Result<bool>,
     occluded: &mut impl FnMut(&[Control], &mut usize) -> Result<bool>,
 ) -> String {
-    face.visibility_diagnostic(&projection(proj), area, budget, &mut |p, budget| visible(Vec3::new(p.x, p.y, p.z), budget), occluded)
+    face.visibility_diagnostic(
+        &projection(proj),
+        area,
+        budget,
+        &mut |p, budget| visible(Vec3::new(p.x, p.y, p.z), budget).map_err(QueryError::Callback),
+        &mut |controls, budget| occluded(controls, budget).map_err(QueryError::Callback),
+    )
 }
 #[cfg(test)]
 mod tests {

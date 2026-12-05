@@ -17,7 +17,7 @@ pub fn pcurve_pieces(
     curve: &solidcore_record::brep::Curve2,
     range: [f64; 2],
     remaining: &mut usize,
-) -> Result<Vec<Vec<[f64; 4]>>, String> {
+) -> Result<Vec<Vec<[f64; 4]>>, native_face::QueryError> {
     use solidcore::eval::{form_guide_curves, ray_spline::clamp_trim_range};
     use solidcore_record::brep::Curve2;
     let (knots, count) = match curve {
@@ -36,7 +36,7 @@ pub fn pcurve_pieces(
     }
     *remaining = remaining
         .checked_sub(4 * count + knots.len())
-        .ok_or("Form face selection exceeded its work budget")?;
+        .ok_or(native_face::QueryError::Budget)?;
     let domain = [
         *knots.get(degree).ok_or("missing pcurve start knot")?,
         *knots.get(count).ok_or("missing pcurve end knot")?,

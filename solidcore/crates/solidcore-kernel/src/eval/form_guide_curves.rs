@@ -7,10 +7,25 @@ pub const MAX_CONTROLS: usize = 16_384;
 /// Maximum spline degree admitted to native Form guide extraction.
 pub const MAX_DEGREE: usize = 32;
 
-fn spend(remaining: &mut usize, work: usize) -> Result<()> {
+/// A spline restriction stopped before it could return its exact spans.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RestrictionError<T> {
+    /// The remaining selection work was insufficient.
+    #[error("exact Form curve extraction exceeded its work budget")]
+    Budget,
+    /// The knots or coefficients did not qualify for exact extraction.
+    #[error("{0}")]
+    Geometry(T),
+}
+impl<T: From<&'static str>> From<&'static str> for RestrictionError<T> {
+    fn from(message: &'static str) -> Self {
+        Self::Geometry(message.into())
+    }
+}
+fn spend(remaining: &mut usize, work: usize) -> std::result::Result<(), RestrictionError<String>> {
     *remaining = remaining
         .checked_sub(work)
-        .ok_or("exact native Form guide extraction exceeded its work budget")?;
+        .ok_or(RestrictionError::Budget)?;
     Ok(())
 }
 
@@ -22,7 +37,7 @@ pub fn source_curve(
 ) -> Result<Vec<Vec<[f64; 4]>>> {
     match source {
         source @ (Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. }) => {
-            spend(remaining, 128)?;
+            spend(remaining, 128).map_err(|error| error.to_string())?;
             let (form, form_interval) = form::curve(source, range).ok_or("native Form conic has no bounded exact rational form")?;
             // form_interval is essential: angle != form parameter on conics.
             spline_record(&form, form_interval, remaining)
@@ -32,7 +47,7 @@ pub fn source_curve(
             if points.len() < 2 || points.len() > MAX_CONTROLS {
                 return Err("native Form polyline exceeds its exact source budget".into());
             }
-            spend(remaining, points.len() * 4)?;
+            spend(remaining, points.len() * 4).map_err(|error| error.to_string())?;
             let mut knots = vec![0.0, 0.0];
             knots.extend((1..points.len() - 1).map(|index| index as f64));
             knots.extend([points.len() as f64 - 1.0; 2]);
@@ -63,7 +78,8 @@ fn spline_record(
             .checked_mul(4)
             .and_then(|work| work.checked_add(knots.len()))
             .ok_or("native Form spline work overflowed")?,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     let controls = match source {
         Curve::Spline { points, .. } => points.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
         Curve::RationalSpline { homogeneous, .. } => homogeneous.clone(),
@@ -80,7 +96,8 @@ fn restrict_spline(
     if controls.iter().any(|point| point[3] <= f64::MIN_POSITIVE) {
         return Err("native Form curve requires positive normal weights".into());
     }
-    Ok(restrict_bezier_spans(knots, controls, range, remaining)?
+    Ok(restrict_bezier_spans(knots, controls, range, remaining)
+        .map_err(|error| error.to_string())?
         .into_iter()
         .map(|piece| piece.controls)
         .collect())
@@ -93,7 +110,7 @@ pub fn restrict_bezier_spans(
     mut controls: Vec<[f64; 4]>,
     range @ [low, high]: [f64; 2],
     remaining: &mut usize,
-) -> Result<Vec<BezierPiece>> {
+) -> std::result::Result<Vec<BezierPiece>, RestrictionError<String>> {
     let degree = knots
         .len()
         .checked_sub(controls.len() + 1)
@@ -119,7 +136,8 @@ pub fn restrict_bezier_spans(
     for endpoint in range {
         for _ in knots.iter().filter(|value| **value == endpoint).count()..=degree {
             spend(remaining, controls.len() * (degree + 1))?;
-            (knots, controls) = insert_guide_knot(degree, &knots, &controls, endpoint)?;
+            (knots, controls) = insert_guide_knot(degree, &knots, &controls, endpoint)
+                .map_err(RestrictionError::Geometry)?;
         }
     }
     let first = knots
@@ -151,7 +169,8 @@ pub fn restrict_bezier_spans(
         }
         for _ in run.len()..degree {
             spend(remaining, controls.len() * (degree + 1))?;
-            (knots, controls) = insert_guide_knot(degree, &knots, &controls, value)?;
+            (knots, controls) = insert_guide_knot(degree, &knots, &controls, value)
+                .map_err(RestrictionError::Geometry)?;
             if controls.len() > MAX_CONTROLS {
                 return Err(
                     "native Form curve Bezier extraction exceeds its coefficient budget".into(),
@@ -159,7 +178,10 @@ pub fn restrict_bezier_spans(
             }
         }
     }
-    Ok(bezier_pieces(degree, &knots, &controls, remaining)?)
+    bounded_bezier_pieces(degree, &knots, &controls, remaining).map_err(|error| match error {
+        RestrictionError::Budget => RestrictionError::Budget,
+        RestrictionError::Geometry(message) => RestrictionError::Geometry(message.into()),
+    })
 }
 
 /// A rational Bézier span and its source parameter interval.
@@ -179,6 +201,18 @@ pub fn bezier_pieces(
     controls: &[[f64; 4]],
     remaining: &mut usize,
 ) -> std::result::Result<Vec<BezierPiece>, &'static str> {
+    bounded_bezier_pieces(degree, knots, controls, remaining).map_err(|error| match error {
+        RestrictionError::Budget => "exact Form curve extraction exceeded its work budget",
+        RestrictionError::Geometry(message) => message,
+    })
+}
+
+fn bounded_bezier_pieces(
+    degree: usize,
+    knots: &[f64],
+    controls: &[[f64; 4]],
+    remaining: &mut usize,
+) -> std::result::Result<Vec<BezierPiece>, RestrictionError<&'static str>> {
     let count = controls.len();
     let expected_knots = count
         .checked_add(degree)
@@ -190,14 +224,14 @@ pub fn bezier_pieces(
         || count > MAX_CONTROLS
         || knots.len() != expected_knots
     {
-        return Err("invalid exact Form Bezier source structure");
+        return Err("invalid exact Form Bezier source structure".into());
     }
     let cost = count
         .checked_add(knots.len())
-        .ok_or("exact Form curve extraction exceeded its work budget")?;
+        .ok_or(RestrictionError::Budget)?;
     *remaining = remaining
         .checked_sub(cost)
-        .ok_or("exact Form curve extraction exceeded its work budget")?;
+        .ok_or(RestrictionError::Budget)?;
     if knots.iter().any(|value| !value.is_finite())
         || knots.windows(2).any(|pair| matches!(pair, [a, b] if a > b))
         || controls.iter().any(|control| {
@@ -205,7 +239,7 @@ pub fn bezier_pieces(
                 || control.get(3).is_none_or(|weight| *weight <= 0.0)
         })
     {
-        return Err("exact Form curve requires finite knots and positive rational weights");
+        return Err("exact Form curve requires finite knots and positive rational weights".into());
     }
     let low = *knots.get(degree).ok_or("missing exact Form curve start")?;
     let high = *knots.get(count).ok_or("missing exact Form curve end")?;
@@ -217,7 +251,7 @@ pub fn bezier_pieces(
             .get(count..)
             .is_none_or(|knots| knots.iter().any(|value| *value != high))
     {
-        return Err("exact Form Bezier source must have a bounded clamped domain");
+        return Err("exact Form Bezier source must have a bounded clamped domain".into());
     }
     // Interior multiplicity >= degree is the extraction certificate. Degree+1
     // also permits a discontinuous exact source; its two sides stay separate.
@@ -231,7 +265,7 @@ pub fn bezier_pieces(
                 .first()
                 .is_none_or(|value| *value <= low || *value >= high)
     }) {
-        return Err("exact Form curve is not already split into Bezier spans");
+        return Err("exact Form curve is not already split into Bezier spans".into());
     }
     let mut pieces = Vec::new();
     for (span, interval) in knots
@@ -241,14 +275,14 @@ pub fn bezier_pieces(
         .take(count - degree)
     {
         let &[a, b] = interval else {
-            return Err("invalid exact Form knot span");
+            return Err("invalid exact Form knot span".into());
         };
         if a == b {
             continue;
         }
         *remaining = remaining
             .checked_sub(degree + 1)
-            .ok_or("exact Form curve extraction exceeded its work budget")?;
+            .ok_or(RestrictionError::Budget)?;
         let controls = controls
             .get(span - degree..=span)
             .ok_or("missing exact Form Bezier span controls")?;
@@ -258,7 +292,7 @@ pub fn bezier_pieces(
         });
     }
     if pieces.is_empty() {
-        return Err("exact Form curve has no Bezier spans");
+        return Err("exact Form curve has no Bezier spans".into());
     }
     Ok(pieces)
 }

@@ -8,8 +8,17 @@ type Domain = [[f64; 2]; 2];
 pub struct FaceBuilder {
     surface: SurfaceEval,
     domain: Option<Domain>,
+    join_chart: Option<Vec<Tile>>,
     face: PreparedFace,
     trim_controls: usize,
+}
+
+fn trim_count(previous: usize, add: usize) -> Result<usize> {
+    let total = previous.saturating_add(add);
+    if total > MAX_CONTROLS {
+        return Err("Form face trim extraction exceeds its coefficient budget".into());
+    }
+    Ok(total)
 }
 
 impl FaceBuilder {
@@ -26,10 +35,21 @@ impl FaceBuilder {
         {
             return Err("Form face has no finite raw parameter domain".into());
         }
-        let (tiles, domain) = surface_tiles(&surface, domain, remaining)?;
+        let (tiles, natural) = surface_tiles(&surface, domain, remaining)?;
+        // Native vertices can straddle independently rounded trim endpoints.
+        // Keep the original single patch available for their topology proof.
+        let join_chart = match (&surface, natural) {
+            (SurfaceEval::Eval(EvalSurface::Nurbs(net), _), Some(chart))
+                if chart != domain && net.count() == net.degree().map(|d| d + 1) =>
+            {
+                Some(surface_tiles(&surface, chart, remaining)?.0)
+            }
+            _ => None,
+        };
         Ok(Self {
             surface,
-            domain,
+            domain: natural,
+            join_chart,
             face: PreparedFace {
                 native_face,
                 tiles,
@@ -56,8 +76,8 @@ impl FaceBuilder {
             return Err("Form face trim extraction exceeds its coefficient budget".into());
         }
         for piece in &pieces {
-            count = count.saturating_add(piece.len());
-            if count > MAX_CONTROLS || !(2..=MAX_DEGREE + 1).contains(&piece.len()) {
+            count = trim_count(count, piece.len())?;
+            if !(2..=MAX_DEGREE + 1).contains(&piece.len()) {
                 return Err("Form face trim extraction exceeds its coefficient budget".into());
             }
             if piece
@@ -85,6 +105,11 @@ impl FaceBuilder {
         edge_tolerances: [f64; 2],
         remaining: &mut usize,
     ) -> Result<()> {
+        let next = if a == b {
+            self.trim_controls
+        } else {
+            trim_count(self.trim_controls, 2)?
+        };
         close_native_uv(
             a,
             b,
@@ -94,14 +119,16 @@ impl FaceBuilder {
                 point,
                 vertex_tolerance,
                 edge_tolerances,
-                tiles: &self.face.tiles,
+                tiles: self.join_chart.as_deref().unwrap_or(&self.face.tiles),
             },
             JoinOutput {
                 curves: &mut self.face.trims,
                 joins: &mut self.face.joins,
             },
             remaining,
-        )
+        )?;
+        self.trim_controls = next;
+        Ok(())
     }
     /// Require at least one bounded retained trim.
     pub fn finish(self) -> Result<PreparedFace> {
@@ -117,10 +144,16 @@ fn surface_tiles(
     remaining: &mut usize,
 ) -> Result<(Vec<Tile>, Option<Domain>)> {
     match surface {
-        SurfaceEval::Eval(EvalSurface::Plane { .. }, _) => {
+        SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => {
+            let mut bounds = Vec::new();
             let mut controls = Vec::with_capacity(4);
             for v in domain[1] {
                 for u in domain[0] {
+                    let ou = zip(vector_bounds(*origin), vector_bounds(*du), |o, d| {
+                        o.add(d.scale(u))
+                    });
+                    let [x, y, z] = zip(ou, vector_bounds(*dv), |o, d| o.add(d.scale(v)));
+                    bounds.push([x, y, z, Interval::point(1.0)]);
                     controls.push(HPoint::weighted(
                         surface
                             .point([u, v])
@@ -133,6 +166,7 @@ fn surface_tiles(
                 vec![Tile {
                     degree: [1, 1],
                     uv: domain,
+                    enclosed: Tile::restriction(&controls, bounds)?,
                     controls,
                 }],
                 None,
@@ -191,7 +225,7 @@ fn surface_tiles(
             if total_controls > MAX_CONTROLS {
                 return Err("Form surface Bezier extraction exceeds its control budget".into());
             }
-            if single_patch {
+            if single_patch && natural == domain {
                 let controls = ctrl.iter().copied().map(control).collect::<Vec<_>>();
                 if !valid_controls(&controls) {
                     return Err("invalid Form surface coefficients".into());
@@ -200,6 +234,7 @@ fn surface_tiles(
                     vec![Tile {
                         degree,
                         uv: natural,
+                        enclosed: None,
                         controls,
                     }],
                     Some(natural),
@@ -270,9 +305,13 @@ fn surface_tiles(
                     if !valid_controls(&controls) {
                         return Err("invalid Form surface coefficients".into());
                     }
+                    let uv = [u.parameter, v.parameter];
+                    let bounds =
+                        super::enclosure::ChartSpan::new(net, uv)?.controls(uv, remaining)?;
                     tiles.push(Tile {
                         degree,
-                        uv: [u.parameter, v.parameter],
+                        uv,
+                        enclosed: Tile::restriction(&controls, bounds)?,
                         controls,
                     });
                 }
@@ -322,9 +361,11 @@ fn close_native_uv(
     if a == b {
         return Ok(());
     }
-    if !matches!(surface, SurfaceEval::Eval(EvalSurface::Plane { .. }, _))
-        && close_uv(a, b, spline, native.tiles, trims, remaining).is_ok()
-    {
+    if closes_at_pole(a, b, surface, spline, remaining)? {
+        trims.push(vec![
+            HPoint::weighted(Vec3::new(a[0], a[1], 0.), 1.),
+            HPoint::weighted(Vec3::new(b[0], b[1], 0.), 1.),
+        ]);
         return Ok(());
     }
     spend(remaining, 128)?;
@@ -346,9 +387,12 @@ fn close_native_uv(
     }
     let SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) = surface else {
         let spline = spline.ok_or("raw nonplanar Form join has no retained exact tensor chart")?;
+        let SurfaceEval::Eval(EvalSurface::Nurbs(net), _) = surface else {
+            return Err("unsupported native Form join surface".into());
+        };
         return close_nurbs_native_uv(
-            a,
-            b,
+            [a, b],
+            net,
             spline,
             &native,
             radius,
@@ -440,8 +484,8 @@ fn close_native_uv(
 /// world image must lie in the native tolerance ball; ALL possible chart
 /// preimages of that ball are withheld from exact material/boundary decisions.
 fn close_nurbs_native_uv(
-    a: [f64; 2],
-    b: [f64; 2],
+    [a, b]: [[f64; 2]; 2],
+    net: &crate::eval::spline::Nurbs,
     surface: &Domain,
     native: &NativeJoin<'_>,
     radius: Interval,
@@ -466,6 +510,7 @@ fn close_nurbs_native_uv(
     let center = vector_bounds(native.point);
     let radius_squared = radius.square();
     let mut chart = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+    spend(remaining, native.tiles.len())?;
     for tile in native.tiles {
         for (range, [low, high]) in chart.iter_mut().zip(tile.uv) {
             range[0] = range[0].min(low);
@@ -489,22 +534,34 @@ fn close_nurbs_native_uv(
         {
             continue;
         }
-        let connector = tile_rectangle_controls(tile, rectangle, remaining)?;
-        restrictions += 1;
-        for control in &connector {
-            spend(remaining, 12)?;
-            let point = [control.x, control.y, control.z]
-                .map(|x| Interval::point(x).div(Interval::point(control.w)));
-            let squared = zip(point, center, Interval::sub)
+        let chart = enclosure::ChartSpan::new(net, tile.uv)?;
+        let clipped = zip(tile.uv, rectangle, |[u, v], [a, b]| [u.max(a), v.min(b)]);
+        let mut pending = vec![(clipped, 0usize)];
+        while let Some((part, depth)) = pending.pop() {
+            let bounds = chart.bounds(part, remaining)?;
+            let squared = zip(bounds, center, Interval::sub)
                 .into_iter()
-                .fold(Interval::ZERO, |sum, v| sum.add(v.square()));
-            if !squared.is_finite() || squared.hi > radius_squared.lo {
+                .fold(Interval::ZERO, |sum, x| sum.add(x.square()));
+            if squared.is_finite() && squared.hi <= radius_squared.lo {
+                continue;
+            }
+            // Cartesian bounds can include corners beyond the ball even when
+            // the complete connector stays inside. Refine both closed children.
+            let widths = part.map(|[a, b]| b - a);
+            let axis = usize::from(widths[1] > widths[0]);
+            let split =
+                enclosure::children(part, axis).or_else(|| enclosure::children(part, 1 - axis));
+            if squared.lo > radius_squared.hi || depth == MAX_DEPTH || split.is_none() {
                 return Err(
                     "raw nonplanar Form join exceeds its recorded shared native vertex tolerance"
                         .into(),
                 );
             }
+            if let Some(children) = split {
+                pending.extend(children.into_iter().map(|child| (child, depth + 1)));
+            }
         }
+        restrictions += 1;
     }
     if restrictions == 0 {
         return Err("native Form join has no exact covered connector restriction".into());
@@ -512,11 +569,9 @@ fn close_nurbs_native_uv(
     let mut uv: [[f64; 2]; 2] = zip(a, b, |a, b| [a.min(b), a.max(b)]);
     let mut retained = 0usize;
     for root in native.tiles {
-        spend(remaining, root.controls.len())?;
-        let mut pending = vec![(root.clone(), 0usize)];
-        while let Some((tile, depth)) = pending.pop() {
-            spend(remaining, tile.controls.len().saturating_mul(8))?;
-            let bounds = tile_world_bounds(&tile)?;
+        let chart = enclosure::ChartSpan::new(net, root.uv)?;
+        let mut pending = vec![(root.uv, chart.bounds(root.uv, remaining)?, 0usize)];
+        while let Some((part, bounds, depth)) = pending.pop() {
             if ball_misses_box(bounds, center, radius_squared) {
                 continue;
             }
@@ -527,49 +582,36 @@ fn close_nurbs_native_uv(
                         .square(),
                 )
             });
-            if diameter.hi <= radius_squared.lo || depth == MAX_DEPTH {
-                retained += 1;
-                if retained > MAX_CONTROLS {
-                    return Err("native Form join preimage cover exceeds its tile budget".into());
-                }
-                for (range, [low, high]) in uv.iter_mut().zip(tile.uv) {
-                    range[0] = range[0].min(low);
-                    range[1] = range[1].max(high);
-                }
-                continue;
-            }
-            // Pick the split whose still-possible children have the tighter
-            // world cover. In particular a collapsed side refines across its
-            // width instead of exponentially subdividing the whole pole.
-            spend(
-                remaining,
-                tile.controls
-                    .len()
-                    .saturating_mul(2 * (tile.degree[0] + tile.degree[1] + 2) + 8),
-            )?;
-            let choices = [split_tile(&tile, 0)?, split_tile(&tile, 1)?];
-            let mut best = None;
-            for children in choices {
-                let mut score = 0.0_f64;
-                let mut possible = Vec::new();
-                for child in children {
-                    let bounds = tile_world_bounds(&child)?;
-                    if ball_misses_box(bounds, center, radius_squared) {
-                        continue;
+            if diameter.hi > radius_squared.lo && depth < MAX_DEPTH {
+                // Refine across a possible pole instead of along its entire length.
+                let mut best = None;
+                for children in (0..2).filter_map(|axis| enclosure::children(part, axis)) {
+                    let mut score = 0.0_f64;
+                    let mut possible = Vec::new();
+                    for child in children {
+                        let bounds = chart.bounds(child, remaining)?;
+                        if !ball_misses_box(bounds, center, radius_squared) {
+                            score += bounds.iter().map(|range| range.hi - range.lo).sum::<f64>();
+                            possible.push((child, bounds, depth + 1));
+                        }
                     }
-                    score += bounds.iter().map(|range| range.hi - range.lo).sum::<f64>();
-                    possible.push(child);
+                    if best.as_ref().is_none_or(|(old, _)| score < *old) {
+                        best = Some((score, possible));
+                    }
                 }
-                if !score.is_finite() {
-                    return Err("native Form join preimage bounds overflowed".into());
-                }
-                if best.as_ref().is_none_or(|(old, _)| score < *old) {
-                    best = Some((score, possible));
+                if let Some((_, children)) = best {
+                    pending.extend(children);
+                    continue;
                 }
             }
-            let (_, children) =
-                best.ok_or("native Form join preimage lost its subdivision choice")?;
-            pending.extend(children.into_iter().map(|child| (child, depth + 1)));
+            retained += 1;
+            if retained > MAX_CONTROLS {
+                return Err("native Form join preimage cover exceeds its tile budget".into());
+            }
+            for (range, [low, high]) in uv.iter_mut().zip(part) {
+                range[0] = range[0].min(low);
+                range[1] = range[1].max(high);
+            }
         }
     }
     let world = center.map(|v| [v.sub(radius).lo, v.add(radius).hi]);
@@ -588,105 +630,6 @@ fn close_nurbs_native_uv(
     ]);
     Ok(())
 }
-/// Tensor de Casteljau restriction of a UV rectangle, including zero-width
-/// sides. Intervals round the normalized parameters outward; no knot snapping,
-/// chord substitution or inverse-nearest-point repair is involved.
-fn tile_rectangle_controls(
-    tile: &Tile,
-    rectangle: [[f64; 2]; 2],
-    remaining: &mut usize,
-) -> Result<Vec<HPoint>> {
-    let [p, q] = tile.degree;
-    if p == 0
-        || q == 0
-        || p > MAX_DEGREE
-        || q > MAX_DEGREE
-        || tile.controls.len() != (p + 1) * (q + 1)
-        || !valid_controls(&tile.controls)
-    {
-        return Err("invalid native Form connector tensor".into());
-    }
-    spend(
-        remaining,
-        tile.controls.len().saturating_mul(2 * (p + q + 2)),
-    )?;
-    let ranges: [[f64; 2]; 2] = zip(tile.uv, rectangle, |uv, rect| {
-        let width = Interval::point(uv[1]).sub(Interval::point(uv[0]));
-        let low = Interval::point(rect[0].max(uv[0]))
-            .sub(Interval::point(uv[0]))
-            .div(width);
-        let high = Interval::point(rect[1].min(uv[1]))
-            .sub(Interval::point(uv[0]))
-            .div(width);
-        [low.lo.max(0.0), high.hi.min(1.0)]
-    });
-    if ranges
-        .iter()
-        .any(|r| r.iter().any(|x| !x.is_finite()) || r[0] > r[1])
-    {
-        return Err("native Form connector parameter bound is unresolved".into());
-    }
-    let restrict = |row: &[HPoint], range: [f64; 2]| -> Result<Vec<HPoint>> {
-        let result = if range[0] == range[1] {
-            vec![eval_curve(row, range[0])?]
-        } else {
-            restricted_controls(row, range)?
-        };
-        if !valid_controls(&result) {
-            return Err("native Form connector restriction has invalid positive weights".into());
-        }
-        Ok(result)
-    };
-    let rows = tile
-        .controls
-        .chunks_exact(p + 1)
-        .map(|row| restrict(row, ranges[0]))
-        .collect::<Result<Vec<_>>>()?;
-    let width = rows
-        .first()
-        .ok_or("native Form connector has no tensor rows")?
-        .len();
-    let mut result = Vec::new();
-    for column in 0..width {
-        let points = rows
-            .iter()
-            .map(|row| {
-                row.get(column)
-                    .copied()
-                    .ok_or("native Form connector column is incomplete")
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        result.extend(restrict(&points, ranges[1])?);
-    }
-    Ok(result)
-}
-fn tile_world_bounds(tile: &Tile) -> Result<[Interval; 3]> {
-    let [p, q] = tile.degree;
-    if p == 0
-        || q == 0
-        || p > MAX_DEGREE
-        || q > MAX_DEGREE
-        || tile.controls.len() != (p + 1) * (q + 1)
-        || !valid_controls(&tile.controls)
-    {
-        return Err("invalid native Form join tile coefficients".into());
-    }
-    let mut bounds = [Interval {
-        lo: f64::INFINITY,
-        hi: f64::NEG_INFINITY,
-    }; 3];
-    for point in &tile.controls {
-        for (bound, value) in bounds.iter_mut().zip([point.x, point.y, point.z]) {
-            let coordinate = Interval::point(value).div(Interval::point(point.w));
-            if !coordinate.is_finite() {
-                return Err("native Form join tile bound overflowed".into());
-            }
-            bound.lo = bound.lo.min(coordinate.lo);
-            bound.hi = bound.hi.max(coordinate.hi);
-        }
-    }
-    Ok(bounds)
-}
 fn ball_misses_box(bounds: [Interval; 3], center: [Interval; 3], radius_squared: Interval) -> bool {
     let squared = zip(bounds, center, Interval::sub)
         .into_iter()
@@ -694,94 +637,74 @@ fn ball_misses_box(bounds: [Interval; 3], center: [Interval; 3], radius_squared:
     squared.is_finite() && squared.lo > radius_squared.hi
 }
 
-fn restricted_controls(row: &[HPoint], [a, b]: [f64; 2]) -> Result<Vec<HPoint>> {
-    // Cutting first at b, then at a/b works even on a subnormal side strip;
-    // a geometric tolerance on knots would collapse that bounded interval.
-    let points: Vec<_> = row.iter().map(|p| p.to_array()).collect();
-    let (left, _) = crate::eval::query::split_at(&points, b);
-    let (_, part) = crate::eval::query::split_at(&left, a / b);
-    Ok(part.into_iter().map(control).collect())
-}
-fn close_uv(
+/// A clamped boundary evaluates to its original control row. Every basis
+/// function supported inside the open gap contributes a positive multiple
+/// of the same homogeneous point when that entire side is a pole.
+fn closes_at_pole(
     a: [f64; 2],
     b: [f64; 2],
+    surface: &SurfaceEval,
     domain: Option<&Domain>,
-    tiles: &[Tile],
-    trims: &mut Vec<Vec<HPoint>>,
     remaining: &mut usize,
-) -> Result<()> {
-    if a == b {
-        return Ok(());
-    }
-    let domain = domain.ok_or("raw planar Form pcurves do not close")?;
-    let fixed = |i: usize| {
-        a.get(i)
-            .zip(b.get(i))
-            .zip(domain.get(i))
-            .is_some_and(|((&a, &b), ends)| a == b && ends.contains(&a))
+) -> Result<bool> {
+    let (SurfaceEval::Eval(EvalSurface::Nurbs(net), _), Some(domain)) = (surface, domain) else {
+        return Ok(false);
     };
-    let (fixed_u, fixed, lo, hi) = if fixed(0) {
-        (true, a[0], a[1].min(b[1]), a[1].max(b[1]))
-    } else if fixed(1) {
-        (false, a[1], a[0].min(b[0]), a[0].max(b[0]))
+    let Some(axis) = (0..2).find(|&axis| a[axis] == b[axis] && domain[axis].contains(&a[axis]))
+    else {
+        return Ok(false);
+    };
+    let along = 1 - axis;
+    let [lo, hi] = [a[along].min(b[along]), a[along].max(b[along])];
+    if lo < domain[along][0] || hi > domain[along][1] {
+        return Ok(false);
+    }
+    let count = net.count();
+    let degrees = net.degree();
+    let knots = net.knots();
+    let fixed = a[axis];
+    let first = fixed == domain[axis][0];
+    let mult = degrees[axis] + 1;
+    spend(remaining, mult)?;
+    let side = if first { 0 } else { count[axis] - 1 };
+    let end_knots = if first {
+        knots[axis].get(..mult)
     } else {
-        return Err("raw Form pcurves do not close on a surface side".into());
+        knots[axis].get(count[axis]..)
     };
-    let mut point = None;
-    let mut covered = lo;
-    for tile in tiles {
+    if !end_knots.is_some_and(|k| k.len() == mult && k.iter().all(|&x| x == fixed)) {
+        return Ok(false);
+    }
+    let mut previous: Option<[f64; 4]> = None;
+    for (i, span) in knots[along].windows(degrees[along] + 2).enumerate() {
         spend(remaining, 1)?;
-        let (side_range, side_degree, [start, end], degree) = if fixed_u {
-            (tile.uv[0], tile.degree[0], tile.uv[1], tile.degree[1])
-        } else {
-            (tile.uv[1], tile.degree[1], tile.uv[0], tile.degree[0])
-        };
-        let side = if fixed == side_range[0] {
-            0
-        } else if fixed == side_range[1] {
-            side_degree
-        } else {
-            continue;
-        };
-        let (low, high) = (lo.max(start), hi.min(end));
-        if low >= high {
+        if span[0] >= hi || span[degrees[along] + 1] <= lo {
             continue;
         }
-        if low > covered {
-            return Err("uncovered Form pole restriction".into());
-        }
-        let mut row = Vec::new();
-        spend(remaining, (degree + 1).pow(2))?;
-        for i in 0..=degree {
-            let (u, v) = if fixed_u { (side, i) } else { (i, side) };
-            row.push(
-                *tile
-                    .controls
-                    .get(v * (tile.degree[0] + 1) + u)
-                    .ok_or("missing Form pole coefficient")?,
-            );
-        }
-        let range = [
-            (low - start) / (end - start),
-            (high - start) / (end - start),
-        ];
-        for h in restricted_controls(&row, range)? {
-            let p = h.project().ok_or("invalid collapsed Form pole")?;
-            if point.is_some_and(|q| q != p) {
-                return Err("raw Form trim gap is not an exact collapsed surface side".into());
+        let [u, v] = if axis == 0 { [side, i] } else { [i, side] };
+        let point = *net
+            .ctrl()
+            .get(v * count[0] + u)
+            .ok_or("missing Form pole coefficient")?;
+        spend(remaining, 4)?;
+        if let Some(other) = previous {
+            let equal = if point[3] == other[3] {
+                point == other
+            } else {
+                (0..3).all(|c| {
+                    crate::geom::expansion::diff_products_sign(
+                        point[c], other[3], other[c], point[3],
+                    ) == Some(0)
+                })
+            };
+            if !equal {
+                return Ok(false);
             }
-            point = Some(p);
+        } else {
+            previous = Some(point);
         }
-        covered = high;
     }
-    if point.is_none() || covered < hi {
-        return Err("uncovered Form pole restriction".into());
-    }
-    trims.push(vec![
-        HPoint::weighted(Vec3::new(a[0], a[1], 0.), 1.),
-        HPoint::weighted(Vec3::new(b[0], b[1], 0.), 1.),
-    ]);
-    Ok(())
+    Ok(previous.is_some())
 }
 
 #[cfg(test)]

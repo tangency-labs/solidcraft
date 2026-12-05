@@ -2,6 +2,120 @@ use super::*;
 use crate::eval::Surface;
 
 #[test]
+fn screen_bounds_and_witnesses_preserve_a_sub_ulp_viewport_offset() {
+    // At this viewport's centre, the exact screen x is world x. Adding 1
+    // before cancelling the viewport origin rounds 2^-54 away.
+    let mut proj = Proj {
+        matrix: [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ],
+        origin: [-1., -1.],
+        size: [2., 2.],
+    };
+    let x = f64::EPSILON * 0.25;
+    let world = HPoint::weighted(Vec3::new(x, 0., 0.), 1.);
+    let bounds = screen::project_bounds(&proj, std::iter::once(enclosed_control(&world)))
+        .unwrap()
+        .unwrap();
+    let includes = region(true, [x * 0.5, -1.], [1., 1.]);
+    let misses = region(true, [-1., -1.], [x * 0.5, 1.]);
+    assert!(bounds[0] <= x && x <= bounds[2]);
+    assert!(!visibility_outside(&includes, bounds));
+    assert!(witness_visible(
+        &proj,
+        &includes,
+        world,
+        enclosed_control(&world),
+        &mut 100,
+        &mut |_, _| Ok(true)
+    )
+    .unwrap());
+    assert!(!witness_visible(
+        &proj,
+        &misses,
+        world,
+        enclosed_control(&world),
+        &mut 100,
+        &mut |_, _| panic!("out-of-region witness")
+    )
+    .unwrap());
+
+    // A translated view puts this point at 1 + 2^-54, between adjacent
+    // floats. Even the nearest rounded coordinate (1) is inside this box.
+    proj.matrix[3][0] = 1.;
+    let rounded_only = region(true, [0., -1.], [1., 1.]);
+    assert!(!witness_visible(
+        &proj,
+        &rounded_only,
+        world,
+        enclosed_control(&world),
+        &mut 100,
+        &mut |_, _| panic!("ambiguous witness")
+    )
+    .unwrap());
+}
+
+#[test]
+fn material_witness_keeps_tensor_evaluation_roundoff_before_projection() {
+    // At u=1/2 the exact linear blend is 1/2 + 2^-56, which rounds to 1/2.
+    let mut face = square_with_hole();
+    let tile = &mut face.tiles[0];
+    for (point, x) in tile
+        .controls
+        .iter_mut()
+        .zip([1., f64::EPSILON / 8., 1., f64::EPSILON / 8.])
+    {
+        point.x = x;
+    }
+    let at = [0.5, 0.5];
+    assert_eq!(eval_tile(tile, at).unwrap().x, 0.5);
+    let [x, _, _, _] = enclosed_tile_value(tile, at).unwrap();
+    assert!(x.lo <= 0.5 && x.hi > 0.5);
+}
+
+#[test]
+fn child_hull_and_occlusion_enclose_the_exact_half_blend() {
+    let mut tile = square_with_hole().tiles.remove(0);
+    for (point, x) in tile
+        .controls
+        .iter_mut()
+        .zip([1., f64::EPSILON / 8., 1., f64::EPSILON / 8.])
+    {
+        point.x = x;
+    }
+    // In the right half, the largest x is precisely 1/2 + 2^-56.
+    let [_, child] = split_tile(&tile, 0, &mut 1_000_000).unwrap();
+    let control = child.bounded_controls().next().unwrap();
+    assert!(control[0].lo <= 0.5 && control[0].hi > 0.5);
+    child
+        .occluded(&mut 1_000_000, &mut |hull, _| {
+            assert!(hull.iter().any(|point| point.x > 0.5));
+            Ok(true)
+        })
+        .unwrap();
+}
+
+#[test]
+fn lasso_parity_and_contact_survive_overflow_and_underflow() {
+    for scale in [1e200, 1e-200] {
+        let triangle = lasso(&[[0., 0.], [scale, scale], [0., scale]]);
+        assert!(!contains(&triangle, [0.75 * scale, 0.25 * scale]));
+        assert!(contains(&triangle, [0.25 * scale, 0.75 * scale]));
+    }
+    let huge = lasso(&[[0., 0.], [1e200, 1e200], [0., 1e200]]);
+    assert!(!contains(&huge, [2e150, 1e150]));
+    let (a, b) = ([1e308, 1.], [-1e308, -1.]);
+    let rect = [-1., -0.1, 1., 0.1];
+    let diagonal = lasso(&[a, b, [-1e308, 1.]]);
+    assert!(segment_touches_box(a, b, rect));
+    assert!(!visibility_outside(&diagonal, rect));
+    assert!(!segment_touches_box(a, b, [-1., 0.2, 1., 0.3]));
+}
+
+#[test]
 fn face_visibility_searches_interior_beyond_the_initial_hidden_witnesses() {
     let face = square_with_hole();
     for area in [
@@ -61,7 +175,7 @@ fn root_corner_visibility_uses_exact_trimmed_material_before_depth_passes() {
 
     let mut cancelled = |point: Vec3, _: &mut usize| {
         if near_corner(point) {
-            Err(CANCELLED.into())
+            Err(QueryError::Cancelled)
         } else {
             Ok(false)
         }
@@ -74,7 +188,7 @@ fn root_corner_visibility_uses_exact_trimmed_material_before_depth_passes() {
             &mut cancelled,
             &mut |_, _| Ok(false)
         ),
-        Err(CANCELLED.into())
+        Err(QueryError::Cancelled)
     );
 
     face.trims.extend(wire(&[
@@ -185,6 +299,7 @@ fn face_visibility_finds_folded_interior_without_a_visible_trim_in_the_region() 
     let face = PreparedFace {
         native_face: 0,
         tiles: vec![Tile {
+            enclosed: None,
             degree: [2, 2],
             uv: [[0.0, 1.0], [0.0, 1.0]],
             controls,
@@ -207,36 +322,51 @@ fn face_visibility_finds_folded_interior_without_a_visible_trim_in_the_region() 
 }
 #[test]
 fn face_visibility_propagates_callback_and_shared_budget_errors() {
-    let face = square_with_hole();
-    let area = region(true, [3.0, 3.0], [5.0, 5.0]);
+    let mut face = square_with_hole();
+    // The full tile's centre is an interior material witness in this square.
+    face.trims = wire(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
+    let area = region(true, [9.0, 9.0], [11.0, 11.0]);
     let mut visible = |_: Vec3, _: &mut usize| Ok(true);
     let mut uncertified = |_: &[HPoint], _: &mut usize| Ok(false);
-    assert!(face
-        .has_visible(&projection(), &area, &mut 1, &mut visible, &mut uncertified)
-        .is_err());
-    let mut failed =
-        |_: Vec3, _: &mut usize| Err("visibility callback exhausted its work".to_owned());
-    assert!(face
-        .has_visible(
+    assert_eq!(
+        face.has_visible(&projection(), &area, &mut 1, &mut visible, &mut uncertified),
+        Err(QueryError::Budget)
+    );
+
+    let mut visibility_calls = 0;
+    let mut failed = |_: Vec3, _: &mut usize| {
+        visibility_calls += 1;
+        Err(QueryError::Callback("visibility probe".into()))
+    };
+    assert_eq!(
+        face.has_visible(
             &projection(),
             &area,
             &mut 1_000_000,
             &mut failed,
             &mut uncertified
-        )
-        .is_err());
+        ),
+        Err(QueryError::Callback("visibility probe".into()))
+    );
+    assert!(visibility_calls > 0);
+
+    let mut occlusion_calls = 0;
     let mut hidden = |_: Vec3, _: &mut usize| Ok(false);
-    let mut failed_hull =
-        |_: &[HPoint], _: &mut usize| Err("occlusion proof exhausted its work".to_owned());
-    assert!(face
-        .has_visible(
+    let mut failed_hull = |_: &[HPoint], _: &mut usize| {
+        occlusion_calls += 1;
+        Err(QueryError::Callback("occlusion probe".into()))
+    };
+    assert_eq!(
+        face.has_visible(
             &projection(),
             &area,
             &mut 1_000_000,
             &mut hidden,
             &mut failed_hull
-        )
-        .is_err());
+        ),
+        Err(QueryError::Callback("occlusion probe".into()))
+    );
+    assert!(occlusion_calls > 0);
 }
 fn projection() -> Proj {
     Proj {
@@ -300,6 +430,7 @@ fn square_with_hole() -> PreparedFace {
     PreparedFace {
         native_face: 7,
         tiles: vec![Tile {
+            enclosed: None,
             degree: [1, 1],
             uv: [[0.0, 20.0], [0.0, 20.0]],
             controls: vec![
@@ -371,6 +502,7 @@ fn face_regions_account_for_silhouettes_inside_the_surface_parameter_domain() {
     let face = PreparedFace {
         native_face: 0,
         tiles: vec![Tile {
+            enclosed: None,
             degree: [2, 2],
             uv: [[0.0, 1.0], [0.0, 1.0]],
             controls,
@@ -468,28 +600,90 @@ fn collapsed_surface_side_is_a_certified_pole() {
         ],
     };
     let eval = SurfaceEval::new(&raw).unwrap();
-    let (tiles, pole) = surface_tiles(&eval, [[0., 1.]; 2], &mut 100_000).unwrap();
-    let mut trims = Vec::new();
-    close_uv(
-        [0., 0.],
-        [1., 0.],
-        pole.as_ref(),
-        &tiles,
-        &mut trims,
-        &mut 100_000,
-    )
-    .unwrap();
-    assert_eq!(trims.len(), 1);
-    assert!(close_uv(
-        [0., 1.],
-        [1., 1.],
-        pole.as_ref(),
-        &tiles,
-        &mut trims,
-        &mut 100_000
-    )
-    .is_err());
+    let (_, pole) = surface_tiles(&eval, [[0., 1.]; 2], &mut 100_000).unwrap();
+    assert!(closes_at_pole([0., 0.], [1., 0.], &eval, pole.as_ref(), &mut 100_000).unwrap());
+    assert!(!closes_at_pole([0., 1.], [1., 1.], &eval, pole.as_ref(), &mut 100_000).unwrap());
+    assert_eq!(
+        closes_at_pole([0., 0.], [1., 0.], &eval, pole.as_ref(), &mut 0),
+        Err(QueryError::Budget)
+    );
 }
+#[test]
+fn two_coordinates_rounding_to_the_same_value_do_not_make_a_pole() {
+    let x = 1_f64.next_down();
+    assert_eq!(1.0 / 3.0, x / 3.0);
+    let raw = Surface::RationalSpline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        homogeneous: vec![
+            vec![[1., 0., 0., 3.], [0., 3., 0., 3.]],
+            vec![[x, 0., 0., 3.], [3., 3., 0., 3.]],
+        ],
+    };
+    let surface = SurfaceEval::new(&raw).unwrap();
+    assert!(!closes_at_pole([0., 0.], [1., 0.], &surface, Some(&[[0., 1.]; 2]), &mut 100).unwrap());
+}
+
+#[test]
+fn joining_the_last_two_available_trim_coefficients_is_atomic() {
+    let surface = SurfaceEval::new(&Surface::Plane {
+        origin: [0.; 3],
+        u_axis: [1., 0., 0.],
+        v_axis: [0., 1., 0.],
+    })
+    .unwrap();
+    let mut builder = FaceBuilder::new(surface, [[0., 1.]; 2], 0, &mut 1000).unwrap();
+    let piece = vec![[0., 0., 0., 1.], [1., 0., 0., 1.]];
+    builder.append(vec![piece; MAX_CONTROLS / 2 - 1]).unwrap();
+    let join = |builder: &mut FaceBuilder| {
+        builder.join([0., 0.], [1e-10, 0.], Vec3::ZERO, 1e-9, [0.; 2], &mut 1000)
+    };
+    join(&mut builder).unwrap();
+    assert_eq!(builder.trim_controls, MAX_CONTROLS);
+    assert_eq!(
+        join(&mut builder),
+        Err(QueryError::Geometry(
+            "Form face trim extraction exceeds its coefficient budget".into()
+        ))
+    );
+    assert_eq!(builder.face.joins.len(), 1);
+}
+
+#[test]
+fn disjoint_trim_bounds_answer_before_refining_and_keep_tight_budget() {
+    let curve = [
+        HPoint::new(0., 0., 0., 1.),
+        HPoint::new(1., 1., 0., 1.),
+        HPoint::new(2., 0., 0., 1.),
+    ];
+    let mut work = 6;
+    assert_eq!(
+        ray_crosses(&curve, [3., 0.5], &mut work, 0),
+        Ok(Some(false))
+    );
+    assert_eq!(work, 0);
+}
+
+#[test]
+fn finishing_a_hidden_hull_does_not_require_memo_work() {
+    let area = region(true, [-1., -1.], [21., 21.]);
+    let mut work = 1_000_000;
+    assert_eq!(
+        square_with_hole().has_visible(
+            &projection(),
+            &area,
+            &mut work,
+            &mut |_, _| Ok(false),
+            &mut |_, budget| {
+                *budget = 0;
+                Ok(true)
+            }
+        ),
+        Ok(false)
+    );
+    assert_eq!(work, 0);
+}
+
 #[test]
 fn rounded_nonplanar_native_joins_keep_full_preimage_and_recorded_world_uncertainty() {
     let raw = Surface::RationalSpline {
@@ -507,29 +701,24 @@ fn rounded_nonplanar_native_joins_keep_full_preimage_and_recorded_world_uncertai
     assert_eq!(eval.point([1.0, 0.0]), Some(Vec3::new(1e-10, 0.0, 0.0)));
     assert_eq!(eval.point([0.0, 1.0]), Some(Vec3::new(0.0, 1.0, 0.0)));
     let (tiles, surface) = surface_tiles(&eval, [[0.0, 1.0], [0.0, 1.0]], &mut 1_000_000).unwrap();
-    let pole_controls =
-        tile_rectangle_controls(&tiles[0], [[0.0, 1.0], [0.0, 0.0]], &mut 1_000_000).unwrap();
-    assert!(pole_controls.iter().all(|control| {
-        let point = control.project().unwrap();
-        // Normalizing the zero-width V side rounds its UV bound outward
-        // by subnormal ulps; the true endpoint assertions above stay exact.
-        point.x >= 0.0
-            && point.x <= 1e-10
-            && point.y >= 0.0
-            && point.y < f64::MIN_POSITIVE
-            && point.z >= 0.0
-            && point.z < f64::MIN_POSITIVE
-    }));
+    let SurfaceEval::Eval(EvalSurface::Nurbs(net), _) = &eval else {
+        unreachable!()
+    };
+    let chart = enclosure::ChartSpan::new(net, tiles[0].uv).unwrap();
+    let bounds = chart
+        .bounds([[0.0, 1.0], [0.0, 0.0]], &mut 1_000_000)
+        .unwrap();
+    assert_eq!([bounds[0].lo, bounds[0].hi], [0.0, 1e-10]);
+    assert!(bounds[1..].iter().all(|v| v.lo == 0.0 && v.hi == 0.0));
     assert!(
-        close_uv(
+        !closes_at_pole(
             [0.0, 0.0],
             [1.0, 0.0],
+            &eval,
             surface.as_ref(),
-            &tiles,
-            &mut Vec::new(),
             &mut 1_000_000
         )
-        .is_err(),
+        .unwrap(),
         "rounded pole must not be called bit-exact"
     );
     let mut trims = vec![
@@ -636,7 +825,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
         ),
         Ok(true)
     );
-    let [left, right] = split_tile(&face.tiles[0], 0).unwrap();
+    let [left, right] = split_tile(&face.tiles[0], 0, &mut 1_000_000).unwrap();
     face.tiles = vec![left, right];
     assert_eq!(
         face.has_visible(
@@ -706,6 +895,7 @@ fn face_visibility_deepens_without_dropping_wide_tensor_frontiers() {
     face.trims.truncate(4);
     let degree = MAX_DEGREE;
     face.tiles[0] = Tile {
+        enclosed: None,
         degree: [degree; 2],
         uv: [[0.0, 20.0]; 2],
         controls: (0..=degree)
@@ -773,7 +963,9 @@ fn face_visibility_keeps_failed_branches_uncertain_while_searching_later_depths(
     let area = region(false, [-1.0, -1.0], [21.0, 21.0]);
     let mut later = |point: Vec3, _: &mut usize| {
         if point.x == 5.0 {
-            Err("left native witness is unresolved".to_owned())
+            Err(QueryError::Callback(
+                "left native witness is unresolved".into(),
+            ))
         } else {
             Ok(point.x == 15.0 && point.y == 15.0)
         }
@@ -783,7 +975,8 @@ fn face_visibility_keeps_failed_branches_uncertain_while_searching_later_depths(
         face.has_visible(&projection(), &area, &mut 100_000, &mut later, &mut unknown),
         Ok(true)
     );
-    let mut failed = |_: Vec3, _: &mut usize| Err("native witness is unresolved".to_owned());
+    let mut failed =
+        |_: Vec3, _: &mut usize| Err(QueryError::Callback("native witness is unresolved".into()));
     let mut certified = |_: &[HPoint], _: &mut usize| Ok(true);
     assert!(face
         .has_visible(
@@ -884,7 +1077,7 @@ fn face_visibility_memo_collisions_and_eviction_never_alias_root_path_or_depth()
         + (FaceVisibilitySearch::SLOTS / FaceVisibilitySearch::PAGE)
             * size_of::<Option<Vec<FaceVisibilityMemo>>>();
     assert!(memo_bytes <= 4096 * size_of::<HPoint>());
-    let mut tiny_work = 2;
+    let mut tiny_work = 1;
     let mut tiny = FaceVisibilitySearch {
         remaining: &mut tiny_work,
         pages: Vec::new(),
@@ -1153,4 +1346,97 @@ fn exhausted_face_budget_does_not_visit_the_borrowed_lasso_or_call_visibility() 
             .is_err());
     }
     assert_eq!(reads.get(), 0);
+}
+
+#[test]
+fn trim_clearance_keeps_subnormal_quadratic_crossings() {
+    // All three x-coefficients equal the smallest positive number. The
+    // curve lies on the rectangle's left side throughout its y-overlap.
+    let s = f64::from_bits(1);
+    let controls = [0.0, 0.5, 1.0].map(|y| HPoint::new(s, y, 0.0, 1.0));
+    assert!(!curve_clear(&controls, [s, 0.375, 2.0 * s, 0.625], &mut 1_000_000, 0).unwrap());
+    assert!(curve_clear(&controls, [s, 2.0, 2.0 * s, 3.0], &mut 1_000_000, 0).unwrap());
+}
+
+#[test]
+fn native_chart_cut_keeps_parameter_and_half_net_in_step() {
+    let mut tile = square_with_hole().tiles.remove(0);
+    tile.uv[0] = [1.0, 1.0_f64.next_up()];
+    assert!(split_tile(&tile, 0, &mut 1_000_000).is_err());
+    tile.uv[0][1] = tile.uv[0][1].next_up();
+    let [a, b] = split_tile(&tile, 0, &mut 1_000_000).unwrap();
+    assert_eq!(a.uv[0][1], 1.0_f64.next_up());
+    assert_eq!(a.uv[0][1], b.uv[0][0]);
+    // Three ulps have no exactly representable midpoint. The ties-to-even
+    // cut is two ulps from the start, or 2/3 of the chart, rather than 1/2.
+    tile.uv[0][1] = tile.uv[0][1].next_up();
+    let [a, b] = split_tile(&tile, 0, &mut 1_000_000).unwrap();
+    assert_eq!(a.uv[0][1], 1.0_f64.next_up().next_up());
+    assert_eq!(b.uv[0][0], a.uv[0][1]);
+    let expected = 20.0 * (2.0 / 3.0);
+    let [x, _, _, w] = a.bounded_controls().nth(1).unwrap();
+    let x = x.div(w);
+    assert!(x.lo <= expected && expected <= x.hi && x.lo > 10.);
+}
+
+#[test]
+fn single_trimmed_patch_excludes_the_discarded_near_plane_crossing() {
+    let us = [0.0, 1.0];
+    let ev = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: us.map(|u| us.map(|v| [u, v, 0.0]).to_vec()).to_vec(),
+    })
+    .unwrap();
+    let uv = [[0.5, 1.0], [0.0, 1.0]];
+    let mut builder = FaceBuilder::new(ev, uv, 0, &mut 1_000_000).unwrap();
+    for piece in wire(&[[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]]) {
+        builder
+            .append(vec![piece.iter().map(|p| p.to_array()).collect()])
+            .unwrap();
+    }
+    let face = builder.finish().unwrap();
+    assert_eq!(face.tiles[0].uv, uv);
+    let mut proj = projection();
+    proj.matrix[0][3] = 1.0;
+    proj.matrix[3][3] = -0.25;
+    assert!(face
+        .takes(
+            &proj,
+            &region(false, [-1_000.0, -1_000.0], [1_000.0, 1_000.0]),
+            &mut 1_000_000
+        )
+        .unwrap());
+}
+
+#[test]
+fn native_join_encloses_the_subnormal_blend_before_weight_division() {
+    // At u=1/2, Euclidean x is exactly 2^-53. Computing the numerator
+    // at this midpoint in binary64 would round it to zero.
+    let s = f64::from_bits(1);
+    let w = f64::MIN_POSITIVE;
+    let EvalSurface::Nurbs(net) = EvalSurface::nurbs_closed(
+        [1, 1],
+        [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
+        [2, 2],
+        vec![
+            [0., 0., 0., w],
+            [s, 0., 0., w],
+            [0., 0., 0., w],
+            [s, 0., 0., w],
+        ],
+        [false, false],
+    ) else {
+        unreachable!()
+    };
+    let chart = enclosure::ChartSpan::new(&net, [[0., 1.]; 2]).unwrap();
+    let exact = 0.5 * (s / w);
+    let sample = chart
+        .bounds([[0.5, 0.5], [0., 1.]], &mut 1_000_000)
+        .unwrap();
+    assert!(sample[0].lo <= exact && sample[0].hi >= exact);
+    for part in enclosure::children([[0., 1.]; 2], 0).unwrap() {
+        let bounds = chart.bounds(part, &mut 1_000_000).unwrap();
+        assert!(bounds[0].lo <= exact && bounds[0].hi >= exact);
+    }
 }

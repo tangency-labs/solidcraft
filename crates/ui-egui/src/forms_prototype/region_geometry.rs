@@ -146,11 +146,6 @@ impl Query {
         self.visibility.visible(point, work)
     }
 
-    fn occludes_hull(&self, controls: &[native_face::Control], work: &mut usize) -> Result<bool, String> {
-        self.check_running()?;
-        self.visibility.occludes_hull(controls, work)
-    }
-
     fn edges(&self, work: &mut usize, selected: &mut BTreeSet<Element>) -> Result<(), String> {
         #[cfg(test)]
         let stage_entry = *work;
@@ -417,7 +412,7 @@ impl Query {
                         match face.takes(&super::curves::projection(&self.projection), &self.region, work) {
                             Ok(false) => return Ok(false),
                             Ok(true) => {}
-                            Err(error) => uncertain = Some(error),
+                            Err(error) => uncertain = Some(error.to_string()),
                         }
                     }
                     prepared.push(face);
@@ -452,8 +447,9 @@ impl Query {
             &self.projection,
             &self.region,
             work,
-            &mut |point, budget| self.visible(point, budget),
-            &mut |controls, budget| self.occludes_hull(controls, budget),
+            || self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)),
+            &mut |point, budget| self.visibility.visible(point, budget),
+            &mut |controls, budget| self.visibility.occludes_hull(controls, budget),
         );
         #[cfg(test)]
         if visibility.is_err() {
@@ -477,6 +473,7 @@ impl Query {
                 &self.projection,
                 &self.region,
                 &mut fresh,
+                || false,
                 &mut |point, budget| self.visibility.visible(point, budget),
                 &mut |controls, budget| self.visibility.occludes_hull(controls, budget),
             );
