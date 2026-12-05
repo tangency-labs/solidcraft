@@ -210,7 +210,7 @@ fn select_all_in_the_transcript_takes_the_whole_conversation() {
                 },
                 Item::Agent { thought: false, text: reply.into() },
                 Item::Agent { thought: true, text: "THOUGHT DELTA".into() },
-                Item::Notice { text: "NOTICE EPSILON".into(), error: false, auto_allowed: false },
+                Item::Notice { text: "NOTICE EPSILON".into(), error: false },
                 Item::User {
                     text: "Thanks".into(),
                     image: false,
@@ -1324,11 +1324,11 @@ fn always_allowing_one_batch_does_not_allow_a_later_batchs_file_steps() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The agent's own questions: SolidCraft's tools are allowed (its gate checks them), an earlier
-/// "Always allow" answers by itself, and both leave a note; anything else is asked.
+/// The agent's own questions: SolidCraft's tools are allowed (its gate checks them) and an earlier
+/// "Always allow" answers by itself, neither with a line in the chat; anything else is asked.
 #[test]
 fn the_agents_own_questions_are_answered_by_the_mode_or_asked() {
-    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    let (mut app, script, _ctx) = app_with_script();
     app.agent_chat.running_id = "claude".into();
     let opts = || {
         vec![
@@ -1337,15 +1337,51 @@ fn the_agents_own_questions_are_answered_by_the_mode_or_asked() {
             PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
         ]
     };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, question(1, "mcp__solidcraft-app__batch".into(), Some("other"), opts(), None));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, .. }) if text.contains("mcp__solidcraft-app__batch")));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"));
+    assert_eq!(app.agent_chat.items.len(), before, "SolidCraft's own tool leaves nothing in the chat");
     on_permission(&mut app, question(2, "Run ls".into(), None, opts(), None));
     assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { answer: None, .. })));
     let n = app.agent_chat.items.len() - 1;
     answer_permission(&mut app, n, Some("always"));
     assert!(agents::always_allowed(&app.preferences, "claude", "Run ls"));
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, question(3, "Run ls".into(), None, opts(), None));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { .. })), "remembered");
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"always\")"), "remembered");
+    assert_eq!(app.agent_chat.items.len(), before, "a remembered answer leaves nothing in the chat");
+}
+
+/// An automatic answer never leaves an "Auto-allowed" line in the chat, whatever answered it:
+/// SolidCraft's own tool, a remembered "Always allow" or Allow everything. A question nothing
+/// answers still goes to the user, and a declined read still says so.
+#[test]
+fn automatic_answers_leave_nothing_in_the_chat() {
+    let (mut app, script, _ctx) = app_with_script();
+    app.agent_chat.running_id = "codex".into();
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "always".into(), name: "Always".into(), kind: "allow_always".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let before = app.agent_chat.items.len();
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::Ask);
+    on_permission(&mut app, question(1, "mcp__solidcraft-app__find_commands".into(), Some("other"), opts(), None));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"), "SolidCraft's own tool");
+    agents::remember(&mut app.preferences, "codex", "Run make");
+    on_permission(&mut app, question(2, "Run make".into(), Some("execute"), opts(), None));
+    assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"always\")"), "remembered");
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::All);
+    on_permission(&mut app, question(3, "Run ls".into(), Some("execute"), opts(), None));
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "Allow everything");
+    assert_eq!(app.agent_chat.items.len(), before, "no line for any of them: {:?}", app.agent_chat.items.len());
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::Ask);
+    on_permission(&mut app, question(4, "Run rm".into(), Some("execute"), opts(), None));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { key: 4, answer: None, .. })), "still asked");
 }
 
 /// A file whose line the message's cap cut off was never named to the agent, so it doesn't count
@@ -1401,12 +1437,10 @@ fn claude_code_reads_only_what_was_sent_by_path() {
     assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("Read photos/a.jpg")));
     attach_path(&mut app, &photos.to_string_lossy()).unwrap();
     send(&mut app, &ctx, "look at these".into());
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, question(2, "Read photos/a.jpg".into(), Some("read"), opts(), Some(&photo)));
     assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"));
-    assert!(
-        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("Read photos/a.jpg") && text.contains("attached")),
-        "answered at once"
-    );
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once, with nothing in the chat");
     on_permission(&mut app, question(3, "Find photos".into(), Some("search"), opts(), Some(&photos)));
     assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "the folder itself");
     agents::remember(&mut app.preferences, "claude-test", "Read secret.txt");
@@ -1535,11 +1569,10 @@ fn claude_code_writes_only_its_plan() {
     on_permission(&mut app, write(1, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 1).as_deref(), Some("permission: 1 Some(\"no\")"), "no plan folder before the agent starts");
     app.agent_chat.plans = Some(plans.clone());
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, write(2, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 2).as_deref(), Some("permission: 2 Some(\"allow\")"));
-    assert!(
-        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("plan-a.md") && text.contains("plan"))
-    );
+    assert_eq!(app.agent_chat.items.len(), before, "allowed with nothing in the chat");
     std::fs::write(plans.join("plan-a.md"), "# Plan").unwrap();
     on_permission(&mut app, write(3, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 3).as_deref(), Some("permission: 3 Some(\"allow\")"), "a plan being revised");
@@ -1554,11 +1587,10 @@ fn claude_code_writes_only_its_plan() {
         plan: None,
         claude_tool: None,
     };
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, read(4, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 4).as_deref(), Some("permission: 4 Some(\"allow\")"), "reading its plan back");
-    assert!(
-        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("plan-a.md") && text.contains("plan"))
-    );
+    assert_eq!(app.agent_chat.items.len(), before, "read back with nothing in the chat");
     std::fs::write(d.join("notes.md"), "x").unwrap();
     on_permission(&mut app, read(5, d.join("notes.md")));
     assert_eq!(answered(&script, 5).as_deref(), Some("permission: 5 Some(\"no\")"), "any other read");
@@ -1794,8 +1826,9 @@ fn old_plans_are_deleted_when_the_agent_starts() {
 /// everything the user is asked, and the mode still answers when it says to.
 #[test]
 fn a_title_that_mentions_solidcraft_goes_through_the_users_mode() {
-    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    let (mut app, script, _ctx) = app_with_script();
     app.agent_chat.running_id = "codex".into();
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
     let opts = || vec![PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() }];
     let titles = [
         ("run solidcraft-cli; ls", Some("execute")),
@@ -1813,12 +1846,13 @@ fn a_title_that_mentions_solidcraft_goes_through_the_users_mode() {
         }
         // The chat's own tool stays a single question, the gate's.
         on_permission(&mut app, question(2, "mcp__solidcraft-app__batch".into(), Some("other"), opts(), None));
-        assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { .. })), "{mode:?}");
-        app.agent_chat.items.clear();
+        assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"), "{mode:?}");
+        assert!(app.agent_chat.items.is_empty(), "{mode:?}");
+        script.calls.lock().unwrap().clear();
     }
     app.preferences.agent_permissions.insert("codex".into(), agents::Mode::All);
     on_permission(&mut app, question(3, titles[0].0.into(), titles[0].1, opts(), None));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { .. })), "Allow everything answers it");
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "Allow everything answers it");
 }
 
 // ---- Messages typed while the agent works ----
@@ -7320,65 +7354,6 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
 }
 
-/// Routine auto-allowed notices interleaved between tool calls fold inside the single collapsible
-/// group rather than splitting consecutive tool cards, and do not inflate the command count.
-#[test]
-fn interleaved_auto_allowed_notices_fold_inside_tool_group_without_inflating_count() {
-    use solidcraft_ui_registry::handle_at;
-    let mut h = crate::scenario::Harness::new();
-    h.app.preferences.language = "en".into();
-    h.call("ui.agent_chat", json!({"open": true}));
-    h.frames(3);
-    let n = h.app.agent_chat.items.len();
-    for i in 1..=3 {
-        h.app.agent_chat.items.push(Item::Tool {
-            id: format!("t{i}"),
-            title: "execute: solid.extrude".into(),
-            kind: String::new(),
-            status: Some(ToolStatus::Completed),
-            input: Some(json!({"command": "solid.extrude", "params": {"sketch": format!("Sketch{i}"), "distance": 10}})),
-            output: None,
-        });
-        h.app.agent_chat.items.push(Item::Notice {
-            text: format!("Auto-allowed #{i}: inspect_design (your permission setting)"),
-            error: false,
-            auto_allowed: true,
-        });
-    }
-    h.app.agent_chat.items.push(Item::Notice { text: "Trailing non-auto notice stays outside".into(), error: false, auto_allowed: false });
-    h.frames(3);
-
-    // Single group header counting only the 3 actual tool calls (not the 3 notices); collapsed by default.
-    let toggle = handle_at(&format!("agent_chat:tools:{n}")).expect("single tool group toggle");
-    assert!(h.widget("3 commands").is_some(), "count excludes auto-allowed notices");
-    assert!(h.widget("6 commands").is_none());
-    for i in 1..=3 {
-        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_none());
-        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_none());
-    }
-    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
-
-    // Expanding shows both tool cards and auto-allowed notices inside the group.
-    h.call("ui.click", json!({"x": toggle[0], "y": toggle[1]}));
-    h.frames(3);
-    assert!(h.widget("3 commands").is_some());
-    for i in 1..=3 {
-        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_some());
-        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_some());
-    }
-    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
-
-    // Clicking header label re-collapses both while keeping the outer notice visible.
-    let header_label = h.widget("3 commands").expect("re-collapse header");
-    h.call("ui.click", json!({"x": header_label[0], "y": header_label[1]}));
-    h.frames(3);
-    for i in 1..=3 {
-        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_none());
-        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_none());
-    }
-    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
-}
-
 /// Tool calls waiting for approval (`ToolStatus::Pending`) stay visible even when their run is collapsed.
 #[test]
 fn pending_tool_call_stays_visible_when_run_is_collapsed() {
@@ -8376,18 +8351,18 @@ fn an_answer_says_how_long_it_took() {
 fn item_times_stay_beside_their_items() {
     let mut chat = AgentChat::default();
     for i in 0..MAX_ITEMS {
-        chat.push(Item::Notice { text: format!("n{i}"), error: false, auto_allowed: false });
+        chat.push(Item::Notice { text: format!("n{i}"), error: false });
         if let Some(s) = chat.times.last_mut() {
             s.at = i as f64 + 1.0;
         }
     }
-    chat.push(Item::Notice { text: "last".into(), error: false, auto_allowed: false });
+    chat.push(Item::Notice { text: "last".into(), error: false });
     assert_eq!(chat.times.len(), chat.items.len());
     assert!(matches!(chat.items.first(), Some(Item::Notice { text, .. }) if text == &format!("n{}", MAX_ITEMS / 10)));
     assert_eq!(chat.stamp(0).at, (MAX_ITEMS / 10) as f64 + 1.0, "the first item kept its own time");
     // An item added without a time shows none, and the next one is still in its place.
-    chat.items.push(Item::Notice { text: "untimed".into(), error: false, auto_allowed: false });
-    chat.push(Item::Notice { text: "timed".into(), error: false, auto_allowed: false });
+    chat.items.push(Item::Notice { text: "untimed".into(), error: false });
+    chat.push(Item::Notice { text: "timed".into(), error: false });
     let n = chat.items.len();
     assert!(!chat.stamp(n - 2).known() && chat.stamp(n - 1).known());
     chat.remove_item(0);
@@ -8734,7 +8709,7 @@ fn markdown_snapshot_keeps_attachments_and_filters_chat_cards() {
             input: None,
             output: Some("tool-result".into()),
         },
-        Item::Notice { text: "The agent stopped.".into(), error: true, auto_allowed: false },
+        Item::Notice { text: "The agent stopped.".into(), error: true },
         Item::Agent { thought: false, text: "The plate fits.".into() },
     ];
 
@@ -10782,4 +10757,72 @@ fn external_mcp_doc_open_and_document_activate_keep_busy_assistant_turn_alive() 
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shutdown_stops_all_tab_agents_in_parallel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct ParallelState {
+        in_flight: Mutex<usize>,
+        cv: Condvar,
+        expected: usize,
+        saw_parallel: AtomicBool,
+    }
+
+    struct ParallelBackend {
+        state: Arc<ParallelState>,
+    }
+
+    impl ChatBackend for ParallelBackend {
+        fn poll(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+        fn prompt(&mut self, _: &[PromptPart]) {}
+        fn cancel(&mut self) {}
+        fn new_session(&mut self) {}
+        fn answer_permission(&mut self, _: u64, _: Option<&str>) {}
+        fn authenticate(&mut self, _: &str) {}
+        fn shutdown(&mut self, _: bool) {}
+        fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+            let state = Arc::clone(&self.state);
+            Some(std::thread::spawn(move || {
+                let mut count = state.in_flight.lock().unwrap();
+                *count += 1;
+                if *count >= state.expected {
+                    state.saw_parallel.store(true, Ordering::Release);
+                }
+                state.cv.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while *count < state.expected {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let (next, _) = state.cv.wait_timeout(count, left).unwrap();
+                    count = next;
+                }
+            }))
+        }
+    }
+
+    let state = Arc::new(ParallelState { in_flight: Mutex::new(0), cv: Condvar::new(), expected: 2, saw_parallel: AtomicBool::new(false) });
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.preferences.agent_shared_session = false;
+    app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
+    app.agent_chat.state = Some(State::Ready);
+
+    let sess_b = solidcraft_engine::Session::default();
+    crate::documents::open_tab(&mut app, sess_b).unwrap();
+    app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
+    app.agent_chat.state = Some(State::Ready);
+
+    shutdown(&mut app);
+
+    assert!(state.saw_parallel.load(Ordering::Acquire), "all tab backends must shut down concurrently");
+    assert_eq!(app.agent_chat.state(), State::Off);
+    assert_eq!(app.docs.slot(0).unwrap().agent_chat.state(), State::Off);
 }

@@ -262,7 +262,12 @@ fn sectioned(world: Arc<ModelState>, planes: &[Plane], shown: impl Fn(&ModelBody
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "DXF export cancelled".into(),
-        Refused::Work | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
+        Refused::Work
+        | Refused::Pieces { .. }
+        | Refused::MeshBuffers(_)
+        | Refused::MeshTriangles(_)
+        | Refused::ViewNodes(_)
+        | Refused::SketchPoints(_) => {
             format!("{e}: hide bodies or sketches, or increase tolerance")
         }
         Refused::EyePlane => format!("{e}: zoom out before exporting"),

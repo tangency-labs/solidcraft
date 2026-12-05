@@ -1751,3 +1751,68 @@ builds, display on, load average 8 to 23, medians with the range):
 The export's "before" was taken in a round with a load average over 65, and is high for that; the
 5 s of the section above is the calmer figure. The sheet exported as SVG has the same paths from
 both builds.
+
+## An assembly's views drawn from its meshes: no hidden pieces nobody draws (2026-12-04)
+
+Every view of an assembly of 2,244 bodies (194 distinct meshes) was refused with "the lines take
+more work than the limit allows", after 7 to 12 s. Its bodies are drawn from their meshes, and the
+mesh projection (`crates/engine/src/mesh_lines/scene.rs`) hit two of its limits:
+
+- It made every hidden piece of every line, and a view with hidden lines off drops them only
+  afterwards. Of the 2.0 to 2.1 million pieces a view of the assembly makes, 2.0 to 2.1 million are
+  hidden and 5,700 to 32,000 visible, against a limit of 1 million pieces.
+- Its occlusion work has a fixed limit of 200 million steps, whatever the scene's size. The
+  assembly's views need 223 to 378 million, about 100 to 180 for each of their 2.0 to 2.1 million
+  segments. With both limits lifted, the occlusion of a view takes 1.5 to 2.3 s.
+
+Now a view that draws no hidden lines makes no hidden pieces, and the work limit grows by 400
+for each segment (up to the 4 million segments allowed). The three views of the assembly are drawn:
+
+| View | Segments | Occlusion | Snapshot, all told |
+|---|---:|---:|---:|
+| front | 2,071,224 | 1.7 s | 11.4 s |
+| top | 2,032,004 | 2.0 s | 7.3 s |
+| iso | 2,138,838 | 2.9 s | 8.3 s |
+
+Most of the rest is meshing the bodies, 4.5 to 5.2 s, once for the views that follow. On the design
+of 104 bodies above, its four standard views take as long as before (3 runs each, alternating:
+2.21 to 2.50 s on main 3c0f5c97f2, 2.01 to 2.33 s with the change), and the sheet it exports as SVG
+draws the same lines: each straight line of it covers the same length in both, to 0.001 mm. A line
+two bodies' edges both lie on can be drawn by the other body's edge, in more pieces, because where
+lines lie on each other the mesh projection gave a stretch to the body with the nearest piece,
+hidden ones included. For the same reason a view without hidden lines reports fewer
+`covered_pieces`: a hidden piece under a visible one no longer counts.
+
+Apple M2 Max, `profiling` builds, display on.
+
+## A design change meshes and indexes only the bodies it changed (2026-12-04)
+
+On the Drawing sheet, a change to the design redrew the sheet's four views in about as long as
+drawing them the first time: 1.6 s against 1.7 s on a design of 104 bodies, whether the change
+touched two bodies or twenty. The first view after the change did most of it: it meshed every
+shown body again for the mesh projection, and welded each mesh and built its triangle tree again,
+though the change left all but a few bodies as they were. The sheet let go of the meshes after
+every redraw and on every change to the design.
+
+Now the sheet keeps each body's mesh, found again only for the very same body (the same record,
+split lines and mesh, showing the same placement) at the same tolerance, and what it made of each
+mesh for finding lines, found again for a mesh with the same contents at the same merge tolerance.
+Each is kept within 256 MiB.
+
+Changing a parameter and back, on the design of 104 bodies with spline skins, its four standard
+views on a sheet (3 rounds of 4 changes each, the builds alternating; main 340cd0f562; Apple M2
+Max, `profiling` builds, display on):
+
+| | Main | With the change |
+|---|---:|---:|
+| the sheet redrawn after a change | 1.57 to 1.68 s | 1.36 to 1.48 s |
+| of which the first view prepares | 555 to 635 ms | 375 to 424 ms |
+| heap held once drawn | 405 MB | 525 MB |
+
+The sheets the two builds export are the same. What is left of a change's redraw is the exact
+bodies prepared again (their estimate is 667 MB, over the 256 MiB the sheet keeps) and each view's
+hidden lines found again, as every view holds a body that changed.
+
+On an assembly of 2,244 bodies, its front, top and iso views take 9.6, 6.8 and 7.2 s with the
+change against 11.8, 8.5 and 7.5 s on main (one run each), and the heap held after them is the
+same (5.70 and 5.75 GB).

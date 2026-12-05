@@ -385,6 +385,7 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.undo.remove(at);
     let label = now.label.clone();
     s.redo.push(now);
+    s.trim_step_evaluations();
     reply("edit.undo", crate::schema::edit::UndoResult { undone: label, param_warnings: Vec::new() })
 }
 
@@ -395,6 +396,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
+    s.trim_step_evaluations();
     reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
 }
 
@@ -470,8 +472,18 @@ fn nothing(s: &Session, what: &str) -> EngineError {
 /// drawing the design had as it is now: each part's steps are undone in that part only. Neither
 /// opens or closes a drawing: a drawing's steps are taken while it is open, and the model's with a
 /// drawing open or not.
-fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
-    let was = Snapshot { part: snap.part, section: snap.section.as_ref().map(|_| s.section_state()), ..Snapshot::of(s, &snap.label) };
+fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
+    // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
+    // undoing it again) takes the results it has.
+    let was = Snapshot {
+        part: snap.part,
+        section: snap.section.as_ref().map(|_| s.section_state()),
+        evaluated: if snap.part.is_none() { s.model.kept_evaluation() } else { None },
+        ..Snapshot::of(s, &snap.label)
+    };
+    // And the step's own, offered to the evaluation that takes the session there (`execute`
+    // takes the offer back once it has run).
+    let offered = if snap.part.is_none() { snap.evaluated.take() } else { None };
     let mut snap = match snap.part {
         Some(id) => Snapshot {
             doc: drawing_from(&s.doc, &snap.doc, id),
@@ -534,6 +546,9 @@ fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.last_capture_state = snap.last_capture_state;
     s.visibility = snap.visibility;
     s.clear_selection();
+    if let Some(kept) = &offered {
+        s.model.offer(kept);
+    }
     // A new document is evaluated by `execute`, and a drawing's change evaluates nothing.
     if display_only {
         s.refresh_display();
@@ -1880,6 +1895,22 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = p.get("set").filter(|v| v.is_object()).ok_or_else(|| bad(cmd, "`set` must be an object of fields"))?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
+    // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
+    // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
+    // extrudes, frame members, captured positions and copies read it throughout, so they do.
+    let reads_model_throughout = matches!(
+        f.kind,
+        FeatureKind::Extrude { .. }
+            | FeatureKind::FrameMember { .. }
+            | FeatureKind::CapturePosition { .. }
+            | FeatureKind::Pattern { .. }
+            | FeatureKind::Mirror { .. }
+            | FeatureKind::Move { .. }
+    );
+    let defer = s.defers_edit_refresh() && !reads_model_throughout;
+    if reads_model_throughout {
+        s.flush_deferred_edits();
+    }
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
@@ -2059,6 +2090,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked edges"));
         }
+        s.flush_deferred_edits();
         let before = s.model.state_before(id);
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
@@ -2071,6 +2103,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "picked edges"));
             }
+            s.flush_deferred_edits();
             nf.edge_names = solidcraft_doc::sheet::sheet_edge_names_for(
                 &s.doc,
                 &s.model.state_before(id),
@@ -2116,6 +2149,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             } else if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
+                s.flush_deferred_edits();
                 nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
             }
         }
@@ -2132,6 +2166,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             } else if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
+                s.flush_deferred_edits();
                 nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
             }
         }
@@ -2147,12 +2182,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         } else if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "bend edges"));
         } else {
+            s.flush_deferred_edits();
             nf.edge_names = solidcraft_doc::sheet::bend_edge_names(&s.model.state_before(id), body, &solidcraft_doc::plain(a));
         }
     }
     // Profiles picked by index or point are kept by their curves, as when the feature was made.
     let old_profiles = f.kind.profile_sels();
     if nf.kind.profile_sels() != old_profiles {
+        s.flush_deferred_edits();
         let st = s.model.state();
         let unbuilt_sketch = nf.kind.profile_sels().into_iter().any(|(sketch, sel)| {
             !matches!(sel, solidcraft_doc::ProfileSel::All)
@@ -2166,6 +2203,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
     if nf.kind.constructor_profile_sketch() != f.kind.constructor_profile_sketch() {
+        s.flush_deferred_edits();
         nf.profile_frame = super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind);
     }
     // A body Pattern's copy names move with the bodies they copy (#12114). Names the edit gives
@@ -2205,6 +2243,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         } else if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         } else {
+            s.flush_deferred_edits();
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
             nf.plain_face_names = false;
         }
@@ -2217,6 +2256,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if has_object && unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         }
+        s.flush_deferred_edits();
         let before = s.model.state_before(id);
         super::component::pin_picked_placements_in(s, &mut nf.kind, nf.component, &before);
     }
@@ -2356,7 +2396,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.doc_mut().name_feature_inputs(id);
     }
+    if defer && copy_sources.is_none() {
+        // Evaluated with the rest of the run; its error, if any, is the batch's then.
+        s.defer_edit(id);
+        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), param_warnings: Vec::new() });
+    }
     s.refresh();
+    // The edits of its run before it are evaluated with it: one of them failing fails the run.
+    if let Some(e) = s.take_deferred_edit_error() {
+        return Err(EngineError::Other(e));
+    }
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
@@ -3757,6 +3806,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "sheet.hardware"
                 | "sheet.fold"
                 | "sheet.path_flange"
+                | "sheet.jog"
                 | "sheet.tab"
                 | "sheet.bead"
                 | "sheet.unfold"
