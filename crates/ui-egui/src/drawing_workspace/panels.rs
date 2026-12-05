@@ -1214,7 +1214,11 @@ fn tangent_edges_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing)
             ui,
             &mut shown,
             &[tr!("ui.drawing_panel.hide"), tr!("ui.drawing_panel.show")],
-            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+            ui_kit::Segments {
+                workspace_accent: true,
+                targets: &["drawing:settings:tangent:hide", "drawing:settings:tangent:show"],
+                ..Default::default()
+            },
         )
     });
     if changed {
