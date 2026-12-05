@@ -172,3 +172,18 @@ from an authorized, bounded clip or prepared scene. This prototype does
 not yet select that anchor for users or guarantee an arbitrary moving
 component remains inside the capture bounds. New scenes and texture/aging
 combinations still require dedicated integration and save/reopen checks.
+
+### Native saved-camera sampling
+
+The read-only engine camera sampler now shares the existing exporter’s
+camera-key parsing, validation, easing and interpolation. The caller
+supplies a saved Render Workspace camera and a bounded frame range on
+the same inclusive grid as native joint, motion-study and exploded poses.
+Taking a half-open render range avoids repeating the endpoint. Sampling
+does not move the captured camera or the interactive viewport.
+
+The native example exercises 1,440 frame samples, exact sequential/seek
+agreement with the CAD pose grid, a held step cut, easing, continuous
+multi-turn yaw and malformed-input refusal. It also reruns the original
+joint, contact and named exploded-view probes. This is not a light track,
+editor timeline, preview connection or production Opus export.

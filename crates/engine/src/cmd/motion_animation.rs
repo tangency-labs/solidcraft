@@ -66,6 +66,15 @@ fn prepare_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Resu
 
 type MotionStop = (usize, Option<Map<String, Value>>, Option<Map<String, Value>>);
 
+const MAX_POSE_FRAMES: usize = 3601;
+
+fn validate_pose_range(cmd: &str, frames: usize, output: &std::ops::Range<usize>) -> Result<()> {
+    if !(2..=MAX_POSE_FRAMES).contains(&frames) || output.start >= output.end || output.end > frames {
+        return Err(bad(cmd, "frame range must be nonempty and within a 2…3601-frame pose sequence"));
+    }
+    Ok(())
+}
+
 impl Session {
     /// Evaluate a bounded range of native CAD motion poses on a scratch session.
     ///
@@ -94,10 +103,7 @@ impl Session {
         mut visit: impl FnMut(usize, &Session) -> Result<()>,
     ) -> Result<Option<Value>> {
         let cmd = "animation poses";
-        const MAX_POSE_FRAMES: usize = 3601;
-        if !(2..=MAX_POSE_FRAMES).contains(&frames) || output.start >= output.end || output.end > frames {
-            return Err(bad(cmd, "frame range must be nonempty and within a 2…3601-frame pose sequence"));
-        }
+        validate_pose_range(cmd, frames, &output)?;
         let params = selector.as_object().ok_or_else(|| bad(cmd, "motion selector must be an object"))?;
         let keys: &[&str] = if params.contains_key("view") {
             &["view", "back"]
@@ -127,6 +133,24 @@ impl Session {
         Ok(stop.map(|(index, by_loop, by_contact)| serde_json::json!({
             "frame": index, "stopped_by_loop": by_loop, "stopped_by_contact": by_contact,
         })))
+    }
+
+    /// Evaluate camera keys on the same integer frame grid as
+    /// `visit_animation_poses`, with exactly the native motion export's
+    /// interpolation and stationary/dwell behavior. Use the saved render
+    /// camera as the base; this never reads or moves the interactive viewport.
+    /// Returned cameras match `output` in order, even when seeking a subrange.
+    pub fn sample_animation_cameras(
+        base: Camera,
+        keys: Option<&Value>,
+        frames: usize,
+        output: std::ops::Range<usize>,
+    ) -> Result<Vec<Camera>> {
+        let cmd = "animation cameras";
+        validate_pose_range(cmd, frames, &output)?;
+        let base = apply_camera_fields(base, &Map::new(), cmd)?;
+        let keys = keys.map(|value| resolve_camera_keys(base, value, cmd)).transpose()?;
+        Ok(output.map(|k| camera_at(&base, keys.as_deref(), k, frames)).collect())
     }
 }
 
@@ -200,19 +224,7 @@ pub(super) fn export_with_budget(
         Motion::None | Motion::Drive(..) => crate::view::home_camera(s),
     };
     let cam = camera(s, home, p.get("camera"), cmd)?;
-    let camera_keys = p
-        .get("camera_keys")
-        .map(|v| -> Result<Vec<ResolvedCameraKey>> {
-            parse_camera_keys(v)
-                .map_err(|e| bad(cmd, e))?
-                .into_iter()
-                .map(|k| {
-                    let resolved = apply_camera_fields(cam, &k.fields, cmd)?;
-                    Ok(ResolvedCameraKey { at: k.at, easing: k.easing, cam: resolved })
-                })
-                .collect()
-        })
-        .transpose()?;
+    let camera_keys = p.get("camera_keys").map(|value| resolve_camera_keys(cam, value, cmd)).transpose()?;
     // At least 4 frames fit even at the largest size.
     let frame_px = width as usize * height as usize;
     let max = MAX_FRAMES.min(if format == OutputFormat::Gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
@@ -384,6 +396,18 @@ struct ResolvedCameraKey {
     at: f64,
     easing: CameraEasing,
     cam: Camera,
+}
+
+fn resolve_camera_keys(base: Camera, value: &Value, cmd: &str) -> Result<Vec<ResolvedCameraKey>> {
+    parse_camera_keys(value)
+        .map_err(|why| bad(cmd, why))?
+        .into_iter()
+        .map(|key| Ok(ResolvedCameraKey {
+            at: key.at,
+            easing: key.easing,
+            cam: apply_camera_fields(base, &key.fields, cmd)?,
+        }))
+        .collect()
 }
 
 fn apply_camera_fields(base: Camera, fields: &Map<String, Value>, cmd: &str) -> Result<Camera> {
