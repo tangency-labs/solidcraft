@@ -160,9 +160,34 @@ fn split_numbered_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(number)
 }
 
+/// Split a numbered name followed by a split piece, for example `Body1 (1)`.
+fn split_piece_suffix(text: &str) -> Option<(&str, &str)> {
+    let (base, suffix) = if let Some(base) = text.strip_suffix(')') {
+        let (base, number) = base.rsplit_once(" (")?;
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (base, number)
+    } else if let Some(base) = text.strip_suffix('）') {
+        let (base, number) = base.rsplit_once('（')?;
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (base, number)
+    } else {
+        return None;
+    };
+    (!base.is_empty()).then_some((base, suffix))
+}
+
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
 /// `Component3`, `Extrude1`, `Chamfer1`, …), translated.
 fn default_name(locale: Locale, text: &str) -> Option<String> {
+    if let Some((base, number)) = split_piece_suffix(text)
+        && let Some(base) = default_name(locale, base)
+    {
+        return Some(locale.format("browser.split_piece", &[("name", &base), ("number", number)]));
+    }
     if text == "Untitled" {
         return Some(tr!(locale, "ui.untitled").to_string());
     }
@@ -848,6 +873,9 @@ mod tests {
         assert_eq!(tr_name("לוח"), "לוח", "one word is shown as it is");
         assert_eq!(tr_name("Top plate"), "Top plate", "Latin is shown as it is");
         assert_eq!(tr_name("Body2"), tr_by_id("browser.body_name").replace("{number}", "2"), "default names stay translated");
+        let body = tr_by_id("browser.body_name").replace("{number}", "1");
+        let expected = tr_by_id("browser.split_piece").replace("{name}", &body).replace("{number}", "1");
+        assert_eq!(tr_name("Body1 (1)"), expected, "split pieces of default names stay translated");
         let _arabic = scope("ar");
         assert_eq!(tr_name("لوحة علوية صغيرة"), "صغيرة علوية لوحة");
     }
@@ -1869,6 +1897,9 @@ mod tests {
         assert_eq!(ja.dynamic("Sketch1"), "スケッチ1");
         assert_eq!(ja.dynamic("Body2"), "ボディ2");
         assert_eq!(ja.dynamic("Component12"), "コンポーネント12");
+        assert_eq!(ja.dynamic("Body1 (1)"), "ボディ1（1）");
+        assert_eq!(ja.dynamic("Sketch2 (3)"), "スケッチ2（3）");
+        assert_eq!(ja.given_name("My part (1)"), "My part (1)", "a custom name stays as it is");
         assert_eq!(ja.dynamic("Units: mm"), "単位: mm");
         assert_eq!(ja.dynamic("Precision: 3"), "精度: 3");
         assert_eq!(ja.dynamic("Parameters (5)"), "パラメータ (5)");
