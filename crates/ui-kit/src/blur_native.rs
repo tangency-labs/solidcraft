@@ -734,11 +734,12 @@ pub(super) fn mark(painter: &Painter, rect: Rect, corners: egui::CornerRadius) -
 
 /// Hovered (the pointer is over it, on its layer), focused (the keyboard focus is in it) and
 /// floating (a window or dialog, not a docked panel or bar).
-fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
+pub(crate) fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
     let ctx = painter.ctx();
     let layer = painter.layer_id();
     let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(layer));
-    let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
+    let focused =
+        ctx.memory(|m| m.focused()).and_then(|id| ctx.read_widget_rect(id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
     let floating = !matches!(layer.order, egui::Order::Background | egui::Order::Middle);
     [hovered, focused, floating].map(|on| if on { 1.0 } else { 0.0 })
 }
