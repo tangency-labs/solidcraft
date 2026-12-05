@@ -6,7 +6,7 @@
 //! |------|----------|
 //! | [`LocalSolver::new`] (shared in p1) | `SmTLSVertexEdge` / `SmTLSEdgeEdge` constructors |
 //! | [`TopologySolver::local_solve_branch`] | `SmTopologySolver::LocalSolve` |
-//! | `TopologySolver::query_segment`, `TopologySolver::segment_may_reach`, `segment_meets_box` (private) | not upstream (#26758): a straight query's segment cull |
+//! | `TopologySolver::query_segment`, `TopologySolver::segment_may_reach`, `TopologySolver::object_tolerance`, `segment_meets_box` (private) | not upstream (#26758): a straight query's segment cull |
 //! | `LocalSolver::solve_vertex_face` | `SmTLSVertexFace::SolveIt` |
 //! | `LocalSolver::solve_curve_vertex` | `SmTLSCurveVertex::SolveIt` |
 //! | `LocalSolver::solve_edge_vertex` | `SmTLSEdgeVertex::SolveIt` |
@@ -60,10 +60,10 @@ use crate::geom::global_solver::{
     GlobalSolve, OperationCategory, SolutionRequested, SolverOperation,
 };
 use crate::geom::object::{Shape, ShapeMember};
-use crate::geom::solution_array::SolutionObject;
+use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::solution_array::{Solution, SolutionArray, SolutionType, SortKey};
 use crate::geom::tol::{are_same, zone_tol3d};
-use crate::geom::tree::{AuxDataType, Tree};
+use crate::geom::tree::{AuxDataType, Tree, TreeOwner};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p4::ClassificationInit;
 use crate::kernel::Kernel;
@@ -98,6 +98,10 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
         // (not upstream, #26758) a straight query is culled by its segment, not only by
         // its box: an oblique ray's one box spans the whole body and keeps every object
         let segment = self.query_segment(k);
+        // a B-rep cache's tree holds each vertex, edge curve and face surface grown by
+        // its own tolerance (`build_trees`, `sm_AddToSpatialTree`): its objects need no
+        // tolerance lookup, which costs an owner search per object
+        let boxes_hold_tolerance = tree2.owner() == Some(TreeOwner::BrepCache);
         for list1 in first_objects {
             let object1 = tree1.list(list1)?;
             if !self.may_contain_answer(&object1.bbox, &node2.bbox)? {
@@ -114,7 +118,12 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                     continue;
                 }
                 if let Some(segment) = &segment {
-                    if !self.segment_may_reach(segment, object2.object, &object2.bbox) {
+                    if !self.segment_may_reach(
+                        segment,
+                        object2.object,
+                        &object2.bbox,
+                        boxes_hold_tolerance,
+                    ) {
                         continue;
                     }
                 }
@@ -206,11 +215,19 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
     /// solve's zone adds at most the default zone. The box holds the object (the box
     /// cull relies on that too), so the answer lies within the sum of these of the box.
     /// An object whose tolerance is not at hand is kept.
+    ///
+    /// When `boxes_hold_tolerance` (a B-rep cache's tree) and the object is a B-rep
+    /// vertex, edge curve or face surface, its box already holds the object grown by its
+    /// own tolerance, so that term is in the box and is not looked up: the lookup's
+    /// owner search per object cost more than the solves the cull saves (#26758).
+    /// Every other tree or kind (a shape's trees, a polyhedral face) adds the looked-up
+    /// tolerance as before.
     fn segment_may_reach(
         &self,
         segment: &QuerySegment,
         object: Option<O>,
         bbox: &Extent3d,
+        boxes_hold_tolerance: bool,
     ) -> bool {
         let Some(object) = object else {
             return true;
@@ -218,7 +235,31 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
         let Some(local) = self.local_solver.as_ref() else {
             return true;
         };
-        let object_tol = match local.kind {
+        let in_box = boxes_hold_tolerance
+            && matches!(
+                (local.kind, object.kind()),
+                (LocalSolverKind::CurveVertex, ObjectKind::Vertex)
+                    | (LocalSolverKind::CurveEdge, ObjectKind::Curve)
+                    | (LocalSolverKind::CurveFace, ObjectKind::Surface)
+            );
+        let object_tol = if in_box {
+            Some(0.0)
+        } else {
+            self.object_tolerance(local.kind, object)
+        };
+        let Some(object_tol) = object_tol else {
+            return true;
+        };
+        let reach = self.base.tolerance_3d.max(0.0) + object_tol.max(0.0) + segment.slack;
+        segment_meets_box(segment.ends, bbox, reach)
+    }
+
+    /// (not upstream, #26758) The own tolerance of a solved vertex, edge curve or face
+    /// surface, by the local solver's kind; `None` when it is not at hand.
+    fn object_tolerance(&self, kind: LocalSolverKind, object: O) -> Option<f64> {
+        #[cfg(test)]
+        tests::TOLERANCE_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
+        match kind {
             LocalSolverKind::CurveVertex => self.objects.vertex_tolerance(object).ok(),
             LocalSolverKind::CurveEdge => match self.objects.curve_edge(object) {
                 Ok(Some(edge)) => self.objects.edge_tolerance(edge).ok(),
@@ -230,12 +271,7 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
                 _ => None,
             },
             _ => None,
-        };
-        let Some(object_tol) = object_tol else {
-            return true;
-        };
-        let reach = self.base.tolerance_3d.max(0.0) + object_tol.max(0.0) + segment.slack;
-        segment_meets_box(segment.ends, bbox, reach)
+        }
     }
 }
 
@@ -1489,6 +1525,13 @@ pub(crate) mod tests {
         /// Test only: switches the segment cull off, so a test compares the solves with
         /// it against the solves without it (the box cull alone, as before #26758).
         pub(crate) static SEGMENT_CULL_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    thread_local! {
+        /// Test only: how many object tolerances the segment cull looked up
+        /// ([`TopologySolver::object_tolerance`]), so a test can show a B-rep cache's
+        /// objects need none.
+        pub(crate) static TOLERANCE_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// Runs `f` with the segment cull off ([`SEGMENT_CULL_OFF`]), restoring it after.

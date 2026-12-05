@@ -3069,6 +3069,27 @@ mod tests {
         );
     }
 
+    /// The cull's own cost, counted: a B-rep cache's tree holds each vertex, edge curve
+    /// and face surface grown by its own tolerance, so the cull reads no object
+    /// tolerance there. Before this, it looked up the tolerance of every object the box
+    /// cull kept (an owner search each), and on a 27-cavity mesh sphere that cost as
+    /// much as the solves it saved. The cull must still keep only the objects near the
+    /// ray, and give the box cull's solutions.
+    #[test]
+    fn a_ray_against_a_brep_cache_looks_up_no_object_tolerance() {
+        use crate::intersect::topology_solver::p2::tests::TOLERANCE_LOOKUPS;
+        let mut k = Kernel::default();
+        let mut b = cavity_grid_body(&mut k);
+        let ray = oblique_ray();
+        TOLERANCE_LOOKUPS.with(|c| c.set(0));
+        let (solutions, culled) = solve_ray(&k, &mut b, ray);
+        let lookups = TOLERANCE_LOOKUPS.with(std::cell::Cell::get);
+        let (before, _) = without_segment_cull(|| solve_ray(&k, &mut b, ray));
+        assert_eq!(solutions.as_slice(), before.as_slice());
+        assert!(culled <= 10, "{culled} local solves");
+        assert_eq!(lookups, 0, "{lookups} object tolerances looked up");
+    }
+
     /// The cull keeps every answer at the boundaries where one could be lost: rays
     /// through a corner and an edge of the cube and of a cavity, along an edge, lying in
     /// a face, ending on a face or just short of it, and oblique rays from every cavity.
