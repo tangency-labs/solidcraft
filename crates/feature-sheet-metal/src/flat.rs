@@ -60,6 +60,8 @@
 //! | [`inside_corner_slit`]       | `crates/doc`'s `slit_inside_corners` |
 //! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
 //! | [`opening_corner_slit`]      | `crates/doc`'s `cut_opening_corners` |
+//! | [`opening_corner_apart`]     | `crates/doc`'s `cut_opening_corners` |
+//! | [`wall_to_corner`]           | `crates/doc`'s `cut_opening_corners` |
 //! | [`slit_side_across`]         | `crates/doc`'s `cut_opening_corners` |
 //! | [`wall_beyond_slit`]         | `crates/doc`'s `cut_opening_corners` |
 //! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
@@ -108,7 +110,10 @@ pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_m
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use solidcraft_math::{Rigid2, Rigid3};
 
-pub use slit::{inside_corner_slit, opening_corner_slit, slit_side_across, stretch_through, tear_slit, wall_beyond_slit};
+pub use slit::{
+    ApartCorner, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across, stretch_through, tear_slit, wall_beyond_slit,
+    wall_to_corner,
+};
 
 /// The most panels one development takes: a work limit, never a truncation.
 pub const MAX_PANELS: usize = 10_000;
