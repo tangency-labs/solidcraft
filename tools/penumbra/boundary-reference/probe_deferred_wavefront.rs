@@ -46,7 +46,8 @@ fn main() -> Result<()> {
     let camera_leg = run_mode.as_deref() == Some("--retained-camera-return");
     let return_leg = camera_leg || run_mode.as_deref() == Some("--retained-support-return");
     let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
-    let grid_bounce = run_mode.as_deref() == Some("--camera-bounce");
+    let grid_hop = run_mode.as_deref() == Some("--camera-hop");
+    let grid_bounce = grid_hop || run_mode.as_deref() == Some("--camera-bounce");
     let grid = grid_bounce || run_mode.as_deref() == Some("--camera-grid");
     let glass = grid || retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
@@ -59,7 +60,7 @@ fn main() -> Result<()> {
         if !(1..=4096).contains(&n) || !(1..=65536).contains(&fw) || !(1..=65536).contains(&fh)
             || fw.checked_mul(fh).is_none() || x.checked_add(width).is_none_or(|v| v > fw)
             || y.checked_add(height).is_none_or(|v| v > fh)
-            || word(&camera_bytes, 28) != 0 || word(&camera_bytes, 92) != 0
+            || !matches!(word(&camera_bytes, 28), 0 | 0x3f800000) || word(&camera_bytes, 92) != 0
             || word(&camera_bytes, 132) != 0
         {
             return Err("unbounded or unsupported camera grid".into());
@@ -307,6 +308,12 @@ fn main() -> Result<()> {
                 return Err("native camera continuation queue overflow".into());
             }
             output.write_all(&next[..4*(1+n)])?;
+            if grid_hop {
+                // Capture only the nominal next hit. No second shade may
+                // run before an inside-medium event is independently proved.
+                dispatch(&odd, &[&intersect]);
+                output.write_all(&readback(&device, &queue, &paths, size)?)?;
+            }
         }
         return Ok(());
     }

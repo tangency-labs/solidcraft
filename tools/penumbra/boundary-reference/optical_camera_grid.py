@@ -11,6 +11,7 @@ import math
 
 from boundary import Ray, cross, f32
 from fractions import Fraction
+from optical_sobol_primary import sobol_primary
 
 
 MASK = 0xffffffff
@@ -26,12 +27,14 @@ class Camera:
     back: tuple
     perspective: bool
     seed: int
+    sampler: str = "pcg"
 
     def __post_init__(self):
         if (type(self.width) is not int or type(self.height) is not int
                 or not (0 < self.width <= 65536 and 0 < self.height <= 65536)
                 or self.width * self.height > MASK or type(self.seed) is not int
-                or not 0 <= self.seed <= MASK or type(self.perspective) is not bool):
+                or not 0 <= self.seed <= MASK or type(self.perspective) is not bool
+                or self.sampler not in ("pcg", "sobol")):
             raise ValueError("invalid film, seed or projection")
         for field in ("eye", "right", "up", "back"):
             v = getattr(self, field)
@@ -91,9 +94,9 @@ def archived(raw, expected_sha256):
     }:
         raise ValueError("invalid camera archive schema")
     model, lens = fields.pop("sample_model"), fields.pop("lens_radius")
-    if model != "pcg" or type(lens) not in (int,float) or lens != 0:
-        raise ValueError("only pinhole/orthographic PCG archived uniforms are supported")
-    return Source(Camera(**fields), "digest-pinned-camera-archive", digest)
+    if model not in ("pcg","sobol") or type(lens) not in (int,float) or lens != 0:
+        raise ValueError("only pinhole/orthographic PCG or Sobol archived uniforms are supported")
+    return Source(Camera(**fields,sampler=model), "digest-pinned-camera-archive", digest)
 
 
 def _draw(state):
@@ -106,6 +109,11 @@ def _sample(camera,x,y,n):
     index = y*camera.width+x
     rng,jx = _draw(index ^ camera.seed ^ ((n*0x9e3779b9)&MASK))
     rng,jy = _draw(rng)
+    if camera.sampler=="sobol":
+        ref=sobol_primary(camera.seed,index,n)
+        if ref.post_primary_rng!=rng:
+            raise ValueError("Sobol unexpectedly changed the transport RNG")
+        jx,jy=ref.offsets
     u = f32(f32(f32(f32(x+jx)/camera.width)*2)-1)
     v = f32(1-f32(f32(f32(y+jy)/camera.height)*2))
     offset = tuple(f32(f32(r*u)+f32(t*v)) for r,t in zip(camera.right,camera.up))

@@ -34,7 +34,9 @@ export class LiveWorkspace {
   #session = 0;
   #revision = 0;
   #serial = 0;
-  #active = null; // Starts and cancels retain the single slot until acknowledged.
+  #active = null; // Preview starts and cancels retain the slot until acknowledged.
+  #queuedFinal = null;
+  #finalLease = null; // Acquisition blocks Preview even before a native JobId exists.
   #pending = null;
   #dirty = new Set();
   #display = null;
@@ -58,6 +60,7 @@ export class LiveWorkspace {
   open(now, {generation, shot}) {
     this.#advance(now);
     this.#enabled = true;
+    this.#queuedFinal = null;
     ++this.#session;
     this.#revision = 0;
     this.#display = null;
@@ -70,6 +73,7 @@ export class LiveWorkspace {
   close(now) {
     this.#advance(now);
     this.#enabled = false;
+    this.#queuedFinal = null;
     this.#pending = null;
     this.#display = null;
     this.#dirty.clear();
@@ -85,6 +89,9 @@ export class LiveWorkspace {
     if (kinds.includes('presentation')) ++this.#presentation;
     const transport = kinds.filter(k => TRANSPORT.has(k));
     if (!transport.length) return;
+    // Before the lease is claimed the shot needs this exact editor capture.
+    // Once admitted, the Final owns its snapshot independently of new edits.
+    this.#queuedFinal = null;
     for (const k of transport) this.#dirty.add(k);
     // Keep an earliest drag deadline across a burst; trailing debounce alone
     // can starve previews until mouse-up. Idle edits may still coalesce.
@@ -105,18 +112,41 @@ export class LiveWorkspace {
     this.#pending = {...this.#capture, mode:'refine', due:now+this.idleMs};
   }
 
+  requestFinal(now, intent) {
+    this.#advance(now);
+    if (!this.#enabled || this.#queuedFinal || this.#finalLease ||
+        intent?.action!=='startFinal' || intent.executor!==EXECUTOR ||
+        !integer(intent.generation) || intent.generation!==this.#capture?.generation || !intent.shot)
+      return false;
+    this.#queuedFinal=copy(intent);
+    // Restart Preview after Final if its previous picture was incomplete
+    // and no newer Preview edit is waiting.
+    if (this.#active && !this.#pending)
+      this.#pending={...this.#capture,mode:'refine',due:now};
+    return true;
+  }
+
   // At most one action per call; native work has a separate lease barrier.
   advance(now) {
     this.#advance(now);
     const a = this.#active;
     if (a) {
       if (!a.cancelling && a.job !== undefined && !a.terminal &&
-          (!this.#enabled || a.captureMismatch || a.key.session !== this.#session ||
+          (!this.#enabled || this.#queuedFinal!==null || a.captureMismatch || a.key.session !== this.#session ||
            (this.#pending !== null && this.#pending.due <= now))) {
         a.cancelling = true;
         return {action:'cancelPreview', job:copy(a.job), key:a.key};
       }
       return null;
+    }
+    if (this.#finalLease) return null;
+    if (this.#queuedFinal) {
+      const intent=this.#queuedFinal;
+      this.#queuedFinal=null;
+      const key=Object.freeze({session:this.#session,revision:this.#revision,
+        generation:intent.generation,serial:++this.#serial});
+      this.#finalLease={key};
+      return {...intent,key};
     }
     const p = this.#pending;
     if (!p || p.due > now || !this.#enabled) return null;
@@ -159,7 +189,32 @@ export class LiveWorkspace {
     return true;
   }
 
-  get preparationReady() { return this.#active === null; }
+  #matchesFinal(key) {
+    return key===this.#finalLease?.key && this.#finalLease!==null;
+  }
+
+  finalStarted(key, status) {
+    if (!this.#matchesFinal(key) || this.#finalLease.job || !nativeId(status?.job)) return false;
+    // An accepted ID still owns work when the reply's generation, mode,
+    // error or status is unexpected. Never release it as a refusal.
+    this.#finalLease.job=copy(status.job);
+    return true;
+  }
+
+  finalRefused(key) {
+    if (!this.#matchesFinal(key) || this.#finalLease.job) return false;
+    this.#finalLease=null;
+    return true;
+  }
+
+  finalWorkReleased(key, job, released) {
+    if (!this.#matchesFinal(key) || released!==true || !nativeId(job) ||
+        !sameJob(this.#finalLease.job,job)) return false;
+    this.#finalLease=null;
+    return true;
+  }
+
+  get preparationReady() { return this.#active===null && this.#queuedFinal===null && this.#finalLease===null; }
 
   // Real engine wire adapter. JobId.generation does not mean scene_generation.
   // An unexpected scene capture still owns a native job which we must cancel.

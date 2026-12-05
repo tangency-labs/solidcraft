@@ -63,6 +63,14 @@ class TemporalTests(unittest.TestCase):
             if profile == "color":
                 d = np.array([-.10, .54, 0.], dtype=np.float32)
                 filtered[10:20, x:x+8] += d
+            if profile in ("faint_edge", "faint_ghost"):
+                edge = slice(5 + i*4, 9 + i*4)
+                alpha[3:9, edge] = .875
+                ref[3:9, edge] *= .875
+                raw[3:9, edge] *= .875
+                filtered[3:9, edge] *= .875
+                if profile == "faint_ghost":
+                    filtered[3:9, edge] += .2
             if profile == "constant_coverage_mismatch":
                 alpha[20:30, 20:40] = .5
                 ref[20:30, 20:40] *= .5
@@ -230,6 +238,20 @@ class TemporalTests(unittest.TestCase):
         self.assertFalse(ghost["accepted"])
         self.assertTrue(all(x["motion_pass"] and not x["coverage_edge_pass"]
                             for x in ghost["transitions"]))
+
+    def test_fractional_disocclusion_ghost_not_hidden_below_strong_edge_floor(self):
+        clean = gate(self.sequence("faint_edge"))
+        self.assertTrue(clean["accepted"])
+        self.assertTrue(all(x["faint_coverage_edge_pass"] for x in clean["transitions"]))
+        ghost = gate(self.sequence("faint_ghost"))
+        self.assertFalse(ghost["accepted"])
+        for x in ghost["transitions"]:
+            self.assertTrue(x["static_pass"] and x["motion_pass"])
+            self.assertIsNone(x["coverage_edge_pass"])
+            self.assertEqual(x["faint_coverage_edge_pixels"], 48)
+            self.assertGreater(x["candidate_faint_coverage_edge_rmse"], .19)
+            self.assertLess(x["raw_faint_coverage_edge_rmse"], .06)
+            self.assertFalse(x["faint_coverage_edge_pass"])
 
     def test_perpendicular_color_motion_is_rejected(self):
         r = gate(self.sequence("color"))

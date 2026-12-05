@@ -86,9 +86,96 @@ fn matched(source: [&LightTickets; 2], emitters: &[Emitter], truth: f64) -> [Sum
     moments
 }
 
+/// Treat the visibility signal as a proposal hint, never a proof. A light
+/// is suppressed only in the discretionary power component, and only when
+/// every center/corner probe was available and blocked. The ticket builder
+/// retains its independent uniform floor. Keep the actual contribution and
+/// inverse selection probability tied to the source drawn, not the hint.
+fn visibility_hinted(proxy: &[f32], probes: &[[Option<bool>; 5]]) -> Option<LightTickets> {
+    if proxy.len() != probes.len() || proxy.iter().any(|w| !w.is_finite() || *w < 0.0) {
+        return None;
+    }
+    let hinted = proxy
+        .iter()
+        .zip(probes)
+        .map(|(&w, signal)| {
+            if signal.iter().all(|&is_blocked| is_blocked == Some(true)) {
+                0.0
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>();
+    LightTickets::from_binary_proxies(&hinted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visibility_hint_preserves_support_and_reduces_missed_light_penalty() {
+        let proxy = [64.0, 4.0, 0.35, 0.01, 1.0];
+        let unknown = [None; 5];
+        let blocked = [Some(true); 5];
+        let partial = [Some(true), Some(true), Some(true), Some(true), None];
+        let weighted = LightTickets::from_binary_proxies(&proxy).unwrap();
+        let incomplete =
+            visibility_hinted(&proxy, &[partial, unknown, unknown, unknown, unknown]).unwrap();
+        for i in 0..proxy.len() {
+            assert_eq!(incomplete.mass(i), weighted.mass(i));
+        }
+        let hinted =
+            visibility_hinted(&proxy, &[blocked, blocked, unknown, unknown, unknown]).unwrap();
+        let floor = TICKETS / (8 * proxy.len() as u32);
+        assert_eq!(hinted.mass(0), Some(floor));
+        assert_eq!(hinted.mass(1), Some(floor));
+        assert!(visibility_hinted(&[1.0, f32::NAN], &[blocked, unknown]).is_none());
+        assert!(visibility_hinted(&proxy, &[unknown]).is_none());
+        let all_blocked = visibility_hinted(&proxy, &[blocked; 5]).unwrap();
+        let exact_uniform = LightTickets::from_binary_proxies(&[0.0; 5]).unwrap();
+        for i in 0..proxy.len() {
+            assert_eq!(all_blocked.mass(i), exact_uniform.mass(i));
+        }
+
+        // Hold the hint fixed across a true block and a false block.
+        // Energy must stay invariant, but variance is allowed to expose
+        // a bad hint: this should never be enabled without real timings.
+        let scenarios = [
+            (
+                "true_block",
+                [[0.0, 0.0], [0.0, 0.0], [0.0, 0.8], [0.01, 0.01], [0.6, 1.1]],
+            ),
+            (
+                "false_block",
+                [
+                    [12.0, 20.0],
+                    [1.0, 1.0],
+                    [0.02, 0.1],
+                    [0.001, 0.001],
+                    [0.15, 0.35],
+                ],
+            ),
+        ];
+        for (name, contributions) in scenarios {
+            let emitters = contributions.map(|conditional| Emitter { conditional });
+            let expected = contributions
+                .into_iter()
+                .map(|[a, b]| (a + b) * 0.5)
+                .sum::<f64>();
+            let exact = [analytic(&weighted, &emitters), analytic(&hinted, &emitters)];
+            for (mean, _) in exact {
+                assert!((mean - expected).abs() <= expected * f64::from(f32::EPSILON));
+            }
+            let rmse = matched([&weighted, &hinted], &emitters, expected)[2].rmse;
+            println!("visibility_{name},256,{:.6},{:.6}", rmse[0], rmse[1]);
+            if name == "true_block" {
+                assert!(rmse[1] < 0.5 * rmse[0]);
+            } else {
+                assert!(rmse[1] > 4.0 * rmse[0]);
+            }
+        }
+    }
 
     #[test]
     fn matched_convergence_rewards_visible_power_and_exposes_occlusion_counterexample() {

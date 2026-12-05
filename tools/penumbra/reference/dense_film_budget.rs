@@ -177,6 +177,30 @@ mod tests {
     }
 
     #[test]
+    fn optical_atlas_and_hdr_overlap_cannot_spend_the_same_final_byte() {
+        let baseline = estimate(7680, 4320, 2, DENSE, Route::RawScanlines).unwrap();
+        let spare = NATIVE_LIMIT - baseline.total;
+        let edge_scene = Scene {
+            atlas_bytes: DENSE.atlas_bytes + spare,
+            ..DENSE
+        };
+        let edge = estimate(7680, 4320, 2, edge_scene, Route::RawScanlines).unwrap();
+        assert_eq!(edge.total, NATIVE_LIMIT);
+        assert!(edge.native_work_fits());
+
+        // No independently fitting input entitles the caller to reuse the
+        // already occupied bytes as another live section of the same job.
+        let overlap = Scene {
+            hdr_bytes: edge_scene.hdr_bytes + 1,
+            ..edge_scene
+        };
+        let overflow = estimate(7680, 4320, 2, overlap, Route::RawScanlines).unwrap();
+        assert_eq!(overflow.total, NATIVE_LIMIT + 1);
+        assert!(!overflow.native_work_fits());
+        assert_eq!(edge.exr_file, overflow.exr_file);
+    }
+
+    #[test]
     fn invalid_caps_and_overflow_fail_closed() {
         assert_eq!(
             estimate(8192, 8192, 2, DENSE, Route::RawScanlines),

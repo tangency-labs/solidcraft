@@ -140,15 +140,16 @@ def project_map(raw, role, crop=None, strip_srgb_tag=False):
         else:
             if im.mode != "RGB":
                 raise ValueError(f"{role}: expected an 8-bit RGB image")
-            # OpenGL/DirectX convention cannot be inferred. Positive median Z
-            # is a weak sanity gate, not evidence that the source is OpenGL.
-            if role == "normal_opengl" and ImageStat.Stat(im).median[2] < 128:
-                raise ValueError("normal map has no predominantly positive tangent-space Z")
             clean = im.copy()
         if crop is not None:
             if crop[2] > w or crop[3] > h:
                 raise ValueError(f"{role}: opaque crop outside source extent")
             clean = clean.crop(crop)
+        # Sanity-check the texels actually exported. A large unused border
+        # can otherwise hide invalid orientations in the opacity-proven crop.
+        # The statistic cannot infer the OpenGL/DirectX Y convention.
+        if role == "normal_opengl" and ImageStat.Stat(clean).median[2] < 128:
+            raise ValueError("prepared normal map has no predominantly positive tangent-space Z")
         clean.info.clear()
         out = io.BytesIO()
         clean.save(out, format="PNG", optimize=False)

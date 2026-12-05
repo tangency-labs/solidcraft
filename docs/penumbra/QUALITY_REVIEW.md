@@ -887,3 +887,25 @@ adds 1,920 full-grid and 560 regional checks across both devices and packing
 orders. Within each device/packing order, the regional witness matches the
 same addresses in the full grid byte for byte; the devices agree on
 outcomes, not necessarily every floating-point bit.
+
+## December 5, 19:28 UTC: ten-priority integration check
+
+| Priority | Verified or refactored | Still open |
+| --- | --- | --- |
+| 1. Inside-glass boundary identity | The historical qualification pack used one plane token for a curved shell. The nominal shader then skipped every real exit (66 of 66 in the PCG control). The diagnostic now derives distinct, exact plane tokens from packed f32 coordinates, merging only true coplanar facets. No world geometry or production shader was changed. | Run the equivalent comparison on production-packed, saved scene data. |
+| 2. First inside event | After native refraction, the exact owned-continuation oracle and next native intersection agreed on 66 glass exits and five opaque-support contacts (PCG), and 63 exits and four contacts (Sobol), on both Vulkan backends and both pack orders. Terminal paths do not change. | These are hit candidates after the first shade, not authorization to shade the second event. Connect mixed per-pixel proof replies, protect the stale/overflow cases, qualify authored support materials, then produce a shaded crop. |
+| 3. Saved camera and Sobol | Independent GF(2) reference verifies production Sobol jitter in the native diagnostic with unchanged transport PCG state. Exact same primary-address rule for full and regional requests. | Need a trusted receipt joining actual saved camera uniforms and production scene/geometry. These were fitted perspective and orthographic diagnostic cameras, not the saved Opus V shot. |
+| 4. Finite lighting | Visibility-hinted sampling preserves a nonzero exact floor, but the wrong hint worsened RMSE 16.1× in the matched control; the correct hint was 83.6% better. | Reject hard suppression as a default; use actual matched time and error under changing lights/occlusion before enabling any new chooser. |
+| 5. Raw 8K capacity | A new exact boundary case models optical geometry, atlas and HDR together: exactly the host cap passes and a byte less refuses the combined costs. | Real large raw Tiled Final execution with measured memory, real output and cleanup. After the first timeout, the resumed native GPU crate and test targets passed cargo check; there is one existing visibility warning. No 8K image was produced. |
+| 6. Denoising and temporal acceptance | Added a dedicated temporal error check for faint fractional edges entering or leaving a pixel. A ghosted candidate with unchanged alpha no longer passes on the strength of static and opaque-edge controls. | Independent native animated EXR references and moving reflection/caustic controls; leave denoising opt-in/off where fidelity is unqualified. |
+| 7. PBR, HDRI and aging | The validator examines the normal-map texels actually exported; a valid unused border cannot conceal an inverted crop. Physical repeat and origin survive a non-square crop. The six previously qualified wood maps regenerate byte-for-byte. | Real Wood/HDRI/Aging desktop workflow and recorded in-app reference images; no shader change in this slice. |
+| 8. Workspace and migration | The headless Final request now reserves the one native slot before the preview can take it, waits for actual release, and keeps its capture lease across editor edits. | Wire the state machine into the live desktop and exercise cold reopen and fallback; keep the engine default unchanged. |
+| 9. Animation and Opus V | Retested timeline, frozen identity and scratch/export contract alongside the new Preview/Final contention cases. | Native UI binding and authored moving camera, lights and joints, then a short qualified sequence before the final minute. |
+| 10. Review graph and release | Recorded the work in the draft umbrella. Split draft dependency order is unchanged. Paid external reviews are not authorized. | Verify actionable existing reviews against each exact head; require CI, real Opus optical stills and migration tests before merge/default changes. |
+
+The two correctly packed runs cover 138 transmitted sample cases
+across PCG and Sobol, 552 next-event checks across adapters and pack orders.
+The intentionally aliased negative control is not a production failure.
+Focused automated suites: 86 Node, 282 boundary (one skipped), 46 Opus
+(one skipped), 80 quality, nine JPEG, ten HDRI, nine wood, nine finite-light
+and five checked-budget tests.

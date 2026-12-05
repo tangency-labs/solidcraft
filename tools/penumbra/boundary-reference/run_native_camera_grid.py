@@ -28,7 +28,7 @@ def request(source, window, ordinal, geometry, tree):
     x, y, w, h = window
     uniform = bytearray(8016)
     for i, vector in enumerate((c.eye,c.right,c.up,c.back)):
-        struct.pack_into("<4f",uniform,16*i,*vector,float(i==0 and c.perspective))
+        struct.pack_into("<4f",uniform,16*i,*vector,float((i==0 and c.perspective) or (i==1 and c.sampler=="sobol")))
     struct.pack_into("<4I",uniform,112,w,h,c.seed,ordinal)
     struct.pack_into("<4I",uniform,128,1,0,1,0)
     struct.pack_into("<4I",uniform,7344,c.width,c.height,x,y)
@@ -180,7 +180,7 @@ def launch(exe, source, window, ordinal, geometry, tree, layout):
     return kinds,worst,base,per_pixel,bounces,continuations
 
 
-def fitted(glass,opaque,perspective):
+def fitted(glass,opaque,perspective,sampler="pcg"):
     points=np.concatenate((glass,opaque)).reshape(-1,3)
     low,high=points.min(axis=0).astype(float),points.max(axis=0).astype(float)
     center=(low+high)*.5
@@ -195,7 +195,7 @@ def fitted(glass,opaque,perspective):
     eye=center+back*radius*3
     vectors = tuple(tuple(map(float,v)) for v in (eye,right*1.1*radius,up*.95*radius,
                                                   back*(3*radius if perspective else 1)))
-    return synthetic(Camera(12,10,*vectors,perspective,1371))
+    return synthetic(Camera(12,10,*vectors,perspective,1371,sampler))
 
 
 def category_digest(per_pixel):

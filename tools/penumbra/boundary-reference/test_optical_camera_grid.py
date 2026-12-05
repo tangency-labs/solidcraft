@@ -43,7 +43,7 @@ class CameraGridTests(unittest.TestCase):
         self.assertEqual((a.origin,a.archive_sha256),("digest-pinned-camera-archive",digest))
         with self.assertRaisesRegex(ValueError,"digest"):
             archived(raw+b" ",digest)
-        bad = raw.replace(b'"pcg"',b'"sobol"')
+        bad = raw.replace(b'"pcg"',b'"unknown"')
         with self.assertRaisesRegex(ValueError,"supported"):
             archived(bad,hashlib.sha256(bad).hexdigest())
 
@@ -52,3 +52,11 @@ class CameraGridTests(unittest.TestCase):
                                 ((0,0,1,1),(3,3)),((0,0,1,1),(-1,))):
             with self.subTest(window=window,ordinals=ordinals), self.assertRaises(ValueError):
                 packet(self.src,window,ordinals)
+
+    def test_sobol_changes_camera_jitter_but_not_transport_rng(self):
+        raw = json.dumps({**FIELDS,"sample_model":"sobol","lens_radius":0}).encode()
+        model=archived(raw,hashlib.sha256(raw).hexdigest())
+        pcg=packet(self.src,(7,5,4,4),(1,)).samples
+        sobol=packet(model,(7,5,4,4),(1,)).samples
+        self.assertEqual([x.post_primary_rng for x in pcg],[x.post_primary_rng for x in sobol])
+        self.assertNotEqual([x.ray.origin for x in pcg],[x.ray.origin for x in sobol])

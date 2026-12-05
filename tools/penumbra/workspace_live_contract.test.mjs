@@ -272,3 +272,74 @@ test('RPC start quality drift retains the native lease without publishing an oth
   assert(!w.preparationReady);
   assert(w.workReleased(a.key,job,true));
 });
+
+test('Final reserves shared preparation atomically, drains Preview, then blocks newer Preview until released',()=>{
+  const w=new LiveWorkspace({idleMs:0,dragMs:0});
+  w.open(0,proposal(23));
+  const preview=w.advance(0), previewJob={session:3,serial:1,generation:0};
+  assert(w.startNative(preview.key,{job:previewJob,scene_generation:23,progress:{phase:'queued'}}));
+  const finalShot={camera:[23],quality:144};
+  assert(w.requestFinal(1,finalIntent(23,finalShot)));
+  assert(!w.requestFinal(1,finalIntent(23,{camera:[99]})));
+  assert.deepEqual(w.advance(1),{action:'cancelPreview',key:preview.key,job:previewJob});
+  assert.equal(w.advance(1),null);
+  w.statusNative(preview.key,{job:previewJob,scene_generation:23,progress:{phase:'cancelled'}},null);
+  assert.equal(w.advance(1),null);
+  assert(w.workReleased(preview.key,previewJob,true));
+  assert.equal(w.preparationReady,false);
+  finalShot.camera[0]=99;
+  const final=w.advance(1);
+  assert.equal(final.action,'startFinal');
+  assert.deepEqual(final.shot.camera,[23]);
+  edit(w,2,24,['camera'],true);
+  assert.equal(w.advance(2),null); // Final still awaits native start acknowledgement.
+  const finalJob={session:3,serial:2,generation:0};
+  assert(w.finalStarted(final.key,{job:finalJob}));
+  assert(!w.finalRefused(final.key));
+  assert(!w.finalWorkReleased(final.key,previewJob,true));
+  assert(!w.finalWorkReleased(final.key,finalJob,false));
+  assert.equal(w.advance(2),null);
+  assert(w.finalWorkReleased(final.key,finalJob,true));
+  assert.equal(w.advance(2).key.generation,24);
+});
+
+test('open and close invalidate only queued Final; an acquired Final lease survives editor replacement',()=>{
+  const w=new LiveWorkspace({idleMs:3});
+  w.open(0,proposal(10));
+  assert(w.requestFinal(1,finalIntent(10,{camera:[1]})));
+  edit(w,2,11,['geometry']);
+  assert.equal(w.advance(2),null);
+  assert(w.requestFinal(3,finalIntent(11,{camera:[2]})));
+  assert(w.requestFinal(3,finalIntent(10,{camera:[2]}))===false);
+  const a=w.advance(3);
+  assert.equal(a.action,'startFinal');
+  w.close(4); w.open(5,proposal(12));
+  assert.equal(w.advance(8),null);
+  assert(!w.finalRefused({...a.key}));
+  assert(w.finalRefused(a.key));
+  assert.equal(w.advance(8).key.generation,12);
+});
+
+test('finish a Final no-job refusal without manufacturing a native release',()=>{
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(1));
+  assert(w.requestFinal(0,finalIntent(1,{camera:[1]})));
+  const a=w.advance(0);
+  assert(!w.finalWorkReleased(a.key,{session:1,serial:1,generation:0},true));
+  assert.equal(w.advance(0),null);
+  assert(w.finalRefused(a.key));
+  assert.equal(w.advance(0).action,'startPreview');
+});
+
+test('same as before document generation does not rescue a queued Final whose camera changed',()=>{
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(23));
+  assert(w.requestFinal(0,finalIntent(23,{camera:[1]})));
+  w.edit(0,{generation:23,shot:{camera:[2]},kinds:['camera']});
+  assert.equal(w.advance(0).action,'startPreview');
+  const v=new LiveWorkspace({idleMs:0});
+  v.open(0,proposal(23));
+  assert(v.requestFinal(0,finalIntent(23,{camera:[1]})));
+  edit(v,0,23,['presentation']);
+  assert.equal(v.advance(0).action,'startFinal');
+});

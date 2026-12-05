@@ -108,6 +108,40 @@ class WoodTest(unittest.TestCase):
         result = self.apply()
         self.assertEqual(result["cuts"]["side"]["explicitly_stripped_tags"], [w.ROLES[2]])
 
+    def test_end_grain_crop_validates_exported_normals_and_preserves_metric_frame(self):
+        item = self.plan["cuts"]["end"]
+        item["repeat_mm"] = [19, 37]  # explicitly calibrated repeat of the accepted crop
+        item["world_origin"] = [11, -7, 42]
+        mask_file = self.root / "end-opacity.png"
+        Image.new("L", (64, 64), 255).save(mask_file)
+        box = [13, 19, 37, 51]
+        item["opaque_crop"] = dict(box_px=box, opacity_file=mask_file.name,
+                                   opacity_sha256=w.digest(mask_file.read_bytes()))
+        normal = item["maps"]["normal_opengl"]
+        path = self.root / normal["file"]
+        image = Image.new("RGB", (64, 64), (128, 128, 255))
+        image.paste((128, 128, 0), tuple(box))
+        image.save(path)
+        normal["sha256"] = w.digest(path.read_bytes())
+        with self.assertRaisesRegex(ValueError, "prepared normal map"):
+            self.apply()
+        self.assertFalse(self.out.exists())
+
+        # Conversely, unused border texels cannot veto a usable crop.
+        image = Image.new("RGB", (64, 64), (128, 128, 0))
+        image.paste((130, 126, 255), tuple(box))
+        image.save(path)
+        normal["sha256"] = w.digest(path.read_bytes())
+        result = self.apply()
+        call = json.loads((self.out / "end-import.json").read_text())
+        self.assertEqual(call["frame"], {"origin": [11, -7, 42], "u": [0, 19, 0], "v": [0, 0, 37]})
+        self.assertEqual(result["cuts"]["end"]["dimensions"], [24, 32])
+        for role, meta in call["maps"].items():
+            with Image.open(meta["path"]) as fitted:
+                self.assertEqual(fitted.size, (24, 32))
+                if role == "normal_opengl":
+                    self.assertEqual(fitted.getpixel((0, 0)), (130, 126, 255))
+
     def test_crop_guard_rejects_background_then_pins_opacity_proof(self):
         p = self.root / "opacity.png"
         mask = Image.new("L", (64, 64), 255)
