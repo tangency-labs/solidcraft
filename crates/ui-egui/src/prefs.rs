@@ -3244,6 +3244,8 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
+    // A measured device lists all its keys from the start, also those without a job yet.
+    numbers.extend(crate::space_mouse::known_buttons(&device));
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -7127,6 +7129,20 @@ mod tests {
         assert!(heading(&h, "Press") && heading(&h, "Held"), "a saved long job brings the columns");
         assert!(h.widget("Menu, held").is_some(), "and its held picker");
         assert!(h.widget("Fit, held").is_none(), "only for the button that has one");
+    }
+
+    /// A measured device's keys are listed before any is pressed, also those without a job (the
+    /// Enterprise's V1 to V3, the Pro's key 4); an Enterprise through smed shows its commands on
+    /// keys 1–12.
+    #[test]
+    fn a_measured_device_lists_every_key_before_any_is_pressed() {
+        let h = space_mouse_buttons_page("smed 256f:c633", None);
+        for key in ["V1", "V3", "1", "12"] {
+            assert!(h.widget(key).is_some(), "smed: the row {key}");
+        }
+        assert!(h.widget("Create Sketch").is_some(), "key 1's command");
+        let h = space_mouse_buttons_page("hid 046d:c62b", None);
+        assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
     }
 
     /// The keys that carry a symbol get their own row names, so the padlock key's row ("Lock key") is
