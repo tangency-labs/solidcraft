@@ -8422,7 +8422,7 @@ Shape { geometry Box { size 2 2 2 } }",
             st.bodies
                 .iter()
                 .map(|b| {
-                    let brep = format!("{:x}", sha2::Sha256::digest(solidcraft_kernel::encode_native_body(&b.body).unwrap()));
+                    let brep = format!("{:x}", sha2::Sha256::digest(format!("{:?}", b.body.record()).as_bytes()));
                     (b.name.clone(), brep, solidcraft_doc::naming::face_names(b).to_vec())
                 })
                 .collect()
@@ -8450,6 +8450,244 @@ Shape { geometry Box { size 2 2 2 } }",
         let longer = open(&design(41.0));
         assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are imported again");
         assert_ne!(bodies(&longer), read);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #22667: a STEP file's decoded bodies, exact bounds, mass properties and warnings are
+    /// cached by STEP text SHA-256 on disk and reused across fresh sessions, second designs,
+    /// different file paths/names, and linked STEP components; corrupt entries safely fall back
+    /// to a fresh import.
+    #[test]
+    fn step_content_cache_reuses_bodies_bounds_and_mass_across_designs_links_and_sessions() {
+        use sha2::Digest as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: std::sync::Arc<dyn solidcraft_kernel::ImportStore>,
+            hits: AtomicUsize,
+        }
+        impl solidcraft_kernel::ImportStore for CountingStore {
+            fn identity(&self) -> &str {
+                self.inner.identity()
+            }
+            fn read(&self, key: &str) -> Option<Vec<u8>> {
+                let found = self.inner.read(key);
+                if found.is_some() {
+                    self.hits.fetch_add(1, Ordering::SeqCst);
+                }
+                found
+            }
+            fn write(&self, key: &str, bytes: &[u8]) {
+                self.inner.write(key, bytes);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-cache-22667-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Produce a multi-solid STEP file and a byte-identical copy under a different filename.
+        let mut src = Session::default();
+        src.execute("solid.box", &json!({"length": 36, "width": 18, "height": 8})).unwrap();
+        src.execute("solid.cylinder", &json!({"radius": 4, "height": 14, "base": [60, 0, 0], "operation": "new"})).unwrap();
+        let step_a = dir.join("bracket.step");
+        let step_b = dir.join("other-alias.step");
+        src.execute("file.export", &json!({"path": step_a})).unwrap();
+        let step_bytes = std::fs::read(&step_a).unwrap();
+        std::fs::write(&step_b, &step_bytes).unwrap();
+
+        // Build a second `.solidcraft` design holding the exact same STEP text (no model cache).
+        let mut embedded_doc = Document::new("SecondDesign");
+        embedded_doc.add_feature(solidcraft_io::step_import_feature(&step_bytes, "embedded.step").unwrap().kind, None).unwrap();
+        let embedded_path = dir.join("second-design.solidcraft");
+        std::fs::write(&embedded_path, solidcraft_io::write_design_container(&embedded_doc).unwrap()).unwrap();
+        solidcraft_kernel::forget_recent_step_imports();
+
+        let cache = solidcraft_io::ImportCache::new(cache_dir.clone());
+        let store =
+            std::sync::Arc::new(CountingStore { inner: cache.step_store().expect("test build trusts step import store"), hits: AtomicUsize::new(0) });
+
+        let settle_and_wait = |s: &mut Session| {
+            let running: Vec<_> = s.model.running_import_checks().map(|(_, c)| c).collect();
+            for checks in running {
+                checks.wait();
+            }
+            s.model.settle_import_checks();
+            solidcraft_kernel::wait_for_kept_imports();
+        };
+
+        let snapshot = |s: &Session| -> (Vec<(String, [u64; 5], [u64; 6])>, Vec<Option<String>>) {
+            let st = s.model.state();
+            let bodies = st
+                .bodies
+                .iter()
+                .map(|b| {
+                    let brep = format!("{:x}", sha2::Sha256::digest(format!("{:?}", b.body.record()).as_bytes()));
+                    let m = solidcraft_kernel::measure_mass(&b.body).unwrap();
+                    let bb = b.body.exact_bounds().unwrap();
+                    (
+                        brep,
+                        [m.volume.to_bits(), m.area.to_bits(), m.centroid.x.to_bits(), m.centroid.y.to_bits(), m.centroid.z.to_bits()],
+                        [bb.min.x.to_bits(), bb.min.y.to_bits(), bb.min.z.to_bits(), bb.max.x.to_bits(), bb.max.y.to_bits(), bb.max.z.to_bits()],
+                    )
+                })
+                .collect();
+            let warnings = s.model.results.iter().map(|r| r.warning.clone()).collect();
+            (bodies, warnings)
+        };
+
+        // 1. Cold miss: `file.insert_step` populates the disk cache.
+        let mut s1 = Session::default();
+        solidcraft_kernel::with_import_store(store.clone(), || s1.execute("file.insert_step", &json!({"path": step_a}))).unwrap();
+        assert_eq!(store.hits.load(Ordering::SeqCst), 0, "cold insert must miss");
+        settle_and_wait(&mut s1);
+        let cold = snapshot(&s1);
+        assert_eq!(cold.0.len(), 2);
+        drop(s1);
+        solidcraft_kernel::forget_recent_step_imports();
+
+        // 2. Warm hit across a fresh Session + second `.solidcraft` design holding the same STEP text.
+        let mut s2 = Session::default();
+        solidcraft_kernel::with_import_store(store.clone(), || s2.execute("doc.open", &json!({"path": embedded_path}))).unwrap();
+        assert_eq!(store.hits.load(Ordering::SeqCst), 1, "second design must reuse cached STEP import");
+        assert!(!s2.model.checking_imports());
+        for b in &s2.model.state().bodies {
+            assert!(b.body.has_cached_mass(), "warm body in second design must arrive with cached mass properties");
+            assert!(b.body.has_cached_exact_bounds(), "warm body in second design must arrive with cached exact bounds");
+        }
+        assert_eq!(snapshot(&s2), cold, "second design bodies, bounds, mass and warnings must be bit-identical");
+        drop(s2);
+        solidcraft_kernel::forget_recent_step_imports();
+
+        // 3. Warm hit across a fresh Session + `file.insert_step` from a different path/filename.
+        let mut s3 = Session::default();
+        solidcraft_kernel::with_import_store(store.clone(), || s3.execute("file.insert_step", &json!({"path": step_b}))).unwrap();
+        assert_eq!(store.hits.load(Ordering::SeqCst), 2, "different path with identical STEP bytes must reuse cache");
+        for b in &s3.model.state().bodies {
+            assert!(b.body.has_cached_mass(), "warm body from alias path must arrive with cached mass properties");
+            assert!(b.body.has_cached_exact_bounds(), "warm body from alias path must arrive with cached exact bounds");
+        }
+        assert_eq!(snapshot(&s3), cold);
+
+        // 4. Warm hit across a fresh Session opening a saved assembly with a linked STEP component (`linked_bodies: false`).
+        let asm_path = dir.join("linked-asm.solidcraft");
+        s3.execute("file.save", &json!({"path": asm_path, "linked_bodies": false})).unwrap();
+        drop(s3);
+        solidcraft_kernel::forget_recent_step_imports();
+
+        let mut s4 = Session::default();
+        let hits_before_link = store.hits.load(Ordering::SeqCst);
+        solidcraft_kernel::with_import_store(store.clone(), || s4.execute("doc.open", &json!({"path": asm_path}))).unwrap();
+        assert!(store.hits.load(Ordering::SeqCst) > hits_before_link, "linked STEP component must reuse cached import");
+        for b in &s4.model.state().bodies {
+            assert!(b.body.has_cached_mass(), "warm linked STEP body must arrive with cached mass properties");
+            assert!(b.body.has_cached_exact_bounds(), "warm linked STEP body must arrive with cached exact bounds");
+        }
+        assert_eq!(snapshot(&s4), cold);
+        drop(s4);
+        solidcraft_kernel::forget_recent_step_imports();
+
+        // 5. Corrupt disk entry safely falls back to a fresh import.
+        let mut corrupted = 0usize;
+        for entry in std::fs::read_dir(&cache_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "step-import") {
+                std::fs::write(&path, b"corrupt-step-import-bytes").unwrap();
+                corrupted += 1;
+            }
+        }
+        assert_eq!(corrupted, 1, "expected one .step-import entry on disk");
+        let mut s5 = Session::default();
+        solidcraft_kernel::with_import_store(store.clone(), || s5.execute("doc.open", &json!({"path": embedded_path}))).unwrap();
+        settle_and_wait(&mut s5);
+        assert_eq!(snapshot(&s5), cold, "corrupt entry must fall back to bit-identical fresh import");
+        drop(s5);
+        assert_eq!(cache.clear().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A+B benchmark for Issue #22667: cold vs warm open + exact_bounds + measure_mass on the
+    /// multi-face `plate_100_holes.step` fixture.
+    #[test]
+    #[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+    fn bench_step_content_cache_cold_vs_warm() {
+        use sha2::Digest as _;
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-bench-22667-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let step_bytes = solidcraft_kernel::STEP_PLATE_100_HOLES.as_bytes();
+        let mut doc = Document::new("Plate100Holes");
+        doc.add_feature(solidcraft_io::step_import_feature(step_bytes, "plate_100_holes.step").unwrap().kind, None).unwrap();
+        let design_path = dir.join("plate_100_holes.solidcraft");
+        std::fs::write(&design_path, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        solidcraft_kernel::forget_recent_step_imports();
+
+        let cache = solidcraft_io::ImportCache::new(cache_dir);
+        let store = cache.step_store().expect("test build trusts step import store");
+
+        let measure_all = |s: &Session| -> (usize, Vec<([u64; 5], [u64; 6])>) {
+            let st = s.model.state();
+            let mut faces = 0usize;
+            let data = st
+                .bodies
+                .iter()
+                .map(|b| {
+                    faces += b.body.face_count();
+                    let bb = b.body.exact_bounds().unwrap();
+                    let m = solidcraft_kernel::measure_mass(&b.body).unwrap();
+                    (
+                        [m.volume.to_bits(), m.area.to_bits(), m.centroid.x.to_bits(), m.centroid.y.to_bits(), m.centroid.z.to_bits()],
+                        [bb.min.x.to_bits(), bb.min.y.to_bits(), bb.min.z.to_bits(), bb.max.x.to_bits(), bb.max.y.to_bits(), bb.max.z.to_bits()],
+                    )
+                })
+                .collect();
+            (faces, data)
+        };
+        let brep_hashes = |s: &Session| -> Vec<String> {
+            s.model
+                .state()
+                .bodies
+                .iter()
+                .map(|b| format!("{:x}", sha2::Sha256::digest(solidcraft_kernel::encode_native_body(&b.body).unwrap())))
+                .collect()
+        };
+
+        // Cold (A): empty cache -> full STEP import + exact_bounds + measure_mass.
+        let t0 = Instant::now();
+        let mut cold_session = Session::default();
+        solidcraft_kernel::with_import_store(store.clone(), || cold_session.execute("doc.open", &json!({"path": design_path}))).unwrap();
+        let (faces, cold_data) = measure_all(&cold_session);
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let cold_breps = brep_hashes(&cold_session);
+
+        let running: Vec<_> = cold_session.model.running_import_checks().map(|(_, c)| c).collect();
+        for checks in running {
+            checks.wait();
+        }
+        cold_session.model.settle_import_checks();
+        solidcraft_kernel::wait_for_kept_imports();
+        drop(cold_session);
+        solidcraft_kernel::forget_recent_step_imports();
+
+        // Warm (B): fresh Session + populated disk cache -> decode + instant bounds & mass hit.
+        let t1 = Instant::now();
+        let mut warm_session = Session::default();
+        solidcraft_kernel::with_import_store(store, || warm_session.execute("doc.open", &json!({"path": design_path}))).unwrap();
+        let warm_prepopulated = warm_session.model.state().bodies.iter().all(|b| b.body.has_cached_mass() && b.body.has_cached_exact_bounds());
+        let (_, warm_data) = measure_all(&warm_session);
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let warm_breps = brep_hashes(&warm_session);
+
+        assert!(warm_prepopulated, "warm bodies must arrive with cached mass properties and exact bounds");
+        assert_eq!(warm_breps, cold_breps, "warm bodies must be bit-identical to cold");
+        assert_eq!(warm_data, cold_data, "warm bounds and mass properties must be bit-identical to cold");
+        let speedup = cold_ms / warm_ms.max(0.001);
+        println!("STEP cache bench (plate_100_holes, {faces} faces): cold_ms={cold_ms:.2}, warm_ms={warm_ms:.2}, speedup={speedup:.2}x");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
