@@ -870,3 +870,32 @@ measured complex optical constants. The phase plate uses IOR 1.51 with
 per-millimeter attenuation. The remaining milestone is to combine the
 proved interface and a separately specified rough in-medium conductor
 in the real bounce path. Until then, no full optical frame is qualified.
+
+### Explicit measured brass reference at the S2 medium index
+
+The synthetic inset-bond executor now has an opt-in `--brass-reference`
+case. It uses M. R. Querry's measured Cu70Zn30 optical constants
+(CRDC-CR-85034, 1985) from the
+[CC0 source table](https://github.com/polyanskiy/refractiveindex.info-database/blob/main/database/data/other/alloys/Cu-Zn/nk/Querry-Cu70Zn30.yml).
+Six tabulated wavelength rows bracket Penumbra's three existing RGB-band
+representatives. The reference uses the S2 glass IOR 1.51 and roughness
+0.32 mapped to GGX alpha 0.1024. This is **a measured reference alloy,
+not identification or alteration of the authored S2 carrier**.
+
+Radeon RX 9070 XT and forced llvmpipe each exported six native images.
+The index-matched comparison isolates the local Fresnel/GGX response
+without slab entry, exit or internal returns. At normal and oblique
+incidence the largest difference from independent hemisphere quadrature
+was under 0.000018 in linear RGB. In the same comparison, treating the
+reflection as occurring in air instead of glass changed a channel by
+0.0687. In separate actual-IOR slab controls, introducing the saved
+glass attenuation reduced all three channels without changing coverage.
+Reversing the captures preserved native PNG and raw EXR exactly.
+
+The checked render still uses a synthetic inset interface. It does not
+shade the actual S2 bonded geometry or set a production material.
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_rough_bonded_contact -- NEW_OUTPUT_DIRECTORY --brass-reference
+python tools/penumbra/checks/check_brass_reference_bond.py NEW_OUTPUT_DIRECTORY
+```

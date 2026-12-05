@@ -60,16 +60,23 @@ fn cuboid(lo: [f64; 3], hi: [f64; 3], color: [u8; 3]) -> ProductMesh {
     }
 }
 fn scene(stop: Option<ProductMesh>, reverse: bool, ior: f64, absorbing: bool) -> R<ProductScene> {
+    let sigma = if absorbing {
+        Vec3::new(0.025, 0.015, 0.005)
+    } else {
+        Vec3::ZERO
+    };
+    scene_with_sigma(stop, reverse, ior, sigma)
+}
+
+fn scene_with_sigma(
+    stop: Option<ProductMesh>,
+    reverse: bool,
+    ior: f64,
+    sigma: Vec3,
+) -> R<ProductScene> {
     let mut g = cuboid([-24., -8., -16.], [24., 8., 16.], [0; 3]);
     g.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, ior)?);
-    g.transmission = Some(Transmission::new(
-        if absorbing {
-            Vec3::new(0.025, 0.015, 0.005)
-        } else {
-            Vec3::ZERO
-        },
-        None,
-    )?);
+    g.transmission = Some(Transmission::new(sigma, None)?);
     let mut meshes = vec![g];
     meshes.extend(stop);
     if reverse {
@@ -115,11 +122,114 @@ fn reject(h: &ImageHost, s: ProductScene, r: &ImageRequest, o: JobOptions, needl
     assert!(e.message.contains(needle), "{e:?}");
     Ok(())
 }
+fn brass_reference(out: &Path) -> R<()> {
+    // Measured Cu70Zn30 benchmark reference, not a reconstruction of Opus's
+    // unspecified satin-brass alloy. See the independent source checker.
+    let n = [0.44462725_f32, 0.46195056, 0.77245783];
+    let k = [3.74706175_f32, 3.134618, 2.10671373];
+    let ior = 1.51_f32;
+    let alpha = 0.32_f32.powi(2);
+    let absolute = wavefront::rough_bonded_contact_benchmark_host(
+        wavefront::RoughBondConductor::new(n, k, alpha)?,
+    )?;
+    // The local Fresnel equation depends on relative complex index. Use
+    // an index-matched plane to measure the interface alone without slab
+    // entry, exit, total internal reflection or repeated bounces.
+    let relative = wavefront::rough_bonded_contact_benchmark_host(
+        wavefront::RoughBondConductor::new(n.map(|v| v / ior), k.map(|v| v / ior), alpha)?,
+    )?;
+    let ordinary = wavefront::host()?;
+    let options: JobOptions = serde_json::from_value(json!({
+        "samples":48,"seed":442,"max_depth":12,"linear_exr":true,
+        "lighting":{"environment":[0.85,0.88,0.92]}
+    }))?;
+    let req = |yaw: f64| -> R<ImageRequest> {
+        Ok(serde_json::from_value(json!({
+            "width":160,"height":128,"transparent_background":false,"background":[24,29,39],
+            "camera":{"target":[0,0,0],"yaw":yaw,"pitch":0.,
+                "distance":84.,"fov":0.001}
+        }))?)
+    };
+    fs::create_dir(out)?;
+    let normal = req(0.)?;
+    let oblique = req(0.42)?;
+    let bonded = cuboid([-7., 8., -5.], [7., 12., 5.], [0; 3]);
+    capture(
+        &ordinary,
+        out,
+        1,
+        "reference-environment",
+        scene(None, false, 1., false)?,
+        &normal,
+        options,
+    )?;
+    for (serial, name, request) in [
+        (2, "relative-normal", &normal),
+        (3, "relative-oblique", &oblique),
+    ] {
+        capture(
+            &relative,
+            out,
+            serial,
+            name,
+            scene(Some(bonded.clone()), false, 1., false)?,
+            request,
+            options,
+        )?;
+    }
+    let sigma = Vec3::new(0.0004, 0.00025, 0.0001);
+    let scene_for =
+        |reverse, sigma| scene_with_sigma(Some(bonded.clone()), reverse, f64::from(ior), sigma);
+    let a = capture(
+        &absolute,
+        out,
+        4,
+        "s2-parameters-synthetic",
+        scene_for(false, sigma)?,
+        &normal,
+        options,
+    )?;
+    let b = capture(
+        &absolute,
+        out,
+        5,
+        "s2-parameters-synthetic-reordered",
+        scene_for(true, sigma)?,
+        &normal,
+        options,
+    )?;
+    assert_eq!(a, b, "capture order changed the sampled reference result");
+    capture(
+        &absolute,
+        out,
+        6,
+        "s2-parameters-synthetic-lossless",
+        scene_for(false, Vec3::ZERO)?,
+        &normal,
+        options,
+    )?;
+    fs::write(
+        out.join("scope.json"),
+        serde_json::to_vec_pretty(&json!({
+            "dataset":"Querry 1985 Cu70Zn30","source_sha256":"43d00547dd1d9b1bbbf21e7dd887f59fec7325d8d7cbdd4ccc27d0668ae8b60b",
+            "wavelength_nm":[656.2725,587.5618,486.1327],"n":n,"k":k,"glass_ior":ior,"alpha":alpha,
+            "coefficient_per_mm":[sigma.x,sigma.y,sigma.z],"authored_opus_material":false,"actual_s2_geometry":false
+        }))?,
+    )?;
+    Ok(())
+}
+
 fn main() -> R<()> {
     let arg = std::env::args_os()
         .nth(1)
         .ok_or("usage: penumbra_rough_bonded_contact NEW_OUTPUT_DIR")?;
     let out = Path::new(&arg);
+    if std::env::args_os()
+        .nth(2)
+        .is_some_and(|v| v == "--brass-reference")
+    {
+        return brass_reference(out);
+    }
     fs::create_dir(out)?;
     let bonded = cuboid([-7., 8., -5.], [7., 12., 5.], [0; 3]);
     let descriptor = wavefront::RoughBondConductor::new([0.20, 0.82, 1.35], [3.1, 2.4, 1.9], 0.36)?;
