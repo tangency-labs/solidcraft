@@ -2434,8 +2434,10 @@ fn flange_height_arrow_lies_along_the_flange_at_its_angle() {
         let commands = apply_commands(&app, &d).unwrap();
         run_all(&mut app, commands);
         let m = crate::open_meshing::session_world(&app.session).body(&body).unwrap().mesh();
-        // The leg past the bend: more than 15 mm along the arrow from the pick.
-        let leg: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).filter(|tri| tri.iter().all(|v| (*v - pick).dot(dir) > 15.0)).collect();
+        // The leg past the bend: more than 15 mm along the arrow from the pick and clear of the
+        // plate's thickness (at 135° the arrow leans back over the plate, whose far end is ahead).
+        let in_leg = |v: &Vec3| (*v - pick).dot(dir) > 15.0 && (v.z - 1.25).abs() > 5.0;
+        let leg: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).filter(|tri| tri.iter().all(in_leg)).collect();
         assert!(!leg.is_empty(), "{case}: the flange reaches 15 mm along the arrow");
         let mut ahead = 0;
         for [a, b, c] in &leg {
