@@ -2568,7 +2568,7 @@ fn browser_link_update_from_changed_row() {
     let items = crate::context_menu::items(&h.app, &h.app.menu.target);
     let item = update(&items).expect("changed link offers Update link");
     assert!(item.enabled);
-    let reply = h.call("ui.menuPick", json!({"item":"Update link"}));
+    let reply = h.call("ui.menuPick", json!({"item":"Update Links"}));
     assert_eq!(reply["ok"], true, "{reply}");
     link_answer(&mut h);
     assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Linked);
