@@ -1,5 +1,7 @@
+use super::super::*;
 use super::*;
 use crate::eval::Surface;
+use crate::geom::certified::{next_down, next_up};
 
 #[test]
 fn screen_bounds_and_witnesses_preserve_a_sub_ulp_viewport_offset() {
@@ -297,7 +299,7 @@ fn face_visibility_finds_folded_interior_without_a_visible_trim_in_the_region() 
         })
         .collect();
     let face = PreparedFace {
-        trim_bounds: Default::default(),
+        trim_bounds: BTreeMap::new(),
         native_face: 0,
         tiles: vec![Tile {
             enclosed: None,
@@ -404,7 +406,7 @@ fn lasso(points: &[[f64; 2]]) -> Region {
             bounds[1].min(y),
             bounds[2].max(x),
             bounds[3].max(y),
-        ]
+        ];
     }
     Region {
         bounds,
@@ -429,7 +431,7 @@ fn square_with_hole() -> PreparedFace {
     let mut trims = wire(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
     trims.extend(wire(&[[8.0, 8.0], [8.0, 12.0], [12.0, 12.0], [12.0, 8.0]]));
     PreparedFace {
-        trim_bounds: Default::default(),
+        trim_bounds: BTreeMap::new(),
         native_face: 7,
         tiles: vec![Tile {
             enclosed: None,
@@ -502,7 +504,7 @@ fn face_regions_account_for_silhouettes_inside_the_surface_parameter_domain() {
         })
         .collect();
     let face = PreparedFace {
-        trim_bounds: Default::default(),
+        trim_bounds: BTreeMap::new(),
         native_face: 0,
         tiles: vec![Tile {
             enclosed: None,
@@ -559,8 +561,8 @@ fn straight_native_trim_stays_exact_on_and_beside_the_boundary() {
         [[0.5, 0.0], [0.5, 1.0]].map(|[x, y]| HPoint::weighted(Vec3::new(x, y, 0.0), 1.0));
     let horizontal =
         [[0.0, 0.5], [1.0, 0.5]].map(|[x, y]| HPoint::weighted(Vec3::new(x, y, 0.0), 1.0));
-    let left = 0.5_f64.next_down();
-    let right = 0.5_f64.next_up();
+    let left = next_down(0.5);
+    let right = next_up(0.5);
     for controls in [vertical, [vertical[1], vertical[0]]] {
         assert_eq!(ray_crosses(&controls, [0.5, 0.5], &mut 3, 0).unwrap(), None);
         assert_eq!(
@@ -613,7 +615,7 @@ fn collapsed_surface_side_is_a_certified_pole() {
 }
 #[test]
 fn two_coordinates_rounding_to_the_same_value_do_not_make_a_pole() {
-    let x = 1_f64.next_down();
+    let x = next_down(1.0);
     assert_eq!(1.0 / 3.0, x / 3.0);
     let raw = Surface::RationalSpline {
         u_knots: vec![0., 0., 1., 1.],
@@ -746,7 +748,7 @@ fn rounded_nonplanar_native_joins_keep_full_preimage_and_recorded_world_uncertai
         [1.0, 0.0],
         &eval,
         surface.as_ref(),
-        NativeJoin {
+        &NativeJoin {
             point: Vec3::ZERO,
             vertex_tolerance: 1e-7,
             edge_tolerances: [0.0; 2],
@@ -767,7 +769,7 @@ fn rounded_nonplanar_native_joins_keep_full_preimage_and_recorded_world_uncertai
     assert!(joins[0].uv[1][1] > 0.0 && joins[0].uv[1][1] < 0.01);
     assert!(joins[0].world[0][0] <= -1e-7 && joins[0].world[0][1] >= 1e-7);
     let face = PreparedFace {
-        trim_bounds: Default::default(),
+        trim_bounds: BTreeMap::new(),
         native_face: 0,
         tiles: tiles.clone(),
         trims: trims.clone(),
@@ -798,7 +800,7 @@ fn rounded_nonplanar_native_joins_keep_full_preimage_and_recorded_world_uncertai
         [1.0, 1.0],
         &eval,
         surface.as_ref(),
-        NativeJoin {
+        &NativeJoin {
             point: Vec3::ZERO,
             vertex_tolerance: 1e-7,
             edge_tolerances: [0.0; 2],
@@ -1115,7 +1117,7 @@ fn rounded_planar_native_joins_use_recorded_tolerance_and_keep_boundary_uncertai
         [1e-10, 0.0],
         &surface,
         None,
-        NativeJoin {
+        &NativeJoin {
             point: Vec3::ZERO,
             vertex_tolerance: 1e-9,
             edge_tolerances: [0.0; 2],
@@ -1159,7 +1161,7 @@ fn rounded_planar_native_joins_use_recorded_tolerance_and_keep_boundary_uncertai
         [1e-4, 0.0],
         &surface,
         None,
-        NativeJoin {
+        &NativeJoin {
             point: Vec3::ZERO,
             vertex_tolerance: 1e-9,
             edge_tolerances: [0.0; 2],
@@ -1188,7 +1190,7 @@ fn skew_native_join_bounds_enclose_the_dual_ellipse_and_near_singular_axes_refus
         [1e-10, 0.0],
         &surface,
         None,
-        NativeJoin {
+        &NativeJoin {
             point: Vec3::ZERO,
             vertex_tolerance: 1e-9,
             edge_tolerances: [1e-10; 2],
@@ -1220,7 +1222,7 @@ fn skew_native_join_bounds_enclose_the_dual_ellipse_and_near_singular_axes_refus
         [1e-10, 0.0],
         &surface,
         None,
-        NativeJoin {
+        &NativeJoin {
             point: Vec3::ZERO,
             vertex_tolerance: 1e-9,
             edge_tolerances: [0.0; 2],
@@ -1367,17 +1369,17 @@ fn trim_clearance_keeps_subnormal_quadratic_crossings() {
 #[test]
 fn native_chart_cut_keeps_parameter_and_half_net_in_step() {
     let mut tile = square_with_hole().tiles.remove(0);
-    tile.uv[0] = [1.0, 1.0_f64.next_up()];
+    tile.uv[0] = [1.0, next_up(1.0)];
     assert!(split_tile(&tile, 0, &mut 1_000_000).is_err());
-    tile.uv[0][1] = tile.uv[0][1].next_up();
+    tile.uv[0][1] = next_up(tile.uv[0][1]);
     let [a, b] = split_tile(&tile, 0, &mut 1_000_000).unwrap();
-    assert_eq!(a.uv[0][1], 1.0_f64.next_up());
+    assert_eq!(a.uv[0][1], next_up(1.0));
     assert_eq!(a.uv[0][1], b.uv[0][0]);
     // Three ulps have no exactly representable midpoint. The ties-to-even
     // cut is two ulps from the start, or 2/3 of the chart, rather than 1/2.
-    tile.uv[0][1] = tile.uv[0][1].next_up();
+    tile.uv[0][1] = next_up(tile.uv[0][1]);
     let [a, b] = split_tile(&tile, 0, &mut 1_000_000).unwrap();
-    assert_eq!(a.uv[0][1], 1.0_f64.next_up().next_up());
+    assert_eq!(a.uv[0][1], next_up(next_up(1.0)));
     assert_eq!(b.uv[0][0], a.uv[0][1]);
     let expected = 20.0 * (2.0 / 3.0);
     let [x, _, _, w] = a.bounded_controls().nth(1).unwrap();
@@ -1465,7 +1467,7 @@ fn source_trim_enclosures_keep_the_refined_wall_at_its_native_x() {
     let mut builder = FaceBuilder::new(plane, uv, 0, &mut work).unwrap();
     let controls = [0., 0.25, 0.75, 1.].map(|y| [s, y, 0., 1.]);
     let knots = [0., 0., 0., 0.5, 1., 1., 1.];
-    let wall = restrict_trim(&knots, controls.to_vec(), [0., 1.], &mut work).unwrap();
+    let wall = restrict_trim(&knots, &controls, [0., 1.], &mut work).unwrap();
     assert_eq!(wall.len(), 2);
     assert_eq!(wall[0].nominal.last().unwrap()[0], s);
     assert_eq!(wall[1].nominal.first().unwrap()[0], s);
@@ -1492,7 +1494,7 @@ fn source_trim_enclosures_keep_the_refined_wall_at_its_native_x() {
 
     // A native partial span remains valid even when it requires two non-knot cuts.
     assert_eq!(face.inside([0.0, 0.5], &mut work).unwrap(), Some(false));
-    let partial = restrict_trim(&knots, controls.to_vec(), [0.2, 0.8], &mut work).unwrap();
+    let partial = restrict_trim(&knots, &controls, [0.2, 0.8], &mut work).unwrap();
     let a = partial.first().unwrap().end(true).unwrap();
     let b = partial.last().unwrap().end(false).unwrap();
     for (end, y) in [(a, 0.2), (b, 0.8)] {
@@ -1515,11 +1517,11 @@ fn rounded_equal_trim_endpoints_require_a_certified_native_join() {
     // Use the public source restriction, append and join entry points.
     let mut append = |h| {
         builder
-            .append(restrict_trim(&[0., 0., 1., 1.], vec![h; 2], [0., 1.], &mut work).unwrap())
+            .append(restrict_trim(&[0., 0., 1., 1.], &[h; 2], [0., 1.], &mut work).unwrap())
             .unwrap()[0]
     };
     let a = append([1., 0., 0., 3.]);
-    let b = append([1_f64.next_down(), 0., 0., 3.]);
+    let b = append([next_down(1.0), 0., 0., 3.]);
     let same = append([2., 0., 0., 6.]);
     assert_eq!(a.nominal, b.nominal);
     assert!(!a.same(b));
@@ -1554,7 +1556,7 @@ fn partial_native_trim_bounds_enclose_the_exact_blossom_in_both_orientations() {
     // rational Bernstein coordinates. Compare products, never rounded quotients.
     let knots = [0., 0., 0., 1., 3., 3., 3.];
     let input = [[0., 0.], [3., 3.], [4., -2.], [9., 3.]].map(|[u, v]| [u, v, 0., 1.]);
-    let mut spans = restrict_trim(&knots, input.to_vec(), [0.5, 2.], &mut 100_000).unwrap();
+    let mut spans = restrict_trim(&knots, &input, [0.5, 2.], &mut 100_000).unwrap();
     let expected = [
         [
             [(7., 3.), (11., 6.)],
@@ -1597,7 +1599,7 @@ fn unrepresentable_internal_trim_value_keeps_both_neighboring_numbers() {
     let controls = [[0., 0.], [s, 0.25], [0., 0.75], [0., 1.]].map(|[u, v]| [u, v, 0., 1.]);
     let spans = restrict_trim(
         &[0., 0., 0., 0.5, 1., 1., 1.],
-        controls.to_vec(),
+        &controls,
         [0., 1.],
         &mut 100_000,
     )

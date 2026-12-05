@@ -25,13 +25,13 @@ fn control([x, y, z, w]: [f64; 4]) -> HPoint {
 }
 trait RationalControl {
     fn project(self) -> Option<Vec3>;
-    fn is_finite(self) -> bool;
+    fn is_finite(&self) -> bool;
 }
 impl RationalControl for HPoint {
     fn project(self) -> Option<Vec3> {
         spline::project(&self.to_array())
     }
-    fn is_finite(self) -> bool {
+    fn is_finite(&self) -> bool {
         self.to_array().iter().all(|v| v.is_finite())
     }
 }
@@ -249,8 +249,8 @@ impl PreparedFace {
     }
     /// Iterative deepening gives every native piece and root the same depth
     /// before descending farther. Roots remain borrowed. A pass retains only
-    /// one depth-first branch and its siblings, at most 2 * (MAX_DEPTH + 1)
-    /// tiles. Each stores at most (MAX_DEGREE + 1)^2 nominal coefficients and
+    /// one depth-first branch and its siblings, at most `2 * (MAX_DEPTH + 1)`
+    /// tiles. Each stores at most `(MAX_DEGREE + 1)^2` nominal coefficients and
     /// an equally sized interval net when rounding requires one. Thus a wide
     /// unresolved silhouette cannot evict a later exact visible witness.
     /// A bounded, query-local proof cache avoids reclassifying known subtrees.

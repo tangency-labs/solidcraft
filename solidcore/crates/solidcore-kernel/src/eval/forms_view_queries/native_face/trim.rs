@@ -97,13 +97,9 @@ impl TrimEndpoint {
         if self.hom.iter().chain(&other.hom).any(|v| v.lo != v.hi) {
             return false;
         }
-        (0..2).all(|i| {
-            crate::geom::expansion::diff_products_sign(
-                self.hom[i].lo,
-                other.hom[3].lo,
-                other.hom[i].lo,
-                self.hom[3].lo,
-            ) == Some(0)
+        self.hom.into_iter().zip(other.hom).take(2).all(|(a, b)| {
+            crate::geom::expansion::diff_products_sign(a.lo, other.hom[3].lo, b.lo, self.hom[3].lo)
+                == Some(0)
         })
     }
     pub(super) fn connector_control(self) -> Control {
@@ -117,7 +113,7 @@ impl TrimEndpoint {
 /// covers both internal insertion and partial-span rounding.
 pub fn restrict_trim(
     knots: &[f64],
-    controls: Vec<[f64; 4]>,
+    controls: &[[f64; 4]],
     range: [f64; 2],
     work: &mut usize,
 ) -> Result<Vec<TrimPiece>> {
@@ -130,7 +126,7 @@ pub fn restrict_trim(
         return Err("invalid native trim size".into());
     }
     spend(work, knots.len() + n)?;
-    let pieces = restrict_bezier_spans(knots.to_vec(), controls.clone(), range, work)?;
+    let pieces = restrict_bezier_spans(knots.to_vec(), controls.to_vec(), range, work)?;
     let mut out: Vec<TrimPiece> = Vec::with_capacity(pieces.len());
     let mut total = 0usize;
     for piece in pieces {
@@ -150,11 +146,18 @@ pub fn restrict_trim(
         if total > MAX_CONTROLS {
             return Err("native Form trim exceeds its source coefficient budget".into());
         }
-        let source = &controls[k - p..=k];
+        let source = controls
+            .get(k - p..=k)
+            .ok_or("missing native trim coefficients")?;
+        let (first, left) = knots
+            .get(k - p..=k)
+            .and_then(|ks| ks.split_first())
+            .ok_or("missing native trim start knots")?;
+        let right = knots
+            .get(k + 1..=k + p)
+            .ok_or("missing native trim end knots")?;
         // Multiplicity p suffices on either side of an uncut Bernstein span.
-        let span = if knots[k + 1 - p..=k].iter().all(|&x| x == a)
-            && knots[k + 1..=k + p].iter().all(|&x| x == b)
-        {
+        let span = if left.iter().all(|&x| x == a) && right.iter().all(|&x| x == b) {
             TrimPiece::stored(source.to_vec())
         } else {
             spend(work, 8 * (p + 1).pow(3))?;
@@ -185,7 +188,7 @@ pub fn restrict_trim(
 
         // An internal multiplicity of p+1 permits a discontinuity. A stored
         // edge has no native vertex there to authorize a jump.
-        if knots[k - p] == a {
+        if *first == a {
             if let Some(previous) = out.last() {
                 if !previous.end(false)?.same(span.end(true)?) {
                     return Err("native Form pcurve is discontinuous at an internal knot".into());

@@ -155,6 +155,7 @@ pub fn prepare(body: &Brep, native_face: usize, remaining: &mut usize) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore::geom::certified::next_down;
     use solidcore_record::brep::Curve2;
     #[test]
     fn raw_source_size_and_work_are_checked_before_homogeneous_conversion() {
@@ -268,7 +269,7 @@ mod tests {
             pieces[0].nominal_controls(),
             &[[0., 0., 0., w], [w, 0., 0., w]]
         );
-        assert!(pcurve_pieces(&line(w.next_down()), [0., 1.], &mut 128).is_err());
+        assert!(pcurve_pieces(&line(next_down(w)), [0., 1.], &mut 128).is_err());
         assert!(pcurve_pieces(&line(w), [2., 3.], &mut 128).is_err());
         assert!(pcurve_pieces(&line(w), [1., 0.], &mut 128).is_err());
     }

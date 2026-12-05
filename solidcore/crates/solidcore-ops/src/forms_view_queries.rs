@@ -44,14 +44,14 @@ pub fn pcurve_pieces(
         *knots.get(count).ok_or("missing pcurve end knot")?,
     ];
     let range = clamp_trim_range(range, domain).ok_or("invalid raw Form pcurve domain")?;
-    let controls = match curve {
+    let controls: Vec<_> = match curve {
         Curve2::Spline { points, .. } => points.iter().map(|&[u, v]| [u, v, 0.0, 1.0]).collect(),
         Curve2::RationalSpline { homogeneous, .. } => homogeneous
             .iter()
             .map(|&[u, v, w]| [u, v, 0.0, w])
             .collect(),
     };
-    kernel::native_face::restrict_trim(knots, controls, range, remaining)
+    kernel::native_face::restrict_trim(knots, &controls, range, remaining)
 }
 
 /// Angle around an oriented manipulation ring.

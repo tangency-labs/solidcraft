@@ -92,12 +92,12 @@ impl<'a> ChartSpan<'a> {
                     .ok_or("missing Form source row")?;
                 let row = source.iter().map(|h| h.map(Interval::point)).collect();
                 rows.push(de_boor(row, ku, u, |level| {
-                    [uv[0][usize::from(level > p - i)]; 2]
+                    [if level > p - i { uv[0][1] } else { uv[0][0] }; 2]
                 })?);
             }
             for (j, out) in result.iter_mut().skip(i).step_by(p + 1).enumerate() {
                 *out = de_boor(rows.clone(), kv, v, |level| {
-                    [uv[1][usize::from(level > q - j)]; 2]
+                    [if level > q - j { uv[1][1] } else { uv[1][0] }; 2]
                 })?;
             }
         }
@@ -143,10 +143,13 @@ pub(super) fn de_boor(
         .len()
         .checked_sub(1)
         .ok_or("empty Form join coefficient row")?;
+    let first = span
+        .checked_sub(degree)
+        .ok_or("invalid Form join span degree")?;
     for level in 1..=degree {
         let [low, high] = argument(level);
         for j in (level..=degree).rev() {
-            let i = span - degree + j;
+            let i = first + j;
             let a = *knots.get(i).ok_or("missing Form join start knot")?;
             let b = *knots
                 .get(i + degree + 1 - level)
@@ -154,8 +157,11 @@ pub(super) fn de_boor(
             if !(a <= low && low <= high && high <= b && a < b) {
                 return Err("invalid Form join knot restriction".into());
             }
+            let Some([left, right]) = row.get_mut(j - 1..=j) else {
+                return Err("missing Form join coefficient pair".into());
+            };
             if high == a {
-                row[j] = row[j - 1];
+                *right = *left;
             } else if low != b {
                 let t = Interval { lo: low, hi: high }
                     .sub(Interval::point(a))
@@ -163,7 +169,7 @@ pub(super) fn de_boor(
                     .intersect(Interval::UNIT)
                     .ok_or("unresolved Form join knot ratio")?;
                 let s = Interval::point(1.0).sub(t);
-                row[j] = zip(row[j - 1], row[j], |left, right| {
+                *right = zip(*left, *right, |left, right| {
                     let hull = left.hull(right);
                     left.mul(s)
                         .add(right.mul(t))
@@ -186,8 +192,8 @@ pub(super) fn children(uv: [[f64; 2]; 2], axis: usize) -> Option<[[[f64; 2]; 2];
     if !(lo < cut && cut < hi) {
         return None;
     }
-    let mut result = [uv; 2];
-    result[0][axis][1] = cut;
-    result[1][axis][0] = cut;
-    Some(result)
+    let [mut left, mut right] = [uv; 2];
+    left.get_mut(axis)?[1] = cut;
+    right.get_mut(axis)?[0] = cut;
+    Some([left, right])
 }

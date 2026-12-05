@@ -1,7 +1,12 @@
 //! Prepare the retained parametric surface and authorize trim joins against native vertex tolerances.
-use super::*;
+use super::{
+    control, enclosure, spend, valid_controls, zip, HPoint, Interval, JoinBand, PreparedFace,
+    RationalControl, Result, Tile, TrimEndpoint, TrimPiece, Vec3, MAX_CONTROLS, MAX_DEGREE,
+    MAX_DEPTH,
+};
 use crate::eval::vec::VecExt;
 use crate::eval::{form_guide_curves::restrict_bezier_spans, spline::EvalSurface, SurfaceEval};
+use std::collections::BTreeMap;
 type Domain = [[f64; 2]; 2];
 
 /// Builds one native face from its canonical surface and oriented stored pcurves.
@@ -54,7 +59,7 @@ impl FaceBuilder {
                 native_face,
                 tiles,
                 trims: Vec::new(),
-                trim_bounds: Default::default(),
+                trim_bounds: BTreeMap::new(),
                 joins: Vec::new(),
             },
             trim_controls: 0,
@@ -128,7 +133,7 @@ impl FaceBuilder {
             b,
             &self.surface,
             self.domain.as_ref(),
-            NativeJoin {
+            &NativeJoin {
                 point,
                 vertex_tolerance,
                 edge_tolerances,
@@ -365,7 +370,7 @@ fn close_native_uv(
     b: impl Into<TrimEndpoint>,
     surface: &SurfaceEval,
     spline: Option<&Domain>,
-    native: NativeJoin<'_>,
+    native: &NativeJoin<'_>,
     output: JoinOutput<'_>,
     remaining: &mut usize,
 ) -> Result<()> {
@@ -423,9 +428,9 @@ fn close_native_uv(
             [first_end, last_end],
             net,
             spline,
-            &native,
+            native,
             radius,
-            JoinOutput {
+            &mut JoinOutput {
                 curves: trims,
                 joins,
             },
@@ -489,7 +494,7 @@ fn close_native_uv(
         rectangle,
         |(c, w), r| [c.sub(w).lo.min(r.lo), c.add(w).hi.max(r.hi)],
     );
-    let world = zip(point, zip(first, last, |f, l| f.hull(l)), |p, ends| {
+    let world = zip(point, zip(first, last, Interval::hull), |p, ends| {
         [p.sub(radius).lo.min(ends.lo), p.add(radius).hi.max(ends.hi)]
     });
     if uv
@@ -516,7 +521,7 @@ fn close_nurbs_native_uv(
     surface: &Domain,
     native: &NativeJoin<'_>,
     radius: Interval,
-    output: JoinOutput<'_>,
+    output: &mut JoinOutput<'_>,
     remaining: &mut usize,
 ) -> Result<()> {
     if native.tiles.is_empty() {
@@ -679,51 +684,63 @@ fn closes_at_pole(
     let (SurfaceEval::Eval(EvalSurface::Nurbs(net), _), Some(domain)) = (surface, domain) else {
         return Ok(false);
     };
-    let Some(axis) = (0..2).find(|&axis| a[axis] == b[axis] && domain[axis].contains(&a[axis]))
-    else {
+    let [nu, nv] = net.count();
+    let [pu, pv] = net.degree();
+    let [uk, vk] = net.knots();
+    let u = ([a[0], b[0]], domain[0], nu, pu, uk);
+    let v = ([a[1], b[1]], domain[1], nv, pv, vk);
+    let (side_axis, gap_axis, fixed_u) = if a[0] == b[0] && domain[0].contains(&a[0]) {
+        (u, v, true)
+    } else if a[1] == b[1] && domain[1].contains(&a[1]) {
+        (v, u, false)
+    } else {
         return Ok(false);
     };
-    let along = 1 - axis;
-    let [lo, hi] = [a[along].min(b[along]), a[along].max(b[along])];
-    if lo < domain[along][0] || hi > domain[along][1] {
+    let ([fixed, _], side_domain, side_count, side_degree, side_knots) = side_axis;
+    let ([from, to], gap_domain, _, gap_degree, gap_knots) = gap_axis;
+    let (lo, hi) = (from.min(to), from.max(to));
+    if lo < gap_domain[0] || hi > gap_domain[1] {
         return Ok(false);
     }
-    let count = net.count();
-    let degrees = net.degree();
-    let knots = net.knots();
-    let fixed = a[axis];
-    let first = fixed == domain[axis][0];
-    let mult = degrees[axis] + 1;
+    let first = fixed == side_domain[0];
+    let mult = side_degree + 1;
     spend(remaining, mult)?;
-    let side = if first { 0 } else { count[axis] - 1 };
-    let end_knots = if first {
-        knots[axis].get(..mult)
+    let side = if first {
+        0
     } else {
-        knots[axis].get(count[axis]..)
+        side_count.checked_sub(1).ok_or("missing Form pole side")?
+    };
+    let end_knots = if first {
+        side_knots.get(..mult)
+    } else {
+        side_knots.get(side_count..)
     };
     if !end_knots.is_some_and(|k| k.len() == mult && k.iter().all(|&x| x == fixed)) {
         return Ok(false);
     }
     let mut previous: Option<[f64; 4]> = None;
-    for (i, span) in knots[along].windows(degrees[along] + 2).enumerate() {
+    for (i, span) in gap_knots.windows(gap_degree + 2).enumerate() {
         spend(remaining, 1)?;
-        if span[0] >= hi || span[degrees[along] + 1] <= lo {
+        let [start, .., end] = span else {
+            return Err("invalid Form pole knot span".into());
+        };
+        if *start >= hi || *end <= lo {
             continue;
         }
-        let [u, v] = if axis == 0 { [side, i] } else { [i, side] };
+        let [u, v] = if fixed_u { [side, i] } else { [i, side] };
         let point = *net
             .ctrl()
-            .get(v * count[0] + u)
+            .get(v * nu + u)
             .ok_or("missing Form pole coefficient")?;
         spend(remaining, 4)?;
         if let Some(other) = previous {
             let equal = if point[3] == other[3] {
                 point == other
             } else {
-                (0..3).all(|c| {
-                    crate::geom::expansion::diff_products_sign(
-                        point[c], other[3], other[c], point[3],
-                    ) == Some(0)
+                let [x, y, z, w] = point;
+                let [ox, oy, oz, ow] = other;
+                [x, y, z].into_iter().zip([ox, oy, oz]).all(|(c, oc)| {
+                    crate::geom::expansion::diff_products_sign(c, ow, oc, w) == Some(0)
                 })
             };
             if !equal {

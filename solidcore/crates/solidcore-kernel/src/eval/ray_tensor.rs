@@ -3,7 +3,7 @@
 //! The supplied coefficient intervals enclose the authoritative tile. No
 //! inference from sampled positions or display geometry enters an answer.
 
-use crate::geom::certified::next_up;
+use crate::geom::certified::{next_down, next_up};
 
 /// Maximum degree in either direction of a certified tile.
 pub const MAX_DEGREE: usize = 16;
@@ -104,8 +104,8 @@ impl Interval {
         };
         let high = self.lo.abs().max(self.hi.abs());
         Self {
-            lo: (low * low).next_down().max(0.0),
-            hi: (high * high).next_up(),
+            lo: next_down(low * low).max(0.0),
+            hi: next_up(high * high),
         }
     }
     /// The positive square root of a nonnegative finite interval.
@@ -114,8 +114,8 @@ impl Interval {
             Self::WHOLE
         } else {
             Self {
-                lo: self.lo.sqrt().next_down().max(0.0),
-                hi: self.hi.sqrt().next_up(),
+                lo: next_down(self.lo.sqrt()).max(0.0),
+                hi: next_up(self.hi.sqrt()),
             }
         }
     }
