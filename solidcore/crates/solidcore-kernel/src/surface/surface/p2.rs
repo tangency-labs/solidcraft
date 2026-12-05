@@ -311,7 +311,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -1754,6 +1754,13 @@ impl Surface {
     /// `ContinuityMemo`).
     pub(crate) const fn continuity_memo(&self) -> &ContinuityMemo {
         &self.continuity_memo
+    }
+
+    /// The memo of the polar boxes the surface's caches build (see `PolarMemo`): kept in the
+    /// continuity memo, which an exact copy shares, a [`Clone`] starts afresh and an edit
+    /// replaces, as this memo needs, and which `Debug` does not print.
+    pub(crate) const fn polar_memo(&self) -> &PolarMemo {
+        self.continuity_memo.polar()
     }
 
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
