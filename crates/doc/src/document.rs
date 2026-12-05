@@ -7239,6 +7239,26 @@ impl Document {
         *self == normalized
     }
 
+    /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's
+    /// fingerprint and display reads them from the design, so the model stays valid. The same
+    /// whole-Document proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_sketch_colors(&self, previous: &Document) -> bool {
+        fn colors(doc: &Document) -> Vec<Option<[u8; 3]>> {
+            doc.features.iter().map(|f| if let FeatureKind::Sketch { sketch, .. } = &f.kind { sketch.view.color } else { None }).collect()
+        }
+        let now = colors(self);
+        if self.features.len() != previous.features.len() || now == colors(previous) {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        for (f, color) in normalized.features.iter_mut().zip(now) {
+            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                sketch.view.color = color;
+            }
+        }
+        *self == normalized
+    }
+
     /// Only drawings changed: nothing to evaluate, as a drawing reads the model and never changes
     /// it. The same whole-Document proof as [`Document::differs_only_in_render`]; a model edit
     /// shares every drawing's `Arc`, so it costs nothing here.

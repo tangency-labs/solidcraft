@@ -1,7 +1,8 @@
 //! Projection welds: the display bodies of one projection weld, one or several projections
 //! through a stack of lapped sheets ([`projection_weld`]), where the projections picked on a
-//! sheet's outer face sit ([`projection_site`]), and the projection size ISO 8167 proposes
-//! ([`proposed_projection`]).
+//! sheet's outer face sit ([`projection_site`]), both in one step from the picks, round
+//! projections also on curved sheets ([`projection_weld_on`]), and the projection size ISO 8167
+//! proposes ([`proposed_projection`]).
 //!
 //! SolidCraft's own, as [`crate::weld_spot`] and [`crate::weld_seam`] are: every measurement and
 //! every body is a kernel call; this module adds the weld's rules and sizes. The `weld.projection`
@@ -41,7 +42,7 @@ use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_
 use crate::weld_seam::{SeamPiece, SeamRefusal, seam_site};
 use crate::weld_spot::{
     MARKS, MarkFaces, MarkTop, SpotLook, SpotMarks, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotStyle, SpotWeld, SpotZone, check_sheets,
-    positive, spot_site, spot_weld,
+    positive, spot_site, spot_site_curved, spot_weld, spot_weld_on,
 };
 
 /// Why a projection weld is refused.
@@ -480,6 +481,74 @@ pub fn projection_site(sheets: &[&Body], picked: usize, face: usize, projections
         return bad("a projection weld with no projections");
     };
     Ok(ProjectionSite { projections: moved, normal, sheets })
+}
+
+/// The bodies of the projection weld of `projections` picked on record face `face` of sheet
+/// `picked` (each centre on that face), the sheets of the stack listed in `sheets`, projection by
+/// projection, with the dimple on `dimple`'s face, if any.
+///
+/// Round projections may sit on curved sheets: each is a spot of its diameter at its own site on
+/// the stack ([`spot_site_curved`], the line along the picked face's normal at its centre) built
+/// there ([`spot_weld_on`]: look A marks, the dimple's face dished as look F, the marks' edge zone
+/// held to the site's room). A weld with a ring or an elongated projection takes flat sheets only,
+/// as [`projection_site`] and [`projection_weld`] build it (their marks are drawn flat). On flat,
+/// square sheets the bodies are [`projection_weld`]'s. The sheets are read, never changed.
+///
+/// # Errors
+/// [`ProjectionRefusal::Invalid`] for no projections or a dimple on no outer face;
+/// [`ProjectionRefusal::AtProjection`] with the spot's refusal;
+/// [`ProjectionRefusal::OnOtherSheets`]; those of [`projection_site`] and [`projection_weld`] for a
+/// weld with a ring or an elongated projection. The errors of the kernel calls otherwise.
+pub fn projection_weld_on(
+    sheets: &[&Body],
+    picked: usize,
+    face: usize,
+    projections: &[Projection],
+    dimple: Option<SpotSide>,
+) -> Result<Vec<Vec<SpotPiece>>> {
+    if projections.is_empty() {
+        return bad("a projection weld with no projections");
+    }
+    if dimple == Some(SpotSide::Through) {
+        return bad("a dimple on no outer face");
+    }
+    if !projections.iter().all(|p| matches!(p.shape, ProjectionShape::Round { .. })) {
+        let site = projection_site(sheets, picked, face, projections)?;
+        let thicknesses = site.sheets.iter().map(|s| s.thickness).collect();
+        return projection_weld(&ProjectionWeld { projections: site.projections, normal: site.normal, thicknesses, dimple });
+    }
+    let dent = SpotLook::Dent.style().marks.unwrap_or(MARKS);
+    let faces = match dimple {
+        Some(SpotSide::Upper) => vec![SpotMarks { faces: MarkFaces::Upper, ..dent }, SpotMarks { faces: MarkFaces::Lower, ..MARKS }],
+        Some(SpotSide::Lower) => vec![SpotMarks { faces: MarkFaces::Upper, ..MARKS }, SpotMarks { faces: MarkFaces::Lower, ..dent }],
+        Some(SpotSide::Through) | None => vec![MARKS],
+    };
+    let mut first: Option<Vec<SpotSheet>> = None;
+    let mut out = Vec::new();
+    for (i, p) in projections.iter().enumerate() {
+        let at = |why| ProjectionRefusal::AtProjection { projection: i, why };
+        let ProjectionShape::Round { d1 } = p.shape else {
+            return bad("an oval or a ring projection among round ones");
+        };
+        let site = spot_site_curved(sheets, picked, face, p.at, d1).map_err(at)?;
+        match &first {
+            None => first = Some(site.sheets.clone()),
+            Some(first) => {
+                let same = first.len() == site.sheets.len()
+                    && first.iter().zip(&site.sheets).all(|(a, b)| (a.sheet, a.near, a.far) == (b.sheet, b.near, b.far));
+                if !same {
+                    return Err(ProjectionRefusal::OnOtherSheets { projection: i });
+                }
+            }
+        }
+        let mut pieces = Vec::new();
+        for &marks in &faces {
+            let style = SpotStyle { marks: Some(marks), ball: None, pin: None }.within(d1, site.room);
+            pieces.extend(spot_weld_on(sheets, &site, d1, style).map_err(at)?);
+        }
+        out.push(pieces);
+    }
+    Ok(out)
 }
 
 /// What kind of projection a size is proposed for.

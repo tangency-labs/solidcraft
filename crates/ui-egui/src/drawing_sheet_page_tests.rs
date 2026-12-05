@@ -2611,7 +2611,7 @@ fn marks_draw_each_item_of_the_scene() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let lines: Vec<&Vec<Vec2>> = marks.marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some(points) } else { None }).collect();
+    let lines: Vec<&Vec<Vec2>> = marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some(points) } else { None }).collect();
     assert_eq!(lines.len(), 1 + 3 + 1, "the line, three dashes, the arc");
     // Each 5 mm dash is drawn 0.35 mm shorter about its middle, so its round caps end it at 5 mm:
     // from 0.175 + 10k to 4.825 + 10k.
@@ -2621,14 +2621,14 @@ fn marks_draw_each_item_of_the_scene() {
         assert!((length - 4.65).abs() < 1e-9 && (start - (0.175 + 10.0 * k as f64)).abs() < 1e-9, "{dash:?}");
     }
     assert!(lines[4].iter().all(|p| (p.dist(Vec2::new(50.0, 50.0)) - 20.0).abs() <= 0.01 + 1e-9) && lines[4].len() > 20);
-    let Some(Mark::Fill { triangles, .. }) = marks.marks.last() else { panic!("{:?}", marks.marks) };
+    let Some(Mark::Fill { triangles, .. }) = marks.iter().next_back() else { panic!("{:?}", marks.iter().collect::<Vec<_>>()) };
     let area: f64 = triangles.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).abs() / 2.0).sum();
     assert!((area - 96.0).abs() < 1e-6, "{area}");
     // A scene that isn't valid draws nothing and says why, never panics.
     let mut bad = scene.clone();
     bad.size_mm = Vec2::new(f64::NAN, 1.0);
     let marks = Marks::of(&bad, 8, 0.01);
-    assert!(marks.marks.is_empty() && marks.error.is_some());
+    assert!(marks.iter().next().is_none() && marks.error.is_some());
 }
 
 /// A closed line that turns back on itself is drawn within its miter limit, as the paper draws it
@@ -2684,11 +2684,8 @@ fn a_chain_line_keeps_its_dots_under_round_caps() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> = marks
-        .marks
-        .iter()
-        .filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None })
-        .collect();
+    let ends: Vec<(f64, f64)> =
+        marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None }).collect();
     let expected = [(0.25, 11.75), (13.75, 13.75), (15.75, 27.25), (29.25, 29.25)];
     assert!(ends.len() == expected.len() && ends.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9), "{ends:?}");
 }
@@ -2711,11 +2708,8 @@ fn a_dotted_line_starts_on_its_dot() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> = marks
-        .marks
-        .iter()
-        .filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None })
-        .collect();
+    let ends: Vec<(f64, f64)> =
+        marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None }).collect();
     assert_eq!(ends, [(0.0, 0.0), (2.0, 2.0)]);
 }
 
@@ -2731,10 +2725,10 @@ fn the_plate_sheet_draws_its_lines_and_text() {
     assert!(view.scene.groups.iter().any(|g| g.kind == ObjectKind::Dimension), "the dimension is drawn");
     let marks = Marks::of(&view.scene, view.generation, 0.01);
     assert!(marks.error.is_none());
-    let fills = marks.marks.iter().filter(|m| matches!(m, Mark::Fill { .. })).count();
+    let fills = marks.iter().filter(|m| matches!(m, Mark::Fill { .. })).count();
     assert!(fills >= glyphs / 2, "{fills} fills for {glyphs} glyphs (a space has none)");
     let paper = Aabb2 { min: Vec2::ZERO, max: Vec2::new(420.0, 297.0) }.inflated(1.0);
-    for m in &marks.marks {
+    for m in marks.iter() {
         let b = match m {
             Mark::Line { bounds, .. } | Mark::Fill { bounds, .. } => bounds,
             Mark::Picture { rect, .. } => rect,
@@ -3056,7 +3050,7 @@ fn a_single_sheet_sketch_is_painted_when_its_last_step_finishes() {
     );
     let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
     assert_eq!(marks.generation, current.generation, "the page painted the completed scene in this frame");
-    assert!(marks.marks.iter().any(|mark| matches!(mark, Mark::Line { points, .. }
+    assert!(marks.iter().any(|mark| matches!(mark, Mark::Line { points, .. }
         if points.as_slice() == [Vec2::new(15.0, 25.0), Vec2::new(65.0, 25.0)])));
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
 }
@@ -3373,4 +3367,95 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     apply(&mut h);
     assert_eq!(shows(&h), solidcraft_engine::doc::drawing_view::Shows::All);
     assert_eq!(hidden_bodies(&h, view), Some(Vec::new()), "and leaves nothing out");
+}
+
+/// The plate sheet with a grid of synthetic inspection notes.
+fn annotated_plate_sheet() -> (Harness, u64) {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    for i in 0..15 {
+        h.app
+            .run(
+                "drawing.note.add",
+                json!({
+                    "anchor": {"sheet": "Sheet 1"}, "at": [40 + 110 * (i % 3), 80 + 30 * (i / 3)],
+                    "content": format!("INSPECT SURFACE {i:02}")
+                }),
+            )
+            .unwrap();
+    }
+    settle(&mut h);
+    (h, id)
+}
+
+fn drag_dimension_in_frames(h: &mut Harness, from: Vec2, mut move_pointer: impl FnMut(&mut Harness, Pos2)) {
+    let [x, y] = on_screen(from.x, from.y);
+    let from_screen = pos2(x, y);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from_screen)]);
+    h.frame_with(vec![button(from_screen, true)]);
+    for i in 1..=30 {
+        move_pointer(h, from_screen + vec2(i as f32, -(i as f32)));
+    }
+    let pos = from_screen + vec2(30.0, -30.0);
+    h.frame_with(vec![button(pos, false)]);
+    h.frames(2);
+}
+
+#[test]
+fn dragging_a_dimension_does_not_retessellate_unchanged_sheet_fills() {
+    let (mut h, id) = annotated_plate_sheet();
+    let (from, _) = text_of(&mut h, id);
+    let group = drawn_group(&mut h, id);
+    let changed_fills = group
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Text(run) => run.glyphs.len(),
+            Item::Fill { .. } => 1,
+            _ => 0,
+        })
+        .sum::<usize>();
+    let mut work = Vec::new();
+    drag_dimension_in_frames(&mut h, from, |h, pos| {
+        FILL_TESSELLATIONS.set(0);
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        work.push(FILL_TESSELLATIONS.get());
+    });
+    let (to, _) = text_of(&mut h, id);
+    assert!((to - from).len() > 5.0, "{from:?} -> {to:?}");
+    assert!(work.iter().any(|&n| n > 0), "the moving dimension's fills are tessellated");
+    assert!(work.iter().all(|&n| n <= changed_fills), "fill tessellations per frame: {work:?}, at most {changed_fills} in the moving dimension");
+}
+
+/// Profile wall time for CPU frame construction and egui tessellation separately.
+#[test]
+#[ignore = "manual drawing drag measurement"]
+fn profile_sheet_dimension_drag() {
+    let (mut h, id) = annotated_plate_sheet();
+    let (from, _) = text_of(&mut h, id);
+    for run in 0..6 {
+        drag_dimension_in_frames(&mut h, from, |h, pos| {
+            FILL_TESSELLATIONS.set(0);
+            let start = std::time::Instant::now();
+            h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+            let frame = start.elapsed().as_secs_f64() * 1000.0;
+            let fills = FILL_TESSELLATIONS.get();
+            let start = std::time::Instant::now();
+            let _ = h.ctx.tessellate(std::mem::take(&mut h.shapes), h.ctx.pixels_per_point());
+            let tessellation = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("G7 frame {run} {frame:.4} {tessellation:.4} {fills}");
+        });
+        let (to, _) = text_of(&mut h, id);
+        assert!((to - from).len() > 5.0, "{from:?} -> {to:?}");
+        settle(&mut h);
+        let sheet = active_sheet(&h.app).unwrap();
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        let cached = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let fresh = Marks::build(&view.scene, view.generation, cached.tolerance, cached.detail, None);
+        assert_eq!(cached.generation, view.generation);
+        assert!(cached.iter().eq(fresh.iter()), "the page paints the same marks as a fresh rebuild");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+    }
 }

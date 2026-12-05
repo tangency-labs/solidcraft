@@ -271,7 +271,9 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
         if normalize(cross).is_some() && !thin {
             kept.push([a, b, c]);
         } else if a != b && b != c && c != a {
-            slivers.extend(long.map(|(_, middle, u, v)| (u, v, middle)));
+            // A needle with area keeps its triangle, for when no kept triangle runs its long side.
+            let source = normalize(cross).is_some().then_some([a, b, c]);
+            slivers.extend(long.map(|(_, middle, u, v)| (u, v, middle, source)));
         }
     }
     remove_fins(&mut kept);
@@ -336,7 +338,9 @@ fn remove_fins(kept: &mut Vec<[u32; 3]>) {
 /// A sliver splits the one kept triangle on its long side. Where that side is instead a short side
 /// of another sliver, no kept triangle runs it until the other has split its own neighbour, so the
 /// sliver waits on the side and is taken again when a split makes it, whatever order they came in.
-fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Result<()> {
+/// A needle still waiting at the end, such as one of two needles that share their long side, is
+/// kept as its own triangle: dropping it would open the mesh.
+fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32, Option<[u32; 3]>)]) -> Result<()> {
     let edge = |a: u32, b: u32| (a.min(b), a.max(b));
     let sides = |[a, b, c]: [u32; 3]| [(a, b, c), (b, c, a), (c, a, b)];
     let mut users = BTreeMap::<(u32, u32), Vec<usize>>::new();
@@ -346,10 +350,10 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
         }
     }
     let mut ready: VecDeque<_> = slivers.iter().copied().collect();
-    let mut waiting = BTreeMap::<(u32, u32), Vec<(u32, u32, u32)>>::new();
-    while let Some((u, v, middle)) = ready.pop_front() {
+    let mut waiting = BTreeMap::<(u32, u32), Vec<(u32, u32, u32, Option<[u32; 3]>)>>::new();
+    while let Some((u, v, middle, source)) = ready.pop_front() {
         let Some(&[i]) = users.get(&edge(u, v)).map(Vec::as_slice) else {
-            waiting.entry(edge(u, v)).or_default().push((u, v, middle));
+            waiting.entry(edge(u, v)).or_default().push((u, v, middle, source));
             continue;
         };
         let t = kept.get(i).copied().ok_or_else(|| invalid("missing sliver neighbour"))?;
@@ -376,6 +380,7 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
             ready.extend(waiting.remove(&side).into_iter().flatten());
         }
     }
+    kept.extend(waiting.into_values().flatten().filter_map(|(.., source)| source));
     Ok(())
 }
 
