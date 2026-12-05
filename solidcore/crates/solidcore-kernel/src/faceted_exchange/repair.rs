@@ -207,7 +207,7 @@ pub fn repair(
         };
         let points = points.as_deref().unwrap_or(positions);
         match attempt(points, &given, cancelled)? {
-            Attempt::Done(repaired, given) => break Some((repaired, given)),
+            Attempt::Done(repaired, given, pieces) => break Some((repaired, given, pieces)),
             Attempt::Lost(lost) => {
                 let mut out = vec![false; rest.len()];
                 for i in lost {
@@ -227,7 +227,7 @@ pub fn repair(
             }
         }
     };
-    let Some((mut repaired, given)) = repaired else {
+    let Some((mut repaired, given, pieces)) = repaired else {
         // Every piece would be erased: the mesh is kept as given.
         return keep_whole(positions, triangles, &held, None, cancelled);
     };
@@ -239,7 +239,7 @@ pub fn repair(
         positions,
         triangles,
         &held,
-        Some((repaired, given)),
+        Some((repaired, given, pieces)),
         cancelled,
     )
 }
@@ -250,7 +250,7 @@ fn keep_whole(
     positions: &[V3],
     triangles: &[Tri],
     held: &[usize],
-    repaired: Option<(Repaired, Vec<Tri>)>,
+    repaired: Option<(Repaired, Vec<Tri>, Splits)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Repaired, RepairError> {
     let same = same_points(positions)?;
@@ -260,6 +260,7 @@ fn keep_whole(
             mut report,
         },
         mut given,
+        pieces,
     ) = repaired.unwrap_or_else(|| {
         (
             Repaired {
@@ -272,6 +273,7 @@ fn keep_whole(
                     ..RepairReport::default()
                 },
             },
+            Vec::new(),
             Vec::new(),
         )
     });
@@ -309,9 +311,15 @@ fn keep_whole(
     mesh.positions.extend(held_points);
     mesh.triangles.extend(held_tris);
     if edge_uses(&mesh.triangles).values().all(|n| *n == 2) {
-        by_nesting(&mesh.positions, &mut mesh.triangles, &given, cancelled)?;
+        by_nesting(
+            &mesh.positions,
+            &mut mesh.triangles,
+            &given,
+            &pieces,
+            cancelled,
+        )?;
     } else if let Some(held) = mesh.triangles.get_mut(start..) {
-        by_nesting(&mesh.positions, held, &held_given, cancelled)?;
+        by_nesting(&mesh.positions, held, &held_given, &[], cancelled)?;
     }
     // The report of the mesh as it comes back.
     let uses = edge_uses(&mesh.triangles);
@@ -360,10 +368,14 @@ fn same_points(positions: &[V3]) -> Result<Vec<u32>, RepairError> {
     Ok(out)
 }
 
+/// Each facet the passes split, beside a piece it gave, both running the same way round.
+type Splits = Vec<(Tri, Tri)>;
+
 /// What one round of the repair comes to.
 enum Attempt {
-    /// The mesh repaired, and its facets as given, over the welded corners (for [`by_nesting`]).
-    Done(Repaired, Vec<Tri>),
+    /// The mesh repaired, its facets as given over the welded corners, and the facets the passes
+    /// split with the pieces each gave (for [`by_nesting`]).
+    Done(Repaired, Vec<Tri>, Splits),
     /// The triangles (by index into those given) of closed pieces the repair would erase.
     Lost(Vec<usize>),
 }
@@ -447,6 +459,8 @@ fn attempt(
     // Which corner each corner the passes took out became (a sliver's short edge collapsed, a
     // crowded fold merged): the facets as given are followed through it to step 7.
     let mut names: HashMap<u32, u32> = HashMap::new();
+    // Each facet the passes split and the pieces it gave (see [`split_at_corners`]).
+    let mut pieces: Vec<(Tri, Tri)> = Vec::new();
     one_pass(
         &points,
         &mut tris,
@@ -454,6 +468,7 @@ fn attempt(
         &mut work,
         &mut reach,
         &mut names,
+        &mut pieces,
         &stop,
     )?;
     // Where the surface still folds over itself in one plane, its corners crowd within a few
@@ -465,8 +480,8 @@ fn attempt(
         if report.sheets_left_open > 0 {
             break;
         }
-        let (tris_before, report_before, names_before) =
-            (tris.clone(), report.clone(), names.clone());
+        let (tris_before, report_before, names_before, pieces_before) =
+            (tris.clone(), report.clone(), names.clone(), pieces.len());
         let merged = merge_crowded_folds(
             &points,
             &mut tris,
@@ -503,6 +518,7 @@ fn attempt(
             &mut work,
             &mut reach,
             &mut names,
+            &mut pieces,
             &stop,
         ) {
             Ok(()) => {}
@@ -510,6 +526,7 @@ fn attempt(
             // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
             Err(RepairError::Invalid) => {
                 (tris, report, names) = (tris_before, report_before, names_before);
+                pieces.truncate(pieces_before);
                 break;
             }
             Err(other) => return Err(other),
@@ -522,15 +539,25 @@ fn attempt(
     report.open_edges = uses.values().filter(|n| **n == 1).count();
     report.crowded_edges = uses.values().filter(|n| **n > 2).count();
     let given_turn = renamed(&given_turn, &names);
+    // The splits over the corners as they ended, those whose facet or piece the passes folded
+    // away left out.
+    let pieces: Vec<(Tri, Tri)> = pieces
+        .iter()
+        .filter_map(|(whole, piece)| {
+            let whole = renamed(&[*whole], &names).first().copied()?;
+            let piece = renamed(&[*piece], &names).first().copied()?;
+            Some((whole, piece))
+        })
+        .collect();
     if report.closed() {
-        by_nesting(&points, &mut tris, &given_turn, cancelled)?;
+        by_nesting(&points, &mut tris, &given_turn, &pieces, cancelled)?;
     }
     let mesh = Mesh {
         positions: points,
         triangles: tris,
     };
     report.triangles_after = mesh.triangles.len();
-    Ok(Attempt::Done(Repaired { mesh, report }, given_turn))
+    Ok(Attempt::Done(Repaired { mesh, report }, given_turn, pieces))
 }
 
 /// Steps 1 (after the weld) to 6 of the repair, once, on `tris` over `points`; the report adds
@@ -542,6 +569,7 @@ fn one_pass(
     work: &mut u64,
     reach: &mut [f64],
     names: &mut HashMap<u32, u32>,
+    pieces: &mut Vec<(Tri, Tri)>,
     stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<(), RepairError> {
     let doubled = drop_doubles(tris);
@@ -553,7 +581,7 @@ fn one_pass(
     // A face that meets its neighbour part way along an edge: the edge is split at that corner,
     // so the two share whole edges.
     stop()?;
-    report.edges_split += split_at_corners(points, tris, work, stop)?;
+    report.edges_split += split_at_corners(points, tris, work, pieces, stop)?;
 
     // 2. Each sheet one way, so the rim of every hole runs one way round.
     stop()?;
@@ -949,13 +977,16 @@ const MOST_SPLIT_ROUNDS: usize = 3;
 /// their ends) and the stretches between those corners are open edges of another face (or no
 /// edge, where a hole is beside them), never edges of two facets: the
 /// facet along the edge becomes a fan from its third corner over the corners on it, in order, and
-/// meets that face edge for edge. Nothing moves. Returns how many edges were split. Each corner
+/// meets that face edge for edge. Nothing moves. Each piece is recorded in `pieces` beside the
+/// facet it came from, both running the same way round (for [`by_nesting`]'s vote). Returns how
+/// many edges were split. Each corner
 /// tested against an edge is one unit of `work`: past the repair's limit it refuses, and Cancel
 /// is checked every [`POLL_CHECKS`] tests.
 fn split_at_corners(
     points: &[V3],
     tris: &mut Vec<Tri>,
     work: &mut u64,
+    pieces: &mut Vec<(Tri, Tri)>,
     stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<usize, RepairError> {
     let mut split = 0;
@@ -1109,6 +1140,7 @@ fn split_at_corners(
                     let mut from = a;
                     for c in on.into_iter().chain(std::iter::once(b)) {
                         next.push([from, c, apex]);
+                        pieces.push((*t, [from, c, apex]));
                         from = c;
                     }
                     split += 1;
@@ -2614,13 +2646,12 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// its material; a shell inside others keeps the way the file gave it, so a cavity stays a
 /// cavity and a solid given inside another (material over material) stays a solid. The way a
 /// shell was given is the way most of its given facets run: each counts once, against the
-/// shell's facet in its plane at one of its corners that is the facet or a piece of it: its
-/// corners all lie round the facet's edge and go round it one way (a piece of a narrow facet
-/// may have its centre outside it), or else its centre lies within the facet. So a facet split
-/// at T-junctions, on any of its sides, still counts, and copies given both ways cancel. Only a
-/// nested shell with no given facet left to count, or a tie, is turned by parity: inside an odd
-/// number of shells it looks in. Whether one shell lies inside another is its [`winding`]
-/// number at a point of the first.
+/// shell's facet over the same corners, or, where the passes split it, against its pieces
+/// (`splits`: each split as made, the facet and a piece of it, as [`split_at_corners`] records
+/// them), so a facet split at T-junctions, on any of its sides, still counts, and copies given
+/// both ways cancel. Only a nested shell with no given facet left to count, or a tie, is turned
+/// by parity: inside an odd number of shells it looks in. Whether one shell lies inside another
+/// is its [`winding`] number at a point of the first.
 ///
 /// A shell can lie inside another only within its bounds, so the shells that could hold one are
 /// found in a tree of bounds over all ([`ShellTree`]), by the shell's own bounds; only those
@@ -2632,6 +2663,7 @@ fn by_nesting(
     points: &[V3],
     tris: &mut [Tri],
     given: &[Tri],
+    splits: &[(Tri, Tri)],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<u64, RepairError> {
     difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
@@ -2669,168 +2701,53 @@ fn by_nesting(
     };
     // Each shell's vote on the way it was given: every given facet counts once, + where it
     // runs as the shell runs now (outward after `orient`) over it, - where it runs against it.
-    // What lies over a given facet is a present facet at one of its corners, whose corners lie
-    // on its plane (within twice the weld, [`SAME_CORNER`]: a split may put a corner that far
-    // off an edge), and whose centre lies within it or whose corners all lie round its edge: the
-    // facet itself, or one of its pieces where the passes split it, as every corner of a split
-    // facet is a corner of one of its pieces. (A split may put a corner a weld outside an edge,
-    // and a piece of a facet narrower than that then has its centre outside the facet.) One with
-    // no such facet left has no vote.
-    let normal = |t: &Tri| {
-        let [Some(p), Some(q), Some(r)] = t.map(|i| points.get(i as usize)) else {
-            return [0.0; 3];
-        };
-        cross(sub(*q, *p), sub(*r, *p))
-    };
-    let centre = |t: &Tri| {
-        let [Some(p), Some(q), Some(r)] = t.map(|i| points.get(i as usize)) else {
-            return [f64::NAN; 3];
-        };
-        [0, 1, 2].map(|i| {
-            (p.get(i).copied().unwrap_or(0.0)
-                + q.get(i).copied().unwrap_or(0.0)
-                + r.get(i).copied().unwrap_or(0.0))
-                / 3.0
-        })
-    };
-    // A facet the passes left whole is found by its corners at once; only a split one is
-    // looked for among the facets at its corners.
+    // What lies over a given facet is the facet itself or, where the passes split it, its
+    // pieces: `splits` holds each split as it was made, the facet split and a piece it gave,
+    // both running the same way round, so a piece is known by the facet it came from, not by
+    // where it lies (a facet of the shell that only lies over it, or touches its edge, is none
+    // of its pieces). A facet's pieces, and theirs where they were split again, vote together
+    // and only when they agree; a facet with nothing left has no vote.
     let mut present: HashMap<Tri, (usize, bool)> = HashMap::new();
-    let mut by_corner: HashMap<u32, Vec<(usize, Tri)>> = HashMap::new();
     for (me, (_, mine)) in shell_tris.iter().enumerate() {
         for t in mine {
             charge(&mut work, 1, cancelled)?;
             present.insert(sorted_tri(*t), (me, runs_forward(*t)));
-            for corner in t {
-                by_corner.entry(*corner).or_default().push((me, *t));
-            }
         }
+    }
+    let mut split_into: HashMap<Tri, Vec<(Tri, Tri)>> = HashMap::new();
+    for (whole, piece) in splits {
+        charge(&mut work, 1, cancelled)?;
+        split_into
+            .entry(sorted_tri(*whole))
+            .or_default()
+            .push((*whole, *piece));
     }
     let mut given_votes = vec![0i64; shell_tris.len()];
     for g in given {
         charge(&mut work, 1, cancelled)?;
-        if let Some((me, forward)) = present.get(&sorted_tri(*g)) {
-            if let Some(slot) = given_votes.get_mut(*me) {
-                *slot += if *forward == runs_forward(*g) { 1 } else { -1 };
-            }
-            continue;
-        }
-        let n = normal(g);
-        let size = dot(n, n);
-        let [Some(p), Some(q), Some(r)] = g.map(|i| points.get(i as usize).copied()) else {
-            continue;
-        };
-        // Whether `o` lies within the given facet, on its plane.
-        let within = |o: V3| {
-            [(p, q), (q, r), (r, p)]
-                .iter()
-                .all(|(u, v)| dot(cross(sub(*v, *u), sub(o, *u)), n) >= -1e-9 * size)
-        };
-        // Whether a point lies on the given facet's plane, within twice the weld.
-        let on_plane = |x: &V3| {
-            let h = dot(sub(*x, p), n);
-            h * h <= 4.0 * SAME_CORNER * SAME_CORNER * size
-        };
-        // Where a corner of a piece may lie round the given facet's edge: at its own corners 0, 1
-        // and 2, or a part of the way along any side within twice the weld of it (a split puts
-        // a corner on one side; on a narrow facet it may lie within the weld of two).
-        let sides_of_g = [(p, q), (q, r), (r, p)];
-        let round = |i: u32| -> Vec<f64> {
-            if let Some(k) = g.iter().position(|c| *c == i) {
-                return vec![k as f64];
-            }
-            let Some(x) = points.get(i as usize) else {
-                return Vec::new();
-            };
-            let mut at = Vec::new();
-            for (k, (u, v)) in sides_of_g.iter().enumerate() {
-                let side = sub(*v, *u);
-                let long = dot(side, side);
-                if long <= 0.0 {
-                    continue;
-                }
-                let t = dot(sub(*x, *u), side) / long;
-                if !(t > 0.0 && t < 1.0) {
-                    continue;
-                }
-                let off = sub(
-                    *x,
-                    [u[0] + t * side[0], u[1] + t * side[1], u[2] + t * side[2]],
-                );
-                if dot(off, off) <= 4.0 * SAME_CORNER * SAME_CORNER {
-                    at.push(k as f64 + t);
-                }
-            }
-            at
-        };
-        // Whether a place round the edge lies on side `k` (its two ends included).
-        let on_side = |at: f64, k: f64| (at - k).rem_euclid(3.0) <= 1.0 + 1e-12;
-        // Whether two places round the edge are one: a corner on each side of a split there.
-        let same_place = |x: f64, y: f64| {
-            let d = (x - y).rem_euclid(3.0);
-            d < 1e-12 || d > 3.0 - 1e-12
-        };
-        // Every candidate is weighed, so the vote does not hang on the order they are met in:
-        // those whose corners go round the edge one way are pieces of the facet, and when there
-        // are any, they alone vote; a facet of the shell that only lies over the facet (one
-        // corner inside it, within the weld of its plane) does not. Only with none of those do
-        // the candidates judged by their normals vote. Either way, the vote counts only when
-        // they agree on the shell and the way.
-        let mut round_way: Vec<(usize, bool)> = Vec::new();
-        let mut normal_way: Vec<(usize, bool)> = Vec::new();
-        for (me, t) in g.iter().filter_map(|k| by_corner.get(k)).flatten() {
+        // The facet, then its pieces, each turned to run round the way `g` runs.
+        let mut ways: Vec<(usize, bool)> = Vec::new();
+        let mut todo = vec![*g];
+        let mut seen: BTreeSet<Tri> = BTreeSet::new();
+        while let Some(t) = todo.pop() {
             charge(&mut work, 1, cancelled)?;
-            let corners_on = t
-                .iter()
-                .filter_map(|i| points.get(*i as usize))
-                .filter(|x| on_plane(x))
-                .count();
-            if !(size > 0.0 && corners_on == 3) {
+            let key = sorted_tri(t);
+            if !seen.insert(key) {
                 continue;
             }
-            // A piece whose corners all lie round the edge runs the given facet's way when they
-            // go round it forward, one turn in all (three), and against it when backward (two
-            // turns, six): however much a narrow piece leans off the plane. Every reading of
-            // where its corners lie is weighed, but one that puts all three on one side is no
-            // piece of the facet (it would have no area in it) and is left out, and so is one
-            // that puts two corners at one place (it goes round the same way read either way). When the
-            // readings left agree, they decide; a piece with a corner inside, or whose readings
-            // disagree, is judged by its normal, and only if its centre lies within the facet.
-            let [ra, rb, rc] = t.map(round);
-            let step = |from: f64, to: f64| (to - from).rem_euclid(3.0);
-            let mut ways = (false, false);
-            for a in &ra {
-                for b in &rb {
-                    for c in &rc {
-                        if (0..3).any(|k| {
-                            let k = f64::from(k);
-                            on_side(*a, k) && on_side(*b, k) && on_side(*c, k)
-                        }) || same_place(*a, *b)
-                            || same_place(*b, *c)
-                            || same_place(*c, *a)
-                        {
-                            continue;
-                        }
-                        if step(*a, *b) + step(*b, *c) + step(*c, *a) < 4.5 {
-                            ways.0 = true;
-                        } else {
-                            ways.1 = true;
-                        }
-                    }
-                }
+            if let Some((me, forward)) = present.get(&key) {
+                ways.push((*me, *forward == runs_forward(t)));
+                continue;
             }
-            match ways {
-                (true, false) => round_way.push((*me, true)),
-                (false, true) => round_way.push((*me, false)),
-                _ if within(centre(t)) => normal_way.push((*me, dot(n, normal(t)) > 0.0)),
-                _ => {}
+            for (whole, piece) in split_into.get(&key).into_iter().flatten() {
+                let [p, q, r] = *piece;
+                todo.push(if runs_forward(*whole) == runs_forward(t) {
+                    *piece
+                } else {
+                    [p, r, q]
+                });
             }
         }
-        let ways = if round_way.is_empty() {
-            normal_way
-        } else {
-            round_way
-        };
         let Some(first) = ways.first().copied() else {
             continue;
         };
@@ -3182,9 +3099,9 @@ fn winding(
     Ok(Some(sum / (4.0 * std::f64::consts::PI)))
 }
 
-/// The side of the plane of facet `t` the point `at` lies on, exactly: `1` where the facet's
-/// corners run round it counter-clockwise seen from `at` (its normal points towards `at`),
-/// `-1` the other way, `0` in the plane. The volume `det(a - at, b - at, c - at)` is
+/// The side of the plane of facet `t` the point `at` lies on, exactly: `1` behind it (its normal,
+/// by the right-hand rule, points away from `at`), `-1` in front of it, `0` in the plane; the
+/// sign of the volume `winding` reads. The volume `det(a - at, b - at, c - at)` is
 /// `det(a, b, c) - det(at, b, c) - det(a, at, c) - det(a, b, at)` (a determinant is linear in
 /// each row, and one with `at` twice is 0), each term an exact expansion of the corners as
 /// given; `0` also where an expansion would overflow.

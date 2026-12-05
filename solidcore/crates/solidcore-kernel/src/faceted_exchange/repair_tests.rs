@@ -107,6 +107,31 @@ fn volume(points: &[V3], triangles: &[Tri]) -> f64 {
         / 6.0
 }
 
+/// The records [`split_at_corners`] makes when it splits `whole` along its side between `a`
+/// and `b` at the corners `on` (in order from `a`): the fan from the third corner, each piece
+/// beside `whole`, running round as it does.
+fn split_records(whole: Tri, a: u32, b: u32, on: &[u32]) -> Vec<(Tri, Tri)> {
+    let Some(i) = (0..3).find(|i| {
+        let (x, y) = (whole[*i], whole[(*i + 1) % 3]);
+        (x, y) == (a, b) || (x, y) == (b, a)
+    }) else {
+        return Vec::new();
+    };
+    let (from, to, apex) = (whole[i], whole[(i + 1) % 3], whole[(i + 2) % 3]);
+    let mut corners: Vec<u32> = on.to_vec();
+    if from != a {
+        corners.reverse();
+    }
+    corners.push(to);
+    let mut out = Vec::new();
+    let mut at = from;
+    for c in corners {
+        out.push((whole, [at, c, apex]));
+        at = c;
+    }
+    out
+}
+
 fn repaired(points: &[V3], triangles: &[Tri]) -> Repaired {
     repair(points, triangles, NEVER).unwrap()
 }
@@ -1158,7 +1183,9 @@ fn a_facet_s_own_corner_never_splits_it() {
     let mut triangles = vec![[0, 1, 2]];
     let mut work = 0;
     assert_eq!(
-        split_at_corners(&points, &mut triangles, &mut work, &|| Ok(())),
+        split_at_corners(&points, &mut triangles, &mut work, &mut Vec::new(), &|| Ok(
+            ()
+        )),
         Ok(0)
     );
     assert_eq!(triangles, vec![[0, 1, 2]]);
@@ -1688,17 +1715,33 @@ fn a_thin_wide_cavity_close_to_its_box_stays_a_cavity() {
 
 #[test]
 fn a_cavity_given_with_doubled_facets_keeps_the_way_most_copies_run() {
-    // #26138's hollow box, each facet of its cavity given three times: twice looking in and once
-    // looking out. The copies looking in are most, so the cavity stays one (936 mm³).
-    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
-    let (inner, inner_triangles) = cuboid([3.0; 3], [7.0; 3]);
-    let base = points.len() as u32;
-    points.extend(inner);
-    for &[a, b, c] in &inner_triangles {
-        let (a, b, c) = (a + base, b + base, c + base);
-        triangles.extend([[a, c, b], [a, b, c], [b, a, c]]);
+    // #26138's hollow box, each facet of its inner box given three times: twice looking in and
+    // once looking out, and then twice looking out and once, last, looking in. The copies most
+    // run decide: a cavity (936 mm³), then a solid inside the box, material over material
+    // (1064 mm³). In the second, the last copy alone, or no vote at all (a tie at depth one,
+    // turned in by parity), would give 936.
+    for (copies, held) in [
+        ([true, false, true], 1000.0 - 64.0),
+        ([false, false, true], 1000.0 + 64.0),
+    ] {
+        let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+        let (inner, inner_triangles) = cuboid([3.0; 3], [7.0; 3]);
+        let base = points.len() as u32;
+        points.extend(inner);
+        for &[a, b, c] in &inner_triangles {
+            let (a, b, c) = (a + base, b + base, c + base);
+            triangles.extend(copies.map(
+                |looking_in| {
+                    if looking_in {
+                        [a, c, b]
+                    } else {
+                        [a, b, c]
+                    }
+                },
+            ));
+        }
+        assert_solid(&repaired(&points, &triangles), held, 1e-9);
     }
-    assert_solid(&repaired(&points, &triangles), 1000.0 - 64.0, 1e-9);
 }
 
 #[test]
@@ -1836,7 +1879,7 @@ fn a_facet_whose_corner_the_passes_renamed_keeps_its_way() {
     let names = HashMap::from([(e, d)]);
     let solid = volume(&points, &tetra);
     let mut tris = mesh.clone();
-    by_nesting(&points, &mut tris, &renamed(&given, &names), NEVER).unwrap();
+    by_nesting(&points, &mut tris, &renamed(&given, &names), &[], NEVER).unwrap();
     assert!(
         (volume(&points, &tris) - (1000.0 + solid)).abs() < 1e-9,
         "{}",
@@ -1844,7 +1887,7 @@ fn a_facet_whose_corner_the_passes_renamed_keeps_its_way() {
     );
     // Not followed, the two facets have no vote and the tetrahedron turns inward.
     let mut tris = mesh;
-    by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(
         (volume(&points, &tris) - (1000.0 - solid)).abs() < 1e-9,
         "{}",
@@ -1952,7 +1995,8 @@ fn a_narrow_facet_split_across_its_edge_keeps_its_way() {
 #[test]
 fn reading_the_shells_bounds_is_charged_and_polled() {
     // Two cubes apart, given looking out: nothing to search for, yet each of the 24 facets is
-    // read three times, for its shell's bounds, for the index of facets and for its vote, and
+    // read four times, for its shell's bounds, for the index of facets, for its vote and to
+    // look itself up, and
     // each read is charged (so polled).
     let (mut points, mut triangles) = cuboid([0.0; 3], [1.0; 3]);
     let (far_points, far_triangles) = cuboid([5.0; 3], [6.0; 3]);
@@ -1961,12 +2005,12 @@ fn reading_the_shells_bounds_is_charged_and_polled() {
     triangles.extend(far_triangles.iter().map(|t| t.map(|c| c + base)));
     let mut tris = triangles.clone();
     assert_eq!(
-        by_nesting(&points, &mut tris, &triangles, NEVER).unwrap(),
-        72
+        by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap(),
+        96
     );
-    // 400 cubes apart, 4,800 facets: 14,400 units, so the cancel is asked at 4,096, 8,192 and
-    // 12,288, the first while the bounds are read (a cancel there stops the pass before any
-    // facet is indexed). Without the bounds charged it would be asked twice.
+    // 400 cubes apart, 4,800 facets: 19,200 units, so the cancel is asked at 4,096, 8,192,
+    // 12,288 and 16,384, the first while the bounds are read (a cancel there stops the pass
+    // before any facet is indexed). Without the bounds charged it would be asked three times.
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
     for i in 0..400u32 {
         let (p, t) = cuboid(
@@ -1984,18 +2028,18 @@ fn reading_the_shells_bounds_is_charged_and_polled() {
     };
     let mut tris = triangles.clone();
     assert_eq!(
-        by_nesting(&points, &mut tris, &triangles, &count).unwrap(),
-        14_400
+        by_nesting(&points, &mut tris, &triangles, &[], &count).unwrap(),
+        19_200
     );
-    assert_eq!(asked.get(), 3);
+    assert_eq!(asked.get(), 4);
 }
 
 #[test]
 fn a_piece_with_two_corners_at_one_place_says_nothing_of_the_way() {
     // CodeRabbit's case: the base A-B-C of a tetrahedron is split on A-B at two corners, M1
-    // and M2, 0.9 µm below and above its midpoint. The piece M1-M2-C has two corners at one
-    // place round the edge, and reads the base's way whichever way it runs; it says nothing,
-    // so its siblings A-M1-C and M2-B-C carry the base's vote. The tetrahedron lies in a
+    // and M2, 0.9 µm below and above its midpoint. The pieces A-M1-C, M1-M2-C and M2-B-C, as
+    // the split recorded them, all run the base's way (M1-M2-C, with two corners at one place
+    // round the edge, could not tell its way by where its corners lie), so the base votes. The tetrahedron lies in a
     // cavity of a box (two deep), its base given against the way it runs and two of its four
     // sides reversed: the base's vote is the one that tells it was given inside out, and it
     // stays so (without that vote, a tie, parity would turn it out).
@@ -2035,6 +2079,7 @@ fn a_piece_with_two_corners_at_one_place_says_nothing_of_the_way() {
         }
     }
     let solid = volume(&points, &closed);
+    let splits = split_records(tetra[0], a, b, &[m1, m2]);
     tetra[0].swap(1, 2);
     for t in tetra.iter_mut().skip(1).step_by(2) {
         t.swap(1, 2);
@@ -2043,7 +2088,7 @@ fn a_piece_with_two_corners_at_one_place_says_nothing_of_the_way() {
     given.extend(&tetra);
     let mut tris = box_tris.clone();
     tris.extend(&closed);
-    by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
     let v = volume(&points, &tris);
     let held = 1000.0 - 512.0 - solid;
     assert!((v - held).abs() < 1e-9, "{v} vs {held}");
@@ -2079,7 +2124,7 @@ fn shells_that_hold_only_a_corner_of_another_are_passed_over() {
         expected.extend(out);
     }
     let mut tris = given.clone();
-    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(tris == expected, "every shell looks out");
     assert!(work < 1_000_000, "{work}");
 }
@@ -2132,7 +2177,7 @@ fn a_nudged_probe_that_leaves_its_shell_is_not_used() {
     given.extend(&second);
     let mut tris = first.clone();
     tris.extend(&second);
-    by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(tris == given, "the first shell was turned out");
 }
 
@@ -2151,7 +2196,7 @@ fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
             .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
     );
     let mut tris = triangles.clone();
-    by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
+    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
     assert!(tris == triangles, "the cavity was turned out");
     // And through the whole repair: 6.4e11 mm³ less the cavity's 2.16e11.
     let r = repaired(&points, &triangles);
@@ -2160,52 +2205,59 @@ fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
 
 #[test]
 fn a_flat_facet_over_a_split_one_does_not_vote_for_it_in_any_order() {
-    // CodeRabbit's case: a flat tetrahedron (apex D 1.5 µm over its base) in a box, its base
-    // A-C-B split at M. The side A-M-D lies within the weld of the base's plane and over it,
-    // and runs against it; the piece A-C-M runs its way. Only the piece votes for the base,
-    // whichever facet is met first: with A-M-D and C-A-D given reversed, the base is one of
-    // three votes out of five, and the tetrahedron stays a solid, in either order.
-    let (mut points, box_tris) = cuboid([0.0; 3], [20.0; 3]);
-    let base = points.len() as u32;
-    let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
-    points.extend([
-        [5.0, 5.0, 5.0],
-        [15.0, 5.0, 5.0],
-        [5.0, 15.0, 5.0],
-        [7.0, 7.0, 5.0015],
-        [10.0, 5.0, 5.0],
-    ]);
-    let mut closed = vec![
-        [a, m, d],
-        [m, b, d],
-        [b, c, d],
-        [c, a, d],
-        [a, c, m],
-        [m, c, b],
-    ];
-    let mut tetra = vec![[a, c, b], [a, m, d], [m, b, d], [b, c, d], [c, a, d]];
-    if volume(&points, &closed) < 0.0 {
-        for t in closed.iter_mut().chain(tetra.iter_mut()) {
+    // CodeRabbit's cases: a flat tetrahedron (apex D 1.5 µm over its base) in a box, its base
+    // A-C-B split at M; D first off the split edge, then right over M. The sides lie within
+    // the weld of the base's plane and over it (with D over M, B-C-D and C-A-D even reach round
+    // its edge), and run against it; the pieces A-C-M and M-C-B, which the split recorded as
+    // the base's, run its way. Only the pieces vote for the base, whichever facet is met
+    // first: with A-M-D and C-A-D given reversed, the base is one of three votes out of five,
+    // and the tetrahedron stays a solid, in either order.
+    for apex in [[7.0, 7.0, 5.0015], [10.0, 5.0, 5.0015]] {
+        let (mut points, box_tris) = cuboid([0.0; 3], [20.0; 3]);
+        let base = points.len() as u32;
+        let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+        points.extend([
+            [5.0, 5.0, 5.0],
+            [15.0, 5.0, 5.0],
+            [5.0, 15.0, 5.0],
+            apex,
+            [10.0, 5.0, 5.0],
+        ]);
+        let mut closed = vec![
+            [a, m, d],
+            [m, b, d],
+            [b, c, d],
+            [c, a, d],
+            [a, c, m],
+            [m, c, b],
+        ];
+        let mut tetra = vec![[a, c, b], [a, m, d], [m, b, d], [b, c, d], [c, a, d]];
+        if volume(&points, &closed) < 0.0 {
+            for t in closed.iter_mut().chain(tetra.iter_mut()) {
+                t.swap(1, 2);
+            }
+        }
+        let solid = volume(&points, &closed);
+        let splits = split_records(tetra[0], a, b, &[m]);
+        for t in tetra.iter_mut().skip(1).step_by(3) {
             t.swap(1, 2);
         }
-    }
-    let solid = volume(&points, &closed);
-    for t in tetra.iter_mut().skip(1).step_by(3) {
-        t.swap(1, 2);
-    }
-    let mut given = box_tris.clone();
-    given.extend(&tetra);
-    for order in [closed.clone(), closed.iter().rev().copied().collect()] {
-        let mut tris = box_tris.clone();
-        tris.extend(&order);
-        // `by_nesting` turns each shell out first, whatever way it is passed in.
-        by_nesting(&points, &mut tris, &given, NEVER).unwrap();
-        let v = volume(&points, &tris);
-        assert!(
-            (v - (8000.0 + solid)).abs() < 1e-9,
-            "{v} vs {}",
-            8000.0 + solid
-        );
+        let mut given = box_tris.clone();
+        given.extend(&tetra);
+        for order in [closed.clone(), closed.iter().rev().copied().collect()] {
+            let mut tris = box_tris.clone();
+            tris.extend(&order);
+            // `by_nesting` turns each shell out first, whatever way it is passed in.
+            by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
+            let v = volume(&points, &tris);
+            let solid_kept = 8000.0 + solid;
+            assert!((v - solid_kept).abs() < 1e-9, "{v} vs {solid_kept}");
+        }
+        // And through the whole repair, which makes the split itself.
+        let mut triangles = box_tris.clone();
+        triangles.extend(&tetra);
+        let r = repaired(&points, &triangles);
+        assert_solid(&r, 8000.0 + solid, 1e-9);
     }
 }
 
@@ -2333,7 +2385,7 @@ fn a_far_part_makes_no_cell_larger() {
         t.swap(1, 2);
     }
     let mut tris = given.clone();
-    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(tris == triangles, "a part of the row was not turned out");
     assert!(work < 10_000_000, "{work}");
     let (box_points, box_triangles) = cuboid([-20.0, -20.0, -20.0], [-10.0, -10.0, -10.0]);
@@ -2353,7 +2405,7 @@ fn a_far_part_makes_no_cell_larger() {
         t.swap(1, 2);
     }
     let mut tris = given.clone();
-    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(
         tris == triangles,
         "a part was not turned out, or the cavity was"
@@ -2410,7 +2462,7 @@ fn shells_given_looking_out_are_not_looked_for() {
     let far = triangles.len() - 4;
     given.extend(triangles.iter().skip(far).map(|t| [t[0], t[2], t[1]]));
     let mut tris = given.clone();
-    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(
         tris == triangles,
         "the far shell was not turned out, or another was turned"
@@ -2460,7 +2512,7 @@ fn large_shells_are_indexed_too() {
     }
     assert_eq!(scratch, points);
     let mut tris = given.clone();
-    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(tris == expected, "every shell looks out");
     assert!(work < 10_000_000, "{work}");
 }
@@ -2526,7 +2578,7 @@ fn long_shells_along_every_axis_are_indexed_too() {
     let (points, given) = build(false);
     let (_, expected) = build(true);
     let mut tris = given.clone();
-    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     assert!(tris == expected, "every shell looks out");
     assert!(work < 20_000_000, "{work}");
 }
@@ -2642,7 +2694,7 @@ fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
         polls.set(polls.get() + 1);
         false
     };
-    let work = by_nesting(&points, &mut tris, &ways, &counting).unwrap();
+    let work = by_nesting(&points, &mut tris, &ways, &[], &counting).unwrap();
     assert!((volume(&points, &tris) - 20_000.0 / 6.0).abs() < 1e-6);
     assert!(work < 2_000_000, "{work}");
     let last = polls.get();
@@ -2653,7 +2705,7 @@ fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
     };
     let mut tris = triangles;
     assert_eq!(
-        by_nesting(&points, &mut tris, &ways, &cancel_at_last),
+        by_nesting(&points, &mut tris, &ways, &[], &cancel_at_last),
         Err(RepairError::Cancelled)
     );
 }
@@ -2708,7 +2760,7 @@ fn thirteen_thousand_held_needles_given_inside_out_are_all_turned_out() {
     // The nesting work, the same pass on the mesh as given: a unit for each candidate weighed
     // and each facet read, far below the limit (600 million).
     let mut tris = triangles.clone();
-    let work = by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
+    let work = by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
     println!("nesting work for 13,000 needles and a box: {work}");
     assert!(work < 1_000_000, "{work}");
 }
@@ -2754,7 +2806,7 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
         "{w:?} {work}"
     );
     let mut tris = triangles;
-    by_nesting(&points, &mut tris, &ways, NEVER).unwrap();
+    by_nesting(&points, &mut tris, &ways, &[], NEVER).unwrap();
     let whole = volume(&points, &tris[..tris.len() - 12]);
     assert!(
         (volume(&points, &tris) - (whole - 8.0)).abs() < 1e-9,
@@ -2879,7 +2931,7 @@ fn one_long_scan_for_corners_on_an_edge_is_held_to_cancel_and_the_limit() {
     let mut work = 0;
     let mut cut = triangles.clone();
     assert_eq!(
-        split_at_corners(&points, &mut cut, &mut work, &stop),
+        split_at_corners(&points, &mut cut, &mut work, &mut Vec::new(), &stop),
         Err(RepairError::Cancelled)
     );
     // Every corner visited is counted, after the halt too: none is, so the scan stopped there.
@@ -2889,7 +2941,7 @@ fn one_long_scan_for_corners_on_an_edge_is_held_to_cancel_and_the_limit() {
     let mut work = MOST_FILL_WORK - 1;
     let mut one = vec![[0, 1, 2]];
     assert_eq!(
-        split_at_corners(&points, &mut one, &mut work, &|| Ok(())),
+        split_at_corners(&points, &mut one, &mut work, &mut Vec::new(), &|| Ok(())),
         Err(RepairError::Limit)
     );
     assert_eq!(work, MOST_FILL_WORK + 1);
@@ -2903,12 +2955,16 @@ fn the_search_for_corners_on_open_edges_is_held_to_the_work_limit() {
     triangles.truncate(10);
     let mut work = MOST_FILL_WORK;
     assert_eq!(
-        split_at_corners(&points, &mut triangles, &mut work, &|| Ok(())),
+        split_at_corners(&points, &mut triangles, &mut work, &mut Vec::new(), &|| Ok(
+            ()
+        )),
         Err(RepairError::Limit)
     );
     let mut work = 0;
     assert_eq!(
-        split_at_corners(&points, &mut triangles, &mut work, &|| Ok(())),
+        split_at_corners(&points, &mut triangles, &mut work, &mut Vec::new(), &|| Ok(
+            ()
+        )),
         Ok(0)
     );
     assert!(work > 0);
