@@ -3935,7 +3935,7 @@ impl<'a> Work<'a> {
                     }
                     if a != z {
                         let seg = segment(a, z)?;
-                        let len = self.segment_length(face, &seg)?;
+                        let len = self.segment_length(face, &seg, a, z)?;
                         *open_length = *open_length + len;
                         closing_seg = Some(seg);
                     }
@@ -3993,21 +3993,44 @@ impl<'a> Work<'a> {
 
     /// A bound on the 3D length of a closing segment on face `face`: along a side of the net
     /// whose control points are nearly one point (a pole), from their spread
-    /// ([`side_length`]); else from the partials over its box.
-    fn segment_length(&self, face: usize, seg: &NurbsCurve) -> Result<Ivl> {
+    /// ([`side_length`]); else from the partials over its box. On a face read by its
+    /// definition the segment `a` to `z` is cut into parts, each from the partials over
+    /// its own box ([`Work::cut_sum`]).
+    fn segment_length(
+        &self,
+        face: usize,
+        seg: &NurbsCurve,
+        a: [f64; 2],
+        z: [f64; 2],
+    ) -> Result<Ivl> {
         let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
+        if self.definition(face).is_some() {
+            let at = |l: f64, c: usize| {
+                Ivl::from(a[c]) + Ivl::from(l) * (Ivl::from(z[c]) - Ivl::from(a[c]))
+            };
+            let over = |l0: f64, l1: f64, c: usize| {
+                let (p, q) = (at(l0, c), at(l1, c));
+                Ivl::new(p.lo.min(q.lo), p.hi.max(q.hi))
+            };
+            return self
+                .cut_sum(0.0, 1.0, true, |l0, l1| {
+                    let (u, v) = (over(l0, l1, 0), over(l0, l1, 1));
+                    Ok(self.partials_over_lk1(face, u, v)?.map(|[_, su, sv]| {
+                        Ivl::from(mag3([su.x, su.y, su.z])) * Ivl::from(width(u))
+                            + Ivl::from(mag3([sv.x, sv.y, sv.z])) * Ivl::from(width(v))
+                    }))
+                })?
+                .ok_or(SolidError::Unsupported {
+                    operation: OP,
+                    reason: "a definition not enclosed along a closing segment",
+                });
+        }
         let (u, v) = piece_hull(seg, seg.p);
-        let (su, sv) = if self.definition(face).is_some() {
-            // (a definition's side is not its net's control points' hull)
-            let [_, su, sv] = self.definition_lk1(face, u, v)?;
-            (su, sv)
-        } else {
-            if let Some(len) = side_length(&fg.cn, u, v) {
-                return Ok(len);
-            }
-            let p = partials_at(&fg.cn, u, v, 1)?;
-            (p.at(1, 0), p.at(0, 1))
-        };
+        if let Some(len) = side_length(&fg.cn, u, v) {
+            return Ok(len);
+        }
+        let p = partials_at(&fg.cn, u, v, 1)?;
+        let (su, sv) = (p.at(1, 0), p.at(0, 1));
         Ok(Ivl::from(mag3([su.x, su.y, su.z])) * Ivl::from(width(u))
             + Ivl::from(mag3([sv.x, sv.y, sv.z])) * Ivl::from(width(v)))
     }
@@ -4626,29 +4649,68 @@ impl<'a> Work<'a> {
         out.map(Some).ok_or_else(bad)
     }
 
+    /// A bound on `int |g(u, s)| ds` over `[s0, s1]` for every `u` in `u` from the partials
+    /// over the box: `None` where they are not enclosed over it.
+    fn g_part(&self, face_idx: usize, u: Ivl, s0: f64, s1: f64) -> Result<Option<Ivl>> {
+        Ok(self
+            .partials_over_lk1(face_idx, u, Ivl::new(s0, s1))?
+            .map(|[s, su, sv]| {
+                let g = self.weight.density_v3(s, su, sv);
+                Ivl::from(g.mag()) * (Ivl::from(s1) - Ivl::from(s0))
+            }))
+    }
+
     /// Cached bound on `int |g(u, s)| ds` from `a` to `b` for every `u` in `u`.
     fn g_integral_cached(&self, face_idx: usize, u: Ivl, a: f64, b: f64) -> Result<f64> {
         let (a, b) = (a.min(b), a.max(b));
+        let narrow = self.definition(face_idx).is_some();
+        self.cut_sum(a, b, narrow, |s0, s1| self.g_part(face_idx, u, s0, s1))?
+            .map(|sum| sum.hi)
+            .ok_or(SolidError::Unsupported {
+                operation: OP,
+                reason: "a surface whose weights are not proved positive along a trim",
+            })
+    }
+
+    /// The sum of `part` over `[a, b]` cut into parts: a part is cut where `part` is `None`
+    /// (not enclosed over it) and, where `narrow`, while its halves' sum is below three
+    /// quarters of its own (each cut's sum bounds the whole as well: a definition's
+    /// partials over a long box widen far past their values, its arc's weights over all of
+    /// its t); `None` where a part is not enclosed after 16 cuts.
+    fn cut_sum(
+        &self,
+        a: f64,
+        b: f64,
+        narrow: bool,
+        part: impl Fn(f64, f64) -> Result<Option<Ivl>>,
+    ) -> Result<Option<Ivl>> {
         let mut sum = Ivl::from(0.0);
         let mut stack = vec![(a, b, 0u32)];
         while let Some((s0, s1, depth)) = stack.pop() {
             self.k.check_cancelled(OP)?;
-            if let Some([s, su, sv]) = self.partials_over_lk1(face_idx, u, Ivl::new(s0, s1))? {
-                let g = self.weight.density_v3(s, su, sv);
-                sum = sum + Ivl::from(g.mag()) * (Ivl::from(s1) - Ivl::from(s0));
-                continue;
-            }
             let m = 0.5 * (s0 + s1);
-            if depth >= 16 || !(s0 < m && m < s1) {
-                return Err(SolidError::Unsupported {
-                    operation: OP,
-                    reason: "a surface whose weights are not proved positive along a trim",
-                });
+            let can_cut = depth < 16 && s0 < m && m < s1;
+            match part(s0, s1)? {
+                Some(whole) => {
+                    if narrow && can_cut {
+                        if let (Some(x), Some(y)) = (part(s0, m)?, part(m, s1)?) {
+                            if (x + y).hi < 0.75 * whole.hi {
+                                stack.push((m, s1, depth + 1));
+                                stack.push((s0, m, depth + 1));
+                                continue;
+                            }
+                        }
+                    }
+                    sum = sum + whole;
+                }
+                None if can_cut => {
+                    stack.push((m, s1, depth + 1));
+                    stack.push((s0, m, depth + 1));
+                }
+                None => return Ok(None),
             }
-            stack.push((m, s1, depth + 1));
-            stack.push((s0, m, depth + 1));
         }
-        Ok(sum.hi)
+        Ok(Some(sum))
     }
 
     /// Evaluates surface partials on face `face_idx`, span `(ku, kv)` over `(u_box, v_box)`
