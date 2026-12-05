@@ -350,6 +350,7 @@ fn render_scanlines(
 // reservation into the registered execution stage. Raw-only callers prepare
 // and consume them in the same scope as before.
 struct FilmTraceInputs {
+    origin: Vec3,
     studio: Studio,
     sun: V3,
     rgb: V3,
@@ -373,6 +374,7 @@ fn prepare_trace_inputs(
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
     optics: &TiledOptics,
+    opaque_packing_loss: &mut bool,
 ) -> Result<FilmTraceInputs> {
     let limits = executor.admit_at_with_geometry(scene, tile_request, options, origin, geometry_budget)?;
     if raw_only {
@@ -404,6 +406,7 @@ fn prepare_trace_inputs(
         cancel,
         executor.workload.recover_opaque_triangle(),
         layered_metallic,
+        opaque_packing_loss,
     )?;
     if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
         let certified = curved_contact.map(|contact| contact.certify(scene, &geometry, &mut glass, origin, cancel)).transpose()?;
@@ -431,6 +434,7 @@ fn prepare_trace_inputs(
         .transpose()?;
     cancel.check()?;
     Ok(FilmTraceInputs {
+        origin,
         studio,
         sun,
         rgb,
@@ -457,9 +461,9 @@ fn prepare_run(
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let inputs = prepare_trace_inputs(
         executor, scene, request, tile_request, options, plan, raw_only, cancel,
-        origin, geometry_budget, layered_metallic, &TiledOptics::Existing,
+        origin, geometry_budget, layered_metallic, &TiledOptics::Existing, &mut false,
     )?;
-    run_from_inputs(executor, scene.meshes.len(), request, options, plan, cancel, origin, inputs, None)
+    run_from_inputs(executor, scene.meshes.len(), request, options, plan, cancel, inputs, None)
 }
 
 fn run_from_inputs(
@@ -469,12 +473,11 @@ fn run_from_inputs(
     options: JobOptions,
     plan: FilmPlan,
     cancel: &CancelToken,
-    origin: Vec3,
     inputs: FilmTraceInputs,
     capture: Option<(TileCaptureAudit, ExecutionIdentity)>,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
-    let FilmTraceInputs { studio, sun, rgb, glass, geometry, lights, camera, environment } = inputs;
+    let FilmTraceInputs { origin, studio, sun, rgb, glass, geometry, lights, camera, environment } = inputs;
     let textures = request
         .textures
         .as_deref()
@@ -635,6 +638,32 @@ impl TiledExecutor {
         self.origin.unwrap_or(request.camera.target)
     }
 
+    fn prepare_in_certified_frame(
+        &self, scene: &ProductScene, request: &ImageRequest, tile: &ImageRequest,
+        options: JobOptions, plan: FilmPlan, cancel: &CancelToken,
+    ) -> Result<FilmTraceInputs> {
+        let preferred = self.trace_origin(request);
+        let attempt = |origin, loss: &mut bool| {
+            prepare_trace_inputs(
+                &self.base, scene, request, tile, options, plan, false, cancel,
+                origin, self.geometry_budget, self.layered_metallic, &self.optics, loss,
+            )
+        };
+        let mut loss = false;
+        match attempt(preferred, &mut loss) {
+            Err(_) if loss && preferred != Vec3::ZERO && self.origin.is_none()
+                && matches!(self.optics, TiledOptics::Existing) => {
+                // Both attempts run the full validator and are sequential:
+                // the rejected packing never overlaps the replacement lease.
+                // All world inputs, including camera, textures and lighting,
+                // bind to the one selected frame. Fixed-origin captures never retry.
+                cancel.check()?;
+                attempt(Vec3::ZERO, &mut false)
+            }
+            result => result,
+        }
+    }
+
     fn layout(
         &self,
         request: &ImageRequest,
@@ -761,20 +790,7 @@ impl ImageExecutor for TiledExecutor {
         self.admit(scene, request, options)?;
         // Exercise the same CPU preparation with the reserved work lease.
         // GPU texture resources and pipeline setup remain execution-only.
-        let inputs = prepare_trace_inputs(
-            &self.base,
-            scene,
-            request,
-            &tile,
-            options,
-            plan,
-            false,
-            cancel,
-            self.trace_origin(request),
-            self.geometry_budget,
-            self.layered_metallic,
-            &self.optics,
-        )?;
+        let inputs = self.prepare_in_certified_frame(scene, request, &tile, options, plan, cancel)?;
         cancel.check()?;
         Ok(Some(Box::new(inputs)))
     }
@@ -825,20 +841,17 @@ impl TiledExecutor {
             .map_err(|_| invalid("Penumbra received incompatible prepared input"))).transpose()?;
         let (plan, tile, local_options) = self.layout(&request, options)?;
         self.admit(&scene, &request, options)?;
-        let origin = self.trace_origin(&request);
         let inputs = match prepared {
             Some(inputs) => inputs,
-            None => prepare_trace_inputs(
-                &self.base, &scene, &request, &tile, local_options, plan, false, &cancel,
-                origin, self.geometry_budget, self.layered_metallic, &self.optics,
-            )?,
+            None => self.prepare_in_certified_frame(&scene, &request, &tile, local_options, plan, &cancel)?,
         };
+        let origin = inputs.origin;
         let mesh_count = scene.meshes.len();
         // Lowering owns all transport inputs. Atlas packing uses only body
         // count, so source-only metadata/mesh ownership can retire now.
         drop(scene);
         let (run, studio, sun, rgb, glass) = run_from_inputs(
-            &self.base, mesh_count, &request, local_options, plan, &cancel, origin, inputs, self.capture_audit.clone().zip(identity),
+            &self.base, mesh_count, &request, local_options, plan, &cancel, inputs, self.capture_audit.clone().zip(identity),
         )?;
         let display = Presentation {
             exposure_ev: options.exposure_ev,

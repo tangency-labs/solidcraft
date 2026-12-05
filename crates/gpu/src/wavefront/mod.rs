@@ -1165,9 +1165,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
 /// f32 area against the f64 capture before using it. Never fabricate the
 /// triangle or recover a collapsed pair of stored vertices.
 fn stable_narrow_triangle<T: Copy>(p: [V3;3], capture: [Vec3;3], indices: [T;3]) -> Option<([V3;3], [T;3], V3)> {
-    let cross64=(capture[1]-capture[0]).cross(capture[2]-capture[0]);
-    let area_sq=cross64.dot(cross64);
-    if !area_sq.is_finite() || area_sq <= 1e-20 { return None; }
+    let (cross64, area_sq) = opaque_source_area(capture)?;
     let rotate = [(1,2,0), (2,0,1)];
     let mut best = None;
     let mut max_error_sq = area_sq / 64.0; // 12.5% relative vector error, not a feature-size claim.
@@ -1185,6 +1183,12 @@ fn stable_narrow_triangle<T: Copy>(p: [V3;3], capture: [Vec3;3], indices: [T;3])
     best
 }
 
+fn opaque_source_area(p: [Vec3; 3]) -> Option<(Vec3, f64)> {
+    let cross = (p[1] - p[0]).cross(p[2] - p[0]);
+    let area_sq = cross.dot(cross);
+    (area_sq.is_finite() && area_sq > 1e-20).then_some((cross, area_sq))
+}
+
 fn lower_scene(scene: &ProductScene, origin: Vec3, n: usize, compensation: bool, optical: &mut [OpticalVolume], cancel: &CancelToken) -> Result<Vec<Triangle>> {
     lower_scene_profile(scene, origin, n, compensation, optical, cancel, false)
 }
@@ -1193,7 +1197,7 @@ fn lower_scene_profile(
     scene: &ProductScene, origin: Vec3, n: usize, compensation: bool, optical: &mut [OpticalVolume],
     cancel: &CancelToken, extended_opaque_narrow_triangles: bool,
 ) -> Result<Vec<Triangle>> {
-    lower_scene_profile_finish(scene, origin, n, compensation, optical, cancel, extended_opaque_narrow_triangles, false)
+    lower_scene_profile_finish(scene, origin, n, compensation, optical, cancel, extended_opaque_narrow_triangles, false, &mut false)
 }
 
 fn lower_scene_profile_finish(
@@ -1205,6 +1209,7 @@ fn lower_scene_profile_finish(
     cancel: &CancelToken,
     extended_opaque_narrow_triangles: bool,
     layered_metallic: bool,
+    opaque_packing_loss: &mut bool,
 ) -> Result<Vec<Triangle>> {
     let mut triangles = Vec::new();
     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
@@ -1250,6 +1255,17 @@ fn lower_scene_profile_finish(
                     stable_narrow_triangle(p,captured,corner_indices)
                 } else { None };
                 let Some((q,ids,normal))=restored else {
+                    // A retry can only change the numerical frame of an
+                    // opaque facet that has area in the retained capture.
+                    // It cannot make a degenerate source or glass valid.
+                    if extended_opaque_narrow_triangles && glass_here.is_none()
+                        && opaque_source_area(captured).is_some()
+                    {
+                        *opaque_packing_loss = true;
+                        return Err(scene_error(format!(
+                            "Penumbra cannot preserve opaque triangle area in this GPU frame: {} triangle {i}",
+                            body.name)));
+                    }
                     return Err(scene_error(format!("degenerate triangle in experimental Render v2 capture: {} triangle {i}",body.name)));
                 };
                 (p,corner_indices,n)=(q,ids,normal);
@@ -2201,6 +2217,34 @@ mod tests {
         };
         ProductScene { meshes: vec![part], bounds: Aabb3::EMPTY }
     }
+    #[test]
+    fn only_source_valid_opaque_packing_loss_can_retry() -> Result<()> {
+        let mut scene = single([10, 20, 30], Vec3::ZERO);
+        let mesh = Arc::make_mut(&mut scene.meshes[0].mesh);
+        mesh.positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.000001, 0.0),
+        ];
+        let origin = Vec3::new(0.0, 400.0, 0.0);
+        let cancel = CancelToken::default();
+        let lower = |scene: &ProductScene, origin, packing_loss: &mut bool| {
+            lower_scene_profile_finish(scene, origin, 1, false, &mut [], &cancel, true, false, packing_loss)
+        };
+        let mut loss = false;
+        assert!(lower(&scene, origin, &mut loss).is_err());
+        assert!(loss);
+        loss = false;
+        let result = lower(&scene, Vec3::ZERO, &mut loss)?;
+        assert!(!loss);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].vertices[2], [0.0, 0.000001, 0.0]);
+        Arc::make_mut(&mut scene.meshes[0].mesh).positions[2] = Vec3::new(0.5, 0.0, 0.0);
+        assert!(lower(&scene, Vec3::ZERO, &mut loss).is_err());
+        assert!(!loss);
+        Ok(())
+    }
+
     #[test]
     fn captured_face_overrides_keep_identity_and_rebase_from_world_once() -> Result<()> {
         let origin = Vec3::new(1.0e8, -1.0e8, 1.0e6);
