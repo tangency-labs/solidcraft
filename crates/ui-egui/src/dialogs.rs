@@ -977,9 +977,11 @@ pub struct Dialog {
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
-    /// Plane Along Path: where its handle was drawn last, so a press there drags the handle
-    /// rather than navigating or picking (#26900). UI state only, never saved or sent.
-    pub(crate) path_plane_grip: Option<egui::Pos2>,
+    /// Plane Along Path: the handle's grip as this frame draws it, so a press there drags the
+    /// handle rather than navigating or picking, and where its position box last stood
+    /// (#26900). UI state only, never saved or sent.
+    pub(crate) path_plane_grip: Option<egui::Rect>,
+    pub(crate) path_plane_box: Option<egui::Pos2>,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1362,6 +1364,7 @@ impl Dialog {
             drag_undo: Default::default(),
             loft_shape: Default::default(),
             path_plane_grip: None,
+            path_plane_box: None,
             opened: next_opened(),
         }
     }

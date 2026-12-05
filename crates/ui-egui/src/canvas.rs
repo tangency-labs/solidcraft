@@ -512,7 +512,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
-        || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|g| egui::Rect::from_center_size(g, vec2(20.0, 20.0)).contains(p))
+        || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -533,6 +533,10 @@ fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
     let _tool_window = ToolWindow::enter(app);
     crate::extrude_face_snap::set(None);
+    // Plane Along Path's handle owns the pointer only where this frame draws it.
+    if let Some(d) = app.dialog.as_mut() {
+        d.path_plane_grip = None;
+    }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
     if app.applying.is_some() {
         return;
@@ -3686,11 +3690,11 @@ fn path_position_near(screen: &[(f64, Pos2)], pointer: Pos2) -> Option<f64> {
         let [(a, pa), (b, pb)] = w else { continue };
         // The screen helpers the other handles find the pointer on a segment with.
         let gap = to_segment(pointer, *pa, *pb);
-        if best.is_none_or(|(old, _)| gap < old) {
+        if gap.is_finite() && best.is_none_or(|(old, _)| gap < old) {
             best = Some((gap, a + (b - a) * f64::from(crate::view_pick::seg_param(pointer, *pa, *pb))));
         }
     }
-    best.map(|(_, t)| t)
+    best.map(|(_, t)| t).filter(|t| t.is_finite())
 }
 
 /// Plane Along Path: the handle that slides the plane along its path (#26900). The path is drawn
@@ -3714,12 +3718,8 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             painter
                 .add(egui::Shape::line(screen.iter().map(|(_, q)| *q).collect(), Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
             crate::scenario::publish_handle("path_plane", at);
-            let response = crate::motion::handle(
-                ui,
-                egui::Rect::from_center_size(at, vec2(20.0, 20.0)),
-                egui::Id::unique("sc_path_plane_handle"),
-                egui::Sense::DRAG,
-            );
+            let grip = egui::Rect::from_center_size(at, vec2(20.0, 20.0));
+            let response = crate::motion::handle(ui, grip, egui::Id::unique("sc_path_plane_handle"), egui::Sense::DRAG);
             let hot = response.hovered() || response.dragged();
             let color = if hot { tokens.accent } else { tokens.manipulator };
             painter.circle(at, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
@@ -3739,19 +3739,23 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
                 let digits: usize = if crate::tool_modifiers::manipulator_free() { 5 } else { 2 };
                 *t = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();
             }
-            handle = Some(at);
+            handle = Some((at, grip));
         }
     }
     // A box over a handle takes the press meant for the handle (#6608): the box moves aside.
     let mut place = box_place(app, proj);
-    if let Some(end) = handle {
+    if let Some((end, _)) = handle {
         place.handles = Some(egui::Rect::from_center_size(end, vec2(28.0, 28.0)));
     }
     let dragging = *t != before;
-    if let Some(box_at) = handle.or(bs) {
+    // While the typed position has no handle (half typed, or past an end), the box stays where
+    // the handle last was, so it keeps the keyboard.
+    let box_at = handle.map(|(at, _)| at).or(d.path_plane_box).or(bs);
+    if let Some(box_at) = box_at {
         value_box(ui, "Position (0 to 1)", t, box_at + vec2(16.0, -30.0), focus || dragging, place);
     }
-    d.path_plane_grip = handle;
+    d.path_plane_grip = handle.map(|(_, grip)| grip);
+    d.path_plane_box = box_at;
 }
 
 fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {
