@@ -1,11 +1,11 @@
 //! Persistent path references for a parametric pipe; the sculpted cage remains editable.
-use super::{NamedEdge, SupportRef};
+use super::{NamedEdge, SupportRef, pipe_network::Network};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::subdivision::{
     Cage,
-    pipe_network::{BuiltPipe, Network, PathEdge, PipeSettings},
+    pipe_network::{BuiltPipe, PathEdge, PipeSettings},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
