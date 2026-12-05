@@ -4,8 +4,11 @@
 //! standing on a plate against their volumes (the tube's tack meeting it along its length), the
 //! parts unchanged; picked points moved onto the joint or refused; free-form and broken paths
 //! refused; tacks on a joint found between two parts (as on its drawn path, and following the
-//! parts turned, moved and read back; a joint naming a third part refused); and the tack's weld
-//! symbol.
+//! parts turned, moved and read back; a joint naming a third part refused); tacks bridging a gap
+//! with a notice (found or drawn, a butt's gap evenly, following the parts moved), the gap the
+//! parts' distance wherever the path is drawn, a tack held at its place where the gap widens along
+//! the joint, a gap wider than the tack and a path inside a part
+//! refused, a stem sunk into its plate tacked in the corner it shows; and the tack's weld symbol.
 
 use std::f64::consts::PI;
 
@@ -281,12 +284,143 @@ fn a_found_joint_naming_a_third_part_is_refused() {
     assert!(matches!(TackJoint::found([&plate, &stem], &joint), Err(TackRefusal::Invalid(_))));
 }
 
+/// A plate 200 long and a stem 8 thick standing `lift` above it (below it: sunk into it).
+fn lifted(lift: f64) -> (Body, Body) {
+    (bx([-100.0, -30.0, -8.0], [100.0, 30.0, 0.0]), bx([-100.0, -4.0, lift], [100.0, 4.0, 40.0 + lift]))
+}
+
 #[test]
-fn a_found_joint_with_a_gap_is_refused_naming_it() {
-    // the stem lifted 1 off the plate: the joint is found within reach, its run off the plate
+fn tacks_bridge_a_gap_with_a_notice_whether_the_joint_is_found_or_drawn() {
+    // the stem lifted 1 off the plate: the joint is found within reach, its run on the stem's edge
+    let (plate, stem) = lifted(1.0);
+    let faces = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
+    let placement = TackPlacement::Count { count: 3, length: L };
+    let found = tack_weld(&TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, 1.0])).unwrap(), &placement).unwrap();
+    assert_eq!(found.bodies.len(), 3);
+    assert_eq!(found.notices.len(), 3, "{:?}", found.notices);
+    for (i, n) in found.notices.iter().enumerate() {
+        assert!(matches!(*n, TackNotice::Gap { tack, gap } if tack == i && (gap - 1.0).abs() < 1e-6), "{n:?}");
+    }
+    for b in &found.bodies {
+        // from the plate's face up the stem's side, through the gap's mouth, not under the stem
+        let bb = b.exact_bounds().unwrap();
+        assert!(bb.min.z.abs() < 1e-6 && bb.max.z > 2.0 && bb.max.y <= -4.0 + 1e-6, "{bb:?}");
+        assert_eq!(b.lumps().unwrap().len(), 1);
+    }
+    let mouth = found.bodies[1].classify_point(Vec3::new(0.0, -4.5, 0.5)).unwrap();
+    assert_eq!(mouth, solidcraft_kernel::PointClass::Inside, "the gap's mouth");
+    // the same tacks on a path drawn along the stem's edge or along the plate
+    for z in [1.0, 0.0] {
+        let drawn = TackJoint { path: vec![line([-100.0, -4.0, z], [100.0, -4.0, z])], faces };
+        let got = tack_weld(&drawn, &placement).unwrap();
+        for (a, b) in found.bodies.iter().zip(&got.bodies) {
+            near(vol(b), vol(a), "a drawn path's tack");
+        }
+    }
+}
+
+#[test]
+fn a_tack_bridges_a_butt_joint_s_gap_evenly() {
+    let (a, b) = (bx([-50.0, -30.0, -8.0], [-0.5, 30.0, 0.0]), bx([0.5, -30.0, -8.0], [50.0, 30.0, 0.0]));
+    let tacks = tack_weld(&TackJoint::found([&a, &b], &found_at([&a, &b], [-0.5, 0.0, 0.0])).unwrap(), &TackPlacement::Count { count: 1, length: L })
+        .unwrap();
+    assert!(matches!(tacks.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 1.0).abs() < 1e-6), "{:?}", tacks.notices);
+    let bb = tacks.bodies[0].exact_bounds().unwrap();
+    assert!((bb.min.x + bb.max.x).abs() < 1e-6, "not even across the gap: {bb:?}");
+}
+
+#[test]
+fn a_gap_wider_than_the_tack_or_a_part_reaching_into_the_other_is_refused() {
+    // 10 apart: wider than a 20 long tack's radius 20 / 2.25
+    let (plate, stem) = lifted(10.0);
+    let joint = TackJoint {
+        path: vec![line([-100.0, -4.0, 10.0], [100.0, -4.0, 10.0])],
+        faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 30.0]))],
+    };
+    let got = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L });
+    let r = L / LENGTH_OVER_RADIUS;
+    assert!(matches!(got, Err(TackRefusal::Gap { tack: 0, gap, bridges }) if (gap - 10.0).abs() < 1e-6 && (bridges - r).abs() < 1e-12), "{got:?}");
+    // the stem sunk 1 into the plate, its run on the stem's edge inside the plate
+    let (plate, stem) = lifted(-1.0);
+    let joint = TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, -1.0])).unwrap();
+    let got = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L });
+    assert!(matches!(got, Err(TackRefusal::Gap { tack: 0, gap, .. }) if (gap + 1.0).abs() < 1e-6), "{got:?}");
+}
+
+/// T216: tacks across the gap of a stem lifted 1 off its plate follow both parts turned 37° about
+/// (1, 2, 3), moved by (10, -20, 5) and read back from their records.
+#[test]
+fn tacks_across_a_gap_follow_the_parts_turned_and_read_back() {
+    let (plate, stem) = lifted(1.0);
+    let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
+    let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
+    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
+    let placement = TackPlacement::Count { count: 2, length: L };
+    let tacks = |p: &Body, s: &Body, mid: [f64; 3]| tack_weld(&TackJoint::found([p, s], &found_at([p, s], mid)).unwrap(), &placement).unwrap();
+    let here = tacks(&plate, &stem, [0.0, -4.0, 1.0]);
+    let (p2, s2) = (moved(&plate), moved(&stem));
+    let there = tacks(&p2, &s2, solidcraft_kernel::affine::apply_point(&m, [0.0, -4.0, 1.0]));
+    assert_eq!(there.notices.len(), 2, "{:?}", there.notices);
+    for (h, t) in here.notices.iter().zip(&there.notices) {
+        let (TackNotice::Gap { tack: i, gap: g }, TackNotice::Gap { tack: j, gap: k }) = (*h, *t) else { panic!("{h:?} {t:?}") };
+        assert!(i == j && (g - k).abs() < 1e-6, "{h:?} against {t:?}");
+    }
+    assert_eq!(there.bodies.len(), 2);
+    for (h, t) in here.bodies.iter().zip(&there.bodies) {
+        near(vol(t), vol(h), "a moved tack");
+        let (a, b) = (moved(h).exact_bounds().unwrap(), t.exact_bounds().unwrap());
+        for (p, q) in [(a.min, b.min), (a.max, b.max)] {
+            assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{a:?} against {b:?}");
+        }
+    }
+}
+
+#[test]
+fn the_gap_is_the_parts_distance_wherever_the_path_is_drawn() {
+    // the stem 7 above the plate (a 20 long tack's radius is 8.89), the path drawn off the corner:
+    // 6 out from the stem, halfway up the gap; from there the faces lie 3.5 and 6.9 away
+    let (plate, stem) = lifted(7.0);
+    let faces = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
+    let placement = TackPlacement::Count { count: 1, length: L };
+    let off = tack_weld(&TackJoint { path: vec![line([-100.0, -10.0, 3.5], [100.0, -10.0, 3.5])], faces }, &placement).unwrap();
+    assert!(matches!(off.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 7.0).abs() < 1e-6), "{:?}", off.notices);
+    let at_corner = tack_weld(&TackJoint { path: vec![line([-100.0, -4.0, 0.0], [100.0, -4.0, 0.0])], faces }, &placement).unwrap();
+    near(vol(&off.bodies[0]), vol(&at_corner.bodies[0]), "the tack drawn off the corner");
+}
+
+/// 4 / √17 and 1 / √17: the cosine and sine of the stem's slope, rising 1 in 4 along x.
+const SLOPE: [f64; 2] = [0.970_142_500_145_332, 0.242_535_625_036_333];
+
+#[test]
+fn a_tack_stays_at_its_place_where_the_gap_widens_along_the_joint() {
+    // a stem whose lower edge rises 1 in 4 along x (z = 8 + x / 4), its -y side at y = -4, over a
+    // plate; the path on that edge, one tack in its middle at (0, -4, 8). In the section there the
+    // plate lies at (2, -4, 0), 2√17 away: the gap, under the tack's radius 8.89. Nearest points
+    // free to move along the joint would draw the tack 13 down the slope, off its place.
+    let [c, s] = SLOPE;
+    let turned = [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0], [0.0, 0.0, 8.0, 1.0]];
+    let stem = solidcraft_kernel::transform_matrix(&bx([-24.0, -4.0, 0.0], [24.0, 4.0, 40.0]), turned).unwrap();
     let plate = bx([-100.0, -30.0, -8.0], [100.0, 30.0, 0.0]);
-    let stem = bx([-100.0, -4.0, 1.0], [100.0, 4.0, 41.0]);
-    let joint = found_at([&plate, &stem], [0.0, -4.0, 1.0]);
-    let got = TackJoint::found([&plate, &stem], &joint);
-    assert!(matches!(got, Err(TackRefusal::Gap { gap }) if (gap - 1.0).abs() < 1e-9), "{:?}", got.map(|j| j.path));
+    let joint = TackJoint {
+        path: vec![line([-20.0, -4.0, 3.0], [20.0, -4.0, 13.0])],
+        faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))],
+    };
+    let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
+    assert!(matches!(tacks.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 8.246_211_251_235_321).abs() < 1e-6), "{:?}", tacks.notices);
+    assert_eq!(tacks.bodies[0].lumps().unwrap().len(), 1);
+    // under the tack's middle, between the plate and the stem's side
+    let under = tacks.bodies[0].classify_point(Vec3::new(1.0, -4.5, 0.5)).unwrap();
+    assert_eq!(under, solidcraft_kernel::PointClass::Inside, "the tack's place");
+}
+
+#[test]
+fn a_stem_sunk_into_its_plate_takes_the_tack_in_the_corner_it_shows() {
+    let (plate, stem) = lifted(-1.0);
+    let joint = TackJoint {
+        path: vec![line([-100.0, -4.0, 0.0], [100.0, -4.0, 0.0])],
+        faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))],
+    };
+    let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
+    assert!(tacks.notices.is_empty(), "{:?}", tacks.notices);
+    near(vol(&tacks.bodies[0]), quarter(L), "the tack in the corner the parts show");
 }

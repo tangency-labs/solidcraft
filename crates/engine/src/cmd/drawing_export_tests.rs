@@ -2326,6 +2326,45 @@ fn verify_export(s: &mut Session, path: &str) -> Value {
     reply
 }
 
+/// A sheet drawn up to the paper scene's record limit (a big part's, with every dimension and note
+/// that fits) still exports as a PDF. The provenance line, one more run of text, no longer fits
+/// beside it, so the file is written without the line and says so; it was refused as a scene of
+/// more than 100,000 records.
+#[test]
+fn a_pdf_of_a_sheet_drawn_to_the_record_limit_is_written_unstamped_not_refused() {
+    use solidcraft_geom::paper::{Group, MAX_RECORDS, Scene};
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let folder = Folder::new("drawing-export-full-sheet");
+    run(&mut s, "file.save_as", json!({"path": folder.path("Plate.sc")}));
+    let records = |s: &Session| {
+        let scene = sheet_scene(s, sheet);
+        let held: usize = scene.groups.iter().map(Group::records).sum();
+        held + Scene::new(scene.size_mm, Vec::new()).font_records_beyond(&scene.fonts)
+    };
+    // Notes of the words "abcd", each as long as the room left allows, until little is left.
+    for _ in 0..200 {
+        let room = MAX_RECORDS - records(&s);
+        if room <= 30 {
+            break;
+        }
+        let words = (room / 12).clamp(1, 600);
+        let content = "abcd ".repeat(words);
+        run(&mut s, "drawing.note.add", json!({"anchor": {"view": ids::encode(front)}, "at": [0, -20], "content": content}));
+        assert!(records(&s) <= MAX_RECORDS);
+    }
+    let left = MAX_RECORDS - records(&s);
+    assert!(left <= 30, "the sheet is filled to {left} records short of the limit");
+
+    let pdf = folder.path("Full.pdf");
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": pdf}));
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"), "{reply}");
+    assert!(reply.get("stamp").is_none(), "{reply}");
+    let note = reply["stamp_note"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(note.starts_with("not stamped: ") && note.contains("100000"), "{note}");
+    // The same sheet as an SVG, which is stamped only when asked, is written whole.
+    assert!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}))["svg"].is_string());
+}
+
 /// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,
 /// an SVG or PNG when asked, never a DXF. The stamp names the saved design's content, the drawing's
 /// revision and no signer (the design is unsigned); the PDF carries it as XMP and Info entries on a
