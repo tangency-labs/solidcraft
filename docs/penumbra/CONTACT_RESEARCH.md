@@ -62,3 +62,127 @@ perceptual score supplements physics and cannot prove an unseen truth.
 Record affected regions and the approximation in render details/provenance;
 no extra prompt or pop-up. Do not silently drop bodies, close gaps with a
 global epsilon, or change the saved model.
+
+## Follow-up: useful guarantees and their failure modes
+
+### The current GPU low word is not a certificate
+
+[WGSL's floating-point rules](https://www.w3.org/TR/WGSL/#floating-point-evaluation)
+permit a multiply followed by an add in place of a fused operation.
+[Ogita, Rump and Oishi](https://doi.org/10.1137/030601818) use a
+correctly single-rounded fused operation in the error-free
+`TwoProductFMA` identity. The two contracts differ. The live
+`shell_dp_mul` uses `fma(a.x,b.x,-p)` with `p=a.x*b.x`, so a
+proof based on the stronger FMA semantics cannot be applied to all
+Penumbra WGSL code. The adapter may also transform the surrounding
+operations; a result alone does not identify which compiler rewrite
+occurred.
+
+To test this, [the microprobe](../../tools/penumbra/boundary-reference/probe_wgsl_contact_arithmetic.rs)
+compiles the actual compensated-product source from the shader, feeds
+runtime binary32 operands, and independently evaluates the product in
+binary64 (at most 48 significand bits for these inputs). For
+`a=b=1+2^-23`, the ideal low word is `2^-46` (`0x28800000`).
+Both Vulkan adapters returned a zero low word.
+
+| Native adapter | Exact high+low pairs | Rounded high with lost low word | Exact integer mantissa products |
+| --- | ---: | ---: | ---: |
+| Andrómeda RX 9070 XT, RADV | 0 / 1,024 | 1,024 / 1,024 | 1,024 / 1,024 |
+| llvmpipe | 0 / 1,024 | 1,024 / 1,024 | 1,024 / 1,024 |
+
+The integer control splits each 24-bit significand into two 12-bit
+limbs and accumulates the whole unsigned 48-bit product. No arithmetic
+lane overflows on this domain. This is a feasibility check, **not** a
+replacement for signed, scaled accumulation, a determinant bound or
+full ray certification. These observations neither identify the root
+cause of every Opus refusal nor prove that either backend loses every
+other compensated operation. The renderer is unchanged.
+
+**Engineering decision:** do not call the float-pair route an exact
+oracle. First use a proven conservative filter and a bounded CPU exact
+replay for ambiguous ordering; separately prototype explicit integer
+limbs for the specific predicates that actually dominate retry cost.
+A capability probe is useful as regression evidence, not as the sole
+proof that a backend will preserve every fused operation in the renderer.
+
+### Traverse conservatively before certifying primitive hits
+
+[Ize's corrected robust traversal paper](https://jcgt.org/published/0002/02/02/)
+and his [FMA correction](https://www.sci.utah.edu/~thiago/papers/robustBVH-correction-draft.pdf)
+show why a bound applies to the actual evaluated formula, not a
+rearrangement with separately rounded operands. [Multi-hit BVH
+traversal](https://jcgt.org/published/0004/04/04/) supplies candidate
+enumeration, not an optical tie rule. Penumbra's current shell AABB
+padding in `box_hit` is useful engineering but is not a proved
+certificate for the combined rounded BVH, placement and ray model.
+
+Prototype a conservative earliest-event queue with intervals covering
+both arithmetic and source placement error. Discard a competitor only
+when its lower endpoint is strictly later than the upper endpoint of the
+best certified event. Touching/overlapping ranges trigger refinement,
+not “same hit.” A search that stops on queue/budget exhaustion supplies
+an unresolved result, not a proof of clear visibility. Track the consumed
+facet/side rather than deleting all hits near zero. Rebase or transform
+into component-local coordinates *before* rounding to binary32; later
+rebasing cannot restore a vanished gap.
+
+### The CAD source and the math both have limits
+
+An exact predicate on packed triangles certifies those triangles. It
+does not certify their relation in the authored continuous shapes.
+[OCCT's STEP guide](https://github.com/Open-Cascade-SAS/OCCT/blob/master/dox/user_guides/step/step.md)
+distinguishes import precision and tolerance. Do not equate that
+tolerance, tessellation deviation, numerical error and a physical
+air gap. Carry each as a separate field. If the uncertainty interval
+of the signed separation spans zero, ask a stronger source, not a
+larger global weld radius. A B-rep's authoritatively shared edge
+also does not establish that two separate parts have been glued.
+
+[Spainhour and Weiss's curved winding queries](https://arxiv.org/abs/2504.11435)
+are a candidate reference for trimmed NURBS containment when triangles
+cannot distinguish the relation. Their treatment of open boundaries
+illustrates why a plausible inside/outside result from an imperfect
+surface is not optical ownership proof. [Sloup et al.](https://dcgi.fel.cvut.cz/en/publications/2021/sloup-cgf-nurbs/)
+make direct trimmed-surface tracing a plausible later spike. First use
+reference-quality surface queries for the *small disputed patch*; do not
+replace the entire mesh renderer or reconstruct B-reps for mesh imports.
+
+### Certify known roots; do not confuse that with finding all roots
+
+[Mitchell's interval ray intersection](https://graphicsinterface.org/proceedings/gi1990/gi1990-8/)
+and [Breiding, Rose and Timme's interval certification](https://arxiv.org/abs/2011.05000)
+support a separate CPU validation lane. Start from the GPU's proposed
+specular path, form a small domain around each surface point, and
+validate the root and Jacobian with directed bounds where the chosen
+equations and their domains allow it. Then independently validate the
+side, TIR, facet interior and full visibility. The cited polynomial
+certifier needs an appropriate formulation; for Snell constraints with
+norms, handle strict positive lengths and reject extraneous roots if
+squaring equations. Isolated-root certification is not completeness,
+especially near tangent/degenerate roots. A failed Newton solve is not an
+occlusion result.
+
+[Hanika et al.'s MNEE](https://diglib.eg.org/items/8c90eb94-3232-4136-9b24-0d7d896399de)
+provides a reference for proposing transmission chains. Use
+[Veach's transport conventions](https://graphics.stanford.edu/papers/veach_thesis/)
+for the radiance/importance asymmetry at refraction and for combining
+proposals. Numerically certifying two known roots is a good test but
+does not by itself give an unbiased technique.
+
+### Immediate benchmark sequence
+
+1. Replay the known retained toroid ray and a synthetic gap that is
+   smaller than one binary32 step at its world location. Compare when
+   rebasing is done before/after quantization. Require the exact oracle
+   never to change the sign of a proven authored gap.
+2. Run the same corpus through independent rational/interval nearest-hit
+   enumeration and the candidate BVH. Include grazing slabs, parallel
+   components, large placements and edge/vertex hits. Measure missed
+   competitors separately from rejected uncertain work, on both adapters.
+3. Put a proven bond, measurable gap, exact-on-edge tie and a transverse
+   support in one frozen shot. Require event/medium parity under packing
+   reorder and correct behavior on light, camera and continuation rays.
+4. Only then add the combined original Opus V light rig and more specular
+   branches. Keep both geometric and material evidence separately
+   recorded. Score a visual fallback against an independent reference
+   only after numerical and physical validation has exhausted its path.
