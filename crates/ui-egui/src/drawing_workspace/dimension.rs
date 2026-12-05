@@ -15,15 +15,14 @@
 use serde_json::{Value, json};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
-    doc::{drawing::dimension::EdgePick, ids},
-    drawing_scene,
+    doc::ids,
     geom::{Seg2Geom, Vec2Geom},
 };
 use solidcraft_kernel::api::record::{Seg2, Vec2};
-use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
+use super::edge_pick::{Picked, RELAYOUT_PX, Shape, at_scale, hovered, paint_pick, pick};
 use crate::{
     SolveApp,
     drawing_sheet_page::OnScreen,
@@ -34,8 +33,6 @@ const COMMAND: &str = "drawing.dimension.add";
 /// How finely a preview's curves and letters are flattened, on paper: finer than the sheet needs at
 /// any zoom it shows a dimension being placed at.
 const PREVIEW_TOLERANCE_MM: f64 = 0.01;
-/// How far the pointer moves on paper, in screen points, before the preview is laid out again.
-const RELAYOUT_PX: f64 = 1.0;
 /// Two lines whose directions' cross product is under this are parallel.
 const PARALLEL: f64 = 1e-6;
 
@@ -100,48 +97,6 @@ pub(crate) fn set_overall(app: &mut SolveApp, on: bool) -> bool {
     })
 }
 
-/// What a click would pick where the pointer is, looked up once for each place the pointer rests:
-/// it is shaded before the click, as a sketch shades the curve under the pointer.
-pub(super) struct Hover {
-    sheet: u64,
-    revision: u64,
-    at: Vec2,
-    hit: Option<(u64, Picked)>,
-}
-
-/// A line picked on a view: what drew it, how `drawing.dimension.add` names that, and its shape on
-/// paper.
-#[derive(Clone, Debug)]
-pub(crate) struct Picked {
-    body: String,
-    of: Of,
-    path: Vec<u64>,
-    shape: Shape,
-    /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
-    /// revision, so it never outlives a moved view.
-    stroke: Vec<Seg2>,
-}
-
-/// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
-/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Of {
-    Edge(usize),
-    Outline(usize),
-}
-
-/// What a picked edge is on paper, read from the stroke the view draws for it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Shape {
-    /// A line from one end to the other.
-    Straight([Vec2; 2]),
-    /// A circle or an arc about its centre: drawn as arcs, or as short lines that all lie on one
-    /// circle.
-    Round(Vec2),
-    /// Neither: a spline, or an ellipse a tilted circle makes.
-    Other,
-}
-
 /// The dimension the picks make with the pointer at `at`, drawn as it will be placed.
 struct Preview {
     at: Vec2,
@@ -152,45 +107,7 @@ struct Preview {
     refused: Option<String>,
 }
 
-/// What a stroke drawn on paper is: one line (its pieces on one line, as hidden-line removal
-/// splits it), a circle or an arc, or something else.
-///
-/// An edge the kernel holds as a spline is drawn as short lines even where it lies on a circle on
-/// paper, such as where two fillets meet, seen along one fillet's axis (#25975). It is round here
-/// too when the kernel finds the ends of its lines on one circle, to a millionth of one more than
-/// the stroke's span, and none of the lines longer than the radius (`planar::lines_on_circle`): a few lines
-/// meeting at corners are no arc. The engine measures its radius when it bounds a cylinder the
-/// view looks along (`cylinder_edge_projection`) or keeps to the circle its ends and end
-/// directions give (`end_tangent_circle_projection`), and says why not otherwise. A stroke that
-/// keeps to a circle only more loosely, such as a variable fillet's end (#26625), is no circle
-/// here: a click on it asks the engine ([`measured_round`]).
-pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
-    let mut ends: Vec<Vec2> = Vec::new();
-    let mut centre = None;
-    for seg in path {
-        match *seg {
-            Seg2::Line { a, b } => ends.extend([a, b]),
-            Seg2::Arc { center, .. } => centre = Some(center),
-            _ => return Shape::Other,
-        }
-    }
-    if let Some(centre) = centre {
-        return if ends.is_empty() { Shape::Round(centre) } else { Shape::Other };
-    }
-    let (Some(first), Some(last)) = (ends.first().copied(), ends.last().copied()) else { return Shape::Other };
-    let len = first.dist(last);
-    let straight = (last - first).normalized().filter(|dir| ends.iter().all(|p| (*p - first).cross(*dir).abs() <= 1e-6 * len.max(1.0)));
-    let Some(dir) = straight else {
-        let lines: Vec<[[f64; 2]; 2]> = ends.as_chunks::<2>().0.iter().map(|[a, b]| [(*a).into(), (*b).into()]).collect();
-        return solidcraft_kernel::planar::lines_on_circle(&lines, 1e-6).map_or(Shape::Other, |(centre, _)| Shape::Round(centre.into()));
-    };
-    let along = |p: &Vec2| (*p - first).dot(dir);
-    let lo = ends.iter().copied().min_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(first);
-    let hi = ends.iter().copied().max_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(last);
-    Shape::Straight([lo, hi])
-}
-
-/// A picked stroke [`shape_of`] finds neither straight nor round, as round when the engine measures
+/// A picked stroke [`shape_of`](super::edge_pick::shape_of) finds neither straight nor round, as round when the engine measures
 /// its radius in `view` all the same: the end of a variable fillet (#26625) keeps to the circle its
 /// ends and end directions give only within the tolerance the engine reads that circle to, not the
 /// millionth a stroke is held to on paper. The radius is added on a copy of the session, as the
@@ -252,57 +169,6 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
     let cross = from_a.perp().dot(from_b);
     let d0 = if cross >= 0.0 { from_a } else { from_b };
     Some((vertex, d0, cross.abs().atan2(from_a.dot(from_b))))
-}
-
-impl Picked {
-    fn index(&self) -> usize {
-        match self.of {
-            Of::Edge(index) | Of::Outline(index) => index,
-        }
-    }
-
-    /// The edge, or the outline's face: both are named by the body, the index and the path.
-    fn edge(&self) -> Value {
-        json!({"body": self.body, "index": self.index(), "path": self.path})
-    }
-
-    fn centre(&self) -> Value {
-        json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
-    }
-
-    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
-    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
-    /// engine measures but no centre to measure from.
-    fn has_centre(&self, app: &SolveApp) -> bool {
-        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
-    }
-
-    fn is_outline(&self) -> bool {
-        matches!(self.of, Of::Outline(_))
-    }
-
-    /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
-    /// outline lines share their face, so their strokes tell them apart).
-    fn same(&self, other: &Picked) -> bool {
-        self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
-    }
-
-    /// One end of a straight edge as a corner: named by the edges of this body that meet there
-    /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
-    /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581).
-    fn end(&self, app: &SolveApp) -> Option<Value> {
-        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
-            let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
-            return Some(json!({"edges": edges, "path": self.path}));
-        }
-        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
-            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
-        }
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
-    }
 }
 
 /// The `kind` of `drawing.dimension.add` the picks make with the pointer at `at`, as the sketch's
@@ -399,16 +265,6 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension.take().is_some_and(|draft| !draft.picks.is_empty())
 }
 
-/// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
-fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
-    let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
-    let of = match hit.source {
-        Source::Edge { edge, .. } => Of::Edge(edge),
-        Source::Silhouette { face } => Of::Outline(face),
-    };
-    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path })))
-}
-
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
 /// as the view shows it, so the end edge of a plate with rounded corners gives the plate's width. An
 /// edge that is neither across nor up the sheet (slanted) has none.
@@ -484,38 +340,6 @@ pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
         app.drawing_workspace.dimension = Some(draft);
     }
     true
-}
-
-/// Paints a picked edge's stroke, so the picks show.
-fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
-    let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
-    if let Shape::Straight([a, b]) = shape {
-        painter.line_segment([at.screen(a), at.screen(b)], stroke);
-        return;
-    }
-    for seg in path {
-        let line: Vec<egui::Pos2> = (0..=24).map(|i| at.screen(seg.point_at(f64::from(i) / 24.0))).collect();
-        painter.add(egui::Shape::line(line, stroke));
-    }
-}
-
-/// The edge a click at `point` would pick, kept while the pointer rests there. None once the picks
-/// are complete, where a click places the dimension instead.
-fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
-    if !more {
-        app.drawing_workspace.dimension_hover = None;
-        return None;
-    }
-    let revision = app.session.revision;
-    let kept = app
-        .drawing_workspace
-        .dimension_hover
-        .take()
-        .filter(|h| h.sheet == sheet && h.revision == revision && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, at: point, hit: pick(app, sheet, point, band).ok().flatten() });
-    let hit = hover.hit.clone();
-    app.drawing_workspace.dimension_hover = Some(hover);
-    hit
 }
 
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicks: Clicks) {
@@ -608,17 +432,6 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     app.drawing_workspace.dimension = draft;
 }
 
-/// Paper points per millimetre on screen.
-fn at_scale(at: OnScreen) -> f64 {
-    at.screen(Vec2::new(1.0, 0.0)).x as f64 - at.screen(Vec2::ZERO).x as f64
-}
-
-/// What is shaded under the pointer, for tests: its shape on paper.
-#[cfg(test)]
-pub(crate) fn hovered_shape(app: &SolveApp) -> Option<Shape> {
-    app.drawing_workspace.dimension_hover.as_ref().and_then(|h| h.hit.as_ref().map(|(_, picked)| picked.shape))
-}
-
 /// The picks so far, for tests: their shapes on paper.
 #[cfg(test)]
 pub(crate) fn picked_shapes(app: &SolveApp) -> Vec<Shape> {
@@ -627,7 +440,8 @@ pub(crate) fn picked_shapes(app: &SolveApp) -> Vec<Shape> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_kernel::api::record::Vec3;
+    use super::super::edge_pick::{Of, shape_of};
+    use solidcraft_kernel::api::record::{Seg2, Vec3};
 
     use super::*;
 
