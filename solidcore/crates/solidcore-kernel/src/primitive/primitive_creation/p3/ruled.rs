@@ -27,6 +27,9 @@
 //! kept, the offset and its generator are ruled as two cubics on one knot vector
 //! ([`shared_rails`]).
 //!
+//! [`ruled_wall_from_offset`] also returns the generator as it came where the wall's rail is
+//! that curve refined ([`RuledWall::rim`], #26829), for the wall's edge on the profile plane.
+//!
 
 use crate::curve::composite_curve::OffsetMapAttribute;
 use crate::curve::curve::Curve;
@@ -85,6 +88,51 @@ pub fn ruled_surface_from_offset(
     missing_faces: &mut bool,
     options: OffsetRuleOptions,
 ) -> Result<(BSplineSurface, Option<OffsetMapAttribute>)> {
+    ruled_wall_from_offset(
+        k,
+        offset_curve,
+        map,
+        generators,
+        intervals,
+        first_input_rational,
+        unmarried,
+        missing_faces,
+        options,
+    )
+    .map(|wall| (wall.surface, wall.map))
+}
+
+/// A ruled wall of [`ruled_wall_from_offset`].
+pub(crate) struct RuledWall {
+    /// The ruled surface, the offset at its minimum `u`, the generator at its maximum.
+    pub surface: BSplineSurface,
+    /// The offset map, for the surface intersection method.
+    pub map: Option<OffsetMapAttribute>,
+    /// The generator as it came, where the surface's rail at its maximum `u` is that curve
+    /// only refined (knots inserted, degree raised) onto the offset's knots: the same curve
+    /// at the same parameters, with the profile's own spans (SolidCraft change, #26829).
+    pub rim: Option<BSplineCurve>,
+}
+
+/// [`ruled_surface_from_offset`], also returning the generator's own curve for the wall's
+/// edge on the profile plane ([`RuledWall::rim`]). A ruled surface needs its two rails on one
+/// knot vector, so the generator's rail takes the offset's knots: a conic quarter of an
+/// ellipse drafted by 5 degrees comes out as 120 rational cubic spans (#26829). As the wall's
+/// edge, that rail is what the profile plane's cap and a sketch on it get, and every later
+/// operation on the edge works through its spans; the generator is the same curve with its
+/// own spans. Where the rails were refitted ([`shared_rails`]) the rail is not the generator,
+/// and none is returned.
+pub(crate) fn ruled_wall_from_offset(
+    k: &Kernel,
+    offset_curve: &mut BSplineCurve,
+    map: Option<OffsetMapAttribute>,
+    generators: &mut [BSplineCurve],
+    intervals: [crate::geom::extent1d::Extent1d; 2],
+    first_input_rational: bool,
+    unmarried: &mut [bool],
+    missing_faces: &mut bool,
+    options: OffsetRuleOptions,
+) -> Result<RuledWall> {
     // fork c8f6a31 (WR-662): the statuses below are passed on (`SER`).
     let refused = reduce_keeping_tangents(offset_curve, options.tolerance)?;
     let map = map.ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::OffsetMapMissing))?;
@@ -155,12 +203,14 @@ pub fn ruled_surface_from_offset(
     }
     // SolidCraft change (#25333): an offset whose reduction is not kept is ruled with its
     // generator as two cubics on one knot vector
+    let mut rim = second_is_generator.then(|| second.clone());
     if refused && first_is_offset && second_is_generator {
         if let Some((rail, generator)) =
             shared_rails(&first, &second, RAIL_TOLERANCE * options.tolerance)?
         {
             first = rail;
             second = generator;
+            rim = None;
         }
     }
     // Transform precedes the missing-face early return upstream.
@@ -216,8 +266,40 @@ pub fn ruled_surface_from_offset(
     if first_is_offset {
         *offset_curve = first.clone();
     }
+    // SolidCraft change (#26829): the generator kept for the wall's edge only where its rail is
+    // that curve refined
+    let rim = match rim {
+        Some(rim) if refines(&rim, second)? => Some(rim),
+        _ => None,
+    };
     let surface = BSplineSurface::create_ruled_surface(first, second, SurfParamType::U)?;
-    Ok((surface, options.surface_intersection.then_some(map)))
+    Ok(RuledWall {
+        surface,
+        map: options.surface_intersection.then_some(map),
+        rim,
+    })
+}
+
+/// Whether `rail`, made compatible with the offset (`MakeCurvesCompatible`), is `curve` refined
+/// and nothing else, so the same curve at the same parameters with more spans: it has more
+/// control points or a higher degree, its interval is `curve`'s, and every knot of `curve` is
+/// one of its knots. Compatibility raises degrees and inserts knots, which keep every
+/// parameter's point; it moves a knot only to merge knots closer than its tolerance, and
+/// reparameterizes only to a common interval, and either would show in the comparison.
+///
+/// # Errors
+///
+/// Those of the knot queries.
+fn refines(curve: &BSplineCurve, rail: &BSplineCurve) -> Result<bool> {
+    if curve.natural_interval() != rail.natural_interval()
+        || (curve.degree()? == rail.degree()?
+            && curve.number_control_points()? == rail.number_control_points()?)
+    {
+        return Ok(false);
+    }
+    let (knots, _) = curve.knots(None)?;
+    let (refined, _) = rail.knots(None)?;
+    Ok(knots.iter().all(|t| refined.contains(t)))
 }
 
 /// The largest sine of the angle a degree reduction may add to the turn of the offset's

@@ -19,15 +19,19 @@
     clippy::indexing_slicing
 )] // test
 
-use solidcore::curve::curve::Curve;
+use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::curve::ellipse::Ellipse;
 use solidcore::curve::line::Line;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::Point3;
-use solidcore::nurbs::b_spline_curve::BSplineCurve;
-use solidcore::sweep::api_brep::create_draft_sweep;
+use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use solidcore::sweep::api_brep::{
+    create_draft_sweep, create_taper_extrude_with_corner, OffsetCornerType, TaperExtrude,
+};
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::edge;
 use solidcore::{Brep, Kernel, Vec3};
 
 const SIDE: f64 = 4.0;
@@ -172,4 +176,113 @@ fn a_circle_drafts_to_a_cone_frustum() {
         let (_, v) = draft("circle", &[circle], angle);
         assert_frustum("circle", angle, v, cone_frustum(angle), 1e-9);
     }
+}
+
+/// tangency-labs/solidcraft#26829: the ellipse of SolidCraft's sketch, centre (85.5, 0),
+/// semi-axes 4.875 along x and 18 along y, as the sketch hands it over: four rational
+/// quadratic quarters, one span each.
+const ELLIPSE: [f64; 3] = [85.5, 4.875, 18.0];
+
+fn ellipse_quarters() -> Vec<Curve> {
+    let [cx, a, b] = ELLIPSE;
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [
+        (cx + a, 0.0, 1.0),
+        (cx + a, b, r),
+        (cx, b, 1.0),
+        (cx - a, b, r),
+        (cx - a, 0.0, 1.0),
+        (cx - a, -b, r),
+        (cx, -b, 1.0),
+        (cx + a, -b, r),
+        (cx + a, 0.0, 1.0),
+    ];
+    (0..4)
+        .map(|q| {
+            let quarter = &points[2 * q..2 * q + 3];
+            let control: Vec<Vec3> = quarter
+                .iter()
+                .map(|&(x, y, _)| Vec3::new(x, y, 0.0))
+                .collect();
+            let weights: Vec<f64> = quarter.iter().map(|&(_, _, w)| w).collect();
+            let data = CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &control,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 3],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                trim: None,
+            };
+            Curve::from(BSplineCurve::create_canonical(&data).unwrap())
+        })
+        .collect()
+}
+
+/// tangency-labs/solidcraft#26829: the issue's ellipse drafted inward by 5 degrees over 18
+/// (both caps), as SolidCraft's drafted extrude asks for it (the curvature corner rule): a
+/// closed manifold solid with 4 walls and 2 caps that passes the whole-body check, each wall's
+/// edge on the profile plane its quarter of the ellipse as the profile has it, one rational
+/// quadratic span, not that quarter refined onto the knots of the wall's far rail (120
+/// rational cubic spans an edge before: a sketch on the end face projected all of them, and
+/// extruding it took about 0.2 s).
+#[test]
+fn a_drafted_ellipse_keeps_its_quarters_on_the_profile_plane() {
+    let mut k = kernel();
+    let quarters = ellipse_quarters();
+    let refs: Vec<Option<&Curve>> = quarters.iter().map(Some).collect();
+    let made = create_taper_extrude_with_corner(
+        &mut k,
+        &refs,
+        18.0,
+        5.0,
+        3,
+        OffsetCornerType::CurveExtension,
+    )
+    .unwrap();
+    let TaperExtrude::Solid(mut body) = made else {
+        panic!("refused {made:?}");
+    };
+    let topology = [
+        body.face_list().len(),
+        body.edge_list().len(),
+        body.vertex_list().len(),
+    ];
+    assert_eq!(topology, FRUSTUM);
+    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+    let fails: Vec<String> = check.failures().map(|r| format!("{r:?}")).collect();
+    assert!(fails.is_empty(), "{fails:?}");
+    let [cx, a, b] = ELLIPSE;
+    let mut rim = 0;
+    for &e in body.edge_list() {
+        let interval = edge::interval(&body, e).unwrap();
+        let curve = body.edge(e).unwrap().curve.clone().unwrap();
+        if curve.evaluate_point(&k, interval.mid()).unwrap().z.abs() > 1e-12 {
+            continue;
+        }
+        rim += 1;
+        let CurveKind::BSpline(spline) = curve.clone().into_kind() else {
+            panic!("a rim edge is not a B-spline: {curve:?}");
+        };
+        let (knots, _) = spline.knots(Some(&interval)).unwrap();
+        println!(
+            "MEASURE ellipse: rim edge degree {} spans {}",
+            spline.degree().unwrap(),
+            knots.len() - 1
+        );
+        assert_eq!(spline.degree().unwrap(), 2);
+        assert_eq!(knots.len(), 2, "one span");
+        // on the ellipse along the whole edge
+        for i in 0..=16 {
+            let p = curve
+                .evaluate_point(&k, interval.evaluate(f64::from(i) / 16.0))
+                .unwrap();
+            let on = ((p.x - cx) / a).powi(2) + (p.y / b).powi(2) - 1.0;
+            assert!(on.abs() < 1e-12, "{p:?} off the ellipse by {on}");
+        }
+    }
+    assert_eq!(rim, 4, "the rim's edges");
+    println!("MEASURE ellipse: volume {:?}", volume(&k, &mut body));
 }

@@ -28,6 +28,9 @@
 //! refusal is a return value, not out-params. A profile that is one circle drafted
 //! inward past its centre is its cone to the apex, with no far cap (#22149; upstream
 //! offsets the circle past its centre and builds no closed solid).
+//! A wall of the offset method whose generator rail is its generator refined onto the
+//! offset's knots has the generator itself as its edge on the profile plane (#26829;
+//! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse).
 
 use super::taper_walls::{
     circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, CornerRefusal,
@@ -46,16 +49,21 @@ use crate::error::primitive::PrimitiveFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::tol::ANG_TOL_DEG;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
-use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
-use crate::primitive::primitive_creation::p3::{ruled_surface_from_offset, OffsetRuleOptions};
+use crate::primitive::primitive_creation::p3::{
+    ruled_wall_from_offset, OffsetRuleOptions, RuledWall,
+};
 use crate::surface::surface::Surface;
+use crate::topology::brep::p7::FaceCurvesInput;
 use crate::topology::BrepId;
 
 const OP: &str = "primitive::primitive_creation::p2::taper";
@@ -138,7 +146,7 @@ fn ruled(
     map: Option<OffsetMapAttribute>,
     state: &mut TaperState,
     options: OffsetRuleOptions,
-) -> Result<(BSplineSurface, Option<OffsetMapAttribute>)> {
+) -> Result<RuledWall> {
     let first = current_curve(&state.split, state.links, &state.generators, 0)?;
     let second = current_curve(&state.split, state.links, &state.generators, 1)?;
     let (first_interval, first_rational) = first.ok_or_else(|| {
@@ -150,7 +158,7 @@ fn ruled(
         )
     })?;
     let second_interval = second.map_or_else(Extent1d::new, |(interval, _)| interval);
-    ruled_surface_from_offset(
+    ruled_wall_from_offset(
         k,
         offset_curve,
         map,
@@ -161,6 +169,62 @@ fn ruled(
         &mut state.missing_faces,
         options,
     )
+}
+
+/// The side of a face's natural trim loop (`CreateNaturalUVTrimCurves` from the minimum `u`
+/// side) at the surface's maximum `u`: a ruled wall's generator rail.
+const MAX_U_SIDE: usize = 2;
+
+/// The face of the wall `surface` over its `domain` in `scratch`, as
+/// `CreateFaceFromSurface` makes it (its natural trim loop, the sides' iso curves and their
+/// exact pcurves), except that its edge on the profile plane is the generator `rim` itself
+/// rather than the generator's rail (SolidCraft change, #26829): the rail is `rim` refined
+/// onto the offset's knots ([`RuledWall::rim`]), so the same curve at the same parameters, and
+/// the pcurve of that side lifts onto `rim` as it does onto the rail. A drafted ellipse's rim
+/// then keeps its 4 conic spans, not 120 rational cubic spans per edge, which the cap on the
+/// profile plane, a sketch on it and every later operation on those edges work through.
+///
+/// # Errors
+///
+/// Those of the natural trim curves, of their reparameterization and of the face's making.
+fn wall_on_its_profile(
+    a: &mut impl PrimitiveCreationAccess,
+    brep: BrepId,
+    scratch: BrepId,
+    surface: Surface,
+    domain: Extent2d,
+    rim: BSplineCurve,
+) -> Result<()> {
+    let natural =
+        surface.create_natural_uv_trim_curves(a.kernel(brep)?, &domain, SurfParamType::U, false)?;
+    let mut rim = Some(rim);
+    let mut curves_3d = Vec::new();
+    let mut uv_curves = Vec::new();
+    for (side, (curve, mut uv)) in natural
+        .curves_3d
+        .into_iter()
+        .zip(natural.uv_curves)
+        .enumerate()
+    {
+        // the pcurves run with their edges' curves
+        uv.edit_parameterization(&curve.natural_interval())?;
+        uv_curves.push(Curve::from(uv));
+        let curve = if side == MAX_U_SIDE {
+            rim.take().map_or(curve, Curve::from)
+        } else {
+            curve
+        };
+        curves_3d.push(Some(curve));
+    }
+    let input = FaceCurvesInput {
+        loops: vec![curves_3d.len()],
+        curves_3d: Some(curves_3d),
+        uv_curves: Some(uv_curves),
+        orientations: natural.orients,
+        loop_points: Vec::new(),
+    };
+    a.face_with_curves(scratch, input, surface, domain, OrientType::Same)?;
+    Ok(())
 }
 
 /// The split curves and their marriage state, shared by both ruled-surface passes.
@@ -572,14 +636,18 @@ fn taper(
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     // no ruled surface: skip this offset curve
                     Err(_) => {}
-                    Ok((surface, _)) => {
+                    Ok(RuledWall { surface, rim, .. }) => {
                         // create a face from the ruled surface in the scratch B-rep
                         let surface = Surface::from(surface);
                         // (a B-spline surface just made: never lazy)
                         let domain = surface.natural_uv_domain_if_built();
-                        let mut face = None;
-                        let made = a.surface_face(scratch, surface, domain, &mut face);
-                        made?;
+                        if let Some(rim) = rim {
+                            wall_on_its_profile(a, brep, scratch, surface, domain, rim)?;
+                        } else {
+                            let mut face = None;
+                            let made = a.surface_face(scratch, surface, domain, &mut face);
+                            made?;
+                        }
                     }
                 }
             }
@@ -789,7 +857,7 @@ fn surface_intersection_method(
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // no ruled surface: skip this offset curve
             Err(_) => {}
-            Ok((surface, map)) => {
+            Ok(RuledWall { surface, map, .. }) => {
                 let surface = Surface::from(surface);
                 // (a B-spline surface just made: never lazy)
                 let domain = surface.natural_uv_domain_if_built();
