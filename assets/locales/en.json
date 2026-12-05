@@ -3779,7 +3779,7 @@
   "nav.free_orbit_key.label": "Free orbit while holding",
   "nav.free_orbit_upright.help": "Sideways mouse drags spin the model around the world's vertical axis; up and down drags tilt over the top without a limit.",
   "nav.free_orbit_upright.label": "Turn around the vertical axis",
-  "nav.fusion.help": "Middle drag pans, Shift+middle orbits, right drag orbits",
+  "nav.fusion.help": "Middle drag pans, Shift+middle orbits, Ctrl+Shift+middle zooms, right drag orbits",
   "nav.hfss.help": "Alt+left drag pans, Shift+Alt+left zooms, Ctrl+left drag on empty space orbits",
   "nav.inventor.help": "Middle drag pans, Shift+middle orbits, Ctrl+middle zooms, right drag orbits",
   "nav.mark_orbit_point.help": "While an orbit turns about the origin or the point under the cursor, a small dot marks the point the view turns about. Off: nothing is drawn.",
