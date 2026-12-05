@@ -45,7 +45,62 @@ use crate::nurbs::math::{NOW, NOZ};
 use crate::topology::{edge, Brep, EdgeId};
 
 const MAX_DEGREE: usize = 32;
-const MAX_CONTROLS: usize = 4096;
+/// Most control points one spline direction may carry.
+const MAX_CONTROLS: usize = 131_072;
+/// Nets with more controls than this were the largest the reader took before the control cap
+/// rose. Their cost is charged per edge, as it always was; a bigger net is charged to the
+/// body's net budget ([`NET_WORK`]) instead.
+const SMALL_NET: usize = 4_096;
+/// Units one visit of a control charges, when a big spline is merged after it is read, for each
+/// distinct interior knot of the spline.
+///
+/// `merge_planar_joints` (run on the spline a whole edge or stretch is read as, in
+/// `classify_pieces`) offers every distinct interior knot to `remove_joint_copies`, and each offer
+/// works through the whole spline: it scans the knots, scans the controls for the tolerance
+/// (interval arithmetic), runs the removal on a copy of the net, builds the stored candidate from
+/// it, re-inserts the knot in interval arithmetic (a lower and an upper net of four coordinates)
+/// and compares the nets control by control. A spline of `n` controls with `k` distinct interior
+/// knots therefore costs `k n` control visits. A visit measured 60 to 87 ns for `n` of 5000 and
+/// degrees 3 and 9 (19 ns for `n` of 2000 or degree 2; a degree 1 spline is not merged). A unit
+/// of the reads below measured 8 to 17 ns for the read alone, and 47 ns with the classifying of
+/// the spline that a sketch's outline does after each (1.8 s for 38 million units, nets of 9500
+/// controls), so a visit is one unit, at the dear end: the budget bounds either spent alone at
+/// about two seconds.
+pub const JOINT_MERGE_UNITS: usize = 1;
+/// Most `k n` control visits (see [`JOINT_MERGE_UNITS`]) the merges of one body's big splines may
+/// make together: one spline of 5000 controls with 4996 distinct interior knots is 24,980,000.
+///
+/// The merge of a whole edge of 5000 controls and degree 3 took 1.5 s (60 ns a visit, in release
+/// on a loaded host; 2.2 s at degree 9, 5000 controls), where 9500 controls took 6.3 s. A body's
+/// merges are bounded at about that (25,000,000 visits), so an edge the merge read in a second or
+/// two is still merged, and a larger one, or the next after the budget is spent, is kept as it
+/// was read: the same curve on more controls, never a refusal.
+pub const JOINT_MERGE_VISITS: usize = 5_000 * 5_000;
+/// Work, in the units [`segment`] charges, that all the big nets (more than 4096 controls) read
+/// for one body may cost together.
+///
+/// A net of `n` controls and degree `p` costs `n (p + 1) 2` units to cut: knot insertion runs
+/// `p` times at each end of the interval, each pass copying the net. That is measured within
+/// 25% of linear in the units (about 5 to 7 ns each, degree 2 and 16, `n` = 131072 on a
+/// sub-interval: 4 ms for 786432 units, 29 ms for 4456448), so the reading of a net is a time
+/// bound on a body, however many edges share one curve.
+///
+/// The least that part may be is what keeps a legal edge readable: the largest net the reader
+/// takes is `MAX_CONTROLS` controls of `MAX_DEGREE`, 8650752 units. The drawing path reads an
+/// edge twice (is it parallel to the view, then project it) from the one budget, so it is twice
+/// that: 17301504 units.
+///
+/// A big spline is also merged once read (a whole edge, or a stretch of one), which costs `k n`
+/// visits of [`JOINT_MERGE_UNITS`] each (`n` controls of the part, `k` its distinct interior
+/// knots), charged from the same budget before the merge runs (whichever path reads it). That
+/// part is [`JOINT_MERGE_VISITS`] visits at most, 25000000 units. The whole is 42301504 units:
+/// two seconds or so of work for a body, at the rates above, however its edges and stretches
+/// spend it.
+pub const NET_WORK: usize =
+    2 * MAX_CONTROLS * (MAX_DEGREE + 1) * 2 + JOINT_MERGE_UNITS * JOINT_MERGE_VISITS;
+/// Most controls a whole edge's net may carry for a sketch workflow to read it: more cost
+/// memory and time to scan before the budget can refuse them.
+pub const WHOLE_EDGE_CONTROLS: usize = 9_500;
 /// How far an arc read off a curve may end from the curve's end (mm): half the gap a profile
 /// loop may have between its segments and still close.
 const ARC_END_TOL: f64 = 5e-7;
@@ -141,13 +196,24 @@ fn hp(c: crate::nurbs::math::CPoint) -> [f64; 4] {
 
 /// The net's clamped segment over the run's interval (knot insertion), in the curve's own
 /// direction: its degree, knots and homogeneous control points.
-fn segment(run: &Run, work: &mut usize) -> Option<(usize, Vec<f64>, Vec<[f64; 4]>)> {
+///
+/// A net of at most [`SMALL_NET`] controls is charged to `work`; a bigger one is charged its cost
+/// to `nets`, which a body shares among its edges, and not to `work`.
+fn segment(
+    run: &Run,
+    work: &mut usize,
+    nets: &mut usize,
+) -> Option<(usize, Vec<f64>, Vec<[f64; 4]>)> {
     let nurb = net(run.curve)?.nurb.as_ref()?;
     let (degree, n) = (nurb.degree(), nurb.cpts().len());
-    if !(1..=MAX_DEGREE).contains(&degree) || n > MAX_CONTROLS || nurb.knots().len() > 8192 {
+    if !(1..=MAX_DEGREE).contains(&degree)
+        || n > MAX_CONTROLS
+        || nurb.knots().len() > crate::eval::MAX_EVAL_KNOTS
+    {
         return None;
     }
-    charge(work, n.checked_mul(degree + 1)?.checked_mul(2)?)?;
+    let sized = n.checked_mul(degree.checked_add(1)?)?.checked_mul(2)?;
+    charge(if n <= SMALL_NET { work } else { nets }, sized)?;
     let (u0, u1) = nurb.param_bounds();
     let (t0, t1) = (run.interval.min(), run.interval.max());
     if !(t0 < t1 && t0 >= u0 && t1 <= u1) {
@@ -156,6 +222,9 @@ fn segment(run: &Run, work: &mut usize) -> Option<(usize, Vec<f64>, Vec<[f64; 4]
     let controls: Vec<_> = nurb.cpts().iter().map(|c| hp(*c)).collect();
     let (knots, pts) =
         crate::curve::spline_projection::segment(degree, nurb.knots(), &controls, t0, t1).ok()?;
+    if pts.len() > MAX_CONTROLS {
+        return None;
+    }
     Some((degree, knots, pts))
 }
 
@@ -169,7 +238,9 @@ fn spans_of(run: &Run, work: &mut usize) -> Option<Vec<Vec<[f64; 4]>>> {
             .checked_mul(nurb.knots().len())?
             .checked_mul(nurb.degree() + 1)?,
     )?;
-    let (degree, knots, ctrl) = segment(run, work)?;
+    // The charge above is far past any budget a net of more than `SMALL_NET` controls could
+    // pay, so such a net is refused here as it always was; it has no net budget to draw on.
+    let (degree, knots, ctrl) = segment(run, work, &mut 0)?;
     let spans = crate::curve::spline_projection::bezier_spans(degree, &knots, &ctrl).ok()?;
     Some(if run.forward {
         spans
@@ -853,6 +924,9 @@ fn free_form(
 /// curve of several Bézier spans as the one B-spline it is (its clamped segment over the run's
 /// interval, its knots and weights its own). Spline and ellipse control points project between
 /// nonparallel planes too. `None` when the curve is not read exactly.
+///
+/// A net of more than 4096 controls is not read here (no budget of its own, so a caller's loop
+/// cannot multiply the cost); [`planar_curves_within`] reads it from the body's budget.
 #[must_use]
 pub fn planar_curves(
     k: &Kernel,
@@ -861,11 +935,26 @@ pub fn planar_curves(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
-    read_curves(k, run, frame, tol, work, false)
+    planar_curves_within(k, run, frame, tol, work, &mut 0)
+}
+
+/// [`planar_curves`] with the body's net budget `nets` (see [`NET_WORK`]) shared with the other
+/// runs of the body, so that edges sharing one big curve cost no more than the one budget.
+#[must_use]
+pub fn planar_curves_within(
+    k: &Kernel,
+    run: &Run,
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
+) -> Option<Vec<PlanarPiece>> {
+    read_curves(k, run, frame, tol, work, nets, false)
 }
 
 /// Read only curves in a plane parallel to `frame`, including their trimmed spline nets.
-/// This keeps the parallel reader's eligibility separate from general projection.
+/// This keeps the parallel reader's eligibility separate from general projection. As
+/// [`planar_curves`], a net of more than 4096 controls needs [`parallel_curves_within`].
 #[must_use]
 pub fn parallel_curves(
     k: &Kernel,
@@ -874,7 +963,20 @@ pub fn parallel_curves(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
-    read_curves(k, run, frame, tol, work, true)
+    parallel_curves_within(k, run, frame, tol, work, &mut 0)
+}
+
+/// [`parallel_curves`] with the body's net budget `nets` (see [`NET_WORK`]).
+#[must_use]
+pub fn parallel_curves_within(
+    k: &Kernel,
+    run: &Run,
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
+) -> Option<Vec<PlanarPiece>> {
+    read_curves(k, run, frame, tol, work, nets, true)
 }
 
 fn read_curves(
@@ -883,6 +985,7 @@ fn read_curves(
     frame: &Frame,
     tol: f64,
     work: &mut usize,
+    nets: &mut usize,
     parallel_only: bool,
 ) -> Option<Vec<PlanarPiece>> {
     // A failed analytic certificate must leave work for the exact spline form.
@@ -900,7 +1003,7 @@ fn read_curves(
             return Some(segs.into_iter().map(PlanarPiece::Seg).collect());
         }
     }
-    one_spline(k, run, frame, tol, work, parallel_only).map(|s| vec![PlanarPiece::Spline(s)])
+    one_spline(k, run, frame, tol, work, nets, parallel_only).map(|s| vec![PlanarPiece::Spline(s)])
 }
 
 /// The run's net over its interval, the way it runs, as one clamped B-spline in `frame`.
@@ -910,6 +1013,7 @@ fn one_spline(
     frame: &Frame,
     tol: f64,
     work: &mut usize,
+    nets: &mut usize,
     parallel_only: bool,
 ) -> Option<PlanarSpline> {
     if !(tol.is_finite() && tol > 0.0) {
@@ -926,7 +1030,7 @@ fn one_spline(
             vec![[a.x, a.y, a.z, 1.0], [b.x, b.y, b.z, 1.0]],
         )
     } else {
-        segment(run, work)?
+        segment(run, work, nets)?
     };
     let (knots, ctrl) = if run.forward {
         (knots, ctrl)
@@ -1007,6 +1111,9 @@ pub fn planar_edges_tolerance(b: &Brep) -> Option<f64> {
 /// Edges `edges` of `b`, each run forward, in `frame`'s coordinates exactly
 /// ([`planar_curves`], to [`planar_edges_tolerance`]). Splines and ellipses can also project
 /// between nonparallel planes. `None` for an edge that cannot be read exactly or is not there.
+/// Each edge has its own work budget; the edges' big nets share the one [`NET_WORK`], spent in
+/// the order of `edges`, so the result does not depend on anything but that order. An edge whose
+/// net finds it spent is `None`, as an edge not read exactly is.
 #[must_use]
 pub fn planar_edges(
     k: &Kernel,
@@ -1017,11 +1124,13 @@ pub fn planar_edges(
     let Some(tol) = planar_edges_tolerance(b) else {
         return vec![None; edges.len()];
     };
+    let mut nets = NET_WORK;
     edges
         .iter()
         .map(|e| {
             let mut work = 262_144usize;
-            edge_run(b, *e, true).and_then(|run| planar_curves(k, &run, frame, tol, &mut work))
+            edge_run(b, *e, true)
+                .and_then(|run| planar_curves_within(k, &run, frame, tol, &mut work, &mut nets))
         })
         .collect()
 }

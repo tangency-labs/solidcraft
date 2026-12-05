@@ -66,6 +66,20 @@ pub struct ThinWall {
     pub at: [f64; 3],
 }
 
+/// Two opposite parallel planar walls facing each other along a reachable setup, with clear air
+/// between them (#25862).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gap {
+    /// The two record faces.
+    pub faces: [usize; 2],
+    /// The first reachable setup both walls run along, by its index.
+    pub setup: usize,
+    /// The distance between them (mm).
+    pub width: f64,
+    /// A point in the middle of the gap.
+    pub at: [f64; 3],
+}
+
 /// What [`analyse`] found, in record order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
@@ -76,6 +90,8 @@ pub struct Report {
     pub shadows: bool,
     /// Whether the thin-wall pass ran to the end (false: too many planar faces; none reported).
     pub thin_walls_checked: bool,
+    /// Whether the gap pass ran to the end without an untested surface blocking proof of clear air.
+    pub gaps_checked: bool,
     /// The inside corners cut by a round.
     pub rounds: Vec<Round>,
     /// The sharp inside corners.
@@ -84,25 +100,29 @@ pub struct Report {
     pub undercuts: Vec<Undercut>,
     /// The walls thinner than the limit.
     pub thin_walls: Vec<ThinWall>,
+    /// The planar wall-to-wall air gaps up to the gap limit along a reachable setup.
+    pub gaps: Vec<Gap>,
 }
 
-/// The rounds, sharp corners, undercuts and thin walls of `record` against `setups` (directions
-/// the cutter comes from, each made a unit vector), with walls thinner than `min_wall` (mm)
-/// reported. Each face is read as its label says: where a face's NURBS form turns its normal
-/// against its label's, the side its shell uses is turned with it; a face whose form does not evaluate has no known side (the shell's `forward` is about the
+/// The rounds, sharp corners, undercuts, thin walls and gaps of `record` against `setups`
+/// (directions the cutter comes from, each made a unit vector), with walls thinner than `min_wall`
+/// (mm) and gaps up to `max_gap` (mm) reported. Each face is read as its label says: where a
+/// face's NURBS form turns its normal against its label's, the side its shell uses is turned with
+/// it; a face whose form does not evaluate has no known side (the shell's `forward` is about the
 /// form and may run against the label) and is left out.
 ///
 /// # Errors
 /// The kernel's refusal ([`crate::machinability::analyse`]): no setups or more than
-/// [`MAX_SETUPS`], a setup with no direction, a wall limit outside 0…10⁶ mm, or a body of more
-/// than 20000 faces.
-pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64) -> Result<Report> {
+/// [`MAX_SETUPS`], a setup with no direction, a wall or gap limit outside 0…10⁶ mm, or a body of
+/// more than 20000 faces.
+pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
     let directions: Vec<Vec3> = setups.iter().map(|s| Vec3::from(*s)).collect();
-    let found = k::analyse(&Query::new(record), &directions, min_wall)?;
+    let found = k::analyse(&Query::new(record), &directions, min_wall, max_gap)?;
     Ok(Report {
         setups: found.setups.iter().map(|d| <[f64; 3]>::from(*d)).collect(),
         shadows: found.shadows,
         thin_walls_checked: found.thin_walls_checked,
+        gaps_checked: found.gaps_checked,
         rounds: found
             .rounds
             .iter()
@@ -111,5 +131,6 @@ pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64) -> Result<Repo
         corners: found.corners.iter().map(|c| Corner { edge: c.edge, faces: c.faces, setup: c.setup, length: c.length, at: c.at.into() }).collect(),
         undercuts: found.undercuts.iter().map(|u| Undercut { face: u.face, at: u.at.into() }).collect(),
         thin_walls: found.thin_walls.iter().map(|w| ThinWall { faces: w.faces, thickness: w.thickness, at: w.at.into() }).collect(),
+        gaps: found.gaps.iter().map(|g| Gap { faces: g.faces, setup: g.setup, width: g.width, at: g.at.into() }).collect(),
     })
 }

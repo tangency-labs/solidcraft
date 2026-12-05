@@ -386,6 +386,11 @@ pub trait Seg2Geom {
     /// refined from every dip in the sampled distance, since the lowest sample can sit on the wrong
     /// part of the curve; the ends count, so a closed segment is searched from both.
     fn closest_param(&self, p: Vec2) -> f64;
+    /// How far `p` is from the segment as drawn, not from the rest of its line or circle: the
+    /// distance to its closest point ([`Seg2Geom::closest_param`]).
+    fn distance_to(&self, p: Vec2) -> f64 {
+        self.point_at(self.closest_param(p)).dist(p)
+    }
     /// The two halves of the segment (same kind, exact).
     fn split_half(&self) -> (Seg2, Seg2);
     /// Contribution to the loop's signed area (shoelace integral ½∮(x dy − y dx)).
@@ -1207,6 +1212,19 @@ mod tests {
                 assert!((circle.point_at(circle.closest_param(p)).dist(p) - 0.01).abs() < 1e-9, "sweep {sweep}, {delta}");
             }
         }
+    }
+
+    /// A point's distance from a segment is from the segment as drawn: past a line's end or an
+    /// arc's end it is the distance to that end, not to the rest of the line or circle.
+    #[test]
+    fn distance_to_is_from_the_segment_as_drawn() {
+        let v = Vec2::new;
+        let line = Seg2::Line { a: v(0.0, 0.0), b: v(10.0, 0.0) };
+        assert!((line.distance_to(v(5.0, 3.0)) - 3.0).abs() < 1e-12);
+        assert!((line.distance_to(v(13.0, 4.0)) - 5.0).abs() < 1e-12, "past the end, from the end");
+        let quarter = Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 };
+        assert!(quarter.distance_to(v(0.0, 10.0)) < 1e-9, "on the arc");
+        assert!((quarter.distance_to(v(-10.0, 0.0)) - 200f64.sqrt()).abs() < 1e-9, "on the circle past the arc, from its end");
     }
 
     #[test]

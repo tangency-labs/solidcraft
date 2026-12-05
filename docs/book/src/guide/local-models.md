@@ -6,7 +6,8 @@ controls.
 
 ## What you need
 
-- Ollama, LM Studio, or another OpenAI-compatible server running on your computer.
+- Ollama, LM Studio, Rapid-MLX (Apple Silicon Macs), or another OpenAI-compatible
+  server running on your computer.
 - A model that supports **tool calling**: this lets it ask SolidCraft to read or
   change the design. On Ollama's model page, look for the **tools** tag, or run
   `ollama show <model>` and look for `tools` under capabilities. Tool support alone
@@ -18,7 +19,7 @@ controls.
 
 1. Start your server and load or download the model you want to use.
 2. In SolidCraft, open **Preferences > AI > Add agent…** and choose the
-   **OpenAI-compatible API**. Choose Ollama, LM Studio, or a custom URL.
+   **OpenAI-compatible API**. Choose Ollama, LM Studio, Rapid-MLX, or a custom URL.
 3. Enter the server's base URL, such as `http://localhost:11434/v1` for Ollama,
    and the model name. Use **Test**, then add the endpoint.
 4. Open the **Assistant** and select your endpoint. Choose the model in the model

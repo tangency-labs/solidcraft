@@ -222,6 +222,7 @@ fn parabola_fold_is_refused_naming_its_apex_radius() {
             face,
             distance,
             largest,
+            ..
         }) = failure.reason
         else {
             panic!("t11 towards the centre: {err:?}");
@@ -512,6 +513,77 @@ fn square_boss_inset_by_half_its_width_stays_solid() {
     let want = 4008.0 - (18.2 * 18.2 * 8.2 + 0.2 * 0.2 * 2.0);
     let got = volume(&k, &mut b).unwrap();
     assert!((got - want).abs() <= 1e-8 * want, "{got} vs {want}");
+}
+
+/// The volume of the box `[-a, a] x [-b, b] x [-c, c]` intersected with the ball of radius `r`,
+/// both about the origin: each slice at height `z` is the rectangle cut by the disc of radius
+/// `rho = sqrt(r^2 - z^2)`, of area `4 int_0^min(a, rho) min(b, sqrt(rho^2 - x^2)) dx`, closed
+/// by `int sqrt(rho^2 - x^2) dx = x sqrt(rho^2 - x^2) / 2 + rho^2 asin(x / rho) / 2`, and the
+/// slices are summed by Simpson's rule over `n` steps.
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn box_ball_volume(a: f64, b: f64, c: f64, r: f64, n: usize) -> f64 {
+    use solidcore::math::det;
+    let slice = |z: f64| {
+        let rho2 = r * r - z * z;
+        if rho2 <= 0.0 {
+            return 0.0;
+        }
+        let rho = rho2.sqrt();
+        let f = |x: f64| {
+            x * (rho2 - x * x).max(0.0).sqrt() / 2.0 + rho2 * det::asin((x / rho).min(1.0)) / 2.0
+        };
+        let top = a.min(rho);
+        if rho <= b {
+            return 4.0 * f(top);
+        }
+        let xb = (rho2 - b * b).sqrt();
+        if top <= xb {
+            4.0 * b * top
+        } else {
+            4.0 * (b * xb + f(top) - f(xb))
+        }
+    };
+    let lo = -c.min(r);
+    let hi = c.min(r);
+    let h = (hi - lo) / n as f64;
+    let mut sum = slice(lo) + slice(hi);
+    for i in 1..n {
+        sum += slice(lo + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * h / 3.0
+}
+
+/// #25013: the 60 x 40 x 25 block intersected with a ball of radius 35.75 about its centre (a
+/// convex body: the block with its vertical edges and corners shaved), shelled closed at `t`.
+/// The points at least `t` inside a convex body are the block inset by `t` intersected with the
+/// ball of radius 35.75 - `t`, and the mitred offset is that set (every edge of the body is
+/// convex), so the shell is the difference of the two boxes-in-balls ([`box_ball_volume`]).
+/// From 0.7917 the inset sides meet again across the ball's band at mid-height; the shell was
+/// refused from there (0.795) on. At 0.5 it built, 4714.624022 mm³, which checks the quadrature.
+#[test]
+fn a_block_rounded_by_a_ball_shells_to_its_inset() {
+    use offset_fixture::shell;
+    use solidcore::boolean::api_brep::boolean_intersection;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_sphere};
+    let r = 35.75;
+    let outer = box_ball_volume(30.0, 20.0, 12.5, r, 200_000);
+    let want = |t: f64| outer - box_ball_volume(30.0 - t, 20.0 - t, 12.5 - t, r - t, 200_000);
+    assert!((want(0.5) - 4714.624022).abs() < 1e-5, "{}", want(0.5));
+    for t in [0.5, 0.8, 2.4, 3.0] {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 12.5), r).unwrap();
+        let body = boolean_intersection(&mut k, block, ball).unwrap();
+        let mut b = shell(&mut k, body, -t, &[]).unwrap_or_else(|e| panic!("wall {t}: {e}"));
+        assert!(brep_is_manifold_solid(&b).unwrap());
+        let got = volume(&k, &mut b).unwrap();
+        let want = want(t);
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "wall {t}: {got} vs {want}"
+        );
+    }
 }
 
 /// #25012: a 4.8 mm cube centred on the top of a cylinder of radius `r` and height `h`, shelled

@@ -1519,6 +1519,69 @@ pub fn circle_top_fit(
     Ok(out)
 }
 
+/// Not upstream (solidcraft#25137): the largest radius that keeps a length of the rail of
+/// `solver`, whose ends its corners cut back past each other by `overlap` at its radius, with
+/// the edge it blends. Each corner cuts the rail back by a length in proportion to the radius
+/// where every face about the corner is a plane and the ball is one radius (a figure of planes
+/// scaled about the vertex), so the rail keeps `L - s r` of the edge's length `L`, `s` the two
+/// corners' cut per radius: `L - s r = -overlap` at the radius `r`, and the largest radius that
+/// keeps any is `L / s = L r / (L + overlap)`, open, so less the fit margin (1000 times the
+/// edge's tolerance, as [`corner_takes_per_radius`]'s fit has it). `None` for a ball not of one
+/// radius, or a face about either end that is not a plane.
+///
+/// # Errors
+///
+/// Those of the topology lookups and the edge's length.
+pub fn rail_ends_cross_fit(
+    k: &Kernel,
+    target: &Brep,
+    solver: &SolverObject,
+    overlap: f64,
+) -> Result<Option<(f64, EdgeId)>> {
+    let (rolls, law) = rolls_a_ball(solver);
+    if !rolls || law {
+        return Ok(None);
+    }
+    let Some(eu) = solver.base().edgeuse(0)? else {
+        return Ok(None);
+    };
+    let Some(e) = crate::topology::edgeuse::p1::edge(target, eu)? else {
+        return Ok(None);
+    };
+    let radius = solver
+        .base()
+        .surface(0)?
+        .ok_or_else(offset_surface_missing)?
+        .surface
+        .offset_distance()
+        .abs();
+    for v in [
+        edge::vertex(target, e)?,
+        edge::other_vertex(target, e, edge::vertex(target, e)?)?,
+    ] {
+        let Some(v) = v else {
+            return Ok(None);
+        };
+        for f in crate::topology::vertex::faces(target, v)? {
+            let plane = crate::topology::face::p2::surface(target, f)?
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+            if !plane {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(curve) = edge::evaluation_curve(target, e)? else {
+        return Ok(None);
+    };
+    let length = curve.length(k, &edge::interval(target, e)?, EFF_ZERO)?;
+    if !(length > 0.0 && radius > 0.0 && overlap >= 0.0) {
+        return Ok(None);
+    }
+    let margin = 1000.0 * edge::tolerance(target, e)?;
+    let fit = length * radius / (length + overlap) - margin;
+    Ok(Some((fit.max(0.0), e)))
+}
+
 /// `sm_CornerTakesPerRadius(crV, crEdge, crBlended, ...)` (the fork's, a3d6d81): how far
 /// along the blended edge `e`, per unit of radius, the corner at its vertex `v` takes it.
 /// A convex corner of three planar faces whose three edges are all in `blended` (blended

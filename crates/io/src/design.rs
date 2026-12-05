@@ -141,11 +141,59 @@ const SAVE_LIMITS: Limits = Limits { max_expanded: || usize::MAX, part_limit: |_
 /// bytes don't come from outside and a save may be over that limit (#18686).
 const WRITTEN_LIMITS: Limits = Limits { check_size: |_| Ok(()), ..SAVE_LIMITS };
 
-/// The Deflate level of a part: STEP sources take [`STEP_LEVEL`], and so does a mesh past the file
-/// limit: level 1 of a large payload leaves more on disk, and that part exists only because
-/// compression is what makes it fit. Everything else is level 1.
+/// Deflate level for the saved model (`cache/bodies.bin` and `cache/model.json`). The encoded
+/// bodies repeat a lot, and level 1's fixed Huffman codes leave about half of it on disk: the
+/// bodies of a 1,280-body design took 1.77 MB at level 1 and 0.93 MB at level 6, for 32 ms more
+/// in a save of about 180 ms, and they read back faster (#19988).
+pub const SAVED_MODEL_LEVEL: i64 = 6;
+
+/// The Deflate levels a save may be asked to write the saved model at.
+pub const SAVED_MODEL_LEVELS: std::ops::RangeInclusive<u8> = solidcraft_doc::metadata::CACHE_LEVELS;
+
+/// The level one save writes the saved model at (#19988), from what may name one, first to last:
+/// the save's own `explicit` level (`file.save`'s `cache_level`), the level the design `file`
+/// carries ([`solidcraft_doc::Metadata::cache_level`]), the `preference` of whoever saves (the
+/// window's "Saved model compression", which an organization's policy may have set), then
+/// [`SAVED_MODEL_LEVEL`]. A level outside [`SAVED_MODEL_LEVELS`] names nothing.
+pub fn saved_model_level(explicit: Option<u8>, file: Option<u8>, preference: Option<u8>) -> u8 {
+    let default = u8::try_from(SAVED_MODEL_LEVEL).unwrap_or(*SAVED_MODEL_LEVELS.start());
+    [explicit, file, preference].into_iter().flatten().find(|level| SAVED_MODEL_LEVELS.contains(level)).unwrap_or(default)
+}
+
+thread_local! {
+    /// The level the saves this thread is writing were asked for ([`with_saved_model_level`]).
+    static ASKED_SAVED_MODEL_LEVEL: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `write` (a save on this thread) with the saved model deflated at `level` instead of
+/// [`SAVED_MODEL_LEVEL`]; `None` changes nothing. A level outside [`SAVED_MODEL_LEVELS`] is
+/// brought into it. Nothing else in the file changes, and every release reads any level. The
+/// level before is back when `write` returns, however it returns.
+pub fn with_saved_model_level<T>(level: Option<u8>, write: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.set(self.0));
+        }
+    }
+    let Some(level) = level else { return write() };
+    let level = level.clamp(*SAVED_MODEL_LEVELS.start(), *SAVED_MODEL_LEVELS.end());
+    let _restore = Restore(ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.replace(Some(level))));
+    write()
+}
+
+/// The Deflate level of a part: the saved model takes the level the save was asked for
+/// ([`with_saved_model_level`]), else the design's own (the writers set it), else [`SAVED_MODEL_LEVEL`]; STEP sources take [`STEP_LEVEL`], and
+/// so does a mesh past the file limit: level 1 of a large payload leaves more on disk, and that
+/// part exists only because compression is what makes it fit. Everything else is level 1.
 fn part_level(name: &str, length: usize) -> i64 {
-    if name.ends_with(".step") || name.ends_with(".records") || (name.ends_with(".mesh") && length > max_part()) { STEP_LEVEL } else { 1 }
+    if native_cache::ENTRIES.contains(&name) {
+        ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.get()).map_or(SAVED_MODEL_LEVEL, i64::from)
+    } else if name.ends_with(".step") || name.ends_with(".records") || (name.ends_with(".mesh") && length > max_part()) {
+        STEP_LEVEL
+    } else {
+        1
+    }
 }
 
 /// A design container being written, within [`LIMITS`].
@@ -240,7 +288,12 @@ pub fn write_design_container_with_thumbnail(
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
-    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+    // A design's own level is for every save of it, also one that goes straight to this writer; a
+    // level the save was asked for still wins (#19988).
+    let own = if ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.get()).is_none() { doc.metadata.cache_level() } else { None };
+    with_saved_model_level(own, || {
+        reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+    })
 }
 
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
@@ -1048,6 +1101,57 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         let document = self.reader.document(max_design()).ok()?;
         native_cache::read_geometry_before_document(&mut self.reader, &document).ok()
     }
+}
+
+/// What an export stamp records of a design, and what a check of a stamped export compares it with
+/// ([`design_stamp_facts`]). Digests are SHA-256 in lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignStampFacts {
+    /// The design's content fingerprint ([`design_content_sha256`]).
+    pub content: String,
+    /// The verified provenance, for a container that carries a provenance entry.
+    pub provenance: Option<ProvenanceReport>,
+    /// The SHA-256 of the newest provenance record's exact bytes: the head of the chain, which
+    /// names the whole signed history. None without a readable chain.
+    pub head: Option<String>,
+    /// The content fingerprint each verified record signed, oldest first.
+    pub signed_contents: Vec<String>,
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // Writing to a `String` cannot fail.
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// A design's stamp facts from its file's bytes: its content fingerprint and, for a container with
+/// a provenance entry, what that entry says. A plain JSON design has no provenance.
+pub fn design_stamp_facts(bytes: &[u8]) -> Result<DesignStampFacts> {
+    let content = design_content_sha256(bytes)?;
+    let verified = if is_design_container(bytes) {
+        let mut reader = PackageReader::new(Cursor::new(bytes))?;
+        provenance::verify_with_contents(&mut reader)
+    } else {
+        None
+    };
+    let (provenance, contents) = match verified {
+        Some((report, contents)) => (Some(report), contents),
+        None => (None, Vec::new()),
+    };
+    let head = provenance.as_ref().and_then(|report| report.chain.records.last()).map(|record| hex_digest(&provenance::sha256(record)));
+    Ok(DesignStampFacts { content, provenance, head, signed_contents: contents.iter().map(|digest| hex_digest(digest)).collect() })
+}
+
+/// [`design_stamp_facts`] for a design file on disk (or the browser's storage).
+pub fn design_stamp_facts_file(path: &str) -> Result<DesignStampFacts> {
+    let source = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+    design_stamp_facts(&bytes)
 }
 
 /// Fingerprint the authored design. A container contributes its document and every other
@@ -3562,6 +3666,7 @@ mod tests {
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
             transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            metadata: Default::default(),
             bodies: vec![0],
             items: Vec::new(),
             left_out: Vec::new(),
@@ -4297,6 +4402,42 @@ mod tests {
             write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, 70_000, ContainerContents::Design, None).unwrap();
         assert!(!DesignContainerReader::new(Cursor::new(&dropped)).unwrap().has_model_cache());
         assert!(take_last_cache_refusal().is_some());
+    }
+
+    /// The converted STEP imports a design's open keeps ([`ImportCache::step_store`]) are found
+    /// only under their own key, read back as written, count against the cache's budget with the
+    /// opened files, and go with the cache when it is cleared; a damaged entry is a miss.
+    #[test]
+    fn kept_step_imports_are_found_only_under_their_key_and_cleared_with_the_cache() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = ImportCache::new(dir.clone());
+        let store = cache.step_store().expect("a build that trusts its caches keeps imports");
+        assert_eq!(Some(store.identity().to_owned()), native_cache::import_store_identity(), "keyed as the model cache is, but the document");
+        let key = "a".repeat(64);
+        let bytes: Vec<u8> = (0..100_000u32).flat_map(|n| (n % 251).to_le_bytes()).collect();
+        assert!(store.read(&key).is_none());
+        store.write(&key, &bytes);
+        assert_eq!(store.read(&key), Some(bytes.clone()));
+        assert!(store.read(&"b".repeat(64)).is_none(), "another key is another import");
+        assert!(store.read("../escape").is_none(), "only this cache's own names");
+        let path = dir.join(format!("{key}.step-import"));
+        assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64, "kept compressed");
+        // Damaged on disk: a miss, never an error.
+        let mut damaged = std::fs::read(&path).unwrap();
+        damaged.truncate(damaged.len() / 2);
+        std::fs::write(&path, &damaged).unwrap();
+        assert_ne!(store.read(&key), Some(bytes.clone()));
+        // The budget is the cache's: a kept import that does not fit is not kept.
+        cache.budget = 64;
+        let small = cache.step_store().unwrap();
+        small.write(&"c".repeat(64), &bytes);
+        assert!(small.read(&"c".repeat(64)).is_none());
+        store.write(&key, &bytes);
+        let cache = ImportCache::new(dir.clone());
+        assert_eq!(cache.clear().unwrap(), 1, "cleared with the opened files");
+        assert!(store.read(&key).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5768,6 +5909,79 @@ mod tests {
         reader.hydrated = max_expanded() - length;
         assert!(reader.blob(reference, "mesh_blob", "mesh").is_ok());
         assert!(reader.blob(reference, "mesh_blob", "mesh").unwrap_err().to_string().contains("resolved payloads too large"));
+    }
+
+    /// #19988: one save's level is the save's own, else the design's, else the preference, else
+    /// the default; a level out of range is passed over.
+    #[test]
+    fn a_saves_level_is_its_own_then_the_designs_then_the_preference_then_the_default() {
+        assert_eq!(saved_model_level(Some(2), Some(4), Some(9)), 2, "the save's own level wins");
+        assert_eq!(saved_model_level(None, Some(4), Some(9)), 4, "then the design's");
+        assert_eq!(saved_model_level(None, None, Some(9)), 9, "then the preference");
+        assert_eq!(i64::from(saved_model_level(None, None, None)), SAVED_MODEL_LEVEL, "then the default");
+        assert_eq!(saved_model_level(Some(0), Some(10), Some(3)), 3, "a level out of range names nothing");
+        assert_eq!(i64::from(saved_model_level(Some(200), Some(0), Some(77))), SAVED_MODEL_LEVEL);
+        for level in SAVED_MODEL_LEVELS {
+            assert_eq!(saved_model_level(Some(level), None, None), level);
+        }
+    }
+
+    /// The saved model is deflated at [`SAVED_MODEL_LEVEL`] by a plain save and a compact one
+    /// alike, smaller than level 1 left it, and reads back as the same bodies (#19988).
+    #[test]
+    fn the_saved_model_is_deflated_at_its_own_level_under_either_policy() {
+        use std::io::Write as _;
+        let deflated = |bytes: &[u8], level: u32| {
+            let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap().len() as u64
+        };
+        let boxes = (1..=24)
+            .map(|i| {
+                solidcraft_kernel::box_solid(
+                    solidcraft_kernel::api::record::Vec3::ZERO,
+                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let model = saved_model(boxes);
+        let doc = document();
+        for policy in [DesignCompression::Fast, DesignCompression::Compact] {
+            let bytes = write_design_container_with_cache(&doc, policy, None, Some(&model)).unwrap();
+            let raw = parts(&bytes);
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            for name in native_cache::ENTRIES {
+                let entry = archive.by_name(name).unwrap();
+                assert_eq!(entry.compression(), zip::CompressionMethod::Deflated, "{name} under {policy:?}");
+                assert_eq!(entry.compressed_size(), deflated(&raw[name], SAVED_MODEL_LEVEL as u32), "{name} under {policy:?}");
+            }
+            let bodies = archive.by_name("cache/bodies.bin").unwrap().compressed_size();
+            assert!(bodies < deflated(&raw["cache/bodies.bin"], 1), "level 1 left the bodies no larger under {policy:?}");
+            assert_eq!(read_design_geometry(&bytes).unwrap().bodies.len(), 24);
+        }
+        // A save asked for a level writes the saved model at it, and only that save.
+        let size = |bytes: &[u8]| zip::ZipArchive::new(Cursor::new(bytes)).unwrap().by_name("cache/bodies.bin").unwrap().compressed_size();
+        let write = || write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+        let raw = parts(&write())["cache/bodies.bin"].clone();
+        for level in [1, 4, 9] {
+            let bytes = with_saved_model_level(Some(level), write);
+            assert_eq!(size(&bytes), deflated(&raw, u32::from(level)), "level {level}");
+            assert_eq!(read_design_geometry(&bytes).unwrap().bodies.len(), 24, "level {level}");
+        }
+        assert_eq!(size(&with_saved_model_level(Some(0), write)), deflated(&raw, 1), "a level under the range is level 1");
+        assert_eq!(size(&with_saved_model_level(Some(200), write)), deflated(&raw, 9), "a level over the range is level 9");
+        assert_eq!(size(&with_saved_model_level(None, write)), deflated(&raw, SAVED_MODEL_LEVEL as u32));
+        assert_eq!(size(&write()), deflated(&raw, SAVED_MODEL_LEVEL as u32), "the level asked for ends with its save");
+        // A design with a level of its own is written at it by the writer itself, and a level the
+        // save was asked for wins over it.
+        let mut own = doc.clone();
+        own.metadata.set(solidcraft_doc::metadata::Owner::Design, solidcraft_doc::metadata::CACHE_LEVEL, serde_json::json!(1)).unwrap();
+        let write_own = || write_design_container_with_cache(&own, DesignCompression::Fast, None, Some(&model)).unwrap();
+        let raw_own = parts(&write_own())["cache/bodies.bin"].clone();
+        assert_eq!(size(&write_own()), deflated(&raw_own, 1), "the design's own level");
+        assert_eq!(size(&with_saved_model_level(Some(9), write_own)), deflated(&raw_own, 9), "the level asked for wins");
+        assert_eq!(size(&write()), deflated(&raw, SAVED_MODEL_LEVEL as u32), "another design is not touched by it");
     }
 
     #[test]
