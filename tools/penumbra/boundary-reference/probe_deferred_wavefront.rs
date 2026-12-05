@@ -50,7 +50,8 @@ fn main() -> Result<()> {
     let return_leg = camera_leg || run_mode.as_deref() == Some("--retained-support-return");
     let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
     const GRID_SLOTS: usize = 128;
-    let grid_return = run_mode.as_deref() == Some("--camera-owned-return");
+    let grid_chain = run_mode.as_deref() == Some("--camera-owned-chain");
+    let grid_return = grid_chain || run_mode.as_deref() == Some("--camera-owned-return");
     let grid_owned = grid_return || run_mode.as_deref() == Some("--camera-owned");
     let grid_hop = grid_owned || run_mode.as_deref() == Some("--camera-hop");
     let grid_bounce = grid_hop || run_mode.as_deref() == Some("--camera-bounce");
@@ -95,6 +96,13 @@ fn main() -> Result<()> {
     input.read_exact(&mut geometry)?;
     input.read_exact(&mut tree)?;
     input.read_exact(&mut flags)?;
+    // The test wire requests its own bounded number of post-return
+    // events. Older callers use none and keep their original protocol.
+    let chain_steps = if grid_chain {
+        let steps = word(&flags, 4);
+        if !(1..=9).contains(&steps) {return Err("invalid deep optical event count".into());}
+        steps
+    } else {0};
     if grid_owned {
         let launch = camera_bytes[7984..8000].try_into()?;
         if camera_bytes[8008..8016] != [0;8] {
@@ -429,6 +437,62 @@ fn main() -> Result<()> {
                 let n=word(&returned,0) as usize;
                 if n>n_support {return Err("invalid support-return continuation count".into());}
                 output.write_all(&returned[..4*(1+n)])?;
+                if !grid_chain { return Ok(()); }
+
+                // Repeatedly keep only paths which actually stayed in
+                // glass. Queue membership and medium are measured, not
+                // inferred from a reply or its anticipated stochastic branch.
+                let mut previous = supports;
+                let mut output_queue = returned;
+                let mut n = n;
+                for epoch in 721u32..721+chain_steps {
+                    let before = readback(&device,&queue,&paths,size)?;
+                    let (bind, incoming, next) = if epoch&1==1 {(&odd,&q1,&q0)} else {(&even,&q0,&q1)};
+                    let mut interior = vec![false; pixels as usize];
+                    let mut count = 0usize;
+                    support_queue.fill(0);
+                    for entry in 0..n {
+                        let i=word(&output_queue,4*(1+entry)) as usize;
+                        if i>=pixels as usize || !previous[i] {
+                            return Err("untracked continuation after support return".into());
+                        }
+                        if word(&before,176*i+172)==0 {continue;}
+                        if interior[i] {return Err("duplicate interior reflection".into());}
+                        interior[i]=true;
+                        count+=1;
+                        support_queue[4*count..4*(count+1)].copy_from_slice(&(i as u32).to_le_bytes());
+                    }
+                    support_queue[..4].copy_from_slice(&(count as u32).to_le_bytes());
+                    queue.write_buffer(incoming,0,&support_queue);
+                    queue.write_buffer(next,0,&[0;4]);
+                    queue.write_buffer(&deferred,0,&epoch.to_le_bytes());
+                    queue.write_buffer(&deferred,16,&[0;32*GRID_SLOTS]);
+                    dispatch(bind,&[&intersect]);
+                    let parked=readback(&device,&queue,&deferred,pending_size)?;
+                    output.write_all(&parked)?;
+                    output.flush()?;
+                    if word(&parked,8)!=0 ||
+                        interior.iter().enumerate().any(|(i,yes)| word(&parked,16+32*i)!=u32::from(*yes)) {
+                        return Err("untracked repeated optical event".into());
+                    }
+                    if count==0 {break;}
+                    input.read_exact(&mut answers)?;
+                    queue.write_buffer(&deferred,pending_size,&answers);
+                    dispatch(bind,&[&resume]);
+                    let claimed=readback(&device,&queue,&deferred,pending_size)?;
+                    output.write_all(&claimed)?;
+                    output.write_all(&readback(&device,&queue,&paths,size)?)?;
+                    if interior.iter().enumerate().any(|(i,yes)| word(&claimed,16+32*i)!=2*u32::from(*yes)) {
+                        return Ok(());
+                    }
+                    dispatch(bind,&[&shade]);
+                    output.write_all(&readback(&device,&queue,&paths,size)?)?;
+                    output_queue=readback(&device,&queue,next,support_queue.len() as u64)?;
+                    n=word(&output_queue,0) as usize;
+                    if n>count {return Err("invalid deep continuation count".into());}
+                    output.write_all(&output_queue[..4*(1+n)])?;
+                    previous=interior;
+                }
                 return Ok(());
             }
             if grid_hop {

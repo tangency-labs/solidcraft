@@ -111,7 +111,14 @@ def certify_owned_absorption(snapshot, camera, prefix, retained, owner, absorber
 
 
 
-def certify_reflected_exit(snapshot, support, retained, *, candidate_limit=8192):
+@dataclass(frozen=True)
+class OwnedReturnWitness:
+    revision: str
+    incident: Ray
+    event: Event
+
+
+def certify_reflected_exit(snapshot, support, retained, *, candidate_limit=8192, retain_event=False):
     """Continue from a uniquely proved support, consuming only its exact zero.
 
     Diagnostic callers obtain support with certify_owned_absorption before
@@ -146,4 +153,59 @@ def certify_reflected_exit(snapshot, support, retained, *, candidate_limit=8192)
                               prior.endpoint,OriginWords.from_point(zero,first.point),
                               OriginWords.from_point(zero,(target.t,0,0)),point==retained.origin)
     _,_,word = distance_words(carry.ray,target.t,target.t)
-    return exact,struct.unpack("<f",struct.pack("<I",word))[0]
+    mm = struct.unpack("<f",struct.pack("<I",word))[0]
+    return (exact, mm, OwnedReturnWitness(snapshot.revision, carry.ray, first)) if retain_event else (exact, mm)
+
+
+def certify_after_internal_reflection(snapshot, previous, retained, owner, support_owner,
+                                       *, candidate_limit=8192):
+    """Prove the next event from the exact previous owner boundary, not the
+    rounded GPU origin. The previous witness comes from certify_reflected_exit.
+    """
+    from optical_medium_distance import distance_words
+
+    if not isinstance(previous, OwnedReturnWitness) or previous.revision != snapshot.revision:
+        raise Unresolved("the previous return belongs to a different geometry capture")
+    incident, source = previous.incident, previous.event
+    if (source.kind != "glass-exit" or source.medium_before != owner or
+            len(source.hits) != 1 or source.hits[0].triangle.owner != owner or
+            owner <= 0 or support_owner <= 0 or owner == support_owner):
+        raise Unresolved("the previous event is not a unique owned glass boundary")
+    zero = (Fraction(0),) * 3
+    anchor = OriginWords.from_point(zero, source.point)
+    if any(not low <= point <= high for point, (low, high) in
+           zip(retained.origin, anchor.enclose(), strict=True)):
+        raise Unresolved("the reflected origin disagrees with the exact previous boundary")
+    continuation = Continuation.from_hit(incident, source, retained.direction, "reflect",
+                                         snapshot.revision)
+    if continuation.medium != owner:
+        raise Unresolved("glass reflection changed the occupied medium")
+    incident = continuation.ray
+    visible = snapshot.finite_visibility(incident, end=2**20, continuation=continuation,
+                                         max_candidates=candidate_limit)
+    if visible.state == "opaque-blocked" and len(visible.blocker) == 1:
+        target = visible.blocker[0]
+        if target.triangle.owner != support_owner or not target.entry:
+            raise Unresolved("the next opaque hit is not the nominated conductor")
+        endpoint = incident.at(target.t)
+        mode = 6
+    else:
+        event = visible.event
+        if (event is None or event.kind != "glass-exit" or len(event.hits) != 1 or
+                event.medium_before != owner or event.medium_if_transmitted != 0):
+            raise Unresolved("the next event is not a unique exit of the occupied glass")
+        target = event.hits[0]
+        endpoint = event.point
+        mode = 5
+    if target.t <= 0 or target.triangle == source.hits[0].triangle:
+        raise Unresolved("a consumed zero cannot become a positive optical leg")
+    proof = OwnedIntersection(
+        snapshot.revision, source.hits[0].triangle.primitive, target.triangle.primitive,
+        owner, anchor, OriginWords.from_point(zero, endpoint),
+        OriginWords.from_point(zero, (target.t, 0, 0)), retained.origin == source.point,
+    )
+    _, _, word = distance_words(incident, target.t, target.t)
+    mm = struct.unpack("<f",struct.pack("<I",word))[0]
+    witness = (OwnedAbsorption(proof, mm, incident, target) if mode == 6 else
+               OwnedReturnWitness(snapshot.revision, incident, event))
+    return proof, mm, mode, witness

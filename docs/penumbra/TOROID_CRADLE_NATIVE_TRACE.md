@@ -215,3 +215,40 @@ original Opus lighting. The actual Opus V preflight still rejects the
 toroid/cradle pair (indices 233 and 238); all 30 original transparent-
 shadow settings are kept. Reply execution for curved contact and
 physical visibility with the authored finite lights are separate gates.
+
+## Repeated glass/metal transport
+
+Test the retained toroid and cradle with the native owned camera grid
+using the bounded chain mode. After the first rough conductor return,
+the CPU keeps the exact previous surface witness and the GPU supplies
+the actual outgoing direction. The exact BVH oracle consumes only the
+owned zero, finds the next strictly positive event, and binds it to the
+same geometry capture, owner, sample, full-film pixel and bounce epoch.
+It can authorize a different glass face or a second hit of the same
+explicit conductor. It does not hand ownership to an unknown opaque
+body, invent a metric distance from a rounded origin, or count an
+unresolved event as an exit.
+
+In the fitted actual-geometry camera grid, at sample ordinal 12 one
+path returns to the titanium-reference support at event 10, and then
+stays inside the toroid at events 11 and 12. The reference checks the
+rough draw and RGB attenuation at each segment rather than assuming
+that one metal hit terminates the path. Depth-exhausted paths are
+reported separately from escapes. Tests also refuse a foreign
+capture, wrong support, shifted certified origin, and wrong side; a
+stale last reply after the next internal reflection cannot install
+even the preceding valid replies in that batch.
+
+On RX 9070 XT and llvmpipe the seven ordinals agree in both packed
+orders: for each adapter/order 145 second events, eight first
+rough-return legs, three later repeat hits on the same rough support,
+and four paths still inside at the 12-event diagnostic limit. All
+44 malformed-batch controls (both adapters and orders) fail atomically.
+The CPU boundary suite has 298 passes and one skip.
+
+The diagnostic compiles separately from the registered tile-audit
+types; its optical capture tag remains the existing self-contained
+wire implementation. This is a staged transport proof on authentic
+retained geometry with an explicit optical material reference, not
+general interpenetrating-mesh admission, a test of the full Opus
+lighting, or a full image.

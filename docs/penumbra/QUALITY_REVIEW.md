@@ -6,6 +6,14 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Repeated optical ownership on the retained toroid/cradle pair
+
+The [native exact-chain diagnostic](TOROID_CRADLE_NATIVE_TRACE.md#repeated-glassmetal-transport)
+now follows the camera ray through up to 12 surface events in its
+bounded proof. At ordinal 12 a ray reaches the same rough support a
+second time, then continues inside the toroid. Unknown ownership and
+the original full-scene safety gates still fail closed.
+
 ## Native tiled capture binds the actual job and uploaded lights
 
 The opt-in tiled dispatch audit now covers job and scene identity,

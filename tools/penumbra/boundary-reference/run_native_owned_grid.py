@@ -15,7 +15,7 @@ from certified_bvh import CertifiedBvh
 from contact_conductor_reference import TEST_REFERENCE, TI_REFERENCE, contact_planes
 from optical_medium_distance import distance_words
 from owned_glass_exit import (_owned_start,certify_owned_absorption,certify_owned_exit,
-                              certify_reflected_exit)
+                              certify_reflected_exit,certify_after_internal_reflection,OwnedAbsorption)
 from probe_process import probe_process
 from run_deferred_glass_wavefront import PATH_BYTES,encode_owned_exit,path_ray,read_exact
 from run_native_camera_grid import fitted,request,verify,verify_bounce
@@ -25,6 +25,7 @@ from transport_history import Step
 
 CAP=128
 EPOCH=719
+CHAIN_STEPS=9
 
 
 def capture_words(camera,geometry,tree):
@@ -190,11 +191,13 @@ def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=
     return counts
 
 
-def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,tags,corrupt=None):
+def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,tags,
+                       corrupt=None,*,follow_chain=False,material=None):
     parked=read_exact(p.stdout,bank)
     answers=bytearray(CAP*128)
     need_return = set(ids) & {i for i,(_,_,mode,_) in expected.items() if mode==6}
     return_proofs={}
+    exact_sources={}
     paths={}
     for i,sample in enumerate(samples):
         after=final[i*PATH_BYTES:(i+1)*PATH_BYTES]
@@ -207,7 +210,8 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
         if (state,epoch,ordinal,pixel,source,owner,why)!=(
                 1,EPOCH+1,sample.ordinal,sample.film_index,stop.intersection.primitive,0x3f800000,8):
             raise ValueError("rough return did not carry its exact support ownership")
-        proof,mm=certify_reflected_exit(layout,stop,path_ray(after))
+        proof,mm,previous=certify_reflected_exit(layout,stop,path_ray(after),retain_event=True)
+        exact_sources[i]=previous
         raw=bytearray(encode_owned_exit(proof,epoch=epoch,sample=ordinal,pixel=pixel,
                                        source_slot=source,hit_slot=proof.primitive))
         struct.pack_into("<I",raw,28,4)
@@ -215,7 +219,8 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
         tag_answer(raw,tags)
         answers[128*i:128*(i+1)]=raw
         return_proofs[i]=(proof,mm,4,None)
-    if corrupt:
+    bad_third=corrupt in ("stale-rough-return","wrong-return-capture")
+    if bad_third:
         if len(return_proofs) < 2:
             raise ValueError("rough-return reject control needs two live support legs")
         # Only the last row is wrong. Earlier valid proofs must not commit.
@@ -230,7 +235,7 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
     p.stdin.flush()
     claimed=read_exact(p.stdout,bank)
     installed=read_exact(p.stdout,len(samples)*PATH_BYTES)
-    if corrupt:
+    if bad_third:
         if claimed!=parked or installed!=final:
             raise ValueError("stale rough-return reply partially modified the batch")
         return {f"{corrupt}-rejected":1}
@@ -240,11 +245,83 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
     count=struct.unpack("<I",read_exact(p.stdout,4))[0]
     outgoing=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
     counts=verify_second(samples,paths,geometry,return_proofs,after,outgoing,ior=ior,sigma=sigma)
-    return {f"rough-return-{key}":value for key,value in counts.items()}
+    report=Counter({f"rough-return-{key}":value for key,value in counts.items()})
+    if follow_chain:
+        report.update(check_internal_return(samples,layout,geometry,exact_sources,after,outgoing,p,
+                      bank,ior,sigma,tags,material,corrupt=corrupt=="stale-after-reflection"))
+    return report
 
 
-def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA, rough_support=False, follow_return=False, packed_material=None):
-    corrupt_return = corrupt in ("stale-rough-return","wrong-return-capture")
+def check_internal_return(samples,layout,geometry,exact_sources,previous,ids,p,bank,ior,sigma,tags,
+                          material,*,corrupt=False):
+    """Continue an exact path after a stochastic reflection, up to 12 events."""
+    report=Counter()
+    for epoch_expected in range(EPOCH+2,EPOCH+2+CHAIN_STEPS):
+        parked=read_exact(p.stdout,bank)
+        answers=bytearray(CAP*128)
+        expected={}
+        next_sources={}
+        paths={}
+        live=set(ids)
+        if not live <= exact_sources.keys():
+            raise ValueError("the return queue changed source ownership")
+        for i,sample in enumerate(samples):
+            before=previous[i*PATH_BYTES:(i+1)*PATH_BYTES]
+            paths[sample.film_index]=("after-return",before,i in live)
+            state,epoch,ordinal,pixel,source,owner,_,why=struct.unpack_from("<8I",parked,16+32*i)
+            if i not in live or struct.unpack_from("<f",before,172)[0]==0.:
+                if state: raise ValueError("an unrelated or exterior ray entered the deep queue")
+                continue
+            witness=exact_sources[i]
+            from_support=isinstance(witness,OwnedAbsorption)
+            primitive=witness.intersection.primitive if from_support else witness.event.hits[0].triangle.primitive
+            if (state,epoch,ordinal,pixel,source,owner,why)!=(
+                    1,epoch_expected,sample.ordinal,sample.film_index,primitive,
+                    0x3f800000,8 if from_support else 2):
+                raise ValueError("invalid scope of a repeated contact ticket")
+            if from_support:
+                proof,mm,next_witness=certify_reflected_exit(layout,witness,path_ray(before),retain_event=True)
+                mode=4
+            else:
+                proof,mm,mode,next_witness=certify_after_internal_reflection(layout,witness,path_ray(before),1,2)
+            raw=bytearray(encode_owned_exit(proof,epoch=epoch,sample=ordinal,pixel=pixel,
+                                           source_slot=source,hit_slot=proof.primitive))
+            struct.pack_into("<I",raw,28,mode)
+            struct.pack_into("<f",raw,92,mm)
+            tag_answer(raw,tags)
+            answers[128*i:128*(i+1)]=raw
+            expected[i]=(proof,mm,mode,None)
+            next_sources[i]=next_witness
+        if not expected and not corrupt:
+            return report
+        if corrupt:
+            if len(expected)<2:
+                raise ValueError("late deep-leg rejection needs two independently certified paths")
+            struct.pack_into("<I",answers,128*max(expected),epoch_expected-1)
+        p.stdin.write(answers)
+        p.stdin.flush()
+        claimed=read_exact(p.stdout,bank)
+        installed=read_exact(p.stdout,len(samples)*PATH_BYTES)
+        if corrupt:
+            if claimed!=parked or installed!=previous:
+                raise ValueError("a stale deep-leg reply partially changed the batch")
+            return {"stale-after-reflection-rejected":1}
+        if any(struct.unpack_from("<I",claimed,16+32*i)[0]!=2 for i in expected):
+            raise ValueError("repeated exact optical event was not accepted")
+        previous=read_exact(p.stdout,len(samples)*PATH_BYTES)
+        count=struct.unpack("<I",read_exact(p.stdout,4))[0]
+        ids=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
+        counts=verify_second(samples,paths,geometry,expected,previous,ids,ior=ior,sigma=sigma,
+                             material=material)
+        report.update({f"event-{epoch_expected-EPOCH+2}-{key}":value for key,value in counts.items()})
+        exact_sources=next_sources
+    retained=sum(struct.unpack_from("<f",previous,i*PATH_BYTES+172)[0]!=0. for i in ids)
+    if retained:
+        report["diagnostic-depth-exhausted-still-in-glass"]=retained
+    return report
+
+def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA, rough_support=False, follow_return=False, follow_chain=False, packed_material=None):
+    corrupt_return = corrupt in ("stale-rough-return","wrong-return-capture","stale-after-reflection")
     wrong_finish = corrupt=="wrong-finish"
     wrong_support = corrupt=="wrong-support"
     stale_capture = corrupt=="stale-capture"
@@ -266,10 +343,13 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
     camera[7984:8000]=secrets.token_bytes(16)
     tags=capture_words(camera,geometry,tree)
     body=bytes(camera)+body[8016:]
+    if follow_chain:
+        body=body[:-4]+struct.pack("<I",CHAIN_STEPS)
     n=len(samples)
     base_len=2*n*PATH_BYTES+4*(1+n)
     bank=16+32*CAP
-    with probe_process([exe,"--camera-owned-return" if follow_return else "--camera-owned"]) as p:
+    mode="--camera-owned-chain" if follow_chain else "--camera-owned-return" if follow_return else "--camera-owned"
+    with probe_process([exe,mode]) as p:
         p.stdin.write(body)
         p.stdin.flush()
         _,_,base,kinds=verify(samples,layout,read_exact(p.stdout,base_len))
@@ -326,7 +406,9 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         ids=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
         counts=verify_second(samples,paths,geometry,expected,final,ids,ior=ior,sigma=sigma,material=material)
         if follow_return:
-            counts.update(check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,tags,corrupt if corrupt_return else None))
+            counts.update(check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,tags,
+                          corrupt if corrupt_return else None,follow_chain=follow_chain,
+                          material=material))
         if p.communicate(timeout=10)[0] or p.returncode:
             raise ValueError("unexpected mixed ownership output")
         return counts
@@ -342,8 +424,11 @@ if __name__=="__main__":
     p.add_argument("--support-roughness",type=float,help="perceptual roughness from the separately checked finish")
     p.add_argument("--support-model",choices=(TEST_REFERENCE,TI_REFERENCE),default=TEST_REFERENCE)
     p.add_argument("--follow-rough-return",action="store_true")
+    p.add_argument("--follow-chain",action="store_true",
+                   help="check up to twelve exact optical events from the camera")
     p.add_argument("--ordinals",type=int,nargs="+",default=[0,7])
     args=p.parse_args()
+    args.follow_rough_return |= args.follow_chain
     if args.support_roughness is not None and not 0.1 <= args.support_roughness <= 1.:
         p.error("support roughness must be within [0.1,1]")
     if any(not 0<=value<2**32 for value in args.ordinals) or len(args.ordinals)>32:
@@ -365,7 +450,7 @@ if __name__=="__main__":
         layout=CertifiedBvh(geometry,tree)
         source=fitted(glass,opaque,True,"sobol")
         for ordinal in args.ordinals:
-            counts=launch(args.executable,source,ordinal,geometry,tree,layout,**optics,rough_support=args.support_roughness is not None,follow_return=args.follow_rough_return)
+            counts=launch(args.executable,source,ordinal,geometry,tree,layout,**optics,rough_support=args.support_roughness is not None,follow_return=args.follow_rough_return,follow_chain=args.follow_chain)
             report={"reverse":reverse,"ordinal":ordinal,"counts":dict(counts)}
             if material is not None:
                 report["controlled_support_model"]=args.support_model
@@ -388,3 +473,10 @@ if __name__=="__main__":
                 if rejected.get(f"{corrupt}-rejected")!=1:
                     raise ValueError("third event did not fail atomically")
                 print(f"{corrupt} final answer rejected atomically",flush=True)
+        if args.follow_chain:
+            rejected=launch(args.executable,source,7,geometry,tree,layout,
+                            corrupt="stale-after-reflection",rough_support=True,follow_return=True,
+                            follow_chain=True,**optics)
+            if rejected.get("stale-after-reflection-rejected")!=1:
+                raise ValueError("fourth event did not fail atomically")
+            print("stale-after-reflection final answer rejected atomically",flush=True)

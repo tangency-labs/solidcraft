@@ -699,7 +699,7 @@ impl Device {
     }
 }
 pub(super) struct Run {
-    contact_capture: Option<super::contact_capture::TileCapture>,
+    contact_capture: Option<super::tile_capture::TileCapture>,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
     q0: wgpu::Buffer,
@@ -746,7 +746,7 @@ impl Run {
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
-        capture: Option<(super::contact_capture::TileCaptureAudit, solidcraft_render::job::ExecutionIdentity)>,
+        capture: Option<(super::tile_capture::TileCaptureAudit, solidcraft_render::job::ExecutionIdentity)>,
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
@@ -772,7 +772,7 @@ impl Run {
             if caustic_data.is_some() {
                 return Err("tiled contact audit cannot bind fixture caustics".into());
             }
-            super::contact_capture::TileCapture::new(
+            super::tile_capture::TileCapture::new(
                 identity, [&geo, &node, &light_data], texture_data.as_deref(), hdr_data.as_deref(), &camera,
             )
         }).transpose()?;
@@ -952,7 +952,7 @@ impl Run {
             pass.dispatch_workgroups(block_count, 1, 1);
         };
         let queue = &self.gpu.queue;
-        queue.write_buffer(&self.params, super::contact_capture::SAMPLE_ORDINAL_OFFSET, &self.sample.to_le_bytes());
+        queue.write_buffer(&self.params, super::tile_capture::SAMPLE_ORDINAL_OFFSET, &self.sample.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         if self.adaptive.is_some() && self.sample>=24 {encoder.clear_buffer(&self.q0,0,Some(4));}
         dispatch(&mut encoder, &self.even, &self.primary);

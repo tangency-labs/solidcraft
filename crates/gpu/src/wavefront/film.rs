@@ -1,6 +1,6 @@
 //! Explicit native final-render path; the existing interactive job remains unchanged.
 use super::*;
-use super::contact_capture::TileCaptureAudit;
+use super::tile_capture::TileCaptureAudit;
 use solidcraft_render::job::ExecutionIdentity;
 
 const DEFAULT_TILE: [u32; 2] = [256, 128];
