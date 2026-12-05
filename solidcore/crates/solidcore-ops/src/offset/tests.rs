@@ -9827,3 +9827,138 @@ fn trim_neighbours_batch_defeature_translates_pending_feature_ids() {
         volume(&sharp)
     );
 }
+
+/// SolidCraft #25317: a chamfered through-hole near a box corner, its chamfer face moved
+/// outward past both adjacent side faces (two separate lenses cutting the same chamfer cone)
+/// and further past the corner edge itself (one lens spanning both side walls meeting at the
+/// vertical corner edge). Both the single-face periodic cylinder and the two-half extruded
+/// cylinder build closed manifold solids matching the exact analytical volume, while a move
+/// leaving a pinch narrower than the input B-rep tolerance (`-0.7071 mm`, gap `9.56e-6 mm <
+/// 1e-5 mm`) is refused as a typed crossing/touch refusal rather than failing post-stitch
+/// `SmFace` test #38.
+#[test]
+fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
+    all_fixes();
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    // Exact analytical volume of the 30x30x10 box ([-15,15]^2 x [0,10]) minus a Ø6 through-hole
+    // at (10,10) and its 45° chamfer cone offset by d < 0 (top rim radius R = 4 - d*sqrt(2)):
+    //   V = 9000 - 90*pi - integral_{r=3}^{R} (Area(disc(r) ∩ {x<=5, y<=5}) - 9*pi) dr
+    let exact_corner_volume = |d: f64| -> f64 {
+        let a = 5.0_f64;
+        let big_r = 4.0 - d * 2.0_f64.sqrt();
+        let area = |r: f64| -> f64 {
+            let full = core::f64::consts::PI * r * r;
+            if r <= a {
+                return full;
+            }
+            let seg = r * r * (a / r).acos() - a * (r * r - a * a).sqrt();
+            if r <= a * 2.0_f64.sqrt() {
+                return full - 2.0 * seg;
+            }
+            let b = (r * r - a * a).sqrt();
+            let antideriv = |x: f64| -> f64 {
+                0.5 * x * (r * r - x * x).sqrt() + 0.5 * r * r * (x / r).asin() - a * x
+            };
+            let overlap = antideriv(b) - antideriv(a);
+            full - 2.0 * seg + overlap
+        };
+        let mut pts = vec![3.0];
+        for bp in [a, a * 2.0_f64.sqrt()] {
+            if bp > 3.0 && bp < big_r {
+                pts.push(bp);
+            }
+        }
+        pts.push(big_r);
+        let simpson = |lo: f64, hi: f64| -> f64 {
+            let n = 4096_usize;
+            let h = (hi - lo) / n as f64;
+            let f = |r: f64| area(r) - 9.0 * core::f64::consts::PI;
+            let mut sum = f(lo) + f(hi);
+            for i in 1..n {
+                let w = if i % 2 == 1 { 4.0 } else { 2.0 };
+                sum += w * f(lo + h * i as f64);
+            }
+            sum * h / 3.0
+        };
+        let removed: f64 = pts
+            .windows(2)
+            .map(|w| match *w {
+                [lo, hi] => simpson(lo, hi),
+                _ => 0.0,
+            })
+            .sum();
+        9000.0 - 90.0 * core::f64::consts::PI - removed
+    };
+
+    let make = |use_extrude: bool| -> (Body, Vec<usize>) {
+        let bx = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 10.0]).unwrap();
+        let cyl = if use_extrude {
+            let plane = Plane {
+                origin: Vec3::new(0.0, 0.0, -1.0),
+                x: Vec3::X,
+                y: Vec3::Y,
+            };
+            let reg = Region2 {
+                outer: Loop2::circle(Vec2::new(10.0, 10.0), 3.0),
+                holes: vec![],
+            };
+            crate::prism::extrude_planar_regions(&plane, &[reg], 0.0, 12.0).unwrap()
+        } else {
+            make_cylinder([10.0, 10.0, -1.0], 3.0, 12.0).unwrap()
+        };
+        let b = crate::boolean::boolean(bx, cyl, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let edges = if use_extrude {
+            vec![
+                edge_at(&b, [10.0, 13.0, 10.0]),
+                edge_at(&b, [10.0, 7.0, 10.0]),
+            ]
+        } else {
+            vec![edge_at(&b, [13.0, 10.0, 10.0])]
+        };
+        let sizes = vec![1.0; edges.len()];
+        blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled).unwrap();
+        let o = order(&b);
+        let faces = if use_extrude {
+            vec![
+                through(&b, &o, [10.0, 13.5, 9.5]),
+                through(&b, &o, [10.0, 6.5, 9.5]),
+            ]
+        } else {
+            vec![through(&b, &o, [13.5, 10.0, 9.5])]
+        };
+        (b, faces)
+    };
+
+    // Two disjoint lenses cutting the same chamfer cone (-1.6, -2.0) and a single lens crossing
+    // the box corner across both +X and +Y side walls (-2.5).
+    for use_extrude in [false, true] {
+        for d in [-1.6, -2.0, -2.5] {
+            let (b, faces) = make(use_extrude);
+            let o = order(&b);
+            offset_faces(&b, &o, &faces, d)
+                .unwrap_or_else(|e| panic!("use_extrude={use_extrude} d={d}: {e:?}"));
+            let expected = exact_corner_volume(d);
+            let measured = volume(&b);
+            assert!(
+                rel(measured, expected) < 1e-8,
+                "use_extrude={use_extrude} d={d}: measured {measured} vs expected {expected}"
+            );
+            assert!(b.is_manifold_solid().unwrap());
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "use_extrude={use_extrude} d={d}: {}", report.text);
+        }
+    }
+
+    // Pinch narrower than input B-rep tolerance (gap 9.56e-6 mm < 1e-5 mm): typed refusal,
+    // never an untyped post-stitch SmFace test #38 failure.
+    let (b, faces) = make(true);
+    let o = order(&b);
+    let err = offset_faces(&b, &o, &faces, -0.7071).unwrap_err();
+    assert!(
+        matches!(err, Error::WallsTouch),
+        "expected typed WallsTouch refusal at -0.7071, got {err:?}"
+    );
+}
