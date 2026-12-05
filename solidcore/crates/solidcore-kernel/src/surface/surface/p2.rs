@@ -3829,6 +3829,32 @@ impl Surface {
         }
     }
 
+    /// Not upstream (#22596): whether this surface keeps a definition it is the net of (a
+    /// blend's, an offset's or a sweep's): a move transforms it with its net, and
+    /// [`Surface::restore_kind`] does not set it back.
+    pub(crate) fn keeps_definition(&self) -> bool {
+        self.definition.is_some()
+    }
+
+    /// Not upstream (#22596): this surface's geometry set back to `kind`, a copy of its kind from
+    /// before a temporary move away, in place of the move back
+    /// ([`crate::topology::brep::p5::transform_temporarily`]), clearing what a transform clears
+    /// (the made kind, the memos and the stored trimmed-surface cache); the owners and identity
+    /// stay. `false`, and nothing changed, for a surface with a kept definition, which moves with
+    /// its net.
+    pub(crate) fn restore_kind(&mut self, kind: &SurfaceKind) -> bool {
+        if self.keeps_definition() {
+            return false;
+        }
+        self.take_made_kind_for_edit();
+        self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
+        delete_stored_trim_cache(&self.cache_slot);
+        self.kind = kind.clone();
+        true
+    }
+
     /// Scales about the origin (optional) then rotates and moves (`Transform`).
     ///
     /// # Errors
