@@ -8966,3 +8966,318 @@ fn error_scopes_cover_each_film_page_once_per_job() {
     }
     assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
 }
+/// Divergent, fully covered benchmark scene and BVH diagnostics (all `#[ignore]`d, manual).
+mod room_bench {
+    use super::*;
+    use image::ImageEncoder;
+    use solidcraft_render::{
+        job::{
+            AreaLight, AreaLights, PunctualLightOptions, PunctualLights, StudioLighting,
+            textures::{PlanarFrame, RuntimeTextures, TextureBinding, TextureMap},
+        },
+        texture_input::MapRole,
+    };
+
+    const HALF: f64 = 6.0;
+    const HEIGHT: f64 = 4.0;
+
+    /// Deterministic xorshift stream: the scene must be identical on every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn product(name: &str, mesh: Mesh, color: [u8; 3], surface: OpaqueSurface) -> ProductMesh {
+        ProductMesh { name: name.into(), mesh: Arc::new(mesh), color, opacity: 1.0, surface: Some(surface), transmission: None, faces: Vec::new() }
+    }
+
+    /// Quad whose winding is made counter-clockwise about `normal`.
+    fn quad(mesh: &mut Mesh, corners: [Vec3; 4], normal: Vec3) {
+        let flip = (corners[1] - corners[0]).cross(corners[2] - corners[0]).dot(normal) < 0.0;
+        let offset = mesh.positions.len() as u32;
+        let order = if flip { [0, 3, 2, 1] } else { [0, 1, 2, 3] };
+        for i in order {
+            mesh.positions.push(corners[i]);
+            mesh.normals.push(normal);
+        }
+        mesh.triangles.extend([[offset, offset + 1, offset + 2], [offset, offset + 2, offset + 3]]);
+        mesh.tri_face.extend([0, 0]);
+    }
+
+    fn floor(cells: u32) -> Mesh {
+        let mut mesh = Mesh::default();
+        for i in 0..=cells {
+            for j in 0..=cells {
+                mesh.positions.push(Vec3::new(
+                    -HALF + 2.0 * HALF * f64::from(j) / f64::from(cells),
+                    -HALF + 2.0 * HALF * f64::from(i) / f64::from(cells),
+                    0.0,
+                ));
+                mesh.normals.push(Vec3::Z);
+            }
+        }
+        for i in 0..cells {
+            for j in 0..cells {
+                let a = i * (cells + 1) + j;
+                let b = a + cells + 1;
+                mesh.triangles.extend([[a, a + 1, b], [a + 1, b + 1, b]]);
+                mesh.tri_face.extend([0, 0]);
+            }
+        }
+        mesh
+    }
+
+    fn checker_textures() -> Arc<RuntimeTextures> {
+        let size = 64u32;
+        let pixels: Vec<u8> = (0..size * size)
+            .flat_map(|k| {
+                let (x, y) = (k % size, k / size);
+                if (x / 8 + y / 8) % 2 == 0 { [214, 200, 176, 255] } else { [74, 64, 56, 255] }
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes).write_image(&pixels, size, size, image::ExtendedColorType::Rgba8).unwrap();
+        Arc::new(
+            RuntimeTextures::new(vec![TextureBinding {
+                body_index: 0,
+                body_name: "room floor".into(),
+                frame: PlanarFrame { origin: [0.0; 3], u: [4.0, 0.0, 0.0], v: [0.0, 4.0, 0.0] },
+                normal_strength: 1.0,
+                base_color: Some(TextureMap::new(bytes, MapRole::BaseColor).unwrap()),
+                normal: None,
+                roughness: None,
+                metallic: None,
+                base_color_mode: Default::default(),
+                flip_v: false,
+            }])
+            .unwrap(),
+        )
+    }
+
+    /// A closed room (12 x 12 x 4) seen from inside, holding a 12 x 10 grid of non-touching spheres of
+    /// varied radius and tessellation (about 1M triangles in total) in six material families.
+    /// With `glass`, every sixth object is clear rough glass; otherwise it is a diffuse white one.
+    /// Only every `stride`-th object is kept (1 = all, 0 = an empty room), which scales the triangle count
+    /// while the shaded surfaces stay the same: the difference isolates traversal from shading.
+    pub(super) fn room_scene(glass: bool, stride: usize) -> ProductScene {
+        let rough = |r: f64, g: f64, b: f64, metallic: f64, roughness: f64| OpaqueSurface::new(Vec3::new(r, g, b), metallic, roughness, 1.5).unwrap();
+        let mut meshes = vec![product("room floor", floor(128), [200; 3], rough(0.8, 0.75, 0.7, 0.0, 0.7))];
+        let (lo, hi, h) = (-HALF, HALF, HEIGHT);
+        let mut shell = Mesh::default();
+        quad(&mut shell, [Vec3::new(lo, lo, h), Vec3::new(hi, lo, h), Vec3::new(hi, hi, h), Vec3::new(lo, hi, h)], -Vec3::Z);
+        quad(&mut shell, [Vec3::new(lo, hi, 0.0), Vec3::new(hi, hi, 0.0), Vec3::new(hi, hi, h), Vec3::new(lo, hi, h)], -Vec3::Y);
+        quad(&mut shell, [Vec3::new(lo, lo, 0.0), Vec3::new(hi, lo, 0.0), Vec3::new(hi, lo, h), Vec3::new(lo, lo, h)], Vec3::Y);
+        meshes.push(product("room shell", shell, [230; 3], rough(0.75, 0.75, 0.72, 0.0, 0.9)));
+        let mut left = Mesh::default();
+        quad(&mut left, [Vec3::new(lo, lo, 0.0), Vec3::new(lo, hi, 0.0), Vec3::new(lo, hi, h), Vec3::new(lo, lo, h)], Vec3::X);
+        meshes.push(product("room left", left, [200, 60, 60], rough(0.7, 0.12, 0.1, 0.0, 0.9)));
+        let mut right = Mesh::default();
+        quad(&mut right, [Vec3::new(hi, lo, 0.0), Vec3::new(hi, hi, 0.0), Vec3::new(hi, hi, h), Vec3::new(hi, lo, h)], -Vec3::X);
+        meshes.push(product("room right", right, [60, 200, 60], rough(0.12, 0.6, 0.15, 0.0, 0.9)));
+        let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
+        let mut index = 0u32;
+        for row in 0..10 {
+            for column in 0..12 {
+                let radius = 0.22 + 0.24 * rng.unit();
+                let rows = 24 + (rng.next() % 40) as u32;
+                let lift = if rng.next().is_multiple_of(3) { 0.0 } else { 1.6 * rng.unit() };
+                let jitter = (0.5 - radius).max(0.0) * 0.5;
+                let centre = Vec3::new(
+                    -HALF + 0.5 + f64::from(column) + jitter * (2.0 * rng.unit() - 1.0),
+                    -3.5 + 0.5 + f64::from(row) + jitter * (2.0 * rng.unit() - 1.0),
+                    radius + lift,
+                );
+                let family = index % 6;
+                let surface = match family {
+                    0 => rough(0.75, 0.2, 0.15, 0.0, 0.8),
+                    1 => rough(1.0, 0.77, 0.34, 1.0, 0.35),
+                    2 => rough(0.2, 0.3, 0.8, 0.0, 0.9),
+                    3 if glass => OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap(),
+                    3 => rough(0.9, 0.9, 0.9, 0.0, 0.9),
+                    4 => rough(0.95, 0.64, 0.54, 1.0, 0.15),
+                    _ => rough(0.2, 0.65, 0.3, 0.0, 0.2),
+                };
+                let mut body = sphere_section(surface, rows, 2 * rows, rows).meshes.remove(0);
+                for p in &mut Arc::make_mut(&mut body.mesh).positions {
+                    *p = *p * radius + centre;
+                }
+                body.name = format!("object {index}");
+                if glass && family == 3 {
+                    body.transmission = Some(clear_glass());
+                }
+                if stride != 0 && (index as usize).is_multiple_of(stride) {
+                    meshes.push(body);
+                }
+                index += 1;
+            }
+        }
+        let bounds = meshes.iter().fold(Aabb3::EMPTY, |a, m| a.union(&m.mesh.bounds()));
+        ProductScene { meshes, bounds }
+    }
+
+    fn room_request() -> ImageRequest {
+        let mut image = request(1920);
+        image.height = 1080;
+        image.camera = Camera { target: Vec3::new(0.0, 1.5, 1.6), yaw: 0.0, pitch: 0.12, distance: 6.5, fov: 1.0, ..Default::default() };
+        image.textures = Some(checker_textures());
+        image
+    }
+
+    fn room_lighting(lit: bool) -> StudioLighting {
+        if !lit {
+            return StudioLighting { environment: [0.0; 3], ..Default::default() };
+        }
+        let point = |position_mm, intensity| PunctualLightOptions {
+            position_mm,
+            color: [1.0, 0.95, 0.85],
+            intensity,
+            reference_distance_mm: 1.0,
+            minimum_distance_mm: 0.01,
+            cone: None,
+        };
+        StudioLighting {
+            punctual_lights: PunctualLights::new(&[point([-3.5, -2.0, 3.4], 30.0), point([3.0, 2.5, 3.0], 30.0)]).unwrap(),
+            area_lights: AreaLights::new(&[AreaLight { center: [0.0, 0.5, 3.95], u: [1.5, 0.0, 0.0], v: [0.0, 1.5, 0.0], radiance: [6.0; 3] }])
+                .unwrap(),
+            environment: [0.0; 3],
+            ..Default::default()
+        }
+    }
+
+    struct Stats {
+        nodes: usize,
+        covered: usize,
+        leaves: usize,
+        histogram: [usize; 5],
+        mean_depth: f64,
+        max_depth: usize,
+        sah_cost: f64,
+    }
+
+    /// Walk the uploaded node bytes (shader layout: lo.xyz, first, hi.xyz, count; 32 bytes each).
+    fn bvh_stats(bytes: &[u8], triangles: usize) -> Stats {
+        let word = |node: usize, k: usize| u32::from_le_bytes(bytes[node * 32 + 4 * k..node * 32 + 4 * k + 4].try_into().unwrap());
+        let float = |node: usize, k: usize| f32::from_bits(word(node, k));
+        let area = |node: usize| {
+            let e = [0, 1, 2].map(|a| f64::from((float(node, 4 + a) - float(node, a)).max(0.0)));
+            e[0] * e[1] + e[1] * e[2] + e[2] * e[0]
+        };
+        let root = area(0).max(f64::MIN_POSITIVE);
+        let mut stats = Stats { nodes: bytes.len() / 32, covered: 0, leaves: 0, histogram: [0; 5], mean_depth: 0.0, max_depth: 0, sah_cost: 0.0 };
+        let (mut covered, mut depth_sum) = (0usize, 0usize);
+        let mut pending = vec![(0usize, 0usize)];
+        while let Some((node, depth)) = pending.pop() {
+            let (first, count) = (word(node, 3) as usize, word(node, 7) as usize);
+            if count == 0 && word(node, 3) != u32::MAX {
+                stats.sah_cost += area(node) / root; // traversal cost 1 per inner node
+                pending.extend([(first, depth + 1), (first + 1, depth + 1)]);
+            } else if count > 0 {
+                stats.leaves += 1;
+                stats.histogram[count.min(4)] += 1;
+                covered += count;
+                depth_sum += depth;
+                stats.max_depth = stats.max_depth.max(depth);
+                stats.sah_cost += area(node) / root * count as f64; // intersection cost 1 per triangle
+            }
+        }
+        // Degenerate pole triangles are dropped at upload, so leaves hold at most the input count.
+        assert!(covered <= triangles && covered * 100 >= triangles * 95, "leaves hold {covered} of {triangles} triangles");
+        stats.covered = covered;
+        stats.mean_depth = depth_sum as f64 / stats.leaves as f64;
+        stats
+    }
+
+    fn fnv(linear: &[[f32; 4]]) -> u64 {
+        linear.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// `SOLIDCRAFT_PATH_BENCH_CASES` is a comma list of `scene:depth[:nolights]` with scene one of
+    /// `sphere` (the legacy grid), `room_glass`, `room_opaque`, `room_opaque_x10` (a tenth of the objects), `room_empty` (walls and floor only); default `room_glass:8,room_opaque:8,sphere:8`.
+    /// `SOLIDCRAFT_PATH_BENCH_PASSES` repeats the whole list (default 1). Depth 1 with `nolights` is the
+    /// primary-ray cost (closest-hit traversal + material fetch, no shadow rays, no bounces).
+    #[test]
+    #[ignore = "manual 1M-triangle 1920x1080 divergent GPU performance measurement"]
+    fn path_performance_room() {
+        let executor = executor().expect("benchmark requires an adapter");
+        let samples = std::env::var("SOLIDCRAFT_PATH_BENCH_SAMPLES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(1);
+        let cases = std::env::var("SOLIDCRAFT_PATH_BENCH_CASES").unwrap_or_else(|_| "room_glass:8,room_opaque:8,sphere:8".into());
+        let passes = std::env::var("SOLIDCRAFT_PATH_BENCH_PASSES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(1);
+        let mut reported = std::collections::BTreeSet::new();
+        for pass in 0..passes {
+            for case in cases.split(',') {
+                let mut parts = case.split(':');
+                let (name, depth) = (parts.next().unwrap(), parts.next().map_or(8, |d| d.parse::<u32>().unwrap()));
+                let lit = parts.next() != Some("nolights");
+                let (scene, mut image, lighting) = match name {
+                    "room_glass" | "room_opaque" | "room_opaque_x10" | "room_empty" => {
+                        let stride = match name {
+                            "room_opaque_x10" => 10,
+                            "room_empty" => 0,
+                            _ => 1,
+                        };
+                        (room_scene(name == "room_glass", stride), room_request(), Some(room_lighting(lit)))
+                    }
+                    "sphere" => {
+                        let surface = OpaqueSurface::new(Vec3::new(0.8, 0.4, 0.2), 0.25, 0.4, 1.5).unwrap();
+                        let mut image = request(1920);
+                        image.height = 1080;
+                        (sphere_grid(surface, 512, 1024), image, None)
+                    }
+                    other => panic!("unknown benchmark scene {other}"),
+                };
+                image.width = 1920;
+                let options = JobOptions { samples, max_depth: depth, seed: 1948, lighting, ..Default::default() };
+                options.validate().unwrap();
+                let admitted = executor.admit(&scene, &image, options).unwrap();
+                if reported.insert(name) {
+                    let upload = scene::flatten(&scene, Vec3::ZERO, &CancelToken::default()).unwrap();
+                    let s = bvh_stats(&upload.nodes, admitted.triangles as usize);
+                    eprintln!(
+                        "BVH_STATS scene={name} input_triangles={} bvh_triangles={} meshes={} nodes={} node_bytes={} leaves={} tris_per_leaf={:.3} leaf_hist[1,2,3,4+]={:?} mean_leaf_depth={:.2} max_depth={} sah_cost={:.2}",
+                        admitted.triangles,
+                        s.covered,
+                        scene.meshes.len(),
+                        s.nodes,
+                        upload.nodes.len(),
+                        s.leaves,
+                        s.covered as f64 / s.leaves as f64,
+                        &s.histogram[1..],
+                        s.mean_depth,
+                        s.max_depth,
+                        s.sah_cost
+                    );
+                }
+                let mut task = Task::new(executor.context.clone(), scene, image, options, CancelToken::default()).unwrap();
+                let started = Instant::now();
+                while task.sample < samples {
+                    task.complete_sample().unwrap();
+                }
+                let seconds = started.elapsed().as_secs_f64();
+                let linear = task.read_linear().unwrap();
+                assert!(linear.iter().all(|p| p.iter().all(|v| v.is_finite())));
+                let coverage = linear.iter().map(|p| f64::from(p[3])).sum::<f64>() / linear.len() as f64;
+                let mean = linear.iter().map(|p| f64::from(p[0] + p[1] + p[2]) / 3.0).sum::<f64>() / linear.len() as f64;
+                if name != "sphere" {
+                    assert!(coverage > 0.9999, "the room is closed: every pixel must be covered ({coverage})");
+                    assert!(!lit || mean > 1e-4, "the room must be lit ({mean}) unless nolights");
+                }
+                eprintln!(
+                    "PATH_BENCH_ROOM pass={pass} case={case} triangles={} spp={samples} depth={depth} coverage={coverage:.4} mean={mean:.5} hash={:016x} prep_ms={:.1} render_seconds={:.4} ms_per_spp={:.3}",
+                    admitted.triangles,
+                    fnv(&linear),
+                    task.metrics.0,
+                    seconds,
+                    seconds * 1000.0 / f64::from(samples)
+                );
+            }
+        }
+    }
+}
