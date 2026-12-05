@@ -2798,34 +2798,33 @@ fn by_nesting(
     }
     let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
-    // The corners as the readings weigh them: a coordinate nearer 0 than [`LEAST_COORDINATE`]
-    // is 0 (a move far below the weld), so every product the exact predicates make is within
-    // the range of exact arithmetic and every side is decided.
+    // Where a side cannot be decided over the corners as given (a product past the range of
+    // exact arithmetic, as with a coordinate nearer 0 than about 1e-97 mm), a point is read
+    // again over the corners with each coordinate nearer 0 than [`LEAST_COORDINATE`] made 0,
+    // where every side is decided; a point that reads as lying on the shell only so is not
+    // taken for one on it, as the move may have closed a gap: it reads [`Reading::Unknown`].
     let mut snapped: Vec<V3> = Vec::new();
     for p in points {
         charge(&mut work, 1, cancelled)?;
         snapped.push(snap(*p));
     }
-    // A grid of each shell's facets seen from above, made the first time a point is read
-    // against the shell.
-    let mut grids: HashMap<usize, FacetGrid> = HashMap::new();
+    // A grid of each shell's facets seen from above, over the corners as given and as snapped,
+    // made the first time a point is read against the shell so.
+    let mut grids: HashMap<(usize, bool), FacetGrid> = HashMap::new();
     let read_at = |shell: usize,
                    facets: &[Tri],
                    at: V3,
-                   grids: &mut HashMap<usize, FacetGrid>,
+                   grids: &mut HashMap<(usize, bool), FacetGrid>,
                    work: &mut u64|
      -> Result<Reading, RepairError> {
-        let (points, at) = (snapped.as_slice(), snap(at));
-        if let std::collections::hash_map::Entry::Vacant(slot) = grids.entry(shell) {
-            slot.insert(FacetGrid::new(points, facets, work, cancelled)?);
+        let given = reading_over(points, facets, at, (shell, false), grids, work, cancelled)?;
+        if given != Reading::Unknown {
+            return Ok(given);
         }
-        let reading = match grids.get(&shell) {
-            Some(grid) => ray_reading(points, facets, grid, at, work, cancelled)?,
-            None => Reading::Unknown,
-        };
-        match reading {
-            Reading::Unknown => winding(points, facets, at, work, cancelled),
-            known => Ok(known),
+        let key = (shell, true);
+        match reading_over(&snapped, facets, snap(at), key, grids, work, cancelled)? {
+            Reading::Number(w) => Ok(Reading::Number(w)),
+            Reading::On | Reading::Unknown => Ok(Reading::Unknown),
         }
     };
     for (me, ((k, mine), my_bounds)) in shell_tris.iter().zip(&bounds).enumerate() {
@@ -2838,7 +2837,10 @@ fn by_nesting(
         // A shell that holds this one's bounds but where no probe could say whether this one
         // lies inside it.
         let mut undecided = false;
-        for other in tree.holding(*my_bounds, &mut work, cancelled)? {
+        // The way it was given: most of its given facets, against the way it runs now.
+        let votes = given_votes.get(me).copied().unwrap_or(0).signum();
+        let mut holding = Holding::new(*my_bounds);
+        while let Some(other) = holding.next(&tree, &mut work, cancelled)? {
             charge(&mut work, 1, cancelled)?;
             let (Some((_, theirs)), Some(their_bounds)) =
                 (shell_tris.get(other), bounds.get(other))
@@ -2866,9 +2868,12 @@ fn by_nesting(
             // the other shell as all of it, as the two do not cross. Where a probe lies is read
             // by a ray up from it ([`ray_reading`], over a grid of the other shell's facets made
             // once), and by the solid angle of every facet ([`winding`]) only where the ray
-            // grazes an edge. With the corners snapped, every side is decided, so a probe goes
-            // unread only where it lies on the other shell; a shell all of whose probes do (two
-            // shells on one surface) cannot be placed, and keeps the way it was given (below).
+            // grazes an edge. A side is decided over the corners as given wherever exact
+            // arithmetic reaches, so at any gap; past it (coordinates nearer 0 than about 1e-97
+            // mm) over the corners snapped. A probe goes unread where it lies on the other
+            // shell, or where only the snapped corners put it there; a shell all of whose probes
+            // do (two shells on one surface) cannot be placed, and keeps the way it was given
+            // (below).
             let mut inside = None;
             'probe: for stage in 0..3u8 {
                 if stage == 1 {
@@ -2940,9 +2945,12 @@ fn by_nesting(
                 Some(false) => {}
                 None => undecided = true,
             }
+            // Given looking in, it looks in once it lies inside one shell (and where that
+            // cannot be told): the rest need not be looked at.
+            if votes == -1 && (depth > 0 || undecided) {
+                break;
+            }
         }
-        // The way it was given: most of its given facets, against the way it runs now.
-        let votes = given_votes.get(me).copied().unwrap_or(0).signum();
         let inward = match (depth, votes) {
             // Where it lies could not be told for every shell round it: the way it was given.
             _ if undecided => votes == -1,
@@ -3063,7 +3071,9 @@ impl ShellTree {
                     }
                 }
             }
-            // The longest spread of the centres; shells all at one centre stay one leaf.
+            // The longest spread of the centres; shells all at one centre (nested round it) are
+            // halved by size instead, so the small ones' half does not hold a larger one, and
+            // shells of one size at one centre stay one leaf.
             let spread = [0, 1, 2].map(|axis| {
                 c_hi.get(axis).copied().unwrap_or(0.0) - c_lo.get(axis).copied().unwrap_or(0.0)
             });
@@ -3074,7 +3084,20 @@ impl ShellTree {
                     best
                 }
             });
-            if shells.len() <= Self::LEAF || !spread.get(axis).is_some_and(|s| *s > 0.0) {
+            let size = |i: usize| {
+                bounds.get(i).map_or(0.0, |(l, h)| {
+                    (0..3)
+                        .map(|k| {
+                            h.get(k).copied().unwrap_or(0.0) - l.get(k).copied().unwrap_or(0.0)
+                        })
+                        .sum::<f64>()
+                })
+            };
+            let by_centre = spread.get(axis).is_some_and(|s| *s > 0.0);
+            let sizes_differ = shells
+                .first()
+                .is_some_and(|f| shells.iter().any(|i| size(*i) != size(*f)));
+            if shells.len() <= Self::LEAF || !(by_centre || sizes_differ) {
                 nodes.push(ShellNode {
                     lo,
                     hi,
@@ -3083,7 +3106,11 @@ impl ShellTree {
                 });
                 continue;
             }
-            shells.sort_by(|a, b| centre(*a, axis).total_cmp(&centre(*b, axis)));
+            if by_centre {
+                shells.sort_by(|a, b| centre(*a, axis).total_cmp(&centre(*b, axis)));
+            } else {
+                shells.sort_by(|a, b| size(*a).total_cmp(&size(*b)));
+            }
             let half = shells.len() >> 1;
             let second: Vec<usize> = shells.iter().skip(half).copied().collect();
             shells.truncate(half);
@@ -3104,39 +3131,76 @@ impl ShellTree {
 
     /// The shells whose bounds hold the bounds `inner` (a point is bounds of no size); each node
     /// and shell looked at is charged to `work`.
+    #[cfg(test)]
     fn holding(
         &self,
         inner: (V3, V3),
         work: &mut u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<usize>, RepairError> {
+        let mut found = Vec::new();
+        let mut each = Holding::new(inner);
+        while let Some(i) = each.next(self, work, cancelled)? {
+            found.push(i);
+        }
+        Ok(found)
+    }
+}
+
+/// A search of a [`ShellTree`] for the shells whose bounds hold `inner`, under way: the nodes
+/// still to look at, and the shells of the leaf being looked through.
+struct Holding {
+    inner: (V3, V3),
+    todo: Vec<usize>,
+    leaf: Vec<usize>,
+}
+
+impl Holding {
+    /// A search for the shells whose bounds hold `inner`, found one at a time ([`Holding::next`]),
+    /// so one that has what it needs stops there.
+    fn new(inner: (V3, V3)) -> Self {
+        Self {
+            inner,
+            todo: vec![0],
+            leaf: Vec::new(),
+        }
+    }
+
+    /// The next shell of `tree` whose bounds hold the search's; each node and shell looked at is
+    /// charged to `work`.
+    fn next(
+        &mut self,
+        tree: &ShellTree,
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<usize>, RepairError> {
+        let inner = self.inner;
         let holds = |lo: &V3, hi: &V3| {
             lo.iter().zip(&inner.0).all(|(l, x)| l <= x)
                 && hi.iter().zip(&inner.1).all(|(h, x)| x <= h)
         };
-        let mut found = Vec::new();
-        let mut todo = vec![0usize];
-        while let Some(k) = todo.pop() {
+        loop {
+            while let Some(i) = self.leaf.pop() {
+                charge(work, 1, cancelled)?;
+                if tree.bounds.get(i).is_some_and(|(lo, hi)| holds(lo, hi)) {
+                    return Ok(Some(i));
+                }
+            }
+            let Some(k) = self.todo.pop() else {
+                return Ok(None);
+            };
             charge(work, 1, cancelled)?;
-            let Some(node) = self.nodes.get(k) else {
+            let Some(node) = tree.nodes.get(k) else {
                 continue;
             };
             if !holds(&node.lo, &node.hi) {
                 continue;
             }
             match node.halves {
-                Some((a, b)) => todo.extend([a, b]),
-                None => {
-                    for i in &node.leaf {
-                        charge(work, 1, cancelled)?;
-                        if self.bounds.get(*i).is_some_and(|(lo, hi)| holds(lo, hi)) {
-                            found.push(*i);
-                        }
-                    }
-                }
+                Some((a, b)) => self.todo.extend([a, b]),
+                None => self.leaf.extend(node.leaf.iter().rev()),
             }
         }
-        Ok(found)
     }
 }
 
@@ -3194,8 +3258,9 @@ fn winding(
     Ok(Reading::Number(sum / (4.0 * std::f64::consts::PI)))
 }
 
-/// The least coordinate, in mm, the readings of [`by_nesting`] weigh as it is; one nearer 0 is
-/// taken as 0 ([`snap`]). With every coordinate 0 or between this and [`FARTHEST`], each
+/// Where a reading of [`by_nesting`] over the corners as given cannot decide a side, the least
+/// coordinate, in mm, it weighs as it is the second time; one nearer 0 is taken as 0
+/// ([`snap`]). With every coordinate 0 or between this and [`FARTHEST`], each
 /// product the exact predicates ([`side_of_plane`], [`orient_xy`]) make, down to a rounding
 /// error times a coordinate (about `2^-104` of the cube of the least), stays above the least
 /// product exact arithmetic can hold (`2^-968`), and none overflows.
@@ -3204,6 +3269,31 @@ const LEAST_COORDINATE: f64 = 1e-80;
 /// `p` with each coordinate nearer 0 than [`LEAST_COORDINATE`] made 0.
 fn snap(p: V3) -> V3 {
     p.map(|c| if c.abs() < LEAST_COORDINATE { 0.0 } else { c })
+}
+
+/// Where `at` lies against the closed, outward `facets`: by a ray up from it over a grid of
+/// them (made the first time, kept in `grids` under `key`), and by the solid angle of every
+/// facet where the ray cannot decide ([`ray_reading`], [`winding`]).
+fn reading_over(
+    points: &[V3],
+    facets: &[Tri],
+    at: V3,
+    key: (usize, bool),
+    grids: &mut HashMap<(usize, bool), FacetGrid>,
+    work: &mut u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Reading, RepairError> {
+    if let std::collections::hash_map::Entry::Vacant(slot) = grids.entry(key) {
+        slot.insert(FacetGrid::new(points, facets, work, cancelled)?);
+    }
+    let reading = match grids.get(&key) {
+        Some(grid) => ray_reading(points, facets, grid, at, work, cancelled)?,
+        None => Reading::Unknown,
+    };
+    match reading {
+        Reading::Unknown => winding(points, facets, at, work, cancelled),
+        known => Ok(known),
+    }
 }
 
 /// What reading a closed, outward shell at a point gives ([`winding`], [`ray_reading`]).

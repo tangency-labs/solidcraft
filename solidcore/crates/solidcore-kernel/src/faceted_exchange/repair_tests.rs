@@ -2761,6 +2761,62 @@ fn a_silhouette_corner_reads_on() {
 }
 
 #[test]
+fn a_plate_a_hair_above_a_face_is_inside_not_on_it() {
+    // CodeRabbit's case: a 10 mm cube looking out, and inside it a plate 2e-81 mm thick whose
+    // bottom lies 2e-81 mm above the cube's bottom, given with as many facets each way. Read
+    // over its corners as given, the plate lies inside the cube, not on its face (snapping
+    // coordinates that small to 0 would put it there), so with the votes tied, parity makes it
+    // a cavity of the cube.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let (plate_points, plate) = cuboid([2.0, 2.0, 2e-81], [8.0, 8.0, 4e-81]);
+    let base = points.len() as u32;
+    points.extend(plate_points);
+    let plate: Vec<Tri> = plate.iter().map(|t| t.map(|c| c + base)).collect();
+    let flip = |x: &Tri| [x[0], x[2], x[1]];
+    let mut given = triangles.clone();
+    given.extend(
+        plate
+            .iter()
+            .enumerate()
+            .map(|(i, x)| if i % 2 == 0 { *x } else { flip(x) }),
+    );
+    let mut expected = triangles.clone();
+    expected.extend(plate.iter().map(flip));
+    triangles.extend(&plate);
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    assert!(
+        tris == expected,
+        "the plate was not made a cavity of the cube"
+    );
+}
+
+#[test]
+fn shells_nested_round_one_centre_are_looked_up_without_a_full_scan() {
+    // CodeRabbit's case, 3,001 deep: cubes nested round one centre, every other one given
+    // looking in (the outermost looking out). All centres tie, so the tree halves them by size; a cube given looking in
+    // looks in once it lies inside one shell, so its search stops at the first that holds it,
+    // and the work stays far below weighing every larger cube for each (millions of units).
+    let (mut points, mut triangles, mut given) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..3001u32 {
+        let r = f64::from(i) + 1.0;
+        let (p, cube) = cuboid([-r; 3], [r; 3]);
+        let base = points.len() as u32;
+        points.extend(p);
+        for t in cube {
+            let t = t.map(|c| c + base);
+            triangles.push(t);
+            given.push(if i % 2 == 1 { [t[0], t[2], t[1]] } else { t });
+        }
+    }
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    assert!(tris == given, "a cube was turned");
+    assert!(work < 1_000_000, "{work}");
+    eprintln!("work for 3,001 nested cubes: {work}");
+}
+
+#[test]
 fn parts_in_a_torus_opening_are_read_without_a_full_scan() {
     // CodeRabbit's case: a torus of 120,000 facets (major radius 500 mm, minor 50 mm) looking
     // out, 6,000 unit tetrahedra in a 100 × 60 grid at 2 mm pitch in its opening, and one in
