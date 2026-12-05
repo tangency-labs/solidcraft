@@ -2565,6 +2565,24 @@ mod tests {
         assert_eq!(texts.last(), Some(&format!("Height of the rip\n{hint}")));
     }
 
+    /// #26709: the narrow header's icon-only buttons stacked two tooltips with the same text.
+    #[test]
+    fn narrow_header_import_and_export_show_one_tooltip() {
+        for button in ["params:import", "params:export_csv", "params:export_json"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":700,"height":800}));
+            h.step(&json!({"start":"parameters.change"})).unwrap();
+            h.frames(6);
+            let rect = crate::scenario::rect_of(button).unwrap();
+            assert!(rect.width() < 40.0, "{button} is icon only: {rect:?}");
+            h.step(&json!({"move":[rect.center().x,rect.center().y]})).unwrap();
+            h.frames(90);
+            let tooltips = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Tooltip).count());
+            assert_eq!(tooltips, 1, "{button}");
+        }
+    }
+
     /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter
     /// row) must show one tooltip box containing the formatted value, never stacked duplicate boxes.
     #[test]

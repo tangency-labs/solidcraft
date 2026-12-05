@@ -852,7 +852,29 @@ fn hidden_text_is_skipped_and_text_boxes_are_warned_about() {
       (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS")
         (effects (font (size 1 1) (thickness 0.15)))))"#;
     let imported = read_kicad(boxes.as_bytes(), "boxes.kicad_pcb", &options, &mut load).unwrap();
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("text boxes")), "{:?}", imported.feature.warnings);
+    assert!(
+        imported.feature.warnings.iter().any(|w| w == "not modelled yet, so their text is not drawn: 1 text box"),
+        "{:?}",
+        imported.feature.warnings
+    );
+
+    // The warning counts each kind, a footprint's text box with the board's, and names only the
+    // kinds the board has.
+    let many = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS"))
+      (footprint "Lib:Part" (layer "F.Cu") (at 5 5)
+        (fp_text_box "CD" (start 0 0) (end 2 1) (layer "F.SilkS")))
+      (dimension (type aligned) (layer "F.SilkS"))
+      (dimension (type aligned) (layer "F.SilkS"))
+      (dimension (type leader) (layer "F.SilkS")))"#;
+    let board = parse_kicad_board(many.as_bytes(), "many.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, ["not modelled yet, so their text is not drawn: 2 text boxes, 3 dimensions"]);
+    let table = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (table (column_count 2) (layer "F.SilkS")))"#;
+    let board = parse_kicad_board(table.as_bytes(), "table.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, ["not modelled yet, so their text is not drawn: 1 table"]);
 }
 
 #[test]

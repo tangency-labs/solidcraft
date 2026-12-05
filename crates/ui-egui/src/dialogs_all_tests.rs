@@ -904,6 +904,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         "surface.offset" => &["Tangent chain"],
         "surface.fair" => &["Keep edges"],
         "surface.trim" => &["Extend to meet", "Stitch the kept pieces"],
+        "surface.fillet" | "surface.chamfer" => &["Extend to meet"],
         "surface.ruled" => &["Flip"],
         "surface.untrim" => &["Restore outer boundary", "In place (surfaces)"],
         "component.create" => &["Activate"],
@@ -993,6 +994,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
+        "Chamfer Type" | "ui.trim" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -1885,6 +1887,8 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
+form_case!(surface_fillet, "surface.fillet", ["Radius", "ui.trim"]);
+form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance"]);
 form_case!(surface_trim, "surface.trim", []);

@@ -243,10 +243,11 @@ fn meshed(
     let started = web_time::Instant::now();
     let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
     let of = exact::MeshesOf { bodies: shown.bodies.iter().map(|b| b.index).collect(), chord: model_chord_mm.to_bits(), tangent_edges };
-    let (mut scene, index) = prepared.meshes(&shown.state, of, || {
+    let (mut scene, index) = prepared.meshes(&shown.state, of, |kept| {
         let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
-        let scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true, tangent_joins: true }, refused)?;
-        let index = mesh_lines::index(&scene, &[]).map_err(|e| bad(cmd, refused(e)))?;
+        let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
+        let scene = mesh_lines::prepare_placed_kept(&placed, cmd, model_chord_mm, ask, refused, kept)?;
+        let index = mesh_lines::index_kept(&scene, &[], &mut kept.index).map_err(|e| bad(cmd, refused(e)))?;
         Ok((scene, index))
     })?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;

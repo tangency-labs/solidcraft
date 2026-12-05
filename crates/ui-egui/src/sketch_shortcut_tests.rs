@@ -88,6 +88,31 @@ fn spline_undo_removes_pending_points_before_sketch_history() {
     }
 }
 
+/// A second click on the same spot used to be taken, and finishing the spline then refused it
+/// all: "consecutive points must differ" (#26644).
+#[test]
+fn spline_tools_ignore_a_second_click_on_the_same_point() {
+    for cmd in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-20,-20],"p1":[-10,-10]})).unwrap();
+        h.settle();
+        h.step(&json!({"start":cmd})).unwrap();
+        for point in [[2, 2, 0], [8, 2, 0], [8, 2, 0], [9, 7, 0], [3, 8, 0]] {
+            h.step(&json!({"click":{"world":point}})).unwrap();
+        }
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 4, "{cmd}");
+        let curves = |h: &Harness| {
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.session.model.state().sketch(sketch).unwrap().sketch.curves.len()
+        };
+        let before = curves(&h);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.settle();
+        assert!(curves(&h) > before, "{cmd}: {:?}", h.app.status);
+    }
+}
+
 #[test]
 fn spline_backspace_removes_pending_points_and_keeps_the_tool_ready() {
     let mut h = Harness::new();

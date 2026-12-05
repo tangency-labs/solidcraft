@@ -167,6 +167,8 @@ drop-down. The button and the family's shortcut start the variant you picked las
 shortcut such as L can start a Midpoint Line; pick the variant you want from the drop-down to
 change it ([Keyboard shortcuts](shortcuts.md)).
 
+While you draw a spline in a flat sketch, a second click on the point just placed is ignored.
+
 Once a shape's first point is down, value boxes (a line's length and angle, a rectangle's width
 and height, a circle's diameter, an ellipse's major and minor radius…) follow the cursor. Typing goes into the first box, Tab moves to
 the next and Enter places the shape; each typed value becomes a dimension. A value is an

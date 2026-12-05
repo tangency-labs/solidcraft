@@ -610,22 +610,25 @@ impl eframe::App for App {
         {
             log::warn!("graphics: safe graphics record not saved: {reason}");
         }
-        // A shader compile from the start still running ends before the GPU is torn down: a
-        // driver call cut off as the process exits can crash it (#1210).
-        if let Some(job) = self.gpu_job.take()
-            && !job.wait(std::time::Duration::from_secs(10))
-        {
-            log::warn!("the viewport's shader compile was still running as the app closed");
-        }
-        // The agent chat's agent and everything it started end with the app.
-        solidcraft_ui_egui::agent_chat::shutdown(&mut self.solve);
-        // A save still being written ends before the app does.
+        // Start shader-compile wait, picture-capture gate close, and parallel agent-process
+        // shutdown concurrently before flushing saves and recovery snapshots (#25422).
+        let gpu_wait = self.gpu_job.take().map(|job| {
+            std::thread::spawn(move || {
+                if !job.wait(std::time::Duration::from_secs(10)) {
+                    log::warn!("the viewport's shader compile was still running as the app closed");
+                }
+            })
+        });
+        let capture_wait = std::thread::spawn(|| {
+            // Pictures still being drawn off the window thread (Home cards, file previews) end
+            // before the GPU is torn down: one drawn while the process exits can crash the driver.
+            if !solidcraft_engine::capture::close(std::time::Duration::from_secs(5)) {
+                log::warn!("a picture was still being drawn as the app closed");
+            }
+        });
+        let agent_waits = solidcraft_ui_egui::agent_chat::begin_shutdown(&mut self.solve);
+        // A save still being written ends before recovery decides what to keep.
         solidcraft_ui_egui::save_job::tick(&mut self.solve, true);
-        // Pictures still being drawn off the window thread (Home cards, file previews) end
-        // before the GPU is torn down: one drawn while the process exits can crash the driver.
-        if !solidcraft_engine::capture::close(std::time::Duration::from_secs(5)) {
-            log::warn!("a picture was still being drawn as the app closed");
-        }
         self.unkept = solidcraft_ui_egui::recovery_ui::close(&mut self.solve);
         for design in &self.unkept {
             log::error!("recovery: unsaved changes not kept: {design}");
@@ -635,6 +638,15 @@ impl eframe::App for App {
         // render ends before the GPU is torn down (#26384).
         solidcraft_ui_egui::render_workspace::close(&mut self.solve);
         solidcraft_ui_egui::open_elsewhere::close(&mut self.solve);
+        // Ensure shader compile, picture captures, and all child agents have finished before
+        // `painter.destroy()` and `Drop for App` tear down GPU resources or restart.
+        if let Some(handle) = gpu_wait {
+            let _ = handle.join();
+        }
+        let _ = capture_wait.join();
+        for handle in agent_waits {
+            let _ = handle.join();
+        }
         // Before a restart (`Drop for App`) starts the next instance, which would otherwise get
         // nothing from the 3D mouse driver (`solidcraft_3dx_client::stop`).
         #[cfg(target_os = "macos")]

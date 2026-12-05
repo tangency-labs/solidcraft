@@ -429,6 +429,20 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         ],
         chords: &[],
     },
+    // FreeCAD's default CAD navigation scheme: middle drags pan, and with the middle held the
+    // left or right button orbits (the wiki's two rotate methods); the right button alone stays
+    // for the context menu. https://wiki.freecad.org/Mouse_navigation
+    NavPreset {
+        id: "freecad",
+        label_id: "nav.preset.freecad",
+        help: "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        right_drag_orbits: Some(false),
+        bindings: &[bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[(Left, Orbit), (Right, Orbit)],
+    },
     NavPreset {
         id: "hfss",
         label_id: "nav.preset.hfss",

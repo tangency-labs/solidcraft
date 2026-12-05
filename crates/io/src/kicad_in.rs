@@ -540,14 +540,14 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     let mut model_count = 0usize;
     let mut pad_count = 0usize;
     let mut text_count = 0usize;
-    let mut extra_text_seen = false;
+    let mut unmodelled = UnmodelledText::default();
     for item in children(&root) {
         match head(item) {
             Some("footprint" | "module") => {
                 if board.footprints.len() >= MAX_FOOTPRINTS {
                     return Err(IoError::Invalid(format!("KiCad PCB has more than {MAX_FOOTPRINTS} footprints")));
                 }
-                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut extra_text_seen) {
+                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut unmodelled) {
                     Ok(footprint) => {
                         // Footprint graphics on Edge.Cuts are board edges, in board coordinates.
                         let transform = footprint_world(&footprint);
@@ -586,7 +586,9 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                     }
                 }
             }
-            Some("gr_text_box" | "dimension" | "table") => extra_text_seen = true,
+            Some("gr_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
+            Some("dimension") => unmodelled.dimensions = unmodelled.dimensions.saturating_add(1),
+            Some("table") => unmodelled.tables = unmodelled.tables.saturating_add(1),
             Some("segment") => {
                 if let Some(track) = parse_track(item, &mut board.warnings) {
                     if board.tracks.len() >= MAX_TRACKS {
@@ -640,8 +642,8 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     board.outlines = board.outline_profiles.iter().map(|l| l.polyline(CURVE_TOLERANCE).iter().map(|p| [p.x, p.y]).collect()).collect();
     // Drilled holes are cut from the substrate.
     board.drills = board_drills(&board);
-    if extra_text_seen {
-        board.warnings.push("text boxes, dimensions and tables are not modeled yet".into());
+    if let Some(warning) = unmodelled.warning() {
+        board.warnings.push(warning);
     }
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
@@ -4402,13 +4404,32 @@ fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
     points
 }
 
+/// The board's items whose text is not drawn yet, counted so the warning says how many of each
+/// the board has.
+#[derive(Default)]
+struct UnmodelledText {
+    text_boxes: usize,
+    dimensions: usize,
+    tables: usize,
+}
+
+impl UnmodelledText {
+    /// One warning naming each kind the board has, with its count, or none.
+    fn warning(&self) -> Option<String> {
+        let kinds = [(self.text_boxes, "text box", "text boxes"), (self.dimensions, "dimension", "dimensions"), (self.tables, "table", "tables")];
+        let found: Vec<String> =
+            kinds.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many })).collect();
+        (!found.is_empty()).then(|| format!("not modelled yet, so their text is not drawn: {}", found.join(", ")))
+    }
+}
+
 fn parse_footprint(
     expr: &Expr<'_>,
     model_count: &mut usize,
     pad_count: &mut usize,
     text_count: &mut usize,
     warnings: &mut Vec<String>,
-    extra_text_seen: &mut bool,
+    unmodelled: &mut UnmodelledText,
 ) -> std::result::Result<KicadFootprint, String> {
     let at = field(expr, "at").ok_or_else(|| "no placement".to_string()).and_then(|e| numbers(e, 2))?;
     let mut position = [
@@ -4506,7 +4527,7 @@ fn parse_footprint(
                     texts.push(text);
                 }
             }
-            Some("fp_text_box") => *extra_text_seen = true,
+            Some("fp_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
             _ => {}
         }
     }

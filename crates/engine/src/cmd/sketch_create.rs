@@ -710,8 +710,8 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     }
     let guide = guide(sk, &src);
     let exprs = text_exprs(&src);
-    sk.set_link_source(&l, src.clone());
     sk.update_link(&l, &geom)?;
+    sk.set_link_source(&l, src);
     let curves = ids_of(sk, &sk.link_curves(&l));
     Ok(TextChange { link: l, curves, guide, exprs })
 }

@@ -474,10 +474,12 @@ fn end_plate_sketch_draws_the_other_plates_holes_over_this_plates() {
     // (this plate, the other's radius and slot): the end plate slotted 20, the face plate round.
     for (face, r, slot) in [(false, 9.0, 0.0), (true, 9.0, 20.0)] {
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
+        // This shape-only test has no renderer to consume the frame's font texture delta.
+        out.textures_delta.clear();
         let shapes: Vec<&Shape> = out.shapes.iter().map(|c| &c.shape).collect();
         // This plate's hole, filled; the other's dots after it.
         let filled = shapes.iter().rposition(|s| matches!(s, Shape::Path(q) if q.fill == t.control_fill));

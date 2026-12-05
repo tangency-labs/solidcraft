@@ -916,6 +916,18 @@ impl AgentChat {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disconnect_document_async(&mut self, session: &mut solidcraft_engine::Session) -> Option<std::thread::JoinHandle<()>> {
+        finish_turn(self, session);
+        self.clear_config();
+        self.usage = None;
+        let handle = self.stop_backend_async();
+        if self.state.is_some() {
+            self.state = Some(State::Off);
+        }
+        handle
+    }
+
     pub(crate) fn clear_model_changes(&mut self) {
         self.model_changes_shown = None;
     }
@@ -1145,7 +1157,7 @@ impl AgentChat {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
     }
 
-    fn stop_backend(&mut self, wait: bool) {
+    fn prepare_stop_backend(&mut self) -> Option<Box<dyn ChatBackend>> {
         if let Some(turn) = &self.turn {
             turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1155,9 +1167,9 @@ impl AgentChat {
         // The next agent starts without this one's memory of the design.
         self.seen = None;
         self.seen_design = None;
-        if let Some(mut b) = self.backend.take() {
+        let mut backend = self.backend.take();
+        if let Some(b) = backend.as_mut() {
             b.cancel();
-            b.shutdown(wait);
         }
         for h in self.held.drain(..) {
             let _ = h.req.reply.send(json!({"ok": false, "error": "the agent chat stopped"}));
@@ -1170,6 +1182,18 @@ impl AgentChat {
                 *a = Some(tr!("ui.agent_chat_cancel").to_string());
             }
         }
+        backend
+    }
+
+    fn stop_backend(&mut self, wait: bool) {
+        if let Some(mut b) = self.prepare_stop_backend() {
+            b.shutdown(wait);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_backend_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.prepare_stop_backend().and_then(|mut b| b.shutdown_async())
     }
 
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
@@ -1835,11 +1859,32 @@ pub(super) fn disconnect_endpoint(app: &mut SolveApp, id: &str) {
     crate::documents::disconnect_background_endpoint(app, id);
 }
 
-/// The app is quitting: end the agent and its helpers before the window goes.
-pub fn shutdown(app: &mut SolveApp) {
+/// Begin shutting down every active agent across all tabs and return join handles to wait on
+/// concurrently while other exit cleanup runs (#25422).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
     end_turn(app);
-    app.agent_chat.disconnect_document(&mut app.session, true);
-    crate::documents::disconnect_background_chats(app, true);
+    let mut handles = Vec::new();
+    if let Some(handle) = app.agent_chat.disconnect_document_async(&mut app.session) {
+        handles.push(handle);
+    }
+    handles.extend(crate::documents::disconnect_background_chats_async(app));
+    handles
+}
+
+/// The app is quitting: end the agent and its helpers before the window goes, waiting in parallel
+/// across all tabs (#25422).
+pub fn shutdown(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for handle in begin_shutdown(app) {
+        let _ = handle.join();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        end_turn(app);
+        app.agent_chat.disconnect_document(&mut app.session, true);
+        crate::documents::disconnect_background_chats(app, true);
+    }
 }
 
 /// Mark the origin only for this synchronous dispatch on a specific conversation and session

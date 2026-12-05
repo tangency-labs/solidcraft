@@ -1456,6 +1456,54 @@ fn circ(h: &mut crate::scenario::Harness, count: &str, angle: &str) {
 }
 
 #[test]
+fn an_empty_pen_or_finger_tap_places_a_circular_pattern_centre() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    for source in [Source::Pen, Source::Touch] {
+        let (mut h, _) = open_circ();
+        let sid = h.app.session.active_sketch.unwrap();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[1].items.clear();
+            d.active = 1;
+        }
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.cam.distance = 120.0;
+        h.app.cam_anim = None;
+        h.frames(3);
+        let p = h.call("ui.at", json!({"sketch": [10.0, 25.0]}))["result"].clone();
+        let at = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+        let tap = |h: &mut Harness, at| {
+            for phase in [Phase::Down, Phase::Up] {
+                let pressed = phase == Phase::Down;
+                let mut event = PointerEvent::new(source, 9, phase, at, if pressed { 0.0 } else { 0.1 });
+                event.button = Some(0);
+                event.buttons = u16::from(pressed);
+                let events = vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() },
+                ];
+                h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+            }
+        };
+        tap(&mut h, at);
+        let d = h.app.dialog.as_ref().expect("placing a centre leaves the pattern window open");
+        assert!(
+            matches!(d.inputs[1].items.as_slice(), [Sel::Vertex { point, .. }] if point.dist(solidcraft_engine::kernel::api::Vec3::new(10.0, 25.0, 0.0)) < 1e-4),
+            "an empty tap places the circular pattern centre"
+        );
+        assert!(!d.confirm);
+        h.app.dialog.as_mut().unwrap().active = 0;
+        h.frames(30);
+        let p = h.call("ui.at", json!({"sketch": [10.0, 35.0]}))["result"].clone();
+        tap(&mut h, Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32));
+        h.settle();
+        assert!(h.app.dialog.is_none(), "an empty tap still finishes the completed pattern");
+        assert_eq!(h.app.session.model.state().sketch(sid).unwrap().sketch.patterns.len(), 1);
+    }
+}
+
+#[test]
 fn circular_pattern_window_opens_instead_of_a_click_tool() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
