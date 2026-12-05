@@ -1756,8 +1756,10 @@ pub fn is_no_answer(e: &SolidError) -> bool {
 /// that first. This function goes when the status variant goes (RFC 0024 §7.4).
 #[must_use]
 pub fn passed_status(e: &SolidError) -> Option<i32> {
-    use solidcore::error::nurbs::NurbsFailure;
-    use solidcore::error::SM_ERR;
+    use solidcore::error::{
+        curve::CurveFailure, nurbs::NurbsFailure, offset::OffsetFailure, sweep::SweepFailure,
+        SM_ERR,
+    };
     if crate::blend::failure(e).is_some() {
         return None;
     }
@@ -1771,14 +1773,14 @@ pub fn passed_status(e: &SolidError) -> Option<i32> {
         || e.heal_failure().is_some()
         || e.geom_failure().is_some()
         || e.sweep_failure()
-            .is_some_and(|w| w.replaces_upstream_status())
+            .is_some_and(SweepFailure::replaces_upstream_status)
         || e.query_failure().is_some()
         || e.topology_failure().is_some()
         || e.curve_failure()
-            .is_some_and(|c| c.replaces_upstream_status())
+            .is_some_and(CurveFailure::replaces_upstream_status)
         || e.surface_failure().is_some()
         || e.offset_failure()
-            .is_some_and(|o| o.replaces_upstream_status());
+            .is_some_and(OffsetFailure::replaces_upstream_status);
     if stands_for_status {
         return Some(e.sm_status().unwrap_or(SM_ERR));
     }
