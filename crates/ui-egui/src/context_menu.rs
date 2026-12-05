@@ -1610,6 +1610,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.sketchDims", if dims { "Hide Dimension" } else { "Show Dimension" }, "dimension").with(json!({ "sketch": id })),
         act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": id })).on(!editing),
         act(if visible { "ui.hideSketch" } else { "ui.showSketch" }, "Show/Hide", "eye").key("V").with(json!({ "sketch": id })),
+        sketch_color_item(app, id),
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
@@ -1631,6 +1632,28 @@ fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
     }
     let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
     item.off_because(none)
+}
+
+/// Sketch Color ▸ (#18115): the components' identification palette, with the sketch's own
+/// colour marked, then Clear Color, which is off while the sketch has none. The colour shows
+/// once the sketch is not being edited.
+fn sketch_color_item(app: &SolveApp, id: u64) -> Item {
+    let own = app.session.doc.sketch_color(id);
+    let mut menu = cmd(app, "sketch.set_color", "Sketch Color");
+    menu.children = solidcraft_engine::doc::component_color::PALETTE
+        .iter()
+        .map(|&color| {
+            let [r, g, b] = color;
+            let mut item = cmd(app, "sketch.set_color", &format!("#{r:02X}{g:02X}{b:02X}")).with(json!({ "sketch": id, "color": color }));
+            item.swatch = Some(color);
+            item.radio = true;
+            item.checked = Some(own == Some(color));
+            item
+        })
+        .collect();
+    menu.children.push(Item::sep());
+    menu.children.push(cmd(app, "sketch.set_color", "Clear Color").with(json!({ "sketch": id })).on(own.is_some()));
+    menu
 }
 
 /// Replace Sketch (#11125): each other sketch of the design, whose contents can take the place
