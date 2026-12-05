@@ -245,8 +245,8 @@ fn inside_ideal_contact_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,stop:Hit)->Hit {
         let margin=32.0*1.1920929e-7*max(1.0,max(abs(near),abs(exit)));
         if abs(near-exit)<=margin {
             // Compare packed rational face parameters before we assign the
-            // material entry. Use compensated differences and the opposite
-            // denominator; no division and no arbitrary bump at the seam.
+            // material entry. Compare exact integer cross-products on the
+            // packed inputs, without an epsilon or division at the seam.
             if stop.index<GLASS_SIDE_BASE || stop.index>=IDEAL_REFLECTOR_BASE {
                 return Hit(exit,MISS,16u);
             }
@@ -256,15 +256,9 @@ fn inside_ideal_contact_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,stop:Hit)->Hit {
             let gx=gf/2u;
             let ap=select(lo[ax],hi[ax],(af&1u)!=0u);
             let gp=select(camera.optical[slot].lo[gx],camera.optical[slot].hi[gx],(gf&1u)!=0u);
-            let an=shell_dp_sum(ap,-o[ax])*sign(d[ax]);
-            let gn=shell_dp_sum(gp,-o[gx])*sign(d[gx]);
-            let left=shell_dp_mul(an,vec2(abs(d[gx]),0.0));
-            let right=shell_dp_mul(gn,vec2(abs(d[ax]),0.0));
-            let delta=shell_dp_sub(left,right);
-            let ordering=delta.x+delta.y;
-            let residual=1.0e-12*max(1.0,max(abs(left.x),abs(right.x)));
-            if abs(ordering)<=residual {return Hit(exit,MISS,16u);}
-            if ordering<0.0 {return Hit(near,select(IDEAL_ABSORBER,IDEAL_REFLECTOR_BASE+entry_face,lo.w>=2.0),0u);}
+            let ordering=packed_plane_order(ap,o[ax],d[ax],gp,o[gx],d[gx]);
+            if ordering==0 || ordering==PLANE_ORDER_UNRESOLVED {return Hit(exit,MISS,16u);}
+            if ordering<0 {return Hit(near,select(IDEAL_ABSORBER,IDEAL_REFLECTOR_BASE+entry_face,lo.w>=2.0),0u);}
             return miss;
         }
     }
@@ -941,6 +935,77 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 // Compensated F32 pairs for reconstructing a rounded-outside hit on a
 // certified triangle. This does not move the ray through the interface.
+// Signed ordering of two axial packed plane hits. No float multiply,
+// subtraction, or division participates in the comparison. A zero is an
+// exact tie on these packed inputs, not evidence of an authored bond.
+const PLANE_ORDER_UNRESOLVED:i32=2;
+fn plane_mantissa_product(l:u32,r:u32)->vec2<u32>{
+    let al=l&4095u; let ah=l>>12u;
+    let bl=r&4095u; let bh=r>>12u;
+    let cross_term=al*bh+ah*bl;
+    let lower=al*bl+((cross_term&4095u)<<12u);
+    let higher=ah*bh+(cross_term>>12u)+(lower>>24u);
+    return vec2((lower&0xffffffu)|((higher&255u)<<24u),higher>>8u);
+}
+fn plane_shift_product(m:vec2<u32>,shift:u32)->vec4<u32>{
+    let base=shift/32u;
+    let r=shift%32u;
+    var words=vec4(0u);
+    if r==0u {
+        words[base]=m.x; words[base+1u]=m.y;
+    } else {
+        words[base]=m.x<<r;
+        words[base+1u]=(m.x>>(32u-r))|(m.y<<r);
+        if base+2u<4u {words[base+2u]=m.y>>(32u-r);}
+    }
+    return words;
+}
+fn plane_add_words(a:vec4<u32>,b:vec4<u32>)->vec4<u32>{
+    var c=vec4(0u);
+    var carry=0u;
+    for(var i=0u;i<4u;i++){
+        let s=a[i]+b[i];
+        c[i]=s+carry;
+        carry=u32(s<a[i] || c[i]<s);
+    }
+    return c;
+}
+fn packed_plane_order(ap:f32,ao:f32,ad:f32,gp:f32,go:f32,gd:f32)->i32{
+    let coords=bitcast<vec4<u32>>(vec4(ap,ao,gp,go));
+    let directions=bitcast<vec2<u32>>(vec2(ad,gd));
+    let ce=(coords>>vec4(23u))&vec4(255u);
+    let de=(directions>>vec2(23u))&vec2(255u);
+    let occupied=(coords&vec4(0x7fffffffu))!=vec4(0u);
+    if any((ce==vec4(0u)) & occupied) || any(ce==vec4(255u))
+        || any(de==vec2(0u)) || any(de==vec2(255u)) {return PLANE_ORDER_UNRESOLVED;}
+    if !any(occupied) {return 0;}
+    let exp=ce+de.yyxx;
+    let lower=select(vec4(512u),exp,occupied);
+    let upper=select(vec4(0u),exp,occupied);
+    let base=min(min(lower.x,lower.y),min(lower.z,lower.w));
+    // Four products each have at most 48 bits. A spread of 76
+    // keeps both sign accumulators strictly below 2^126.
+    if max(max(upper.x,upper.y),max(upper.z,upper.w))-base>76u {
+        return PLANE_ORDER_UNRESOLVED;
+    }
+    let dm=(directions&vec2(0x7fffffu))|vec2(0x800000u);
+    let cm=(coords&vec4(0x7fffffu))|vec4(0x800000u);
+    let negatives=(coords>>vec4(31u))^(directions.xxyy>>vec4(31u))^vec4(0u,1u,1u,0u);
+    let other=dm.yyxx;
+    var pos=vec4(0u);
+    var neg=vec4(0u);
+    for(var i=0u;i<4u;i++){
+        if !occupied[i] {continue;}
+        let m=plane_shift_product(plane_mantissa_product(cm[i],other[i]),exp[i]-base);
+        if negatives[i]==0u {pos=plane_add_words(pos,m);}
+        else {neg=plane_add_words(neg,m);}
+    }
+    for(var i=4u;i>0u;i--){
+        if pos[i-1u]!=neg[i-1u] {return select(-1,1,pos[i-1u]>neg[i-1u]);}
+    }
+    return 0;
+}
+
 fn shell_dp_sum(a:f32,b:f32)->vec2<f32>{
     let s=a+b;
     let back=s-a;

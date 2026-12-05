@@ -186,3 +186,52 @@ does not by itself give an unbiased technique.
    branches. Keep both geometric and material evidence separately
    recorded. Score a visual fallback against an independent reference
    only after numerical and physical validation has exhausted its path.
+
+### Exact ordering for close axial-plane events
+
+The arithmetic risk is observable at a decision, not just in a low
+word. The native [axial-plane probe](../../tools/penumbra/boundary-reference/probe_packed_axial_order.rs)
+evaluates the previous compensated comparison and the new live
+comparison on the same adversarial packed inputs. For two ray
+parameters `tA=(pA-oA)/dA` and `tG=(pG-oG)/dG`, the sign of their
+difference is the sign of
+`(pA-oA)*sign(dA)*abs(dG) - (pG-oG)*sign(dG)*abs(dA)`.
+The new implementation expands this into four binary dyadic products
+and compares positive and negative integer sums. Each 24-bit product
+fits 48 bits; an exponent span of at most 76 leaves enough room for
+the sum of four terms in 128 bits. Directions must be nonzero normal
+binary32 values, and coordinates must be finite normal values or
+signed zero. Inputs outside the proved domain abstain.
+
+| Adapter | Near-tied test cases | Old wrong nonzero sign | Old abstained on nonzero supported case | New mismatches with signed CPU i128 oracle |
+| --- | ---: | ---: | ---: | ---: |
+| Andrómeda RX 9070 XT / RADV | 4,096 | 438 | 2,479 | 0 |
+| llvmpipe | 4,096 | 438 | 2,479 | 0 |
+
+The corpus also contains four exact packed ties and three deliberate
+out-of-domain cases. The new comparator preserves those outcomes.
+These rates are for a deliberately adversarial corpus, not empirical
+error rates for typical renders. The production integration is narrow:
+it replaces only the disputed-order comparison inside the existing
+controlled axial glass/support crossing witness; exact ties still
+fail closed. It does not certify the choice of candidate faces or BVH
+coverage, arbitrary triangles, authored physical bonds, or a gap
+discarded while packing coordinates.
+
+The [separate rational triangle corpus](../../tools/penumbra/boundary-reference/test_adversarial_contact_order.py)
+distinguishes preserved origin low words, distinct exact distances
+that round to the same binary32 word, and gaps lost before tracing.
+Its CPU BVH check compares 60 bounded/unbounded queries against complete
+primitive enumeration, including reversed packing and budget refusal.
+That does not certify GPU candidate enumeration. In particular, the
+mesh delta witness still discards positive travel at or below 1e-6 mm
+before visibility resolution; a distinct opaque facet at 2^-24 mm is
+a representable counterexample to treating that gate as a general
+certificate. Fixing arbitrary mesh transport requires an explicit
+consumed-event/owner rule, not extending the axial comparator by fiat.
+
+The registered axial contact qualification also passed on both native
+adapters, including separate absorber, reflector and conductor controls,
+front/rear/oblique views and reversed scene order. The independent
+boundary suite passed 315 tests with one skip. No whole Opus frame was
+rendered and no dense-scene admission guard was removed.
