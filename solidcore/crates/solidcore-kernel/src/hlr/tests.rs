@@ -5243,9 +5243,7 @@ fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
                 lo.z + 1e-9 * (i % 3) as f64,
             );
             for tol in [1e-12, 1e-6, 0.01, 0.3, 2., 50.] {
-                let scan = trim
-                    .chords()
-                    .any(|(a, b)| p.dist_to_segment(a, b) <= tol);
+                let scan = trim.chords().any(|(a, b)| p.dist_to_segment(a, b) <= tol);
                 assert_eq!(trim.near(p, tol), scan, "point {p:?}, tol {tol}");
                 checked[usize::from(scan)] += 1;
             }

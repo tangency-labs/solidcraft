@@ -63,9 +63,9 @@ impl<P: Copy> Runs<P> {
             let run = self.points.get(start..end).unwrap_or_default();
             let first = start;
             start = end;
-            run.windows(2).enumerate().filter_map(move |(k, w)| {
-                Some((first + k, *w.first()?, *w.get(1)?))
-            })
+            run.windows(2)
+                .enumerate()
+                .filter_map(move |(k, w)| Some((first + k, *w.first()?, *w.get(1)?)))
         })
     }
 
@@ -80,8 +80,7 @@ impl<P: Copy> Runs<P> {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.points.capacity() * std::mem::size_of::<P>()
-            + self.ends.capacity() * std::mem::size_of::<usize>()
+        self.points.capacity() * size_of::<P>() + self.ends.capacity() * size_of::<usize>()
     }
 
     fn shrink(&mut self) {
@@ -298,9 +297,8 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
     // Every segment under every shift, in the order the buckets list them.
     let shifted = || {
         shifts.iter().enumerate().flat_map(|(s, [dx, dy])| {
-            segs.segments().map(move |(j, a, b)| {
-                (j, s, [a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy])
-            })
+            segs.segments()
+                .map(move |(j, a, b)| (j, s, [a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy]))
         })
     };
     let mut vcross = Vec::new();
@@ -353,7 +351,7 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
             }
         }
         let mut total = 0usize;
-        for c in starts.iter_mut() {
+        for c in &mut starts {
             total = total.saturating_add(*c);
             *c = total;
         }
@@ -736,11 +734,7 @@ impl Trim {
         if !(out.len() <= tol) {
             return false;
         }
-        match self
-            .grid
-            .as_ref()
-            .and_then(|g| g.near(&self.space, p, tol))
-        {
+        match self.grid.as_ref().and_then(|g| g.near(&self.space, p, tol)) {
             Some(close) => close,
             None => self.chords().any(|(a, b)| p.dist_to_segment(a, b) <= tol),
         }
@@ -796,10 +790,8 @@ mod tests {
             .flat_map(|j| (0..5).map(move |s| (j, s)))
             .collect();
         for bucket in index.entries.chunks(10) {
-            let mut named: Vec<(usize, usize)> = bucket
-                .iter()
-                .map(|e| super::decode(*e).unwrap())
-                .collect();
+            let mut named: Vec<(usize, usize)> =
+                bucket.iter().map(|e| super::decode(*e).unwrap()).collect();
             named.sort_unstable();
             assert_eq!(named, expected);
         }
