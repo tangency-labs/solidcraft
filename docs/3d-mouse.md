@@ -82,6 +82,9 @@ with the command's icon where it has one, while SolidCraft's window has the focu
 Buttons section shows there straight away. When the window loses the focus, smed shows its own page
 again. The display only shows the jobs: the keys run them as before. While the keys do nothing
 (Preferences, a dialog, a menu or a text field is open), its header reads "Buttons · paused".
+A key with a held job of its own shows that job's icon small in its tile's corner (a dot when the
+job has none), and a command its key would not run now, such as a sketch tool with no sketch open,
+is greyed out; nothing is greyed while the keys are paused.
 
 Older SpaceNavigators use Logitech's vendor id `046d`, so add a rule with their product id (see
 `lsusb`) instead of matching every Logitech device. A homemade device needs a rule with its own
