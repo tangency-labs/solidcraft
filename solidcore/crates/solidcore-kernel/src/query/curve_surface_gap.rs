@@ -11942,6 +11942,11 @@ mod tests {
             )
             .unwrap()
             .expect("the trim is enclosed");
+            // (a pair that is not proved comes back as an infinite bound, not as `None`)
+            assert!(
+                bound.is_finite(),
+                "the trim {off:e} off the join is not proved"
+            );
             (bound, k.work_counters.trim_bisection_pieces())
         };
         let (across, pieces) = run(0.0);
