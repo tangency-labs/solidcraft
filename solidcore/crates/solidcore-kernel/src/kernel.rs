@@ -302,6 +302,7 @@ pub struct WorkCounters {
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
+    trim_bisection_pieces: Cell<u64>,
     moved_trims_proved: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
@@ -788,6 +789,16 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.get()
     }
 
+    /// Bisection pieces evaluated by the bounds of a trim's distance from its edge
+    /// (`query::curve_surface_gap`'s `bound_trim_pair`: a boolean's carried trims, a moved
+    /// trim's cover, a raised tolerance), so a test can check that a trim along a join of
+    /// its surface's net closes in as many pieces as one beside it
+    /// (tangency-labs/solidcraft#25065). Not the fork's.
+    #[must_use]
+    pub fn trim_bisection_pieces(&self) -> u64 {
+        self.trim_bisection_pieces.get()
+    }
+
     /// Trims a rigid move proved covered again (`topology::edgeuse::p3::cover_moved_trims`),
     /// counted per trim whose proof ran, whether its bound settled at once or bisected, so a
     /// far-origin boolean test can check that a cut proves only the trims it makes, not those
@@ -882,6 +893,7 @@ impl WorkCounters {
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
+        self.trim_bisection_pieces.set(0);
         self.moved_trims_proved.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
@@ -904,6 +916,13 @@ impl WorkCounters {
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts `pieces` bisection pieces evaluated while bounding a trim's distance from its
+    /// edge.
+    pub(crate) fn add_trim_bisection_pieces(&self, pieces: u64) {
+        self.trim_bisection_pieces
+            .set(self.trim_bisection_pieces.get().saturating_add(pieces));
     }
 
     /// Counts one ball section solved square to a blended edge.
