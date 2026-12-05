@@ -3111,12 +3111,20 @@ fn a_void_of_no_volume_is_left_out() {
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
 }
 
-/// A triangulated STEP can label faces below its outer shell as a doubled void. They cannot
-/// bound a cavity. The four faces of the upper tetrahedron and the lower triangle are visible.
-#[test]
-fn an_exterior_doubled_void_keeps_its_facets_as_surfaces() {
+fn tetrahedron_with_doubled_voids(include_interior: bool) -> Solid {
     let mut w = W::default();
-    let points = [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 10.0, 10.0], [0.0, 0.0, 20.0], [1.0, 1.0, 0.0], [4.0, 1.0, 0.0], [1.0, 5.0, 0.0]];
+    let points = [
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 10.0, 10.0],
+        [0.0, 0.0, 20.0],
+        [1.0, 1.0, 0.0],
+        [4.0, 1.0, 0.0],
+        [1.0, 5.0, 0.0],
+        [1.0, 1.0, 11.0],
+        [2.0, 1.0, 11.0],
+        [1.0, 2.0, 11.0],
+    ];
     let ids = points.map(|p| w.pt(p));
     let triangle = |w: &mut W, [a, b, c]: [usize; 3], normal: V| {
         let loop_id = w.add(format!("POLY_LOOP('',({}))", list(&[ids[a], ids[b], ids[c]])));
@@ -3130,16 +3138,40 @@ fn an_exterior_doubled_void_keeps_its_facets_as_surfaces() {
         triangle(&mut w, [0, 3, 2], [-1.0, 0.0, 0.0]),
         triangle(&mut w, [1, 2, 3], [1.0, 1.0, 1.0]),
     ];
-    let lower = [triangle(&mut w, [4, 5, 6], [0.0, 0.0, 1.0]), triangle(&mut w, [4, 6, 5], [0.0, 0.0, -1.0])];
+    let mut doubled = |[a, b, c]: [usize; 3]| {
+        let faces = [triangle(&mut w, [a, b, c], [0.0, 0.0, 1.0]), triangle(&mut w, [a, c, b], [0.0, 0.0, -1.0])];
+        let shell = closed_shell(&mut w, &faces);
+        w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"))
+    };
+    let mut voids = vec![doubled([4, 5, 6])];
+    if include_interior {
+        voids.push(doubled([7, 8, 9]));
+    }
     let outer = closed_shell(&mut w, &outer);
-    let lower = closed_shell(&mut w, &lower);
-    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{lower},.F.)"));
-    let file = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
-    let part = one_solid(&w.file(&[file]));
+    let file = w.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", list(&voids)));
+    one_solid(&w.file(&[file]))
+}
+
+/// A triangulated STEP can label faces below its outer shell as a doubled void. They cannot
+/// bound a cavity. The four faces of the upper tetrahedron and the lower triangle are visible.
+#[test]
+fn an_exterior_doubled_void_keeps_its_facets_as_surfaces() {
+    let part = tetrahedron_with_doubled_voids(false);
     let min_z = part.brep.vertices.iter().map(|v| v.point[2]).fold(f64::INFINITY, f64::min);
     assert_eq!(min_z, 0.0, "the exterior triangle is at z=0");
     assert!(part.sheet && part.brep.regions.len() == 1, "the facets are open surfaces");
     assert_eq!(part.brep.faces.len(), 5);
+    solidcore_ops::record_check::validate(&part.brep).unwrap();
+}
+
+/// A separate flat shell entirely inside the tetrahedron should still be dropped.
+#[test]
+fn an_exterior_doubled_void_does_not_recover_an_unrelated_interior_void() {
+    let part = tetrahedron_with_doubled_voids(true);
+    assert!(part.sheet && part.brep.regions.len() == 1);
+    assert_eq!(part.brep.faces.len(), 5, "only the exterior shell adds a face");
+    assert!(part.brep.vertices.iter().any(|v| v.point[2] == 0.0), "the exterior triangle is visible");
+    assert!(part.brep.vertices.iter().all(|v| v.point[2] != 11.0), "the interior triangle stays omitted");
     solidcore_ops::record_check::validate(&part.brep).unwrap();
 }
 

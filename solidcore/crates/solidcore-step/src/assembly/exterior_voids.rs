@@ -35,25 +35,33 @@ impl Assembly<'_> {
             }
         }
 
-        let mut exterior = false;
+        let outer_facets = facets.len();
         for shell in voids {
             let mut copies = BTreeMap::<TriangleKey, usize>::new();
+            let mut distinct = Vec::new();
+            let mut exterior = false;
             for &facet in shell {
                 let points = self.facet_points(facet.0)?;
                 exterior |= points.into_iter().any(|p| {
                     p.into_iter().zip(lower).zip(upper).any(|((coord, lo), hi)| coord + self.tol < lo - self.tol || coord - self.tol > hi + self.tol)
                 });
                 let key = triangle_key(points);
-                *copies.entry(key).or_default() += 1;
-                if seen.insert(key) {
-                    facets.push(facet);
+                let count = copies.entry(key).or_default();
+                *count += 1;
+                if *count == 1 {
+                    distinct.push((key, facet));
                 }
             }
             if copies.values().any(|count| *count != 2) {
                 return None;
             }
+            // Doubled shells inside the outer bounds still enclose no volume. One exterior
+            // shell cannot make the triangles from a separate interior shell into surfaces.
+            if exterior {
+                facets.extend(distinct.into_iter().filter_map(|(key, facet)| seen.insert(key).then_some(facet)));
+            }
         }
-        (exterior && facets.len() <= brep::MAX_SHELLS).then_some(facets)
+        (facets.len() > outer_facets && facets.len() <= brep::MAX_SHELLS).then_some(facets)
     }
 
     fn facet_points(&self, face: u32) -> Option<Triangle> {
