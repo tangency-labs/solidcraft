@@ -193,6 +193,18 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     Ok(w)
 }
 
+/// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
+/// faces' normals (negative: against them), or half each way when `symmetric`.
+pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_closed";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_closed(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
 /// `smlib_offset_sheet`: every face of a sheet moved onto its surface's offset by `distance`
 /// along its normal; faces that close into a solid (a sphere's one face, a block's six) give the
 /// offset solid (tangency-labs/smlib#17, which dropped the capi's refusal of a closed solid).

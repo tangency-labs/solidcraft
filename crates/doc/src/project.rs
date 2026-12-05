@@ -2889,10 +2889,22 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             }
         };
-        let resolved = if matches!(source, LinkSource::Text { .. }) {
-            // A text needs nothing outside its sketch; one on a path follows a curve of it. One
-            // whose font this computer lacks is set in another, and the sketch says so (#19230).
-            sk.saved_text_source_geometry(&source).map_err(DocError::from).and_then(|(geom, note)| {
+        let resolved = if let LinkSource::Text { style, exprs, .. } = &source {
+            let outlines = sk.saved_text_source_geometry(&source);
+            // A static text's stored source describes its stored curves. Explicit edits generate
+            // new curves before recording a new source. Keep the old curve IDs only when this
+            // refresh is for the same source and would otherwise substitute a font (#23843).
+            if let Ok((_, Some(note))) = &outlines
+                && source == l.source
+                && style.path.is_none()
+                && exprs.is_empty()
+                && !l.lost
+                && !sk.link_curves(&l.id).is_empty()
+            {
+                warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
+                continue;
+            }
+            outlines.map_err(DocError::from).and_then(|(geom, note)| {
                 if geom.is_empty() {
                     return Err(DocError::Invalid(format!("the {} makes no outline", source.describe())));
                 }
@@ -5547,6 +5559,7 @@ mod exact_loop_tests {
                 mesh: None,
                 copy_of: None,
                 sheet: false,
+                unchecked_faces: Vec::new(),
             }],
             Vec::new(),
             Vec::new(),

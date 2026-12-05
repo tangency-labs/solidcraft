@@ -2218,6 +2218,9 @@ fn orbit_about_styled(app: &mut SolveApp, _rect: egui::Rect, dx: f64, dy: f64, p
     app.cam.place(pivot, coords);
 }
 
+/// Single-finger motion beyond this distance starts navigation, in screen points.
+pub(crate) const TOUCH_DRAG_SLOP: f32 = 6.0;
+
 /// Touch contacts owned by one camera view, adapted from the touch part of PR #2412.
 /// Contact ids include the device; a gesture cannot join fingers from different screens.
 #[derive(Default)]
@@ -2398,7 +2401,7 @@ impl TouchNavigation {
                 let distance =
                     point_distance([f64::from(origin.x), f64::from(origin.y), 0.0], [current_summary.centroid[0], current_summary.centroid[1], 0.0]);
                 match distance {
-                    Ok(distance) if distance.value > 6.0 => {
+                    Ok(distance) if distance.value > f64::from(TOUCH_DRAG_SLOP) => {
                         self.mode = Some(if orbit { NavMode::Orbit } else { NavMode::Pan });
                     }
                     Ok(_) => {}
@@ -4284,6 +4287,68 @@ mod tests {
         assert!(offenders.is_empty(), "camera input outside navigation::handle; call it instead:\n{}", offenders.join("\n"));
     }
 
+    /// The right and middle buttons are the camera's and the context menu's: a handle in the
+    /// view moves only by the primary button (owner, 12-04: "right clicking on a handle should
+    /// NOT EVER move it"). egui gives a drag to the widget under the press whichever button made
+    /// it, so every handle in these files that senses drags is made by `motion::handle`, which
+    /// takes the other buttons' drags out; the view's own canvas starts a drag only by the
+    /// primary button.
+    #[test]
+    fn view_handles_drag_only_by_the_primary_button() {
+        const HANDLE_FILES: [&str; 18] = [
+            "body_gizmo.rs",
+            "brush_3d.rs",
+            "canvas.rs",
+            "dim_view.rs",
+            "drag_extrude.rs",
+            "gizmo.rs",
+            "insert_handles.rs",
+            "joint_drag.rs",
+            "joint_handles.rs",
+            "loft_handles.rs",
+            "occurrence_drag.rs",
+            "place_gizmo.rs",
+            "place_gizmo/frame_anchor.rs",
+            "plane_resize.rs",
+            "sketch3d.rs",
+            "sketch_text_handles.rs",
+            "sketch_transform_ui.rs",
+            "viewport.rs",
+        ];
+        const DRAG_SENSES: [&str; 4] = ["Sense::drag()", "Sense::DRAG", "Sense::click_and_drag()", "Sense::CLICK_AND_DRAG"];
+        // A press blocker that moves nothing (the frame anchor's own area), the view's canvas,
+        // whose right and middle drags are the camera's, and a sense chosen for a handle made
+        // further down.
+        const ALLOWED: [&str; 3] = ["sc_frame_anchor_owned", "ui.scope_id().with(\"viewport\")", "let sense = "];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for file in HANDLE_FILES {
+            let path = src.join(file);
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}")).replace("\r\n", "\n");
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+            let lines: Vec<&str> = code.lines().collect();
+            for (n, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                // The statement the sense is in: its line and the few before it.
+                let statement = lines[n.saturating_sub(4)..=n].join("\n");
+                let unfiltered = DRAG_SENSES.iter().any(|s| line.contains(s))
+                    && !statement.contains("motion::handle(")
+                    && !ALLOWED.iter().any(|a| statement.contains(a));
+                let canvas_start = line.contains("resp.drag_started()") || line.contains("resp.dragged()");
+                if unfiltered || canvas_start {
+                    offenders.push(format!("{file}:{}: {}", n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a handle that any button drags; make it with motion::handle, or start the canvas's drag with drag_started_by(Primary):\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// Reverse zoom must affect mouse drags as well as the wheel (#10354).
     #[test]
     fn drag_zoom_respects_reverse_on_every_canvas() {
@@ -6110,11 +6175,11 @@ mod tests {
         assert!(h.app.preferences.touchscreen_navigation_set_by_user);
         let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
         next_launch.load_prefs(&h.app.prefs());
-        next_launch.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Down));
+        next_launch.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
         assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
 
         let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
-        desktop.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Enter));
+        desktop.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 
