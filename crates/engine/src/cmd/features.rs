@@ -8529,6 +8529,36 @@ mod corner_tests {
         assert_eq!(mitres(&mut fresh, "Body2", 100.0, 100.0, 50.0), 8);
     }
 
+    /// The default never refuses a fillet the swept turn builds. The boss of
+    /// [`rounds_turning_round_a_boss_edge_are_mitred_or_swept`], its base rounded r 2, with a
+    /// 5 x 5 x 2 notch cut into the plate on the diagonal of the boss's corner at (15, 10), the
+    /// notch's corner 1.6 from it along each axis: the mitre's foot there is the square 2 x 2
+    /// beside the corner, which the notch's corner reaches into, so the mitre is not built; the
+    /// swept turn's foot is the quarter disc of radius 2, 2.263 from the notch, and builds. The
+    /// default falls back to the swept turns: the plate and boss less the notch, 12500 - 50, plus
+    /// 40 A + 2π M (A and M at r 2), the same body as `turn: swept`.
+    #[test]
+    fn the_default_sweeps_a_turn_the_mitre_cannot_build() {
+        use std::f64::consts::PI;
+        let notched = |turn: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            run(&mut s, "solid.box", &json!({"corner": [15, 10, 10], "length": 10, "width": 10, "height": 5, "operation": "join"}));
+            run(&mut s, "solid.box", &json!({"corner": [8.4, 3.4, 8], "length": 5, "width": 5, "height": 3, "operation": "cut"}));
+            let mut p = json!({"edges": [[20, 10, 10], [25, 15, 10], [20, 20, 10], [15, 15, 10]], "radius": 2});
+            if let Some(t) = turn {
+                p["turn"] = json!(t);
+            }
+            s.execute("solid.fillet", &p).map(|_| solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().volume)
+        };
+        assert!(notched(Some("mitre")).is_err(), "the mitre is not built beside the notch");
+        let v = notched(None).unwrap();
+        let (a, m) = (4.0 * (1.0 - PI / 4.0), 8.0 * (5.0 / 6.0 - PI / 4.0));
+        let want = 12450.0 + 40.0 * a + 2.0 * PI * m;
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}");
+        assert_eq!(v.to_bits(), notched(Some("swept")).unwrap().to_bits());
+    }
+
     /// A corner where three rounded edges meet is the rolling ball's, whatever the turn: the
     /// default and `turn: mitre` give the same body, one sphere face filling the corner.
     #[test]

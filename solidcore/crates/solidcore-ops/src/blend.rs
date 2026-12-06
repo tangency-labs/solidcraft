@@ -232,10 +232,11 @@ pub enum Turn {
     /// which have no swept turn, are mitred.
     Auto,
     /// Every turn [`Turn::Mitre`]; only where that blend does not build (its rounds' mitre is
-    /// refused or fails, for a reason other than a size too large, which no turn changes) is it
-    /// built again with [`Turn::Auto`]'s turns, the mitre's refusal the answer where that does not
-    /// build either. Where the mitre builds this is the mitre, as fast. Blends other than
-    /// [`Blend::Round`], which have no swept turn, are mitred.
+    /// refused or fails, a size too large included) is it built again with [`Turn::Auto`]'s turns,
+    /// so it is never refused where Auto builds. Where neither builds, the refusal is the mitre's,
+    /// or of two size refusals the one with the larger largest fit. Where the mitre builds this is
+    /// the mitre, as fast. Blends other than [`Blend::Round`], which have no swept turn, are
+    /// mitred.
     MitreFirst,
 }
 
@@ -301,6 +302,15 @@ fn any_mitre_first(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
         turn == Turn::MitreFirst
     } else {
         edge_turns.iter().any(|t| t.turn == Turn::MitreFirst)
+    }
+}
+
+/// Of a mitre's refusal and a swept turn's, the one to report: the size refusal whose largest
+/// fit is larger when both are size refusals, else the mitre's.
+fn larger_fit(mitred: Error, swept: Error) -> Error {
+    match (&mitred, &swept) {
+        (Error::TooLarge { size: m, .. }, Error::TooLarge { size: s, .. }) if s > m => swept,
+        _ => mitred,
     }
 }
 
@@ -2790,56 +2800,6 @@ fn blend_impl_in(
             "a chamfer's corners are bevelled: they take no setback",
         ));
     }
-    // MitreFirst: the mitre; only where it does not build, Auto's turns (rounds only)
-    if any_mitre_first(turn, edge_turns) {
-        let (mitre, mitre_edges) = mitre_first_as(turn, edge_turns, Turn::Mitre);
-        let mitred = blend_impl_in(
-            body,
-            order,
-            kind,
-            edges,
-            sizes,
-            &mitre_edges,
-            setbacks,
-            corners,
-            BlendOptions {
-                turn: mitre,
-                ..options
-            },
-            in_turn,
-        );
-        return match mitred {
-            Err(e)
-                if kind == Blend::Round
-                    && !matches!(
-                        e,
-                        Error::Cancelled
-                            | Error::OutOfFuel { .. }
-                            | Error::Argument
-                            | Error::TooLarge { .. }
-                    ) =>
-            {
-                let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
-                blend_impl_in(
-                    body,
-                    order,
-                    kind,
-                    edges,
-                    sizes,
-                    &auto_edges,
-                    setbacks,
-                    corners,
-                    BlendOptions {
-                        turn: auto,
-                        ..options
-                    },
-                    in_turn,
-                )
-                .map_err(|_| e)
-            }
-            other => other,
-        };
-    }
     let each: Vec<f64> = (0..edges.len())
         .map(|i| {
             sizes
@@ -2874,6 +2834,44 @@ fn blend_impl_in(
         options,
         &mut crossing,
     );
+    // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
+    // that does not build, for any reason but a cancel (a size too large included: a swept turn
+    // can leave a round more room than the mitre does), Auto's turns on the untouched `body`.
+    // Refused only where both are: with the mitre's refusal, or of two size refusals the one
+    // whose largest fit is larger. The run-out below follows as for any refusal.
+    let first = match first {
+        Err(mitred)
+            if kind == Blend::Round
+                && any_mitre_first(turn, edge_turns)
+                && !matches!(mitred, Error::Cancelled | Error::OutOfFuel { .. }) =>
+        {
+            let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
+            let mitre_crossing = std::mem::take(&mut crossing);
+            match blend_session(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                &auto_edges,
+                setbacks,
+                corners,
+                BlendOptions {
+                    turn: auto,
+                    ..options
+                },
+                &mut crossing,
+            ) {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+                Err(swept) => {
+                    crossing = mitre_crossing;
+                    Err(larger_fit(mitred, swept))
+                }
+            }
+        }
+        other => other,
+    };
     let blended = match first {
         // Auto never refuses a blend the mitre builds: its swept turns are chosen per corner
         // ([`TurnChoice::Auto`]), each one the blend corner builds on its own, but a swept turn
