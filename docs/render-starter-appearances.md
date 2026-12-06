@@ -28,7 +28,9 @@ millimetres, grain along V, a colour range whose mean over the tile is the appea
 and Soft Satin Stainless has the cross-satin set SURF-002. `render.library.list`
 and `render.library.describe` give a surface's `projection.starter_appearances`
 and a material concept's `projection.surfaces`; bind the maps with
-`render.library.surface.bind`. Assigning the appearance itself still sets only its
+`render.library.surface.bind`. Binding needs a build with the `bundled-render-library`
+feature, as the desktop app is built; the CLI's default build lists the surfaces but
+refuses to bind them. Assigning the appearance itself still sets only its
 uniform colour. The table is `crates/engine/src/cmd/render/starter_surfaces.rs`.
 
 This change uses existing appearance commands and persistence. It adds no image

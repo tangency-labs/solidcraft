@@ -158,6 +158,39 @@ class NumericalSurfaceChecks(unittest.TestCase):
         # 0.5/65535 per pixel, negligible here.
         self.assertLessEqual(abs(float(np.median(nz)) - 1 / math.sqrt(2)), 2 / 255)
 
+    def test_chequer_and_sand_cast_recipes_have_their_stated_relief(self):
+        recipes = {x["id"]: x for x in mat.load_json(mat.RECIPES)["items"]}
+        zero = lambda x, y, _s, _f=1: np.zeros(np.broadcast_shapes(np.shape(x), np.shape(y)))
+        # A lozenge's centre is 4.5 mm (a sixth of the 27 mm pitch) inside its edge, more than the
+        # 1.2 mm flank, so the field is at the top, 0.92; a cell corner is bare plate, 0.08. The
+        # exported rise is that difference times height_span_mm, and must be the stated rise.
+        # The spans are rounded to 4 decimals, so the rise is exact to 0.84 * 0.00005 mm.
+        for surface, stated_rise in (("SURF-051", 1.5), ("SURF-052", 1.2)):
+            item = recipes[surface]
+            cu, cv = item["cycles_u"], item["cycles_v"]
+            with patch.object(mat, "noise", zero):
+                top = float(mat.fields(item, 0.5 / cu, 0.5 / cv)[0])
+                bare = float(mat.fields(item, 0.0, 0.0)[0])
+            with self.subTest(surface=surface):
+                self.assertAlmostEqual(top, 0.92, places=12)
+                self.assertAlmostEqual(bare, 0.08, places=12)
+                self.assertAlmostEqual((top - bare) * item["height_span_mm"], stated_rise,
+                                       delta=0.84 * 0.00005)
+        # A sand-grain dimple is a spherical cap: at its centre (distance 0) the field drops by its
+        # full depth, outside it (distance past the radius) not at all. Depth times the span must
+        # be the stated 0.15 mm.
+        item = recipes["SURF-062"]
+
+        def at_distance(first):
+            def cells(u, v, _n, _seed, values=1):
+                shape = np.broadcast_shapes(np.shape(u), np.shape(v))
+                return np.full(shape, first), np.ones(shape), np.full(shape + (values,), 0.5)
+            with patch.object(mat, "noise", zero), patch.object(mat, "cells", cells):
+                return float(mat.fields(item, 0.25, 0.25)[0])
+
+        self.assertAlmostEqual((at_distance(1.0) - at_distance(0.0)) * item["height_span_mm"], 0.15,
+                               places=12)
+
     def test_chequer_lozenges_alternate_per_cell(self):
         item = synthetic_item()
         item.update(pattern="chequer", tile_mm=[216.0, 216.0], cycles_u=8, cycles_v=8)

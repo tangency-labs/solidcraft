@@ -2,7 +2,7 @@
   "schema": "solidcraft-authored-surface-manifest/1",
   "generator_version": "1.0.0",
   "source_path": "assets/render/starter/materials/source/recipes.json",
-  "source_sha256": "c91fcc65c4a9c13eae491b77397dc8510b45fe184d4895727b0e5cb06841d271",
+  "source_sha256": "fbf0b26d3ded4a162b1cf9fe368d380b139bedf65a7ccf076a22133b0934c828",
   "generator_sha256": "eea5c0142030a5ebe2a921594a1bae65841f82a910b9065d4fbdc81f8d9b09fa",
   "license": "MIT OR Apache-2.0",
   "author": "Original SolidCraft contributor work",
@@ -5563,7 +5563,7 @@
         216,
         216
       ],
-      "height_span_mm": 1.5,
+      "height_span_mm": 1.7857,
       "limitations": [
         "Illustrative authored RGB appearance, not a measured optical or engineering material.",
         "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
@@ -5605,15 +5605,15 @@
         },
         "normal_open_gl": {
           "path": "assets/render/starter/materials/exports/SURF-051/normal_open_gl.png",
-          "sha256": "b6b959909adb647600a0e93d1bad7ebb2a61c30c7cb7fca6c30f924267873823",
-          "decoded_sha256": "8b85c6c68112b541afcc17d2f11a9e35c0026eb26bbbf44734a3d750189ca84b",
-          "size_bytes": 52851,
+          "sha256": "2f6c62039e10efa3a1a58610f176fd13b23dc8a801209247e09f9c821f9ab7b5",
+          "decoded_sha256": "e4a01624d09b507b380d5695a9662056af122d1c3f3a81f3b3db55dde505fce4",
+          "size_bytes": 54848,
           "width": 512,
           "height": 512,
           "channels": 3,
           "bit_depth": 8,
           "encoding": "linear_data",
-          "minimum": 27,
+          "minimum": 21,
           "maximum": 255,
           "consumer": "bounded_texture_input_compatible_not_runtime_bound"
         },
@@ -5676,11 +5676,11 @@
         216,
         216
       ],
-      "height_span_mm": 1.2,
+      "height_span_mm": 1.4286,
       "limitations": [
         "Illustrative authored RGB appearance, not a measured optical or engineering material.",
         "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
-        "Scale basis: the same 27 x 9 mm lozenge on 27 mm centres as the steel plate; aluminium tread plate is also sold in a five-bar pattern, which this is not.",
+        "Scale basis: the same 27 x 9 mm lozenge on 27 mm centres as the steel plate, raised 1.2 mm; aluminium tread plate is also sold in a five-bar pattern, which this is not.",
         "No rolling streaks or scuffs on the raised lozenges."
       ],
       "resource_version": "1.0.0",
@@ -5718,15 +5718,15 @@
         },
         "normal_open_gl": {
           "path": "assets/render/starter/materials/exports/SURF-052/normal_open_gl.png",
-          "sha256": "820306f6e7e9c6eb18ac4248e0f9011cbbc198207050aaf182f93d1ae9cc3420",
-          "decoded_sha256": "b1f12c425b689c523558edd9e8acdb08733def30138bd7fbf8803d60faae274c",
-          "size_bytes": 49828,
+          "sha256": "f915411415c6c4f6d7056e855dfab416d56904cf3b72a01af02fec917bb76fca",
+          "decoded_sha256": "202a924e7e5b2e38d023d37c592f4f4ff7bb6b17ec4d6b5a028ccc7786b744df",
+          "size_bytes": 51754,
           "width": 512,
           "height": 512,
           "channels": 3,
           "bit_depth": 8,
           "encoding": "linear_data",
-          "minimum": 35,
+          "minimum": 28,
           "maximum": 255,
           "consumer": "bounded_texture_input_compatible_not_runtime_bound"
         },
@@ -6802,7 +6802,7 @@
         25.6,
         25.6
       ],
-      "height_span_mm": 0.15,
+      "height_span_mm": 0.5,
       "limitations": [
         "Illustrative authored RGB appearance, not a measured optical or engineering material.",
         "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
@@ -6844,15 +6844,15 @@
         },
         "normal_open_gl": {
           "path": "assets/render/starter/materials/exports/SURF-062/normal_open_gl.png",
-          "sha256": "acf5d2f4e9541a372b3fb34866e7962013f15aa020f67204c6b3223921f1aafa",
-          "decoded_sha256": "15e097b535f96188c596d39e0b74bc0c69d3a84e141a4e22ead4290cbd34b325",
-          "size_bytes": 409148,
+          "sha256": "2628477d09e18fa3d98ac006fc4d6ac7b19bfcf64e5fc1e16f63089c4f7bde36",
+          "decoded_sha256": "03b1a7d0cd26b878d291d26b67d8321f4342b00b05afea324ed7e1a28c2f1b0a",
+          "size_bytes": 558442,
           "width": 512,
           "height": 512,
           "channels": 3,
           "bit_depth": 8,
           "encoding": "linear_data",
-          "minimum": 78,
+          "minimum": 24,
           "maximum": 255,
           "consumer": "bounded_texture_input_compatible_not_runtime_bound"
         },

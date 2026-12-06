@@ -64,7 +64,7 @@ python -B assets/render/starter/tools/check_all.py
 ```
 
 See [native admission and continuous validation](NATIVE_ADMISSION.md) for the
-192 texture inputs, 48 separately checked height sources, 24 HDR inputs, coordinate
+280 texture inputs, 70 separately checked height sources, 24 HDR inputs, coordinate
 conventions, test coverage and evidence receipts. The dedicated Render resource
 gate runs these checks for relevant pull requests, including drafts, on Windows
 and Linux. It does not replace complete `cargo xtask ci`, application rendering

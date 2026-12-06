@@ -1936,7 +1936,7 @@
       "roughness": 0.55,
       "roughness_variation": 0.1,
       "metallic": 1,
-      "height_span_mm": 1.5,
+      "height_span_mm": 1.7857,
       "cycles_u": 8,
       "cycles_v": 8,
       "limitations": [
@@ -1976,13 +1976,13 @@
       "roughness": 0.38,
       "roughness_variation": 0.12,
       "metallic": 1,
-      "height_span_mm": 1.2,
+      "height_span_mm": 1.4286,
       "cycles_u": 8,
       "cycles_v": 8,
       "limitations": [
         "Illustrative authored RGB appearance, not a measured optical or engineering material.",
         "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
-        "Scale basis: the same 27 x 9 mm lozenge on 27 mm centres as the steel plate; aluminium tread plate is also sold in a five-bar pattern, which this is not.",
+        "Scale basis: the same 27 x 9 mm lozenge on 27 mm centres as the steel plate, raised 1.2 mm; aluminium tread plate is also sold in a five-bar pattern, which this is not.",
         "No rolling streaks or scuffs on the raised lozenges."
       ]
     },
@@ -2372,7 +2372,7 @@
       "roughness": 0.82,
       "roughness_variation": 0.08,
       "metallic": 1,
-      "height_span_mm": 0.15,
+      "height_span_mm": 0.5,
       "cycles_u": 64,
       "cycles_v": 64,
       "limitations": [
