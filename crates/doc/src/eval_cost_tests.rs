@@ -13188,6 +13188,25 @@ fn bench_counterbore_hole_patterns_rect_6x6_and_circular_24() {
     );
 }
 
+/// A face-based feature with no body named applies to the nearest body to its pick, found by the
+/// distance to each body's exact box. A design of one body has only that body to choose, so no
+/// box is measured: the box of a body whose rounded edge a notch cuts through took 15 s of the
+/// 16 s an Offset Face took (#18294).
+#[test]
+fn a_face_feature_on_the_only_body_measures_no_box() {
+    let mut doc = Document::new("one block");
+    block(&mut doc, "A", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    let kind = FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(10.0, 10.0, 20.0))], distance: "5".into(), body: None };
+    let offset = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(model.result(offset).and_then(|r| r.error.clone()), None);
+    assert_eq!(work.tight_boxes, 0, "{work:?}");
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert!((kernel::measure(&st.bodies[0].body).unwrap().volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
+}
+
 /// Filleted 80 x 60 x 8 plate (`R = 4` on the 4 vertical corners), optionally with joined
 /// cylindrical lugs (`radius = 5`, `height = 12` standing on `z = 8` at `lug_centers`), then a
 /// counterbored through hole (`d = 4`, `cb_d = 8`, `cb_depth = 2.5`) at `(20, 20, 8)` in a 2 x 2
