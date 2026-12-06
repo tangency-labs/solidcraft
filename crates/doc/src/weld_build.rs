@@ -411,7 +411,10 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
             let joints = find_joints(pair, DEFAULT_REACH_MM)?;
             let mut chosen: Vec<FoundJoint> = Vec::new();
             for g in &groups {
-                let Some(joint) = nearest(&joints, Some(JointKind::InsideCorner), &line[g.clone()], order[0]) else {
+                // the faces picked must be the joint's own two: two picks on one face name no corner
+                let group = &line[g.clone()];
+                let found = nearest(&joints, Some(JointKind::InsideCorner), group, order[0]).filter(|j| names_joint(j, group, order[0]));
+                let Some(joint) = found else {
                     return Err(e.into());
                 };
                 if !chosen.contains(joint) {
@@ -443,6 +446,14 @@ fn nearest<'j>(joints: &'j [FoundJoint], kind: Option<JointKind>, picks: &[Picke
         let (hb, fb) = score(b);
         ha.cmp(&hb).then(fa.total_cmp(&fb))
     })
+}
+
+/// Whether every face picked in `picks` is one of `joint`'s two faces, and two face picks its two
+/// different faces. `first` is the part found as part 0.
+fn names_joint(joint: &FoundJoint, picks: &[Picked], first: usize) -> bool {
+    let of = |p: &Picked| joint.faces.iter().position(|f| (f.part == 0) == (p.part == first) && f.face == p.index);
+    let at: Vec<Option<usize>> = picks.iter().filter(|p| !p.edge).map(of).collect();
+    at.iter().all(Option::is_some) && !matches!(at[..], [a, b] if a == b)
 }
 
 fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
