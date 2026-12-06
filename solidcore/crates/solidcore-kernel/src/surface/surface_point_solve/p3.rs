@@ -904,7 +904,7 @@ impl Surface {
         if solutions.is_empty() {
             if let (Some(mut candidate), Some(target)) = (omitted, target_distance) {
                 let want = target.abs() + distance_tolerance;
-                let lower = crate::query::distance_bound::surface_solve_distance_lower_bound(
+                let lower = crate::surface::distance_bound::surface_solve_distance_lower_bound(
                     k, self, domain, point, want,
                 )?;
                 if lower.is_some_and(|lower| lower > want) {
