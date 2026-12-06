@@ -69,11 +69,11 @@ pub static COMMANDS: &[CommandSpec] = &[
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
              are on it, read as its included angle, foreshortened unless the view's plane holds its axis}}, {silhouettes: {a, b: {face, side: near or far, the silhouette nearer the other cylinder or farther}, \
              direction?: as a linear one's, aligned being square to them}: two of one cylinder make its cylinder dimension}, \
-             {faces: {a, b: flat, parallel faces the view sees edge-on, or the outside of a cylinder, read at its tangent square to the direction on the side away from the other face, \
-             direction?: as a linear one's, aligned being square to a flat one (two cylinders take a direction)}}, \
+             {faces: {a, b: flat, parallel faces the view sees edge-on, or an outside cylinder or sphere, read at its tangent square to the direction, \
+             direction?: as a linear one's, aligned being square to a flat one (two curved faces take a direction)}}, \
              {overall: {body: a body's name, path?, direction?: horizontal (its width, default) or vertical (its height): its size in the view with rounded corners included, \
-             between the two flat faces that bound it, else to a cylinder's tangent where a round bounds it (an arc seen end-on, or a silhouette), saved as a faces dimension; \
-             a body one whole cylinder or circle bounds on both sides takes its diameter (a cylinder or a radial diameter dimension); a bulge of another shape is refused}} or \
+             between the two flat faces that bound it, or to the tangent of a cylinder or sphere where it bounds the body, saved as a faces dimension. \
+             A body bounded on both sides by one whole cylinder or circle takes its diameter (a cylinder or radial diameter dimension).}} or \
              {chain: {points: [3 to 64 corners, in order along one line], direction?: as a linear one's, aligned being first to \
              last}} or {baseline: {origin: a corner, targets: [2 to 64 corners, in any order], direction?: as a linear one's, aligned \
              being from the origin to the last target, the others running toward the target farthest from it}: a dimension from the origin to each target, stacked 7 mm apart on paper, the \
