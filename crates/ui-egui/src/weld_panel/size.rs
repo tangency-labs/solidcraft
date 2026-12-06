@@ -109,9 +109,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     rows.push(SizeRow { name: "h", value: &mut values.h, hint: None });
                 }
                 if state.partial_penetration {
-                    if values.s.trim().is_empty() {
-                        values.s = "3.0".into();
-                    }
+                    // (left empty, the weld goes 3 mm deep: `request` fills that in)
                     rows.push(SizeRow { name: "s", value: &mut values.s, hint: None });
                 }
                 SizeFigure::Groove

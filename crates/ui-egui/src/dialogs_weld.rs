@@ -231,16 +231,17 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point })) if state.panel.weld_type == WeldType::Spot => {
             let snap = |v: f64| (v * 4.0).round() / 4.0;
             let across = crate::ui_kit::parse_number(&state.panel.size.d).filter(|v| *v > 0.0).unwrap_or(5.0);
-            Some((body.clone(), *index, [snap(point.x), snap(point.y), snap(point.z)], across))
+            // the snapped point only says when to redraw: the disc sits at the point on the face
+            Some((body.clone(), *index, [snap(point.x), snap(point.y), snap(point.z)], across, [point.x, point.y, point.z]))
         }
         _ => None,
     };
-    let hover_at = hover.as_ref().map(|(body, index, at, across)| format!("{body} {index} {at:?} {across}")).unwrap_or_default();
+    let hover_at = hover.as_ref().map(|(body, index, at, across, _)| format!("{body} {index} {at:?} {across}")).unwrap_or_default();
     if let Kind::Weld(state) = &d.kind
         && let Ok(mut held) = state.preview.0.lock()
         && held.ghost_at != hover_at
     {
-        let ghost = hover.and_then(|(body, index, at, across)| {
+        let ghost = hover.and_then(|(body, index, _, across, at)| {
             let world = app.session.world_state().ok()?;
             let part = world.body(&body)?;
             let normal = part.body.face_normal_at(index, at.into()).ok().flatten()?;
