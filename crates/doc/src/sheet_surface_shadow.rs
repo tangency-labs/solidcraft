@@ -26,10 +26,10 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::brep::{Face as RecordFace, Loop as Bounds, Shell};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use crate::Result as DocResult;
@@ -737,7 +737,7 @@ pub(crate) fn shadow(
 ) -> Result<Vec<Region2>, String> {
     let rec = q.record();
     let mine: BTreeSet<usize> = walls.iter().copied().collect();
-    let wall = |f: usize, face: &solidcore_record::brep::Face| -> Option<Wall> {
+    let wall = |f: usize, face: &solidcraft_kernel::api::record::brep::Face| -> Option<Wall> {
         let surface = SurfaceEval::new(&face.surface).ok()?;
         // Its side from a point of its edges where the record's own normal is had.
         let sign = face.loops.iter().find_map(|l| {
@@ -1201,7 +1201,7 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::{Loop2, Region2, Vec2, Vec3};
+    use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
 
     use super::{Edge, Folded, Kind, Reader, Slab, components, reached, shadow, within};

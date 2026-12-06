@@ -113,6 +113,18 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
+        | FeatureKind::Wedge {
+            corner: _,
+            length: _,
+            width: _,
+            height: _,
+            top_x_min: _,
+            top_x_max: _,
+            top_z_min: _,
+            top_z_max: _,
+            operation: Operation::NewBody,
+            turn: _,
+        }
         | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => true,
         FeatureKind::Sketch { plane, sketch } => sketch.links.is_empty() && sketch.wires.is_empty() && local_plane(plane, 0),
@@ -393,9 +405,19 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation } => {
-            no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[])
-        }
+        | FeatureKind::Torus { center: _, major: _, minor: _, operation }
+        | FeatureKind::Wedge {
+            corner: _,
+            length: _,
+            width: _,
+            height: _,
+            top_x_min: _,
+            top_x_max: _,
+            top_z_min: _,
+            top_z_max: _,
+            operation,
+            turn: _,
+        } => no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[]),
         FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references }
         | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, before, f, *operation, &[])
@@ -978,6 +1000,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         components,
         occurrences: _,
         assembly: _,
+        // Route centrelines read placements; no feature reads the routes.
+        cable_routes: _,
         // Drawings draw the model; they feed none of it.
         drawings: _,
         sheet,
@@ -999,6 +1023,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
+        triangle_edge_bodies: _,
         user_materials,
         appearances,
         body_components,
@@ -1018,6 +1043,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: the design's own view frame shapes nothing.
         view_frame: _,
         notes: _,
+        // Annotations read the model after its timeline; no feature reads them.
+        annotations: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
         // Display only: where a plugin's canvas is drawn shapes nothing.
@@ -1097,6 +1124,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         requested_body_names: _, // Naming provenance never changes evaluated geometry.
         param_names,
         component,
+        started_component,
         edge_refs,
         edge_names,
         face_names,
@@ -1120,6 +1148,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *body_names == b.body_names
         && *param_names == b.param_names
         && *component == b.component
+        && *started_component == b.started_component
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
         && *face_names == b.face_names
@@ -1140,12 +1169,13 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
                 a == b
                     && meshes.len() == other.len()
                     && meshes.iter().zip(other).all(|(a, b)| {
-                        let crate::MeshData { name, positions, triangles, corner_normals, color } = a;
+                        let crate::MeshData { name, positions, triangles, corner_normals, fan_diagonals, color } = a;
                         *name == b.name
                             && *color == b.color
                             && Arc::ptr_eq(positions, &b.positions)
                             && Arc::ptr_eq(triangles, &b.triangles)
                             && Arc::ptr_eq(corner_normals, &b.corner_normals)
+                            && Arc::ptr_eq(fan_diagonals, &b.fan_diagonals)
                     })
             }
             (

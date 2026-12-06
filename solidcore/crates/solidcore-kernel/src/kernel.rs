@@ -183,6 +183,13 @@ pub struct Caches {
     /// their domains. A [`Cell`] so that test can set it through the `&Kernel` it takes.
     /// Crate-private: not a kernel option.
     pub(crate) refit_raising_trims: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#26422): whether a UV trim built now on an edge
+    /// looser than `topology::edgeuse::p3`'s `LOOSE_EDGE` that would raise the edge is fitted
+    /// again, tighter, as in a cover test ([`Self::refit_raising_trims`]). Set while a boolean
+    /// runs ([`Kernel::with_loose_trim_refit`]), which refits the trims of the edges it splits:
+    /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
+    /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
+    pub(crate) refit_loose_trims: Cell<bool>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -212,6 +219,7 @@ impl Default for Caches {
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
+            refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
         }
@@ -226,6 +234,7 @@ impl Caches {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
+            refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             ..Self::default()
@@ -291,6 +300,7 @@ pub struct WorkCounters {
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
+    fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
     fitted_trim_bisections: Cell<u64>,
@@ -302,6 +312,7 @@ pub struct WorkCounters {
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
+    trim_bisection_pieces: Cell<u64>,
     moved_trims_proved: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
@@ -694,6 +705,15 @@ impl WorkCounters {
         self.split_face_classifications.get()
     }
 
+    /// Points a fillet's split-face update classifies on the two faces a target face was
+    /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
+    /// for each vertex or rail the update reaches that is not proved apart from the
+    /// split-off face (#2811). Not the fork's.
+    #[must_use]
+    pub fn fillet_split_face_classifications(&self) -> u64 {
+        self.fillet_split_face_classifications.get()
+    }
+
     /// Pairs of faces of the two B-reps a boolean intersected (`FaceIntersect`): the
     /// pairs of [`WorkCounters::face_pairs`] that neither the box test nor the exact tests
     /// of `intersect_topology` showed apart: a planar face's plane, the edges of two planar
@@ -788,6 +808,16 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.get()
     }
 
+    /// Bisection pieces evaluated by the bounds of a trim's distance from its edge
+    /// (`query::curve_surface_gap`'s `bound_trim_pair`: a boolean's carried trims, a moved
+    /// trim's cover, a raised tolerance), so a test can check that a trim along a join of
+    /// its surface's net closes in as many pieces as one beside it
+    /// (tangency-labs/solidcraft#25065). Not the fork's.
+    #[must_use]
+    pub fn trim_bisection_pieces(&self) -> u64 {
+        self.trim_bisection_pieces.get()
+    }
+
     /// Trims a rigid move proved covered again (`topology::edgeuse::p3::cover_moved_trims`),
     /// counted per trim whose proof ran, whether its bound settled at once or bisected, so a
     /// far-origin boolean test can check that a cut proves only the trims it makes, not those
@@ -871,6 +901,7 @@ impl WorkCounters {
         self.uv_trim_builds.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
+        self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
         self.fitted_trim_bisections.set(0);
@@ -882,6 +913,7 @@ impl WorkCounters {
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
+        self.trim_bisection_pieces.set(0);
         self.moved_trims_proved.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
@@ -904,6 +936,13 @@ impl WorkCounters {
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts `pieces` bisection pieces evaluated while bounding a trim's distance from its
+    /// edge.
+    pub(crate) fn add_trim_bisection_pieces(&self, pieces: u64) {
+        self.trim_bisection_pieces
+            .set(self.trim_bisection_pieces.get().saturating_add(pieces));
     }
 
     /// Counts one ball section solved square to a blended edge.
@@ -974,6 +1013,16 @@ impl WorkCounters {
     pub(crate) fn add_split_face_classification(&self) {
         self.split_face_classifications
             .set(self.split_face_classifications.get().saturating_add(1));
+    }
+
+    /// Counts one point a fillet's split-face update classifies on the two faces a
+    /// target face was split into.
+    pub fn add_fillet_split_face_classification(&self) {
+        self.fillet_split_face_classifications.set(
+            self.fillet_split_face_classifications
+                .get()
+                .saturating_add(1),
+        );
     }
 
     /// Counts one pair of faces intersected.
@@ -1897,6 +1946,8 @@ impl Kernel {
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                // (a boolean's workers build trims as the boolean does)
+                refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -2032,6 +2083,17 @@ impl Kernel {
         self.caches.prove_lazy_trim_raise = false;
         let out = f(self);
         self.caches.prove_lazy_trim_raise = proved;
+        out
+    }
+
+    /// Runs `f` as a boolean runs, with a UV trim built on an edge looser than
+    /// `topology::edgeuse::p3`'s `LOOSE_EDGE` that would raise the edge fitted again, tighter
+    /// ([`Caches::refit_loose_trims`]), then restores the previous mode, whether `f` returns a
+    /// value or an error (tangency-labs/solidcraft#26422).
+    pub fn with_loose_trim_refit<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.refit_loose_trims.replace(true);
+        let out = f(self);
+        self.caches.refit_loose_trims.set(held);
         out
     }
 

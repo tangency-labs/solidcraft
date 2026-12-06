@@ -78,7 +78,7 @@ pub fn tool_definitions() -> Vec<Value> {
 /// Every tool, with its JSON schema, for these [`Options`] (`compact` changes `inspect_design`'s
 /// arguments).
 pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
-    vec![
+    let mut defs = vec![
         tool(
             "version",
             "SolidCraft version",
@@ -769,7 +769,43 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             ),
             Effect::ReadOnly,
         ),
-    ]
+    ];
+    for def in &mut defs {
+        if let Some(name) = def["name"].as_str()
+            && is_document_targeted_tool(name)
+            && let Some(props) = def.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut)
+        {
+            props.entry("document").or_insert_with(document_arg);
+        }
+    }
+    defs
+}
+
+pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "call_command"
+            | "execute"
+            | "batch"
+            | "inspect_design"
+            | "measure"
+            | "body_topology"
+            | "set_parameter"
+            | "check_parameters"
+            | "screenshot"
+            | "compare_picture"
+            | "export"
+            | "undo"
+            | "redo"
+            | "save"
+    )
+}
+
+fn document_arg() -> Value {
+    json!({
+        "anyOf": [{"type": "string"}, {"type": "integer"}],
+        "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: active tab)"
+    })
 }
 
 /// `inspect_design`'s definition: as it always was, or with compact output its sketch summaries,
@@ -913,6 +949,49 @@ impl CallContext {
     }
 }
 
+/// Engine/control commands that only read design or document state (never mutate the design,
+/// undo history, or files). Used by `server::side_call` so concurrent read-only inspections never
+/// stall behind an in-flight call on the primary connection.
+#[cfg(not(target_arch = "wasm32"))]
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "document.list",
+    "document.revision",
+    "document.selection",
+    "document.inspect",
+    "doc.info",
+    "engine.commands",
+    "engine.describe",
+    "body.list",
+    "body.topology",
+    "component.list",
+    "component.links",
+    "feature.list",
+    "timeline.list",
+    "parameter.list",
+    "material.list",
+    "joint.list",
+    "joint.inspect",
+    "configuration.list",
+    "view.list",
+    "inspect.measure",
+    "model.edges",
+    "model.faces",
+    "sketch.inspect",
+];
+
+/// Whether `command` (resolved case-insensitively and trimmed as the engine does, or matched
+/// directly for control-only command names) is a pure read-only command.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_read_only_command(command: &str) -> bool {
+    let Some(trimmed) = solidcraft_engine::normalize_command_id(command) else {
+        return false;
+    };
+    if let Some(spec) = solidcraft_engine::find_command(trimmed) {
+        return READ_ONLY_COMMANDS.contains(&spec.id);
+    }
+    READ_ONLY_COMMANDS.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> Value {
     call_tool_with(b, name, args, Options::default())
 }
@@ -920,6 +999,85 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> Value {
 /// [`call_tool`] with these [`Options`].
 pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Options) -> Value {
     call_tool_with_context(b, name, args, opts, &CallContext::default())
+}
+
+/// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
+struct DocumentScopedBackend<'a> {
+    inner: &'a mut dyn Backend,
+    document: Value,
+}
+
+impl Backend for DocumentScopedBackend<'_> {
+    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        if matches!(
+            method,
+            "engine.execute"
+                | "command"
+                | "engine.batch"
+                | "engine.script"
+                | "engine.commands"
+                | "document.inspect"
+                | "document.revision"
+                | "document.selection"
+                | "ui.render"
+                | "ui.view"
+                | "ui.help"
+                | "mcp.options"
+        ) && let Some(o) = params.as_object_mut()
+        {
+            o.entry("document").or_insert_with(|| self.document.clone());
+        }
+        self.inner.call(method, params)
+    }
+
+    fn supports_plugin_tools(&mut self) -> bool {
+        self.inner.supports_plugin_tools()
+    }
+
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn design_path(&self) -> Option<String> {
+        self.inner.design_path()
+    }
+
+    fn in_process(&self) -> bool {
+        self.inner.in_process()
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.inner.notice()
+    }
+
+    fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
+        self.inner.param_check()
+    }
+
+    fn app_options(&mut self) -> Result<Option<Value>, String> {
+        self.inner.app_options()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn side_channel(&self) -> Option<crate::backend::Remote> {
+        self.inner.side_channel()
+    }
+
+    fn set_progress(&mut self, progress: Option<solidcraft_mcp_server::ProgressReporter>) {
+        self.inner.set_progress(progress);
+    }
+
+    fn set_cancel_flag(&mut self, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.inner.set_cancel_flag(cancel);
+    }
+
+    fn design_state(&mut self) -> Option<crate::backend::DesignState> {
+        self.inner.design_state()
+    }
 }
 
 /// [`call_tool_with`] carrying an MCP [`CallContext`] (progress reporting and out-of-band
@@ -930,6 +1088,32 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     }
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
+    if let Some(doc) = a.get("document").filter(|v| !v.is_null())
+        && !matches!(name, "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_stop" | "assistant_reset")
+    {
+        if !is_document_targeted_tool(name) {
+            return text_result(&Value::String(format!("`{name}` does not support `document`")), true, opts);
+        }
+        let valid = match doc {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Number(n) => n.as_u64().is_some_and(|n| n > 0),
+            _ => false,
+        };
+        if !valid {
+            return text_result(
+                &Value::String("`document` must be a non-empty string (document_id, path, or title) or positive tab id".into()),
+                true,
+                opts,
+            );
+        }
+        let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
+        return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+    }
+    call_tool_inner(b, name, args, a, opts, ctx)
+}
+
+fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let r = match name {
         _ if crate::plugin_tools::is_plugin_tool(name) => match args.as_object() {
             Some(args) => crate::plugin_tools::call(b, name, args),
@@ -3487,13 +3671,14 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
     // `grid` and `axes` shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty(),
+        _ => b.has_ui() && guides.is_empty() && !targeted_document,
     };
     let apply = |b: &mut dyn Backend, params: Value| b.call("engine.execute", json!({"command": "view.apply", "params": params}));
     match (str_arg(a, "view"), a.get("camera").filter(|c| !c.is_null())) {

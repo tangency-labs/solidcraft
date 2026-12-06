@@ -950,3 +950,79 @@ fn the_narrowest_wedge_of_the_crossing_curve_is_off_its_middle() {
         "the station {p:?}"
     );
 }
+
+/// The stock of solidcraft#26811: a cylinder r 100, 100 tall, its seam at `seam` degrees from
+/// +X, with everything past the plane y + 0.4 z = 60 cut off. The slanted flat meets the
+/// cylinder along two edges, mirror images in the plane x = 0, through (+-91.652, 40, 50);
+/// its lower corners are (+-80, 60, 0), at 36.87 and 143.13 degrees.
+fn slanted_flat(seam: f64) -> Body {
+    let stock = seam_at(make_cylinder([0.0; 3], 100.0, 100.0).unwrap(), seam);
+    // the half space y >= 0 leant about +X so that +Y is the flat's normal (0, 1, 0.4), and
+    // moved along that normal onto the flat
+    let tool = make_box([-200.0, 0.0, -300.0], [400.0, 300.0, 600.0]).unwrap();
+    let lean = rotation([0.0; 3], [1.0, 0.0, 0.0], 0.4_f64.atan()).unwrap();
+    let onto = translation([0.0, 60.0 / 1.16, 0.4 * 60.0 / 1.16]).unwrap();
+    tool.transform(&then(&lean, &onto).unwrap()).unwrap();
+    boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// solidcraft#26811: a round on the slanted flat's +X edge with the cylinder's seam at 35.128
+/// degrees, 1.74 degrees short of the flat's lower corner. The seam's ruling runs from the
+/// bottom rim up to the edge at z = 6.149, and splits the cylinder's face there: a wedge
+/// between 6.86 of the edge, 3.04 of the rim and the seam is a face of its own, and the edge is
+/// two pieces. The round's contact line on the cylinder passes the seam's foot from radius
+/// 4.903 ((100 - r) sin 35.128 = 60 - r sqrt 1.16), where the wedge has no edge left for the
+/// rail to end on. A seam is the surface's parameterisation, so the round is the one the same
+/// stock gives with its seam at 180 degrees, away from both edges, and (the stock is its own
+/// mirror image in x = 0) the one on the -X edge.
+/// - Both pieces picked: refused as larger than its faces allow at every radius from 4.91.
+///   The split was not read as one, because the cylinder's rim is an arc of 252 degrees and
+///   only edges under half a turn were enclosed.
+/// - One piece picked, the long or the short: refused at every radius, the corner's edges not
+///   computed. The other piece is the same edge past the seam, and no round ends in the
+///   middle of a smooth edge.
+///
+/// Radius 3.5 is where the wedge's rim piece (3.04) is first no longer than the round reaches
+/// while the rail still ends on it; 4.91 lies between the seam's foot and the short
+/// piece's length; 10 is past both.
+#[test]
+fn a_round_beside_a_seam_that_ends_on_its_edge_equals_its_twin() {
+    all_fixes();
+    let (at, mirror, on_short) = (
+        [91.652, 40.0, 50.0],
+        [-91.652, 40.0, 50.0],
+        [80.903, 58.777, 3.057],
+    );
+    for r in [3.5, 4.91, 10.0] {
+        let twin = slanted_flat(180.0);
+        let reference = blended_edge(&twin, Blend::Round, r, edge_within(&twin, at, 1e-2))
+            .unwrap_or_else(|e| panic!("r {r}: the twin (seam at 180) builds: {e}"));
+        let b = slanted_flat(35.128);
+        let mirrored = blended_edge(&b, Blend::Round, r, edge_within(&b, mirror, 1e-2))
+            .unwrap_or_else(|e| panic!("r {r}: the -X edge builds: {e}"));
+        assert!(
+            rel(mirrored.0, reference.0) < 1e-9,
+            "r {r}: the -X edge's volume {} against the twin's {}",
+            mirrored.0,
+            reference.0
+        );
+        let b = slanted_flat(35.128);
+        let (long, short) = (edge_within(&b, at, 1e-2), edge_within(&b, on_short, 1e-2));
+        assert_ne!(long, short, "the seam splits the +X edge in two");
+        for (what, picks) in [
+            ("both pieces", vec![long, short]),
+            ("the long piece", vec![long]),
+            ("the short piece", vec![short]),
+        ] {
+            let b = slanted_flat(35.128);
+            let got = blended_counts(&b, Blend::Round, r, &picks)
+                .unwrap_or_else(|e| panic!("r {r}, {what}: {e}"));
+            assert!(
+                rel(got.0, reference.0) < 1e-9,
+                "r {r}, {what}: volume {} against the twin's {}",
+                got.0,
+                reference.0
+            );
+        }
+    }
+}

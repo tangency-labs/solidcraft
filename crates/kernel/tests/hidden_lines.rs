@@ -106,6 +106,27 @@ fn a_holes_rims_and_outline_are_drawn_where_they_are() {
     }
 }
 
+/// A hole of radius 5 drilled 6 deep into the same plate: from the front and the side its flat
+/// bottom is one hidden line 10 long, not the out and back of its rim.
+#[test]
+fn a_blind_holes_flat_bottom_is_drawn_once_as_a_hidden_line() {
+    let plate = box_solid(Vec3::new(-20., -20., 0.), Vec3::new(20., 20., 10.)).unwrap();
+    let bore = cylinder(Vec3::new(0., 0., 4.), Vec3::new(0., 0., 1.), 5., 20.).unwrap();
+    let body = boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
+    for d in [Vec3::new(0., 1., 0.), Vec3::new(1., 0., 0.)] {
+        let (lines, record) = draw(&body, d, Vec3::new(0., 0., 1.));
+        let pieces = || lines.iter().filter(|l| is_circle(l, &record, true)).flat_map(|l| &l.pieces).filter(|p| !p.covered);
+        let at_bottom = |g: &&Seg2| points(g).iter().all(|q| (q.y - 4.).abs() <= TOLERANCE);
+        let bottom = |v| pieces().filter(|p| p.visibility == v).flat_map(|p| &p.geometry).filter(at_bottom).map(Seg2::length).sum::<f64>();
+        near(bottom(Visibility::Hidden), 2. * 5., "the bottom's hidden length");
+        let across: Vec<f64> = pieces().flat_map(|p| &p.geometry).filter(at_bottom).flat_map(points).map(|q| q.x).collect();
+        let reach = |pick: fn(f64, f64) -> f64, from| across.iter().copied().fold(from, pick);
+        near(reach(f64::max, f64::NEG_INFINITY) - reach(f64::min, f64::INFINITY), 2. * 5., "the bottom's width");
+        near(bottom(Visibility::Visible), 0., "the bottom in sight");
+        near(bottom(Visibility::Uncertain), 0., "the bottom undecided");
+    }
+}
+
 /// The same hole seen at a slant, so the far rim is really part in sight and part behind the
 /// plate: a point of it shows exactly where the near rim, an ellipse on screen, has it inside.
 #[test]
@@ -157,4 +178,25 @@ fn a_holes_far_rim_shows_only_through_its_near_rim() {
     assert!((near_rim - ellipse).abs() <= 0.01, "near rim {near_rim} against {ellipse}");
     assert!((far_shown + far_hidden - ellipse).abs() <= 0.01, "far rim {far_shown} + {far_hidden} against {ellipse}");
     assert!(far_shown > 1. && far_hidden > 1., "{far_shown} {far_hidden}");
+}
+
+#[test]
+fn silhouettes_are_deterministic_across_thread_counts() {
+    use solidcraft_kernel::hlr::silhouettes;
+    let cyl = cylinder(Vec3::ZERO, Vec3::new(0., 0., 1.), 10., 20.).unwrap();
+    let ball = sphere(Vec3::new(15., 0., 10.), 6.).unwrap();
+    let body = boolean(&cyl, &ball, BoolOp::Union).unwrap().unwrap();
+    let record = brep_record(&body).unwrap();
+    let def = prepare(&record, &Options::default()).unwrap();
+    let placed = Placement { body: 0, rotation: [Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)], translation: Vec3::ZERO };
+    let view = View::new(Vec3::new(-1., -0.7, -0.5), Vec3::new(0., 0., 1.)).unwrap();
+    let run = |threads: usize| {
+        let opts = Options { threads, ..Options::default() };
+        format!("{:?}", silhouettes(&def, &placed, &view, &opts).unwrap())
+    };
+    let serial = run(1);
+    assert_ne!(serial, "[]");
+    for threads in [0, 2, 4] {
+        assert_eq!(run(threads), serial, "{threads} threads differed from serial");
+    }
 }
