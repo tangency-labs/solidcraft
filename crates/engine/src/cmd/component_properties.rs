@@ -402,8 +402,9 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     if watch.as_ref().is_some_and(|w| w.cancelled()) {
         return Err(bad(cmd, "cancelled"));
     }
-    // How each closed body's volume spreads about its centre of mass (#8095): one tessellation
-    // however often it is placed, which each placement then turns.
+    // How each closed body's volume spreads about its centre of mass (#8095): measured once
+    // however often it is placed, which each placement then turns; on the exact surfaces, or the
+    // mesh of a body the kernel does not integrate (#27197).
     let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _)| *component).collect();
     let spread_bodies: Vec<usize> =
         components.iter().filter_map(|c| by_component.get(c)).flatten().filter(|(_, b)| b.is_closed()).map(|(i, _)| *i).collect();
@@ -414,7 +415,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             return None;
         }
         let body = state.bodies.get(i)?;
-        let mut measured = solidcraft_io::mass_properties(&body.body).ok().flatten()?;
+        let mut measured = super::mass_properties::inertia_properties(&body.body).ok().flatten()?;
         if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name()) {
             sheet.correct_perforation_mass_properties(&mut measured, &solidcraft_doc::IDENTITY).ok()?;
         }

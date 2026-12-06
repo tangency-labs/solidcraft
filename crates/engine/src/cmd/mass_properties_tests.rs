@@ -113,6 +113,59 @@ fn a_cylinder_matches_its_closed_form_within_the_tessellation() {
     diag(&tensor(&mass["inertia_world_kg_mm2"]), [side, side, m * r_ * r_ / 2.0], 2e-3);
 }
 
+/// A ball, a cylinder, a cone and a torus at the origin have their closed-form moments about the
+/// centre of mass to 1e-6, as their volume is: the inertia is integrated on the exact surfaces
+/// with the volume, not summed over a mesh inside them. From the mesh they came out 0.01% to
+/// 0.05% low (#27197): the ball's Ixx 0.2160542 kg·mm² where it has 0.2161416, the torus's Izz
+/// 46.325268 where it has 46.347789.
+#[test]
+fn round_bodies_have_moments_of_inertia_as_exact_as_their_volume() {
+    // (what, command, its parameters, volume, centre of mass, [Ixx, Iyy, Izz] per unit mass)
+    let (r, h) = (10.0f64, 30.0f64);
+    let (rc, hc) = (15.0f64, 20.0f64);
+    let (big, small) = (30.0f64, 8.0f64);
+    let cases: [(&str, &str, Value, f64, [f64; 3], [f64; 3]); 4] = [
+        ("ball", "solid.sphere", json!({"radius": r}), 4.0 / 3.0 * PI * r.powi(3), [0.0; 3], [0.4 * r * r; 3]),
+        (
+            "cylinder",
+            "solid.cylinder",
+            json!({"radius": r, "height": h, "base": [0, 0, 0], "axis": [0, 0, 1]}),
+            PI * r * r * h,
+            [0.0, 0.0, h / 2.0],
+            [(3.0 * r * r + h * h) / 12.0, (3.0 * r * r + h * h) / 12.0, r * r / 2.0],
+        ),
+        (
+            "cone",
+            "solid.cone",
+            json!({"radius": rc, "top_radius": 0, "height": hc}),
+            PI * rc * rc * hc / 3.0,
+            [0.0, 0.0, hc / 4.0],
+            [3.0 * rc * rc / 20.0 + 3.0 * hc * hc / 80.0, 3.0 * rc * rc / 20.0 + 3.0 * hc * hc / 80.0, 0.3 * rc * rc],
+        ),
+        (
+            "torus",
+            "solid.torus",
+            json!({"major": big, "minor": small}),
+            2.0 * PI * PI * big * small * small,
+            [0.0; 3],
+            [big * big / 2.0 + 5.0 * small * small / 8.0, big * big / 2.0 + 5.0 * small * small / 8.0, big * big + 0.75 * small * small],
+        ),
+    ];
+    for (what, cmd, params, volume, centre, per_mass) in cases {
+        let mut s = Session::default();
+        run(&mut s, cmd, params);
+        let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap_or_default();
+        let m = volume * s.doc.density(&body) * 1e-6;
+        let r = run(&mut s, "assembly.mass_properties", json!({}));
+        let mass = &r["groups"][0]["mass"];
+        near(num(&mass["mass_kg"]), m, 1e-9);
+        for (k, c) in centre.iter().enumerate() {
+            assert!((num(&mass["center_of_mass_mm"][k]) - c).abs() < 1e-6, "{what}: centre {k} in {mass}");
+        }
+        diag(&tensor(&mass["inertia_world_kg_mm2"]), per_mass.map(|i| m * i), 1e-6);
+    }
+}
+
 #[test]
 fn two_boxes_apart_combine_by_the_parallel_axis_theorem() {
     let mut s = Session::default();

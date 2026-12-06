@@ -291,6 +291,10 @@ pub struct Body {
     /// SMLib mass properties `(volume, area, centroid)` measured on first use and shared by clones
     /// because they share the record; reset on rigid moves because the centroid moves.
     pub(crate) mass: std::sync::Arc<std::sync::Mutex<Option<(f64, f64, Vec3)>>>,
+    /// The SMLib inertia tensor about the centroid at unit density (mm⁵, world axes, row by row)
+    /// from the integration that fills `mass`, shared and reset as `mass` is (a rigid move turns
+    /// it). Empty when `mass` was seeded from a saved cache, which keeps no inertia.
+    pub(crate) inertia: std::sync::Arc<std::sync::Mutex<Option<[[f64; 3]; 3]>>>,
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
@@ -1001,6 +1005,7 @@ impl Body {
             size,
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
             mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            inertia: std::sync::Arc::new(std::sync::Mutex::new(None)),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
@@ -2498,6 +2503,7 @@ impl Body {
             size: self.size,
             volume: self.volume.clone(),
             mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            inertia: std::sync::Arc::new(std::sync::Mutex::new(None)),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
@@ -2544,6 +2550,7 @@ impl Body {
             size: self.size,
             volume: self.volume.clone(),
             mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            inertia: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),

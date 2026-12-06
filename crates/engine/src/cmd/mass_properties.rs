@@ -61,6 +61,20 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          moves count; each body at its material's density (the default material's when none is assigned)",
     )];
 
+/// Unit-density mass properties of a closed body for its inertia: the kernel's, integrated on the
+/// exact surfaces with the volume ([`solidcraft_kernel::measure_inertia`]), so a round body's
+/// moments are as accurate as its mass (#27197); else, for a body the kernel does not integrate
+/// (a mesh body, another kernel's body), its welded display mesh's ([`solidcraft_io::mass_properties`]).
+/// `None` when neither has them: the mesh does not close.
+pub(crate) fn inertia_properties(body: &solidcraft_kernel::Body) -> std::result::Result<Option<solidcraft_geom::MassProperties>, String> {
+    if let Some(inertia) = solidcraft_kernel::measure_inertia(body).map_err(|e| e.to_string())? {
+        // Kept from the same integration, so this measures nothing again.
+        let m = solidcraft_kernel::measure_mass(body).map_err(|e| e.to_string())?;
+        return Ok(Some(solidcraft_geom::MassProperties { volume: m.volume, centroid: m.centroid, inertia }));
+    }
+    solidcraft_io::mass_properties(body).map_err(|e| e.to_string())
+}
+
 /// One rigid body's mass properties: mass (kg), centre of mass (mm, world) and the inertia
 /// tensor about it (kg·mm², world axes; `None` when a closed body's mesh did not close).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -459,7 +473,7 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                 };
             }
         };
-        let (gyration, inertia_error) = match solidcraft_io::mass_properties(&body.body) {
+        let (gyration, inertia_error) = match inertia_properties(&body.body) {
             Ok(Some(mut moments)) => {
                 if let Some(sheet) = sheet {
                     match sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY) {
