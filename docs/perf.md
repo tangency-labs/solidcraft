@@ -1877,3 +1877,32 @@ It takes about 30 s and saves a 250 KB design. Its front, top and iso drawing vi
 before #26423 ("the lines take more work than the limit allows", after 2 to 4 s each). On main
 5806b40e63 they are drawn from the meshes in 3.3, 3.8 and 6.6 s (Apple M2 Max, `profiling`
 build). Change the counts in its two patterns to make it smaller or larger.
+
+## A sheet's lines tessellated once for where it is on screen (2026-12-06, #25781)
+
+The drawing page painted every line of the sheet again each frame. Each line was stroked into egui
+shapes, which egui then tessellated into triangles, even when only the pointer had moved. On the
+public assembly's sheet of standard views, a 12 s profile of the window thread spent 844 of its
+1,738 samples in `Marks::paint_some` and 1,345 in egui's `tessellate_shapes`, and 4 in the sheet's
+own work.
+
+Now a sheet whose marks hold no pictures keeps the meshes its lines were tessellated into, with
+what they were made for: the sheet's place and scale on screen, the part of it showing, the ink,
+the pixels per point and the clip. A frame with the same key paints the kept meshes. Panning,
+zooming, a new scene or another ink tessellates once again. A sheet with pictures is painted as
+before, as its pictures sit among its lines.
+
+On the public assembly's sheet (`examples/perf/large-assembly.json`, four standard views) and a
+private design's sheet of 30 views (2 rounds, the builds alternating; main 54cd5f1c3f; Apple M2
+Max, `profiling` builds, display on; a busy machine, load average 119 to 153). Frame times are
+`frame_ms` from `ui.inspect`; a move is `ui.move` then `ui.inspect`, 60 of them over the sheet:
+
+| | Main | With the change |
+|---|---:|---:|
+| public assembly: a frame, pointer over the sheet | 13 to 15 ms | 1.8 to 2.7 ms |
+| public assembly: a frame that lights a line | 24 to 27 ms | 9.3 to 9.8 ms |
+| public assembly: a move, median (p90) | 68 ms (115 to 120 ms) | 34 ms (70 to 73 ms) |
+| 30 views: a frame | 10 to 11 ms | 4.4 to 6.4 ms |
+| 30 views: a move, median | 40 to 47 ms | 33 ms |
+
+Screenshots of the drawn sheet from both builds are the same pixel for pixel.
