@@ -26,7 +26,7 @@ mod tests {
     use solidcore_record::Loop2;
 
     #[test]
-    fn solidcores_hatching_is_profiles() {
+    fn the_adapters_hatching_is_solidcore_ops() {
         assert_eq!(<Solidcore as Hatching>::MAX_FAMILIES, profile::MAX_FAMILIES);
         let p = Vec2::new;
         let square = Region2 { outer: Loop2::polygon(&[p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0), p(0.0, 10.0)]), holes: Vec::new() };

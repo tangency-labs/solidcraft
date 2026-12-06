@@ -26,7 +26,7 @@ mod tests {
     use solidcore_ops::sweep::railed;
 
     #[test]
-    fn solidcores_sections_carry_its_words() {
+    fn the_adapters_sections_carry_solidcores_words() {
         let pts = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 2.0, 0.0]];
         let routed = Solidcore.point_frames(&pts, [0.0, 0.0, 1.0], 5).unwrap();
         let direct = railed::point_frames(&pts, [0.0, 0.0, 1.0], 5).unwrap();

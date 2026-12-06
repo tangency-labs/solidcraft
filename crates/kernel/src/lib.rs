@@ -9,7 +9,8 @@
 //! the split moved the code and changed no caller). The router's own parts live here, and an item
 //! defined here shadows the adapter's of the same name: [`held_kernel`], the registration of the
 //! kernels compiled in; [`which`], the kernel that runs each operation; and the families whose
-//! dispatch moved up ([`developables`], [`hatch`], [`nets`], [`probe`], [`runtime`], [`sections`]),
+//! dispatch moved up ([`developables`], [`hatch`], [`nets`], [`planar`], [`probe`], [`runtime`], [`sections`],
+//! [`tessellate`]),
 //! each calling a kernel's adapter through the kernel interface. The rest of the router's dispatch
 //! moves up family by family.
 #![forbid(unsafe_code)]
@@ -21,9 +22,11 @@ pub mod developables;
 pub mod hatch;
 pub mod held_kernel;
 pub mod nets;
+pub mod planar;
 pub mod probe;
 pub mod runtime;
 pub mod sections;
+pub mod tessellate;
 
 pub use runtime::stop_token;
 
