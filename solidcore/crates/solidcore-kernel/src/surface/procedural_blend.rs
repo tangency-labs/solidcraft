@@ -1508,6 +1508,98 @@ impl ProceduralBlend {
         )
     }
 
+    /// Not the fork's: a bound of how far every point of `curve` over `interval` lies from S,
+    /// where the curve runs along one of the net's boundary rows (a round's rail: the build
+    /// makes each rail the net's row of its foot, on the net's own parameter). `constant` and
+    /// `at` name the row as the iso line of an edge use's trim names it: [`SurfParamType::V`]
+    /// for the row at `v = at`, run along u, and `at` must be an end of the net's domain in
+    /// that parameter, where the row is the net's own control points.
+    ///
+    /// The bound is `bound + h`: every point of the curve is within `h` of a point of the row
+    /// (their Hausdorff distance over `interval`, [`crv_deviation::certified_hausdorff`],
+    /// which pairs equal parameters, so a curve on the row's parameter gives rounding), that
+    /// point is the net's `B(uv)`, and `|B(uv) - S(uv)| <= bound`. A row of one weight is
+    /// divided by it first (each coordinate rounded once, added). Every rounding is included.
+    ///
+    /// The bound is the one the kernel holds the net to ([`ProceduralBlend::recertify`]): proved
+    /// for a net built certified; for one built with "Certify geometry" off, the bound it states,
+    /// which every reader takes for it until something asks for the proof
+    /// ([`ProceduralBlend::prove`]).
+    ///
+    /// `None` where nothing is bounded this way: a row that is not a boundary row, a rational
+    /// or 2D curve, a row whose weights differ, or an interval outside either curve's domain.
+    /// The caller measures those as before.
+    ///
+    /// # Errors
+    ///
+    /// A cancel and an empty fuel tank; every other failure is `None`.
+    pub fn rail_distance(
+        &self,
+        curve: &BSplineCurve,
+        interval: [f64; 2],
+        constant: SurfParamType,
+        at: f64,
+    ) -> Result<Option<f64>> {
+        use crate::nurbs::crv_deviation;
+        use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
+        use crate::nurbs::srf_basic::Direction;
+        let domain = self.net.natural_uv_domain();
+        let (lo, hi, dir) = match constant {
+            SurfParamType::V => (domain.min().y, domain.max().y, Direction::U),
+            SurfParamType::U => (domain.min().x, domain.max().x, Direction::V),
+            _ => return Ok(None),
+        };
+        if at != lo && at != hi {
+            return Ok(None);
+        }
+        let Some(net) = self.net.gw_nurb() else {
+            return Ok(None);
+        };
+        let Ok(c) = curve.nurb_ref() else {
+            return Ok(None);
+        };
+        if c.cpts().iter().any(|p| p.w != NOW || p.z == NOZ) {
+            return Ok(None);
+        }
+        let passes = |e: &SolidError| e.is_unported_or_cancelled() || e.is_out_of_fuel();
+        let row = match crate::nurbs::srf_tool::p1::extract_iso_crv(net, at, dir) {
+            Ok(row) => row,
+            Err(e) if passes(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        // the row's own points: a rational row of one weight is the plain curve of its points
+        // divided by that weight, each coordinate rounded once
+        let mut divided = 0.0_f64;
+        let row = match row.cpts().first().map(|p| p.w) {
+            Some(w) if w != NOW => {
+                if w <= 0.0 || !w.is_finite() || row.cpts().iter().any(|p| p.w != w) {
+                    return Ok(None);
+                }
+                let mut pw = Vec::with_capacity(row.cpts().len());
+                for p in row.cpts() {
+                    let q = CPoint::new(p.x / w, p.y / w, p.z / w, NOW);
+                    divided = divided.max(q.x.abs()).max(q.y.abs()).max(q.z.abs());
+                    pw.push(q);
+                }
+                match crate::nurbs::crv_basic::Curve::new(pw, row.degree(), row.knots().to_vec()) {
+                    Ok(c) => c,
+                    Err(e) if passes(&e) => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+            }
+            _ => row,
+        };
+        let h = match crv_deviation::certified_hausdorff(c, interval, &row, interval) {
+            Ok(h) => h,
+            Err(e) if passes(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        // a coordinate rounded once moves its point by at most sqrt(3) gamma_1 of the largest
+        let rounding = 2.0 * gamma(1) * divided;
+        let d = (self.def.bound + h + rounding) * (1.0 + gamma(3));
+        Ok(d.is_finite().then_some(d))
+    }
+
     /// Whether the net answers an evaluation on `k` (#2510): the innermost [`NetScope`]
     /// asks for a tolerance at or above the net's certified bound, `|B - S| <= bound`.
     /// Outside every scope, or where the scope asks for less than the bound, S answers.

@@ -16351,7 +16351,8 @@ fn spline_prism_rim_rounded(r: f64) -> Body {
 
 /// A check takes the gap samples of a body's rounds' edges side by side before it
 /// (`Body::check`), and each is the sample the check would take itself: on a spline prism with
-/// its top rim rounded there is one sample to take per edge and round; once they are taken on
+/// its top rim rounded there is one sample to take per edge and round, but for the rails, whose
+/// gap is the net's certified bound (no sample); once they are taken on
 /// another kernel sharing the memos, none is left to take, and the gap each edge use reads from
 /// the memo is, bit for bit, the gap a kernel with its memos off measures afresh. A check that
 /// takes them side by side itself says what the kernel's full check (no memo) says of the same
@@ -16400,10 +16401,19 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
                 }
             }
         }
-        assert!(samples.len() >= 4, "two rails per round: {}", samples.len());
+        // the rails take their gap from the net's certificate, with no sample
+        // (`a_rounds_rails_take_their_gap_from_the_nets_certificate`): the samples are the
+        // other edges'
+        let mut rails = 0;
+        for &eu in &uses {
+            if eu1::blend_rail_gap(k, b, eu)?.is_some() {
+                rails += 1;
+            }
+        }
+        assert!(rails >= 4, "two rails per round: {rails}");
         assert!(
-            samples.len() <= uses.len(),
-            "{} of {}",
+            samples.len() <= uses.len() - rails,
+            "{} of {} less {rails} rails",
             samples.len(),
             uses.len()
         );
@@ -16437,6 +16447,73 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
                 afresh.gap_3d
             );
         }
+        Ok(Some(()))
+    })
+    .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// A round's rail on its own round takes its edge/face gap from the net's certificate
+/// (`blend_rail_gap`), with no drop onto the exact definition: the rail is the net's row of its
+/// foot on the net's own parameter, so the gap is the net's certified bound plus rounding. It is
+/// at least every gap the samples find (each drop onto S is a point of S, so no sample is
+/// farther than the bound proves), and the gap the edge use reports is that bound, bit for bit.
+#[test]
+fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
+    use solidcore::query::api_queries::edge_face_gap_samples;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    let body = spline_prism_rim_rounded(2.0);
+    solidcore_ops::session::with_body("rail gaps", &body, |k, b| {
+        let mut rails = 0;
+        for &f in &b.face_list().to_vec() {
+            let bound = match b
+                .face(f)?
+                .surface
+                .as_ref()
+                .map(solidcore::surface::surface::Surface::kind)
+            {
+                Some(SurfaceKind::ProceduralBlend(blend)) => blend.def.bound,
+                _ => continue,
+            };
+            let Some(fu) = solidcore::topology::face::p2::upward_faceuse(b, f)? else {
+                continue;
+            };
+            for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+                if !eu1::has_edge_face_gap(b, eu)? || eu1::face(b, eu)? != Some(f) {
+                    continue;
+                }
+                let Some(rail) = eu1::blend_rail_gap(k, b, eu)? else {
+                    continue;
+                };
+                rails += 1;
+                // the bound, and the Hausdorff distance of the rail from its row at rounding
+                // (the part is 40 mm across: a few hundred ulps of 40 are under 1e-11)
+                assert!(
+                    rail.gap_3d >= bound,
+                    "{eu:?}: {} under {bound}",
+                    rail.gap_3d
+                );
+                assert!(
+                    rail.gap_3d - bound < 1e-11,
+                    "{eu:?}: {} against {bound}",
+                    rail.gap_3d
+                );
+                let e = eu1::edge(b, eu)?.unwrap();
+                let sampled = edge_face_gap_samples(k, b, e, f)?
+                    .iter()
+                    .map(|s| s.distance.value)
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    sampled <= rail.gap_3d,
+                    "{eu:?}: sampled {sampled} past {}",
+                    rail.gap_3d
+                );
+                let gap = eu1::calc_max_edge_face_gap(k, b, eu, false)?;
+                assert_eq!(gap.gap_3d.to_bits(), rail.gap_3d.to_bits(), "{eu:?}");
+            }
+        }
+        assert!(rails >= 4, "two rails per round: {rails}");
         Ok(Some(()))
     })
     .unwrap();
