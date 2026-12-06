@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
 mod assembly;
@@ -79,6 +80,7 @@ mod lineage;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
+pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
@@ -187,6 +189,7 @@ pub use solidcraft_feature_weld::{weld_projection, weld_seam, weld_spot};
 pub mod weld_stake;
 pub mod weld_stud;
 pub mod weld_surfacing;
+pub mod weld_tab_slot;
 pub mod weld_tack;
 pub mod weld_tolerance;
 

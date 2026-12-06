@@ -1496,6 +1496,35 @@ fn fan_diagonals_travel_with_their_vertices_through_welding_and_a_move() {
 }
 
 #[test]
+fn mesh_import_preserves_a_cavity_with_one_reversed_triangle() {
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for (offset, lo, hi) in [(0, 0., 30.), (8, 10., 20.)] {
+        points.extend((0..8).map(|i| [1, 2, 4].map(|bit| if i & bit == 0 { lo } else { hi })));
+        for [a, b, c, d] in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+            for [a, b, c] in [[a, b, c], [a, c, d]] {
+                faces.push(if offset == 0 { [a, b, c] } else { [a, c, b].map(|v| v + offset) });
+            }
+        }
+    }
+    let corner_normals = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    for reversed in [12, 17] {
+        let mut given = faces.clone();
+        given[reversed].swap(1, 2);
+        let body = Body::from_packed_mesh(&points, &given, &vec![corner_normals; faces.len()]).unwrap();
+        assert!(body.is_closed_mesh());
+        // The inner cube removes 10³ mm³ from the 30³ mm³ outer cube.
+        let volume = measure(&body).unwrap().volume;
+        assert!((volume - 26_000.).abs() < 1e-8, "reversed facet {reversed}: {volume}");
+        assert_eq!(body.triangle_mesh().unwrap().1, faces);
+        for (i, ns) in body.triangle_corner_normals().unwrap().iter().enumerate() {
+            let want = if i == reversed { [Vec3::X, Vec3::Z, Vec3::Y] } else { [Vec3::X, Vec3::Y, Vec3::Z] };
+            assert_eq!(*ns, want, "facet {i}");
+        }
+    }
+}
+
+#[test]
 fn mesh_winding_cannot_close_a_nonorientable_surface() {
     // Six-vertex projective plane. Each side belongs to two triangles, but their
     // directions cannot all be made opposite in one consistent winding.
