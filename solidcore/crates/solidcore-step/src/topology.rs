@@ -386,12 +386,14 @@ const FEATURE_MARGIN: f64 = 0.25;
 /// An edge needs twice the stated tolerance, not once: each of its two vertices carries it,
 /// and on a shorter edge their tolerance balls overlap. A union that merges one of them with a
 /// vertex of the other operand then reaches the other one and refuses (#3212: a 0.01 mm round,
-/// edges of 0.0141 mm, in a file stating 0.01 mm). A strip needs twice it for the same reason:
-/// each of its two sides carries it, and on a narrower strip their tolerance tubes overlap.
+/// edges of 0.0141 mm, in a file stating 0.01 mm). A strip between two circles is held to the
+/// same rule by its width at its widest ([`narrowest_strip`]): under twice the stated tolerance
+/// there, each of its two sides lies within the other's tolerance tube from end to end.
 fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
     let (smallest, _) = smallest_feature(brep);
-    // A feature of twice the stated tolerance or larger keeps its ends' balls (its sides'
-    // tubes) apart; the slack keeps one of exactly twice it there when it rounds just below.
+    // An edge of twice the stated tolerance or longer keeps its vertices' balls apart, and a strip
+    // that wide at its widest keeps its sides' tubes apart there; the slack keeps a feature of
+    // exactly twice it there when its size rounds just below.
     if smallest >= 2.0 * stated * (1.0 - 1e-9) {
         return None;
     }
@@ -433,11 +435,13 @@ fn shortest_edge(brep: &Brep) -> f64 {
     shortest
 }
 
-/// The width of the narrowest strip a face has between two circle edges, infinite when there is
-/// none: two uses in a row of one loop, each on a circle, that leave the vertex between them the
-/// same way, so that the loop turns back there and the two arcs run side by side (#25974: a plane
-/// face of a Fusion part between two coplanar circles of radius 17.65 mm whose centres are
-/// 1.07 um apart). Two circles are nowhere further apart than
+/// The narrowest strip any face has between two circle edges, measured at its widest: the
+/// smallest bound below over every pair of uses in a row of one loop, each on a circle, that leave
+/// the vertex between them within 90 degrees of each other, so that the loop turns back there and
+/// the two arcs run side by side (#25974: a plane face of a Fusion part between two coplanar
+/// circles of radius 17.65 mm whose centres are 1.07 um apart). Infinite when no loop has such a
+/// pair: two circles whose arcs lie in different loops (an annulus) or are joined by other edges
+/// are not measured. Two circles are nowhere further apart than
 /// `|c1 - c2| + |r1 - r2| + r * |n1 - n2|` (centres, radii, unit normals, `r` the larger radius,
 /// `n2` turned to the side of `n1`): a point of one circle at angle t lies that far at most from
 /// the other's point at t, its frame turned by the least rotation taking `n1` to `n2`, which
