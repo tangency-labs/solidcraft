@@ -2,9 +2,9 @@
 //! bodies to light while it is pointed at, and selecting it as the Browser would. The selection
 //! is the design's own, so the desktop window shows it too.
 
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 
 use crate::SolveApp;
 use crate::vr_settings::ActsOn;

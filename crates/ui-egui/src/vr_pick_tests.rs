@@ -107,7 +107,7 @@ fn a_pointed_part_is_acted_on_alone_or_with_the_selection_it_is_in() {
 fn selected_items_that_are_not_parts_are_left_out() {
     let (mut h, _, _) = body_and_placement();
     let top = vr_pick::part_of(&h.app, "Top");
-    let face = Sel::Face { body: "Top".into(), index: 0, point: solidcore_record::Vec3::new(5.0, 5.0, 10.0) };
+    let face = Sel::Face { body: "Top".into(), index: 0, point: solidcraft_kernel::api::Vec3::new(5.0, 5.0, 10.0) };
     h.app.session.selection = vec![face, Sel::Feature { id: 1 }, Sel::Occurrence { path: vec![9999] }];
     assert!(vr_pick::acted_on(&h.app, None, ActsOn::Pointed).is_empty());
     assert!(vr_pick::selected_parts(&h.app).is_empty());
@@ -274,7 +274,7 @@ fn a_ray_that_misses_or_is_not_one_hits_nothing() {
 fn the_views_section_is_handed_to_the_rays() {
     let mut h = two_bodies();
     assert!(vr_pick::view_section(&h.app).is_empty());
-    let v = solidcore_record::Vec3::new;
+    let v = solidcraft_kernel::api::Vec3::new;
     h.app.session.section = vec![solidcraft_engine::SectionPlane { id: 1, origin: v(15.0, 0.0, 0.0), normal: v(-1.0, 0.0, 0.0) }];
     let section = vr_pick::view_section(&h.app);
     assert_eq!(section, vec![([15.0, 0.0, 0.0], [-1.0, 0.0, 0.0])]);
