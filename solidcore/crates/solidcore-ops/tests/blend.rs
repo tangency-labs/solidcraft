@@ -15926,7 +15926,10 @@ fn an_acute_edge_chamfered_by_setbacks_cuts_the_triangle_of_its_feet() {
 /// passes 0.192993 from the bore's axis, so it cuts the bore. The chamfer takes off the corner
 /// on E's side of `P Q` less what the bore already took there, the bore's segment beyond the
 /// chord: `10 (A - (r^2 acos(h / r) - h sqrt(r^2 - h^2)))`, `A` the corner of the test above
-/// and `h` the axis's distance from the chord, 8.450024159005135 (at 30 digits).
+/// and `h` the axis's distance from the chord, 8.450024159005135 (at 30 digits). Chamfered 2
+/// and 2 with the bore at (-20.6, 13), its chord from `P = (-20, 13)` passing 0.178312 from
+/// the bore's axis: the exact section's offsets (#25592) build it, with the same feet, and the
+/// same closed form gives 11.20650260984446 (at 30 digits).
 #[test]
 fn a_chamfer_of_setbacks_whose_chord_crosses_a_bore_takes_the_corner_less_the_bore() {
     use solidcore_ops::boolean::boolean;
@@ -15941,64 +15944,69 @@ fn a_chamfer_of_setbacks_whose_chord_crosses_a_bore_takes_the_corner_less_the_bo
         start: 0.0,
         end: 2.0 * PI,
     }];
-    let b = extrude(
-        &circle,
-        [0.0, 0.0, 1.0],
-        10.0,
-        0.0,
-        DraftCorner::Curvature,
-        true,
-    )
-    .unwrap();
-    let tool = solidcore_ops::split::Tool {
-        surface: solidcore_record::brep::Surface::Plane {
-            origin: [-20.0, 0.0, 0.0],
-            u_axis: [0.0, 1.0, 0.0],
-            v_axis: [0.0, 0.0, 1.0],
-        },
-        domain: [[-100.0, 100.0], [-100.0, 100.0]],
-    };
-    let rod = solidcore_ops::split::split_body(&b, &tool)
-        .unwrap()
-        .unwrap()
-        .0;
-    let (centre, rb) = ([-20.6, 13.5], 0.3);
-    let bore = make_cylinder([centre[0], centre[1], -1.0], rb, 12.0).unwrap();
-    let body = boolean(rod, bore, BooleanOp::Subtract).unwrap().unwrap();
-    let before = volume(&body);
-    // the corner (the acute test's closed form) and the bore's segment beyond the chord
-    let (e, dp, dc) = ([-20.0, 15.0], 3.0, 1.0);
-    let phi = det::atan2(e[1], e[0]);
-    let t = 2.0 * det::asin(dc / (2.0 * r));
-    let p = [e[0], e[1] - dp];
-    let q = [r * det::cos(phi + t), r * det::sin(phi + t)];
-    let triangle = 0.5 * ((p[0] - e[0]) * (q[1] - e[1]) - (p[1] - e[1]) * (q[0] - e[0])).abs();
-    let corner = triangle + 0.5 * r * r * (t - det::sin(t));
-    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-    let h = ((dx * (centre[1] - p[1]) - dy * (centre[0] - p[0])) / det::hypot(dx, dy)).abs();
-    assert!(
-        (h - 0.192_993).abs() < 1e-6 && h < rb,
-        "the chord cuts the bore: {h}"
-    );
-    let segment = rb * rb * det::acos(h / rb) - h * (rb * rb - h * h).sqrt();
-    let removed = 10.0 * (corner - segment);
-    assert!((removed - 8.450_024_159_005_135).abs() < 1e-12, "{removed}");
-    let edge = edge_at(&body, [-20.0, 15.0, 5.0]);
-    chamfer_sides_facing(
-        &body,
-        &[edge],
-        dp,
-        ChamferSecond::Distance(dc),
-        [1.0, 0.0, 0.0],
-    )
-    .unwrap();
-    body.check_solid().unwrap();
-    assert!(body.check(CheckLevel::All).unwrap().is_valid());
-    let took = before - volume(&body);
-    assert!(
-        (took - removed).abs() < 1e-8,
-        "took off {took}, not {removed}"
-    );
+    for (dp, dc, centre, near, want) in [
+        (3.0, 1.0, [-20.6, 13.5], 0.192_993, 8.450_024_159_005_135),
+        (2.0, 2.0, [-20.6, 13.0], 0.178_312, 11.206_502_609_844_46),
+    ] {
+        let b = extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let tool = solidcore_ops::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [-20.0, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-100.0, 100.0], [-100.0, 100.0]],
+        };
+        let rod = solidcore_ops::split::split_body(&b, &tool)
+            .unwrap()
+            .unwrap()
+            .0;
+        let rb = 0.3;
+        let bore = make_cylinder([centre[0], centre[1], -1.0], rb, 12.0).unwrap();
+        let body = boolean(rod, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let before = volume(&body);
+        // the corner (the acute test's closed form) and the bore's segment beyond the chord
+        let e = [-20.0, 15.0];
+        let phi = det::atan2(e[1], e[0]);
+        let t = 2.0 * det::asin(dc / (2.0 * r));
+        let p = [e[0], e[1] - dp];
+        let q = [r * det::cos(phi + t), r * det::sin(phi + t)];
+        let triangle = 0.5 * ((p[0] - e[0]) * (q[1] - e[1]) - (p[1] - e[1]) * (q[0] - e[0])).abs();
+        let corner = triangle + 0.5 * r * r * (t - det::sin(t));
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let h = ((dx * (centre[1] - p[1]) - dy * (centre[0] - p[0])) / det::hypot(dx, dy)).abs();
+        assert!(
+            (h - near).abs() < 1e-6 && h < rb,
+            "{dp} / {dc}: the chord cuts the bore: {h}"
+        );
+        let segment = rb * rb * det::acos(h / rb) - h * (rb * rb - h * h).sqrt();
+        let removed = 10.0 * (corner - segment);
+        assert!((removed - want).abs() < 1e-12, "{dp} / {dc}: {removed}");
+        let edge = edge_at(&body, [-20.0, 15.0, 5.0]);
+        chamfer_sides_facing(
+            &body,
+            &[edge],
+            dp,
+            ChamferSecond::Distance(dc),
+            [1.0, 0.0, 0.0],
+        )
+        .unwrap();
+        body.check_solid().unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let took = before - volume(&body);
+        assert!(
+            (took - removed).abs() < 1e-8,
+            "{dp} / {dc}: took off {took}, not {removed}"
+        );
+    }
 }
 
 /// Per-edge turn overrides ([`solidcore_ops::blend_with_turns`]):
