@@ -679,7 +679,7 @@ fn one_pass(
     stop()?;
     report.slivers_removed +=
         remove_slivers(points, tris, reach, &mut report.triangles_removed, pieces);
-    let laid = unfold(points, tris, &mut report.triangles_removed);
+    let laid = unfold(points, tris, &mut report.triangles_removed, pieces);
     report.folds_laid_flat += laid;
     if laid > 0 {
         report.slivers_removed +=
@@ -2347,8 +2347,16 @@ const MOST_PATCH: usize = 256;
 /// flat patch round each fold (the facets in that plane, ring by ring, until the patch's rim is
 /// one simple loop) is laid again ear by ear over its rim's corners, all facing the way most of
 /// the patch faces. The patch is flat, so its shape does not change; corners inside it, which
-/// only the folded facets used, are left out. Returns how many folds were laid flat.
-fn unfold(points: &[V3], tris: &mut Vec<Tri>, dropped: &mut usize) -> usize {
+/// only the folded facets used, are left out. Each facet taken out is recorded in `splits` with
+/// each facet laid in its place, turned to run the way it ran (#26940), so [`by_nesting`] still
+/// counts its vote on the way its shell was given: once, as the way it looked against the way
+/// the new facets look. Returns how many folds were laid flat.
+fn unfold(
+    points: &[V3],
+    tris: &mut Vec<Tri>,
+    dropped: &mut usize,
+    splits: &mut Vec<(Tri, Tri)>,
+) -> usize {
     let mut unfolded = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
         let mut along: HashMap<(u32, u32), usize> = HashMap::new();
@@ -2448,6 +2456,31 @@ fn unfold(points: &[V3], tris: &mut Vec<Tri>, dropped: &mut usize) -> usize {
                 }
                 if let Some(slot) = gone.get_mut(*f) {
                     *slot = true;
+                }
+            }
+            // Each facet taken out becomes the facets laid in its place, which all face one
+            // way: it is recorded with each of them, turned to run its way (as it looked with
+            // them or against them), so its vote follows them through the later passes. One
+            // with no area looked neither way and has no vote, as before. A new facet over the
+            // same corners as one taken out is not recorded against it: that one votes through
+            // the new facet itself, which is where the vote looks first.
+            let mut facing = [0.0; 3];
+            for [a, b, c] in &fill {
+                let n = area_vector(points, *a, *b, *c);
+                facing = [facing[0] + n[0], facing[1] + n[1], facing[2] + n[2]];
+            }
+            for t in patch.iter().filter_map(|f| tris.get(*f)) {
+                let [a, b, c] = *t;
+                let looks = dot(area_vector(points, a, b, c), facing);
+                if looks == 0.0 || !looks.is_finite() {
+                    continue;
+                }
+                for new in &fill {
+                    if sorted_tri(*new) == sorted_tri(*t) {
+                        continue;
+                    }
+                    let [p, q, r] = *new;
+                    splits.push((*t, if looks > 0.0 { *new } else { [p, r, q] }));
                 }
             }
             // The patch laid again has fewer facets where corners inside it are left out.

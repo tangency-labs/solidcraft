@@ -976,6 +976,75 @@ fn a_surface_folded_back_on_itself_in_its_plane_is_laid_flat_and_keeps_its_shape
     }
 }
 
+/// A box (0 to 30 mm) and a smaller box inside it (5 to 25 mm), both looking out: two solids,
+/// one in the other. The inner box's top is a fan about a corner pushed out past its right
+/// edge, so the fan's facet on that edge looks down, under the others (a fold), and
+/// [`unfold`] lays the top again as two facets without that corner. The inner box's other ten
+/// facets at `turned` are given turned the other way (five of them cancel the rest out, so the
+/// fan's facets decide its vote: three look out and one in). `top_first` puts the fan before
+/// the rest of the box in the given facets.
+fn two_boxes_with_a_folded_top(turned: &[usize], top_first: bool) -> (Vec<V3>, Vec<Tri>) {
+    let (mut points, mut triangles) = cuboid([0.0; 3], [30.0; 3]);
+    let (mut inner, inner_triangles) = cuboid([5.0; 3], [25.0; 3]);
+    inner.push([30.0, 15.0, 25.0]);
+    let mut sides: Vec<Tri> = inner_triangles
+        .iter()
+        .copied()
+        .filter(|t| *t != [4, 5, 6] && *t != [4, 6, 7])
+        .collect();
+    for (i, t) in sides.iter_mut().enumerate() {
+        if turned.contains(&i) {
+            t.swap(1, 2);
+        }
+    }
+    let top: Vec<Tri> = vec![[4, 5, 8], [5, 6, 8], [6, 7, 8], [7, 4, 8]];
+    let mut box_triangles = if top_first {
+        [top, sides].concat()
+    } else {
+        [sides, top].concat()
+    };
+    let base = points.len() as u32;
+    points.extend(inner);
+    for t in &mut box_triangles {
+        *t = t.map(|c| c + base);
+    }
+    triangles.extend(box_triangles);
+    (points, triangles)
+}
+
+#[test]
+fn a_fold_laid_flat_keeps_the_votes_of_its_facets_for_the_shell_s_way() {
+    // #26940: [`unfold`] takes a folded patch out and lays it again, and the facets it took
+    // out vote through the facets laid in their place. Here the inner box's vote rests on its
+    // folded top alone (three facets of it look out, one in; the other ten cancel), so the
+    // inner box was given looking out and stays a solid inside the outer one: 27,000 + 8,000
+    // mm³. With the top's votes lost, the vote is a tie, and the box was placed by the
+    // winding of the shells round it (1, material), so it was made a cavity: 27,000 - 8,000.
+    // Both orders of the facets, and two choices of the five turned facets, give one answer.
+    for turned in [[0, 2, 4, 6, 8], [1, 3, 5, 7, 9]] {
+        for top_first in [false, true] {
+            let (points, triangles) = two_boxes_with_a_folded_top(&turned, top_first);
+            let r = repaired(&points, &triangles);
+            assert_eq!(r.report.folds_laid_flat, 1, "{:?}", r.report);
+            assert_solid(&r, 27000.0 + 8000.0, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn a_fold_laid_flat_does_not_outvote_the_rest_of_its_shell() {
+    // The same boxes, with six of the inner box's ten other facets turned: those ten vote -2,
+    // the top's four +2 (three look out, one in), so the vote is a tie and the box is placed
+    // by the winding round it (1, material): a cavity, 27,000 - 8,000 mm³. The top is laid
+    // again as two facets, and each facet taken out votes once, by the way it ran: had each
+    // counted both facets laid in its place (+4), or all four counted as looking out (+4),
+    // the box would have been kept a solid.
+    let (points, triangles) = two_boxes_with_a_folded_top(&[0, 1, 2, 3, 4, 5], false);
+    let r = repaired(&points, &triangles);
+    assert_eq!(r.report.folds_laid_flat, 1, "{:?}", r.report);
+    assert_solid(&r, 27000.0 - 8000.0, 1e-9);
+}
+
 /// A small deterministic generator (a linear congruential one) for the damage below.
 struct Dice(u64);
 

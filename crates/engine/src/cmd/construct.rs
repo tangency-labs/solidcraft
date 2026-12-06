@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_along_path")
         .contract(&POINT_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); name?"),
     CommandSpec::new("construct.point.average", "Point at Average of Points", crate::checked!("construct.point.average", point_average)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("c_midpoint")
@@ -156,7 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); name? The plane is square to the path there"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); name? The plane is square to the path there"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")
@@ -374,6 +374,15 @@ fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {
     Ok(t)
 }
 
+/// `chain` of an along-path command: whether an edge path takes its tangent chain (#26900).
+fn chain_param(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("chain") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, "`chain` must be true or false")),
+    }
+}
+
 fn axis(s: &mut Session, p: &Value, def: AxisDef) -> Result<Value> {
     add_feature(s, p, FeatureKind::ConstructionAxis { def })
 }
@@ -447,7 +456,8 @@ fn point_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.point.along_path";
     let path = geo(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
-    point(s, p, PointDef::AlongPath { path, t })
+    let chain = chain_param(p, cmd)?;
+    point(s, p, PointDef::AlongPath { path, t, chain })
 }
 
 /// The most points a point at their average takes; the same number as the `max` of
@@ -549,7 +559,8 @@ fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.along_path";
     let path = geo(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
-    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t })
+    let chain = chain_param(p, cmd)?;
+    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, chain })
 }
 
 fn plane_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {
