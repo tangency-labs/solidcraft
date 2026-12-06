@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
+use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::{DocError, Expr, FeatureName, Result};
