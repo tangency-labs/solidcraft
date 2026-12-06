@@ -2006,7 +2006,7 @@ fn split_folded(
         .filter(|piece| hidden(piece))
         .map(|piece| piece.t[0])
         .fold(f64::INFINITY, f64::min);
-    let mut all = Vec::with_capacity(3 * marks.len());
+    let mut all = Vec::new();
     for (at, period) in &marks {
         let first = ((lo - at) / period).ceil();
         all.extend((0..3).map(|k| at + (first + f64::from(k)) * period));
