@@ -569,11 +569,19 @@ mod endsec_comment_tests {
 
     #[test]
     fn comment_between_endsec_and_its_semicolon() {
-        let input = b"ISO-10303-21;\nHEADER;\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\nENDSEC /* end of header */;\nDATA;\n#1=PRODUCT('2026-01-02','x');\nENDSEC;\nEND-ISO-10303-21;\n";
-        let out = normalize_header_timestamps(input);
-        let text = String::from_utf8(out.into_owned()).unwrap();
-        // Header is pinned, the DATA date is untouched.
-        assert!(text.contains("FILE_NAME('p.step','1980-01-01T00:00:00'"), "{text}");
-        assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
+        // Both comment placements are legal before the terminating ';'.
+        for terminator in
+            ["ENDSEC /* end of header */;\n", "ENDSEC /* end of header */ ;\n", "ENDSEC/* end of header */;\n", "ENDSEC /* end of header */  \n  ;\n"]
+        {
+            let mut input = Vec::new();
+            input.extend_from_slice(b"ISO-10303-21;\nHEADER;\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\n");
+            input.extend_from_slice(terminator.as_bytes());
+            input.extend_from_slice(b"DATA;\n#1=PRODUCT('2026-01-02','x');\nENDSEC;\nEND-ISO-10303-21;\n");
+            let out = normalize_header_timestamps(&input);
+            let text = String::from_utf8(out.into_owned()).unwrap();
+            // Header is pinned, the DATA date is untouched.
+            assert!(text.contains("FILE_NAME('p.step','1980-01-01T00:00:00'"), "{terminator:?}\n{text}");
+            assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{terminator:?}\n{text}");
+        }
     }
 }
