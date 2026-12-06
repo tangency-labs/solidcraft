@@ -223,11 +223,20 @@ fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
     let v = record.vertices.first_mut().unwrap();
     v.point[0] += 1e-4;
     let tolerance = v.tolerance;
-    assert!(tolerance < 1e-4, "the vertex's tolerance is under the move: {tolerance}");
+    assert!(
+        tolerance < 1e-4,
+        "the vertex's tolerance is under the move: {tolerance}"
+    );
     assert!(crate::record_check::agreement(&record).is_err());
     let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
-    assert!((gap.gap - 1e-4).abs() < 1e-9, "the moved vertex is the largest gap: {gap:?}");
-    assert!(matches!(gap.record, crate::record_check::Record::Edge(_)), "{gap:?}");
+    assert!(
+        (gap.gap - 1e-4).abs() < 1e-9,
+        "the moved vertex is the largest gap: {gap:?}"
+    );
+    assert!(
+        matches!(gap.record, crate::record_check::Record::Edge(_)),
+        "{gap:?}"
+    );
 }
 
 #[test]
