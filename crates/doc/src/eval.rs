@@ -2523,6 +2523,12 @@ impl EvalCache {
         self.hits += usize::from(r.is_some());
         r
     }
+    /// The change [`EvalCache::change`] finds under `key`, among the cached changes or the imports
+    /// held for their features, without counting a hit or marking the entry used: for the work
+    /// done ahead of the timeline, which must skip what the timeline will reuse.
+    fn peek_change(&self, key: u64) -> Option<&CachedEval<Change>> {
+        self.changes.map.get(&key).map(|s| &s.value).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| &p.change))
+    }
 }
 
 impl SolvedSketch {
@@ -3627,11 +3633,33 @@ fn chain_fingerprint(
     steps: &ImportDigests,
     st: Option<&ModelState>,
     constructions: &[usize],
+    components: &FeatureComponents,
 ) -> u64 {
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
-    let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st) };
+    let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
     let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions);
+    // When a referenced sketch is absent from the state before this feature (e.g. reordered later
+    // in the timeline), the diagnostic names that sketch; hash its current document name so
+    // renaming it refreshes the cached error without changing valid features' fingerprints (#9076).
+    if !rolled_back
+        && !f.suppressed
+        && let Some(st) = st
+    {
+        let missing: Vec<(u64, &str)> = f
+            .kind
+            .input_sketches()
+            .into_iter()
+            .filter(|&sk| st.sketch(sk).is_none())
+            .filter_map(|sk| doc.feature(sk).map(|g| (sk, g.name.as_str())))
+            .collect();
+        if !missing.is_empty() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            fp.hash(&mut h);
+            missing.hash(&mut h);
+            fp = h.finish();
+        }
+    }
     // A pose-only copy's geometry can change without changing its own chain entry. Preserve that
     // dependency at an object-relative extrude: a later replay still reads this input even if
     // the reference body and the extrude's result are both gone by the time it runs.
@@ -4573,6 +4601,19 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     starts.hash(h);
 }
 
+fn missing_sketches_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for id in f.kind.input_sketches() {
+        if st.sketch(id).is_none() {
+            any = true;
+            id.hash(&mut h);
+            doc.feature(id).map(|g| g.name.as_str()).hash(&mut h);
+        }
+    }
+    if any { h.finish() } else { 0 }
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -4589,11 +4630,12 @@ impl EvalKey {
     ) -> EvalKey {
         // A frame member is built turned by the Rotate steps after it.
         let local = fingerprint(doc, 0, f, vals, false, steps)
-            ^ placement_digest(doc, f, Some(st))
+            ^ placement_digest(doc, f, Some(st), &FeatureComponents::new(doc))
             ^ construct_digest(doc, vals, f, Some(st), constructions)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
-            ^ depth_digest(st);
+            ^ depth_digest(st)
+            ^ missing_sketches_digest(doc, f, st);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st);
         let read = f.reads(doc, st).or_else(|| hole_reads(vals, f, st));
@@ -6470,7 +6512,7 @@ fn hash_object_faces_pinned(
 /// relative to it (a sketch projecting a face of another part, To Object, a mirror of a placed
 /// body) is evaluated again. `st` is the model the feature starts from, which says what
 /// component a body it names belongs to (without it, every component is taken as read).
-fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
+fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     use crate::walk::Walk;
     if let FeatureKind::FrameGusset { supports, .. } = &f.kind {
         return gusset_placements_digest(doc, f, st, supports);
@@ -6875,7 +6917,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                     (Some(st), Some(inverse)) => {
                         let (_, targets, scope) = copy_targets(st, f, src);
                         each.targets(st, &scope, &targets);
-                        hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, &mut h);
+                        hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, components, &mut h);
                         copied |= !each.bodies.is_empty();
                     }
                     _ => each.all = true,
@@ -7211,7 +7253,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
             None => u8::MAX.hash(&mut h),
         }
     }
-    hash_placed_bodies(doc, st, &reads.bodies, &inverse, &mut h);
+    hash_placed_bodies(doc, st, &reads.bodies, &inverse, components, &mut h);
     if reads.unlisted {
         placements_hash(doc).hash(&mut h);
     }
@@ -7224,29 +7266,79 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     h.finish() | 1
 }
 
+/// The component of each feature of one document, for finding the component of a body
+/// ([`Document::model_body_component_with`]) while walking its timeline. The timeline is mapped
+/// the first time a body needs it, and once for the whole walk: mapped for each feature that read
+/// a body, a walk over a large assembly cost its features squared. Asked about another document
+/// (the copy a capture position steps), it searches that document's timeline.
+pub(crate) struct FeatureComponents<'a> {
+    doc: &'a Document,
+    map: std::cell::OnceCell<std::collections::HashMap<u64, u64>>,
+}
+
+impl<'a> FeatureComponents<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        FeatureComponents { doc, map: std::cell::OnceCell::new() }
+    }
+
+    /// The component of `doc`'s feature `feature`, as [`Document::feature`] finds it (the first
+    /// feature with that id).
+    fn component(&self, doc: &Document, feature: u64) -> Option<u64> {
+        if !std::ptr::eq(doc, self.doc) {
+            return doc.feature(feature).map(|f| f.component);
+        }
+        self.map
+            .get_or_init(|| {
+                #[cfg(test)]
+                cost_tests::count(|c| c.feature_maps += 1);
+                self.doc.features.iter().rev().map(|f| (f.id, f.component)).collect()
+            })
+            .get(&feature)
+            .copied()
+    }
+}
+
 /// The bodies part of [`placement_digest`]: each body read, in name order, and where it is placed
 /// relative to the reading frame `inverse` (`u8::MAX` for one not in `st`), as [`body_world`]
 /// places it. The bodies, their components and the components' frames are looked up once: a
 /// join or cut without targets reads every body of its component, and searching the model, the
 /// timeline and the placements again for each of them made every evaluation, even one served
 /// from the cache, quadratic in the bodies.
-fn hash_placed_bodies(doc: &Document, st: Option<&ModelState>, names: &std::collections::BTreeSet<String>, inverse: &Mat, h: &mut impl Hasher) {
+fn hash_placed_bodies(
+    doc: &Document,
+    st: Option<&ModelState>,
+    names: &std::collections::BTreeSet<String>,
+    inverse: &Mat,
+    components: &FeatureComponents,
+    h: &mut impl Hasher,
+) {
     let (Some(st), false) = (st, names.is_empty()) else {
         names.iter().for_each(|name| (name, u8::MAX).hash(h));
         return;
     };
-    // The first body of a name, as `ModelState::body` finds it.
-    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(st.bodies.len());
-    for (i, b) in st.bodies.iter().enumerate() {
-        index.entry(b.name.as_str()).or_insert(i);
+    // The first body of a name, as `ModelState::body` finds it. One name (a body transfer or a
+    // move reads one body) takes one pass over the bodies, as building the index would.
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    if names.len() > 1 {
+        index.reserve(st.bodies.len());
+        for (i, b) in st.bodies.iter().enumerate() {
+            index.entry(b.name.as_str()).or_insert(i);
+        }
     }
-    let components = doc.model_body_components(st);
+    // Each body's component as [`Document::model_body_component`] gives it, for the bodies read
+    // only, through the walk's map of the timeline (built for the first body that needs it: not
+    // transferred, not placed from a source, not in `body_components`). Mapping every feature and
+    // every body here, for each pose-only feature, made adding one feature to a large assembly
+    // cost its timeline times its bodies.
+    let component_of = |b: &ModelBody| doc.model_body_component_with(b, |id| components.component(doc, id));
     let mut frames: std::collections::HashMap<u64, Mat> = std::collections::HashMap::new();
     for name in names {
         name.hash(h);
-        let found = index.get(name.as_str()).and_then(|&i| Some((st.bodies.get(i)?, *components.get(i)?)));
+        let found =
+            if names.len() > 1 { index.get(name.as_str()).and_then(|&i| st.bodies.get(i)) } else { st.bodies.iter().find(|b| b.name == *name) };
         match found {
-            Some((b, component)) => {
+            Some(b) => {
+                let component = component_of(b);
                 let m = *frames.entry(component).or_insert_with(|| doc.component_transform(component));
                 let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
                 hash_placement(&crate::mat_mul(inverse, &world), h);
@@ -7886,6 +7978,7 @@ impl Model {
                 }
             }
         }
+        let components = FeatureComponents::new(doc);
         let mut prev_fp = first.checked_sub(1).and_then(|i| self.results.get(i)).map_or(0, |r| r.fingerprint);
         for (i, f) in doc.features.iter().enumerate().skip(first) {
             let before = self.state_before(f.id);
@@ -7895,7 +7988,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions);
+            prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
             if let Some(r) = self.results.get_mut(i).filter(|r| r.id == f.id) {
                 r.refingerprint(prev_fp, &mut self.import_layouts);
                 if i < marker && !f.suppressed && !r.skipped && r.error.is_none() {
@@ -7956,6 +8049,7 @@ impl Model {
             if has_driven { evaluation_values_for_state(doc, 0, &self.empty, &param_defs, &driven_meta).0 } else { evaluation_values(doc).0 };
         // as the next evaluation would fingerprint them: under the preference as it is now
         let steps = ImportDigests::of(doc, &self.import_digests, kernel::heals_tolerance_defects());
+        let components = FeatureComponents::new(doc);
         let constructions = construction_indices(doc);
         let marker = doc.marker.unwrap_or(usize::MAX);
         let mut prev = 0;
@@ -7970,8 +8064,8 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &state, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions);
-            let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state)));
+            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
+            let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state), &components));
             if !r.skipped {
                 let prev_state = state.clone();
                 state = r.state.clone();
@@ -8174,6 +8268,7 @@ impl Model {
         // The component envelopes' features: the bodies they made are marked after every feature.
         let envelopes: std::collections::HashSet<u64> =
             doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })).map(|f| f.id).collect();
+        let components = FeatureComponents::new(doc);
         let constructions = construction_indices(doc);
         let watched = crate::progress::begin(doc.features.len());
         let prefetch_limit = doc.features.len().min(marker).min(watched.hold_limit());
@@ -8339,9 +8434,10 @@ impl Model {
                 };
                 // Opening was cancelled: the rest is skipped and the result discarded.
                 let cancelled = watched.step(i);
-                let mut fp = chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions);
+                let mut fp =
+                    chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions, &components);
                 prev_fp = fp;
-                let pose = pose_only(f).then(|| placement_digest(eval_doc, f, Some(&state)));
+                let pose = pose_only(f).then(|| placement_digest(eval_doc, f, Some(&state), &components));
                 if let Some(pose) = pose {
                     poses.insert(f.id, pose);
                 }
@@ -8585,7 +8681,17 @@ impl Model {
                 // that digest so it evaluates unhealed and its check can heal and settle it anew.
                 if reused.is_none() && self.import_digests.has_digest_only_heal(f.id) {
                     self.import_digests.heals.remove(&f.id);
-                    fp = chain_fingerprint(eval_doc, vals, f, prev_fp_in, rolled_back, &self.import_digests, Some(&state), &constructions);
+                    fp = chain_fingerprint(
+                        eval_doc,
+                        vals,
+                        f,
+                        prev_fp_in,
+                        rolled_back,
+                        &self.import_digests,
+                        Some(&state),
+                        &constructions,
+                        &components,
+                    );
                     prev_fp = fp;
                     key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
                 }
@@ -9502,7 +9608,7 @@ impl CaptureStepper {
     }
 
     fn feature_reads_placements(&self, f: &Feature, st: &ModelState) -> bool {
-        if placement_digest(&self.doc, f, Some(st)) != 0 {
+        if placement_digest(&self.doc, f, Some(st), &FeatureComponents::new(&self.doc)) != 0 {
             return true;
         }
         // Kinds that can read placements during evaluation even when `placement_digest` returns 0.
@@ -9595,17 +9701,18 @@ impl Model {
     /// Follow a rename of feature `id` to `doc`'s name for it without evaluating anything: a
     /// feature's name labels it (its result, its sketch, its construction geometry) but builds
     /// nothing. False, leaving the model as it was, when the model isn't the design's, the
-    /// feature failed, or a later failed feature's error quotes its old name: evaluate then.
+    /// feature failed, or any failed feature's error quotes its old name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
             return false;
         }
         let Some(name) = doc.feature(id).map(|f| f.name.clone()) else { return false };
         let Some(at) = self.results.iter().position(|r| r.id == id) else { return false };
-        // An error may quote the old name: the feature's own, or a later one's that refers to it
-        // by id (a pattern of it: "{name} cannot be patterned or mirrored yet").
+        // An error may quote the old name: the feature's own, a later one's that refers to it by
+        // id (a pattern of it: "{name} cannot be patterned or mirrored yet"), or an earlier one's
+        // reordered ahead of the sketch it needs.
         let old = self.results.get(at).map(|r| r.name.clone()).unwrap_or_default();
-        if self.results.iter().skip(at).any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
+        if self.results.iter().any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
             return false;
         }
         if let Some(r) = self.results.get_mut(at) {
@@ -9675,12 +9782,13 @@ impl Model {
         }
         // The results must be `previous`'s: each keeps the fingerprint evaluating `previous` gives
         // it ([`Model::refingerprint_from`]'s chain, over the states the results keep).
+        let components = FeatureComponents::new(previous);
         let constructions = construction_indices(previous);
         let marker = previous.marker.unwrap_or(usize::MAX);
         let (empty, mut prev) = (ModelState::default(), 0);
         let mut st = &empty;
         for (i, (r, f)) in self.results.iter().zip(&previous.features).enumerate() {
-            prev = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions);
+            prev = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions, &components);
             if r.fingerprint != prev {
                 return false;
             }
@@ -9829,6 +9937,7 @@ impl Model {
         let last = start.checked_sub(1).and_then(|i| self.results.get(i));
         let mut prev = last.map_or(0, |r| r.fingerprint);
         // Each feature's fingerprint reads the model it starts from, as evaluating does.
+        let components = FeatureComponents::new(doc);
         let mut before = last.map_or_else(|| Arc::new(ModelState::default()), |r| r.state.clone());
         for (i, (r, f)) in self.results.iter_mut().zip(&doc.features).enumerate().skip(start) {
             if let Some(s) = stepper.as_mut() {
@@ -9837,7 +9946,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions);
+            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
             r.refingerprint(prev, &mut self.import_layouts);
             let prev_state = before;
             before = r.state.clone();
@@ -9986,7 +10095,7 @@ mod largest_fit_tests {
 
     /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
     /// of refusing it as too large is refused naming the scale of its sizes that builds. The
-    /// chamfer is 6 mm along the plate and 12 mm along the boss at the boss's base edge of a plate
+    /// chamfer is 5 mm along the plate and 16 mm along the boss at the boss's base edge of a plate
     /// with a 16 mm round and a boss (the kernel's `boss_on_rounded_plate`): its contact on the
     /// boss reaches past the rails, and carrying the plate's face on does not change that.
     #[test]
@@ -9998,10 +10107,10 @@ mod largest_fit_tests {
         let cut = kernel::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
         let body = kernel::boolean(&body, &cut, kernel::BoolOp::Cut).unwrap().unwrap();
         let edge = Vec3::new(26.796894836538296, -10.5, -12.0);
-        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 6.0, kernel::ChamferSide::Distance(12.0), false).unwrap_err();
+        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 5.0, kernel::ChamferSide::Distance(16.0), false).unwrap_err();
         assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
-        let twelve = Some(crate::Expr::new("12 mm"));
-        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 6.0, &twelve, &None, false).unwrap_err().to_string();
+        let sixteen = Some(crate::Expr::new("16 mm"));
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
         let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
@@ -14361,6 +14470,17 @@ pub(crate) fn hole_point_role(id: &str) -> String {
     }
 }
 
+/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076).
+pub(crate) fn require_sketch<'a>(doc: &Document, st: &'a ModelState, id: u64, what: &str) -> Result<&'a SolvedSketch> {
+    st.sketch(id).ok_or_else(|| {
+        let target = match doc.feature(id) {
+            Some(f) => format!("`{}`", f.name),
+            None => id.to_string(),
+        };
+        DocError::Unknown(format!("{what} {target} (it must come earlier in the timeline)"))
+    })
+}
+
 /// Where a hole feature drills (each on the surface) and in which direction: at its sketch
 /// points perpendicular to the sketch (into the material), else at its position. A point gone
 /// from the sketch drops only its own hole ([`hole_points_gone`]); with none left it fails.
@@ -14378,8 +14498,7 @@ pub(crate) fn hole_spots<'a>(
     }
     let (mut spots, dir) = match points {
         Some(sp) if !sp.single => {
-            let ss =
-                st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
+            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_001);
             if v.is_empty() && !sp.ids.is_empty() {
                 return Err(DocError::Unknown(format!("sketch point(s) {} (none of the hole's points is left in its sketch)", backticked(&sp.ids))));
@@ -14390,7 +14509,7 @@ pub(crate) fn hole_spots<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points)?;
             if *from_position {
                 // The start is the position, in the air by intent; only one inside the material
                 // (a sealed void nobody can see) is said, as for a free start in a component.
@@ -14505,6 +14624,7 @@ pub(crate) fn hole_axis_shift(given: Vec3, at: Vec3, dir: Vec3) -> f64 {
 /// (the hole's spots moved onto its surface, along `dir`); none for a hole measured from its entry
 /// face, whose depths are used as given.
 pub(crate) fn hole_measure_shifts(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
@@ -14514,7 +14634,7 @@ pub(crate) fn hole_measure_shifts(
     if !matches!(&f.kind, FeatureKind::Hole { measure_from: crate::HoleMeasure::Position, .. }) {
         return Ok(Vec::new());
     }
-    let (given, _) = hole_spots_raw(vals, st, f, None)?;
+    let (given, _) = hole_spots_raw(doc, vals, st, f, None)?;
     Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
 }
 
@@ -14548,6 +14668,7 @@ pub(crate) fn hole_kind_shifted(vals: &BTreeMap<String, Value>, hole: &HoleKind,
 /// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
 /// reference edges are found in `placed_in`, the model the hole was placed in, when given.
 fn hole_spots_raw<'a>(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &'a Feature,
@@ -14558,7 +14679,7 @@ fn hole_spots_raw<'a>(
     };
     match points {
         Some(sp) if !sp.single => {
-            let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", sp.sketch)))?;
+            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_000);
             let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
             let dir = if sp.flip { -dir } else { dir };
@@ -14566,7 +14687,7 @@ fn hole_spots_raw<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points)?;
             if *from_position {
                 return Ok((vec![HoleSpot { at: p, point: None }], dir));
             }
@@ -14593,6 +14714,7 @@ fn hole_spots_raw<'a>(
 /// Where a hole placed by position is drilled: at its sketch point where the sketch has it now,
 /// for a Single hole snapped to one (#2110), else as [`hole_position`].
 fn single_hole_position(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     position: &crate::FacePick,
@@ -14600,7 +14722,7 @@ fn single_hole_position(
     points: &Option<crate::SketchPoints>,
 ) -> Result<Vec3> {
     let Some(sp) = points else { return hole_position(vals, position, at) };
-    let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
+    let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
     let id = sp.ids.first().ok_or_else(|| DocError::Invalid("a Single hole needs its sketch point".into()))?;
     let p = ss.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
     Ok(ss.plane.to_world(p.pos))
@@ -14792,7 +14914,7 @@ fn hole_feature_tools(
     let bodies = if *from_position { hole_targets(st, f) } else { Vec::new() };
     let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     // A hole measured from its position counts its depths from the entry face all the same (#21556).
-    let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
+    let shifts = hole_measure_shifts(doc, vals, st, f, &spots, dir)?;
     // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
     let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
     let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
@@ -15442,6 +15564,12 @@ fn hole_tools_reaching(
                     .into_iter()
                     .map(|tool| (crate::lineage::part_tool(tool, "csink"), None)),
             );
+            // The cone's seam is where its profile was revolved from (`rp`'s x axis). The bore's
+            // circle starts there too, so where the cone meets the bore is one circle edge with
+            // one vertex, not two at different angles (#14424). `disc` adds its step first.
+            let cone_seam = solidcraft_kernel::affine::signed_unit_angle(plane.normal().into(), plane.x.into(), rp.x.into())
+                .map_err(|_| DocError::Invalid("hole axis".into()))?;
+            seam.set(cone_seam - 0.613);
             tools.extend(bore(tip_angle.as_ref())?);
         }
     }
@@ -16250,11 +16378,7 @@ fn feature_tools_with_constructor(
     match &f.kind {
         FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let regions = match thin {
                 Some(thin) => thin_regions(vals, &ss, thin)?,
                 None if SLIVERS.with(|s| s.wanted.get()) => {
@@ -17191,11 +17315,7 @@ fn feature_tools_with_constructor(
             Ok(tools)
         }
         FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, join_profile_arcs, to, .. } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
             let (o, d) = revolve_axis(
                 Some(doc),
@@ -17209,8 +17329,7 @@ fn feature_tools_with_constructor(
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);
                     }
-                    let solved =
-                        st.sketch(owner).ok_or_else(|| DocError::Unknown(format!("sketch {owner} (it must come earlier in the timeline)")))?;
+                    let solved = require_sketch(doc, st, owner, "sketch")?;
                     sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
                 },
             )?;
@@ -17368,13 +17487,13 @@ fn feature_tools_with_constructor(
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
             let (prof, pt) = if a.point.is_some() { (b, a) } else { (a, b) };
-            let ss = st.sketch(prof.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", prof.sketch)))?;
+            let ss = require_sketch(doc, st, prof.sketch.0, "sketch")?;
             let ss_framed = sketch_in_feature_frame(doc, ss, f.component)?;
             let ss = &ss_framed;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &prof.profiles)?);
             let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
             refuse_loft_holes(r)?;
-            let ps = st.sketch(pt.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", pt.sketch)))?;
+            let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
             let ps_framed = sketch_in_feature_frame(doc, ps, f.component)?;
             let ps = &ps_framed;
             let id = pt.point.as_deref().unwrap_or_default();
@@ -17473,8 +17592,7 @@ fn feature_tools_with_constructor(
                 Some(AxisRef::SketchLine { curve, sketch: owner }) => {
                     let owner =
                         owner.or(sketch.map(|id| id.0)).ok_or_else(|| DocError::Invalid("a sketch-line axis needs its owning sketch".into()))?;
-                    let solved =
-                        st.sketch(owner).ok_or_else(|| DocError::Unknown(format!("sketch {owner} (it must come earlier in the timeline)")))?;
+                    let solved = require_sketch(doc, st, owner, "sketch")?;
                     sketch_line_world(&constructor_profile_in_frame(doc, solved, f)?, curve)?
                 }
                 Some(AxisRef::World { axis }) => {
@@ -17523,7 +17641,7 @@ fn feature_tools_with_constructor(
                 return Err(DocError::Invalid("a coil's `profiles` need a `sketch`".into()));
             }
             if let Some(sk) = sketch {
-                let stored = st.sketch(sk.0).ok_or_else(|| DocError::Unknown(format!("sketch {sk} (it must come earlier in the timeline)")))?;
+                let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
                 let regions = select_profiles(&ss, profiles)?;
                 if regions.iter().any(|r| !r.holes.is_empty()) {
@@ -17607,9 +17725,7 @@ fn feature_tools_with_constructor(
             let mapped = sections
                 .iter()
                 .map(|sec| {
-                    let ss = st
-                        .sketch(sec.sketch.0)
-                        .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
+                    let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
                     sketch_in_feature_frame(doc, ss, f.component)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -17675,7 +17791,7 @@ fn feature_tools_with_constructor(
             Ok(vec![roles.tool(body)])
         }
         FeatureKind::Sweep { sketch, profiles, path_sketch, path, path_body, path_edges, orientation, twist, scale, rails, rail_fit, .. } => {
-            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?;
+            let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
@@ -17732,9 +17848,7 @@ fn feature_tools_with_constructor(
             let segs = match path_body {
                 Some(body) => edge_path_segments(st, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
                 None => {
-                    let ps = st
-                        .sketch(path_sketch.0)
-                        .ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+                    let ps = require_sketch(doc, st, path_sketch.0, "sketch")?;
                     let mapped = path_in_frame(doc, ps, f.component)?;
                     let ps = mapped.as_ref();
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
@@ -17853,8 +17967,7 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
             let mut mapped: Vec<(crate::SketchId, std::rc::Rc<SolvedSketch>)> = Vec::new();
             for sketch in rail.sketches() {
-                let rs =
-                    st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch} (it must come earlier in the timeline)")))?;
+                let rs = require_sketch(doc, st, sketch.0, "rail sketch")?;
                 mapped.push((sketch, std::rc::Rc::new(path_in_frame(doc, rs, consumer)?.into_owned())));
             }
             let mut curves: Vec<PathCurve> = Vec::with_capacity(rail.curves.len());
@@ -17877,9 +17990,7 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
     }
-    let cs = st
-        .sketch(line.sketch.0)
-        .ok_or_else(|| DocError::Unknown(format!("centerline sketch {} (it must come earlier in the timeline)", line.sketch)))?;
+    let cs = require_sketch(doc, st, line.sketch.0, "centerline sketch")?;
     let mapped = path_in_frame(doc, cs, consumer)?;
     // A centerline is one sketch's chain: its entries are curves of that sketch.
     let ids = line
@@ -18073,7 +18184,7 @@ fn path_curves(
     for entry in path {
         let (sid, _) = entry.split(path_sketch);
         if !mapped.iter().any(|(s, _)| *s == sid.0) {
-            let sk = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid} (it must come earlier in the timeline)")))?;
+            let sk = require_sketch(doc, st, sid.0, "sketch")?;
             let owner = doc.feature(sid.0).map(|f| f.component).unwrap_or(0);
             let sketch = std::rc::Rc::new(path_with_frame(sk, &frames.relative(doc, owner)?, &inverse)?.into_owned());
             mapped.push((sid.0, sketch));
@@ -19634,7 +19745,7 @@ pub fn pattern_marker_info(
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
-            let (spots, dir) = hole_spots_raw(&vals, st, src, None)?;
+            let (spots, dir) = hole_spots_raw(doc, &vals, st, src, None)?;
             let side = pattern_hole_side(st, src);
             for copy in &copies {
                 let d = pattern_hole_direction(st, src, &copy.transform, &spots, dir, side)?;
@@ -19720,7 +19831,7 @@ fn pattern_seed_center(
                 continue;
             }
             if matches!(src.kind, FeatureKind::Hole { .. }) {
-                let (spots, _) = hole_spots_raw(vals, st, src, None)?;
+                let (spots, _) = hole_spots_raw(doc, vals, st, src, None)?;
                 for spot in spots {
                     bounds.add(spot.at);
                 }
@@ -20316,7 +20427,10 @@ fn source_pattern_transforms(
                 spacing_list: spacing_list1,
                 copy_at_end: *copy_at_end1,
             };
-            let d1 = dir1.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?;
+            let unit_dir = |d: &crate::Dir, which: &str| {
+                d.normalized().ok_or_else(|| DocError::Invalid(format!("the {which} pattern direction must be non-zero and finite")))
+            };
+            let d1 = unit_dir(dir1, "first")?;
             let reference_data = if reference1.is_some() || reference2.is_some() {
                 if bodies.is_empty() && !features.is_empty() && features.iter().all(|id| doc.feature(id.0).is_some_and(|f| f.suppressed)) {
                     return Ok(Vec::new());
@@ -20349,13 +20463,11 @@ fn source_pattern_transforms(
             };
             let (row2, d2) = match (dir2, reference2, count2) {
                 (Some(d), Some(end), Some(c)) => {
-                    let d = d.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?;
+                    let d = unit_dir(d, "second")?;
                     (reference_row(end, d, count(c)?)?, d)
                 }
                 (_, Some(_), _) => return Err(DocError::Invalid("the second reference needs a direction and quantity".into())),
-                (Some(d), None, _) if complete => {
-                    (pattern_row(vals, values2, *alignment2)?, d.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?)
-                }
+                (Some(d), None, _) if complete => (pattern_row(vals, values2, *alignment2)?, unit_dir(d, "second")?),
                 _ => (PatternRow { count: 1, step: 0.0, end: None, gaps: Vec::new() }, Vec3::Y),
             };
             if row1.count.saturating_mul(row2.count) > MAX_INSTANCES {
@@ -20407,7 +20519,7 @@ fn source_pattern_transforms(
                     (segs, normal.unwrap_or(Vec3::Z))
                 }
                 None => {
-                    let ps = st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("path sketch {path_sketch}")))?;
+                    let ps = require_sketch(doc, st, path_sketch.0, "path sketch")?;
                     let mapped = path_in_frame(doc, ps, component)?;
                     let ps = mapped.as_ref();
                     (kernel::PathSeg::flattened(&path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?), ps.plane.normal())
@@ -22409,7 +22521,7 @@ fn replay_planned(
                 }
                 None => None,
             };
-            let (spots, dir) = hole_spots_raw(vals, &from, src, placed_in.as_deref())?;
+            let (spots, dir) = hole_spots_raw(doc, vals, &from, src, placed_in.as_deref())?;
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
@@ -25728,7 +25840,7 @@ fn eval_feature_kind(
             // How deep each hole goes (through all: as far as the wall goes), read before the cut:
             // the pieces of a wall the thread runs along lie within it.
             let reaches: Vec<f64> = if thread.is_some() {
-                let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
+                let shifts = hole_measure_shifts(doc, vals, st, f, &spots, dir)?;
                 spots
                     .iter()
                     .enumerate()
@@ -26115,7 +26227,7 @@ fn eval_feature_kind(
                     kernel::SplitTool::Face { body: &tb.body, face }
                 }
                 (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
-                    let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
+                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
                     // The 3D curves, and the direction (given in this feature's frame), in the
                     // frame the target body is stored in (its component's placement and its own
                     // offset), each curve as its exact segments.
@@ -26128,7 +26240,7 @@ fn eval_feature_kind(
                     kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
                 }
                 (None, Some(sid)) => {
-                    let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
+                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
                     // Each curve's exact segments (lines and arcs split by their own plane and cylinder),
                     // or with `loops` the curves joined end to end: a closed chain is not extended.
                     let curves: Vec<Vec<solidcore_record::Seg2>> = if *loops {
@@ -26188,13 +26300,13 @@ fn eval_feature_kind(
                     }
                     match ids.as_slice() {
                         [] => return Err(DocError::Invalid("a sketch tool needs its line or its curves".into())),
-                        [one] if *extend && !mb.is_surface() && sketch_curve_is_line(st, sketch.0, one)? => {
-                            split_by_plane_traced(&input, &sketch_line_plane(st, sketch.0, one)?)?
+                        [one] if *extend && !mb.is_surface() && sketch_curve_is_line(doc, st, sketch.0, one)? => {
+                            split_by_plane_traced(&input, &sketch_line_plane_in(doc, st, sketch.0, one)?)?
                         }
                         _ => {
                             // In the sketch's own frame, as a straight line's plane is read, so a
                             // line cuts at the same place whatever `extend` says.
-                            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+                            let ss = require_sketch(doc, st, sketch.0, "sketch")?;
                             let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend)?;
                             // A surface body, even split by one straight line, is cut into its
                             // regions, each a surface body, as by a whole surface body tool
@@ -29944,8 +30056,8 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
 
 /// Whether curve `id` of sketch `sketch` is one straight line, which splits as a plane
 /// ([`sketch_line_plane`]).
-fn sketch_curve_is_line(st: &ModelState, sketch: u64, id: &str) -> Result<bool> {
-    let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+fn sketch_curve_is_line(doc: &Document, st: &ModelState, sketch: u64, id: &str) -> Result<bool> {
+    let ss = require_sketch(doc, st, sketch, "sketch")?;
     let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
     Ok(matches!(ss.sketch.segs(ci).as_slice(), [solidcore_record::Seg2::Line { .. }]))
 }
@@ -30024,6 +30136,11 @@ pub fn sketch_line_plane(st: &ModelState, sketch: u64, line: &str) -> Result<Pla
     let (wa, wb) = (ss.plane.to_world(a), ss.plane.to_world(b));
     let x = (wb - wa).normalized().ok_or_else(|| DocError::Invalid(format!("`{line}` has no length")))?;
     Ok(Plane { origin: wa, x, y: ss.plane.normal() })
+}
+
+fn sketch_line_plane_in(doc: &Document, st: &ModelState, sketch: u64, line: &str) -> Result<Plane> {
+    let _ = require_sketch(doc, st, sketch, "sketch")?;
+    sketch_line_plane(st, sketch, line)
 }
 
 #[cfg(test)]
