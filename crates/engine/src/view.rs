@@ -285,7 +285,14 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 /// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
 /// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, true, |body| body.mesh_bounds())
+    bounds_by(s, true, |body| body.mesh_bounds(), true)
+}
+
+/// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
+/// this and scales its controls by it, and Render draws no routes, so a route reaching past
+/// the bodies must not move the lights' aim.
+pub fn product_bounds(s: &Session) -> Result<Aabb3> {
+    bounds_by(s, true, |body| body.mesh_bounds(), false)
 }
 
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
@@ -301,10 +308,10 @@ pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::
 /// ([`solidcraft_kernel::Body::outline_bounds`]), which a face curving out past all of its edges
 /// can exceed. Frames a design whose bodies are still being meshed.
 pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()))
+    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
 }
 
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3) -> Result<Aabb3> {
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, routes: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
     let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
     if warm {
@@ -324,9 +331,11 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
     // broken anchor is not drawn, and stays out.
-    for (_, points) in s.shown_routes() {
-        for p in points {
-            b.add(p);
+    if routes {
+        for (_, points) in s.shown_routes() {
+            for p in points {
+                b.add(p);
+            }
         }
     }
     Ok(b)
@@ -1359,17 +1368,21 @@ fn build_scene(
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
+        let mut all_faces_opaque: Option<bool> = None;
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
         } else {
             let mut out = Vec::new();
+            let mut opaque = true;
             for (f, l) in s.doc.face_colors(body) {
+                opaque &= l.opacity >= 0.999;
                 // A face with a look of its own takes that look's finish; a see-through one is
                 // drawn as glass, without one.
                 let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
                 let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
                 out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
             }
+            all_faces_opaque = Some(opaque);
             out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
@@ -1407,7 +1420,7 @@ fn build_scene(
             && thread_budget.available()
             && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
-            && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
+            && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
             for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
@@ -2074,6 +2087,20 @@ mod tests {
         s.execute("selection.delete", &json!({"occurrences": [guide]})).unwrap();
         let broken = bounds(&s).unwrap();
         assert_eq!(broken.max.x, 1010.0, "the broken-anchor route is not drawn, so it does not stretch the frame: {broken:?}");
+    }
+
+    /// Render lights aim at the product and scale their controls by it, and Render draws no
+    /// routes: the product's own bounds stay clear of the route lines Home and Fit frame.
+    #[test]
+    fn product_bounds_leave_the_route_lines_out() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        let framed = bounds(&s).unwrap();
+        let product = product_bounds(&s).unwrap();
+        assert_eq!(framed.max.x, 1010.0, "Home and Fit frame the route: {framed:?}");
+        assert_eq!(product.max.x, 40.0, "Render aims at the product alone: {product:?}");
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

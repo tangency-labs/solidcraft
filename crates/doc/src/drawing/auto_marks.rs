@@ -200,6 +200,12 @@ pub const MAX_GROUP_EDGES: usize = 2048;
 const MAX_GROUP_SPANS: usize = 100_000;
 const MAX_EDGE_FACES: usize = 64;
 const RIM_GAP_RADIANS: f64 = 1e-6;
+const SMALL_GROUP_THRESHOLD: usize = 16;
+const KD_LEAF_SIZE: usize = 16;
+/// Slight multiplier above 1.0 on axis-aligned search box half-widths so floating-point
+/// rounding in `Vec2::dist` or coordinate subtraction never misses a candidate pair. Every
+/// candidate pair is still verified with the exact grouping predicate.
+const BOX_TOL_SCALE: f64 = 1.0 + 1e-6;
 
 /// A candidate automatic mark, derived for this evaluation. The source edges are persistent
 /// associations, but this grouping is never written to the drawing file.
@@ -221,22 +227,33 @@ struct Rim {
     exact: bool,
 }
 
-fn root(parents: &[usize], mut i: usize) -> usize {
-    while let Some(&next) = parents.get(i) {
-        if next == i {
+fn root(parents: &mut [usize], mut i: usize) -> usize {
+    let mut r = i;
+    while let Some(&next) = parents.get(r) {
+        if next == r {
             break;
+        }
+        r = next;
+    }
+    while let Some(&next) = parents.get(i) {
+        if next == r {
+            break;
+        }
+        if let Some(slot) = parents.get_mut(i) {
+            *slot = r;
         }
         i = next;
     }
-    i
+    r
 }
 
 fn join(parents: &mut [usize], a: usize, b: usize) {
     let (a, b) = (root(parents, a), root(parents, b));
-    if a != b
-        && let Some(slot) = parents.get_mut(b)
-    {
-        *slot = a;
+    if a != b {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        if let Some(slot) = parents.get_mut(hi) {
+            *slot = lo;
+        }
     }
 }
 
@@ -250,6 +267,11 @@ fn close_length(a: f64, b: f64) -> bool {
 
 fn same_center(a: Vec2, b: Vec2, radius: f64) -> bool {
     a.dist(b) <= 1e-7 + radius * 1e-9
+}
+
+fn same_rim_geometry(a: &CircularEdge, b: &CircularEdge) -> bool {
+    let max_radius = a.radius.max(b.radius);
+    same_center(a.center, b.center, max_radius) && close_length(a.radius, b.radius) && (a.depth - b.depth).abs() <= 1e-7 + max_radius * 1e-9
 }
 
 fn shares_face(a: &[u32], b: &[u32]) -> bool {
@@ -266,6 +288,379 @@ fn shares_face(a: &[u32], b: &[u32]) -> bool {
 
 fn source_order(a: &ModelEdge, b: &ModelEdge) -> std::cmp::Ordering {
     (&a.body, a.origin_feature, &a.path, &a.name).cmp(&(&b.body, b.origin_feature, &b.path, &b.name))
+}
+
+fn norm_zero_bits(v: f64) -> u64 {
+    if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
+}
+
+fn for_each_owner_run<T>(items: &[T], owner_of: impl Fn(&T) -> &ModelEdge, mut f: impl FnMut(std::ops::Range<usize>)) {
+    let mut start = 0;
+    while let Some(first) = items.get(start) {
+        let first_owner = owner_of(first);
+        let mut end = start + 1;
+        while let Some(next) = items.get(end) {
+            if !same_owner(first_owner, owner_of(next)) {
+                break;
+            }
+            end += 1;
+        }
+        f(start..end);
+        start = end;
+    }
+}
+
+struct KdItem<const D: usize> {
+    coords: [f64; D],
+    radius: f64,
+    idx: usize,
+}
+
+enum KdNodeKind {
+    Leaf { start: usize, end: usize },
+    Branch { left: usize, right: usize },
+}
+
+struct KdNode<const D: usize> {
+    min: [f64; D],
+    max: [f64; D],
+    kind: KdNodeKind,
+}
+
+fn build_kd_node<const D: usize>(items: &mut [KdItem<D>], start: usize, end: usize, nodes: &mut Vec<KdNode<D>>) -> usize {
+    let Some(first) = items.get(start) else {
+        let node_idx = nodes.len();
+        nodes.push(KdNode { min: [0.0; D], max: [0.0; D], kind: KdNodeKind::Leaf { start, end } });
+        return node_idx;
+    };
+    let mut min = first.coords;
+    let mut max = first.coords;
+    if let Some(slice) = items.get(start + 1..end) {
+        for item in slice {
+            for ((lo, hi), &coord) in min.iter_mut().zip(max.iter_mut()).zip(&item.coords) {
+                *lo = lo.min(coord);
+                *hi = hi.max(coord);
+            }
+        }
+    }
+    if end - start <= KD_LEAF_SIZE {
+        let node_idx = nodes.len();
+        nodes.push(KdNode { min, max, kind: KdNodeKind::Leaf { start, end } });
+        return node_idx;
+    }
+    let mut axis = 0;
+    let mut best_span = 0.0_f64;
+    for (d, (&lo, &hi)) in min.iter().zip(&max).enumerate() {
+        let span = hi - lo;
+        if span > best_span {
+            best_span = span;
+            axis = d;
+        }
+    }
+    if best_span == 0.0 {
+        let node_idx = nodes.len();
+        nodes.push(KdNode { min, max, kind: KdNodeKind::Leaf { start, end } });
+        return node_idx;
+    }
+    let mid = start.midpoint(end);
+    if let Some(slice) = items.get_mut(start..end) {
+        slice.select_nth_unstable_by(mid - start, |a, b| {
+            a.coords.get(axis).zip(b.coords.get(axis)).map_or(std::cmp::Ordering::Equal, |(x, y)| x.total_cmp(y))
+        });
+    }
+    let left = build_kd_node(items, start, mid, nodes);
+    let right = build_kd_node(items, mid, end, nodes);
+    let node_idx = nodes.len();
+    nodes.push(KdNode { min, max, kind: KdNodeKind::Branch { left, right } });
+    node_idx
+}
+
+fn query_kd<const D: usize>(
+    nodes: &[KdNode<D>],
+    root_idx: usize,
+    items: &[KdItem<D>],
+    q_min: &[f64; D],
+    q_max: &[f64; D],
+    stack: &mut Vec<usize>,
+    mut visit: impl FnMut(&KdItem<D>),
+) {
+    stack.clear();
+    stack.push(root_idx);
+    while let Some(node_idx) = stack.pop() {
+        let Some(node) = nodes.get(node_idx) else { continue };
+        let overlaps =
+            node.min.iter().zip(&node.max).zip(q_min.iter().zip(q_max)).all(|((&n_lo, &n_hi), (&q_lo, &q_hi))| n_hi >= q_lo && n_lo <= q_hi);
+        if !overlaps {
+            continue;
+        }
+        match node.kind {
+            KdNodeKind::Leaf { start, end } => {
+                if let Some(slice) = items.get(start..end) {
+                    for item in slice {
+                        visit(item);
+                    }
+                }
+            }
+            KdNodeKind::Branch { left, right } => {
+                stack.push(left);
+                stack.push(right);
+            }
+        }
+    }
+}
+
+fn join_kd_items<const D: usize>(
+    items: &mut [KdItem<D>],
+    parents: &mut [usize],
+    nodes: &mut Vec<KdNode<D>>,
+    stack: &mut Vec<usize>,
+    mut matches: impl FnMut(usize, usize) -> bool,
+) {
+    if items.len() <= 1 {
+        return;
+    }
+    if items.len() <= SMALL_GROUP_THRESHOLD {
+        for (i, a) in items.iter().enumerate() {
+            for b in items.iter().skip(i + 1) {
+                if root(parents, a.idx) != root(parents, b.idx) && matches(a.idx, b.idx) {
+                    join(parents, a.idx, b.idx);
+                }
+            }
+        }
+        return;
+    }
+    nodes.clear();
+    let root_idx = build_kd_node(items, 0, items.len(), nodes);
+    let items: &[KdItem<D>] = items;
+    for p in items {
+        let half = (1e-7 + p.radius * 1e-9) * BOX_TOL_SCALE;
+        let q_min = p.coords.map(|c| c - half);
+        let q_max = p.coords.map(|c| c + half);
+        query_kd(nodes, root_idx, items, &q_min, &q_max, stack, |q| {
+            if q.radius > p.radius || (q.radius == p.radius && q.idx >= p.idx) {
+                return;
+            }
+            if root(parents, p.idx) != root(parents, q.idx) && matches(p.idx, q.idx) {
+                join(parents, p.idx, q.idx);
+            }
+        });
+    }
+}
+
+fn join_rim_edges(ordered: &[CircularEdge], parents: &mut [usize]) {
+    let mut face_pairs: Vec<(u32, usize)> = Vec::new();
+    let mut exact_keys: Vec<([u64; 4], usize)> = Vec::new();
+    let mut kd_items: Vec<KdItem<4>> = Vec::new();
+    let mut kd_nodes: Vec<KdNode<4>> = Vec::new();
+    let mut kd_stack: Vec<usize> = Vec::new();
+
+    for_each_owner_run(
+        ordered,
+        |e| &e.edge,
+        |run| {
+            if run.len() <= 1 {
+                return;
+            }
+            if run.len() <= SMALL_GROUP_THRESHOLD {
+                for i in run.clone() {
+                    let Some(a) = ordered.get(i) else { continue };
+                    for j in (i + 1)..run.end {
+                        let Some(b) = ordered.get(j) else { continue };
+                        if root(parents, i) != root(parents, j) && same_rim_geometry(a, b) && shares_face(&a.faces, &b.faces) {
+                            join(parents, i, j);
+                        }
+                    }
+                }
+                return;
+            }
+            face_pairs.clear();
+            for i in run {
+                let Some(edge) = ordered.get(i) else { continue };
+                for &face in &edge.faces {
+                    face_pairs.push((face, i));
+                }
+            }
+            face_pairs.sort_unstable();
+            let mut start = 0;
+            while let Some(&(face, _)) = face_pairs.get(start) {
+                let mut end = start + 1;
+                while let Some(&(next_face, _)) = face_pairs.get(end) {
+                    if next_face != face {
+                        break;
+                    }
+                    end += 1;
+                }
+                let bucket_len = end - start;
+                if bucket_len > 1 {
+                    if bucket_len <= SMALL_GROUP_THRESHOLD {
+                        if let Some(bucket) = face_pairs.get(start..end) {
+                            for (pos, &(_, i)) in bucket.iter().enumerate() {
+                                let Some(a) = ordered.get(i) else { continue };
+                                for &(_, j) in bucket.iter().skip(pos + 1) {
+                                    let Some(b) = ordered.get(j) else { continue };
+                                    if root(parents, i) != root(parents, j) && same_rim_geometry(a, b) {
+                                        join(parents, i, j);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        exact_keys.clear();
+                        if let Some(bucket) = face_pairs.get(start..end) {
+                            for &(_, idx) in bucket {
+                                let Some(e) = ordered.get(idx) else { continue };
+                                let key = [norm_zero_bits(e.center.x), norm_zero_bits(e.center.y), norm_zero_bits(e.radius), norm_zero_bits(e.depth)];
+                                exact_keys.push((key, idx));
+                            }
+                        }
+                        exact_keys.sort_unstable();
+                        kd_items.clear();
+                        let mut k_start = 0;
+                        while let Some(&(key, rep_idx)) = exact_keys.get(k_start) {
+                            let mut k_end = k_start + 1;
+                            while let Some(&(next_key, other_idx)) = exact_keys.get(k_end) {
+                                if next_key != key {
+                                    break;
+                                }
+                                join(parents, rep_idx, other_idx);
+                                k_end += 1;
+                            }
+                            if let Some(e) = ordered.get(rep_idx) {
+                                kd_items.push(KdItem { coords: [e.center.x, e.center.y, e.radius, e.depth], radius: e.radius, idx: rep_idx });
+                            }
+                            k_start = k_end;
+                        }
+                        join_kd_items(&mut kd_items, parents, &mut kd_nodes, &mut kd_stack, |i, j| {
+                            ordered.get(i).zip(ordered.get(j)).is_some_and(|(a, b)| same_rim_geometry(a, b))
+                        });
+                    }
+                }
+                start = end;
+            }
+        },
+    );
+}
+
+fn join_coaxial_rims(rims: &[Rim], parents: &mut [usize]) {
+    let mut face_pairs: Vec<(u32, usize)> = Vec::new();
+    let mut exact_keys: Vec<([u64; 2], usize)> = Vec::new();
+    let mut kd_items: Vec<KdItem<2>> = Vec::new();
+    let mut kd_nodes: Vec<KdNode<2>> = Vec::new();
+    let mut kd_stack: Vec<usize> = Vec::new();
+
+    for_each_owner_run(
+        rims,
+        |r| &r.owner,
+        |run| {
+            if run.len() <= 1 {
+                return;
+            }
+            if run.len() <= SMALL_GROUP_THRESHOLD {
+                for i in run.clone() {
+                    let Some(a) = rims.get(i) else { continue };
+                    for j in (i + 1)..run.end {
+                        let Some(b) = rims.get(j) else { continue };
+                        if root(parents, i) != root(parents, j)
+                            && same_center(a.center, b.center, a.radius.max(b.radius))
+                            && shares_face(&a.faces, &b.faces)
+                        {
+                            join(parents, i, j);
+                        }
+                    }
+                }
+                return;
+            }
+            face_pairs.clear();
+            for i in run {
+                let Some(rim) = rims.get(i) else { continue };
+                for &face in &rim.faces {
+                    face_pairs.push((face, i));
+                }
+            }
+            face_pairs.sort_unstable();
+            let mut start = 0;
+            while let Some(&(face, _)) = face_pairs.get(start) {
+                let mut end = start + 1;
+                while let Some(&(next_face, _)) = face_pairs.get(end) {
+                    if next_face != face {
+                        break;
+                    }
+                    end += 1;
+                }
+                let bucket_len = end - start;
+                if bucket_len > 1 {
+                    if bucket_len <= SMALL_GROUP_THRESHOLD {
+                        if let Some(bucket) = face_pairs.get(start..end) {
+                            for (pos, &(_, i)) in bucket.iter().enumerate() {
+                                let Some(a) = rims.get(i) else { continue };
+                                for &(_, j) in bucket.iter().skip(pos + 1) {
+                                    let Some(b) = rims.get(j) else { continue };
+                                    if root(parents, i) != root(parents, j) && same_center(a.center, b.center, a.radius.max(b.radius)) {
+                                        join(parents, i, j);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        exact_keys.clear();
+                        if let Some(bucket) = face_pairs.get(start..end) {
+                            for &(_, idx) in bucket {
+                                let Some(r) = rims.get(idx) else { continue };
+                                let key = [norm_zero_bits(r.center.x), norm_zero_bits(r.center.y)];
+                                exact_keys.push((key, idx));
+                            }
+                        }
+                        exact_keys.sort_unstable();
+                        kd_items.clear();
+                        let mut k_start = 0;
+                        while let Some(&(key, first_idx)) = exact_keys.get(k_start) {
+                            let mut best_idx = first_idx;
+                            let mut best_radius = rims.get(first_idx).map_or(0.0, |r| r.radius);
+                            let mut k_end = k_start + 1;
+                            while let Some(&(next_key, other_idx)) = exact_keys.get(k_end) {
+                                if next_key != key {
+                                    break;
+                                }
+                                join(parents, first_idx, other_idx);
+                                if let Some(r) = rims.get(other_idx)
+                                    && r.radius > best_radius
+                                {
+                                    best_radius = r.radius;
+                                    best_idx = other_idx;
+                                }
+                                k_end += 1;
+                            }
+                            if let Some(r) = rims.get(best_idx) {
+                                kd_items.push(KdItem { coords: [r.center.x, r.center.y], radius: r.radius, idx: best_idx });
+                            }
+                            k_start = k_end;
+                        }
+                        join_kd_items(&mut kd_items, parents, &mut kd_nodes, &mut kd_stack, |i, j| {
+                            rims.get(i).zip(rims.get(j)).is_some_and(|(a, b)| same_center(a.center, b.center, a.radius.max(b.radius)))
+                        });
+                    }
+                }
+                start = end;
+            }
+        },
+    );
+}
+
+fn group_by_root<'a, T>(items: &'a [T], parents: &mut [usize]) -> Vec<Vec<&'a T>> {
+    let mut root_to_slot = vec![usize::MAX; items.len()];
+    let mut components: Vec<Vec<&'a T>> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let r = root(parents, i);
+        if let Some(slot_ref) = root_to_slot.get_mut(r) {
+            if *slot_ref == usize::MAX {
+                *slot_ref = components.len();
+                components.push(vec![item]);
+            } else if let Some(group) = components.get_mut(*slot_ref) {
+                group.push(item);
+            }
+        }
+    }
+    components
 }
 
 /// Group face-on arcs conservatively. Split edges first form a complete rim only when they share
@@ -304,24 +699,10 @@ pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
     }
     ordered.sort_by(|a, b| source_order(&a.edge, &b.edge).then(a.index.cmp(&b.index)));
     let mut parents: Vec<usize> = (0..ordered.len()).collect();
-    for (i, a) in ordered.iter().enumerate() {
-        for (j, b) in ordered.iter().enumerate().skip(i + 1) {
-            if same_owner(&a.edge, &b.edge)
-                && same_center(a.center, b.center, a.radius.max(b.radius))
-                && close_length(a.radius, b.radius)
-                && (a.depth - b.depth).abs() <= 1e-7 + a.radius.max(b.radius) * 1e-9
-                && shares_face(&a.faces, &b.faces)
-            {
-                join(&mut parents, i, j);
-            }
-        }
-    }
-    let mut components = std::collections::BTreeMap::<usize, Vec<&CircularEdge>>::new();
-    for (i, edge) in ordered.iter().enumerate() {
-        components.entry(root(&parents, i)).or_default().push(edge);
-    }
+    join_rim_edges(&ordered, &mut parents);
+    let components = group_by_root(&ordered, &mut parents);
     let mut rims = Vec::new();
-    for members in components.into_values() {
+    for members in components {
         let Some(first) = members.first() else { continue };
         let spans: Vec<_> = members.iter().flat_map(|edge| edge.spans.iter().copied()).collect();
         if spans.len() > MAX_RIM_ARCS {
@@ -351,19 +732,10 @@ pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
         });
     }
     let mut parents: Vec<usize> = (0..rims.len()).collect();
-    for (i, a) in rims.iter().enumerate() {
-        for (j, b) in rims.iter().enumerate().skip(i + 1) {
-            if same_owner(&a.owner, &b.owner) && same_center(a.center, b.center, a.radius.max(b.radius)) && shares_face(&a.faces, &b.faces) {
-                join(&mut parents, i, j);
-            }
-        }
-    }
-    let mut components = std::collections::BTreeMap::<usize, Vec<&Rim>>::new();
-    for (i, rim) in rims.iter().enumerate() {
-        components.entry(root(&parents, i)).or_default().push(rim);
-    }
+    join_coaxial_rims(&rims, &mut parents);
+    let components = group_by_root(&rims, &mut parents);
     let mut marks = Vec::new();
-    for members in components.into_values() {
+    for members in components {
         let Some(largest) = members.iter().max_by(|a, b| a.radius.total_cmp(&b.radius).then_with(|| source_order(&a.owner, &b.owner))) else {
             continue;
         };
@@ -581,4 +953,469 @@ pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircle
 struct Spaced {
     circle: Option<([f64; 3], f64)>,
     even: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn ref_root(parents: &[usize], mut i: usize) -> usize {
+        while let Some(&next) = parents.get(i) {
+            if next == i {
+                break;
+            }
+            i = next;
+        }
+        i
+    }
+
+    fn ref_join(parents: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (ref_root(parents, a), ref_root(parents, b));
+        if a != b
+            && let Some(slot) = parents.get_mut(b)
+        {
+            *slot = a;
+        }
+    }
+
+    /// Verbatim original `O(E^2)` pairwise reference implementation of `group_candidates`.
+    fn group_candidates_quadratic_reference(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
+        if edges.len() > MAX_GROUP_EDGES {
+            return Err(DocError::Invalid(format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
+        }
+        let mut span_count = 0usize;
+        for edge in edges {
+            check_edge(&edge.edge)?;
+            span_count = span_count.saturating_add(edge.spans.len());
+            if !edge.center.is_finite()
+                || !edge.radius.is_finite()
+                || edge.radius <= 0.0
+                || !edge.depth.is_finite()
+                || edge.faces.len() > MAX_EDGE_FACES
+                || edge.spans.is_empty()
+                || edge.spans.len() > MAX_RIM_ARCS
+                || edge
+                    .spans
+                    .iter()
+                    .any(|(start, sweep)| !start.is_finite() || !sweep.is_finite() || *sweep == 0.0 || sweep.abs() > TAU + RIM_GAP_RADIANS)
+                || span_count > MAX_GROUP_SPANS
+            {
+                return Err(DocError::Invalid("invalid or excessive automatic-mark candidate geometry".into()));
+            }
+        }
+        let mut ordered = edges.to_vec();
+        for edge in &mut ordered {
+            edge.faces.sort_unstable();
+            edge.faces.dedup();
+        }
+        ordered.sort_by(|a, b| source_order(&a.edge, &b.edge).then(a.index.cmp(&b.index)));
+        let mut parents: Vec<usize> = (0..ordered.len()).collect();
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate().skip(i + 1) {
+                if same_owner(&a.edge, &b.edge)
+                    && same_center(a.center, b.center, a.radius.max(b.radius))
+                    && close_length(a.radius, b.radius)
+                    && (a.depth - b.depth).abs() <= 1e-7 + a.radius.max(b.radius) * 1e-9
+                    && shares_face(&a.faces, &b.faces)
+                {
+                    ref_join(&mut parents, i, j);
+                }
+            }
+        }
+        let mut components = std::collections::BTreeMap::<usize, Vec<&CircularEdge>>::new();
+        for (i, edge) in ordered.iter().enumerate() {
+            components.entry(ref_root(&parents, i)).or_default().push(edge);
+        }
+        let mut rims = Vec::new();
+        for members in components.into_values() {
+            let Some(first) = members.first() else { continue };
+            let spans: Vec<_> = members.iter().flat_map(|edge| edge.spans.iter().copied()).collect();
+            if spans.len() > MAX_RIM_ARCS {
+                return Err(DocError::Invalid(format!("a rim has more than {MAX_RIM_ARCS} arcs")));
+            }
+            let mut bores = members.iter().filter_map(|edge| edge.bore);
+            let one_bore = bores.next().is_some_and(|bore| bores.all(|other| other == bore));
+            if !one_bore && !full_rim(&spans, RIM_GAP_RADIANS) {
+                continue;
+            }
+            let mut sources: Vec<_> = members.iter().map(|edge| edge.edge.clone()).collect();
+            sources.sort_by(source_order);
+            sources.dedup();
+            let mut faces: Vec<_> = members.iter().flat_map(|edge| edge.faces.iter().copied()).collect();
+            faces.sort_unstable();
+            faces.dedup();
+            rims.push(Rim {
+                center: first.center,
+                radius: first.radius,
+                owner: first.edge.clone(),
+                sources,
+                faces,
+                exact: members.iter().all(|edge| edge.exact),
+            });
+        }
+        let mut parents: Vec<usize> = (0..rims.len()).collect();
+        for (i, a) in rims.iter().enumerate() {
+            for (j, b) in rims.iter().enumerate().skip(i + 1) {
+                if same_owner(&a.owner, &b.owner) && same_center(a.center, b.center, a.radius.max(b.radius)) && shares_face(&a.faces, &b.faces) {
+                    ref_join(&mut parents, i, j);
+                }
+            }
+        }
+        let mut components = std::collections::BTreeMap::<usize, Vec<&Rim>>::new();
+        for (i, rim) in rims.iter().enumerate() {
+            components.entry(ref_root(&parents, i)).or_default().push(rim);
+        }
+        let mut marks = Vec::new();
+        for members in components.into_values() {
+            let Some(largest) = members.iter().max_by(|a, b| a.radius.total_cmp(&b.radius).then_with(|| source_order(&a.owner, &b.owner))) else {
+                continue;
+            };
+            let mut sources: Vec<_> = members.iter().flat_map(|rim| rim.sources.iter().cloned()).collect();
+            sources.sort_by(source_order);
+            sources.dedup();
+            marks.push(MarkCandidate { center: largest.center, radius: largest.radius, sources, exact: members.iter().all(|rim| rim.exact) });
+        }
+        marks.sort_by(|a, b| {
+            a.sources
+                .first()
+                .zip(b.sources.first())
+                .map_or(std::cmp::Ordering::Equal, |(a, b)| source_order(a, b))
+                .then_with(|| a.center.x.total_cmp(&b.center.x))
+                .then_with(|| a.center.y.total_cmp(&b.center.y))
+                .then_with(|| a.radius.total_cmp(&b.radius))
+        });
+        Ok(marks)
+    }
+
+    fn assert_marks_bit_identical(actual: &[MarkCandidate], expected: &[MarkCandidate]) {
+        assert_eq!(actual.len(), expected.len(), "mark count mismatch");
+        for (idx, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.center.x.to_bits(), e.center.x.to_bits(), "mark {idx} center.x bits");
+            assert_eq!(a.center.y.to_bits(), e.center.y.to_bits(), "mark {idx} center.y bits");
+            assert_eq!(a.radius.to_bits(), e.radius.to_bits(), "mark {idx} radius bits");
+            assert_eq!(a.sources, e.sources, "mark {idx} sources");
+            assert_eq!(a.exact, e.exact, "mark {idx} exact");
+        }
+    }
+
+    fn push_edge(
+        edges: &mut Vec<CircularEdge>,
+        body: &str,
+        origin_feature: u64,
+        path: &[u64],
+        name: &str,
+        faces: &[u32],
+        center: Vec2,
+        radius: f64,
+        depth: f64,
+        spans: Vec<(f64, f64)>,
+        exact: bool,
+        bore: Option<usize>,
+    ) {
+        let index = edges.len();
+        edges.push(CircularEdge {
+            edge: ModelEdge { body: body.into(), origin_feature, name: name.into(), path: path.to_vec() },
+            index,
+            faces: faces.to_vec(),
+            center,
+            radius,
+            depth,
+            spans,
+            exact,
+            bore,
+        });
+    }
+
+    #[test]
+    fn group_candidates_matches_quadratic_reference() {
+        let mut edges = Vec::new();
+
+        // 1. Large owner ("Plate", feature 1, path []) exceeding SMALL_GROUP_THRESHOLD and KD_LEAF_SIZE:
+        //    - 2D grid + vertical column + horizontal row sharing top face 0 and bottom face 1.
+        for h in 0..24usize {
+            let col = (h % 6) as f64;
+            let row = (h / 6) as f64;
+            let center = Vec2::new(col * 15.0, row * 15.0);
+            let wall = 100 + h as u32;
+            let r = 3.0 + (h % 4) as f64;
+            if h.is_multiple_of(3) {
+                // Split top rim (2 half-arcs) + full bottom rim + larger coaxial counterbore.
+                push_edge(&mut edges, "Plate", 1, &[], &format!("grid_{h}_top_a"), &[0, wall], center, r, 0.0, vec![(0.0, PI)], true, None);
+                push_edge(
+                    &mut edges,
+                    "Plate",
+                    1,
+                    &[],
+                    &format!("grid_{h}_top_b"),
+                    &[0, wall],
+                    center,
+                    r,
+                    0.0,
+                    vec![(PI, PI)],
+                    h.is_multiple_of(2),
+                    None,
+                );
+                push_edge(&mut edges, "Plate", 1, &[], &format!("grid_{h}_bot"), &[1, wall], center, r, -10.0, vec![(0.0, TAU)], true, None);
+                push_edge(&mut edges, "Plate", 1, &[], &format!("grid_{h}_cbore"), &[0, wall], center, r + 2.5, 0.0, vec![(0.0, TAU)], true, None);
+            } else {
+                push_edge(&mut edges, "Plate", 1, &[], &format!("grid_{h}_top"), &[0, wall], center, r, 0.0, vec![(0.0, TAU)], true, None);
+                push_edge(&mut edges, "Plate", 1, &[], &format!("grid_{h}_bot"), &[1, wall], center, r, -10.0, vec![(0.0, TAU)], true, None);
+            }
+        }
+
+        // Vertical column (constant x = 200.0) and horizontal row (constant y = 200.0) on shared face 0.
+        for k in 0..20usize {
+            push_edge(
+                &mut edges,
+                "Plate",
+                1,
+                &[],
+                &format!("vcol_{k}"),
+                &[0, 300 + k as u32],
+                Vec2::new(200.0, k as f64 * 12.0),
+                4.0,
+                0.0,
+                vec![(0.0, TAU)],
+                true,
+                None,
+            );
+            push_edge(
+                &mut edges,
+                "Plate",
+                1,
+                &[],
+                &format!("hrow_{k}"),
+                &[0, 350 + k as u32],
+                Vec2::new(k as f64 * 12.0, 200.0),
+                4.0,
+                0.0,
+                vec![(0.0, TAU)],
+                true,
+                None,
+            );
+        }
+
+        // 2. Concentric circles (20 distinct radii at identical center on shared face 2)
+        //    and stacked coaxial depths (20 distinct depths at identical center/radius on shared face 3).
+        for k in 0..20usize {
+            push_edge(
+                &mut edges,
+                "Plate",
+                1,
+                &[],
+                &format!("concentric_{k}"),
+                &[2],
+                Vec2::new(-50.0, -50.0),
+                1.0 + k as f64,
+                0.0,
+                vec![(0.0, TAU)],
+                true,
+                None,
+            );
+            push_edge(
+                &mut edges,
+                "Plate",
+                1,
+                &[],
+                &format!("stacked_{k}"),
+                &[3],
+                Vec2::new(-80.0, -80.0),
+                5.0,
+                -(k as f64) * 3.0,
+                vec![(0.0, TAU)],
+                true,
+                None,
+            );
+        }
+
+        // 3. Exact duplicate arcs on one rim (24 pieces at identical geometry on face 0) + -0.0 / +0.0 mix.
+        let piece_sweep = TAU / 24.0;
+        for k in 0..24usize {
+            let cx = if k.is_multiple_of(2) { -0.0 } else { 0.0 };
+            let depth = if k.is_multiple_of(2) { -0.0 } else { 0.0 };
+            push_edge(
+                &mut edges,
+                "Plate",
+                1,
+                &[],
+                &format!("dup_rim_{k}"),
+                &[0, 500],
+                Vec2::new(cx, -120.0),
+                7.5,
+                depth,
+                vec![(k as f64 * piece_sweep, piece_sweep)],
+                true,
+                None,
+            );
+        }
+
+        // 4. Huge radius + tiny coaxial hole separated by 5e-4 (inside huge's 1e-3 tol, outside tiny's 1e-7 tol).
+        push_edge(&mut edges, "Plate", 1, &[], "huge_flange", &[0, 600], Vec2::new(500.0, 500.0), 1.0e6, 0.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "tiny_pilot", &[0, 600], Vec2::new(500.0 + 5.0e-4, 500.0), 2.0, -5.0, vec![(0.0, TAU)], true, None);
+
+        // 5. Borderline center, radius, and depth tolerances (just inside vs just outside).
+        let base_c = Vec2::new(300.0, -300.0);
+        let r_b = 10.0;
+        let tol_b = 1e-7 + r_b * 1e-9;
+        push_edge(&mut edges, "Plate", 1, &[], "border_a", &[0, 700], base_c, r_b, 0.0, vec![(0.0, PI)], true, None);
+        push_edge(
+            &mut edges,
+            "Plate",
+            1,
+            &[],
+            "border_in_center",
+            &[0, 700],
+            Vec2::new(base_c.x + tol_b * 0.95, base_c.y),
+            r_b + tol_b * 0.9,
+            tol_b * 0.9,
+            vec![(PI, PI)],
+            true,
+            None,
+        );
+        push_edge(
+            &mut edges,
+            "Plate",
+            1,
+            &[],
+            "border_out_center",
+            &[0, 700],
+            Vec2::new(base_c.x + tol_b * 1.05, base_c.y),
+            r_b,
+            0.0,
+            vec![(0.0, TAU)],
+            true,
+            None,
+        );
+        push_edge(&mut edges, "Plate", 1, &[], "border_out_depth", &[0, 700], base_c, r_b, tol_b * 1.05, vec![(0.0, TAU)], true, None);
+        // Isolated strictly-outside center pair (must remain separate marks).
+        let sep_c = Vec2::new(350.0, -300.0);
+        push_edge(&mut edges, "Plate", 1, &[], "border_sep_a", &[0, 701], sep_c, r_b, 0.0, vec![(0.0, TAU)], true, None);
+        push_edge(
+            &mut edges,
+            "Plate",
+            1,
+            &[],
+            "border_sep_out",
+            &[0, 701],
+            Vec2::new(sep_c.x + tol_b * 1.05, sep_c.y),
+            r_b,
+            0.0,
+            vec![(0.0, TAU)],
+            true,
+            None,
+        );
+
+        // 6. Multi-hop face chain across rims (710-711, 711-712, 712-713) + disjoint-face coincident singleton.
+        let chain_c = Vec2::new(-200.0, 200.0);
+        push_edge(&mut edges, "Plate", 1, &[], "chain_0", &[710, 711], chain_c, 4.0, 0.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "chain_1", &[711, 712], chain_c, 6.0, -5.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "chain_2", &[712, 713], chain_c, 8.0, -10.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "disjoint_same_pos", &[799], chain_c, 8.0, -10.0, vec![(0.0, TAU)], true, None);
+
+        // 7. Singletons, incomplete rims, keyway bores (matching & conflicting).
+        push_edge(&mut edges, "Plate", 1, &[], "incomplete_none", &[800], Vec2::new(11.0, -11.0), 3.0, 0.0, vec![(0.0, PI / 2.0)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "keyway_a", &[801], Vec2::new(22.0, -22.0), 3.0, 0.0, vec![(0.2, PI - 0.2)], true, Some(4));
+        push_edge(&mut edges, "Plate", 1, &[], "keyway_b", &[801], Vec2::new(22.0, -22.0), 3.0, 0.0, vec![(PI, PI - 0.2)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "conflict_a", &[802], Vec2::new(33.0, -33.0), 3.0, 0.0, vec![(0.2, PI - 0.2)], true, Some(5));
+        push_edge(&mut edges, "Plate", 1, &[], "conflict_b", &[802], Vec2::new(33.0, -33.0), 3.0, 0.0, vec![(PI, PI - 0.2)], true, Some(6));
+
+        // 8. Mixed owners (different body, different origin_feature, different occurrence paths) at coincident coordinates.
+        push_edge(&mut edges, "Plate", 1, &[1], "inst1_a", &[0, 100], Vec2::new(0.0, 0.0), 3.0, 0.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[1], "inst1_b", &[1, 100], Vec2::new(0.0, 0.0), 5.0, -10.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[1, 2], "inst12", &[0, 100], Vec2::new(0.0, 0.0), 3.0, 0.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 2, &[], "feat2", &[0, 100], Vec2::new(0.0, 0.0), 3.0, 0.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Cover", 1, &[], "cover_a", &[0, 100], Vec2::new(0.0, 0.0), 3.0, 0.0, vec![(0.0, PI)], true, None);
+        push_edge(&mut edges, "Cover", 1, &[], "cover_b", &[0, 100], Vec2::new(0.0, 0.0), 3.0, 0.0, vec![(PI, PI)], false, None);
+
+        // 9. Exact duplicate ModelEdge entries on the same rim.
+        push_edge(&mut edges, "Cover", 1, &[], "cover_dup", &[9, 10], Vec2::new(40.0, 40.0), 2.5, 0.0, vec![(0.0, PI)], true, None);
+        push_edge(&mut edges, "Cover", 1, &[], "cover_dup", &[9, 11], Vec2::new(40.0, 40.0), 2.5, 0.0, vec![(PI, PI)], true, None);
+
+        let expected = group_candidates_quadratic_reference(&edges).unwrap();
+        let actual = group_candidates(&edges).unwrap();
+        assert_marks_bit_identical(&actual, &expected);
+        assert!(!actual.is_empty());
+
+        // Deterministic shuffle must produce the exact same bit-identical result.
+        let mut shuffled = edges.clone();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in (1..shuffled.len()).rev() {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let j = (seed as usize) % (i + 1);
+            shuffled.swap(i, j);
+        }
+        let actual_shuffled = group_candidates(&shuffled).unwrap();
+        assert_marks_bit_identical(&actual_shuffled, &expected);
+
+        // Empty input and validation errors match reference.
+        assert_marks_bit_identical(&group_candidates(&[]).unwrap(), &group_candidates_quadratic_reference(&[]).unwrap());
+        let mut bad = edges[..1].to_vec();
+        bad[0].center.x = f64::NAN;
+        assert!(group_candidates(&bad).is_err());
+        assert!(group_candidates_quadratic_reference(&bad).is_err());
+    }
+
+    fn build_plate_hole_workload(edge_count: usize) -> Vec<CircularEdge> {
+        assert!(edge_count.is_multiple_of(16));
+        let full_holes = (edge_count * 3) / 8;
+        let split_holes = edge_count / 16;
+        let mut edges = Vec::with_capacity(edge_count);
+        let cols = 32usize;
+        for h in 0..full_holes {
+            let center = Vec2::new((h % cols) as f64 * 10.0, (h / cols) as f64 * 10.0);
+            let wall = 10 + h as u32;
+            let r = 2.0 + (h % 5) as f64 * 0.5;
+            push_edge(&mut edges, "Plate", 1, &[], &format!("h{h:04}_t"), &[0, wall], center, r, 0.0, vec![(0.0, TAU)], true, None);
+            push_edge(&mut edges, "Plate", 1, &[], &format!("h{h:04}_b"), &[1, wall], center, r, -12.0, vec![(0.0, TAU)], true, None);
+        }
+        for s in 0..split_holes {
+            let h = full_holes + s;
+            let center = Vec2::new((h % cols) as f64 * 10.0, (h / cols) as f64 * 10.0);
+            let wall = 10 + h as u32;
+            let r = 3.5 + (s % 3) as f64;
+            push_edge(&mut edges, "Plate", 1, &[], &format!("s{s:04}_ta"), &[0, wall], center, r, 0.0, vec![(0.0, PI)], true, None);
+            push_edge(&mut edges, "Plate", 1, &[], &format!("s{s:04}_tb"), &[0, wall], center, r, 0.0, vec![(PI, PI)], true, None);
+            push_edge(&mut edges, "Plate", 1, &[], &format!("s{s:04}_ba"), &[1, wall], center, r, -12.0, vec![(0.0, PI)], true, None);
+            push_edge(&mut edges, "Plate", 1, &[], &format!("s{s:04}_bb"), &[1, wall], center, r, -12.0, vec![(PI, PI)], true, None);
+        }
+        assert_eq!(edges.len(), edge_count);
+        edges
+    }
+
+    #[test]
+    #[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+    fn bench_drawing_auto_marks_group_candidates_scaling() {
+        const ITERS: usize = 10;
+        for edge_count in [512usize, 1024, MAX_GROUP_EDGES] {
+            let edges = build_plate_hole_workload(edge_count);
+            let expected_groups = (edge_count * 7) / 16;
+            // Warmup once before timing.
+            let warm = group_candidates(black_box(&edges)).unwrap();
+            assert_eq!(warm.len(), expected_groups);
+
+            let start = Instant::now();
+            let mut checksum = 0u64;
+            let mut last_groups = 0usize;
+            for _ in 0..ITERS {
+                let marks = group_candidates(black_box(&edges)).unwrap();
+                last_groups = marks.len();
+                for m in &marks {
+                    checksum = checksum
+                        .wrapping_mul(1_099_511_628_211)
+                        .wrapping_add(m.center.x.to_bits() ^ m.center.y.to_bits().rotate_left(17) ^ m.radius.to_bits().rotate_left(33))
+                        .wrapping_add(m.sources.len() as u64);
+                }
+            }
+            let total_ms = start.elapsed().as_secs_f64() * 1e3;
+            let per_iter_ms = total_ms / ITERS as f64;
+            assert_eq!(last_groups, expected_groups);
+            println!(
+                "bench_drawing_auto_marks_group_candidates_scaling E={edge_count} iters={ITERS} total_ms={total_ms:.3} per_iter_ms={per_iter_ms:.3} groups={last_groups} checksum={checksum:#018x}"
+            );
+        }
+    }
 }

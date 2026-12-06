@@ -1428,22 +1428,60 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let model_keyed = raw.has_model_keys();
     let prev_state = if model_keyed {
         let prev = (s.doc.clone(), s.model.clone());
-        let (base_doc, base_model) = match &s.study_model_baseline {
-            Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => (b.base_doc.clone(), b.base_model.clone()),
+        let (base_doc, base_model, merged) = match &s.study_model_baseline {
+            Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => {
+                (b.base_doc.clone(), b.base_model.clone(), b.carries_generated)
+            }
             // A route-only edit between steps keeps the pre-study baseline, with the edit
             // carried in, so stepping back does not re-capture the study-modified state as
-            // the new baseline. Any other change still discards the baseline.
+            // the new baseline. The occurrences a keyed study generated come along too —
+            // both the document's own records and the pattern features' occurrence lists,
+            // which name the copies to reconcile — so the replay regrows a generated copy
+            // under the id it recorded for it, where the counter a route edit advanced
+            // would give a fresh one and break an anchor made on that copy. A net-zero
+            // edit (a route created and deleted again) keeps the baseline the same way.
+            // Any other change still discards it.
             Some(b) if b.study_id == raw.id && s.doc.differs_only_in_routes(&b.after_doc) => {
                 let mut base = (*b.base_doc).clone();
                 base.cable_routes.clone_from(&s.doc.cable_routes);
                 base.next_id = s.doc.next_id;
-                (std::sync::Arc::new(base), b.base_model.clone())
+                let mut merged = false;
+                for occurrence in &s.doc.occurrences {
+                    if !base.occurrences.iter().any(|o| o.id == occurrence.id) {
+                        base.occurrences.push(occurrence.clone());
+                        merged = true;
+                    }
+                }
+                for feature in &mut base.features {
+                    let solidcraft_doc::FeatureKind::Pattern { occurrences, .. } = &mut feature.kind else { continue };
+                    let extra: Vec<u64> = s
+                        .doc
+                        .feature(feature.id)
+                        .and_then(|current| match &current.kind {
+                            solidcraft_doc::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+                            _ => None,
+                        })
+                        .map(|ids| ids.iter().copied().filter(|id| !occurrences.contains(id)).collect())
+                        .unwrap_or_default();
+                    if !extra.is_empty() {
+                        occurrences.extend(extra);
+                        merged = true;
+                    }
+                }
+                (std::sync::Arc::new(base), b.base_model.clone(), merged)
             }
-            _ => (s.doc.clone(), s.model.clone()),
+            _ => (s.doc.clone(), s.model.clone(), false),
         };
         s.doc = base_doc.clone();
         s.model = base_model.clone();
-        Some((prev.0, prev.1, base_doc, base_model))
+        // A merged-in occurrence the retained baseline's own evaluation never placed: with
+        // no keyed config or parameter at this step to settle the model, make the document
+        // and the model agree now, so the reconciliation lands before the baseline below
+        // records the document this play ends with.
+        if merged && raw.active_config_at(clamped).is_none() && raw.active_params_at(clamped).is_empty() {
+            s.refresh();
+        }
+        Some((prev.0, prev.1, base_doc, base_model, merged))
     } else {
         None
     };
@@ -1501,8 +1539,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep the drive's placements on refresh, as joint.drive does. A fresh solve for the
     // same model would move the floating groups that the drive deliberately left alone.
     s.joints_placed();
-    if let Some((_, _, base_doc, base_model)) = prev_state {
-        s.study_model_baseline = Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, after_doc: s.doc.clone() });
+    if let Some((_, _, base_doc, base_model, carries_generated)) = prev_state {
+        s.study_model_baseline =
+            Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, carries_generated, after_doc: s.doc.clone() });
     }
     let drive = drive_report(cmd, out)?;
     let after = positions(s);

@@ -479,13 +479,10 @@ pub(super) fn follow_url_edit(s: &mut AddState) {
 /// for its models).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
-    let (tx, rx) = std::sync::mpsc::channel();
-    match e.kind {
+    let test: Box<dyn FnOnce() -> Result<String, TestError> + Send> = match e.kind {
         Kind::Acp => {
             let argv = e.argv.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(super::acp_client::test_agent(&argv, &working_dir()));
-            });
+            Box::new(move || super::acp_client::test_agent(&argv, &working_dir()))
         }
         Kind::Api => {
             let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
@@ -493,24 +490,29 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
             let allow_insecure_http = e.allow_insecure_http;
             let responses = e.openai_responses;
             let effort = e.reasoning_effort.clone();
-            std::thread::spawn(move || {
+            Box::new(move || {
                 let result = if responses {
                     super::api_client::test_responses_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http, &effort)
                 } else {
                     super::api_client::test_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http)
                 };
-                let _ = tx.send(result.map_err(TestError::Other));
-            });
+                result.map_err(TestError::Other)
+            })
         }
         Kind::Anthropic => {
             let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
             let (url, model) = (e.base_url.clone(), e.model.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(super::api_client::test_anthropic_endpoint(&http, &url, key.as_deref(), &model).map_err(TestError::Other));
-            });
+            Box::new(move || super::api_client::test_anthropic_endpoint(&http, &url, key.as_deref(), &model).map_err(TestError::Other))
         }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // No thread to test on: the test ends with that failure now, rather than run forever.
+    match std::thread::Builder::new().name("agent connection test".into()).spawn(move || {
+        let _ = tx.send(test());
+    }) {
+        Ok(_) => Test::Running(rx),
+        Err(err) => Test::Done(Err(TestError::Other(err.to_string()))),
     }
-    Test::Running(rx)
 }
 
 /// An endpoint's request timeout field: seconds, 30 s to an hour.
@@ -784,6 +786,12 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if !was && app.preferences.agent_shared_session {
                     crate::documents::disconnect_background_chats(app, false);
                 }
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_follow_opened_tabs"), &mut app.preferences.agent_follow_opened_tabs)
+                    .backing_on_hover_text(tr!("ui.agent_follow_opened_tabs_note"));
+                solidcraft_ui_registry::publish_target("prefs:agent_follow_opened_tabs", response.rect);
+                solidcraft_ui_registry::publish_handle("prefs:agent_follow_opened_tabs", response.rect.center());
             });
             ui_kit::row(ui, tr!("ui.agent_chat_thinking"), |ui| {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_thinking_folded"), &mut app.preferences.agent_thinking_folded)
