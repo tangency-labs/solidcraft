@@ -23,7 +23,6 @@ crates/doc/src/construct.rs:edge_point_at_pick dot,normalized
 crates/doc/src/construct.rs:face_axis_ends cross,dot
 crates/doc/src/construct.rs:lies_on_mesh closest_on_triangle
 crates/doc/src/construct.rs:plane dot
-crates/doc/src/construct.rs:resolve_geo_plane cross,dot,normalized
 crates/doc/src/construct.rs:straight_direction normalized
 crates/doc/src/document.rs:AlignFrame::resolve normalized
 crates/doc/src/document.rs:Document::resolve_plane_in cross,dot,normalized
