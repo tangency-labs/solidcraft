@@ -281,9 +281,9 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, and the sketches the view draws (not ones used by a feature,
-/// hidden ones, or ones in hidden components). What Home, Fit and the orbit pivot frame. A model
-/// that cannot be placed is the error.
+/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
+/// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, true, |body| body.mesh_bounds())
 }
@@ -319,6 +319,13 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     for c in shown_point_clouds(s) {
         for p in c.world_corners().into_iter().flatten() {
+            b.add(p);
+        }
+    }
+    // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
+    // broken anchor is not drawn, and stays out.
+    for (_, points) in s.shown_routes() {
+        for p in points {
             b.add(p);
         }
     }
@@ -1390,6 +1397,7 @@ fn build_scene(
             // A Thickness analysis's values, measured at this mesh's positions.
             values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
                 .then(|| s.thickness_map(body))
+                .flatten()
                 .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
                 .map(|m| m.values.clone()),
             motion_slot,
@@ -2041,6 +2049,31 @@ mod tests {
         let (scene, tracked) = capture(&s);
         assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
         assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
+    }
+
+    /// Home and Fit frame the healthy routes the view draws too: a route reaching past the
+    /// bodies is inside the fitted view, and one whose anchor broke stays out, as it is
+    /// not drawn.
+    #[test]
+    fn bounds_frame_the_healthy_routes_the_view_draws() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("component.create", &json!({"name": "Guide"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        s.execute(
+            "route.create",
+            &json!({"name": "Far", "anchors": [{"occurrence": "Guide:1", "point": [2000, 0, 3]}, {"occurrence": "Guide:1", "point": [2010, 0, 3]}]}),
+        )
+        .unwrap();
+        let far = bounds(&s).unwrap();
+        assert_eq!(far.max.x, 2010.0, "both healthy routes are framed: {far:?}");
+        let guide = s.doc.occurrences.iter().find(|o| o.name == "Guide:1").unwrap().id;
+        s.execute("selection.delete", &json!({"occurrences": [guide]})).unwrap();
+        let broken = bounds(&s).unwrap();
+        assert_eq!(broken.max.x, 1010.0, "the broken-anchor route is not drawn, so it does not stretch the frame: {broken:?}");
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

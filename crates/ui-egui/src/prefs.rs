@@ -1012,6 +1012,9 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
+/// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
+pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+
 /// How far the origin planes' squares may be scaled (Preferences › Design › Origin › Origin plane
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
@@ -1497,6 +1500,12 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
 /// outside the accepted range (a hand edit). Applies in the open sketch and to Show Dimensions.
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
+}
+
+/// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
+/// outside the accepted range (a hand edit).
+pub fn hover_edge_width(p: &Prefs) -> f32 {
+    if accepted::hover_edge_width(p) { p.hover_edge_width } else { 2.0 }
 }
 
 /// The factor the origin planes' squares are drawn at, of the size they take on screen by default:
@@ -4613,6 +4622,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::hover_edge_width(&p) {
+        p.hover_edge_width = Prefs::default().hover_edge_width;
+    }
     if !accepted::forms_cad_tolerance(&p) {
         p.forms_cad_tolerance = Prefs::default().forms_cad_tolerance;
     }
@@ -4931,6 +4943,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::hover_edge_width(&new) {
+        return Err("`hover_edge_width` must be 1…6".into());
     }
     if !accepted::forms_cad_tolerance(&new) {
         return Err("`forms_cad_tolerance` must be 0.000001…1 mm".into());
@@ -14288,7 +14303,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
         let response = answer.clone();
-        h.app.services.pick_open = Some(Box::new(move |_: &[&str]| {
+        h.app.services.pick_open = Some(Box::new(move |_| {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));

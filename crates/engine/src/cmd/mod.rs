@@ -267,6 +267,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 mod named_selection;
 mod notes;
+mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -392,6 +393,7 @@ mod split_files;
 pub mod state;
 mod surface;
 mod surface_analysis;
+pub use surface_analysis::ThicknessJob;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
