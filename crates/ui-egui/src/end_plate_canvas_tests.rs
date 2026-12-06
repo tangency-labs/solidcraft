@@ -853,6 +853,23 @@ fn end_plate_dialog_and_its_edit_plate_window_keep_the_axis_view_to_their_left()
     crate::viewport_layout::tests::assert_top_left_of(axis, window.union(dialog));
 }
 
+/// In a narrow window with the Browser shown, the Edit Plate window leaves room on its left for
+/// the axis view, which stays at the top left of it instead of dropping below the dialog.
+#[test]
+fn end_plate_edit_plate_window_leaves_the_axis_view_room_in_a_narrow_window() {
+    let mut h = editor();
+    h.app.ui.show_browser = true;
+    h.call("ui.resize", json!({"width": 1280, "height": 1024}));
+    h.frames(4);
+    open_window(&mut h);
+    h.frames(4);
+    let dialog = h.app.viewport.dialog_rect.expect("the dialog is drawn");
+    let window = canvas(&h, "window").1.window_rect.expect("the Edit Plate window is drawn");
+    let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
+    assert!(axis.is_positive(), "the axis view is shown");
+    crate::viewport_layout::tests::assert_top_left_of(axis, window.union(dialog));
+}
+
 #[test]
 fn end_plate_pick_of_an_end_that_does_not_fit_is_not_added() {
     let mut h = editor();

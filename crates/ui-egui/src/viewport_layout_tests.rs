@@ -206,6 +206,12 @@ fn the_axis_view_goes_top_left_of_a_full_height_dialog_whatever_its_shape() {
         assert!(general.top() >= dialog.bottom() || general.left() >= dialog.right(), "the nearest free spot is below or right: {general:?}");
         assert_top_left_of(axis, dialog);
     }
+    // Something already on the wanted spot (a tall window left of a short dialog): the axis view
+    // goes on along the top to the left of it, never below the dialog or right of it.
+    let usable = resolve_usable_region(logical_rect(viewport), &[logical_rect(short), logical_rect(off_the_edge)]).unwrap();
+    let axis =
+        Layout::host(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, Rect::NOTHING).axis_left_of(Some(short)).axis_view;
+    assert_top_left_of(axis, off_the_edge);
     let too_wide = Rect::from_min_max(pos2(60.0, 34.0), pos2(1600.0, 200.0));
     let (general, axis) = placed(too_wide);
     assert!(axis.is_positive());

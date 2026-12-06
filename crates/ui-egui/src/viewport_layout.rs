@@ -211,6 +211,7 @@ impl Layout {
     /// leftmost of the dialogs that take the view's full height, [`crate::shell::navigator_clears`]),
     /// instead of the free spot nearest the corner, which can be below a short dialog or right of
     /// one dragged off the edge. Where nothing fits left of `beside`, it stays where it was placed.
+    /// Only the axis view moves: call [`Self::beneath`] afterwards for the room and region.
     pub(crate) fn axis_left_of(mut self, beside: Option<Rect>) -> Self {
         use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
         use solidcraft_engine::panels::{Point, Size};
@@ -223,10 +224,9 @@ impl Layout {
         let clearance = solidcraft_theme::Tokens::get().space_4;
         let domain = usable.domain;
         let old = logical_rect(self.axis_view);
-        let mut obstacles: Vec<_> = usable.obstacles.iter().copied().filter(|o| *o != old).collect();
+        let mut left_only: Vec<_> = usable.obstacles.iter().copied().filter(|o| *o != old).collect();
         // Everything from the dialog's left edge rightwards is out of bounds for this search.
         let right = Rect::from_min_max(pos2(beside.left(), egui_rect(domain).top()), egui_rect(domain).max);
-        let mut left_only = obstacles.clone();
         if right.is_positive() {
             left_only.push(logical_rect(right));
         }
@@ -238,10 +238,8 @@ impl Layout {
         else {
             return self;
         };
-        obstacles.push(axis);
+        // `beneath`, which always follows, works out the room and the usable region again.
         self.axis_view = egui_rect(axis);
-        self.usable = resolve_usable_region(domain, &obstacles).ok();
-        self.drawable = self.usable.as_ref().map(largest_piece).unwrap_or(Rect::NOTHING);
         self
     }
 
