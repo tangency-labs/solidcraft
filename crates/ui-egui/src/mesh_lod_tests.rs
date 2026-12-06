@@ -190,7 +190,7 @@ fn a_failed_worker_start_leaves_jobs_for_an_active_worker() {
 /// copy was drawn banded beside its smooth original (#27344). A mesh of flat facets stays flat.
 #[test]
 fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let smooth = {
         let flat = sphere(40);
         let mut m = Mesh::default();

@@ -761,17 +761,20 @@ impl Collapser {
 /// facets turn by 20° at most, so a curved face stays smooth.
 const CREASE_COS: f64 = 0.819_152_044_288_991_8;
 
-/// Whether every triangle of `mesh` has one normal at its three corners (a mesh of flat facets,
-/// such as an imported STL), so its levels are lit flat too.
-pub fn is_flat_lit(mesh: &crate::Mesh) -> bool {
-    mesh.triangles.iter().all(|t| {
-        let n = |i: u32| {
-            mesh.normals
-                .get(i as usize)
-                .map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()])
-        };
-        n(t[0]) == n(t[1]) && n(t[1]) == n(t[2])
-    })
+impl crate::Mesh {
+    /// Whether every triangle has one normal at its three corners (a mesh of flat facets, such
+    /// as an imported STL), so its levels are lit flat too.
+    #[must_use]
+    pub fn is_flat_lit(&self) -> bool {
+        self.triangles.iter().all(|t| {
+            let n = |i: u32| {
+                self.normals
+                    .get(i as usize)
+                    .map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()])
+            };
+            n(t[0]) == n(t[1]) && n(t[1]) == n(t[2])
+        })
+    }
 }
 
 impl Level {
