@@ -870,6 +870,40 @@ mod tests {
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
     }
 
+    /// A Length picked after a hole sized the part stays picked (#26373): the sizing runs once, so
+    /// a later frame no longer puts the length back to the size's default. The hole is the one
+    /// that sizes to the family's own default, the case where the old rule never stopped.
+    #[test]
+    fn a_length_picked_after_a_hole_stays() {
+        use solidcraft_engine::kernel::FaceSurface;
+        let chosen = |h: &crate::scenario::Harness| {
+            let Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+            commands(&h.app, k, &[]).unwrap()[0].1.clone()
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        // 1.6 mm is M2's tap drill, and M2 is the size a socket head cap screw opens on.
+        h.app.run("solid.hole", json!({"position": [20, 15, 10], "diameter": 1.6})).unwrap();
+        let body = crate::open_meshing::session_world(&h.app.session).bodies.first().map(|b| b.name.clone()).unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let solid = world.body(&body).unwrap();
+        let count = solid.body.faces(1e-6).map(|faces| faces.len()).unwrap_or(0);
+        let wall = (0..count)
+            .find(|i| matches!(solidcraft_engine::kernel::face_surface(&solid.body, *i), Some(FaceSurface::Cylinder { radius, .. }) if (radius - 0.8).abs() < 1e-6))
+            .expect("the hole's wall");
+        h.app.session.selection = vec![Sel::Face { body: body.clone(), index: wall, point: Vec3::new(20.8, 15.0, 5.0) }];
+        h.app.start("parts.insert");
+        h.frames(3);
+        assert_eq!(chosen(&h)["size"], json!("M2"), "{:?}", chosen(&h));
+        // Picking a length in the list sets it on the dialog, as the click does: 20 mm is the
+        // eighth standard length, and M2's own default is 5 mm.
+        let Kind::Part(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not Insert Part") };
+        k.length = Some(8);
+        h.frames(4);
+        assert_eq!(chosen(&h)["length"], json!(20.0), "the picked length stays: {:?}", chosen(&h));
+    }
+
     /// #10316: the Unit system list above Type picks metric or inch, and Type then lists that
     /// system's families only.
     #[test]
