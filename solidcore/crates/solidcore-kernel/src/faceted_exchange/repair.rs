@@ -313,7 +313,8 @@ fn keep_whole(
     // in material and a solid in space (a void included). So a held piece given as a cavity in
     // material stays one, beside the repaired mesh or inside another held piece; one given
     // inside out in a void is a solid; a shell of
-    // the repaired mesh that lies inside a held piece is a cavity of it; and an outer shell
+    // the repaired mesh inside a held piece, not given looking out, is a cavity of it where
+    // that is material (one given looking out stays a solid); and an outer shell
     // given inside out is turned whatever its cavities.
     // When the rest stays open, the held pieces (closed) are turned among themselves alone.
     let held_given = held_tris.clone();
@@ -3055,42 +3056,33 @@ fn by_nesting(
     };
     // How many shells `me` lies inside, each shell round it read; with `first`, it stops at
     // the first it lies inside. `None` where one could not be told.
-    let count_round = |me: usize,
-                       first: bool,
-                       grids: &mut Views,
-                       work: &mut u64|
-     -> Result<Option<u64>, RepairError> {
-        let mut depth = 0u64;
-        let mut holding = round(me);
-        while let Some(other) = next_round(me, &mut holding, grids, work)? {
-            charge(work, 1, cancelled)?;
-            if other == me {
-                continue;
-            }
-            match lies_inside(me, other, grids, work)? {
-                Some(true) => {
-                    depth += 1;
-                    if first {
-                        break;
-                    }
+    let count_round =
+        |me: usize, grids: &mut Views, work: &mut u64| -> Result<Option<Vec<usize>>, RepairError> {
+            let mut holders = Vec::new();
+            let mut holding = round(me);
+            while let Some(other) = next_round(me, &mut holding, grids, work)? {
+                charge(work, 1, cancelled)?;
+                if other == me {
+                    continue;
                 }
-                Some(false) => {}
-                None => return Ok(None),
+                match lies_inside(me, other, grids, work)? {
+                    Some(true) => holders.push(other),
+                    Some(false) => {}
+                    None => return Ok(None),
+                }
             }
-        }
-        Ok(Some(depth))
-    };
+            Ok(Some(holders))
+        };
     // The shell `me` lies right inside, if it is told: the smallest shell round it that it lies
     // inside, larger than it, with no other as large round it (two shells of one size, one
     // inside the other, are not told apart by size). Every shell round that one is round `me`
     // too, and every shell round `me` but that one is round that one too (shells that do not
     // cross are nested; one inside that one, round `me`, would be smaller, and read first), so
-    // `me` lies inside one shell more than it. Otherwise how many shells it lies inside,
-    // counted.
+    // `me` lies inside one shell more than it. Otherwise the shells it lies inside, each read.
     let parent = |me: usize,
                   grids: &mut Views,
                   work: &mut u64|
-     -> Result<Result<usize, Option<u64>>, RepairError> {
+     -> Result<Result<usize, Option<Vec<usize>>>, RepairError> {
         let mut found: Option<usize> = None;
         let mut holding = round(me);
         while let Some(other) = next_round(me, &mut holding, grids, work)? {
@@ -3100,23 +3092,22 @@ fn by_nesting(
             }
             if let Some(p) = found {
                 if size(other) <= size(p) {
-                    return Ok(Err(count_round(me, false, grids, work)?));
+                    return Ok(Err(count_round(me, grids, work)?));
                 }
                 return Ok(Ok(p));
             }
             match lies_inside(me, other, grids, work)? {
                 Some(true) if size(other) > size(me) => found = Some(other),
-                Some(true) => return Ok(Err(count_round(me, false, grids, work)?)),
+                Some(true) => return Ok(Err(count_round(me, grids, work)?)),
                 Some(false) => {}
                 None => return Ok(Err(None)),
             }
         }
         Ok(match found {
             Some(p) => Ok(p),
-            None => Err(Some(0)),
+            None => Err(Some(Vec::new())),
         })
     };
-    // How many shells each shell looked at lies inside (`None` where it could not be told).
     // Where each shell looked at lies, and its way: the winding number of the shells round it
     // (each looking out counts one, each looking in minus one; `None` where it could not be
     // told), and whether it looks out.
@@ -3144,9 +3135,11 @@ fn by_nesting(
         // is then carried back in, each shell adding its own way for the next (a review case
         // on #26759: a needle given looking in inside a box's void lies in space, and one
         // inside two solids, one in the other, in material; the parity of the shells round it
-        // gets the second wrong). Where only how many shells hold it could be told (no single
-        // shell right round it), the shells round it are taken to alternate, solid and cavity,
-        // so an odd number is material.
+        // gets the second wrong). Where no single shell lies right round it (two of one size),
+        // the shells round it are each read, and their ways summed where each is known (given
+        // looking out, or already placed; a review case on #26759: a needle inside a cube and an
+        // octahedron of one size, both looking out, lies in material); where one is not, they
+        // are taken to alternate, solid and cavity, so an odd number is material.
         let mut chain = Vec::new();
         let mut at = me;
         let (mut wind, mut out) = loop {
@@ -3158,8 +3151,23 @@ fn by_nesting(
                     chain.push(at);
                     at = next;
                 }
-                Err(d) => {
-                    let wind = d.map(|n| i64::from(n % 2 == 1));
+                Err(holders) => {
+                    let wind = holders.map(|holders| {
+                        let ways: Option<Vec<i64>> = holders
+                            .iter()
+                            .map(|h| {
+                                if given_votes.get(*h).is_some_and(|v| *v > 0) {
+                                    Some(1)
+                                } else {
+                                    placed.get(h).map(|(_, out)| if *out { 1 } else { -1 })
+                                }
+                            })
+                            .collect();
+                        ways.map_or_else(
+                            || i64::from(holders.len() % 2 == 1),
+                            |ways| ways.iter().sum(),
+                        )
+                    });
                     let known = (wind, looks_out(at, wind));
                     placed.insert(at, known);
                     break known;

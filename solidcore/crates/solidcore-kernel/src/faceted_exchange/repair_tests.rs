@@ -437,6 +437,56 @@ fn a_needle_given_looking_in_inside_two_solids_one_in_the_other_stays_a_cavity()
 }
 
 #[test]
+fn a_needle_given_looking_in_inside_a_cube_and_an_octahedron_of_one_size_stays_a_cavity() {
+    // A review case on #26759: a cube (0 to 30 mm) and an octahedron with the same bounds
+    // (its corners at the cube's face centres), both given looking out, and a needle given
+    // inside out, held by the weld, at (14, 14, 14), inside both. The two holders have one
+    // size, so neither is told to lie right round the other, and each is read: both look out,
+    // so the winding round the needle is 2, material, and it stays a cavity. Taken to
+    // alternate (two shells, so space), it was turned out and added its volume.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [30.0; 3]);
+    let base = points.len() as u32;
+    points.extend([
+        [30.0, 15.0, 15.0],
+        [0.0, 15.0, 15.0],
+        [15.0, 30.0, 15.0],
+        [15.0, 0.0, 15.0],
+        [15.0, 15.0, 30.0],
+        [15.0, 15.0, 0.0],
+    ]);
+    let mut octahedron: Vec<Tri> = Vec::new();
+    for (x, y) in [(0, 2), (2, 1), (1, 3), (3, 0)] {
+        octahedron.push([x, y, 4]);
+        octahedron.push([y, x, 5]);
+    }
+    let mut octahedron: Vec<Tri> = octahedron.iter().map(|t| t.map(|c| c + base)).collect();
+    if volume(&points, &octahedron) < 0.0 {
+        for t in &mut octahedron {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &octahedron);
+    assert!((solid - 4500.0).abs() < 1e-9, "{solid}");
+    triangles.extend(&octahedron);
+    let (needle_points, needle_triangles) = needle(0.0005);
+    let whole = volume(&needle_points, &needle_triangles);
+    assert!(whole > 0.0);
+    let base = points.len() as u32;
+    points.extend(
+        needle_points
+            .iter()
+            .map(|p| [p[0] + 14.0, p[1] + 14.0, p[2] + 14.0]),
+    );
+    triangles.extend(
+        needle_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 27000.0 + 4500.0 - whole, 1e-9);
+}
+
+#[test]
 fn a_closed_cavity_stays_a_cavity() {
     // Every edge has two facets, so the cavity is a closed shell of its own, looking into it.
     let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
