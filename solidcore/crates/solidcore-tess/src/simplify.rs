@@ -761,76 +761,113 @@ impl Collapser {
 /// facets turn by 20° at most, so a curved face stays smooth.
 const CREASE_COS: f64 = 0.819_152_044_288_991_8;
 
-impl crate::Mesh {
-    /// Whether every triangle has one normal at its three corners (a mesh of flat facets, such
-    /// as an imported STL), so its levels are lit flat too.
-    #[must_use]
-    pub fn is_flat_lit(&self) -> bool {
-        self.triangles.iter().all(|t| {
-            let n = |i: u32| {
-                self.normals
-                    .get(i as usize)
-                    .map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()])
-            };
-            n(t[0]) == n(t[1]) && n(t[1]) == n(t[2])
-        })
+/// The representative of `x`'s set in the union-find `parent` (halving the path as it goes).
+fn root(parent: &mut [usize], mut x: usize) -> usize {
+    while let Some(&p) = parent.get(x) {
+        if p == x {
+            break;
+        }
+        let up = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(x) {
+            *slot = up;
+        }
+        x = up;
     }
+    x
 }
 
 impl Level {
-    /// This level as a mesh with a normal at each corner, for a level of a smooth mesh: the sum
-    /// of the normals of the triangles meeting at the vertex that turn from this triangle's by
-    /// less than 35°. A curved surface is then lit smoothly, not facet by facet, and a sharp
-    /// edge stays sharp. Triangles with an index out of range or no area are left out.
+    /// This level as a mesh with a normal at each corner, for a level of a smooth mesh. At each
+    /// vertex the triangles are split into smoothing fans: triangles that share an edge there
+    /// and turn from each other by less than 35° belong to one fan. Every corner of a fan gets
+    /// the one normal summed over the fan, so lighting is continuous across an edge that is not
+    /// a crease, and a sharp edge stays sharp. A triangle with an index out of range, a point
+    /// not finite or no area is left out; a small triangle with an area is kept.
     #[must_use]
     pub fn smoothed(&self) -> crate::Mesh {
-        let corners = |t: &[u32; 3]| -> Option<[Vec3; 3]> {
-            Some([
-                *self.positions.get(t[0] as usize)?,
-                *self.positions.get(t[1] as usize)?,
-                *self.positions.get(t[2] as usize)?,
-            ])
+        // A vector's direction, however short (the general `normalized` cuts off at 1e-9).
+        let unit = |v: Vec3| {
+            let length = v.dot(v).sqrt();
+            (length.is_finite() && length > 0.0)
+                .then(|| Vec3::new(v.x / length, v.y / length, v.z / length))
         };
-        // Each triangle's area-weighted normal (twice its area long), and the triangles at each
-        // vertex.
-        let normals: Vec<Option<Vec3>> = self
+        // Each triangle's corners, its area-weighted normal (twice its area long) and direction.
+        let tris: Vec<Option<([Vec3; 3], Vec3, Vec3)>> = self
             .triangles
             .iter()
-            .map(|t| corners(t).map(|[a, b, c]| (b - a).cross(c - a)))
+            .map(|t| {
+                let [a, b, c] = [
+                    *self.positions.get(t[0] as usize)?,
+                    *self.positions.get(t[1] as usize)?,
+                    *self.positions.get(t[2] as usize)?,
+                ];
+                let n = (b - a).cross(c - a);
+                Some(([a, b, c], n, unit(n)?))
+            })
             .collect();
-        let mut at: Vec<Vec<usize>> = vec![Vec::new(); self.positions.len()];
+        // The corner of triangle `i` at vertex `v` (corner `3 * i + k`) and its fan, by union-find.
+        let corner = |i: usize, v: u32| {
+            let t = self.triangles.get(i)?;
+            Some(3 * i + t.iter().position(|x| *x == v)?)
+        };
+        let mut parent: Vec<usize> = (0..3 * self.triangles.len()).collect();
+        let mut sides: Vec<(u32, u32, usize)> = Vec::new();
         for (i, t) in self.triangles.iter().enumerate() {
-            if corners(t).is_some() {
-                for v in t {
-                    if let Some(list) = at.get_mut(*v as usize) {
-                        list.push(i);
+            if tris.get(i).is_some_and(Option::is_some) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    sides.push((a.min(b), a.max(b), i));
+                }
+            }
+        }
+        sides.sort_unstable();
+        for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            // An edge more than a few triangles meet at is not a surface's: left unsmoothed.
+            if side.len() > 16 {
+                continue;
+            }
+            for (x, &(a, b, i)) in side.iter().enumerate() {
+                for &(_, _, j) in side.iter().skip(x + 1) {
+                    let (Some(Some((_, _, ui))), Some(Some((_, _, uj)))) =
+                        (tris.get(i), tris.get(j))
+                    else {
+                        continue;
+                    };
+                    if ui.dot(*uj) < CREASE_COS {
+                        continue;
+                    }
+                    for end in [a, b] {
+                        if let (Some(p), Some(q)) = (corner(i, end), corner(j, end)) {
+                            let (rp, rq) = (root(&mut parent, p), root(&mut parent, q));
+                            if let Some(slot) = parent.get_mut(rp.max(rq)) {
+                                *slot = rp.min(rq);
+                            }
+                        }
                     }
                 }
             }
         }
+        // One normal per fan: the sum of its triangles' area-weighted normals.
+        let mut sums = vec![Vec3::new(0.0, 0.0, 0.0); parent.len()];
+        for (i, tri) in tris.iter().enumerate() {
+            let Some((_, n, _)) = tri else { continue };
+            for k in 0..3 {
+                let r = root(&mut parent, 3 * i + k);
+                if let Some(sum) = sums.get_mut(r) {
+                    *sum += *n;
+                }
+            }
+        }
         let mut out = crate::Mesh::default();
-        for (i, t) in self.triangles.iter().enumerate() {
-            let (Some(points), Some(own)) = (corners(t), normals.get(i).copied().flatten()) else {
-                continue;
-            };
-            let Some(unit) = own.normalized() else {
+        for (i, tri) in tris.iter().enumerate() {
+            let Some((points, _, own)) = tri else {
                 continue;
             };
             let base = u32::try_from(out.positions.len()).unwrap_or(u32::MAX);
-            for (point, v) in points.into_iter().zip(t) {
-                let mut sum = own;
-                for &j in at.get(*v as usize).map_or(&[][..], Vec::as_slice) {
-                    if j != i
-                        && let Some(other) = normals.get(j).copied().flatten()
-                        && other
-                            .normalized()
-                            .is_some_and(|u| u.dot(unit) >= CREASE_COS)
-                    {
-                        sum = sum + other;
-                    }
-                }
-                out.positions.push(point);
-                out.normals.push(sum.normalized().unwrap_or(unit));
+            for (k, point) in points.iter().enumerate() {
+                let r = root(&mut parent, 3 * i + k);
+                out.positions.push(*point);
+                out.normals
+                    .push(sums.get(r).and_then(|s| unit(*s)).unwrap_or(*own));
             }
             out.triangles.push([base, base + 1, base + 2]);
         }

@@ -190,7 +190,6 @@ fn a_failed_worker_start_leaves_jobs_for_an_active_worker() {
 /// copy was drawn banded beside its smooth original (#27344). A mesh of flat facets stays flat.
 #[test]
 fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
-    use solidcraft_kernel::api::record::Vec3;
     let smooth = {
         let flat = sphere(40);
         let mut m = Mesh::default();
@@ -199,7 +198,7 @@ fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
             for i in t {
                 let p = flat.positions[*i as usize];
                 m.positions.push(p);
-                m.normals.push(p.normalized().unwrap_or(Vec3::Z));
+                m.normals.push(p.normalized().unwrap_or(p));
             }
             m.triangles.push([k, k + 1, k + 2]);
         }
@@ -211,9 +210,10 @@ fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
         assert!(!tris.flat, "error {error}");
         for tri in tris.corners() {
             for (p, n) in tri {
-                let radial = Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])).normalized().unwrap_or(Vec3::Z);
-                let n = Vec3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2]));
-                assert!(n.dot(radial) > 0.9, "a corner at {p:?} is lit by {n:?}, error {error}");
+                // The sphere is centred on the origin: its outward normal is the point's direction.
+                let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                let along = (n[0] * p[0] + n[1] * p[1] + n[2] * p[2]) / length;
+                assert!(along > 0.9, "a corner at {p:?} is lit by {n:?}, error {error}");
             }
         }
     }
