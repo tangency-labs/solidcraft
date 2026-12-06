@@ -2924,6 +2924,7 @@ mod tests {
     /// One error of each kind the solidcore wrapper gives ([`solidcraft_smlib::Error`]), the
     /// statuses its words name among them, and the blend failure SMLib gives the two-sided chamfer
     /// of [`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`] (its status 1001).
+    #[allow(deprecated)] // solidcore-ops' bare status is one of the wrapper errors
     fn wrapper_errors() -> Vec<solidcraft_smlib::Error> {
         use solidcore_ops::Error as Ops;
         use solidcraft_smlib::Error as E;
