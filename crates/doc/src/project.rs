@@ -564,7 +564,6 @@ impl CacheKey {
 }
 
 fn resolved_bytes(value: &Resolved) -> usize {
-    use solidcore_record::brep::Curve;
     let geom = value.geom.capacity().saturating_mul(std::mem::size_of::<LinkGeom>()).saturating_add(
         value
             .geom
@@ -592,22 +591,9 @@ fn resolved_bytes(value: &Resolved) -> usize {
             .exact
             .iter()
             .map(|list| {
-                list.capacity().saturating_mul(std::mem::size_of::<WireCurve>()).saturating_add(
-                    list.iter()
-                        .map(|wc| match &wc.curve {
-                            Curve::Polyline { points } => points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()),
-                            Curve::Spline { knots, points } => knots
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<f64>())
-                                .saturating_add(points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>())),
-                            Curve::RationalSpline { knots, homogeneous } => knots
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<f64>())
-                                .saturating_add(homogeneous.capacity().saturating_mul(std::mem::size_of::<[f64; 4]>())),
-                            _ => 0,
-                        })
-                        .sum::<usize>(),
-                )
+                list.capacity()
+                    .saturating_mul(std::mem::size_of::<WireCurve>())
+                    .saturating_add(list.iter().map(|wc| crate::kernel::record_curve_heap_bytes(&wc.curve)).sum::<usize>())
             })
             .sum::<usize>(),
     );

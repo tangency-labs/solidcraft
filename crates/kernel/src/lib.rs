@@ -290,6 +290,7 @@ pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
 pub use body::placed_mesh;
+pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::{KernelFormMask, KernelForms, WeakBodyIdentity};
 pub use boundary::Boundary;
