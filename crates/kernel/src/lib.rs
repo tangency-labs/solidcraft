@@ -58,6 +58,7 @@ mod fill;
 #[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
+pub mod forms_pipe;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
