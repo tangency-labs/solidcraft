@@ -160,6 +160,21 @@ pub struct WeldSettings {
     /// ([`crate::weld_process::look_of`]). Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plain_texture: bool,
+    /// The stretch of its joint the weld runs along, where another part stands on the joint and
+    /// cuts it (T241): its start and end as fractions of the joint's run between the two parts
+    /// alone ([`crate::weld_joints::find_joints`]), `0 <= start < end <= 1`. None: the whole run.
+    /// Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<[f64; 2]>,
+    /// Which run of its two faces the weld lies along, where they meet in more than one (a wall's
+    /// edge crossing a hole in the face it stands on): `[place, runs]`, its place among those runs,
+    /// counted from 0 in the order [`crate::weld_joints::find_joints`] gives them, which each
+    /// part's own edges fix, so it holds as the parts move (T216), and how many runs there were.
+    /// The weld is refused when the faces no longer meet in that many runs, so a run that is gone
+    /// never moves it onto another (until it names its run with its faces, T306). None where the
+    /// faces meet once. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact: Option<[usize; 2]>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -205,6 +220,8 @@ impl Default for WeldSettings {
             tail_text: None,
             filler: None,
             plain_texture: false,
+            stretch: None,
+            contact: None,
         }
     }
 }
@@ -373,6 +390,9 @@ impl WeldSettings {
         }
         if let Some(spans) = &self.spans {
             spans.validate()?;
+        }
+        if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
+            return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());

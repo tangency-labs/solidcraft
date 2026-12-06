@@ -1221,6 +1221,7 @@ mod imp {
     /// SMLib's refusal of a sweep along `path`, in words where its status says why: an arc of the
     /// path is swept as a turn about the arc's axis, and `SM_ERR_AXIS_INSIDE_FACE` (1025) is the
     /// profile reaching across that axis, past the centre of the bend (#12126).
+    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
     fn sweep_failed(path: &[crate::PathSeg], e: solidcraft_smlib::Error) -> KernelError {
         let tightest = path
             .iter()
@@ -2767,8 +2768,9 @@ mod imp {
                             .collect()
                     })
                     .collect();
+                let pieces = runs.iter().map(|r| r.pieces.len()).collect();
                 let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-                Ok(crate::loft_rails::Section { plane: Some(*pl), curves, numbers, segs: ps.iter().map(|x| x.seg).collect() })
+                Ok(crate::loft_rails::Section { plane: Some(*pl), curves, numbers, segs: ps.iter().map(|x| x.seg).collect(), pieces })
             })
             .collect()
     }

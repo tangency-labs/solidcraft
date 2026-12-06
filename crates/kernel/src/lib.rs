@@ -51,6 +51,7 @@ pub mod exact;
 mod face_flux;
 #[cfg(test)]
 mod face_source_tests;
+mod faces_solid;
 pub mod failure;
 mod fair;
 mod fill;
@@ -60,6 +61,8 @@ mod form_cell;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
+/// The kernel's count of polar boxes computed on this thread (a count of work, for tests).
+pub use solidcore_ops::fuel::polar_boxes_built;
 pub mod fuzz;
 mod heal;
 mod held;
@@ -229,11 +232,11 @@ pub use blend::chamfer_sides_max_why;
 pub use blend::fillet_g2;
 pub use blend::fillet_g2_corners;
 pub use blend::fillet_g2_with_g2_corners;
-pub use blend::fillet_keep_edge;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
 pub use blend::fillet_max_why;
+pub use blend::fillet_two_distances;
 pub use blend::largest_fit_note;
 pub use blend::named_blend_fit;
 pub use blend::named_fit;
@@ -345,6 +348,7 @@ pub use curvature_comb::comb_edge_near;
 pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
+pub use curvature_comb::edge_middle_offset;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
@@ -374,6 +378,7 @@ pub use eval_geometry::face_geometry;
 pub use eval_geometry::face_parameter_span;
 pub use eval_geometry::has_rectangular_trim;
 pub use eval_geometry::trimmed_guides;
+pub use faces_solid::solid_from_faces;
 pub use failure::ErrorCode;
 pub use fair::FairCurve;
 pub use fair::FairNet;
@@ -547,6 +552,7 @@ pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
+pub use route::nets;
 pub use route::offset_faces;
 pub use route::planar;
 pub use route::points;
@@ -657,6 +663,7 @@ pub use step_in::MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH;
 pub use step_in::MAX_BODIES as IMPORT_MAX_BODIES;
 pub use step_in::MAX_VISITS as IMPORT_MAX_VISITS;
 pub use step_in::StepImport;
+pub use step_in::StepMetadata;
 pub use step_in::StepNode;
 pub use step_in::StepReading;
 pub use step_in::forget_recent_step_imports;
@@ -815,12 +822,16 @@ pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
 pub use validation::detach_kept;
 pub use validation::failing_check;
 pub use validation::is_result_only_check_refusal;
+pub use validation::kept_check_intact;
+pub use validation::not_recordable;
 pub use validation::validating;
+pub use validation::validating_recorded;
 pub use validity::SmlibCheck;
 pub use validity::Validity;
 pub use validity::smlib_dump_dir;
@@ -866,19 +877,32 @@ pub enum KernelError {
     Dome(#[from] DomeRefusal),
     /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
     /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
-    /// largest wall that works where the kernel names one. The same words as an invalid input.
-    #[error("invalid input: {}", fold_words(.op, .largest))]
-    WallFolds { op: String, largest: Option<f64> },
+    /// largest wall that works on that side and a point where the fold is proved, where the
+    /// kernel names them. The same words as an invalid input.
+    #[error("invalid input: {}", fold_words(.op, .largest, .at))]
+    WallFolds { op: String, largest: Option<f64>, at: Option<[f64; 3]> },
     /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
     /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
     #[error("invalid input: {0}")]
     Datum(solidcore_ops::datum::DatumRefusal),
 }
 
-/// The words of [`KernelError::WallFolds`] after "invalid input: ".
-pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
-    let largest = largest.map(|w| format!("; the largest wall that works is {} mm", blend::trimmed_mm(w))).unwrap_or_default();
-    format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
+/// The words of [`KernelError::WallFolds`] after "invalid input: ". A largest wall that rounds
+/// to 0 mm is a crease or a point where the face has no radius to speak of on that side (two
+/// control points that coincide make one): no wall works there, which the words say instead.
+pub(crate) fn fold_words(op: &str, largest: &Option<f64>, at: &Option<[f64; 3]>) -> String {
+    let mm = blend::trimmed_mm;
+    let place = at.map(|[x, y, z]| format!(" at ({}, {}, {})", mm(x), mm(y), mm(z))).unwrap_or_default();
+    match largest {
+        Some(w) if mm(*w) == "0" => format!(
+            "{op}: the face comes to a sharp crease or point{place}, where it curves with a radius under 0.000001 mm on that side, so the face's offset would fold there at any wall on that side (control points that coincide make such a crease); make the face smooth there by moving those control points apart"
+        ),
+        Some(w) => format!(
+            "{op}: the wall is thicker than the face curves{place}, so the face's offset would fold there; the largest wall that works on that side is {} mm",
+            mm(*w)
+        ),
+        None => format!("{op}: the wall is thicker than a face curves{place}, so the face's offset would fold there"),
+    }
 }
 
 /// The words of [`KernelError::Wrapper`] after "the operation failed: ".
@@ -990,6 +1014,7 @@ impl KernelError {
     /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
     /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
     /// carries. `None` for a wrapper error that names none, and for every other error.
+    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
     pub fn wrapper_status(&self) -> Option<i32> {
         use solidcore_ops::Error as Ops;
         use solidcraft_smlib::Error as SmError;

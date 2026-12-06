@@ -180,11 +180,12 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 
 | Error text | Fix |
 |---|---|
-| `... is not available right now: no sketch is being edited` | Run `sketch.create` or `sketch.edit {sketch}` first. |
+| `... is not available right now: no sketch is being edited` | Run `sketch.create` or `sketch.edit {sketch}` first, or name the sketch in the command's `sketch` parameter. |
 | `unknown sketch entity 'p1'` | Use the ids from `created`. A circle's centre is `c1.center`. |
 | `the corner must join exactly two lines` | It is a `rectangle.center` corner. Use the `{a, b}` form. |
 | `` `cs_diameter` must be a number or an expression `` | Countersinks need `cs_diameter` and `cs_angle`, even with `clearance`. |
 | `unsupported dimension role for this creator` | Check the roles table above. |
 | `<Feature> cannot be patterned or mirrored yet` | Pattern the original feature, for example one 2x2 rectangular pattern. |
+| `<Sketch> is a sketch, which a mirror or pattern cannot copy` | Pick the features built from the sketch (its extrude), or mirror or pattern the curves inside the sketch with `sketch.mirror` or `sketch.pattern.*`. |
 | `an edge is a point [x,y,z], {point} or {body, index}` | An edge pick contained an expression. Use plain numbers. |
 | `boolean Cut: the operation failed ... planar faces only` | See "Primitive booleans" above. |

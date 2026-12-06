@@ -2230,6 +2230,20 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
 }
 
 #[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn insert_routing_uses_an_installed_importer() {
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 1, "width": 2, "height": 3})).unwrap();
+    let bytes = solidcraft_engine::io::write_design(&source.doc).unwrap();
+    let (mut h, path) = importer_window("insert-routing", &bytes, "unused");
+    let command = crate::file_load::insert_command(&path);
+    assert_eq!(command, "file.insert_step");
+    let result = h.app.session.execute(command, &json!({"path": path})).unwrap();
+    let component = result["component"].as_u64().unwrap();
+    assert_eq!(h.app.session.doc.links[&component].importer.as_ref().unwrap().format, "sample.convert");
+}
+
+#[test]
 fn mcp_doc_open_new_tab_completes_when_tab_switches_or_ui_is_busy() {
     let dir = scratch("mcp-doc-open-new-tab");
     let path = large_design(&dir, 2);
@@ -2395,6 +2409,13 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     let (bodies_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "body.list", "params": {}}));
     let (comp_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.list", "params": {}}));
     let (doc_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
+    let (measure_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+    let (joint_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.list", "params": {}}));
+    let (comp_links, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.links", "params": {}}));
+    let (edges_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+    let (faces_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+    let (sketch_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "sketch.inspect", "params": {}}));
+    let (joint_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.inspect", "params": {}}));
     let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
     let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
     let (plugin_cmd, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {}}));
@@ -2404,6 +2425,13 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(crate::control_job::is_read_only_request(&bodies_list));
     assert!(crate::control_job::is_read_only_request(&comp_list));
     assert!(crate::control_job::is_read_only_request(&doc_list));
+    assert!(crate::control_job::is_read_only_request(&measure_req));
+    assert!(crate::control_job::is_read_only_request(&joint_list));
+    assert!(crate::control_job::is_read_only_request(&comp_links));
+    assert!(crate::control_job::is_read_only_request(&edges_req));
+    assert!(crate::control_job::is_read_only_request(&faces_req));
+    assert!(crate::control_job::is_read_only_request(&sketch_inspect));
+    assert!(crate::control_job::is_read_only_request(&joint_inspect));
     assert!(!crate::control_job::is_read_only_request(&mutate_box));
     assert!(!crate::control_job::is_read_only_request(&open_req));
     // A plugin command may change the design: it waits for the load like any change.
@@ -2413,6 +2441,9 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(!w.app.request_must_hold(&inspect_exec, true, false));
     assert!(!w.app.request_must_hold(&bodies_list, true, false));
     assert!(!w.app.request_must_hold(&comp_list, true, false));
+    assert!(!w.app.request_must_hold(&measure_req, true, false));
+    assert!(!w.app.request_must_hold(&joint_list, true, false));
+    assert!(!w.app.request_must_hold(&comp_links, true, false));
     assert!(w.app.request_must_hold(&mutate_box, true, false));
     assert!(w.app.request_must_hold(&open_req, true, false));
 }
