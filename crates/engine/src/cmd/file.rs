@@ -2773,6 +2773,8 @@ fn other_file_kind(path: &str) -> Option<&'static str> {
         Some("a point cloud")
     } else if solidcraft_io::is_drawing_path(path) {
         Some("a SolidCraft drawing")
+    } else if solidcraft_io::is_template_path(path) {
+        Some("a SolidCraft drawing template")
     } else {
         None
     }
@@ -7921,9 +7923,20 @@ Shape { geometry Box { size 2 2 2 } }",
         let dir = name_dir("other-kind");
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
-        for name in
-            ["part.step", "part.STP", "part.igs", "part.stl", "part.obj", "part.3mf", "part.glb", "part.dxf", "part.svg", "part.ply", "part.scdwg"]
-        {
+        for name in [
+            "part.step",
+            "part.STP",
+            "part.igs",
+            "part.stl",
+            "part.obj",
+            "part.3mf",
+            "part.glb",
+            "part.dxf",
+            "part.svg",
+            "part.ply",
+            "part.scdwg",
+            "part.scdwgt",
+        ] {
             let path = dir.join(name);
             for command in ["file.save_as", "file.save"] {
                 let e = s.execute(command, &json!({"path":path})).unwrap_err().to_string();

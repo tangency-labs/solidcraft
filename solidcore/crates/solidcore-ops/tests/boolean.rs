@@ -6003,6 +6003,82 @@ fn curved_pockets_touching_along_a_vertical_spline_edge_cut_after_round_trip() {
     assert!(near(got, want), "volume {got} vs closed form {want}");
 }
 
+/// #15449: a wall [0, 1] x [0, 10] x [0, 10] and a floor plate [1, 11] x [0, 10] x [-1, 0],
+/// joined into one body that touches itself along the line x = 1, z = 0 only, in two shells. A
+/// record round trip (SolidCraft's body between features) gives each shell vertices of its own,
+/// so the line comes back as two copies with two vertices at each end, the form the reporter's
+/// imported housing had. A block [0, 1] x [0, 10] x [-5, 0] joined under the wall fills the notch
+/// between the wall and the plate, coinciding with the wall's underside and the plate's side. The
+/// union related the block's edge along the line to one copy only, its faces flooded across the
+/// other copy, and it was refused: "the union deleted face .. and the solid it bounded merged
+/// into the outside". With the copies' end vertices glued first and then the copies (WR-754), it
+/// is one valid closed solid of 100 + 100 + 50 = 250: a prism along y over an 8-sided section, 10
+/// faces, 24 edges and 16 vertices.
+#[test]
+fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid() {
+    all_fixes();
+    let wall = make_box([0.0, 0.0, 0.0], [1.0, 10.0, 10.0]).unwrap();
+    let floor = make_box([1.0, 0.0, -1.0], [10.0, 10.0, 1.0]).unwrap();
+    let housing = boolean(wall, floor, BooleanOp::Union).unwrap().unwrap();
+    let (rec, _) = housing.to_record().unwrap();
+    // the round trip's form: two copies of the line, and two vertices at each of its ends
+    let at = |q: [f64; 3]| rec.vertices.iter().filter(|v| v.point == q).count();
+    assert_eq!(at([1.0, 0.0, 0.0]), 2);
+    assert_eq!(at([1.0, 10.0, 0.0]), 2);
+    let on_line = |p: [f64; 3]| p[0] == 1.0 && p[2] == 0.0;
+    let copies = rec
+        .edges
+        .iter()
+        .filter(|e| {
+            let [a, b] = e.vertices;
+            a != b
+                && on_line(rec.vertices[a as usize].point)
+                && on_line(rec.vertices[b as usize].point)
+        })
+        .count();
+    assert_eq!(copies, 2);
+    let housing = Body::from_record(&rec, true).unwrap().0;
+    assert!(near(volume(&housing), 200.0), "{}", volume(&housing));
+    let block = make_box([0.0, 0.0, -5.0], [1.0, 10.0, 5.0]).unwrap();
+    let r = boolean(housing, block, BooleanOp::Union).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(r.solid_count().unwrap(), 1);
+    assert!(near(volume(&r), 250.0), "{}", volume(&r));
+    // the section along y, (0, -5) (1, -5) (1, -1) (11, -1) (11, 0) (1, 0) (1, 10) (0, 10): 8 sides
+    // and 2 ends; the wall's and the block's faces x = 0 one face
+    assert_eq!(r.counts().unwrap(), [10, 24, 16]);
+}
+
+/// #15449's vertex glue only joins the ends of two copies of a line: two unit cubes touching at
+/// the corner (1, 1, 1) come back from a record round trip with a vertex each at that point, and
+/// no copy of a line joins them, so a union with a box [0, 1] x [0, 1] x [-1, 0] under the first
+/// cube keeps both. The result is the 1 x 1 x 2 block of the first cube and the box (6 faces,
+/// 12 edges, 8 vertices) and the second cube (6, 12, 8), still touching at the one point
+/// through two vertices: 12 faces, 24 edges, 16 vertices (15 had the corner been glued),
+/// volume 3.
+#[test]
+fn coincident_vertices_of_bodies_touching_at_a_point_are_not_glued() {
+    all_fixes();
+    let a = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let b = make_box([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]).unwrap();
+    let pair = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let (rec, _) = pair.to_record().unwrap();
+    let corner = rec
+        .vertices
+        .iter()
+        .filter(|v| v.point == [1.0, 1.0, 1.0])
+        .count();
+    assert_eq!(corner, 2, "the round trip writes the touching corner twice");
+    let pair = Body::from_record(&rec, true).unwrap().0;
+    let under = make_box([0.0, 0.0, -1.0], [1.0, 1.0, 1.0]).unwrap();
+    let r = boolean(pair, under, BooleanOp::Union).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(near(volume(&r), 3.0), "{}", volume(&r));
+    assert_eq!(r.counts().unwrap(), [12, 24, 16]);
+}
+
 #[test]
 fn union_all_mixed_touching_and_apart_preserves_volume_solids_and_validity() {
     let mut bodies = vec![
@@ -8575,6 +8651,95 @@ fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
                 }
             }
             other => failures.push(format!("lift {lift}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #24628: a ring joined on a disc of its outside radius, overlapping the disc's top by a
+/// hair, is one body. The two seams lie along each other over the overlap; at 0.001 to
+/// 0.01 the ends of that shared piece of seam became one proto vertex, the rim circles were
+/// taken for the piece, and the join was refused ("another entity is already related").
+/// The union's volume is the disc's and the ring's less the overlap: π r² h + π (r² - ri²)
+/// (h' - overlap). Its faces are the base, one outside wall, the ring's top, the bore's wall
+/// and its floor (5); its edges the four circles and the two walls' seams (6); a vertex on
+/// each circle (4).
+#[test]
+fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
+    all_fixes();
+    let circle = |r: f64, up: bool| Curve::Arc {
+        center: [0.0; 3],
+        axis: if up {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, -1.0]
+        },
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: if up { 0.0 } else { -TAU },
+        end: if up { TAU } else { 0.0 },
+    };
+    let mut failures = Vec::new();
+    // (the issue's Ø20 disc 8 thick with a Ø20/Ø14 ring 9 tall, and its Ø152/Ø114 pair)
+    for (r, ri, h, rh) in [(10.0, 7.0, 8.0, 9.0), (76.0, 57.0, 8.0, 9.0)] {
+        for overlap in [0.0, 1e-4, 1e-3, 5e-3, 1e-2, 2e-2, 0.1, 1.0] {
+            let disc = extrude(
+                &[circle(r, true)],
+                [0.0, 0.0, 1.0],
+                h,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let ring = extrude(
+                &[circle(r, true), circle(ri, false)],
+                [0.0, 0.0, 1.0],
+                rh,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            ring.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, h - overlap, 1.0],
+            ])
+            .unwrap();
+            let want = PI * r * r * h + PI * (r * r - ri * ri) * (rh - overlap);
+            match boolean(disc, ring, BooleanOp::Union) {
+                Ok(Some(u)) => {
+                    let report = u.check(CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: not valid: {}",
+                            report.text
+                        ));
+                    }
+                    if u.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: {} solids",
+                            u.solid_count().unwrap()
+                        ));
+                    }
+                    let b = u.to_record().unwrap().0;
+                    let counts = [b.faces.len(), b.edges.len(), b.vertices.len()];
+                    if counts != [5, 6, 4] {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: faces, edges, vertices {counts:?}"
+                        ));
+                    }
+                    let v = volume(&u);
+                    if (v - want).abs() > 1e-6 * want {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: V {v}, closed form {want}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("r {r} overlap {overlap}: {other:?}")),
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

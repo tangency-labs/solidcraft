@@ -462,6 +462,62 @@ fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
     assert!((measure(&s, "Rib").volume - before).abs() < 1e-6 * before);
 }
 
+/// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
+/// so the hole's rim bends with radius 5² / 12 ≈ 2.08 at the ends of its long axis) and a circle
+/// of `radius` square to the hole's top rim where it crosses the YZ plane, at (0, 5, 10).
+fn holed_block(radius: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [12, 0], "minor_radius": 5, "axes": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 10, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 5, 10], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The circle of [`holed_block`] swept round the hole's top rim by `operation`.
+fn rim_sweep(s: &mut Session, operation: &str) -> Result<Value, String> {
+    s.execute("solid.sweep", &json!({"sketch": "Ring", "path_body": "Block", "path_edges": [[0, 5, 10]], "operation": operation}))
+        .map_err(|e| e.to_string())
+}
+
+/// A circle wider than the tightest bend of the rim it is swept round folds through itself
+/// towards the bend, inside the hole. As a cut it now cuts: the cut keeps only the side of the
+/// swept wall away from the hole, which does not fold (it was refused, "Control Net doubles back
+/// on itself"), and the block passes the kernel's check. It removes more than the circle of
+/// radius 2 inside the bend does (each section of that circle lies in the wider one's), and no
+/// more than the material within 2.5 of the rim: the band of the top face within 2.5 outside the
+/// ellipse, 2.5 deep. By Steiner's formula the band's area is P · 2.5 + π · 2.5², with the
+/// ellipse's perimeter P at most π √(2 (a² + b²)).
+#[test]
+fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
+    let whole = 12000.0 - 600.0 * PI;
+    let removed = |radius: f64| {
+        let mut s = holed_block(radius);
+        assert!((measure(&s, "Block").volume - whole).abs() < 1e-6 * whole);
+        rim_sweep(&mut s, "cut").unwrap_or_else(|e| panic!("radius {radius}: {e}"));
+        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(), None, "radius {radius}");
+        whole - measure(&s, "Block").volume
+    };
+    let inside = removed(2.0);
+    let wider = removed(2.5);
+    let perimeter = PI * (2.0 * (12.0f64 * 12.0 + 5.0 * 5.0)).sqrt();
+    let reach = 2.5 * (perimeter * 2.5 + PI * 2.5 * 2.5);
+    assert!(inside > 0.0 && wider > inside && wider <= reach, "radius 2 removes {inside}, radius 2.5 removes {wider}, at most {reach}");
+}
+
+/// The same circle swept round the rim as a join keeps the fold, which lies in the hole outside
+/// the block. It is refused, saying that the swept body folds through itself and what to change.
+#[test]
+fn a_join_that_keeps_a_swept_fold_is_refused_naming_the_fold() {
+    let mut s = holed_block(2.5);
+    let e = rim_sweep(&mut s, "join").unwrap_err();
+    assert!(e.contains("folds through itself"), "{e}");
+}
+
 /// #17828: a design saved by 0.43.0, a line swept along a closed 3D spline (eight fit points round
 /// a circle of radius 25, up and down by 4 in turn) and a surface offset of one face of it. 0.43.0
 /// swept the line along the spline's 192 sample lines, a face along each, and saved the offset's

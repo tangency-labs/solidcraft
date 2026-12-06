@@ -297,6 +297,8 @@ frame.profile.properties          a profile's section properties from the librar
 frame.remove_member               removes a tube from a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.rotate_member               turns a member about its own axis; tested in crates/engine/src/cmd/frame_tests.rs
 frame.trim                        frame member ends; tested in crates/engine/src/cmd/frame_tests.rs
+gear.edit                         changes a spur gear's parameters; tested in crates/engine/src/cmd/gears_tests.rs
+gear.insert                       builds a spur gear from its parameters; tested in crates/engine/src/cmd/gears_tests.rs
 generator.check                   runs a package's declared examples in scratch designs: crates/engine/src/cmd/generator_tests.rs
 generator.code                    prints parameters as an ordering code: crates/engine/src/cmd/generator_tests.rs
 generator.insert                  an ordering code inserted as a parametric part: crates/engine/src/cmd/generator_tests.rs
@@ -630,6 +632,7 @@ sketch.replace                    2D sketch only (the sketch solver and engine t
 sketch.resume_link                projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.scale                      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.scale_ink                  stroke scaling about the selected placement: tested in crates/engine/src/cmd/sketch_3d_frame_tests.rs
+sketch.set_color                  sketch colours, display only: crates/engine/src/view_display_tests.rs
 sketch.slot.arc_center            2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
