@@ -122,48 +122,156 @@ fn queue_pose(app: &SolveApp, key: PoseKey, window: egui::Context) -> mpsc::Rece
     receive
 }
 
-/// A compact key lane. Diamonds come from the already-authored native study;
-/// dragging the lane moves time, never edits or invents a key.
-fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, keys: &[f64], label: &str) -> Option<f64> {
+type KeyTrack<'a> = &'a [(f64, f64)];
+
+const EXPLODED_KEYS: &[(f64, f64)] = &[(0.0, 0.0), (40.0, 1.0), (80.0, 0.0)];
+
+// Native motion tracks are ordered by time. Search them in place: the
+// workspace never copies a dense study or writes keys from the ruler.
+fn adjacent_key(tracks: &[KeyTrack<'_>], cursor: f64, last: f64, forward: bool) -> Option<f64> {
+    tracks
+        .iter()
+        .filter_map(|track| {
+            let at = track.partition_point(|(step, _)| if forward { *step <= cursor } else { *step < cursor });
+            let index = if forward { at } else { at.checked_sub(1)? };
+            track.get(index).map(|point| point.0).filter(|v| (0.0..=last).contains(v))
+        })
+        .reduce(|a, b| if forward { a.min(b) } else { a.max(b) })
+}
+
+fn nearby_key(tracks: &[KeyTrack<'_>], at: f64, last: f64, radius: f64) -> Option<f64> {
+    tracks
+        .iter()
+        .flat_map(|track| {
+            let at = track.partition_point(|(step, _)| *step < at);
+            [at.checked_sub(1).and_then(|i| track.get(i)), track.get(at)]
+        })
+        .flatten()
+        .map(|point| point.0)
+        .filter(|key| (0.0..=last).contains(key) && (*key - at).abs() <= radius)
+        .min_by(|a, b| (*a - at).abs().total_cmp(&(*b - at).abs()))
+}
+
+fn ruler_spacing(last: f64, width: f32) -> f64 {
+    // At very short durations label frames; otherwise prefer clean fractions
+    // of seconds and standard whole-second intervals.
+    let target = last / f64::from((width / 90.0).floor().max(1.0));
+    const INTERVALS: &[f64] = &[1.0, 2.0, 4.0, 6.0, 12.0, 24.0, 48.0, 120.0, 240.0, 480.0, 720.0, 1440.0, 2880.0, 7200.0];
+    INTERVALS.iter().copied().find(|step| *step >= target).unwrap_or_else(|| (target / 14_400.0).ceil() * 14_400.0)
+}
+
+fn time_text(step: f64) -> String {
+    format!("{:.2}", step / FPS).trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn key_bins(tracks: &[KeyTrack<'_>], last: f64, count: usize) -> Vec<Option<f64>> {
+    let mut bins = vec![None; count + 1];
+    let span = last / count as f64;
+    for track in tracks {
+        let start = track.partition_point(|(step, _)| *step < 0.0);
+        let end = track.partition_point(|(step, _)| *step < last);
+        if track.get(end).is_some_and(|point| point.0 == last) {
+            bins[count] = Some(last);
+        }
+        let mut tail = &track[start..end.max(start)];
+        while let Some(&(step, _)) = tail.first() {
+            if !step.is_finite() {
+                break;
+            }
+            let bin = ((step / span).floor() as usize).min(count - 1);
+            let slot = &mut bins[bin];
+            // Use one actual key as the representative, not the bin centre.
+            if slot.is_none_or(|old| step < old) {
+                *slot = Some(step);
+            }
+            let upper = (bin + 1) as f64 * span;
+            let skip = tail.partition_point(|(s, _)| *s < upper).max(1);
+            tail = &tail[skip..];
+        }
+    }
+    bins
+}
+
+fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, tracks: &[KeyTrack<'_>], label: &str) -> Option<f64> {
     let t = Tokens::get();
     let width = ui.available_width();
-    if width <= 2.0 * t.space_8 {
+    if width <= 2.0 * t.space_12 {
         return None;
     }
-    let (r, hit) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::click_and_drag());
-    let left = r.left() + t.space_8;
-    let right = r.right() - t.space_8;
-    crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, r.center().y));
-    crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, r.center().y));
-    // Like a media timeline, time increases left to right even with RTL chrome.
-    let at = |step: f64| egui::lerp(left..=right, (step / last).clamp(0.0, 1.0) as f32);
-    let y = r.center().y;
+    let (r, hit) = ui.allocate_exact_size(egui::vec2(width, t.control_height + t.space_16), egui::Sense::click_and_drag());
+    let left = r.left() + t.space_12;
+    let right = r.right() - t.space_12;
+    let y = r.bottom() - t.space_10;
+    crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, y));
+    crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, y));
+    // Time increases left to right, including with RTL chrome.
+    let x_at = |step: f64| egui::lerp(left..=right, (step / last).clamp(0.0, 1.0) as f32);
+    let step_at = |x: f32| f64::from(((x - left) / (right - left)).clamp(0.0, 1.0)) * last;
+    let hover_radius = last * f64::from(t.space_8 / (right - left));
+    let hovered_key = hit.hover_pos().filter(|p| (p.y - y).abs() <= t.space_8).and_then(|p| nearby_key(tracks, step_at(p.x), last, hover_radius));
     let painter = ui.painter_at(r);
     let accent = if ui.is_enabled() { t.accent } else { t.text_dim };
-    painter.rect_filled(r, t.radius_sm, if hit.hovered() { t.hover } else { t.panel });
+    let ruler_y = r.top() + t.space_8;
+    let font = egui::FontId::monospace(t.font_small);
+    painter.rect_filled(r, t.radius_sm, t.panel);
     painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], egui::Stroke::new(1.0, t.text_dim));
-    painter.line_segment([egui::pos2(left, y), egui::pos2(at(cursor), y)], egui::Stroke::new(2.0, accent));
-    for step in keys.iter().copied().filter(|v| v.is_finite() && (0.0..=last).contains(v)) {
-        let x = at(step);
+    let spacing = ruler_spacing(last, right - left);
+    let mut tick = spacing;
+    while tick < last && x_at(tick) < right - t.space_24 * 2.0 {
+        let x = x_at(tick);
+        painter.line_segment([egui::pos2(x, ruler_y + t.space_8), egui::pos2(x, y - t.space_6)], egui::Stroke::new(1.0, t.border));
+        ui_kit::paint_anchored(&painter, egui::pos2(x, ruler_y), egui::Align2::CENTER_CENTER, time_text(tick), font.clone(), t.text_dim);
+        tick += spacing;
+    }
+    if right - left >= 60.0 {
+        ui_kit::paint_anchored(&painter, egui::pos2(left, ruler_y), egui::Align2::LEFT_CENTER, "0", font.clone(), t.text);
+        ui_kit::paint_anchored(&painter, egui::pos2(right, ruler_y), egui::Align2::RIGHT_CENTER, format!("{} s", time_text(last)), font, t.text);
+    }
+
+    let x = x_at(cursor);
+    let tip = ruler_y + t.space_6;
+    painter.line_segment([egui::pos2(x, tip), egui::pos2(x, r.bottom() - t.space_2)], egui::Stroke::new(1.5, accent));
+    painter.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(x - 4.0, tip), egui::pos2(x + 4.0, tip), egui::pos2(x, tip + 5.0)],
+        accent,
+        egui::Stroke::NONE,
+    ));
+    let count = (((right - left) / t.space_8) as usize).clamp(1, 512);
+    for step in key_bins(tracks, last, count).into_iter().flatten() {
+        let x = x_at(step);
+        let highlighted = hovered_key == Some(step) || (step - cursor).abs() < 1e-6;
+        let size = if highlighted { t.space_6 } else { t.space_4 + 1.0 };
+        let ink = if highlighted { accent } else { t.text };
         painter.add(egui::Shape::convex_polygon(
-            vec![egui::pos2(x, y - 4.0), egui::pos2(x + 4.0, y), egui::pos2(x, y + 4.0), egui::pos2(x - 4.0, y)],
-            accent,
-            egui::Stroke::NONE,
+            vec![egui::pos2(x, y - size), egui::pos2(x + size, y), egui::pos2(x, y + size), egui::pos2(x - size, y)],
+            ink,
+            egui::Stroke::new(1.0, t.panel),
         ));
     }
-    let x = at(cursor);
-    painter.line_segment([egui::pos2(x, r.top() + 1.0), egui::pos2(x, r.bottom() - 1.0)], egui::Stroke::new(1.5, accent));
-    let hit = hit.backing_on_hover_text(label);
+    let tip = if let Some(step) = hovered_key { format!("{:.3} s", step / FPS) } else { label.to_owned() };
+    let hit = hit.backing_on_hover_text(tip);
     hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), cursor, label));
     if (hit.clicked() || hit.dragged() || hit.drag_started())
         && let Some(p) = hit.interact_pointer_pos()
     {
-        return Some((f64::from(((p.x - left) / (right - left)).clamp(0.0, 1.0)) * last).round());
+        if hit.clicked()
+            && let Some(key) = hovered_key
+        {
+            return Some(key);
+        }
+        return Some(step_at(p.x).round());
     }
     if hit.has_focus() && ui.is_enabled() {
-        let movement = ui.input(|input| i32::from(input.key_pressed(egui::Key::ArrowRight)) - i32::from(input.key_pressed(egui::Key::ArrowLeft)));
+        let (movement, key_jump) = ui.input(|input| {
+            let direction = i32::from(input.key_pressed(egui::Key::ArrowRight)) - i32::from(input.key_pressed(egui::Key::ArrowLeft));
+            (direction, input.modifiers.shift)
+        });
         if movement != 0 {
-            return Some((cursor.round() + f64::from(movement)).clamp(0.0, last));
+            return if key_jump {
+                adjacent_key(tracks, cursor, last, movement > 0)
+            } else {
+                Some((cursor.round() + f64::from(movement)).clamp(0.0, last))
+            };
         }
     }
     None
@@ -252,7 +360,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::scenario::publish_handle("animation:clips", menu.rect.center());
                 });
                 if clip_action(ui, tr!(app, "animation.workspace.edit_keys"), "motion_link", idle, row_width).clicked() {
-                    open_timeline(app, state.selected, if state.selected == prior { state.cursor.round() } else { 0.0 });
+                    open_timeline(app, state.selected, if state.selected == prior { state.cursor } else { 0.0 });
                 }
                 if clip_action(ui, tr!(app, "cmd.explode_create"), "explode", idle, row_width).clicked() {
                     app.start("explode.create");
@@ -280,6 +388,23 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             let last = f64::from(steps);
             state.cursor = state.cursor.min(last);
+            let tracks: Vec<KeyTrack<'_>> = match state.selected {
+                Some(Clip::Study(id)) => app
+                    .session
+                    .doc
+                    .assembly
+                    .studies
+                    .iter()
+                    .find(|study| study.id == id)
+                    .into_iter()
+                    .flat_map(|study| study.keys.iter().map(|track| track.points.as_slice()))
+                    .collect(),
+                Some(Clip::Exploded(_)) if state.back => vec![EXPLODED_KEYS],
+                Some(Clip::Exploded(_)) => vec![&EXPLODED_KEYS[..2]],
+                None => Vec::new(),
+            };
+            let timeline_label = tr!(app, "animation.workspace.timeline");
+            ui_kit::section_heading(ui, timeline_label);
             ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
                 let interactive = idle && state.selected.is_some();
                 let labels = ui_kit::PlayLabels { play: tr!(app, "ui.point_cloud_play"), stop: tr!(app, "ui.point_cloud_pause") };
@@ -308,26 +433,23 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
                 });
                 ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
+                for (forward, label, icon, handle) in [
+                    (false, tr!(app, "animation.workspace.previous_key"), "timeline_back", "animation:key:previous"),
+                    (true, tr!(app, "animation.workspace.next_key"), "timeline_forward", "animation:key:next"),
+                ] {
+                    let key = adjacent_key(&tracks, state.cursor, last, forward);
+                    let response = clip_action(ui, label, icon, interactive && key.is_some(), row_width);
+                    crate::scenario::publish_target(handle, response.rect);
+                    if response.clicked()
+                        && let Some(key) = key
+                    {
+                        state.cursor = key;
+                        state.playing = false;
+                    }
+                }
             });
-            let keys: Vec<f64> = match state.selected {
-                Some(Clip::Study(id)) => app
-                    .session
-                    .doc
-                    .assembly
-                    .studies
-                    .iter()
-                    .find(|s| s.id == id)
-                    .into_iter()
-                    .flat_map(|s| &s.keys)
-                    .flat_map(|track| track.points.iter().map(|(step, _)| *step))
-                    .take(4096)
-                    .collect(),
-                Some(Clip::Exploded(_)) if state.back => vec![0.0, 40.0, 80.0],
-                Some(Clip::Exploded(_)) => vec![0.0, 40.0],
-                None => Vec::new(),
-            };
             if state.selected.is_some() {
-                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &keys, tr!(app, "animation.workspace.timeline"))).inner;
+                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &tracks, timeline_label)).inner;
                 if let Some(at) = scrub {
                     state.cursor = at;
                     state.playing = false;
@@ -405,6 +527,34 @@ mod tests {
         assert_eq!(frame_at(720.0, 1440), (60, 120));
         assert_eq!(frame_at(1440.0, 1440), (120, 120));
         assert_eq!(frame_at(40.0, 80), (40, 80));
+    }
+
+    #[test]
+    fn timeline_navigates_native_keys_without_rounding_or_inventing_keys() {
+        let a = [(0.0, 0.0), (3.25, 0.4), (12.0, 1.0)];
+        let b = [(-1.0, 0.0), (3.25, 0.2), (9.5, 0.4), (20.0, 1.0)];
+        let tracks: &[KeyTrack<'_>] = &[&a, &b];
+        assert_eq!(adjacent_key(tracks, 0.0, 12.0, false), None);
+        assert_eq!(adjacent_key(tracks, 0.0, 12.0, true), Some(3.25));
+        assert_eq!(adjacent_key(tracks, 12.0, 12.0, false), Some(9.5));
+        assert_eq!(adjacent_key(tracks, 12.0, 12.0, true), None);
+        assert_eq!(nearby_key(tracks, 3.2, 12.0, 0.1), Some(3.25));
+        assert_eq!(nearby_key(tracks, 9.5, 12.0, 7.0), Some(9.5));
+        assert_eq!(nearby_key(tracks, 0.25, 12.0, 0.25), Some(0.0));
+        assert_eq!(nearby_key(tracks, 6.0, 12.0, 0.1), None);
+        let bins = key_bins(tracks, 12.0, 12);
+        assert_eq!(bins[0], Some(0.0));
+        assert_eq!(bins[3], Some(3.25));
+        assert_eq!(bins[12], Some(12.0));
+    }
+
+    #[test]
+    fn ruler_stays_legible_when_widened_or_zoomed_out() {
+        assert_eq!(ruler_spacing(72.0, 720.0), 12.0);
+        assert_eq!(ruler_spacing(72.0, 240.0), 48.0);
+        assert_eq!(ruler_spacing(100_000.0, 75.0), 100_800.0);
+        assert_eq!(time_text(24.0), "1");
+        assert_eq!(time_text(6.0), "0.25");
     }
 
     #[test]
