@@ -631,8 +631,12 @@ impl Error {
     /// by sweeping it some other way) asks this rather than matching the number, so it stays
     /// correct when the status leaves the error (RFC 0024 §7.2, §7.3 item 2, §7.4).
     #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
     pub const fn is_axis_inside_face(&self) -> bool {
-        false
+        matches!(
+            self,
+            Error::Status(solidcore::error::SM_ERR_AXIS_INSIDE_FACE)
+        )
     }
 
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
