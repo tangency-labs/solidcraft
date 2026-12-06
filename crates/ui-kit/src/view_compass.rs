@@ -149,28 +149,29 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
             action = Some(ViewAction::Snap { axis: name, direction: *d });
         }
     }
+    let may_act = hover.is_some() && !compass.orbiting;
     let home = Rect::from_center_size(pos2(c.x - 37.0, c.y - 37.0), vec2(18.0, 18.0));
     solidcraft_ui_registry::publish_target("axis_view:home", home);
     let hr = ui.interact(home, ui.scope_id().with("axis_view_home"), Sense::click());
+    let home_hovered = may_act && hr.hovered();
     // The home button sits in its own small round chip.
-    painter.circle(home.center(), 12.0, t.overlay.gamma_multiply(if hr.hovered() { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
+    painter.circle(home.center(), 12.0, t.overlay.gamma_multiply(if home_hovered { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
     crate::icons::paint_icon(&painter, home, "home", f32::from(t.icon.a()) / 255.0);
     // Cursors: a grabbing hand while orbiting, an open hand over the circle, a pointer on the home
     // chip (the axis ends keep their pointing hand).
-    if hr.hovered() {
+    if home_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     } else if compass.orbiting {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if in_circle && hovered.is_none() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    if hr.backing_on_hover_text(&compass.home_label).clicked() {
+    if may_act && hr.backing_on_hover_text(&compass.home_label).clicked() {
         action = Some(ViewAction::Home);
     }
     if let Some(label) = &compass.turn_around_label {
         let turn = Rect::from_center_size(pos2(c.x + 37.0, c.y - 37.0), vec2(18.0, 18.0));
         solidcraft_ui_registry::publish_target("axis_view:turn_around", turn);
-        let may_act = hover.is_some() && !compass.orbiting;
         // Register the click target before movement and press can arrive together next frame.
         let response = ui.interact(turn, ui.scope_id().with("axis_view_turn_around"), Sense::click());
         let hovered = may_act && response.hovered();

@@ -334,7 +334,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     crate::scenario::publish_rect("axis_view:outer", outer);
     let (c, radius, scale) = disc(app, rect);
     let orbiting = axis_view_orbit(app, ui, rect, true);
-    let active = orbiting || ui.rect_contains_pointer(outer);
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
+    let active = orbiting || (!dragging && ui.rect_contains_pointer(outer));
     let t = Tokens::get().navigator(active);
     crate::scenario::publish_count("navigator:active", f64::from(u8::from(active)));
     let ppp = ui.ctx().pixels_per_point();
@@ -342,7 +343,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     let side = px * SS;
     let image = Rect::from_center_size(c, vec2(px as f32, px as f32) / ppp);
     let step = image.width() / side as f32;
-    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
+    let hover = (!dragging)
+        .then(|| ui.input(|i| i.pointer.hover_pos()))
+        .flatten()
+        .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
     let mesh = &shape.mesh;
     let key = (shape.id, app.cam.basis());
     let cam = app.cam;
