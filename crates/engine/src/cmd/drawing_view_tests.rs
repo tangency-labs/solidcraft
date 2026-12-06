@@ -8,8 +8,8 @@ use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::view::{Diagonal, QuarterTurn};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_view::ProjectedSide;
-use solidcraft_geom::paper::NoPictures;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::{NoPictures, ObjectKind};
 
 use super::*;
 use crate::drawing_scene::tests::{
@@ -3428,6 +3428,68 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
 }
 
+/// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is
+/// 20 mm tall on its sheet, 40 with an overlay of the design's placement. Inspect says what each
+/// overlay draws; a projected view follows its parent's overlays until it sets its own, `[]` too.
+#[test]
+fn an_overlay_grows_its_views_boundary_and_projected_views_follow_it() {
+    let (mut s, view, hinge) = hinge_pair();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    assert!((height(&mut s, view) - 20.0).abs() < 1e-6);
+    let steps = s.undo.len();
+    let reply = edit_view(&mut s, view, json!({"overlays": ["designed", [{"joint": "Hinge", "values": [45]}]]}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["overlays"]), steps + 1));
+    assert!((height(&mut s, view) - 40.0).abs() < 1e-6);
+    let overlays = inspect_view(&mut s, view)["settings"]["overlays"].clone();
+    let saved = json!(["designed", {"joints": [{"joint": hinge, "values": [std::f64::consts::FRAC_PI_4]}]}]);
+    assert_eq!((&overlays["value"], &overlays["from"], &overlays["set"]), (&saved, &json!("this"), &saved), "{overlays}");
+    assert_eq!(overlays["drawn"][0], json!({}), "{overlays}");
+    assert_eq!(overlays["drawn"][1]["drawn"], json!([{"joint": hinge, "name": "Hinge", "values": [45.0]}]), "{overlays}");
+    let (_, below) = create(&mut s, PROJECTED, json!({"parent": ids::encode(view), "side": "below", "place": {"at": [150, 60]}}));
+    let followed = inspect_view(&mut s, below)["settings"]["overlays"].clone();
+    assert_eq!((&followed["value"], &followed["from"]), (&saved, &json!("parent")), "{followed}");
+    edit_view(&mut s, below, json!({"overlays": []}));
+    let own = inspect_view(&mut s, below)["settings"]["overlays"].clone();
+    assert_eq!((&own["value"], &own["from"]), (&json!([]), &json!("this")), "{own}");
+}
+
+/// A base view with no scale is fitted to what it draws, its overlays included, as its boundary
+/// holds them: the hinge posed with its leaf up (40 x 20 mm from the top) with an overlay of the
+/// design's placement (the leaf flat beyond it, off the model's middle) takes a smaller preset than
+/// the posed hinge alone, and its boundary stays inside the sheet's drawing space.
+#[test]
+fn a_base_view_fits_its_overlays_as_well_as_its_own_parts() {
+    let (mut s, ..) = hinge_pair();
+    let up = json!([{"joint": "Hinge", "values": [90]}]);
+    let posed = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up})).0;
+    let overlaid = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up, "overlays": ["designed"]})).0;
+    let factor = |made: &Value| made["scale"]["factor"].as_f64().unwrap();
+    assert!(factor(&overlaid) < factor(&posed), "{overlaid} {posed}");
+    assert_eq!(overlaid["scale"]["fitted"], true, "{overlaid}");
+    assert!(overlaid.get("outside").is_none(), "{overlaid}");
+}
+
+/// Overlays keep their limits when asked for, as on reading: a 9th is refused before any joint is
+/// looked up, and each is a position `pose` takes. A shaded view doesn't draw overlays yet: an edit
+/// that would give one to it, or make an overlaid view shaded, is refused, and the view is unchanged.
+#[test]
+fn overlays_keep_their_limits_and_shaded_views_refuse_them() {
+    let (mut s, view, _) = hinge_pair();
+    let posed = json!([{"joint": "Hinge", "values": [90]}]);
+    let e = edit_refused(&mut s, view, json!({"overlays": vec![posed.clone(); 9]}));
+    assert!(e.contains("at most 8 overlays"), "{e}");
+    edit_view(&mut s, view, json!({"overlays": vec![posed.clone(); 8]}));
+    let e = edit_refused(&mut s, view, json!({"overlays": [[{"joint": "No such joint", "values": [1]}]]}));
+    assert!(e.contains("No such joint"), "{e}");
+    let e = edit_refused(&mut s, view, json!({"visual_style": "shaded"}));
+    assert!(e.contains("not supported yet: a shaded view with overlays"), "{e}");
+    edit_view(&mut s, view, json!({"overlays": null}));
+    edit_view(&mut s, view, json!({"visual_style": "shaded"}));
+    let e = edit_refused(&mut s, view, json!({"overlays": [posed]}));
+    assert!(e.contains("not supported yet: a shaded view with overlays"), "{e}");
+    assert_eq!(saved(&s, view).settings.overlays, None);
+}
+
 /// Drawing a view in a position of its own changes nothing in the design: the joint keeps its value,
 /// the occurrences their placements, and nothing is left moved. The edit is one undo step.
 #[test]
@@ -5624,17 +5686,65 @@ fn a_default_section_view_moves_on_past_a_view_on_its_place() {
     assert_clear_and_on_the_sheet(&mut s, section, "moved on up");
 }
 
-/// With no clear place along its side, a default section view keeps the place beside its parent and
-/// `drawing.check` lists it, as before (B24, plan A). A 40 x 30 x 60 mm block drilled 10 mm through
+fn view_boundary_in_scene(s: &Session, id: u64) -> Aabb2 {
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(s, drawing, saved(s, id).sheet).unwrap();
+    scene.objects.iter().find(|object| object.object == id && object.kind == ObjectKind::View).unwrap().boundary_mm.unwrap()
+}
+
+#[test]
+fn a_default_section_view_moves_back_inside_the_drawing_space() {
+    // At 1:2 the parent is 50 x 10 and the section is 50 x 25. The 20 mm gap puts the section
+    // 13 mm past the top border or 13 mm into the compact title block. At y=265 the section
+    // would need to come back 28 mm to fit, more than the gap to its parent permits.
+    for (at, projection, min, max, outside) in [
+        ([210.0, 250.0], "third", [185.0, 262.0], [235.0, 287.0], false),
+        ([350.0, 96.0], "first", [325.0, 59.0], [375.0, 84.0], false),
+        ([210.0, 265.0], "third", [185.0, 290.0], [235.0, 315.0], true),
+    ] {
+        let mut s = block();
+        run(&mut s, "drawing.create", json!({"projection": projection}));
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "compact"}));
+        let (_, parent) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": at}));
+        let line = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+        let (_, section) = create(&mut s, SECTION, json!({"parent": ids::encode(parent), "line": line}));
+        let actual = view_boundary_in_scene(&s, section);
+        assert!((actual.min - Vec2::from(min)).len() < EPS && (actual.max - Vec2::from(max)).len() < EPS, "from {at:?}: {actual:?}");
+        let check = run(&mut s, "drawing.check", json!({"sheet": "Sheet 1"}));
+        let findings = check["findings"].as_array().unwrap().iter().filter(|f| f["object"] == json!({"kind": "view", "id": ids::encode(section)}));
+        let kinds: Vec<&str> =
+            findings.filter_map(|f| f["kind"].as_str()).filter(|kind| matches!(*kind, "outside_sheet" | "overlapping_views")).collect();
+        assert_eq!(kinds, if outside { &["outside_sheet"][..] } else { &[] }, "from {at:?}: {check}");
+    }
+}
+
+#[test]
+fn a_default_auxiliary_view_moves_back_inside_the_drawing_space_along_its_projectors() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 40, "body_name": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[60, 15, 40]], "distance": 15, "body": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (_, parent) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [210, 181]}));
+    let (_, aux) = create(&mut s, AUXILIARY, json!({"parent": ids::encode(parent), "face": {"point": [52.5, 15.0, 32.5]}}));
+    // The unfolded lower left is [250, 221]. The 45-degree projectors keep x - y = 29
+    // there as the view slides down and left until its top touches the border.
+    let actual = view_boundary_in_scene(&s, aux);
+    assert!((actual.max.y - 287.0).abs() < EPS && (actual.min.x - actual.min.y - 29.0).abs() < EPS, "{actual:?}");
+    assert_clear_and_on_the_sheet(&mut s, aux, "moved down and left along the projectors");
+}
+
+/// A default section view seeks a clear place along its side and `drawing.check` lists it if none
+/// fits. A 40 x 30 x 60 mm block drilled 10 mm through
 /// along z, its standard views at their fitted scale (third angle on ANSI B, first angle on A3), and
 /// a full section of the top view across the hole. Every section keeps the top view's x range, so it
 /// is never moved sideways off its projectors. Looking toward the front view its place shares paper
 /// with the front view, and the way on past it leaves the drawing space: in third angle 20 mm below
 /// the front view puts the section's 60 mm under the 10 mm border, and in first angle 20 mm above it
 /// puts the section's bottom past the 287 mm top of A3's drawing space. Looking the other way the
-/// place is already off the paper. So all four keep their place and are listed.
+/// default place is outside the border. Closing the gap brings the third-angle section inside,
+/// while the first-angle section still cannot fit on its side.
 #[test]
-fn a_default_section_view_without_room_keeps_its_place_and_is_listed() {
+fn a_default_section_view_only_moves_when_there_is_room_on_its_side() {
     for projection in ["third", "first"] {
         for arrows in ["left", "right"] {
             let mut part = Session::default();
@@ -5658,6 +5768,10 @@ fn a_default_section_view_without_room_keeps_its_place_and_is_listed() {
             let theirs = inspect_view(&mut s, top);
             let (their_lo, their_hi) = (point(&theirs["boundary_mm"]["min"]), point(&theirs["boundary_mm"]["max"]));
             assert!((lo.x - their_lo.x).abs() < EPS && (hi.x - their_hi.x).abs() < EPS, "{case}: lined up with the top view: {made} {theirs}");
+            if projection == "third" && arrows == "right" {
+                assert_clear_and_on_the_sheet(&mut s, section, &case);
+                continue;
+            }
             // beside the top view, 20 mm past it, on the side the projection gives
             let gap = if lo.y > their_hi.y { lo.y - their_hi.y } else { their_lo.y - hi.y };
             assert!((gap - 20.0).abs() < EPS, "{case}: kept 20 mm past the top view: {made} {theirs}");
@@ -6772,4 +6886,100 @@ fn a_view_of_a_linked_design_cant_follow_its_eyes() {
     s.doc_mut().put_drawing(Arc::new(d));
     let e = edit_refused(&mut s, view, json!({"shows": "design"}));
     assert!(e.contains("not supported yet: following the eyes of a linked design"), "{e}");
+}
+
+/// The W23 assembly sheet's assembly (#11773) from its command script, and the occurrences the
+/// script names: the plate, the two holders and the block placed in each.
+fn assembly_sheet() -> (Session, [u64; 4]) {
+    let (session, named) = crate::tests::w23_assembly_sheet();
+    (session, ["plate", "first_holder", "second_holder", "block"].map(|name| named[name]))
+}
+
+/// Saved top views of the W23 assembly sheet at 1:1 that choose what they draw (#11873, #11773),
+/// each size worked out by hand in the fixture's `hand_views`. The plate is 120 x 80; a holder's
+/// block is 20 x 20 at x 40..60 and its screws are Ø6 at x 35, so one holder is 28 x 28 and both,
+/// 40 apart along Y, 28 x 68. The second holder moved 30 along Y or deleted changes only the views
+/// that draw it: the one that hides it never changes, and the one that draws only it is a
+/// placeholder once it's gone. The drawing's record never changes with the model; undo, and save
+/// and reopen, give the sizes as made. Every model edit is made with the drawing closed.
+#[test]
+fn the_assembly_sheets_views_keep_what_they_show_through_the_model() {
+    let (mut s, [plate, first, second, block]) = assembly_sheet();
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = s.drawing("test").unwrap().id;
+    let mut base = |at: [f64; 2], choice: Value| {
+        let mut p = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": at});
+        for (key, value) in choice.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        run(&mut s, "drawing.view.base", p)["view"].clone()
+    };
+    let views = [
+        base([100.0, 100.0], json!({})),
+        base([250.0, 100.0], json!({"source": {"occurrences": [[first]]}})),
+        base([350.0, 100.0], json!({"source": {"occurrences": [[first], [second]]}})),
+        base([100.0, 300.0], json!({"hide": [[plate]]})),
+        base([250.0, 300.0], json!({"source": {"occurrences": [[first, block]]}})),
+        base([350.0, 300.0], json!({"source": {"occurrences": [[first]]}, "hide": [[first, block]]})),
+        base([480.0, 100.0], json!({"source": {"occurrences": [[second]]}})),
+        base([480.0, 300.0], json!({"hide": [[second]]})),
+    ];
+    // The hand-worked expectations are defined once in cases.json, checked against
+    // assembly.json by the static fixture validator in the upstream CI job.
+    let contract: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let hand_views = contract["hand_views"]["views"].as_array().unwrap();
+    assert_eq!(hand_views.len(), views.len(), "one expectation for each saved view");
+    let sizes = |when: &str| -> [Option<[f64; 2]>; 8] {
+        std::array::from_fn(|i| {
+            let size = &hand_views[i][when];
+            if size == "placeholder" {
+                None
+            } else {
+                let values = size.as_array().unwrap_or_else(|| panic!("hand_views[{i}].{when} must be a pair or placeholder"));
+                assert_eq!(values.len(), 2, "hand_views[{i}].{when} has exactly two sides");
+                Some([values[0].as_f64().unwrap(), values[1].as_f64().unwrap()])
+            }
+        })
+    };
+    let authored = s.drawing("test").unwrap().to_json().unwrap();
+    // A view's boundary is read from the display mesh, whose chords sit inside a round screw: never
+    // wider than worked out, and within 0.01 mm of it. `None` is a placeholder with nothing chosen.
+    let expect = |s: &mut Session, when: &str, want: [Option<[f64; 2]>; 8]| {
+        for (i, (view, want)) in views.iter().zip(want).enumerate() {
+            let read = run(s, INSPECT, json!({"view": view}));
+            let Some(want) = want else {
+                let extents = (&read["extents"]["status"], &read["extents"]["provenance"]);
+                assert_eq!(extents, (&json!("placeholder"), &json!("nothing_chosen")), "{when}, view {i}: {read}");
+                continue;
+            };
+            let (size, _) = boundary(&read);
+            for (got, want) in [(size.x, want[0]), (size.y, want[1])] {
+                assert!(got <= want + EPS && want - got < 0.01, "{when}, view {i}: {got}, want {want}");
+            }
+        }
+    };
+    let on_the_model = crate::drawing_scene::tests::in_the_model;
+    let as_made = sizes("as_made");
+    expect(&mut s, "as made", as_made);
+
+    // The second holder 30 along Y: its block reaches y 100, its screws y 98.
+    on_the_model(&mut s, "occurrence.move", json!({"occurrence": second, "space": "world", "translate": [0, 30, 0]}));
+    let moved = sizes("second_holder_moved");
+    expect(&mut s, "second holder moved", moved);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), authored, "the record never changes with the model");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    expect(&mut s, "move undone", as_made);
+
+    // The second holder deleted: the corner screws end at y 68, the first holder's start at y 2.
+    on_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    let deleted = sizes("second_holder_deleted");
+    expect(&mut s, "second holder deleted", deleted);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), authored, "the paths stay, for an undo");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    expect(&mut s, "delete undone", as_made);
+
+    // Saved and opened again: the same record and the same sizes.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
+    assert_eq!(opened.drawing("test").unwrap().to_json().unwrap(), authored, "opened again");
+    expect(&mut opened, "opened again", as_made);
 }

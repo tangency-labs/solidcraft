@@ -106,16 +106,56 @@ pub(crate) struct ChatJobs {
 }
 
 impl ChatJobs {
-    /// Whether this tab has any queued or in-flight agent chat tool work.
+    /// Whether this tab has any queued or in-flight control work (agent chat or background MCP).
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty()
+    }
+
+    /// Whether this tab has any queued or in-flight agent chat tool work (excluding external MCP).
+    pub(crate) fn has_chat_work(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            || self.answering.iter().any(crate::control_job::ControlJob::is_chat)
+            || self.held.iter().any(|r| r.chat_turn.is_some())
+    }
+
+    /// Cancel and refuse queued or in-flight agent chat requests (`chat_turn.is_some()`), leaving
+    /// external MCP requests on this tab untouched.
+    pub(crate) fn cancel_chat(&mut self) {
+        let mut kept = std::collections::VecDeque::new();
+        while let Some(req) = self.held.pop_front() {
+            if req.chat_turn.is_some() {
+                req.ticket.cancel();
+                let _ = req.reply.send(crate::control::cancelled_chat_response());
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.held = kept;
+        if self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            && let Some(job) = self.job.take()
+        {
+            job.cancel_for_close();
+        }
+        let mut i = 0;
+        while i < self.answering.len() {
+            if self.answering[i].is_chat() {
+                self.answering.remove(i).cancel_for_close();
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Cancel and refuse every queued or in-flight request (when the tab closes or is replaced).
     pub(crate) fn cancel_all(&mut self) {
         for req in self.held.drain(..) {
             req.ticket.cancel();
-            let _ = req.reply.send(crate::control::cancelled_chat_response());
+            let reply = if req.chat_turn.is_some() {
+                crate::control::cancelled_chat_response()
+            } else {
+                serde_json::json!({"ok": false, "error": "the design tab was closed"})
+            };
+            let _ = req.reply.send(reply);
         }
         if let Some(job) = self.job.take() {
             job.cancel_for_close();

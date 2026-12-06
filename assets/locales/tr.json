@@ -1431,7 +1431,7 @@
   "cmd.file_copy": "Tasarım Dosyasını Kopyala",
   "cmd.file_export": "Dışa aktar",
   "cmd.file_gerber_files": "PCB Dosyaları",
-  "cmd.file_insert_gerber": "PCB Ekle (Gerber)",
+  "cmd.file_insert_gerber": "PCB Ekle",
   "cmd.file_insert_mesh": "Ağ ekle",
   "cmd.file_insert_step": "STEP ekle",
   "cmd.file_move": "Tasarım Dosyasını Taşı",
