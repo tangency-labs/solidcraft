@@ -354,6 +354,20 @@ pub const DRAWING_EXT: &str = "scdwg";
 pub fn is_drawing_path(path: &str) -> bool {
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(DRAWING_EXT))
 }
+
+/// Drawing template file extension (`drawing.template.save`): a drawing container holding the
+/// template's sheets. Short and plain for the browsers' file pickers, as [`DRAWING_EXT`].
+pub const TEMPLATE_EXT: &str = "scdwgt";
+/// Every container extension a template is read from: [`TEMPLATE_EXT`], and [`DRAWING_EXT`], as a
+/// template is a drawing container without views (templates were saved as drawing files before).
+/// Templates are only written as [`TEMPLATE_EXT`].
+pub const TEMPLATE_EXTS: [&str; 2] = [TEMPLATE_EXT, DRAWING_EXT];
+
+/// Is this a file name a template container is read from (`.scdwgt`, or a `.scdwg` drawing), any
+/// case? A plain `.json` template is not a container and is not one.
+pub fn is_template_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| TEMPLATE_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
 /// Largest design file read by default; the desktop app may raise it ([`limits`], #4086).
 pub const MAX_DESIGN_BYTES: usize = 256 << 20;
 

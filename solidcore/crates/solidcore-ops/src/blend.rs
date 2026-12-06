@@ -777,15 +777,19 @@ fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
         return error;
     }
     match (s.narrowing_vertex(), &error) {
-        (
-            Some(p),
-            Error::Status(..)
-            | Error::BlendFailed { .. }
-            | Error::Unsupported(..)
-            | Error::CornerUnsupported { .. },
-        ) => Error::FaceClosesToPoint {
-            at: Some([p.x, p.y, p.z]),
-        },
+        (Some(p), e)
+            if e.is_generic_kernel_failure()
+                || matches!(
+                    e,
+                    Error::BlendFailed { .. }
+                        | Error::Unsupported(..)
+                        | Error::CornerUnsupported { .. }
+                ) =>
+        {
+            Error::FaceClosesToPoint {
+                at: Some([p.x, p.y, p.z]),
+            }
+        }
         _ => error,
     }
 }
@@ -1292,6 +1296,7 @@ fn pass(
 ///
 /// # Errors
 /// Those of [`pass_turning_seams`] and of the checks.
+#[allow(deprecated)] // an unsound pass is the kernel's bare `SM_ERR`
 fn pass_turning_seams_sound(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1362,6 +1367,7 @@ fn pass_turning_seams(
 /// (solidcore#3459): insertion finds no vertex sector for the rail's piece one period off
 /// (status 1006), or a closed round's end row misses its start at the Join, which the corners
 /// step reports as "Corner Edge Computation Failure" (status 1001).
+#[allow(deprecated)] // the statuses the seam crossing reports
 fn seam_crossing(e: &Error) -> bool {
     match e {
         Error::Status(1006) => true,
@@ -1777,6 +1783,9 @@ fn crossing_end_passes(
 /// (each edge's alone, classified in `b`, where nothing was built) and in the first call go
 /// first on `fresh` (the untouched input, copied before the first call; a copy keeps the order,
 /// so the edge at index i of `b` is at index i of `fresh`), the asked edges tagged ([`Picked`]).
+/// A blend whose classification alone fails (not a refusal: the kernel builds no geometry for
+/// it alone) goes as the first call found it, which blended it with the others (#10843). A
+/// blend refused alone is refused.
 /// A blend that overflows alone but not with the other asked blends (#22796: a round that
 /// alone runs on past its end into a notch, where with the round of the notch's side edge it
 /// turns the corner) stays with the others: going first, it would be built past its corner
@@ -1830,7 +1839,18 @@ fn overflow_first(
             roll_over: RollOverStep::No,
             contract,
         };
-        match pass(k, b, alone, &mut stopped)? {
+        // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
+        // trace alone has no section where it runs on into unblended sides) is not classified:
+        // it goes as the first call, which blended it with the others, found it
+        let mut unclassified = false;
+        let classification =
+            b.with_rollback_untouched(|probe| pass(k, probe, alone, &mut stopped), |_| false)?;
+        match classification {
+            Err(Refused::Error(Error::BlendFailed { class, .. }))
+                if stopped.overflow.is_none() && !class.is_refusal() =>
+            {
+                unclassified = true;
+            }
             Err(Refused::Error(why)) if stopped.overflow.is_none() => return Ok(Err(why)),
             Err(Refused::Corner(_)) => {
                 return Ok(Err(Error::Unsupported(
@@ -1846,8 +1866,8 @@ fn overflow_first(
             Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         if let Some(flag) = goes_first.get_mut(i) {
-            *flag =
-                stopped.overflow.is_some_and(|over| !over.is_empty()) && overflowing.contains(&e);
+            *flag = (unclassified || stopped.overflow.is_some_and(|over| !over.is_empty()))
+                && overflowing.contains(&e);
         }
     }
     // a round coupled to one that goes first goes with it, through every pair
@@ -2658,12 +2678,15 @@ fn blend_impl_in(
         // for a face beside an edge or fails to build: where every picked edge is straight
         // between flat faces and the part falls away past its ends, the blend is carried on
         // past them until it leaves the part ([`blend_running_out`]).
-        Err(
-            refused @ (Error::NoRoom
-            | Error::TooLarge { .. }
-            | Error::Status(_)
-            | Error::BlendFailed { .. }),
-        ) if matches!(kind, Blend::Chamfer | Blend::Round) && setbacks.is_empty() => {
+        Err(refused)
+            if (refused.is_generic_kernel_failure()
+                || matches!(
+                    refused,
+                    Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }
+                ))
+                && matches!(kind, Blend::Chamfer | Blend::Round)
+                && setbacks.is_empty() =>
+        {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
             match blend_running_out(body, order, kind, edges, &each, options.contract) {
