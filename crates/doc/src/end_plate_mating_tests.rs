@@ -929,3 +929,20 @@ fn a_wall_scan_is_given_again_for_the_same_body_and_query_and_asked_again_when_e
     assert_eq!(WALL_SCANS.get(), 4);
     SERIAL_SCANS.set(false);
 }
+
+#[test]
+fn a_copy_scanned_side_by_side_keeps_the_unchecked_faces_and_scans_the_same() {
+    let (mut doc, st) = beam_onto_column(500.0, turned());
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let fid = add_connector(&mut doc, &st, vec![end], rect(-60.0, 60.0, -60.0, 60.0, 10.0), vec![hole(0.0, 30.0), hole(50.0, 30.0)]);
+    let (report, _) = report_of(&doc, fid);
+    let src = &report.sources[0];
+    // As a column built with "Certify geometry" off reports some of its faces.
+    let marked = src.body.clone().with_unchecked_faces(vec![0, 2]);
+    let copy = copy_of(&marked).unwrap();
+    assert!(!copy.same_shape(&marked));
+    assert_eq!(copy.unchecked_faces(), vec![0, 2]);
+    let q = WallQuery { points: vec![[0.0, 30.0], [50.0, 30.0]], lines: vec![([-90.0, 0.0], [90.0, 0.0])], ..src.query.clone() };
+    let scan = |b: &kernel::Body| kernel::probe::probe(b, "test", |p| p.wall_scan(&q)).unwrap().unwrap();
+    assert_eq!(scan(&copy), scan(&marked));
+}

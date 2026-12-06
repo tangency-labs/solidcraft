@@ -292,12 +292,15 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
 /// symmetric plate's other hand often has a plate's numbers already.
 pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
     let key = PlateKey::of(p, holes);
-    let kept = |plates: &mut Recent<PlateKey, Body>| plates.get(|k| *k == key);
-    if let Some(body) = kept(&mut PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+    let kept = PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| *k == key);
+    if let Some(body) = kept {
         return Ok(body);
     }
     let body = build_plate_solid(p, holes)?;
-    PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, body.clone());
+    let value = body.clone();
+    // Dropped after the lock: the plate another thread put meanwhile, or the oldest.
+    let dropped = PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, value, |k, new| k == new);
+    drop(dropped);
     Ok(body)
 }
 
@@ -352,15 +355,23 @@ impl<K, V: Clone> Recent<K, V> {
         Some(value)
     }
 
-    /// Keeps `value` for `key`, dropping the least lately used past the cap.
-    pub(crate) fn put(&mut self, key: K, value: V) {
+    /// Keeps `value` for `key` in place of any key `same` takes as it (another thread's, put
+    /// meanwhile), dropping the least lately used past the cap. What it no longer keeps, for the
+    /// caller to drop outside its lock.
+    pub(crate) fn put(&mut self, key: K, value: V, same: impl Fn(&K, &K) -> bool) -> Vec<(K, V)> {
+        let mut dropped = Vec::new();
         if self.cap == 0 {
-            return;
+            dropped.push((key, value));
+            return dropped;
+        }
+        if let Some(i) = self.items.iter().position(|(k, _)| same(k, &key)) {
+            dropped.extend(self.items.remove(i));
         }
         while self.items.len() >= self.cap {
-            self.items.pop_front();
+            dropped.extend(self.items.pop_front());
         }
         self.items.push_back((key, value));
+        dropped
     }
 
     #[cfg(test)]
@@ -1322,18 +1333,23 @@ pub(crate) mod tests {
 
     #[test]
     fn recent_keeps_the_latest_used_and_drops_the_oldest_past_its_cap() {
+        let same = |a: &u32, b: &u32| a == b;
         let mut r: Recent<u32, &str> = Recent::new(2);
-        r.put(1, "a");
-        r.put(2, "b");
+        assert!(r.put(1, "a", same).is_empty());
+        assert!(r.put(2, "b", same).is_empty());
         assert_eq!(r.get(|k| *k == 1), Some("a"));
-        // 2 is now the least lately used.
-        r.put(3, "c");
+        // 2 is now the least lately used, and given back to be dropped.
+        assert_eq!(r.put(3, "c", same), vec![(2, "b")]);
         assert_eq!(r.len(), 2);
         assert_eq!(r.get(|k| *k == 2), None);
         assert_eq!(r.get(|k| *k == 1), Some("a"));
         assert_eq!(r.get(|k| *k == 3), Some("c"));
+        // A key put again (two threads that both built it) is kept once, the latest value.
+        assert_eq!(r.put(1, "A", same), vec![(1, "a")]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.get(|k| *k == 1), Some("A"));
         let mut none: Recent<u32, u32> = Recent::new(0);
-        none.put(1, 1);
+        assert_eq!(none.put(1, 1, |a, b| a == b), vec![(1, 1)]);
         assert_eq!(none.get(|_| true), None);
     }
 

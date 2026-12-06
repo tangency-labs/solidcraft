@@ -997,8 +997,10 @@ fn read_end(
     Outcome::Read(Box::new(Read { number: 0, label, face, outline, scan, tol, source, axis: n, slots, face_at, depths, through: Vec::new() }))
 }
 
-/// The most wall scans [`scan_wall`] keeps.
-const SCANS_KEPT: usize = 16;
+/// The most wall scans [`scan_wall`] keeps: every end of several connectors and the editor's
+/// shares, evaluated again in turn, stay kept. A scan is small; the bodies it holds are mostly
+/// the same few members, shared with the model.
+const SCANS_KEPT: usize = 64;
 
 /// The wall scans asked lately: of the very same body (shared, not just equal) for the very same
 /// query, with the body's zone tolerance.
@@ -1034,21 +1036,34 @@ fn scan_threads() -> usize {
 /// `body`'s wall scan for `q` and the body's zone tolerance; `None` when the kernel refuses it.
 /// A scan of the very same body for the very same query is given again ([`SCANS_KEPT`]): an
 /// edit evaluates the connector again with its mating body unchanged, and the editor asks for
-/// the same scan lines with every preview. `copy`: scan a copy of the body (the same record),
-/// which no other scan holds, so scans of one body run side by side.
+/// the same scan lines with every preview. `copy`: scan a copy of the body ([`copy_of`]), which
+/// no other scan holds, so scans of one body run side by side.
 fn scan_wall(body: &kernel::Body, q: &WallQuery, copy: bool) -> Option<(f64, WallScan)> {
     let kept = |k: &(kernel::Body, WallQuery)| k.0.same_shape(body) && k.1 == *q;
-    if let Some(found) = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(kept) {
-        return Some(found);
+    let found = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(kept);
+    if found.is_some() {
+        return found;
     }
-    let own = if copy { kernel::Body::from_record(body.record().clone()).ok() } else { None };
+    let own = if copy { copy_of(body) } else { None };
     let Ok((tol, Some(scan))) = kernel::probe::probe(own.as_ref().unwrap_or(body), "wall scan", |p| (p.zone_tolerance(), p.wall_scan(q))) else {
         return None;
     };
     #[cfg(test)]
     WALL_SCANS.set(WALL_SCANS.get() + 1);
-    SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put((body.clone(), q.clone()), (tol, scan.clone()));
+    let (key, value) = ((body.clone(), q.clone()), (tol, scan.clone()));
+    let same = |a: &(kernel::Body, WallQuery), b: &(kernel::Body, WallQuery)| a.0.same_shape(&b.0) && a.1 == b.1;
+    // Dropped after the lock: a scan another thread put meanwhile, or the oldest (perhaps the
+    // last hold on a member body).
+    let dropped = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, value, same);
+    drop(dropped);
     Some((tol, scan))
+}
+
+/// A copy of `body` that no other probe holds: its record and the faces it holds unchecked
+/// (built with "Certify geometry" off), which the kernel takes as built; `None` when the kernel
+/// won't take the record back.
+fn copy_of(body: &kernel::Body) -> Option<kernel::Body> {
+    kernel::Body::from_record(body.record().clone()).ok().map(|copy| copy.with_unchecked_faces(body.unchecked_faces()))
 }
 
 /// The kind's label: the mating body's library profile and the face's role (`I-Beam 200x200x8
