@@ -521,7 +521,7 @@ mod tests {
         app.start("parts.library");
         assert!(app.parts_gallery.open, "the gallery, not the dialog, comes first");
         app.parts_gallery.open = false;
-        app.parts_pick = Some(crate::parts_gallery::Pick { family: "hex_nut".into(), size: None });
+        app.parts_pick = Some(crate::parts_gallery::Pick { family: "hex_nut".into(), size: None, grade: None });
         app.start("parts.library");
         assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Part(_))));
 

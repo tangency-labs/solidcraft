@@ -25,6 +25,9 @@ pub struct Family {
     pub lengths: Option<Vec<f64>>,
     /// It has a metric thread, which the Modeled thread checkbox acts on.
     pub threaded: bool,
+    /// The materials its parts are made in, the first its default; empty for a family that is
+    /// bought as a unit, such as a bearing.
+    pub materials: Vec<String>,
 }
 
 /// The Modeled thread checkbox, for a family with a metric thread: ticked, the thread is cut
@@ -64,6 +67,11 @@ pub fn families(v: &Value) -> Vec<Family> {
                 sizes,
                 lengths: f.get("lengths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()),
                 threaded: f.get("threads").is_some_and(Value::is_array),
+                materials: f
+                    .get("materials")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
                 id,
             })
         })
@@ -103,6 +111,8 @@ pub struct Pt {
     /// The diameter of the hole the size was taken from (none: not sized from a hole yet). Set
     /// once, so a Length the person picks is not put back to the default frame after frame.
     pub hole: Option<f64>,
+    /// Index into the family's materials (none: its first, the default).
+    pub grade: Option<usize>,
 }
 
 /// The dialog for Insert Part. Started from the gallery (`crate::parts_gallery`) it opens on the
@@ -111,8 +121,18 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if !matches!(id, "parts.fastener" | "parts.insert" | "parts.library") {
         return None;
     }
-    let mut pt =
-        Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false, hole: None };
+    let mut pt = Pt {
+        family: 0,
+        size: 0,
+        length: None,
+        name: String::new(),
+        lib: None,
+        flip: false,
+        modeled: false,
+        from_gallery: false,
+        hole: None,
+        grade: None,
+    };
     if let Some(pick) = &app.parts_pick {
         pt.from_gallery = true;
         // The gallery has read the library already: reading it again costs most of a second.
@@ -123,6 +143,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             pt.family = index;
             pt.size = pick.size.as_ref().and_then(|size| f.sizes.iter().position(|(name, _)| name == size)).unwrap_or_else(|| default_size(f));
             pt.length = selected_length(f, pt.size, None);
+            // The search may name a material (`m2 a2`): the dialog opens on it.
+            pt.grade = pick.grade.as_ref().and_then(|grade| f.materials.iter().position(|m| m.eq_ignore_ascii_case(grade)));
         }
         // The gallery already read it: the dialog's lists and its picture need not read it again.
         pt.lib = Some(lib);
@@ -143,6 +165,10 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel]) -> Result<Value, Str
     let mut p = part_recipe(f, k.size, k.length).ok_or("pick a size")?;
     if f.threaded && k.modeled {
         p["thread"] = json!("modeled");
+    }
+    // The list always shows a material, so every part inserted here is named with it.
+    if let Some(grade) = f.materials.get(k.grade.unwrap_or(0)) {
+        p["grade"] = json!(grade);
     }
     let at: Vec<Value> = holes
         .iter()
@@ -357,6 +383,12 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     if current_length.is_some() {
         fields.push(Field::choice("pt_len", "Length", &mut length, &length_names));
     }
+    // What it is made of, for a family that comes in materials: a bearing is bought as a unit.
+    let materials: Vec<&str> = f.materials.iter().map(String::as_str).collect();
+    let mut grade = k.grade.unwrap_or(0).min(materials.len().saturating_sub(1));
+    if !materials.is_empty() {
+        fields.push(Field::choice("pt_grade", "Material", &mut grade, &materials));
+    }
     fields.extend(thread_fields(f, &mut k.modeled));
     fields.push(Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip"));
     fields.push(Field::text("name", "Name", &mut k.name, tr!("parts.automatic_name")));
@@ -403,11 +435,16 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         k.size = default_size(next);
         k.length = selected_length(next, k.size, None);
         k.modeled &= next.threaded;
+        // Another family comes in another set of materials: its default.
+        k.grade = None;
     } else if size != k.size && size < f.sizes.len() {
         k.size = size;
         k.length = selected_length(f, size, None);
     } else {
         k.length = selected_length(f, k.size, Some(length));
+    }
+    if grade != k.grade.unwrap_or(0) && grade < materials.len() {
+        k.grade = Some(grade);
     }
 }
 
@@ -623,6 +660,7 @@ mod tests {
             sizes: vec![],
             lengths: None,
             threaded: false,
+            materials: vec![],
         };
         assert_eq!(family_name(&unknown), "Spring");
     }
@@ -650,6 +688,38 @@ mod tests {
         }
         assert_eq!(opens("socket_head_cap_screw").as_deref(), Some("M2"));
         assert_eq!(default_size(&lib()[1]), 0, "a family that marks none opens on its first size");
+    }
+
+    /// The materials a family comes in are its own list, the first its default, and a family
+    /// bought as a unit has none (#26373). The material always reaches the command, so every part
+    /// inserted from this dialog is named with what it is made of.
+    #[test]
+    fn the_material_reaches_the_insert() {
+        let l = families(&json!({"families": [
+            {"family": "socket_head_cap_screw", "name": "Socket head cap screw",
+             "sizes": [{"size": "M3", "default_length": 8}], "lengths": [8, 10],
+             "materials": ["8.8", "10.9", "12.9", "A2", "A4", "Aluminium"]},
+            {"family": "bearing", "name": "Bearing", "sizes": [{"size": "608"}], "lengths": null},
+        ]}));
+        assert_eq!(l[0].materials.get(3).map(String::as_str), Some("A2"));
+        assert!(l[1].materials.is_empty(), "a bearing is bought as a unit");
+        let mut k = Pt {
+            family: 0,
+            size: 0,
+            length: None,
+            name: String::new(),
+            lib: None,
+            flip: false,
+            modeled: false,
+            from_gallery: true,
+            hole: None,
+            grade: None,
+        };
+        assert_eq!(insert_params(&l, &k, &[]).unwrap()["grade"], json!("8.8"), "the list's first is the default");
+        k.grade = Some(3);
+        assert_eq!(insert_params(&l, &k, &[]).unwrap()["grade"], json!("A2"));
+        k.family = 1;
+        assert!(insert_params(&l, &k, &[]).unwrap().get("grade").is_none());
     }
 
     /// A hole picked before the dialog opens sizes the part: the size whose tap drill it is, else
@@ -682,8 +752,18 @@ mod tests {
     #[test]
     fn insert_params_for_picks() {
         let l = lib();
-        let k =
-            Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false, hole: None };
+        let k = Pt {
+            family: 0,
+            size: 1,
+            length: Some(2),
+            name: String::new(),
+            lib: None,
+            flip: false,
+            modeled: false,
+            from_gallery: false,
+            hole: None,
+            grade: None,
+        };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0]}));
@@ -701,6 +781,7 @@ mod tests {
             modeled: false,
             from_gallery: false,
             hole: None,
+            grade: None,
         };
         let p = insert_params(&l, &k, &[]).unwrap();
         assert_eq!(p["point"], json!([0.0, 0.0, 0.0]));
@@ -715,8 +796,18 @@ mod tests {
     fn flip_turns_the_part_over_where_it_sits() {
         let l = lib();
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
-        let k =
-            Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: true, modeled: false, from_gallery: false, hole: None };
+        let k = Pt {
+            family: 0,
+            size: 1,
+            length: Some(2),
+            name: String::new(),
+            lib: None,
+            flip: true,
+            modeled: false,
+            from_gallery: false,
+            hole: None,
+            grade: None,
+        };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0], "flip": true}));
         let p = insert_params(&l, &k, &[]).unwrap();
@@ -764,8 +855,18 @@ mod tests {
         // A washer has no thread: no checkbox, and nothing sent.
         let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
         let washer = l.iter().position(|f| f.id == "washer").unwrap();
-        let k =
-            Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true, from_gallery: false, hole: None };
+        let k = Pt {
+            family: washer,
+            size: 0,
+            length: None,
+            name: String::new(),
+            lib: None,
+            flip: false,
+            modeled: true,
+            from_gallery: false,
+            hole: None,
+            grade: None,
+        };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
     }
 

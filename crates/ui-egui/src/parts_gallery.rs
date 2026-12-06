@@ -31,6 +31,8 @@ pub struct Pick {
     pub family: String,
     /// The size the search named, if it named one: the dialog opens on it.
     pub size: Option<String>,
+    /// The material the search named, if it named one (`m2 a2`): the dialog opens on it.
+    pub grade: Option<String>,
 }
 
 /// How much of the free viewport the card's scrolling body may take: the bound `docs/ui-kit.md`
@@ -191,6 +193,11 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
             size = Some(name.clone());
             continue;
         }
+        // A material the family comes in says what to make the part of, not whether the card is
+        // the one asked for (`m2 a2` lists the M2 screws and opens on A2).
+        if family.materials.iter().any(|material| folded(material) == word) {
+            continue;
+        }
         let text =
             format!("{} {} {} {}", folded(&family.id), folded(&family.name), folded(&dialogs_parts::family_name(family)), folded(&family.standard));
         if !text.contains(&word) {
@@ -198,6 +205,15 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
         }
     }
     Some(size)
+}
+
+/// The material the search named, out of the family's own list: the dialog opens on it.
+fn match_material(family: &Family, query: &str) -> Option<String> {
+    query
+        .split_whitespace()
+        .map(folded)
+        .filter(|word| !word.is_empty())
+        .find_map(|word| family.materials.iter().find(|material| folded(material) == word).cloned())
 }
 
 /// The standard as a card's pill shows it: its first one, without the notes in brackets, so it
@@ -270,7 +286,11 @@ fn cards_list(ui: &mut egui::Ui, gallery: &mut Gallery, words: &GridWords<'_>, a
                 let response = crate::ui_kit::part_card(ui, card);
                 crate::scenario::publish_handle(&format!("parts_gallery:{}", family.id), response.rect.center());
                 if response.clicked() {
-                    *chosen = Some(Pick { family: family.id.clone(), size: match_family(family, &gallery.search).flatten() });
+                    *chosen = Some(Pick {
+                        family: family.id.clone(),
+                        size: match_family(family, &gallery.search).flatten(),
+                        grade: match_material(family, &gallery.search),
+                    });
                 }
             }
         });
@@ -427,7 +447,8 @@ mod tests {
     fn lib() -> Vec<Family> {
         dialogs_parts::families(&json!({"families": [
             {"family": "socket_head_cap_screw", "name": "Socket head cap screw", "standard": "ISO 4762", "system": "metric",
-             "sizes": [{"size": "M2"}, {"size": "M6", "default_size": true}], "lengths": [10, 16]},
+             "sizes": [{"size": "M2"}, {"size": "M6", "default_size": true}], "lengths": [10, 16],
+             "materials": ["8.8", "10.9", "12.9", "A2", "A4", "Aluminium"]},
             {"family": "hex_nut_gost", "name": "Hex nut", "standard": "GOST 5915-70", "system": "metric",
              "sizes": [{"size": "M2"}, {"size": "M6"}], "lengths": null},
             {"family": "hex_nut_inch", "name": "Hex nut (inch)", "standard": "ASME B18.2.2", "system": "inch",
@@ -435,6 +456,18 @@ mod tests {
             {"family": "bearing", "name": "Deep groove ball bearing (envelope)", "standard": "ISO 15 (6000/6200/600 series)",
              "sizes": [{"size": "608"}], "lengths": null}
         ]}))
+    }
+
+    /// A material the search names opens the dialog on it and does not hide the card (#26373).
+    #[test]
+    fn the_search_names_the_material() {
+        let lib = lib();
+        let (screw, bearing) = (&lib[0], &lib[3]);
+        assert_eq!(match_material(screw, "m2 a2"), Some("A2".into()));
+        assert_eq!(match_family(screw, "m2 a2"), Some(Some("M2".into())), "the card is still listed");
+        assert_eq!(match_material(screw, "M2 ISO 4762"), None, "no material named");
+        assert_eq!(match_material(bearing, "a2"), None, "a bearing has none");
+        assert_eq!(match_family(bearing, "608 a2"), None, "and A2 does not make a bearing match");
     }
 
     /// A search names the size to open on, and every word of it must be in the part it finds:
