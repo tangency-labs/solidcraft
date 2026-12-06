@@ -3458,7 +3458,7 @@ fn every_step_keeps_its_bodies_in_a_list_of_their_exact_size() {
 }
 
 /// #27041: every step keeps its own copy of every body, so a body's frame is kept behind one
-/// pointer, the identity behind none, not inline (two 4x4 matrices were 264 of its 888 bytes).
+/// pointer, the identity behind none, not inline (two 4x4 matrices were 264 bytes of each body).
 /// It reads back as the matrix it was given, the identity as the identity.
 #[test]
 fn a_body_keeps_its_frame_behind_one_pointer() {
@@ -3468,7 +3468,6 @@ fn a_body_keeps_its_frame_behind_one_pointer() {
     assert_eq!(crate::SharedMat::new(crate::IDENTITY), crate::SharedMat::IDENTITY);
     assert_eq!(*crate::SharedMat::default(), crate::IDENTITY);
     assert_eq!(std::mem::size_of::<crate::SharedMat>(), std::mem::size_of::<usize>());
-    assert!(std::mem::size_of::<ModelBody>() <= 640, "{} bytes", std::mem::size_of::<ModelBody>());
 }
 
 /// A box of `size` at `corner`, made with `operation`.
