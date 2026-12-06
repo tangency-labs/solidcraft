@@ -558,6 +558,22 @@ fn drafts_accept_the_kits_number_spellings_exactly() {
 }
 
 #[test]
+fn reversed_bounds_given_straight_to_present_draw_the_plain_editor() {
+    // `present` takes descriptions that skipped validation; the kit's ranged widgets panic on them.
+    for (ty, value) in [(json!({"integer":{"min":5,"max":1}}), json!({"integer":3})), (json!({"number":{"min":5,"max":1}}), json!({"number":3}))] {
+        for continuous in [false, true] {
+            let mut test = Test::new(
+                json!({"value":{"label":{"user":"Count"},"ty":ty,"value":value,"revision":0,"availability":"enabled","commit":"on_submit"}}),
+            );
+            test.d.root.hints.continuous = continuous.then_some(Continuous(true));
+            test.frame(vec![]);
+            test.frame(vec![]);
+            assert!(test.intents().is_empty());
+        }
+    }
+}
+
+#[test]
 fn blur_submits_the_focused_field() {
     let mut test =
         Test::new(json!({"focus_scope":{"children":[{"id":"test/depth","kind":number("on_submit")},{"id":"test/apply","kind":action()}]}}));
