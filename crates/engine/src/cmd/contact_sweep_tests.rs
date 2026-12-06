@@ -570,3 +570,60 @@ fn running_out_of_work_on_the_way_to_a_contact_is_no_contact() {
         Ok((t, hits)) => panic!("a contact at {t} with {}", hits.len()),
     }
 }
+
+/// A box from `lo` to `hi`, made by `operation`.
+fn block(lo: [f64; 3], hi: [f64; 3], operation: &str) -> (&'static str, Value) {
+    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    ("solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": lo, "operation": operation}))
+}
+
+/// A parallelogram linkage: two cranks 100 long, hanging from (0, 0, 100) and (0, 40, 100) on a base and
+/// turning about x, carry a coupler 20 x 60 x 20 level round a circle. Driven from -0.0015 to 0.0025 rad
+/// (in one sample), the coupler starts resting on the base's plate, dips 100 (1 - cos 0.0015) = 0.0001125
+/// into it at the bottom of the circle, and comes up again before the end, where it is in the base's
+/// wall. With the wall met past the dip (at 0.002 rad, 0.0000875 above the plate) the drive stops at the
+/// wall, clear of the plate, having passed through the dip between two placements it checks; with the
+/// wall met in the dip (at 0.0005 rad, 0.0001 into the plate) it finds the coupler in the plate there and
+/// stays where it started. Unchanged main stays where it started in both: the coupler's gap to the base,
+/// on which it rests, is none.
+#[test]
+fn a_level_part_carried_round_a_circle_into_its_base_between_two_samples() {
+    let (r, from, to) = (100.0_f64, -0.0015_f64, 0.0025_f64);
+    let (y0, z0) = (r * from.sin(), 100.0 - r * from.cos());
+    let top = z0 - 20.0;
+    for (wall_at, stop_at) in [(0.002_f64, Some(0.002_f64)), (0.0005, None)] {
+        let mut s = Session::default();
+        let wall = 50.0 + r * wall_at.sin();
+        part(&mut s, "Base", &[block([-20.0, -30.0, -30.0], [20.0, 80.0, top], "new"), block([-20.0, wall, -30.0], [20.0, 80.0, 20.0], "join")]);
+        part(&mut s, "Coupler", &[block([-10.0, y0 - 10.0, top], [10.0, y0 + 50.0, z0], "new")]);
+        part(&mut s, "Crank", &[block([-1.0, y0 - 1.0, z0 + 20.0], [1.0, y0 + 1.0, z0 + 22.0], "new")]);
+        part(&mut s, "Rocker", &[block([-1.0, y0 + 39.0, z0 + 20.0], [1.0, y0 + 41.0, z0 + 22.0], "new")]);
+        let base = occurrence(&s, "Base");
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        for (name, a, b, p) in [
+            ("Joint", "Base", "Crank", [0.0, 0.0, 100.0]),
+            ("Crank pin", "Crank", "Coupler", [0.0, y0, z0]),
+            ("Rocker pin", "Coupler", "Rocker", [0.0, y0 + 40.0, z0]),
+            ("Rocker", "Base", "Rocker", [0.0, 40.0, 100.0]),
+        ] {
+            let at = |o: &str| json!({"occurrence": o, "point": p, "z": [1, 0, 0]});
+            let made = run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": name}));
+            assert_eq!(made["conflicts"].as_array().map(Vec::len), Some(0), "{made}");
+        }
+        run(&mut s, "contact.create", json!({"occurrences": ["Base", "Coupler"]}));
+        let g = super::ContactGeometry::new(&s).unwrap();
+        let (value, stopped) = drive(&mut s, json!(format!("{} deg", (to - from).to_degrees())));
+        let angle = from + value;
+        let frames = g.frames(&s).unwrap();
+        assert!(g.overlaps(&s, &mut super::Spent::default(), true).unwrap().is_empty(), "{wall_at}: in the base at {angle}");
+        assert!(g.pairs.iter().all(|(a, b, ..)| g.flat_pair((*a, *b), &frames).is_some()), "{wall_at}: decided on outlines");
+        match stop_at {
+            // The base's box is 40 x 110 x 50, and a touch a millionth of its diagonal.
+            Some(at) => {
+                let bands = r * (at.sin() - angle.sin()) / (16_200_f64.sqrt() * 1e-6);
+                assert!(stopped && bands > 1.4 && bands < 2.1, "{wall_at}: {angle}, {bands} bands short");
+            }
+            None => assert!(stopped && value.abs() < 1e-12, "{wall_at}: {angle}"),
+        }
+    }
+}
