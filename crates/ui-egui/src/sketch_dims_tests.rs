@@ -1708,3 +1708,104 @@ fn a_typed_line_length_keeps_its_value_when_the_pointer_lands_on_its_field() {
     let length = &h.app.tool.as_ref().unwrap().dims[0];
     assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "25", true));
 }
+
+#[test]
+fn newly_activated_dimension_preserves_focus_through_area_sizing() {
+    for command in ["sketch.line", "sketch.rectangle.two_point", "sketch.circle.center", "sketch.arc.center_point"] {
+        let mut h = drawing(command);
+        let mut tool = h.app.tool.take().unwrap();
+        tool.dims_focus = true;
+        // A fresh context forces the inline areas through their initial invisible layout.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let cam = h.app.cam;
+        let proj = crate::viewport::Proj { cam, vp: cam.view_proj(960.0 / 600.0, 100.0), rect, bounds: None };
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        let pending = ctx.data_mut(|data| data.get_temp::<Option<egui::Id>>(egui::Id::unique("sc_dim_refocus"))).flatten();
+        assert_eq!(pending, Some(crate::sketch_dims::box_id(0)), "{command}: initial focus must survive sizing");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(crate::sketch_dims::box_id(0)), "{command}");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![egui::Event::Text("25".to_owned())], ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(tool.dims[0].value, "25", "{command}: typing must reach the newly visible field");
+        assert!(tool.dims[0].locked, "{command}: typing must lock the dimension");
+    }
+}
+
+/// #26206: placing a line in a chain, finishing a chain and starting another line, or undoing a
+/// line must leave the next segment's Length box ready for typed input before its second click.
+#[test]
+fn consecutive_lines_accept_typed_length_before_second_click() {
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [20, 15, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "15"})).unwrap();
+    let length = &h.app.tool.as_ref().unwrap().dims[0];
+    assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "15", true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+
+    // End the chain, start a separate line, and type before its second click.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"click": {"world": [10, -10, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [10, 5, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "12"})).unwrap();
+    let length = &h.app.tool.as_ref().unwrap().dims[0];
+    assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "12", true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 3);
+}
+
+#[test]
+fn undo_during_line_keeps_typed_length_input_working() {
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
+    assert_focus(&h, 0);
+
+    // Ctrl+Z while the unlocked Length box is focused must undo the placed line, not be swallowed.
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.step(&json!({"move": {"world": [10, 10, 0]}})).unwrap();
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 0);
+    }
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "18"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 1);
+        assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 18.0).abs() < 1e-6));
+    }
+
+    // Undo triggered outside the viewport (such as the Undo button) still restores focus cleanly.
+    h.ctx.memory_mut(|m| m.surrender_focus(super::box_id(0)));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(1);
+    h.step(&json!({"move": {"world": [0, 12, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "22"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 1);
+    assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 22.0).abs() < 1e-6));
+}

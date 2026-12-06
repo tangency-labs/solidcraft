@@ -245,22 +245,22 @@ impl SurfaceEval {
     }
 }
 
-/// Most control points in one direction of a net the orientation check takes without a bound
-/// on its work: the largest a record held before the cap rose to
+/// Most control points in one direction of a net eligible for an uncapped orientation check:
+/// the largest a record held before the cap rose to
 /// [`solidcore_record::brep::MAX_SPLINE_CONTROLS`]. A shell with a bigger net (a face's
-/// surface, an edge's curve or a pcurve) is checked within [`BIG_NET_SIGN_CELLS`].
+/// surface, an edge's curve or a pcurve) is checked within [`SHELL_SIGN_CELLS`].
 const SMALL_NET: usize = 4_096;
 
-/// Most enclosure cells the volume sign of a shell with a net past [`SMALL_NET`] may evaluate.
+/// Most cells in a bounded shell sign check, including both seeding and refinement.
 ///
 /// The enclosure takes one starting cell for each polynomial piece of each pcurve (cut where it
 /// crosses a knot line of its surface), and one for each piece of the gap along each edge, and
 /// evaluates every one before it refines any. A block whose top is one B-spline of 4,400 x 2
 /// control points starts with 27,000 cells, some 55 µs each (a `ci` build): 1.5 s, the
 /// import's other work taking as long again; one real assembly's four such faces took 1,300 s.
-/// A shell is decided within about a second, its estimate ([`sign_cells_estimate`]) past the
-/// cells refused before any is evaluated.
-const BIG_NET_SIGN_CELLS: usize = 1 << 14;
+/// For a shell with a large net, skip the enclosure when the estimate ([`sign_cells_estimate`])
+/// exceeds the cap.
+const SHELL_SIGN_CELLS: usize = 1 << 14;
 
 /// Control points of a curve in one direction (0 for a curve that is not a spline).
 fn curve_controls(curve: &Curve) -> usize {
@@ -423,6 +423,57 @@ pub(crate) fn intersection_between(
     Ok(Ok((record, held.interval)))
 }
 
+/// Prove a closed conic from a loop's other edge lies on both analytic supports.
+/// The complete turn must satisfy both implicit equations. A nondegenerate closed conic
+/// cannot cross a cone's apex, so its centre identifies which nappe the curve is on.
+pub(crate) fn closed_conic_on_surfaces(curve: &Curve, turn: [f64; 2], surfaces: [&Surface; 2], ends: [Vec3; 2], reach: f64) -> Result<bool, Error> {
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::curve::from_parameters::from_parameters;
+    use solidcore::surface::face_surface::face_surface;
+    use solidcore::surface::implicit::{AnalyticSupport, Implicit, curve_lies_on};
+
+    let (Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. }) = curve else {
+        return Ok(false);
+    };
+    let centre = c::vec3(frame.origin.into());
+    let kernel = solidcore::kernel::Kernel::default();
+    let geometry = c::curve(curve).map_err(|e| e.to_string())?;
+    let made = from_parameters(&kernel, &geometry, turn).map_err(|e| e.to_string())?;
+    let CurveKind::Ellipse(ellipse) = made.curve.kind() else {
+        return Ok(false);
+    };
+    let [p, q] = ends.map(c::vec3);
+    for surface in surfaces {
+        let record = c::surface(surface).map_err(|e| e.to_string())?;
+        let eval = k::SurfaceEval::new(&record).map_err(|e| e.to_string())?;
+        let (Some(uv_p), Some(mut uv_q)) = (eval.project(p, None, reach), eval.project(q, None, reach)) else {
+            return Ok(false);
+        };
+        for (i, period) in eval.domain().period.into_iter().enumerate() {
+            if let (Some(t), Some(a), Some(b)) = (period.filter(|t| *t > 0.0), uv_p.get(i).copied(), uv_q.get_mut(i)) {
+                *b -= t * ((*b - a) / t).round();
+            }
+        }
+        let Some(domain) = trace_box(surface, &eval, uv_p, uv_q, p.distance(q)) else {
+            return Ok(false);
+        };
+        let face = face_surface(&kernel, &record, None, domain, &[]).map_err(|e| e.to_string())?;
+        let Some(support) = AnalyticSupport::of(&face.surface) else {
+            return Ok(false);
+        };
+        let implicit = support.implicit();
+        if let Implicit::Cone { origin, axis, radius, tan_angle } = implicit
+            && !(radius + tan_angle * (centre - origin).dot(axis) > 0.0)
+        {
+            return Ok(false);
+        }
+        if !curve_lies_on(ellipse.base(), &implicit).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The box of a surface's parameters a trace from `uv_p` to `uv_q` (points `chord` apart, on one
 /// period) is made over: a spline's knot box; else the two points' box widened on each side by
 /// twice the chord in parameter (the chord over the surface's speed along that parameter at
@@ -482,15 +533,29 @@ fn trace_box(s: &Surface, eval: &k::SurfaceEval, uv_p: [f64; 2], uv_q: [f64; 2],
 /// No numerical estimate decides a repaired shell's absolute direction.
 ///
 /// A shell holding a net past [`SMALL_NET`] controls is decided within
-/// [`BIG_NET_SIGN_CELLS`] cells, and refused ("not certified within its work budget") when its
+/// [`SHELL_SIGN_CELLS`] cells, and refused ("not certified within its work budget") when its
 /// estimate is past them or refinement spends them, as a sign not certified is.
 pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
-    use solidcore::mass::enclosure::{VolumeSign, volume_sign, volume_sign_within_cells};
+    shell_sign(record, shell, false)
+}
+
+/// Certifies the sign within [`SHELL_SIGN_CELLS`] even when the nets are small. A consistently
+/// oriented solid without voids can keep the file's sides when this optional check runs out
+/// of work. A long spline with fewer than [`SMALL_NET`] controls can still cross many spans.
+pub(crate) fn shell_volume_positive_within_budget(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
+    shell_sign(record, shell, true)
+}
+
+fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_nets: bool) -> Result<bool, Error> {
+    use solidcore::mass::enclosure::{EnclosureStop, VolumeSign, volume_sign, volume_sign_within_cells};
     use solidcore_record::brep::Region;
 
     let (big, estimate) = sign_cells_estimate(record, shell);
-    if big && estimate > BIG_NET_SIGN_CELLS {
-        return Err(over_budget(estimate));
+    let bounded = big || cap_small_nets;
+    // Keep the precheck for large nets. The estimate counts all controls on a curve even
+    // when the edge uses a short interval, so use the actual cell count for small nets.
+    if big && estimate > SHELL_SIGN_CELLS {
+        return Err(over_budget(big, estimate));
     }
     let mut kernel = solidcore::kernel::Kernel::default();
     if let Some(token) = solidcore_ops::cancel::current() {
@@ -502,24 +567,29 @@ pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell
     single.regions = vec![Region { shells: vec![shell], void: false }, Region { shells: vec![shell], void: false }];
     let single = single.canonical().map_err(|e| e.to_string())?.brep;
     let mut body = c::brep::to_kernel_body(&mut kernel, &single, true).map_err(|e| e.to_string())?;
-    let sign = if big {
-        volume_sign_within_cells(&kernel, &mut body, BIG_NET_SIGN_CELLS).map_err(|_| over_budget(estimate))?
+    let sign = if bounded {
+        volume_sign_within_cells(&kernel, &mut body, SHELL_SIGN_CELLS)
+            .map_err(|error| if big && !error.is_cancelled() { over_budget(big, estimate) } else { error.to_string() })?
     } else {
         volume_sign(&kernel, &mut body).map_err(|e| e.to_string())?
     };
     match sign {
         VolumeSign::Positive(_) => Ok(true),
         VolumeSign::Negative(_) => Ok(false),
-        VolumeSign::Undecided(e) if big && e.stop == solidcore::mass::enclosure::EnclosureStop::Budget => Err(over_budget(estimate)),
+        VolumeSign::Undecided(e) if bounded && e.stop == EnclosureStop::Budget => Err(over_budget(big, estimate)),
         VolumeSign::Undecided(_) => Err("the repaired shell's volume sign is not certified".into()),
     }
 }
 
-/// The refusal of a shell whose volume sign would cost more than [`BIG_NET_SIGN_CELLS`].
-fn over_budget(estimate: usize) -> Error {
-    format!(
-        "the shell's volume sign is not certified within its work budget (a net past {SMALL_NET} control points, some {estimate} enclosure cells)"
-    )
+/// The refusal of a shell whose volume sign would cost more than [`SHELL_SIGN_CELLS`].
+fn over_budget(big: bool, estimate: usize) -> Error {
+    if big {
+        format!(
+            "the shell's volume sign is not certified within its work budget (a net past {SMALL_NET} control points, some {estimate} enclosure cells)"
+        )
+    } else {
+        format!("the shell's volume sign is not certified within its work budget of {SHELL_SIGN_CELLS} enclosure cells")
+    }
 }
 
 /// The exact NURBS forms of the analytic kinds ([`k::form`]), over records.

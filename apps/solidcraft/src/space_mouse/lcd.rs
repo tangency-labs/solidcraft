@@ -1,5 +1,7 @@
 //! The SpaceMouse Enterprise's display through smed (its API 2): what keys 1–12 do, as one
-//! environment of labels and icons, shown while SolidCraft's window has the focus. Display only:
+//! environment of labels and icons, shown while SolidCraft's window has the focus. A key with a long
+//! job of its own carries that job's icon in its tile's corner, and a command the key would not run
+//! now is drawn greyed out. Display only:
 //! the keys still run their jobs from smed's `key` events, so the `command` callbacks smed also
 //! sends are ignored. smed draws the page; SolidCraft sends names, labels and SVG icons.
 
@@ -21,6 +23,10 @@ pub struct Page {
     pub name: String,
     /// The keys 1–12 that have a job, in order.
     pub tiles: Vec<Tile>,
+    /// The keys 1–12 that have a long job of their own, in order; smed marks their tiles' corner.
+    pub long: Vec<Tile>,
+    /// The commands of `tiles` and `long` that their key would not run now, sorted: smed greys them.
+    pub unavailable: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,11 +40,14 @@ pub struct Tile {
     pub icon: Option<&'static str>,
 }
 
-/// The page for `device`'s jobs on a short press of keys 1–12, `paused` while the keys do nothing.
+/// The page for `device`'s jobs on keys 1–12, short and long, `paused` while the keys do nothing.
+/// Nothing is greyed while paused: the header says why no key runs, and the tiles stay readable.
 pub fn page(app: &solidcraft_ui_egui::SolveApp, device: &str, paused: bool) -> Page {
     page_of(
         &solidcraft_ui_egui::space_mouse::button_jobs(app, device),
+        &solidcraft_ui_egui::space_mouse::button_long_jobs(app, device),
         |job| solidcraft_ui_egui::prefs::button_job_label(app, false, Some(job)),
+        |job| paused || solidcraft_ui_egui::space_mouse::job_runs_now(app, job),
         name(app, paused),
     )
 }
@@ -50,25 +59,47 @@ fn name(app: &solidcraft_ui_egui::SolveApp, paused: bool) -> String {
     if paused { solidcraft_ui_egui::tr!(app, "ui.3d_mouse_display_paused", name = buttons) } else { buttons.to_string() }
 }
 
-/// The page for `jobs` (by button number), each named by `label`.
-fn page_of(jobs: &BTreeMap<u8, ButtonJob>, label: impl Fn(&ButtonJob) -> String, name: String) -> Page {
-    let tiles = (1..=12)
-        .filter_map(|key: u8| {
-            let job = jobs.get(&smed_client::key_id(&key.to_string())?)?;
-            Some(Tile { key, command: command_id(job), label: label(job), icon: job_icon(job) })
-        })
-        .collect();
-    Page { name, tiles }
+/// The page for the short `jobs` and the `long` ones (by button number), each named by `label`;
+/// a job `runs` false for is unavailable. A long job that is its key's short job again gets no
+/// mark: a long press does the same as a short one, as with no long job.
+fn page_of(
+    jobs: &BTreeMap<u8, ButtonJob>,
+    long: &BTreeMap<u8, ButtonJob>,
+    label: impl Fn(&ButtonJob) -> String,
+    runs: impl Fn(&ButtonJob) -> bool,
+    name: String,
+) -> Page {
+    let mut unavailable = Vec::new();
+    let mut tiles_of = |jobs: &BTreeMap<u8, ButtonJob>| -> Vec<Tile> {
+        (1..=12)
+            .filter_map(|key: u8| {
+                let job = jobs.get(&smed_client::key_id(&key.to_string())?)?;
+                let tile = Tile { key, command: command_id(job), label: label(job), icon: job_icon(job) };
+                if !runs(job) {
+                    unavailable.push(tile.command.clone());
+                }
+                Some(tile)
+            })
+            .collect()
+    };
+    let tiles = tiles_of(jobs);
+    let own: BTreeMap<u8, ButtonJob> =
+        long.iter().filter(|&(number, job)| jobs.get(number) != Some(job)).map(|(&number, job)| (number, job.clone())).collect();
+    let long = tiles_of(&own);
+    unavailable.sort();
+    unavailable.dedup();
+    Page { name, tiles, long, unavailable }
 }
 
 /// The messages that put `page` on the display: icons first (smed needs them before the commands
-/// that use them), then the catalogue, the environment and its choice. smed forgets all of it when
-/// the connection ends, so a new connection gets the whole page again.
+/// that use them), then the catalogue (the long jobs' commands too), the environment and its
+/// choice. smed forgets all of it when the connection ends, so a new connection gets the whole page
+/// again. What is unavailable goes separately ([`unavailable`]).
 pub fn messages(page: &Page) -> Vec<ClientMessage> {
     let mut messages = vec![ClientMessage::SetIcon { id: APP_ICON.into(), svg: Some(APP_SVG.into()), png: None }];
     let mut sent: Vec<&str> = Vec::new();
     let mut commands: Vec<Command> = Vec::new();
-    for tile in &page.tiles {
+    for tile in page.tiles.iter().chain(&page.long) {
         let mut command = Command::new(tile.command.clone(), tile.label.clone());
         if let Some(name) = tile.icon
             && let Some(svg) = icon_svg(name)
@@ -89,15 +120,21 @@ pub fn messages(page: &Page) -> Vec<ClientMessage> {
     messages
 }
 
-/// The page's one environment: its name and which command each key runs. Alone, it is what a page
-/// that only changed its name sends: smed keeps the icons, the catalogue and the choice, and draws
-/// the new header once.
+/// The page's one environment: its name and which command each key runs, short and long. Alone,
+/// it is what a page that only changed its name sends: smed keeps the icons, the catalogue and the
+/// choice, and draws the new header once.
 pub fn environments(page: &Page) -> ClientMessage {
     let environment = page
         .tiles
         .iter()
         .fold(Environment::new(ENVIRONMENT, page.name.clone()), |environment, tile| environment.with_key(tile.key.to_string(), tile.command.clone()));
+    let environment = page.long.iter().fold(environment, |environment, tile| environment.with_long_key(tile.key.to_string(), tile.command.clone()));
     ClientMessage::SetEnvironments { environments: vec![environment] }
+}
+
+/// The commands smed greys: the whole list, which replaces the one sent before.
+pub fn unavailable(page: &Page) -> ClientMessage {
+    ClientMessage::SetUnavailable { commands: page.unavailable.clone() }
 }
 
 /// A job's command id for smed: one id per distinct job.
@@ -151,6 +188,11 @@ mod tests {
         format!("{job:?}")
     }
 
+    /// A page of short jobs only, where every job runs.
+    fn page_of_short(jobs: &BTreeMap<u8, ButtonJob>, label: fn(&ButtonJob) -> String, name: String) -> Page {
+        page_of(jobs, &BTreeMap::new(), label, |_| true, name)
+    }
+
     /// Jobs by the key printed on the device ("1", "menu"), as button numbers.
     fn jobs(list: &[(&str, ButtonJob)]) -> BTreeMap<u8, ButtonJob> {
         list.iter().map(|(key, job)| (smed_client::key_id(key).unwrap(), job.clone())).collect()
@@ -158,7 +200,7 @@ mod tests {
 
     #[test]
     fn a_page_has_the_keys_1_to_12_with_a_job_in_order() {
-        let page = page_of(
+        let page = page_of_short(
             &jobs(&[
                 ("menu", ButtonJob::View("top".into())),
                 ("2", ButtonJob::Key(ButtonKey::Esc)),
@@ -185,14 +227,14 @@ mod tests {
     #[test]
     fn a_command_shows_its_own_icon() {
         let command = solidcraft_engine::find_command("sketch.line").expect("the line command");
-        let page = page_of(&jobs(&[("5", ButtonJob::Command(command.id.into()))]), label, String::new());
+        let page = page_of_short(&jobs(&[("5", ButtonJob::Command(command.id.into()))]), label, String::new());
         assert_eq!(page.tiles[0].command, "sketch.line");
         assert_eq!(page.tiles[0].icon, Some(command.icon).filter(|icon| !icon.is_empty()));
     }
 
     #[test]
     fn the_messages_send_each_icon_and_command_once_before_the_environment() {
-        let page = page_of(
+        let page = page_of_short(
             &jobs(&[("1", ButtonJob::Settings), ("2", ButtonJob::Settings), ("3", ButtonJob::View("front".into()))]),
             label,
             "Buttons".into(),
@@ -213,6 +255,49 @@ mod tests {
         assert_eq!(lines[4].trim_end(), r#"{"type":"set_environment","id":"buttons"}"#);
     }
 
+    #[test]
+    fn a_long_job_marks_its_key_and_joins_the_catalogue() {
+        let line = solidcraft_engine::find_command("sketch.line").expect("the line command");
+        let page = page_of(
+            &jobs(&[("1", ButtonJob::Settings), ("2", ButtonJob::View("front".into()))]),
+            &jobs(&[
+                ("1", ButtonJob::View("top".into())),
+                ("2", ButtonJob::View("front".into())),
+                ("3", ButtonJob::Command(line.id.into())),
+                ("t", ButtonJob::View("bottom".into())),
+            ]),
+            label,
+            |_| true,
+            "Buttons".into(),
+        );
+        let keys: Vec<u8> = page.long.iter().map(|tile| tile.key).collect();
+        assert_eq!(keys, [1, 3], "only keys 1 to 12, also one without a short job, not one that repeats its short job");
+        assert_eq!(page.long[1].icon, Some(line.icon).filter(|icon| !icon.is_empty()));
+        let lines: Vec<String> = messages(&page).iter().map(smed_client::to_line).collect();
+        let commands = lines.iter().find(|line| line.contains(r#""type":"set_commands""#)).expect("the catalogue");
+        assert!(commands.contains(r#"{"id":"view.top","label":"View(\"top\")"}"#) && commands.contains(r#""id":"sketch.line""#), "{commands}");
+        assert!(!commands.contains("view.bottom"), "the T key has no tile: {commands}");
+        assert_eq!(
+            smed_client::to_line(&environments(&page)).trim_end(),
+            r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons","keys":{"1":"settings","2":"view.front"},"long_keys":{"1":"view.top","3":"sketch.line"}}]}"#
+        );
+    }
+
+    #[test]
+    fn what_would_not_run_is_unavailable_once_and_sorted() {
+        let command = |id: &str| ButtonJob::Command(id.into());
+        let page = page_of(
+            &jobs(&[("1", command("sketch.line")), ("2", command("sketch.arc")), ("3", ButtonJob::Settings), ("4", command("edit.undo"))]),
+            &jobs(&[("5", command("sketch.arc")), ("6", ButtonJob::View("top".into()))]),
+            label,
+            |job| matches!(job, ButtonJob::Command(id) if id == "edit.undo") || !matches!(job, ButtonJob::Command(_)),
+            String::new(),
+        );
+        assert_eq!(page.unavailable, ["sketch.arc", "sketch.line"], "short and long, each once");
+        assert_eq!(smed_client::to_line(&unavailable(&page)).trim_end(), r#"{"type":"set_unavailable","commands":["sketch.arc","sketch.line"]}"#);
+        assert!(!messages(&page).iter().any(|message| matches!(message, ClientMessage::SetUnavailable { .. })), "sent on its own");
+    }
+
     fn app() -> solidcraft_ui_egui::SolveApp {
         solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default())
     }
@@ -226,7 +311,7 @@ mod tests {
 
     #[test]
     fn the_environment_alone_carries_the_name_and_the_keys() {
-        let page = page_of(&jobs(&[("1", ButtonJob::Settings), ("3", ButtonJob::View("front".into()))]), label, name(&app(), true));
+        let page = page_of_short(&jobs(&[("1", ButtonJob::Settings), ("3", ButtonJob::View("front".into()))]), label, name(&app(), true));
         assert_eq!(
             smed_client::to_line(&environments(&page)).trim_end(),
             r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons · paused","keys":{"1":"settings","3":"view.front"}}]}"#

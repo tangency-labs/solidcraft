@@ -105,6 +105,9 @@ pub(crate) fn set_overall(app: &mut SolveApp, on: bool) -> bool {
 pub(super) struct Hover {
     sheet: u64,
     revision: u64,
+    /// The sheet as drawn when it was picked ([`drawing_scene::drawn_serial`]): a view drawn again
+    /// since, as Update draws a held drawing's, may show other lines there.
+    drawn: u64,
     at: Vec2,
     hit: Option<(u64, Picked)>,
 }
@@ -400,8 +403,12 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
 }
 
 /// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
-fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
-    let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
+/// A click (`draw`) draws the sheet's views out of date first, so it picks what the model is now;
+/// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
+/// thread.
+fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
+    let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
+    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
@@ -507,12 +514,18 @@ fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64,
         return None;
     }
     let revision = app.session.revision;
+    let drawn = drawing_scene::drawn_serial(&app.session);
     let kept = app
         .drawing_workspace
         .dimension_hover
         .take()
-        .filter(|h| h.sheet == sheet && h.revision == revision && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, at: point, hit: pick(app, sheet, point, band).ok().flatten() });
+        // A miss is not kept: the view under the pointer may be drawn since, and picking again
+        // draws nothing ([`drawing_scene::line_shown_at`]). A line is kept only while the sheet is
+        // as drawn when it was picked.
+        .filter(|h| {
+            h.sheet == sheet && h.revision == revision && h.drawn == drawn && h.hit.is_some() && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
+        });
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.dimension_hover = Some(hover);
     hit
@@ -528,7 +541,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         && let [only] = d.picks.as_slice()
         && clicks.offers_overall(
             d.offers_overall(),
-            || matches!(pick(app, sheet, point, band), Ok(Some((view, ref hit))) if view == d.view && hit.same(only)),
+            || matches!(pick(app, sheet, point, band, true), Ok(Some((view, ref hit))) if view == d.view && hit.same(only)),
         )
     {
         app.set_status(tr!("ui.drawing_dimension_tool.overall_hint"), false);
@@ -536,7 +549,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     if clicked {
         let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
         let hit = if more {
-            match pick(app, sheet, point, band) {
+            match pick(app, sheet, point, band, true) {
                 Ok(hit) => hit,
                 Err(error) => {
                     app.set_status(error, true);
@@ -808,8 +821,8 @@ mod tests {
         let sheet = app.session.doc.drawings[0].sheets[0].id;
         // View centre at (200, 150) at 1:1 maps the part's box centre (40, 9) to (200, 150):
         // plate bottom z=0 is at y = 141, boss top z=18 is at y = 159.
-        let (_, picked_rim) = pick(&mut app, sheet, Vec2::new(200.0, 159.0), 2.0).unwrap().expect("boss top rim hit on sheet");
-        let (_, picked_bottom) = pick(&mut app, sheet, Vec2::new(200.0, 141.0), 2.0).unwrap().expect("plate bottom hit on sheet");
+        let (_, picked_rim) = pick(&mut app, sheet, Vec2::new(200.0, 159.0), 2.0, true).unwrap().expect("boss top rim hit on sheet");
+        let (_, picked_bottom) = pick(&mut app, sheet, Vec2::new(200.0, 141.0), 2.0, true).unwrap().expect("plate bottom hit on sheet");
         assert!(matches!(picked_rim.shape, Shape::Straight(_)), "edge-on rim draws straight: {:?}", picked_rim.shape);
         let kind = kind_for(&app, &[picked_bottom, picked_rim], Vec2::new(260.0, 150.0)).expect("sheet picks make a linear dimension");
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
