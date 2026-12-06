@@ -17,10 +17,10 @@
 
 use serde_json::{Value, json};
 
-use solidcore_record::Vec3;
 use solidcraft_doc::{ModelBody, ModelState, persistent_name};
 use solidcraft_geom::prelude::*;
 use solidcraft_io::markups::{self as set, Anchor, Image, Markup, Message, Outcome, Set, Status, View};
+use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use crate::params::{bad, str_, vec3};

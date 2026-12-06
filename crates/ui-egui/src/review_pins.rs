@@ -27,7 +27,7 @@ use std::sync::Arc;
 use egui::{Align, Color32, ColorImage, Id, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
