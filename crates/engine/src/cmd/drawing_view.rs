@@ -1455,8 +1455,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 // The copy follows none of the views it came from: a projected, pictorial or auxiliary
                 // view copied alone is a base view, looking the way it did, with the settings it had as
                 // its own. Its line group is its own only when its chain gave it: else it follows its
-                // new sheet, as a base view copied does. A section view copied alone stays a section of
-                // its parent: its cut is what it shows.
+                // new sheet, as a base view copied does. Its tangent edges likewise: else it follows the
+                // drawing's choice. A section view copied alone stays a section of its parent: its cut is
+                // what it shows.
                 ViewKind::Projected { .. } | ViewKind::Pictorial { .. } | ViewKind::Auxiliary { .. } | ViewKind::Looking { .. } if *old == id => {
                     view.kind = ViewKind::Base { source: resolved.source, view: looking(&resolved.basis) };
                     view.settings = ViewOverrides {
@@ -1464,7 +1465,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                         visual_style: Some(resolved.visual_style.value),
                         reference_style: Some(resolved.reference_style.value),
                         reference_hides_model: Some(resolved.reference_hides_model.value),
-                        tangent_edges: Some(resolved.tangent_edges.value),
+                        tangent_edges: matches!(resolved.tangent_edges.set_by, SetBy::This | SetBy::Parent(_))
+                            .then_some(resolved.tangent_edges.value),
                         occurrences: resolved.occurrences.value.clone(),
                         hide: resolved.hide.value.clone(),
                         hide_bodies: resolved.hide_bodies.value.clone(),
@@ -1835,8 +1837,7 @@ fn along_reference(
 /// origin the two views share is at one place on paper, so each point of the model keeps its place
 /// along the fold line, as its parent unfolds; then along its side `toward` until its boundary is the
 /// gap past its parent's (`theirs`, as [`crate::drawing_view::on_sheet`] gives it) on the first axis
-/// it clears; and, where that place is taken by another view or leaves the sheet, on to a clear one
-/// ([`clear_of`]). Layout arithmetic only.
+/// it clears. [`default_view_shift`] can then slide it along the same projectors to fit the sheet.
 fn unfolded(sessions: &mut ViewSessions, staged: &Drawing, parent: u64, theirs: &OnSheet, id: u64, toward: Vec2, lined_up: bool) -> Result<[f64; 2]> {
     let origin = staged.resolve_view(parent).map_err(|e| bad(AUXILIARY, e.to_string()))?.basis.origin;
     // Where a view placed as `placed` shows the shared origin.
@@ -1861,12 +1862,9 @@ fn unfolded(sessions: &mut ViewSessions, staged: &Drawing, parent: u64, theirs: 
     };
     let default = toward * clears(toward.x, lo.x, hi.x, their_lo.x, their_hi.x).min(clears(toward.y, lo.y, hi.y, their_lo.y, their_hi.y));
     let centre = staged.view_centre(id).map_err(|e| bad(AUXILIARY, e.to_string()))? + shift + default;
-    // Clear of the other views on its sheet and inside its room: moved on along `toward` only, away
-    // from its parent, past the views in its way ([`clear_of`]), so it stays on the projectors square
-    // to its fold line and never slides along it; with no clear place that way, where it unfolds.
     let (others, room) = others_on_sheet(sessions, staged, id, AUXILIARY)?;
     let at_default = Aabb2 { min: lo + default, max: hi + default };
-    let centre = centre + clear_of(at_default, &others, &room, &[(Vec2::ZERO, toward)]).unwrap_or(Vec2::ZERO);
+    let centre = centre + default_view_shift(at_default, theirs.boundary, &others, &room, toward).unwrap_or(Vec2::ZERO);
     Ok([centre.x, centre.y])
 }
 
@@ -2371,10 +2369,8 @@ fn beside_centre(beside: Beside, theirs: Aabb2, ours: Aabb2, parent_centre: Vec2
 }
 
 /// Where section view `id`, staged on its parent's centre in `staged`, goes with no place given: on
-/// `side` of its parent as [`place_beside`] puts it, while that place shares no paper with another
-/// view on its sheet and lies where its sheet's [`Room`] says. Otherwise it is moved on along that
-/// side only, away from its parent, past each view in its way ([`clear_of`]), so it stays lined up
-/// with its parent square to the cut; with no clear place that way, it keeps the first.
+/// `side` of its parent as [`place_beside`] puts it, adjusted by [`default_view_shift`] along the
+/// projectors square to the cut.
 fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: ProjectedSide) -> Result<Vec2> {
     let mut sessions = ViewSessions::new(s);
     let theirs = crate::drawing_view::on_sheet_from(&mut sessions, staged, parent, SECTION)?.boundary;
@@ -2384,7 +2380,7 @@ fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: Pro
     let (others, room) = others_on_sheet(&mut sessions, staged, id, SECTION)?;
     let staged_centre = staged.view_centre(id).map_err(|e| bad(SECTION, e.to_string()))?;
     let at_default = shifted(ours, default - staged_centre);
-    Ok(default + clear_of(at_default, &others, &room, &[(Vec2::ZERO, side_unit(side))]).unwrap_or(Vec2::ZERO))
+    Ok(default + default_view_shift(at_default, theirs, &others, &room, side_unit(side)).unwrap_or(Vec2::ZERO))
 }
 
 /// The unit direction on paper from a parent toward its `side`.
@@ -2413,6 +2409,35 @@ fn others_on_sheet(sessions: &mut ViewSessions, staged: &Drawing, id: u64, cmd: 
     Ok((others.collect(), room))
 }
 
+/// Keep the default or clear it outward as before. If the default is outside the drawing space
+/// and overlaps no view, also try closing the gap to the parent just enough to fit on the sheet.
+fn default_view_shift(ours: Aabb2, parent: Aabb2, others: &[Aabb2], room: &Room, toward: Vec2) -> Option<Vec2> {
+    if let Some(by) = clear_of(ours, others, room, &[(Vec2::ZERO, toward)]) {
+        return Some(by);
+    }
+    if room.holds(&ours) || others.iter().any(|other| shares_area(&ours, other)) {
+        return None;
+    }
+    let back = toward * -1.0;
+    let to_border = into_space(back, &ours, &room.space)?;
+    let inside_border = shifted(ours, back * to_border);
+    let past_block = room.block.filter(|_| !room.clear_of_block(&inside_border)).map_or(0.0, |block| past_by_gap(back, &inside_border, &block, 0.0));
+    let pull = to_border + past_block;
+    // Stop at the parent even if the opposite side of it has room.
+    let gap = -past_by_gap(toward, &ours, &parent, 0.0);
+    if !pull.is_finite() || pull > gap + EPS {
+        return None;
+    }
+    let by = back * pull;
+    let at = shifted(ours, by);
+    (room.holds(&at) && !others.iter().any(|other| shares_area(&at, other))).then_some(by)
+}
+
+fn shares_area(a: &Aabb2, b: &Aabb2) -> bool {
+    let shared = a.intersection(b).size();
+    shared.x > EPS && shared.y > EPS
+}
+
 /// Where a view placed by default, its boundary `ours` at its default place, goes so it shares no
 /// paper with `others` (as `drawing.check` reads an overlap: edge and corner contact share none) and
 /// lies where `room` says, off its title block: how far from its default place. Each of `ways` in
@@ -2423,10 +2448,6 @@ fn others_on_sheet(sessions: &mut ViewSessions, staged: &Drawing, id: u64, cmd: 
 /// with nothing in its way, it is moved on into the room where the direction leads there, and the way
 /// is given up where it leads further out. None when no way is clear. Layout arithmetic only.
 fn clear_of(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)]) -> Option<Vec2> {
-    let shares = |a: &Aabb2, b: &Aabb2| {
-        let shared = a.intersection(b).size();
-        shared.x > EPS && shared.y > EPS
-    };
     for &(start, toward) in ways {
         let mut by = start;
         // Moved one way only, it passes each view (and the title block) once: one step for each, one
@@ -2435,13 +2456,17 @@ fn clear_of(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)]) -
             let at = shifted(ours, by);
             // At its default place edge contact is allowed; once moved, it keeps the gap behind it too.
             let reach = if by == start { at } else { behind(at, toward, DEFAULT_GAP_MM) };
-            let past = others.iter().chain(room.block.iter()).filter(|other| shares(&reach, other)).map(|other| past_by_gap(toward, &at, other));
+            let past = others
+                .iter()
+                .chain(room.block.iter())
+                .filter(|other| shares_area(&reach, other))
+                .map(|other| past_by_gap(toward, &at, other, DEFAULT_GAP_MM));
             let step = past.fold(None, |far: Option<f64>, d| Some(far.map_or(d, |far| far.max(d))));
             match step {
                 None if room.holds(&at) => return Some(by),
                 None => match into_space(toward, &at, &room.space) {
-                    Some(step) => by += toward * step,
-                    None => break,
+                    Some(step) if step > 0.0 => by += toward * step,
+                    _ => break,
                 },
                 Some(step) if step.is_finite() && step > 0.0 => by += toward * step,
                 Some(_) => break,
@@ -2463,9 +2488,8 @@ fn behind(at: Aabb2, toward: Vec2, gap: f64) -> Aabb2 {
     Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) }
 }
 
-/// How far `at`, partly or wholly outside `space`, moves along `toward` to lie inside it on both
-/// axes; None when the direction doesn't lead there (it leads further out, or runs along an axis
-/// it is outside on).
+/// How far `at` has to move along `toward` to enter `space`, including zero if already inside.
+/// None when a side outside `space` cannot move inward along `toward`.
 fn into_space(toward: Vec2, at: &Aabb2, space: &Aabb2) -> Option<f64> {
     let enters = |q: f64, lo: f64, hi: f64, space_lo: f64, space_hi: f64| -> Option<f64> {
         let (under, over) = (lo < space_lo - EPS, hi > space_hi + EPS);
@@ -2477,15 +2501,14 @@ fn into_space(toward: Vec2, at: &Aabb2, space: &Aabb2) -> Option<f64> {
         }
     };
     let step = enters(toward.x, at.min.x, at.max.x, space.min.x, space.max.x)?.max(enters(toward.y, at.min.y, at.max.y, space.min.y, space.max.y)?);
-    (step.is_finite() && step > 0.0).then_some(step)
+    step.is_finite().then_some(step)
 }
 
-/// How far `at` moves along `toward` until it is [`DEFAULT_GAP_MM`] past `other` on one axis, the
-/// first it clears; infinite when it never does.
-fn past_by_gap(toward: Vec2, at: &Aabb2, other: &Aabb2) -> f64 {
+/// The signed distance along `toward` at which `at` clears `other` by `gap` on either axis.
+fn past_by_gap(toward: Vec2, at: &Aabb2, other: &Aabb2, gap: f64) -> f64 {
     let clears = |q: f64, lo: f64, hi: f64, their_lo: f64, their_hi: f64| match q {
-        q if q > EPS => (their_hi + DEFAULT_GAP_MM - lo) / q,
-        q if q < -EPS => (their_lo - DEFAULT_GAP_MM - hi) / q,
+        q if q > EPS => (their_hi + gap - lo) / q,
+        q if q < -EPS => (their_lo - gap - hi) / q,
         _ => f64::INFINITY,
     };
     clears(toward.x, at.min.x, at.max.x, other.min.x, other.max.x).min(clears(toward.y, at.min.y, at.max.y, other.min.y, other.max.y))

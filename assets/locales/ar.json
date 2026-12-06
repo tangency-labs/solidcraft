@@ -2487,7 +2487,6 @@
   "document.save_selected": "حفظ المحدد",
   "document.tab_unsaved_changes": "تغييرات غير محفوظة",
   "document.unsaved_changes": "في {name} تغييرات غير محفوظة. إن لم تحفظها فستضيع.",
-  "drawing.template_saved_as_scdwg": "حُفظ باسم {name} (تُحفظ القوالب التي تحتوي على صور بصيغة .scdwg)",
   "drawing_export.cancelled": "أُلغي تصدير الورقة",
   "drawing_export.exporting": "جارٍ تصدير الورقة",
   "drawing_export.progress.rows": "رسم صفوف الورقة",
