@@ -518,6 +518,7 @@ fn free_edges(r: &Brep) -> Result<Vec<u32>> {
 }
 
 /// Two free edges within the gap of each other.
+#[derive(Clone, Debug, PartialEq)]
 struct Pair {
     edges: [u32; 2],
     faces: [usize; 2],
@@ -547,10 +548,114 @@ fn reach(r: &Brep, a: &[Vec3], b: u32) -> Option<f64> {
         .try_fold(0.0f64, |m, d| d.is_finite().then_some(m.max(d)))
 }
 
+/// Coordinate axis selected for 1D sweep-and-prune over free-edge AABBs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepAxis {
+    X,
+    Y,
+    Z,
+}
+
+/// Free-edge bounding box projected onto `(sweep, other_u, other_v)` for sweep-and-prune.
+#[derive(Clone, Copy)]
+struct SweepEntry {
+    s_lo: f64,
+    s_hi: f64,
+    u_lo: f64,
+    u_hi: f64,
+    v_lo: f64,
+    v_hi: f64,
+    orig_idx: usize,
+    face: usize,
+    edge: u32,
+}
+
+impl SweepEntry {
+    fn new(axis: SweepAxis, orig_idx: usize, edge: u32, face: usize, lo: Vec3, hi: Vec3) -> Self {
+        let (s_lo, s_hi, u_lo, u_hi, v_lo, v_hi) = match axis {
+            SweepAxis::X => (lo.x, hi.x, lo.y, hi.y, lo.z, hi.z),
+            SweepAxis::Y => (lo.y, hi.y, lo.x, hi.x, lo.z, hi.z),
+            SweepAxis::Z => (lo.z, hi.z, lo.x, hi.x, lo.y, hi.y),
+        };
+        Self { s_lo, s_hi, u_lo, u_hi, v_lo, v_hi, orig_idx, face, edge }
+    }
+}
+
+/// Choose the coordinate axis with the widest spread of valid free-edge AABB lower bounds
+/// (breaking ties by total span), returning the axis and count of valid entries.
+fn choose_sweep_axis(boxes: &[Option<(Vec3, Vec3)>], face_of: &[Option<usize>]) -> (SweepAxis, usize) {
+    let mut min_lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max_lo = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut max_hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut count = 0usize;
+    for (bbox, face) in boxes.iter().zip(face_of.iter()) {
+        let (Some((lo, hi)), Some(_)) = (bbox, face) else { continue };
+        min_lo = min_lo.min(*lo);
+        max_lo = max_lo.max(*lo);
+        max_hi = max_hi.max(*hi);
+        count += 1;
+    }
+    if count < 2 {
+        return (SweepAxis::X, count);
+    }
+    // Scale by 0.5 before subtracting to avoid overflow on extreme finite coordinates.
+    let sx = (0.5 * max_lo.x - 0.5 * min_lo.x, 0.5 * max_hi.x - 0.5 * min_lo.x);
+    let sy = (0.5 * max_lo.y - 0.5 * min_lo.y, 0.5 * max_hi.y - 0.5 * min_lo.y);
+    let sz = (0.5 * max_lo.z - 0.5 * min_lo.z, 0.5 * max_hi.z - 0.5 * min_lo.z);
+    let cmp_spread = |a: (f64, f64), b: (f64, f64)| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1));
+    let mut best_axis = SweepAxis::X;
+    let mut best = sx;
+    if cmp_spread(sy, best).is_gt() {
+        best_axis = SweepAxis::Y;
+        best = sy;
+    }
+    if cmp_spread(sz, best).is_gt() {
+        best_axis = SweepAxis::Z;
+    }
+    (best_axis, count)
+}
+
+/// Exact O(F^2) linear candidate search fallback used when `gap` or any edge AABB is non-finite
+/// (or `gap < 0.0`).
+fn pair_up_linear(
+    r: &Brep,
+    free: &[u32],
+    samples: &[Vec<Vec3>],
+    boxes: &[Option<(Vec3, Vec3)>],
+    face_of: &[Option<usize>],
+    gap: f64,
+) -> Vec<(f64, usize, usize, u32, u32)> {
+    let mut candidates = Vec::new();
+    for (i, &a) in free.iter().enumerate() {
+        let (Some(Some((alo, ahi))), Some(&fa), Some(sa)) = (boxes.get(i), face_of.get(i), samples.get(i)) else {
+            continue;
+        };
+        for (j_off, &b) in free.get(i + 1..).into_iter().flatten().enumerate() {
+            let j = i + 1 + j_off;
+            let (Some(Some((blo, bhi))), Some(&fb)) = (boxes.get(j), face_of.get(j)) else {
+                continue;
+            };
+            let apart = (blo.x - ahi.x).max(alo.x - bhi.x).max(blo.y - ahi.y).max(alo.y - bhi.y).max(blo.z - ahi.z).max(alo.z - bhi.z);
+            if apart > gap || fa == fb {
+                continue;
+            }
+            let Some(sb) = samples.get(j) else { continue };
+            let Some(d) = reach(r, sa, b).zip(reach(r, sb, a)).map(|(x, y)| x.max(y)) else { continue };
+            if d <= gap {
+                candidates.push((d, i, j, a, b));
+            }
+        }
+    }
+    candidates
+}
+
 /// The free edges that pair up within `gap`, both ways (each edge's every point near the other),
 /// each edge in at most one pair: the closest pairs first. An edge of a face with itself is not
 /// a gap.
 fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
+    if free.len() < 2 {
+        return Vec::new();
+    }
     let samples: Vec<Vec<Vec3>> = free.iter().map(|&e| points(r, e, GAP_SAMPLES)).collect();
     let boxes: Vec<Option<(Vec3, Vec3)>> = samples
         .iter()
@@ -559,31 +664,71 @@ fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
             Some(s.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p))))
         })
         .collect();
-    let face = |e: u32| r.edges.get(e as usize).and_then(|e| e.uses.first()).map(|u| u.face as usize);
-    let mut candidates = Vec::new();
-    for i in 0..free.len() {
-        for j in i + 1..free.len() {
-            let (Some(&a), Some(&b)) = (free.get(i), free.get(j)) else { continue };
-            let (Some(Some((alo, ahi))), Some(Some((blo, bhi)))) = (boxes.get(i), boxes.get(j)) else { continue };
-            let apart = (blo.x - ahi.x).max(alo.x - bhi.x).max(blo.y - ahi.y).max(alo.y - bhi.y).max(blo.z - ahi.z).max(alo.z - bhi.z);
-            if apart > gap || face(a) == face(b) {
-                continue;
-            }
-            let (Some(sa), Some(sb)) = (samples.get(i), samples.get(j)) else { continue };
-            let Some(d) = reach(r, sa, b).zip(reach(r, sb, a)).map(|(x, y)| x.max(y)) else { continue };
-            if d <= gap {
-                candidates.push((d, a, b));
+    let face_of: Vec<Option<usize>> = free.iter().map(|&e| r.edges.get(e as usize).and_then(|e| e.uses.first()).map(|u| u.face as usize)).collect();
+
+    let all_boxes_finite =
+        boxes.iter().all(|bbox| bbox.is_none_or(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z));
+
+    let mut candidates = if gap.is_finite() && gap >= 0.0 && all_boxes_finite {
+        let (axis, valid_count) = choose_sweep_axis(&boxes, &face_of);
+        if valid_count < 2 {
+            return Vec::new();
+        }
+        let mut entries = Vec::with_capacity(valid_count);
+        for (orig_idx, ((&edge, bbox), &face)) in free.iter().zip(boxes.iter()).zip(face_of.iter()).enumerate() {
+            let (Some((lo, hi)), Some(face)) = (*bbox, face) else { continue };
+            entries.push(SweepEntry::new(axis, orig_idx, edge, face, lo, hi));
+        }
+        entries.sort_unstable_by(|a, b| a.s_lo.total_cmp(&b.s_lo).then_with(|| a.orig_idx.cmp(&b.orig_idx)));
+
+        let mut candidates = Vec::new();
+        for (p, &ep) in entries.iter().enumerate() {
+            for eq in entries.get(p + 1..).into_iter().flatten() {
+                // IEEE-754 subtraction is monotone in `eq.s_lo` for finite coordinates, so once
+                // `eq.s_lo - ep.s_hi > gap` holds, every subsequent entry also fails `apart > gap`.
+                if eq.s_lo - ep.s_hi > gap {
+                    break;
+                }
+                if ep.face == eq.face || eq.u_lo - ep.u_hi > gap || ep.u_lo - eq.u_hi > gap || eq.v_lo - ep.v_hi > gap || ep.v_lo - eq.v_hi > gap {
+                    continue;
+                }
+                // Normalize to `(lo_idx, hi_idx)` so `reach` arguments and tie-breaking match the
+                // original `for i in 0..free.len() { for j in i + 1..free.len() }` loop bit-for-bit.
+                let (lo_idx, hi_idx, a, b) = if ep.orig_idx < eq.orig_idx {
+                    (ep.orig_idx, eq.orig_idx, ep.edge, eq.edge)
+                } else {
+                    (eq.orig_idx, ep.orig_idx, eq.edge, ep.edge)
+                };
+                let (Some(sa), Some(sb)) = (samples.get(lo_idx), samples.get(hi_idx)) else { continue };
+                let Some(d_ab) = reach(r, sa, b) else { continue };
+                if d_ab > gap {
+                    continue;
+                }
+                let Some(d_ba) = reach(r, sb, a) else { continue };
+                let d = d_ab.max(d_ba);
+                if d <= gap {
+                    candidates.push((d, lo_idx, hi_idx, a, b));
+                }
             }
         }
-    }
-    candidates.sort_by(|x, y| x.0.total_cmp(&y.0));
+        candidates
+    } else {
+        pair_up_linear(r, free, &samples, &boxes, &face_of, gap)
+    };
+
+    // Sort by `(d, lo_idx, hi_idx)` so equal-distance ties match stable `sort_by(d)` on the
+    // original lexicographic `(i, j)` iteration order.
+    candidates.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then_with(|| (x.1, x.2).cmp(&(y.1, y.2))));
+
     let mut taken = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (d, a, b) in candidates {
+    for (d, lo_idx, hi_idx, a, b) in candidates {
         if taken.contains(&a) || taken.contains(&b) {
             continue;
         }
-        let (Some(fa), Some(fb)) = (face(a), face(b)) else { continue };
+        let (Some(fa), Some(fb)) = (face_of.get(lo_idx).copied().flatten(), face_of.get(hi_idx).copied().flatten()) else {
+            continue;
+        };
         taken.insert(a);
         taken.insert(b);
         let at = points(r, a, 2).get(1).copied().unwrap_or(Vec3::ZERO);
@@ -909,5 +1054,400 @@ mod tests {
         assert!(matches!(err, KernelError::Repair(RepairRefusal::GapRepairRefused { .. })), "expected typed GapRepairRefused, got {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("could not be certified within repair limit"), "expected gap refusal reason in error: {msg}");
+    }
+
+    /// Verbatim reference implementation of the original O(F^2) `pair_up` for bit-exact parity tests
+    /// and A+B benchmarks.
+    fn naive_pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
+        let samples: Vec<Vec<Vec3>> = free.iter().map(|&e| points(r, e, GAP_SAMPLES)).collect();
+        let boxes: Vec<Option<(Vec3, Vec3)>> = samples
+            .iter()
+            .map(|s| {
+                let first = *s.first()?;
+                Some(s.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p))))
+            })
+            .collect();
+        let face = |e: u32| r.edges.get(e as usize).and_then(|e| e.uses.first()).map(|u| u.face as usize);
+        let mut candidates = Vec::new();
+        for i in 0..free.len() {
+            for j in i + 1..free.len() {
+                let (Some(&a), Some(&b)) = (free.get(i), free.get(j)) else { continue };
+                let (Some(Some((alo, ahi))), Some(Some((blo, bhi)))) = (boxes.get(i), boxes.get(j)) else { continue };
+                let apart = (blo.x - ahi.x).max(alo.x - bhi.x).max(blo.y - ahi.y).max(alo.y - bhi.y).max(blo.z - ahi.z).max(alo.z - bhi.z);
+                if apart > gap || face(a) == face(b) {
+                    continue;
+                }
+                let (Some(sa), Some(sb)) = (samples.get(i), samples.get(j)) else { continue };
+                let Some(d) = reach(r, sa, b).zip(reach(r, sb, a)).map(|(x, y)| x.max(y)) else { continue };
+                if d <= gap {
+                    candidates.push((d, a, b));
+                }
+            }
+        }
+        candidates.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut taken = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (d, a, b) in candidates {
+            if taken.contains(&a) || taken.contains(&b) {
+                continue;
+            }
+            let (Some(fa), Some(fb)) = (face(a), face(b)) else { continue };
+            taken.insert(a);
+            taken.insert(b);
+            let at = points(r, a, 2).get(1).copied().unwrap_or(Vec3::ZERO);
+            out.push(Pair { edges: [a, b], faces: [fa, fb], gap: d, at });
+        }
+        out
+    }
+
+    fn assert_pairs_bit_exact(got: &[Pair], expected: &[Pair], label: &str) {
+        assert_eq!(got.len(), expected.len(), "{label}: pair count mismatch: got {got:?}, expected {expected:?}");
+        for (idx, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(g.edges, e.edges, "{label}[{idx}]: edges mismatch");
+            assert_eq!(g.faces, e.faces, "{label}[{idx}]: faces mismatch");
+            assert_eq!(g.gap.to_bits(), e.gap.to_bits(), "{label}[{idx}]: gap bits mismatch ({} vs {})", g.gap, e.gap);
+            assert_eq!(g.at.x.to_bits(), e.at.x.to_bits(), "{label}[{idx}]: at.x bits mismatch");
+            assert_eq!(g.at.y.to_bits(), e.at.y.to_bits(), "{label}[{idx}]: at.y bits mismatch");
+            assert_eq!(g.at.z.to_bits(), e.at.z.to_bits(), "{label}[{idx}]: at.z bits mismatch");
+        }
+    }
+
+    fn line_edge(start: [f64; 3], end: [f64; 3], face: Option<u32>) -> b::Edge {
+        b::Edge {
+            curve: b::Curve::Line { start, end },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [0, 0],
+            tolerance: 1e-6,
+            uses: face.map(|f| b::EdgeUseRef { face: f, r#loop: 0, position: 0, upper: false }).into_iter().collect(),
+        }
+    }
+
+    fn brep_from_edges(edges: Vec<b::Edge>) -> b::Brep {
+        b::Brep { version: b::VERSION, tolerance: 1e-6, regions: Vec::new(), shells: Vec::new(), faces: Vec::new(), edges, vertices: Vec::new() }
+    }
+
+    #[test]
+    fn pair_up_empty_and_single_free_edge() {
+        let empty = brep_from_edges(Vec::new());
+        assert_pairs_bit_exact(&pair_up(&empty, &[], 0.1), &naive_pair_up(&empty, &[], 0.1), "empty");
+
+        let single = brep_from_edges(vec![line_edge([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], Some(0))]);
+        assert_pairs_bit_exact(&pair_up(&single, &[0], 0.1), &naive_pair_up(&single, &[0], 0.1), "single");
+
+        let mut missing_a = line_edge([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], Some(0));
+        missing_a.interval = [f64::NAN, 1.0];
+        let mut missing_b = line_edge([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], Some(1));
+        missing_b.interval = [f64::NAN, 1.0];
+        let missing = brep_from_edges(vec![missing_a, missing_b]);
+        assert_pairs_bit_exact(&pair_up(&missing, &[0, 1], 0.1), &naive_pair_up(&missing, &[0, 1], 0.1), "missing aabbs");
+    }
+
+    #[test]
+    fn pair_up_skips_same_face_edges() {
+        let same_only = brep_from_edges(vec![
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(0)),
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(0)),
+            line_edge([0.0, 0.0, 0.02], [5.0, 0.0, 0.02], Some(0)),
+        ]);
+        let got_same = pair_up(&same_only, &[0, 1, 2], 0.1);
+        assert!(got_same.is_empty());
+        assert_pairs_bit_exact(&got_same, &naive_pair_up(&same_only, &[0, 1, 2], 0.1), "same face only");
+
+        let mixed = brep_from_edges(vec![
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(0)),
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(0)),
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(1)),
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(1)),
+        ]);
+        for order in [[0u32, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            let got = pair_up(&mixed, &order, 0.1);
+            let exp = naive_pair_up(&mixed, &order, 0.1);
+            assert_eq!(got.len(), 2);
+            assert!(got.iter().all(|p| p.faces[0] != p.faces[1]));
+            assert_pairs_bit_exact(&got, &exp, "mixed same/different faces");
+        }
+    }
+
+    #[test]
+    fn pair_up_exact_boundary_gap() {
+        // Use exact binary-representable gaps (0.0, 0.125, 0.25) and large coordinate offsets to
+        // ensure sweep early-break matches `apart > gap` without rounding drift.
+        let mut edges = Vec::new();
+        let mut face_id = 0u32;
+        for base in [0.0, 1.0e6] {
+            // Exact d == 0.125 (must be included at gap = 0.125)
+            edges.push(line_edge([base, 0.0, 0.0], [base, 4.0, 0.0], Some(face_id)));
+            edges.push(line_edge([base + 0.125, 0.0, 0.0], [base + 0.125, 4.0, 0.0], Some(face_id + 1)));
+            face_id += 2;
+            // Just above 0.125 (must be excluded at gap = 0.125, included at gap = 0.25)
+            edges.push(line_edge([base + 20.0, 0.0, 0.0], [base + 20.0, 4.0, 0.0], Some(face_id)));
+            edges.push(line_edge([base + 20.125 + 1e-9, 0.0, 0.0], [base + 20.125 + 1e-9, 4.0, 0.0], Some(face_id + 1)));
+            face_id += 2;
+            // Exact d == 0.0 (coincident zero-length edge so reach is identically 0.0)
+            edges.push(line_edge([base + 40.0, 0.0, 0.0], [base + 40.0, 0.0, 0.0], Some(face_id)));
+            edges.push(line_edge([base + 40.0, 0.0, 0.0], [base + 40.0, 0.0, 0.0], Some(face_id + 1)));
+            face_id += 2;
+        }
+        let brep = brep_from_edges(edges);
+        let n = brep.edges.len();
+        let forward: Vec<u32> = (0..n).map(|i| i as u32).collect();
+        let reversed: Vec<u32> = (0..n).rev().map(|i| i as u32).collect();
+
+        for gap in [0.0, 0.125, 0.25] {
+            let got_fwd = pair_up(&brep, &forward, gap);
+            let exp_fwd = naive_pair_up(&brep, &forward, gap);
+            assert_pairs_bit_exact(&got_fwd, &exp_fwd, "exact boundary forward");
+
+            let got_rev = pair_up(&brep, &reversed, gap);
+            let exp_rev = naive_pair_up(&brep, &reversed, gap);
+            assert_pairs_bit_exact(&got_rev, &exp_rev, "exact boundary reversed");
+        }
+        let all_pairs = naive_pair_up(&brep, &forward, 0.25);
+        assert_eq!(all_pairs.len(), 6);
+        assert_eq!(pair_up(&brep, &forward, 0.0).len(), 2);
+        assert_eq!(pair_up(&brep, &forward, 0.25).len(), 6);
+
+        // Literal 1-ULP boundary tests on every distinct non-zero pair gap measured by `reach`.
+        let mut distinct_gaps: Vec<f64> = all_pairs.iter().map(|p| p.gap).filter(|&g| g > 0.0).collect();
+        distinct_gaps.sort_by(f64::total_cmp);
+        distinct_gaps.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        assert!(!distinct_gaps.is_empty());
+        for exact_gap in distinct_gaps {
+            let below_1ulp = f64::from_bits(exact_gap.to_bits() - 1);
+            let at_fwd = pair_up(&brep, &forward, exact_gap);
+            let at_rev = pair_up(&brep, &reversed, exact_gap);
+            let below_fwd = pair_up(&brep, &forward, below_1ulp);
+            let below_rev = pair_up(&brep, &reversed, below_1ulp);
+            assert_pairs_bit_exact(&at_fwd, &naive_pair_up(&brep, &forward, exact_gap), "1-ulp exact");
+            assert_pairs_bit_exact(&at_rev, &naive_pair_up(&brep, &reversed, exact_gap), "1-ulp exact rev");
+            assert_pairs_bit_exact(&below_fwd, &naive_pair_up(&brep, &forward, below_1ulp), "1-ulp below");
+            assert_pairs_bit_exact(&below_rev, &naive_pair_up(&brep, &reversed, below_1ulp), "1-ulp below rev");
+            assert!(below_fwd.len() < at_fwd.len(), "dropping 1 ULP below {exact_gap} must drop at least one pair");
+        }
+    }
+
+    #[test]
+    fn pair_up_tie_breaking_across_shuffled_positions() {
+        // Several spatial clusters where competing edges sit at exact equal distances (0.125 and
+        // 0.25), so greedy selection depends strictly on `(d, lo_idx, hi_idx)` tie-breaking.
+        let mut edges = Vec::new();
+        let mut face_id = 0u32;
+        for cluster in 0usize..6 {
+            let cx = cluster as f64 * 50.0;
+            let cy = (cluster % 3) as f64 * 25.0;
+            // Central edge + two equidistant partners at +/- 0.125 + fourth at +0.25.
+            edges.push(line_edge([cx, cy, 0.0], [cx, cy + 5.0, 0.0], Some(face_id)));
+            edges.push(line_edge([cx, cy, 0.125], [cx, cy + 5.0, 0.125], Some(face_id + 1)));
+            edges.push(line_edge([cx, cy, -0.125], [cx, cy + 5.0, -0.125], Some(face_id + 2)));
+            edges.push(line_edge([cx, cy, 0.25], [cx, cy + 5.0, 0.25], Some(face_id + 3)));
+            face_id += 4;
+        }
+        let brep = brep_from_edges(edges);
+        let n = brep.edges.len();
+        let permutations: [Vec<u32>; 4] = [
+            (0usize..n).map(|i| i as u32).collect(),
+            (0usize..n).rev().map(|i| i as u32).collect(),
+            (0usize..n).map(|i| ((i * 7 + 5) % n) as u32).collect(),
+            (0usize..n).map(|i| ((i * 11 + 3) % n) as u32).collect(),
+        ];
+        for (pi, perm) in permutations.iter().enumerate() {
+            let got = pair_up(&brep, perm, 0.3);
+            let exp = naive_pair_up(&brep, perm, 0.3);
+            assert!(!got.is_empty(), "perm {pi}: expected pairs");
+            assert_pairs_bit_exact(&got, &exp, &format!("tie-breaking perm {pi}"));
+        }
+    }
+
+    #[test]
+    fn pair_up_clustered_and_coincident_edges() {
+        // Dense cluster of coincident, offset, reversed, and slightly slanted edges at one spot.
+        let mut edges = Vec::new();
+        let offsets = [0.0, 0.03125, 0.0625, 0.125];
+        for idx in 0usize..24 {
+            let off = offsets[idx % offsets.len()];
+            let face = (idx % 6) as u32;
+            let slant = if idx.is_multiple_of(3) { 0.02 } else { 0.0 };
+            let (s, e) = if idx.is_multiple_of(2) {
+                ([10.0, 20.0 + off, 30.0], [15.0, 20.0 + off + slant, 30.0])
+            } else {
+                ([15.0, 20.0 + off + slant, 30.0], [10.0, 20.0 + off, 30.0])
+            };
+            edges.push(line_edge(s, e, Some(face)));
+        }
+        let brep = brep_from_edges(edges);
+        let n = brep.edges.len();
+        let shuffled: Vec<u32> = (0usize..n).map(|i| ((i * 17 + 9) % n) as u32).collect();
+        let reversed: Vec<u32> = (0usize..n).rev().map(|i| i as u32).collect();
+
+        for (label, order) in [("clustered shuffled", &shuffled), ("clustered reversed", &reversed)] {
+            let got = pair_up(&brep, order, 0.15);
+            let exp = naive_pair_up(&brep, order, 0.15);
+            assert!(!got.is_empty(), "{label}: expected pairs");
+            assert_pairs_bit_exact(&got, &exp, label);
+        }
+    }
+
+    #[test]
+    fn pair_up_multi_axis_spread_parity() {
+        let build_axis_brep = |axis: SweepAxis| -> b::Brep {
+            let mut edges = Vec::new();
+            let mut face_id = 0u32;
+            for k in 0usize..30 {
+                let major = k as f64 * 40.0;
+                let minor = (k % 5) as f64 * 1.5;
+                let (s0, e0, s1, e1) = match axis {
+                    SweepAxis::X => ([major, minor, 0.0], [major + 5.0, minor, 0.0], [major, minor, 0.05], [major + 5.0, minor, 0.05]),
+                    SweepAxis::Y => ([minor, major, 0.0], [minor, major + 5.0, 0.0], [minor, major, 0.05], [minor, major + 5.0, 0.05]),
+                    SweepAxis::Z => ([minor, 0.0, major], [minor, 0.0, major + 5.0], [minor + 0.05, 0.0, major], [minor + 0.05, 0.0, major + 5.0]),
+                };
+                edges.push(line_edge(s0, e0, Some(face_id)));
+                edges.push(line_edge(s1, e1, Some(face_id + 1)));
+                face_id += 2;
+            }
+            brep_from_edges(edges)
+        };
+
+        for expected_axis in [SweepAxis::X, SweepAxis::Y, SweepAxis::Z] {
+            let brep = build_axis_brep(expected_axis);
+            let n = brep.edges.len();
+            let free: Vec<u32> = (0usize..n).map(|i| ((i * 19 + 7) % n) as u32).collect();
+            let samples: Vec<Vec<Vec3>> = free.iter().map(|&e| points(&brep, e, GAP_SAMPLES)).collect();
+            let boxes: Vec<Option<(Vec3, Vec3)>> = samples
+                .iter()
+                .map(|s| {
+                    let first = *s.first()?;
+                    Some(s.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p))))
+                })
+                .collect();
+            let face_of: Vec<Option<usize>> =
+                free.iter().map(|&e| brep.edges.get(e as usize).and_then(|e| e.uses.first()).map(|u| u.face as usize)).collect();
+            assert_eq!(choose_sweep_axis(&boxes, &face_of).0, expected_axis);
+
+            let got = pair_up(&brep, &free, 0.1);
+            let exp = naive_pair_up(&brep, &free, 0.1);
+            assert_eq!(got.len(), 30);
+            assert_pairs_bit_exact(&got, &exp, &format!("multi-axis {expected_axis:?}"));
+        }
+
+        // Long parallel strips along X stacked along Y: all share lo.x = 0.0 so lower-bound spread
+        // chooses Y even though total X span is larger.
+        let mut strip_edges = Vec::new();
+        for k in 0usize..16 {
+            let y = k as f64 * 10.0;
+            strip_edges.push(line_edge([0.0, y, 0.0], [500.0, y, 0.0], Some((2 * k) as u32)));
+            strip_edges.push(line_edge([0.0, y, 0.04], [500.0, y, 0.04], Some((2 * k + 1) as u32)));
+        }
+        let strips = brep_from_edges(strip_edges);
+        let free: Vec<u32> = (0usize..strips.edges.len()).rev().map(|i| i as u32).collect();
+        let samples: Vec<Vec<Vec3>> = free.iter().map(|&e| points(&strips, e, GAP_SAMPLES)).collect();
+        let boxes: Vec<Option<(Vec3, Vec3)>> = samples
+            .iter()
+            .map(|s| {
+                let first = *s.first()?;
+                Some(s.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p))))
+            })
+            .collect();
+        let face_of: Vec<Option<usize>> =
+            free.iter().map(|&e| strips.edges.get(e as usize).and_then(|e| e.uses.first()).map(|u| u.face as usize)).collect();
+        assert_eq!(choose_sweep_axis(&boxes, &face_of).0, SweepAxis::Y);
+        assert_pairs_bit_exact(&pair_up(&strips, &free, 0.1), &naive_pair_up(&strips, &free, 0.1), "stacked strips");
+    }
+
+    #[test]
+    fn pair_up_non_finite_and_degenerate_fallback() {
+        let mut missing = line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(10));
+        missing.interval = [f64::NAN, 1.0];
+
+        let edges = vec![
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], Some(0)),                     // 0: valid pair A
+            line_edge([0.0, 0.0, 0.05], [5.0, 0.0, 0.05], Some(1)),                   // 1: valid pair B
+            line_edge([20.0, 0.0, 0.0], [25.0, 0.0, 0.0], Some(2)),                   // 2: valid pair C
+            line_edge([20.0, 0.0, 0.02], [25.0, 0.0, 0.02], Some(3)),                 // 3: valid pair D
+            line_edge([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], None),                        // 4: wire edge (no face)
+            missing,                                                                  // 5: missing AABB (empty samples)
+            line_edge([f64::INFINITY, 0.0, 0.0], [f64::INFINITY, 1.0, 0.0], Some(6)), // 6: infinite AABB
+            line_edge([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], Some(7)),                // 7: NaN AABB
+        ];
+        let brep = brep_from_edges(edges);
+
+        // 1. Finite boxes + missing AABB + wire edge + out-of-range edge index (exercises sweep path)
+        let finite_with_missing = [5u32, 4, 999_999, 3, 1, 2, 0];
+        for gap in [0.25, 0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let got = pair_up(&brep, &finite_with_missing, gap);
+            let exp = naive_pair_up(&brep, &finite_with_missing, gap);
+            assert_pairs_bit_exact(&got, &exp, &format!("finite+missing gap={gap}"));
+        }
+
+        // 2. Including infinite and NaN AABBs (exercises exact linear fallback)
+        let with_non_finite = [7u32, 6, 5, 4, 999_999, 3, 1, 2, 0];
+        for gap in [0.25, 0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let got = pair_up(&brep, &with_non_finite, gap);
+            let exp = naive_pair_up(&brep, &with_non_finite, gap);
+            assert_pairs_bit_exact(&got, &exp, &format!("non-finite fallback gap={gap}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "A+B micro-benchmark for repair::pair_up sweep-and-prune (#27241)"]
+    fn bench_repair_pair_up_ab() {
+        for n in [2000usize, 4000usize] {
+            let cols: usize = 50;
+            let mut edges = Vec::with_capacity(n);
+            let mut k: usize = 0;
+            while k < n {
+                let ix = k % cols;
+                let iy = k / cols;
+                let x = ix as f64 * 10.0 + (iy % 5) as f64 * 0.3;
+                let y = iy as f64 * 10.0 + (ix % 7) as f64 * 0.3;
+                let z = 2.0 * (ix as f64 * 0.1).sin() + 1.5 * (iy as f64 * 0.1).cos();
+                if k.is_multiple_of(16) && k + 1 < n {
+                    // Genuine gap pair within 0.1 mm across two distinct faces.
+                    edges.push(line_edge([x, y, z], [x + 6.0, y, z], Some(k as u32)));
+                    edges.push(line_edge([x, y, z + 0.04], [x + 6.0, y, z + 0.04], Some((k + 1) as u32)));
+                    k += 2;
+                } else if k.is_multiple_of(20) && k + 1 < n {
+                    // Close AABB near-miss whose reach exceeds 0.1 mm.
+                    edges.push(line_edge([x, y, z], [x + 6.0, y, z], Some(k as u32)));
+                    edges.push(line_edge([x, y, z + 0.04], [x + 6.0, y + 0.25, z + 0.04], Some((k + 1) as u32)));
+                    k += 2;
+                } else {
+                    // Unpaired shell/hole boundary edge.
+                    edges.push(line_edge([x, y, z], [x + 6.0, y, z], Some(k as u32)));
+                    k += 1;
+                }
+            }
+            let brep = brep_from_edges(edges);
+            // Deterministic bijection over 0..n (gcd(997, 2000) == gcd(997, 4000) == 1).
+            let free: Vec<u32> = (0usize..n).map(|i| ((i * 997 + 13) % n) as u32).collect();
+            let gap = 0.1;
+
+            // Warmup + bit-exact parity check before timing.
+            let ref_pairs = naive_pair_up(&brep, &free, gap);
+            let opt_pairs = pair_up(&brep, &free, gap);
+            assert!(!opt_pairs.is_empty(), "F={n}: expected non-empty pairs");
+            assert_pairs_bit_exact(&opt_pairs, &ref_pairs, &format!("bench F={n}"));
+
+            let iters: u32 = 3;
+            let t_before = std::time::Instant::now();
+            for _ in 0..iters {
+                let res = std::hint::black_box(naive_pair_up(&brep, &free, gap));
+                assert_eq!(res.len(), ref_pairs.len());
+            }
+            let before_ms = t_before.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            let t_after = std::time::Instant::now();
+            for _ in 0..iters {
+                let res = std::hint::black_box(pair_up(&brep, &free, gap));
+                assert_eq!(res.len(), opt_pairs.len());
+            }
+            let after_ms = t_after.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            let speedup = before_ms / after_ms.max(1e-9);
+            println!(
+                "bench_repair_pair_up_ab F={n}: pairs={} before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x",
+                opt_pairs.len()
+            );
+        }
     }
 }
