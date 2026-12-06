@@ -300,6 +300,9 @@ inherits `RUST_TEST_THREADS` and `ACTION_MATRIX_JOBS` of `max(1, cpus / jobs)` â
 parallelism shared between the binaries in flight â€” unless you set either one explicitly;
 explicit caller overrides always win. Cargo's build-job setting remains an independent caller
 override; this limit does not change test filters, timeouts or baselines.
+The tests in nextest's `gpu-path` group (`.config/nextest.toml`: the GPU path tracer's) run one
+at a time in a batch of their own, as under nextest, unless you choose tests or threads yourself
+(test arguments after `--`, or `RUST_TEST_THREADS`).
 Tests run beside each other on a busy machine, so a test must not depend on wall-clock timing.
 
 **Ready pull requests test what they touch.** CI maps changed files to workspace packages and
