@@ -26,4 +26,6 @@ Each run prints its measured columns and writes `$CARGO_TARGET_DIR/ui-modules-be
 Use the same machine, session, build profile and fixture row count for both revisions. Build both first. Save each run's JSON with its revision, measurement mode and round number before the next run overwrites it.
 
 - **Allocation gate.** In each warm scenario (`warm_idle`, `warm_scroll`, `selection_change` and `ribbon_only`), compare allocations per frame and bytes per frame separately. Either value above 1.05 times its base value fails the gate.
+  - Each revision must be measured more than once. Repeated runs of the same revision, mode and fixture must agree within 0.05% for both values.
+  - If they do not, the measurement is not valid. Something else allocated during the run (background work counts, see above): stop the other work and measure again before comparing.
 - **Timing gate.** Individual timing medians can vary by about 20%. Alternate base and head for at least five complete rounds (base, head, base, head, and so on). For each scenario, take the median of the per-round frame medians separately for base and head. A head result above 1.10 times the corresponding base result fails the gate.
