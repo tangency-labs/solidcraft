@@ -16,8 +16,8 @@ use solidcore_ops::boolean::{boolean, imprint, union_all, union_all_with, union_
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
 use solidcore_ops::{
-    blend, make_box, make_cone, make_sphere, session, Blend, Body, BooleanOp, CheckLevel, Contract,
-    Corners, Error, PointClass,
+    blend, make_box, make_cone, make_sphere, make_torus, session, Blend, Body, BooleanOp,
+    CheckLevel, Contract, Corners, Error, PointClass,
 };
 use solidcore_record::brep::{Brep as Record, Surface};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -91,6 +91,31 @@ fn a_list_unions_level_by_level() {
     let u = union_all(boxes).unwrap();
     assert!(near(volume(&u), 5.5), "{}", volume(&u));
     assert_eq!(union_all(Vec::new()).unwrap_err(), Error::Argument);
+}
+
+/// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
+/// that far beside the torus's axis, so the cut runs 1e-5 beside two of its meridians, the
+/// seams of its faces, at a tolerance of 2e-5. The cleanup of the cut's curves proved the run
+/// along each seam again on each pass over a growing interval, past the proof's piece
+/// limit; it now proves only what each pass adds (the cut took 6.3 s in a release build,
+/// now 2.9 s). The answer is as before: the half torus y < 0, π²Rr², less the slab
+/// -1e-5 < y < 0, whose section is the torus's two discs of radius r (to the slab's
+/// thickness squared): one valid solid of 3 faces, 3 edges and 2 vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
+    all_fixes();
+    let (big, small, off) = (300.0, 80.0, 1e-5);
+    let reach = 1.15 * (big + small);
+    let torus = make_torus([0.0; 3], big, small).unwrap();
+    let tool = make_box(
+        [-reach, -off, -reach],
+        [2.0 * reach, reach + off, 2.0 * reach],
+    )
+    .unwrap();
+    let cut = boolean(torus, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let want = PI * PI * big * small * small - 2.0 * PI * small * small * off;
+    one_valid_solid_of_volume(&cut, [3, 3, 2], want, 1e-9);
 }
 
 /// Two 2° wedges of a ring (radii 4 to 10, 4 high) grooved by a whole turn of a torus (radii
