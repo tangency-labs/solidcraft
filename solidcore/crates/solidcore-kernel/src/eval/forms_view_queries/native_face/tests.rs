@@ -1352,6 +1352,53 @@ fn multitile_surface_restrictions_retain_their_native_parameters_and_axes() {
     assert!(surface_tiles(&eval, domain, &mut 1).is_err());
 }
 #[test]
+fn dense_cubic_native_face_shares_extraction_and_encloses_its_bernstein_graph() {
+    // The tight sphere contains 13x13 cubic nets with ten spans on each axis.
+    // A degree-three B-spline with coefficients equal to the sum of its
+    // three interior knots equals 3*t (Greville linear reproduction).
+    let mut knots = vec![0.; 4];
+    knots.extend((1..=9).map(|i| f64::from(i) / 16.));
+    knots.extend([1.; 4]);
+    let stations: Vec<f64> = knots
+        .windows(3)
+        .skip(1)
+        .take(13)
+        .map(|k| k.iter().sum())
+        .collect();
+    let c = 1_048_576.;
+    let raw = Surface::Spline {
+        u_knots: knots.clone(),
+        v_knots: knots,
+        points: stations
+            .iter()
+            .map(|&u| stations.iter().map(|&v| [c + u, v, u - 2. * v]).collect())
+            .collect(),
+    };
+    let (tiles, _) = surface_tiles(
+        &SurfaceEval::new(&raw).unwrap(),
+        [[0., 1.]; 2],
+        &mut 160_000,
+    )
+    .unwrap();
+    assert_eq!(tiles.len(), 100);
+    for tile in &tiles {
+        let [[a, b], [d, e]] = tile.uv;
+        // On this dyadic grid, the Bernstein ordinates of 3*t are exactly
+        // 3*a + i*(b-a). Check all 1,600 homogeneous source coefficients.
+        for (k, h) in tile.bounded_controls().enumerate() {
+            let u = 3. * a + (k % 4) as f64 * (b - a);
+            let v = 3. * d + (k / 4) as f64 * (e - d);
+            for (bound, expected) in h.into_iter().zip([c + u, v, u - 2. * v, 1.]) {
+                assert!(
+                    bound.lo <= expected && expected <= bound.hi,
+                    "{k}: {expected} outside {bound:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn elevated_diagonal_pcurve_has_half_open_parity_within_its_shared_budget() {
     // Bernstein coefficients i/n reproduce f(t)=t at every degree. A positive
     // horizontal ray at y=0.6 crosses the diagonal exactly once at x=0.6.
