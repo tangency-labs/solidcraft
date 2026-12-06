@@ -126,7 +126,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name? (the feature's and the component's); ",
             "up?: z|y (default z: the file's axes are kept; y: the file has Y up, so the import's component is turned a quarter turn about X, Y becoming Z → stand_up: its occurrence); ",
             "names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); ",
-            "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"); ",
+            "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"; a file with no solid or surface, only sketches, brings its sketches alone in the new component, with no bodies and a warning that it has no solids → features_added, history: \"sketches\"; with solids, such a file is refused, saying so); ",
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
             "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
             "matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it, its translation column (entries 4, 8 and 12) numbers or length expressions: one that names a parameter is kept, and the import follows the parameter when it changes (a grounded one stays); a scale, shear or mirror is refused before the file is read); ",
@@ -801,8 +801,14 @@ fn add_step_bytes(
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
     }
-    let mut sf = solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index)
-        .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let mut sf = match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index) {
+        Ok(sf) => sf,
+        // A FreeCAD file with no solid or surface to import, only sketches (#26882).
+        Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
+            Some(sketches) => return add_sketches_alone(s, path, name, options, sketches, bytes),
+            None => return Err(EngineError::Other(format!("{path}: {e}"))),
+        },
+    };
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
@@ -1077,6 +1083,81 @@ fn add_rebuilt(
         features_added: Some(ids),
         // A rebuilt history has no restated STEP header to take it from: name the program the
         // file was read from.
+        system: "FreeCAD".to_string(),
+        content_sha256: {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(bytes))
+        },
+        exporter: None,
+        exporter_up: None,
+        component: placed.component,
+        component_name: placed.name.clone(),
+        occurrence: placed.occurrence,
+        subcomponents: None,
+        rigid_members: None,
+        stand_up: turned,
+        group: None,
+        transform: None,
+        envelope: None,
+        profile: None,
+        param_warnings: Vec::new(),
+        split_root: None,
+        split_files: None,
+        surface_bodies: Vec::new(),
+        step_import: None,
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// A FreeCAD file with no solid or surface to import, only sketches (#26882): with the history
+/// asked for, its sketches (`sketches`, or why none can be read) come in alone, editable, in a new
+/// component named after the file, as [`add_freecad_sketches`] brings them beside a file's solids
+/// → `history: "sketches"`, their ids in `features_added`, no bodies, and a warning that the file
+/// has no solids. With `history: solids`, or when no sketch can be read, the file is refused with
+/// a message that says what it holds. If adding the sketches fails, the design stays as it was.
+fn add_sketches_alone(
+    s: &mut Session,
+    path: &str,
+    name: Option<&str>,
+    options: &StepOptions,
+    sketches: std::result::Result<solidcraft_io::NativeDesign, String>,
+    bytes: &[u8],
+) -> Result<Value> {
+    let design = match sketches {
+        Err(why) => return Err(EngineError::Other(format!("{path}: this FreeCAD file has no solid and no sketch that can be read ({why})"))),
+        Ok(_) if !options.history => {
+            return Err(EngineError::Other(format!(
+                "{path}: this FreeCAD file has no solids, only sketches, and history: solids leaves its sketches out"
+            )));
+        }
+        Ok(design) => design,
+    };
+    let before = DesignSnapshot::of(s);
+    let cname = import::component_name(path, name);
+    let added = import::add_design(s, &design, &cname).and_then(|(ids, placed)| {
+        let turned = if options.y_up { turn_up(s, &placed)? } else { None };
+        Ok((ids, placed, turned))
+    });
+    let (ids, placed, turned) = match added {
+        Ok(added) => added,
+        Err(e) => {
+            before.restore(s);
+            return Err(EngineError::Other(format!("{path}: the file has no solids, and its sketches could not be imported: {e}")));
+        }
+    };
+    let feature = *ids.first().ok_or_else(|| EngineError::Other(format!("{path}: the file's sketches made no feature")))?;
+    let mut warnings = vec!["the file has no solids, so only its sketches were imported".to_string()];
+    warnings.extend(design.warnings.iter().cloned());
+    let reply = StepInserted {
+        path: path.to_string(),
+        feature,
+        name: placed.name.clone(),
+        bodies: Vec::new(),
+        created_bodies: Vec::new(),
+        warnings,
+        history: Some("sketches".to_string()),
+        features_added: Some(ids),
+        // No STEP text was read: name the program the file was read from.
         system: "FreeCAD".to_string(),
         content_sha256: {
             use sha2::{Digest, Sha256};
@@ -1578,7 +1659,7 @@ fn import_envelope(s: &mut Session, out: &Value) -> Result<String> {
 }
 
 /// The KiCad import options a command's parameters name.
-fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
+pub(super) fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
     let mut options = solidcraft_io::KicadOptions::default();
     if let Some(v) = p.get("thickness").filter(|v| !v.is_null()) {
         let value = v.as_f64().ok_or_else(|| bad(cmd, "`thickness` must be a finite number"))?;
@@ -1721,7 +1802,7 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
     Ok(KicadRead { imported, board_path, bytes, refused: refused_folders.take() })
 }
 
-fn add_kicad(s: &mut Session, path: &str, name: Option<&str>, options: &solidcraft_io::KicadOptions, keep_link: bool) -> Result<Value> {
+pub(super) fn add_kicad(s: &mut Session, path: &str, name: Option<&str>, options: &solidcraft_io::KicadOptions, keep_link: bool) -> Result<Value> {
     add_kicad_with(s, path, name, options, keep_link, &KicadPaths::current())
 }
 
@@ -1887,10 +1968,21 @@ impl KicadPaths {
 
     /// These paths with the variables of the project beside `board_path`. A project that is
     /// missing, refused or malformed defines none.
+    ///
+    /// The project is looked for in the case the board's own extension is written in, then the
+    /// other one: a case-sensitive filesystem has `DEMO.KICAD_PRO` beside `DEMO.KICAD_PCB` only.
     fn for_board(&self, board_path: &str) -> Self {
-        let project = std::path::Path::new(board_path).with_extension("kicad_pro").to_string_lossy().into_owned();
-        let bytes = solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20));
-        Self { project: bytes.map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
+        let board = std::path::Path::new(board_path);
+        let upper = board.extension().is_some_and(|e| e.to_str().is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb") && e != "kicad_pcb"));
+        let names = if upper { ["KICAD_PRO", "kicad_pro"] } else { ["kicad_pro", "KICAD_PRO"] };
+        let project = names
+            .iter()
+            .map(|extension| board.with_extension(extension).to_string_lossy().into_owned())
+            .find(|path| solidcraft_io::vfs::is_file(path));
+        let bytes = project.map(|project| {
+            solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20))
+        });
+        Self { project: bytes.and_then(std::result::Result::ok).map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -2383,6 +2475,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
             history: r.history,
+            features_added: r.features_added,
             board_path: r.board_path,
             board_solid: r.board_solid,
             param_warnings: Vec::new(),
@@ -2644,9 +2737,9 @@ fn reply(result: OpenResult) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| EngineError::Other(format!("doc.open: {e}")))
 }
 
-/// What `doc.open` takes from the reply of the command that did the work (`from`).
-fn reply_from<T: serde::de::DeserializeOwned>(reply: Value, from: &str) -> Result<T> {
-    serde_json::from_value(reply).map_err(|e| EngineError::Other(format!("doc.open: the reply of {from}: {e}")))
+/// What a command takes from the reply of the command that did the work (`from`).
+pub(super) fn reply_from<T: serde::de::DeserializeOwned>(reply: Value, from: &str) -> Result<T> {
+    serde_json::from_value(reply).map_err(|e| EngineError::Other(format!("the reply of {from} cannot be read: {e}")))
 }
 
 /// What `sketch.insert_dxf` and `sketch.insert_svg` reply, as far as `doc.open` passes it on.
@@ -2699,9 +2792,12 @@ struct ImportedFile {
     content_sha256: Option<String>,
     #[serde(default)]
     import_reused: Option<bool>,
-    /// FreeCAD and `history: features` only: the rebuilt history came in.
+    /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
     #[serde(default)]
     history: Option<String>,
+    /// With `history`: the ids of the features it added.
+    #[serde(default)]
+    features_added: Option<Vec<u64>>,
     #[serde(default)]
     board_path: Option<String>,
     #[serde(default)]
@@ -5562,6 +5658,35 @@ Shape { geometry Box { size 2 2 2 } }",
         let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
         let warnings = reply["warnings"].to_string();
         assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_PROJECT_LIB"), "{warnings}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The project is looked for beside a board written in capitals too: a case-sensitive
+    /// filesystem has `BOARD.KICAD_PRO` there, not `BOARD.kicad_pro` (#26309).
+    #[test]
+    fn an_uppercase_project_supplies_its_variables_to_its_board() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-upper-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (project, library) = (base.join("hw"), base.join("hw").join("lib"));
+        for dir in [&project, &library] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(library.join("part.wrl"), b"#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }").unwrap();
+        let board = project.join("BOARD.KICAD_PCB");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\")
+    (model \"${SC_TEST_UPPER_LIB}/part.wrl\")))",
+        )
+        .unwrap();
+        std::fs::write(project.join("BOARD.KICAD_PRO"), r#"{"text_variables": {"SC_TEST_UPPER_LIB": "${KIPRJMOD}/lib"}}"#).unwrap();
+        let mut s = Session::default();
+        let options = solidcraft_io::KicadOptions::default();
+        let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_UPPER_LIB"), "{warnings}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
