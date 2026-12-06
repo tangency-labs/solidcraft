@@ -79,7 +79,7 @@ fn i_section(b: f64, h: f64, tw: f64, tf: f64, r: f64) -> Body {
 /// world y, looking 500 deep and 5 in front.
 fn query(face: usize, origin: [f64; 3], x: [f64; 3], y: [f64; 3]) -> WallQuery {
     WallQuery {
-        face,
+        faces: vec![face],
         origin,
         x,
         y,
@@ -192,6 +192,32 @@ fn between_an_i_sections_flanges_is_open_not_a_tube() {
     assert!((s.thickness - 12.0).abs() < 1e-6, "{s:?}");
     // the hole stops at the near flange: it leaves the member 12 deep
     assert!((s.exits[0] - 12.0).abs() < 1e-6, "{s:?}");
+}
+
+/// The two flange toes of an I-section 300 wide and deep at x = 150 (z 0..10 and 290..300),
+/// coplanar faces of one body, as one mating face: a point on either toe is flat through the
+/// flange's 300, a point between them, over the web 146 behind, is off. On one toe alone the
+/// other reads off. Each toe is narrower than a cell of a back-face grid across both (25), and
+/// neither holds one of its rays: the grid runs over each face's own box.
+#[test]
+fn both_flange_toes_as_one_face_are_flat_and_off_between() {
+    let b = i_section(300.0, 300.0, 8.0, 10.0, 10.0);
+    let low = face_hit(&b, [151.0, 0.0, 5.0], [-1.0, 0.0, 0.0]);
+    let high = face_hit(&b, [151.0, 0.0, 295.0], [-1.0, 0.0, 0.0]);
+    assert_ne!(low, high);
+    // the plane's x up world z from z = 150, z = x × y into the member (−X)
+    let mut q = query(high, [150.0, 0.0, 150.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    q.points = vec![[-145.0, 0.0], [145.0, 0.0], [0.0, 0.0]];
+    let (one, _) = scan(&b, &q);
+    assert_eq!(one.points, vec![Off, Flat, Off], "{one:?}");
+    q.faces = vec![high, low];
+    let (s, _) = scan(&b, &q);
+    assert_eq!(s.points, vec![Flat, Flat, Off], "{s:?}");
+    assert!((s.thickness - 300.0).abs() < 1e-6, "{s:?}");
+    assert!(
+        (s.exits[0] - 300.0).abs() < 1e-6 && (s.exits[1] - 300.0).abs() < 1e-6,
+        "{s:?}"
+    );
 }
 
 #[test]
@@ -312,7 +338,15 @@ fn a_query_the_kernel_refuses_is_none() {
     let refused = b
         .probe(&order, "wall_scan test", |p| {
             let bad_face = WallQuery {
-                face: 99,
+                faces: vec![0, 99],
+                ..good.clone()
+            };
+            let no_face = WallQuery {
+                faces: Vec::new(),
+                ..good.clone()
+            };
+            let many_faces = WallQuery {
+                faces: vec![0; 65],
                 ..good.clone()
             };
             let nan = WallQuery {
@@ -327,10 +361,10 @@ fn a_query_the_kernel_refuses_is_none() {
                 lines: vec![([0.0; 2], [1.0, 0.0]); 257],
                 ..good.clone()
             };
-            [bad_face, nan, deep, many].map(|q| wall_scan(p, &q).is_none())
+            [bad_face, no_face, many_faces, nan, deep, many].map(|q| wall_scan(p, &q).is_none())
         })
         .unwrap();
-    assert_eq!(refused, [true; 4]);
+    assert_eq!(refused, [true; 6]);
 }
 
 /// A channel along y from -150 to 150, 200 deep and 75 wide: its web 8 thick from x = 0, its

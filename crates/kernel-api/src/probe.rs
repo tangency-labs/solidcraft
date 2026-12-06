@@ -33,12 +33,13 @@ pub struct SplineNet {
     pub ctrl: Vec<[f64; 4]>,
 }
 
-/// What [`BodyProbe::wall_scan`] is asked: points and lines in the plane of one face of the
-/// probed body.
+/// What [`BodyProbe::wall_scan`] is asked: points and lines in the plane of the probed body's
+/// mating face.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallQuery {
-    /// The mating face, by its record index.
-    pub face: usize,
+    /// The mating face, by the record indices of its faces: one face, or coplanar faces of the
+    /// body (an I-section's two flange toes); at least one, and the kernel caps their number.
+    pub faces: Vec<usize>,
     /// A point on the face's plane: the plane's coordinates start there.
     pub origin: [f64; 3],
     /// Unit, in the face's plane.
@@ -126,9 +127,9 @@ pub trait BodyProbe {
     fn lies_on_face(&mut self, face: usize, p: [f64; 3], tolerance: f64) -> bool;
     /// The body's point classifier; while it lives, the probe asks nothing else.
     fn classifier(&mut self) -> Box<dyn PointMaterial + '_>;
-    /// Whether a plate can sit flat on face `q.face`, and what a bolt hole square to it would
-    /// pass through, at each of `q`'s points and along each of its lines. `None` for a query the
-    /// kernel refuses (a number not finite, a face the body does not have, `x` and `y` along one
+    /// Whether a plate can sit flat on the faces `q.faces`, and what a bolt hole square to them
+    /// would pass through, at each of `q`'s points and along each of its lines. `None` for a query
+    /// the kernel refuses (a number not finite, no faces or a face the body does not have, `x` and `y` along one
     /// line, a reach, front or count past the kernel's caps) or a ray it cannot cast.
     fn wall_scan(&mut self, q: &WallQuery) -> Option<WallScan>;
 }

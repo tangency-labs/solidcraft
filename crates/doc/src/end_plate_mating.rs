@@ -47,13 +47,17 @@ const MAX_POINTS: usize = 4096;
 const MAX_REACH: f64 = 2000.0;
 /// How nearly a face's outward normal must point against the plate's to face it (cosine).
 const FACING: f64 = 1.0 - 1e-6;
+/// The most faces one mating face has (the kernel's cap).
+const MAX_FACES: usize = 64;
 
-/// The face an end plate bolts to: its body, its index in the body's record, how far the plate
-/// stands off it (mm) and whether the body is an Endplate Connector's plate.
+/// The face an end plate bolts to: its body, its faces' indices in the body's record (the face
+/// found first, then the body's other faces in its plane that face the plate and overlap it, such
+/// as an I-section's other flange toe), how far the plate stands off it (mm) and whether the body
+/// is an Endplate Connector's plate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatingFace {
     pub body: String,
-    pub face: usize,
+    pub faces: Vec<usize>,
     pub gap: f64,
     pub plate_body: bool,
 }
@@ -138,8 +142,10 @@ struct Found<'a> {
 /// from the other side lies inside it too; a plate that only clips a stiffener keeps the face
 /// it sits on. Candidates are the bodies of the feature's component but the end's member; the
 /// end's own plate never qualifies, its faces there facing away, nor behind the outer face any
-/// of the feature's plates. An error when the kernel won't read a candidate face's regions or
-/// their overlap with the plate.
+/// of the feature's plates. The face found takes with it every other planar face of its body in
+/// its plane that faces the plate and overlaps its outline (at most [`MAX_FACES`] in all): a plate
+/// across both flange toes of an I-section bolts to both. An error when the kernel won't read a
+/// candidate face's regions or their overlap with the plate.
 #[allow(clippy::too_many_arguments)]
 pub fn mating_face(
     doc: &Document,
@@ -187,7 +193,7 @@ pub fn mating_face(
             if slot.as_ref().is_some_and(|s| gap.abs() > s.gap.abs() + tol) {
                 continue;
             }
-            let regions = face_regions(b, i, &outer, n, gap, tol)?;
+            let regions = face_regions(b, &[i], &outer, n, gap, tol)?;
             if regions.is_empty() {
                 continue;
             }
@@ -195,7 +201,7 @@ pub fn mating_face(
             let area: f64 = overlap.iter().map(area).sum();
             if area > tol && slot.as_ref().is_none_or(|s| gap.abs() < s.gap.abs() - tol || area > s.area) {
                 let plate_body = doc.feature(b.feature).is_some_and(|s| matches!(s.kind, FeatureKind::FrameEndPlate { .. }));
-                *slot = Some(Found { gap, area, overlap, face: MatingFace { body: b.name.clone(), face: i, gap, plate_body }, body: b });
+                *slot = Some(Found { gap, area, overlap, face: MatingFace { body: b.name.clone(), faces: vec![i], gap, plate_body }, body: b });
             }
         }
         backs.extend(back);
@@ -206,7 +212,7 @@ pub fn mating_face(
     let free = backs.iter().enumerate().position(|(i, a)| !backs.iter().enumerate().any(|(j, b)| j != i && inside(a, b, &outer, n)));
     let first = free.unwrap_or(0);
     let back = (first < backs.len()).then(|| backs.swap_remove(first));
-    let found = match (front, back) {
+    let mut found = match (front, back) {
         (Some(a), Some(b)) => {
             if inside(&a, &b, &outer, n) {
                 b
@@ -219,6 +225,22 @@ pub fn mating_face(
             None => return Ok(None),
         },
     };
+    // Its coplanar siblings in its body that face the plate and overlap it.
+    let tol = tolerance(found.body);
+    if let Some(at) = Plane::new(outer.origin + n * found.gap, outer.x, outer.y) {
+        for g in kernel::planar_faces_on(&found.body.body, &at, tol)? {
+            if found.face.faces.len() >= MAX_FACES {
+                break;
+            }
+            if found.face.faces.contains(&g.face) || along(Vec3::ZERO, n, g.outward) >= -FACING {
+                continue;
+            }
+            let overlap = kernel::planar_regions_boolean(&g.regions, &plate, BoolOp::Intersect, tol)?;
+            if overlap.iter().map(area).sum::<f64>() > tol {
+                found.face.faces.push(g.face);
+            }
+        }
+    }
     Ok(Some(found.face))
 }
 
@@ -239,13 +261,13 @@ fn inside(a: &Found, b: &Found, outer: &Plane, n: Vec3) -> bool {
     within.iter().map(area).sum::<f64>() >= a.area / 2.0
 }
 
-/// Face `face` of `b` as regions in plate coordinates, when it lies `gap` beyond `outer` along `n`
-/// and faces against `n`; none when it doesn't.
-fn face_regions(b: &ModelBody, face: usize, outer: &Plane, n: Vec3, gap: f64, tol: f64) -> kernel::Result<Vec<Region2>> {
+/// Faces `faces` of `b` as regions in plate coordinates, those that lie `gap` beyond `outer` along
+/// `n` and face against `n`; none when none does.
+fn face_regions(b: &ModelBody, faces: &[usize], outer: &Plane, n: Vec3, gap: f64, tol: f64) -> kernel::Result<Vec<Region2>> {
     let Some(at) = Plane::new(outer.origin + n * gap, outer.x, outer.y) else { return Ok(Vec::new()) };
     Ok(kernel::planar_faces_on(&b.body, &at, tol)?
         .into_iter()
-        .filter(|g| g.face == face && along(Vec3::ZERO, n, g.outward) < -FACING)
+        .filter(|g| faces.contains(&g.face) && along(Vec3::ZERO, n, g.outward) < -FACING)
         .flat_map(|g| g.regions)
         .collect())
 }
@@ -280,7 +302,7 @@ pub fn beside(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer
         if along(Vec3::ZERO, n, p.normal()).abs() <= FACING || gap > reach + tol || gap <= -into + tol {
             continue;
         }
-        let Ok(regions) = face_regions(b, i, &outer, n, gap, tol) else { continue };
+        let Ok(regions) = face_regions(b, &[i], &outer, n, gap, tol) else { continue };
         let near = kernel::planar_regions_boolean(&regions, &window, BoolOp::Intersect, tol).is_ok_and(|o| o.iter().map(area).sum::<f64>() > tol);
         if near {
             faces.push((gap, regions));
@@ -947,7 +969,7 @@ fn read_end(
         Err(_) => return Outcome::Refused,
     };
     let Some(b) = st.body(&face.body) else { return Outcome::Refused };
-    let regions = match face_regions(b, face.face, &outer, n, face.gap, tolerance(b)) {
+    let regions = match face_regions(b, &face.faces, &outer, n, face.gap, tolerance(b)) {
         Ok(r) if !r.is_empty() => r,
         _ => return Outcome::Refused,
     };
@@ -967,7 +989,7 @@ fn read_end(
     let flip = |q: [f64; 2]| [q[0] * h, q[1]];
     let size = b.body.exact_bounds().map_or(MAX_REACH, |bb| (bb.max - bb.min).len());
     let q = WallQuery {
-        face: face.face,
+        faces: face.faces.clone(),
         origin: (outer.origin + n * face.gap).into(),
         x: (fr.plane.x * h).into(),
         y: fr.plane.y.into(),

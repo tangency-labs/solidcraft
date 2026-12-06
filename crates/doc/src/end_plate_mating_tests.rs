@@ -883,6 +883,36 @@ fn beside_a_plate_with_nothing_in_reach_lies_nothing() {
     assert!(beside(&doc, &st, doc.feature(fid).unwrap(), &fr, 0.0, [-40.0, -40.0, 40.0, 40.0], 10.0).is_empty());
 }
 
+/// A plate 220 wide across both flange toes of a column (not turned: its toes face −X at x 500,
+/// 12 by 600 each, at world z −100..−88 and 88..100; plate x is world Z): the mating face is both
+/// toes, coplanar faces of one body. Ø6 holes on either toe read clear and are cut through the
+/// flange (200 deep); one between the toes, over the web 96 behind, sits off the member.
+#[test]
+fn a_plate_across_both_flange_toes_bolts_to_both() {
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
+    add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "B", turned());
+    let st = evaluated(&doc);
+    let before = volume_of(&st, "C");
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let holes = vec![hole(-94.0, 0.0), hole(94.0, 0.0), hole(0.0, 0.0)];
+    let fid = add_type(&mut doc, &st, "EP-1", vec![end], rect(-110.0, 110.0, -60.0, 60.0, 10.0), holes, mating_of("6", "0", "0"), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert_eq!(kinds.len(), 1, "{lines:?}");
+    let k = &kinds[0];
+    let states: Vec<HoleState> = k.holes.iter().map(|h| h.state).collect();
+    assert_eq!(states, vec![HoleState::Clear, HoleState::Clear, HoleState::Off], "{lines:?}");
+    assert_eq!(lines, vec!["EP-1.1: hole 3 sits off the member".to_string()]);
+    let want = [[12.0, 600.0], [12.0, 600.0]];
+    let got = extents(&k.outline);
+    assert!(got.len() == 2 && got.iter().zip(want).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3), "{got:?}");
+    // Without the hole between the toes, the column loses exactly the two holes through its toes.
+    change_type(&mut doc, fid, |_, holes| holes.truncate(2));
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = 2.0 * std::f64::consts::PI * 3.0 * 3.0 * 200.0;
+    assert!(near(lost, want), "{lost} vs {want}");
+}
+
 /// Connector `fid`'s plate and holes, changed by `change`.
 fn change_type(doc: &mut Document, fid: u64, change: impl FnOnce(&mut Plate, &mut Vec<Hole>)) {
     let Some(FeatureKind::FrameEndPlate { plate, holes, .. }) = doc.feature_mut(fid).map(|f| &mut f.kind) else { panic!() };

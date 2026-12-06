@@ -17,6 +17,8 @@ use crate::probe::Probe;
 pub const MAX_POINTS: usize = 4096;
 /// The most scan lines one query takes.
 pub const MAX_LINES: usize = 256;
+/// The most faces one query's mating face has.
+pub const MAX_FACES: usize = 64;
 /// The deepest a query looks past the face, mm.
 pub const MAX_REACH: f64 = 2000.0;
 /// The cosine of a 14% slope, `1 / sqrt(1 + 0.14²)`: a wall's far face tilted up to this from
@@ -42,11 +44,12 @@ const MAX_HITS: usize = 256;
 /// The rays across the face's box, each way, that look for its back faces.
 const BACK_GRID: usize = 12;
 
-/// What [`wall_scan`] is asked: points and lines in the plane of one face of the probed body.
+/// What [`wall_scan`] is asked: points and lines in the plane of the probed body's mating face.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallQuery {
-    /// The mating face, by its record index.
-    pub face: usize,
+    /// The mating face, by the record indices of its faces: one face, or coplanar faces of the
+    /// body (an I-section's two flange toes); at least one and at most [`MAX_FACES`].
+    pub faces: Vec<usize>,
     /// A point on the face's plane: the plane's coordinates start there.
     pub origin: [f64; 3],
     /// Unit, in the face's plane.
@@ -120,7 +123,8 @@ pub struct WallScan {
 
 /// The face's frame and the query's numbers, checked.
 struct Frame {
-    face: usize,
+    /// The mating face's faces.
+    faces: Vec<usize>,
     origin: [f64; 3],
     x: [f64; 3],
     y: [f64; 3],
@@ -196,8 +200,9 @@ fn only(verdict: WallVerdict) -> Column {
 /// point (a stepped wall, a pad behind), reads Behind.
 ///
 /// `None` for a query the kernel refuses: a number not finite, a face the body does not have,
-/// `x` and `y` along one line, a reach or front past [`MAX_REACH`], more than [`MAX_POINTS`]
-/// points or [`MAX_LINES`] lines, or a ray the kernel cannot cast.
+/// `x` and `y` along one line, a reach or front past [`MAX_REACH`], no faces or more than
+/// [`MAX_FACES`], more than [`MAX_POINTS`] points or [`MAX_LINES`] lines, or a ray the kernel
+/// cannot cast.
 pub fn wall_scan(p: &mut Probe<'_>, q: &WallQuery) -> Option<WallScan> {
     let mut f = frame(p, q)?;
     f.backs = backs(p, &mut f)?;
@@ -247,15 +252,17 @@ fn frame(p: &mut Probe<'_>, q: &WallQuery) -> Option<Frame> {
         && q.front >= 0.0
         && q.front <= MAX_REACH
         && q.points.len() <= MAX_POINTS
-        && q.lines.len() <= MAX_LINES;
-    if !(numbers_ok && ranges_ok && p.has_face(q.face)) {
+        && q.lines.len() <= MAX_LINES
+        && !q.faces.is_empty()
+        && q.faces.len() <= MAX_FACES;
+    if !(numbers_ok && ranges_ok && q.faces.iter().all(|&i| p.has_face(i))) {
         return None;
     }
     let z = selection_normal(q.x.into(), q.y.into())?;
     let z = [z.x, z.y, z.z];
     let w = selection_normal(q.section_axis.into(), z.into()).map(|w| [w.x, w.y, w.z]);
     Some(Frame {
-        face: q.face,
+        faces: q.faces.clone(),
         origin: q.origin,
         x: q.x,
         y: q.y,
@@ -271,41 +278,47 @@ fn frame(p: &mut Probe<'_>, q: &WallQuery) -> Option<Frame> {
     })
 }
 
-/// The face's back faces, found by a grid of rays across the face's box: the planar faces
-/// facing `z` within a 14% slope by which the rays that enter by the face leave material behind
-/// it. `None` when the kernel refuses the box or a ray.
+/// The face's back faces, found by a grid of rays across the box of each of its faces: the
+/// planar faces facing `z` within a 14% slope by which the rays that enter by one of its faces
+/// leave material behind it. `None` when the kernel refuses a box or a ray.
 fn backs(p: &mut Probe<'_>, f: &mut Frame) -> Option<Vec<Back>> {
-    let (lo, hi) = p.face_box(f.face)?;
-    let sx = span_along(lo, hi, f.origin, f.x).ok()?;
-    let sy = span_along(lo, hi, f.origin, f.y).ok()?;
     let mut out: Vec<Back> = Vec::new();
-    let mut on_plane = p.planar(f.face).then_some(false);
-    // ponytail: a back face narrower than a grid cell can be missed; a finer grid if one is
-    // ever missed in practice.
-    for i in 0..BACK_GRID {
-        for j in 0..BACK_GRID {
-            let s = fraction(2 * i + 1, 2 * BACK_GRID);
-            let t = fraction(2 * j + 1, 2 * BACK_GRID);
-            let on = parallelogram_point(f.origin, f.x, f.y, along(sx, s), along(sy, t));
-            let start = point_along_line(on, f.z, minus(f.front))?;
-            let hits = crossings(p, f, start)?;
-            let Some(entry) = hits.first().filter(|c| c.entering && c.face == f.face) else {
-                continue;
-            };
-            let level = less(entry.distance, f.front).abs() <= f.tol;
-            on_plane = on_plane.filter(|_| level).map(|_| true);
-            for c in hits.iter().skip(1) {
-                let back = !c.entering
-                    && c.cos >= TAPER_COS
-                    && less(c.distance, f.front) > f.tol
-                    && !out.iter().any(|b| b.face == c.face);
-                if back && flat(p, f, c) {
-                    out.push(Back {
-                        face: c.face,
-                        point: c.point,
-                        normal: c.normal,
-                        cos: c.cos,
-                    });
+    let mut on_plane = f.faces.iter().all(|&i| p.planar(i)).then_some(false);
+    // each face's own box, so a narrow face beside a wide gap (a flange toe) is not missed
+    for face in f.faces.clone() {
+        let (lo, hi) = p.face_box(face)?;
+        let sx = span_along(lo, hi, f.origin, f.x).ok()?;
+        let sy = span_along(lo, hi, f.origin, f.y).ok()?;
+        // ponytail: a back face narrower than a grid cell can be missed; a finer grid if one is
+        // ever missed in practice.
+        for i in 0..BACK_GRID {
+            for j in 0..BACK_GRID {
+                let s = fraction(2 * i + 1, 2 * BACK_GRID);
+                let t = fraction(2 * j + 1, 2 * BACK_GRID);
+                let on = parallelogram_point(f.origin, f.x, f.y, along(sx, s), along(sy, t));
+                let start = point_along_line(on, f.z, minus(f.front))?;
+                let hits = crossings(p, f, start)?;
+                let Some(entry) = hits
+                    .first()
+                    .filter(|c| c.entering && f.faces.contains(&c.face))
+                else {
+                    continue;
+                };
+                let level = less(entry.distance, f.front).abs() <= f.tol;
+                on_plane = on_plane.filter(|_| level).map(|_| true);
+                for c in hits.iter().skip(1) {
+                    let back = !c.entering
+                        && c.cos >= TAPER_COS
+                        && less(c.distance, f.front) > f.tol
+                        && !out.iter().any(|b| b.face == c.face);
+                    if back && flat(p, f, c) {
+                        out.push(Back {
+                            face: c.face,
+                            point: c.point,
+                            normal: c.normal,
+                            cos: c.cos,
+                        });
+                    }
                 }
             }
         }
@@ -353,7 +366,9 @@ fn column(p: &mut Probe<'_>, f: &mut Frame, at: [f64; 2]) -> Option<Column> {
             _ => open_or_off(p, f, on, Some(depth)),
         };
     }
-    if first.face != f.face && !p.lies_on_face(f.face, on, f.tol) {
+    let on_face =
+        f.faces.contains(&first.face) || f.faces.iter().any(|&i| p.lies_on_face(i, on, f.tol));
+    if !on_face {
         return Some(only(bend(p, f, first, depth).unwrap_or(WallVerdict::Off)));
     }
     Some(wall(p, f, on, start, &hits))
@@ -496,8 +511,8 @@ fn bend(p: &mut Probe<'_>, f: &Frame, c: &Crossing, depth: f64) -> Option<WallVe
     within_radius(depth, k).then_some(verdict)
 }
 
-/// A point the ray misses the face at: in one of the face's holes when it lies inside the face's
-/// outer loop, else off the face. When the loop can't say (the query's plane is not the face's,
+/// A point the ray misses the face at: in one of the face's holes when it lies inside the outer
+/// loop of one of its faces, else off the face (between two coplanar faces, off). When the loop can't say (the query's plane is not the face's,
 /// the kernel refuses), in one of its holes when rays along the plane, halfway through the wall
 /// there (just behind the plane when the face has no back face), meet the body every way, else
 /// off the face. Halfway, the rays keep clear of the face itself and the radii tangent to it,
@@ -505,11 +520,7 @@ fn bend(p: &mut Probe<'_>, f: &Frame, c: &Crossing, depth: f64) -> Option<WallVe
 /// behind the plane (a chamfer, a lower step), they start no deeper than halfway to it, outside
 /// the material: from inside it every ray would meet the body.
 fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], entry: Option<f64>) -> Option<Column> {
-    if let Some(inside) = f
-        .outline
-        .then(|| p.within_outline(f.face, on, f.tol))
-        .flatten()
-    {
+    if let Some(inside) = f.outline.then(|| within_outlines(p, f, on)).flatten() {
         return Some(only(if inside {
             WallVerdict::Open
         } else {
@@ -526,6 +537,20 @@ fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], entry: Option<f64>) -
         }
     }
     Some(only(WallVerdict::Open))
+}
+
+/// Whether `on` lies inside the outer loop of any of the face's faces: `None` when none takes
+/// it and the kernel can't say for one.
+fn within_outlines(p: &mut Probe<'_>, f: &Frame, on: [f64; 3]) -> Option<bool> {
+    let mut out = Some(false);
+    for &face in &f.faces {
+        match p.within_outline(face, on, f.tol) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => out = None,
+        }
+    }
+    out
 }
 
 /// Whether the space at `at` is enclosed by the body in the member's section plane: rays

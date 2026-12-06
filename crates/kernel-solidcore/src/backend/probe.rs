@@ -37,7 +37,7 @@ impl BodyProbe for Session<'_, '_> {
 
     fn wall_scan(&mut self, q: &WallQuery) -> Option<WallScan> {
         let q = ops_wall::WallQuery {
-            face: q.face,
+            faces: q.faces.clone(),
             origin: q.origin,
             x: q.x,
             y: q.y,
@@ -194,7 +194,7 @@ mod tests {
             .probe(&b, "wall scan", |p| {
                 let top = p.ray_hits([0.0, 0.0, 20.0], [0.0, 0.0, -1.0])?.iter().min_by(|a, b| a.distance.total_cmp(&b.distance))?.face?;
                 let q = WallQuery {
-                    face: top,
+                    faces: vec![top],
                     origin: [0.0, 0.0, 10.0],
                     x: [1.0, 0.0, 0.0],
                     y: [0.0, -1.0, 0.0],
