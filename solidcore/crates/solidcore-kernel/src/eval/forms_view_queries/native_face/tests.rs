@@ -1392,7 +1392,9 @@ fn dense_cubic_native_face_shares_extraction_and_encloses_its_bernstein_graph() 
     let (tiles, _) = surface_tiles(
         &SurfaceEval::new(&raw).unwrap(),
         [[0., 1.]; 2],
-        &mut 160_000,
+        // The 10+10 stencils and both tensor transforms together use
+        // 67,490 units. The remaining work covers input and tile storage.
+        &mut 75_000,
     )
     .unwrap();
     assert_eq!(tiles.len(), 100);
@@ -1409,6 +1411,40 @@ fn dense_cubic_native_face_shares_extraction_and_encloses_its_bernstein_graph() 
                     "{k}: {expected} outside {bound:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn rational_multispan_extraction_preserves_dyadic_witnesses_and_closed_control_bounds() {
+    let us = [0., 0.25, 1.];
+    let vs = [0., 0.75, 1.];
+    // This graph is bilinear in homogeneous space, with nonconstant weights.
+    // Its exact restricted controls are its values at the four UV corners.
+    let h = |u: f64, v: f64| [u + v, u - v, u * v, 1. + u + v];
+    let raw = Surface::RationalSpline {
+        u_knots: vec![0., 0., 0.25, 1., 1.],
+        v_knots: vec![0., 0., 0.75, 1., 1.],
+        homogeneous: us.map(|u| vs.map(|v| h(u, v)).to_vec()).to_vec(),
+    };
+    let eval = SurfaceEval::new(&raw).unwrap();
+    let (tiles, _) = surface_tiles(&eval, [[0.125, 0.625], [0.375, 0.875]], &mut 10_000).unwrap();
+    assert_eq!(tiles.len(), 4);
+    for tile in &tiles {
+        let expected = tile.uv[1]
+            .into_iter()
+            .flat_map(|v| tile.uv[0].map(|u| h(u, v)));
+        for ((p, bounds), q) in tile
+            .controls
+            .iter()
+            .zip(tile.bounded_controls())
+            .zip(expected)
+        {
+            assert_eq!(p.to_array(), q);
+            assert!(bounds
+                .into_iter()
+                .zip(q)
+                .all(|(r, x)| r.lo <= x && x <= r.hi));
         }
     }
 }

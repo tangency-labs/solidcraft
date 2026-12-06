@@ -4,7 +4,7 @@ use super::{
     Result, Tile, TrimEndpoint, TrimPiece, Vec3, MAX_CONTROLS, MAX_DEGREE, MAX_DEPTH,
 };
 use crate::eval::vec::VecExt;
-use crate::eval::{form_guide_curves::restrict_bezier_spans, spline::EvalSurface, SurfaceEval};
+use crate::eval::{spline::EvalSurface, SurfaceEval};
 use std::collections::BTreeMap;
 type Domain = [[f64; 2]; 2];
 
@@ -263,89 +263,34 @@ fn surface_tiles(
                     Some(natural),
                 ));
             }
-            // Decompose rows along U. For each U span, decompose each of its Bernstein
-            // columns along V. Both stages retain their original parameter spans.
-            let mut rows = Vec::new();
-            let mut stored = 0usize;
-            for row in ctrl.chunks_exact(count[0]) {
-                spend(remaining, knots[0].len() + row.len())?;
-                let spans =
-                    restrict_bezier_spans(knots[0].clone(), row.to_vec(), domain[0], remaining)?;
-                stored =
-                    stored.saturating_add(spans.iter().map(|s| s.controls.len()).sum::<usize>());
-                if stored > MAX_CONTROLS {
-                    return Err("Form surface Bezier extraction exceeds its control budget".into());
-                }
-                rows.push(spans);
+            // The one tensor extraction supplies both the numerical witness
+            // coefficients and the outward enclosures used for all proofs.
+            if ctrl
+                .iter()
+                .any(|h| h.iter().any(|v| !v.is_finite()) || h[3] < f64::MIN_POSITIVE)
+            {
+                return Err("invalid Form surface coefficients".into());
             }
-            let first = rows.first().ok_or("missing Form surface rows")?;
             let u_basis =
                 enclosure::Extraction::spans(&knots[0], degree[0], count[0], domain[0], remaining)?;
             let v_basis =
                 enclosure::Extraction::spans(&knots[1], degree[1], count[1], domain[1], remaining)?;
             let mut tiles = Vec::new();
-            let mut tile_controls = 0usize;
-            for (u_index, u) in first.iter().enumerate() {
-                let basis = u_basis
-                    .get(u_index)
-                    .filter(|b| b.range == u.parameter)
-                    .ok_or("missing native Form U extraction span")?;
-                let bounds_columns = basis.columns(net, remaining)?;
-                let mut columns = Vec::new();
-                for i in 0..=degree[0] {
-                    spend(remaining, knots[1].len() + rows.len())?;
-                    let col = rows
-                        .iter()
-                        .map(|row| {
-                            row.get(u_index)
-                                .and_then(|span| span.controls.get(i))
-                                .copied()
-                                .ok_or("missing Form tensor coefficient")
-                        })
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    columns.push(restrict_bezier_spans(
-                        knots[1].clone(),
-                        col,
-                        domain[1],
-                        remaining,
-                    )?);
-                }
-                for (v_index, v) in columns
-                    .first()
-                    .ok_or("missing Form tensor columns")?
-                    .iter()
-                    .enumerate()
-                {
-                    let n = (degree[0] + 1) * (degree[1] + 1);
-                    tile_controls = tile_controls.saturating_add(n);
-                    if tile_controls > MAX_CONTROLS {
-                        return Err(
-                            "Form surface Bezier extraction exceeds its control budget".into()
-                        );
-                    }
-                    spend(remaining, n)?;
-                    let mut controls = Vec::with_capacity(n);
-                    for j in 0..=degree[1] {
-                        for col in &columns {
-                            controls.push(control(
-                                *col.get(v_index)
-                                    .and_then(|s| s.controls.get(j))
-                                    .ok_or("missing Form tensor coefficient")?,
-                            ));
-                        }
-                    }
+            for u in &u_basis {
+                let columns = u.columns(net, remaining)?;
+                for v in &v_basis {
+                    let coefficients = v.tile(&columns, remaining)?;
+                    spend(remaining, coefficients.len())?;
+                    let (controls, bounds): (Vec<_>, Vec<_>) = coefficients
+                        .into_iter()
+                        .map(|h| (control(h.nominal), h.bounds))
+                        .unzip();
                     if !valid_controls(&controls) {
                         return Err("invalid Form surface coefficients".into());
                     }
-                    let uv = [u.parameter, v.parameter];
-                    let bounds = v_basis
-                        .get(v_index)
-                        .filter(|b| b.range == v.parameter)
-                        .ok_or("missing native Form V extraction span")?
-                        .tile(&bounds_columns, remaining)?;
                     tiles.push(Tile {
                         degree,
-                        uv,
+                        uv: [u.range, v.range],
                         enclosed: Tile::restriction(&controls, bounds)?,
                         controls,
                     });

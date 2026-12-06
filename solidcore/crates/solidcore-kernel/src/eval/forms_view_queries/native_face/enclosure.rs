@@ -114,13 +114,38 @@ impl<'a> ChartSpan<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Coefficient {
+    pub(super) nominal: [f64; 4],
+    pub(super) bounds: Control,
+}
+
+impl Coefficient {
+    fn stored(nominal: [f64; 4]) -> Self {
+        Self {
+            bounds: nominal.map(Interval::point),
+            nominal,
+        }
+    }
+    fn bounded(nominal: [f64; 4], bounds: Control) -> Self {
+        let nominal = zip(nominal, bounds, |value, bound| {
+            if value.is_finite() {
+                value.max(bound.lo).min(bound.hi)
+            } else {
+                bound.lo.midpoint(bound.hi)
+            }
+        });
+        Self { nominal, bounds }
+    }
+}
+
 /// The Bernstein extraction rows depend only on this axis's knot span. Applying
 /// the same rows to every native control line avoids rebuilding the blossom at
 /// every (u,v) coefficient of every tile.
 pub(super) struct Extraction {
     pub(super) range: [f64; 2],
     start: usize,
-    weights: Vec<Vec<Interval>>,
+    weights: Vec<Vec<(f64, Interval)>>,
 }
 
 impl Extraction {
@@ -147,22 +172,37 @@ impl Extraction {
                 // Evaluate the blossom of the identity basis, four scalar
                 // basis functions at a time using the same homogeneous evaluator.
                 for block in (0..n).step_by(4) {
-                    spend(work, 8 * n * n)?;
+                    spend(work, 10 * n * n)?;
                     let identity = (0..n)
                         .map(|j| {
-                            std::array::from_fn(|lane| {
-                                Interval::point(f64::from(j == block + lane))
-                            })
+                            Coefficient::stored(std::array::from_fn(|lane| {
+                                f64::from(j == block + lane)
+                            }))
                         })
                         .collect();
-                    let out = de_boor(identity, knots, k, |level| {
-                        [if level > degree - i {
-                            range[1]
-                        } else {
-                            range[0]
-                        }; 2]
-                    })?;
-                    row.extend(out.into_iter().take(n - block));
+                    let out = blossom(
+                        identity,
+                        knots,
+                        k,
+                        |level| {
+                            [if level > degree - i {
+                                range[1]
+                            } else {
+                                range[0]
+                            }; 2]
+                        },
+                        |left, right, parameter, a, b, t| {
+                            // Evaluate a representative from the source knots alongside the
+                            // interval. Both factors are formed directly for rational nets
+                            // with a very small coefficient beside a large weight.
+                            let alpha = (parameter - a) / (b - a);
+                            let beta = (b - parameter) / (b - a);
+                            let nominal =
+                                zip(left.nominal, right.nominal, |x, y| x * beta + y * alpha);
+                            Coefficient::bounded(nominal, blend(left.bounds, right.bounds, t))
+                        },
+                    )?;
+                    row.extend(out.nominal.into_iter().zip(out.bounds).take(n - block));
                 }
                 weights.push(row);
             }
@@ -175,47 +215,52 @@ impl Extraction {
         Ok(spans)
     }
 
-    fn apply(&self, source: &[Control], work: &mut usize) -> Result<Vec<Control>> {
+    fn apply(&self, source: &[Coefficient], work: &mut usize) -> Result<Vec<Coefficient>> {
         let n = self.weights.len();
         let source = source
             .get(self.start..self.start + n)
             .ok_or("missing Form extraction source row")?;
-        spend(work, n * (4 * n + 1))?;
+        spend(work, n * (6 * n + 1))?;
         let anchor = *source.first().ok_or("empty Form extraction source")?;
         let hull = source
             .iter()
             .copied()
-            .fold(anchor, |a, b| zip(a, b, Interval::hull));
+            .fold(anchor.bounds, |a, b| zip(a, b.bounds, Interval::hull));
         let relative: Vec<_> = source
             .iter()
-            .map(|&h| zip(h, anchor, Interval::sub))
+            .map(|h| zip(h.bounds, anchor.bounds, Interval::sub))
             .collect();
         let mut output = Vec::with_capacity(n);
         for weights in &self.weights {
             // The basis is nonnegative and sums to one. Translate by a source
             // coefficient before summing so a large common world offset does
             // not amplify the uncertainty of the weights.
-            let mut value = anchor;
+            let mut value = anchor.bounds;
+            let mut nominal = [0.; 4];
             let mut active = None;
             let mut unique = true;
-            for ((&w, delta), &point) in weights.iter().zip(&relative).zip(source) {
+            for ((&(weight, w), delta), &point) in weights.iter().zip(&relative).zip(source) {
                 if w.hi == 0. {
                     continue;
                 }
                 unique &= active.is_none();
                 active = Some(point);
                 value = zip(value, *delta, |v, d| v.add(w.mul(d)));
+                nominal = zip(nominal, point.nominal, |sum, x| sum + weight * x);
             }
             output.push(if unique {
                 active.ok_or("empty Form extraction basis support")?
             } else {
-                zip(value, hull, |v, h| v.intersect(h).unwrap_or(h))
+                Coefficient::bounded(
+                    nominal,
+                    zip(value, hull, |v, h| v.intersect(h).unwrap_or(h)),
+                )
             });
         }
         Ok(output)
     }
 
-    pub(super) fn columns(&self, net: &Nurbs, work: &mut usize) -> Result<Vec<Vec<Control>>> {
+    pub(super) fn columns(&self, net: &Nurbs, work: &mut usize) -> Result<Vec<Vec<Coefficient>>> {
         let [nu, nv] = net.count();
         let mut columns: Vec<_> = self
             .weights
@@ -224,7 +269,7 @@ impl Extraction {
             .collect();
         for row in net.ctrl().chunks_exact(nu) {
             spend(work, row.len())?;
-            let source: Vec<_> = row.iter().map(|h| h.map(Interval::point)).collect();
+            let source: Vec<_> = row.iter().copied().map(Coefficient::stored).collect();
             for (column, h) in columns.iter_mut().zip(self.apply(&source, work)?) {
                 column.push(h);
             }
@@ -232,9 +277,13 @@ impl Extraction {
         Ok(columns)
     }
 
-    pub(super) fn tile(&self, columns: &[Vec<Control>], work: &mut usize) -> Result<Vec<Control>> {
+    pub(super) fn tile(
+        &self,
+        columns: &[Vec<Coefficient>],
+        work: &mut usize,
+    ) -> Result<Vec<Coefficient>> {
         let nu = columns.len();
-        let mut result = vec![[Interval::ZERO; 4]; nu * self.weights.len()];
+        let mut result = vec![Coefficient::default(); nu * self.weights.len()];
         for (i, column) in columns.iter().enumerate() {
             for (out, h) in result
                 .iter_mut()
@@ -250,11 +299,23 @@ impl Extraction {
 }
 
 pub(super) fn de_boor(
-    mut row: Vec<Control>,
+    row: Vec<Control>,
     knots: &[f64],
     span: usize,
     argument: impl Fn(usize) -> [f64; 2],
 ) -> Result<Control> {
+    blossom(row, knots, span, argument, |a, b, _, _, _, t| {
+        blend(a, b, t)
+    })
+}
+
+fn blossom<T: Copy>(
+    mut row: Vec<T>,
+    knots: &[f64],
+    span: usize,
+    argument: impl Fn(usize) -> [f64; 2],
+    mix: impl Fn(T, T, f64, f64, f64, Interval) -> T,
+) -> Result<T> {
     let degree = row
         .len()
         .checked_sub(1)
@@ -284,29 +345,33 @@ pub(super) fn de_boor(
                     .div(Interval::point(b).sub(Interval::point(a)))
                     .intersect(Interval::UNIT)
                     .ok_or("unresolved Form join knot ratio")?;
-                // The blend is affine in a shared parameter. Its extremes over
-                // the parameter interval occur at its two ends, even when the
-                // coefficient intervals have a large common world translation.
-                let lo = Interval::point(t.lo);
-                let hi = Interval::point(t.hi);
-                let one = Interval::point(1.);
-                let (slo, shi) = (one.sub(lo), one.sub(hi));
-                *right = zip(*left, *right, |a, b| {
-                    let hull = a.hull(b);
-                    let low = a.mul(slo).add(b.mul(lo));
-                    let range = if t.lo == t.hi {
-                        low
-                    } else {
-                        low.hull(a.mul(shi).add(b.mul(hi)))
-                    };
-                    range.intersect(hull).unwrap_or(hull)
-                });
+                *right = mix(*left, *right, low, a, b, t);
             }
         }
     }
     row.last()
         .copied()
         .ok_or_else(|| "empty Form join coefficient row".into())
+}
+
+fn blend(left: Control, right: Control, t: Interval) -> Control {
+    // The blend is affine in a shared parameter. Its extremes over
+    // the parameter interval occur at its two ends, even when the
+    // coefficient intervals have a large common world translation.
+    let lo = Interval::point(t.lo);
+    let hi = Interval::point(t.hi);
+    let one = Interval::point(1.);
+    let (slo, shi) = (one.sub(lo), one.sub(hi));
+    zip(left, right, |a, b| {
+        let hull = a.hull(b);
+        let low = a.mul(slo).add(b.mul(lo));
+        let range = if t.lo == t.hi {
+            low
+        } else {
+            low.hull(a.mul(shi).add(b.mul(hi)))
+        };
+        range.intersect(hull).unwrap_or(hull)
+    })
 }
 
 /// Split at a representable native UV coordinate. Both child restrictions are
