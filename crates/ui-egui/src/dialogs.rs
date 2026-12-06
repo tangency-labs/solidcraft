@@ -431,6 +431,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 sketch: Option<u64>,
                 /// An edge path brings the edges that continue it tangentially (#26900).
                 chain: bool,
+                /// The plane lies along the path, against the wall at a body's edge, instead of
+                /// across it.
+                lie_along: bool,
             },
             /// Split a body by a plane, a sketch line or a face. With a face: what of the tool body
             /// cuts, as `SPLIT_SHEETS` lists it (#9305).
@@ -1582,9 +1585,10 @@ impl Dialog {
                 let chain = along.then_some(false);
                 Dialog::new(Kind::Construct { command, title, keys, t, chain }, inputs)
             }
-            "construct.plane.along_path" => {
-                Dialog::new(Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false }, vec![SelInput::new("Path", CURVES | EDGES, false)])
-            }
+            "construct.plane.along_path" => Dialog::new(
+                Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
+                vec![SelInput::new("Path", CURVES | EDGES, false)],
+            ),
             "solid.split_body" => Dialog::new(
                 Kind::Split { sheet: 0 },
                 vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | AXES | CURVES, false)],
@@ -9749,7 +9753,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             (*command, Value::Object(p))
         }
         Kind::ConstructAuto { .. } => return Err(auto::refusal(d)),
-        Kind::PathPlane { t, sketch, chain } => {
+        Kind::PathPlane { t, sketch, chain, lie_along } => {
             need(0, "a path")?;
             let path = match sels(d, 0).first() {
                 Some(Sel::SketchCurve { id, sketch: Some(named) }) => json!({"sketch": named, "curve": id}),
@@ -9774,6 +9778,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let mut p = json!({"path": path, "t": t});
             if *chain {
                 p["chain"] = json!(true);
+            }
+            if *lie_along {
+                p["orientation"] = json!("along");
             }
             ("construct.plane.along_path", p)
         }
@@ -13024,7 +13031,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, chain } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, chain, lie_along } } => {
             let mut d = start("construct.plane.along_path")?;
             let (item, sketch) = match path.as_ref() {
                 solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve } => {
@@ -13037,7 +13044,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 }
                 _ => return None,
             };
-            d.kind = Kind::PathPlane { t: t.to_string(), sketch, chain: *chain };
+            d.kind = Kind::PathPlane { t: t.to_string(), sketch, chain: *chain, lie_along: *lie_along };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = vec![item];
             }

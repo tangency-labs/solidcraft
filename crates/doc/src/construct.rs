@@ -334,6 +334,7 @@ pub(crate) enum Asked {
     ThreePoints,
     Tangent,
     Perpendicular,
+    LieAlong,
 }
 
 /// What `asked` says for `r`, where it has its own words; `None` reads as ops says it.
@@ -366,6 +367,12 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         }
         (Asked::Tangent, DatumRefusal::NoAxis { .. }) => "a sphere has no axis to turn the plane about: leave the angle out",
         (Asked::Tangent, DatumRefusal::PointOnAxis) => "the point is on the face's axis",
+        (Asked::LieAlong, DatumRefusal::NoDirection) => {
+            "a straight path spans no plane for the plane to lie in: pick a curved edge or sketch curve, or a chain of edges"
+        }
+        (Asked::LieAlong, DatumRefusal::LineSquareToPlane) => {
+            "the path runs square to its own plane here, so no plane lies along it here: pick another position, or Across"
+        }
         (Asked::Perpendicular, DatumRefusal::LineSquareToPlane) => {
             "the line is square to the plane: every plane through it is perpendicular; pick a line in or along the plane"
         }
@@ -1365,11 +1372,10 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
     let ends = |e: usize| record.edges.get(e).map(|x| x.vertices);
     let mut at_vertex: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for &e in &members {
+        // Each end counts, so an edge closed on itself meets its vertex twice.
         if let Some([a, z]) = ends(e) {
             at_vertex.entry(a).or_default().push(e);
-            if z != a {
-                at_vertex.entry(z).or_default().push(e);
-            }
+            at_vertex.entry(z).or_default().push(e);
         }
     }
     let mut taken = vec![false; record.edges.len()];
@@ -1395,7 +1401,10 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
     let mut order: Vec<(usize, bool)> = behind.into_iter().rev().map(|(e, r)| (e, !r)).collect();
     order.push((i, false));
     order.extend(ahead);
-    if order.len() != members.len() {
+    // A vertex met by more than two member ends is a branch: the walks may still reach every
+    // member (a loop hanging off it), but which way they turn there would be a guess. A branch
+    // they miss leaves members out.
+    if order.len() != members.len() || at_vertex.values().any(|es| es.len() > 2) {
         return Err(bad(
             "the tangent chain branches at a vertex, so it has no one way round: turn Tangent chain off or pick an edge of a chain that doesn't branch",
         ));
@@ -1427,10 +1436,17 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
         let (p, tangent) = kernel::datum::point_along_edge(&b.body, piece.edge, if piece.reversed { 1.0 - local } else { local }).map_err(refused)?;
         Ok((p, if piece.reversed { tangent * -1.0 } else { tangent }))
     };
+    let (piece, local) = piece_at(pieces, t)?;
+    read(piece, local)
+}
+
+/// The piece of `pieces` at `t` of the way along them, by length, and how far along that piece
+/// it is (0 to 1). One piece, or a `t` outside 0 to 1, is the first piece at `t` itself, which
+/// the edge refuses in the usual words.
+fn piece_at(pieces: &[ChainEdge], t: f64) -> Result<(&ChainEdge, f64)> {
     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { return Err(bad("pick an edge or sketch curve as the path")) };
-    // One edge, or a position past an end (which the edge refuses in the usual words).
     if pieces.len() == 1 || !(0.0..=1.0).contains(&t) {
-        return read(first, t);
+        return Ok((first, t));
     }
     let total: f64 = pieces.iter().map(|p| p.length).sum();
     if !(total.is_finite() && total > 0.0) {
@@ -1439,11 +1455,42 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
     let mut left = t * total;
     for piece in pieces {
         if left <= piece.length {
-            return read(piece, if piece.length > 0.0 { (left / piece.length).clamp(0.0, 1.0) } else { 0.0 });
+            return Ok((piece, if piece.length > 0.0 { (left / piece.length).clamp(0.0, 1.0) } else { 0.0 }));
         }
         left -= piece.length;
     }
-    read(last, 1.0)
+    Ok((last, 1.0))
+}
+
+/// The plane that lies along the path `run` at `p`, `t` of the way along it, where it runs
+/// along `tangent` (#26900): it holds the tangent and stands square to the plane the path turns
+/// in, facing out of the path's turn ([`kernel::datum::plane_along_path`]). On a body's edge, a
+/// face beside the edge within 60° of the plane's normal (the wall, on an upright rim) decides
+/// the side instead: the plane faces out of the material as that face does, on a hole's rim too.
+fn lying_along(run: &PathRun, t: f64, p: Vec3, tangent: Vec3) -> Result<Plane> {
+    let walls: Vec<Vec3> = match run {
+        PathRun::Edges { b, pieces } => piece_at(pieces, t)
+            .map(|(piece, _)| {
+                b.body.topology().edge_faces(piece.edge).into_iter().filter_map(|f| b.body.face_normal_at(f, p).ok().flatten()).collect()
+            })
+            .unwrap_or_default(),
+        PathRun::Curves(_) => Vec::new(),
+    };
+    // A position the path refuses has no direction to read and is left out; any other failure
+    // (a cancel, the kernel's own error) is the plane's.
+    let mut failed = None;
+    let plane = kernel::datum::plane_along_path(p, tangent, &walls, |s| match path_at(run, s) {
+        Ok((_, d)) => Some(d),
+        Err(DocError::Invalid(_)) => None,
+        Err(e) => {
+            failed.get_or_insert(e);
+            None
+        }
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => plane.map_err(|e| worded(Asked::LieAlong, e)),
+    }
 }
 
 /// What a tangent plane touches: a surface of one of the analytic kinds, or a face of any other
@@ -1764,10 +1811,14 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (_, d) = line(ctx, l)?;
             Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
         }
-        PlaneRef::AlongPath { path, t, chain } => {
+        PlaneRef::AlongPath { path, t, chain, lie_along } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
-            let (p, tan) = along(ctx, path, t, *chain)?;
-            Plane::from_normal(p, tan).ok_or_else(degenerate)
+            let run = resolve_path(ctx, path, *chain)?;
+            let (p, tangent) = path_at(&run, t)?;
+            if *lie_along {
+                return lying_along(&run, t, p, tangent);
+            }
+            Plane::from_normal(p, tangent).ok_or_else(degenerate)
         }
         PlaneRef::ThroughPoint { base, point: at } => {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
