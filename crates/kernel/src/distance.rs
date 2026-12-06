@@ -238,8 +238,22 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
     let mut q = b.project(fb, pb, &mut hb)?;
     let mut p = a.project(fa, q, &mut ha)?;
     for _ in 0..MAX_ROUNDS {
-        let q2 = b.project(fb, p, &mut hb)?;
-        let p2 = a.project(fa, q2, &mut ha)?;
+        let mut q2 = b.project(fb, p, &mut hb)?;
+        let mut p2 = a.project(fa, q2, &mut ha)?;
+        // Between faces that nearly follow each other (a ball in a socket of almost its radius)
+        // each round moves the points only a little way along the gap, always the same way
+        // (#27102). Go on along that way, twice as far each time, while the gap gets smaller.
+        let step = p2 - p;
+        let mut far = 1.0;
+        while far < 1e6 {
+            let Some(pc) = a.project(fa, p2 + step * far, &mut ha) else { break };
+            let Some(qc) = b.project(fb, pc, &mut hb) else { break };
+            if !(pc.dist(qc) < p2.dist(q2)) {
+                break;
+            }
+            (p2, q2) = (pc, qc);
+            far *= 2.0;
+        }
         let moved = p2.dist(p).max(q2.dist(q));
         p = p2;
         q = q2;
