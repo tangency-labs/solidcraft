@@ -3,8 +3,10 @@
 //! timeline semantics. This module owns only selection and workspace navigation.
 
 use crate::SolveApp;
-use crate::ui_kit::{Button, button};
+use crate::ui_kit::{self, BackingTooltipExt as _, HistoryTransport};
 use serde_json::{Value, json};
+use solidcraft_engine::panels::Direction;
+use solidcraft_theme::Tokens;
 use solidcraft_views::ViewKind;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -122,33 +124,57 @@ fn queue_pose(app: &SolveApp, key: PoseKey, window: egui::Context) -> mpsc::Rece
 
 /// A compact key lane. Diamonds come from the already-authored native study;
 /// dragging the lane moves time, never edits or invents a key.
-fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, keys: &[f64]) -> Option<f64> {
-    let (r, hit) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(40.0), 22.0), egui::Sense::click_and_drag());
-    let left = r.left() + 8.0;
-    let right = (r.right() - 8.0).max(left + 1.0);
+fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, keys: &[f64], label: &str) -> Option<f64> {
+    let t = Tokens::get();
+    let width = ui.available_width();
+    if width <= 2.0 * t.space_8 {
+        return None;
+    }
+    let (r, hit) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::click_and_drag());
+    let left = r.left() + t.space_8;
+    let right = r.right() - t.space_8;
     crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, r.center().y));
     crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, r.center().y));
+    // Like a media timeline, time increases left to right even with RTL chrome.
     let at = |step: f64| egui::lerp(left..=right, (step / last).clamp(0.0, 1.0) as f32);
     let y = r.center().y;
-    let ink = ui.visuals().widgets.inactive.fg_stroke;
-    let accent = solidcraft_theme::Tokens::get().accent;
-    ui.painter().line_segment([egui::pos2(left, y), egui::pos2(right, y)], ink);
+    let painter = ui.painter_at(r);
+    let accent = if ui.is_enabled() { t.accent } else { t.text_dim };
+    painter.rect_filled(r, t.radius_sm, if hit.hovered() { t.hover } else { t.panel });
+    painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], egui::Stroke::new(1.0, t.text_dim));
+    painter.line_segment([egui::pos2(left, y), egui::pos2(at(cursor), y)], egui::Stroke::new(2.0, accent));
     for step in keys.iter().copied().filter(|v| v.is_finite() && (0.0..=last).contains(v)) {
         let x = at(step);
-        ui.painter().add(egui::Shape::convex_polygon(
+        painter.add(egui::Shape::convex_polygon(
             vec![egui::pos2(x, y - 4.0), egui::pos2(x + 4.0, y), egui::pos2(x, y + 4.0), egui::pos2(x - 4.0, y)],
             accent,
             egui::Stroke::NONE,
         ));
     }
     let x = at(cursor);
-    ui.painter().line_segment([egui::pos2(x, r.top() + 1.0), egui::pos2(x, r.bottom() - 1.0)], egui::Stroke::new(1.5, accent));
+    painter.line_segment([egui::pos2(x, r.top() + 1.0), egui::pos2(x, r.bottom() - 1.0)], egui::Stroke::new(1.5, accent));
+    let hit = hit.backing_on_hover_text(label);
+    hit.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), cursor, label));
     if (hit.clicked() || hit.dragged() || hit.drag_started())
         && let Some(p) = hit.interact_pointer_pos()
     {
         return Some((f64::from(((p.x - left) / (right - left)).clamp(0.0, 1.0)) * last).round());
     }
+    if hit.has_focus() && ui.is_enabled() {
+        let movement = ui.input(|input| i32::from(input.key_pressed(egui::Key::ArrowRight)) - i32::from(input.key_pressed(egui::Key::ArrowLeft)));
+        if movement != 0 {
+            return Some((cursor.round() + f64::from(movement)).clamp(0.0, last));
+        }
+    }
     None
+}
+
+fn clip_action(ui: &mut egui::Ui, label: &str, icon: &str, enabled: bool, row_width: f32) -> egui::Response {
+    if ui_kit::icon_label_width(ui, label, Some(icon), false) > row_width {
+        ui_kit::icon_action(ui, label, icon, enabled, false)
+    } else {
+        ui_kit::compact_icon_label_button(ui, label, icon, enabled)
+    }
 }
 
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -185,112 +211,131 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let was_back = state.back;
     state.selected = choose(&clips, prior);
     let idle = crate::workspace::switcher_available(app) && app.dialog.is_none() && app.tool.is_none();
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(tr!(app, "tab_strip.workspace_animation"));
-        let selected_text =
-            state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id)).map_or("No saved clip", |(_, name)| name.as_str());
-        ui.add_enabled_ui(idle && !clips.is_empty(), |ui| {
-            let menu = egui::ComboBox::from_id_salt(id).selected_text(selected_text).show_ui(ui, |ui| {
-                for (clip, name) in &clips {
-                    let group = match clip {
-                        Clip::Study(_) => "Study",
-                        Clip::Exploded(_) => "Exploded view",
-                    };
-                    let item = ui.selectable_value(&mut state.selected, Some(*clip), format!("{group} · {name}"));
-                    crate::scenario::publish_handle(&format!("animation:clip:{name}"), item.rect.center());
+    let t = Tokens::get();
+    let rtl = crate::i18n::panel_direction(&app.preferences.language) == Direction::Rtl;
+    let row = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    let row = row.with_main_wrap(true);
+    let chrome = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome)
+        .edge_frame(t.panel)
+        .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8));
+    let steps = chrome
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = t.space_8;
+            let row_width = ui.available_width().max(0.0);
+            ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
+                let selected_text = state
+                    .selected
+                    .and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
+                    .map_or_else(|| tr!(app, "animation.workspace.empty"), |(_, name)| name.as_str());
+                let caption = ui_kit::ellipsize_middle(
+                    ui,
+                    selected_text,
+                    egui::FontId::proportional(t.font_label),
+                    (row_width.min(t.form_label_width * 2.0) - t.space_24 - t.space_16).max(0.0),
+                );
+                ui.add_enabled_ui(idle && !clips.is_empty(), |ui| {
+                    let menu = ui_kit::compact_dropdown_menu(ui, id, &caption, |ui| {
+                        for (clip, name) in &clips {
+                            let (kind, numeric_id, group) = match clip {
+                                Clip::Study(id) => ("study", id, tr!(app, "cmd.motion_study")),
+                                Clip::Exploded(id) => ("exploded", id, tr!(app, "cmd.explode_create")),
+                            };
+                            let item =
+                                ui_kit::list_picker(ui, &format!("{kind}:{numeric_id}"), &format!("{group} · {name}"), state.selected == Some(*clip));
+                            crate::scenario::publish_handle(&format!("animation:clip:{name}"), item.rect.center());
+                            if item.clicked() {
+                                state.selected = Some(*clip);
+                            }
+                        }
+                    })
+                    .backing_on_hover_text(selected_text);
+                    crate::scenario::publish_handle("animation:clips", menu.rect.center());
+                });
+                if clip_action(ui, tr!(app, "animation.workspace.edit_keys"), "motion_link", idle, row_width).clicked() {
+                    open_timeline(app, state.selected, if state.selected == prior { state.cursor.round() } else { 0.0 });
+                }
+                if clip_action(ui, tr!(app, "cmd.explode_create"), "explode", idle, row_width).clicked() {
+                    app.start("explode.create");
+                }
+                if clip_action(ui, tr!(app, "animation.workspace.export_viewport"), "export", idle && state.selected.is_some(), row_width).clicked()
+                    && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
+                {
+                    crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name);
+                }
+                if matches!(state.selected, Some(Clip::Exploded(_))) {
+                    ui.add_enabled_ui(idle, |ui| ui_kit::checkbox(ui, tr!(app, "animation.workspace.reassemble"), &mut state.back));
                 }
             });
-            crate::scenario::publish_handle("animation:clips", menu.response.rect.center());
-        });
-        if crate::ui_kit::compact_icon_label_button(ui, "Edit joint keys", "motion_link", idle).clicked() {
-            open_timeline(app, state.selected, if state.selected == prior { state.cursor.round() } else { 0.0 });
-        }
-        if crate::ui_kit::compact_icon_label_button(ui, "Exploded view", "explode", idle).clicked() {
-            app.start("explode.create");
-        }
-        if matches!(state.selected, Some(Clip::Exploded(_))) {
-            crate::ui_kit::checkbox(ui, "Come back together", &mut state.back);
-        }
-        if button(ui, "Export viewport animation…", Button::Enabled(idle && state.selected.is_some())).clicked()
-            && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
-        {
-            crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name);
-        }
-    });
-    if prior != state.selected || was_back != state.back {
-        state.cursor = 0.0;
-        state.playing = false;
-        state.shown = None;
-        state.failed = None;
-    }
-    let steps = match state.selected {
-        Some(Clip::Study(id)) => app.session.doc.assembly.studies.iter().find(|s| s.id == id).map_or(1, |s| s.steps).max(1),
-        Some(Clip::Exploded(_)) if state.back => 80,
-        Some(Clip::Exploded(_)) => 40,
-        None => 1,
-    };
-    let last = f64::from(steps);
-    state.cursor = state.cursor.min(last);
-    ui.horizontal_wrapped(|ui| {
-        let interactive = idle && state.selected.is_some();
-        if button(ui, "Start", Button::Enabled(interactive)).clicked() {
-            state.cursor = 0.0;
-            state.playing = false;
-        }
-        if button(ui, "Previous", Button::Enabled(interactive)).clicked() {
-            state.cursor = (state.cursor.round() - 1.0).max(0.0);
-            state.playing = false;
-        }
-        let icon = if state.playing { "timeline_stop" } else { "timeline_play" };
-        let label = if state.playing { "Pause" } else { "Play" };
-        if crate::ui_kit::compact_icon_label_button(ui, label, icon, interactive).clicked() {
-            if !state.playing && state.cursor >= last {
+            if prior != state.selected || was_back != state.back {
                 state.cursor = 0.0;
-            }
-            state.playing = !state.playing;
-        }
-        if button(ui, "Next", Button::Enabled(interactive)).clicked() {
-            state.cursor = (state.cursor.round() + 1.0).min(last);
-            state.playing = false;
-        }
-        if button(ui, "End", Button::Enabled(interactive)).clicked() {
-            state.cursor = last;
-            state.playing = false;
-        }
-        ui.add_enabled_ui(interactive, |ui| {
-            crate::ui_kit::checkbox(ui, "Loop", &mut state.looping);
-            let mut cursor = state.cursor.round();
-            if ui.add(egui::Slider::new(&mut cursor, 0.0..=last).integer().show_value(false).text("Timeline")).changed() {
-                state.cursor = cursor;
                 state.playing = false;
+                state.shown = None;
+                state.failed = None;
             }
-        });
-        ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
-    });
-    let keys: Vec<f64> = match state.selected {
-        Some(Clip::Study(id)) => app
-            .session
-            .doc
-            .assembly
-            .studies
-            .iter()
-            .find(|s| s.id == id)
-            .into_iter()
-            .flat_map(|s| &s.keys)
-            .flat_map(|track| track.points.iter().map(|(step, _)| *step))
-            .take(4096)
-            .collect(),
-        Some(Clip::Exploded(_)) if state.back => vec![0.0, 40.0, 80.0],
-        Some(Clip::Exploded(_)) => vec![0.0, 40.0],
-        None => Vec::new(),
-    };
-    if state.selected.is_some() {
-        let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &keys)).inner;
-        if let Some(at) = scrub {
-            state.cursor = at;
-            state.playing = false;
-        }
-    }
+            let steps = match state.selected {
+                Some(Clip::Study(id)) => app.session.doc.assembly.studies.iter().find(|s| s.id == id).map_or(1, |s| s.steps).max(1),
+                Some(Clip::Exploded(_)) if state.back => 80,
+                Some(Clip::Exploded(_)) => 40,
+                None => 1,
+            };
+            let last = f64::from(steps);
+            state.cursor = state.cursor.min(last);
+            ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
+                let interactive = idle && state.selected.is_some();
+                let labels = ui_kit::PlayLabels { play: tr!(app, "ui.point_cloud_play"), stop: tr!(app, "ui.point_cloud_pause") };
+                ui.add_enabled_ui(interactive, |ui| {
+                    for control in HistoryTransport::WITH_PLAY {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
+                        if !control.show_as(ui, rect, state.playing, "animation:transport:", labels).clicked() {
+                            continue;
+                        }
+                        if control == HistoryTransport::Play {
+                            if !state.playing && state.cursor >= last {
+                                state.cursor = 0.0;
+                            }
+                            state.playing = !state.playing;
+                        } else {
+                            state.cursor = match control {
+                                HistoryTransport::First => 0.0,
+                                HistoryTransport::Back => (state.cursor.round() - 1.0).max(0.0),
+                                HistoryTransport::Forward => (state.cursor.round() + 1.0).min(last),
+                                HistoryTransport::Last => last,
+                                HistoryTransport::Play => unreachable!(),
+                            };
+                            state.playing = false;
+                        }
+                    }
+                    ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
+                });
+                ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
+            });
+            let keys: Vec<f64> = match state.selected {
+                Some(Clip::Study(id)) => app
+                    .session
+                    .doc
+                    .assembly
+                    .studies
+                    .iter()
+                    .find(|s| s.id == id)
+                    .into_iter()
+                    .flat_map(|s| &s.keys)
+                    .flat_map(|track| track.points.iter().map(|(step, _)| *step))
+                    .take(4096)
+                    .collect(),
+                Some(Clip::Exploded(_)) if state.back => vec![0.0, 40.0, 80.0],
+                Some(Clip::Exploded(_)) => vec![0.0, 40.0],
+                None => Vec::new(),
+            };
+            if state.selected.is_some() {
+                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &keys, tr!(app, "animation.workspace.timeline"))).inner;
+                if let Some(at) = scrub {
+                    state.cursor = at;
+                    state.playing = false;
+                }
+            }
+            steps
+        })
+        .inner;
     let target = state.selected.filter(|_| idle && app.dialog.is_none()).map(|clip| {
         let (index, last) = frame_at(state.cursor, steps);
         PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }
@@ -307,7 +352,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             Err(mpsc::TryRecvError::Disconnected) if Some(key) == target => {
                 state.failed = Some(key);
                 state.playing = false;
-                app.set_status("The native animation preview stopped.", true);
+                let message = tr!(app, "animation.workspace.preview_stopped").to_owned();
+                app.set_status(message, true);
             }
             _ => {}
         }
@@ -325,10 +371,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
     if state.pending.is_some() {
-        ui.small("Evaluating native pose…");
         ui.ctx().request_repaint_after(Duration::from_millis(32));
-    } else {
-        ui.small("Viewport GIF / APNG only. Penumbra frame export and camera / light tracks are not wired here yet.");
     }
     // A read-only scratch pose is visible only while drawing this animation canvas.
     // Leaving the view or entering a native tool exposes the real CAD session again.

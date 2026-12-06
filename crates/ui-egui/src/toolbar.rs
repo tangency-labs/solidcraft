@@ -1436,9 +1436,9 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
 }
 
 /// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
-/// its own stage bar whole.
+/// its own stage bar whole; Animation only needs the workspace switcher above its own controls.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
+    crate::animation_workspace::active(app) || (app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app))
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
@@ -1529,7 +1529,7 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let layout = shell_layout(app);
     let floating = Container::for_layout(layout, Surface::Panel).floating();
     let folded = tabs_only(app);
-    if !folded {
+    if !folded || crate::animation_workspace::active(app) {
         app.ui.ribbon_open = false;
     }
     let available = ui.available_rect_before_wrap();
