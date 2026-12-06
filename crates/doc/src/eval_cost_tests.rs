@@ -2701,6 +2701,109 @@ fn a_cut_still_runs_where_its_tool_touches_grazes_or_meets_a_curved_face() {
     assert!(work.kept.is_empty());
 }
 
+/// A hole at points of a sketch of its component that names the body it cuts reads that sketch,
+/// that body and the bodies about its axes, which its tools are sized by and cleared around
+/// ([`super::hole_axis_reads`]): a change before it to a body away from every axis leaves it as it
+/// was, and one to a body in a counterbore's column or to the body it cuts drills it again. Every
+/// hole was drilled again after any change before it, 17 s of one delete on a design of 24 holes.
+#[test]
+fn a_hole_at_sketch_points_keeps_its_result_when_a_body_away_from_it_changes() {
+    let mut doc = Document::new("Holes");
+    block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 4.0]);
+    let plate = doc.features[0].id;
+    block(&mut doc, "Far", Vec3::new(60.0, 60.0, 0.0), [5.0; 3]);
+    let far = doc.features[1].id;
+    // Over the plate, 1 mm above it, inside the column of the first hole's counterbore.
+    block(&mut doc, "Near", Vec3::new(8.0, -2.0, 5.0), [2.0, 4.0, 2.0]);
+    let near = doc.features[2].id;
+    let mut sk = Sketch::new();
+    let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+    let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+    let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "4 mm".into() };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+    let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+        "hole": {"type": "counterbore", "cb_diameter": "10", "cb_depth": "2"},
+        "points": {"sketch": sketch, "ids": ids},
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole_kind, Some("Holes")).unwrap();
+    doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+    // Each body's name, volume and face names, and each feature's warning, to compare with what a
+    // fresh evaluation makes.
+    type Shape = (Vec<(String, i64, Vec<String>)>, Vec<Option<String>>);
+    let shape = |m: &Model| -> Shape {
+        let bodies = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64, (*crate::naming::face_names(b)).clone()))
+            .collect();
+        (bodies, m.results.iter().map(|r| r.warning.clone()).collect())
+    };
+    let fresh = |doc: &Document| {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        shape(&m)
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let solid = 40.0 * 40.0 * 4.0;
+    let cut = 2.0 * std::f64::consts::PI * (5.0 * 5.0 * 2.0 + 2.5 * 2.5 * 2.0);
+    let volume = |m: &Model| kernel::measure(&m.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!((volume(&model) - (solid - cut)).abs() < 1e-4 * solid, "two counterbored holes through the plate: {}", volume(&model));
+    let before = model.state_before(hole);
+    let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &before).expect("the hole knows what it reads");
+    let names: Vec<&str> = reads.bodies.iter().map(|&i| before.bodies[i].name.as_str()).collect();
+    assert_eq!(names, ["Plate", "Near"], "the body it cuts and the body in a counterbore's column, not Far");
+    assert_eq!(reads.sketches, [sketch]);
+
+    // The block away from both holes grows: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the far block");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The block in a counterbore's column changes: the block and the holes.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(near).unwrap().kind {
+        *length = "1.5".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the near block and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The plate they cut grows: the plate and the holes.
+    if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(plate).unwrap().kind {
+        *width = "44".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the plate and the holes");
+    assert!((volume(&model) - (40.0 * 44.0 * 4.0 - cut)).abs() < 1e-4 * solid, "{}", volume(&model));
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // A point of the sketch moves: the sketch and the holes.
+    doc.sketch_mut(sketch).unwrap().points[second].pos = Vec2::new(-12.0, 3.0);
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the sketch and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // A hole that names no body it cuts may cut any body: it is drilled again after any change.
+    // (The far block takes a length it has not had before: at one it had, it would replay the
+    // change it made then and count as kept.)
+    doc.feature_mut(hole).unwrap().participants.clear();
+    model.evaluate(&doc);
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "6".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the far block and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+}
+
 /// A cylinder body named `name` standing on `base` along Z.
 fn shaft(doc: &mut Document, name: &str, base: Vec3, radius: f64, height: f64) {
     let id = doc
@@ -9265,7 +9368,7 @@ fn adding_unrelated_component_keeps_eval_cache_warm() {
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     // Confirm the Hole feature exercises the `EvalKey::whole` path (`reads == None`).
-    assert!(doc.feature(hole_f).unwrap().reads(&doc, &model.state_before(hole_f)).is_none());
+    assert!(doc.feature(hole_f).unwrap().reads(&doc, &BTreeMap::new(), &model.state_before(hole_f)).is_none());
 
     // Add a new unrelated component (as `component.create` / `parts.insert` does).
     let _fastener = doc.add_component(Some("M5x10 BHCS"), 0).unwrap();
