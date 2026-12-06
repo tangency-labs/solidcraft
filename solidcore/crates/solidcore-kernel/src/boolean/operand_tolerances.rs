@@ -583,9 +583,12 @@ mod tests {
             b.refresh_cached_topology();
             b
         };
-        let upper = plate(ring(0.0, 0.0), 0.3);
-        let lower = plate(ring(d, -0.6), 0.6);
+        let mut upper = plate(ring(0.0, 0.0), 0.3);
+        let mut lower = plate(ring(d, -0.6), 0.6);
+        sized_tolerances(&mut k, &mut upper, &mut lower).unwrap();
+        matched_tolerances(&mut k, &mut upper, &mut lower).unwrap();
         let mut joined = boolean_union_constrained(&mut k, upper, lower).unwrap();
+        update_tolerances_after_boolean(&mut k, &mut joined).unwrap();
         assert!(is_manifold_solid(&joined).unwrap());
         assert!(check_brep(&mut k, &mut joined, CheckLevel::Level2)
             .unwrap()
