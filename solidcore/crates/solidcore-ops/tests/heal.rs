@@ -2759,3 +2759,190 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         Err(solidcore_ops::Error::Argument)
     ));
 }
+
+#[test]
+fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
+    let mut rec = hair_step_box(3e-4, TOLS);
+    for v in &mut rec.vertices {
+        if v.point[0].abs() < 1e-9 && (v.point[1] - 5.0).abs() < 1e-9 {
+            v.tolerance = 1e-5;
+        }
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let v0 = body.volume(1e-12).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("one valid short edge should still be kept");
+    assert!(report.kept, "{report:?}");
+    assert_eq!(report.squeezed_edges, 1, "{report:?}");
+    assert_eq!(report.re_ended_edges, 4, "{report:?}");
+    assert!(!report.refused.is_empty(), "{report:?}");
+    let before = report.before.as_ref().unwrap();
+    let after = report.after.as_ref().unwrap();
+    assert!(after.failures < before.failures, "{report:?}");
+
+    let (before_rec, _) = body.to_record().unwrap();
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    assert!(
+        report.largest_bound > 0.0 && report.largest_bound <= TOLS.edge,
+        "{report:?}"
+    );
+    no_tolerance_grew(&before_rec, &after_rec, report.largest_bound);
+
+    let v1 = healed.body.volume(1e-12).unwrap();
+    assert!((v1 - v0).abs() <= 1.0, "volume drifted: {v0} -> {v1}");
+}
+
+fn u_channel_record(slot_width: f64, tols: Tols) -> Record {
+    let x_l = 5.0;
+    let x_r = x_l + slot_width;
+    let corners = vec![
+        [0.0, 0.0, 0.0],    // 0
+        [10.0, 0.0, 0.0],   // 1
+        [10.0, 10.0, 0.0],  // 2
+        [x_r, 10.0, 0.0],   // 3
+        [x_r, 2.0, 0.0],    // 4
+        [x_l, 2.0, 0.0],    // 5
+        [x_l, 10.0, 0.0],   // 6
+        [0.0, 10.0, 0.0],   // 7
+        [0.0, 0.0, 10.0],   // 8
+        [10.0, 0.0, 10.0],  // 9
+        [10.0, 10.0, 10.0], // 10
+        [x_r, 10.0, 10.0],  // 11
+        [x_r, 2.0, 10.0],   // 12
+        [x_l, 2.0, 10.0],   // 13
+        [x_l, 10.0, 10.0],  // 14
+        [0.0, 10.0, 10.0],  // 15
+    ];
+    let cycles: &[&[usize]] = &[
+        &[7, 6, 5, 4, 3, 2, 1, 0],       // bottom (z = 0)
+        &[8, 9, 10, 11, 12, 13, 14, 15], // top (z = 10)
+        &[0, 1, 9, 8],                   // front (y = 0)
+        &[1, 2, 10, 9],                  // right (x = 10)
+        &[2, 3, 11, 10],                 // back right (y = 10)
+        &[3, 4, 12, 11],                 // right slot wall (x = x_r)
+        &[4, 5, 13, 12],                 // slot floor (y = 2)
+        &[5, 6, 14, 13],                 // left slot wall (x = x_l)
+        &[6, 7, 15, 14],                 // back left (y = 10)
+        &[7, 0, 8, 15],                  // left (x = 0)
+    ];
+    polyhedron(&corners, cycles, tols)
+}
+
+#[test]
+fn repair_bad_gaps_snaps_off_vertex_curves_when_vertex_ball_reaches_other_topology() {
+    let mut rec = u_channel_record(
+        0.004,
+        Tols {
+            body: 1.0e-5,
+            edge: 1.0e-5,
+            vertex: 1.0e-5,
+        },
+    );
+    // Corner (5.0, 10.0, 10.0) sits 0.004 mm from the non-incident right slot wall (x = 5.004).
+    let target_pt = [5.0, 10.0, 10.0];
+    let v_idx = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == target_pt)
+        .expect("corner vertex") as u32;
+    let mut pulled = 0;
+    for e in &mut rec.edges {
+        if let Curve::Line { start, end } = &mut e.curve {
+            if e.vertices[0] == v_idx && start[2] == 10.0 && end[2] == 0.0 {
+                start[2] -= 0.02;
+                pulled += 1;
+            } else if e.vertices[1] == v_idx && end[2] == 10.0 && start[2] == 0.0 {
+                end[2] -= 0.02;
+                pulled += 1;
+            } else if e.vertices[0] == v_idx && start[1] == 10.0 && end[1] == 2.0 {
+                start[1] -= 0.02;
+                pulled += 1;
+            } else if e.vertices[1] == v_idx && end[1] == 10.0 && start[1] == 2.0 {
+                end[1] -= 0.02;
+                pulled += 1;
+            }
+        }
+    }
+    assert_eq!(pulled, 2);
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(!before.is_valid(), "expected failures before heal");
+
+    let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    let healed = res.unwrap_or_else(|| panic!("expected snapped-edge repair, rep={rep:?}"));
+    assert!(rep.kept, "{rep:?}");
+    assert!(rep.snapped_edges >= 2, "{rep:?}");
+    assert!(rep.refused.is_empty(), "{rep:?}");
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected 0 failures after repair:\n{}",
+        after.text
+    );
+}
+
+#[test]
+fn repair_bad_gaps_rebuilds_stale_uv_trim_on_failing_loop() {
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1.0e-5,
+            edge: 1.0e-5,
+            vertex: 1.0e-5,
+        },
+    );
+    // Corrupt one UV trim endpoint on face 0 while leaving all 3D curves and vertices exact.
+    if let Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
+        if let Curve2::Spline { points, .. } = &mut edges[0].pcurve {
+            points[0][0] += 0.5;
+        } else {
+            panic!("expected spline pcurve");
+        }
+    } else {
+        panic!("expected edge loop");
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(!before.is_valid(), "expected loop trim failure before heal");
+
+    let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    let healed = res.unwrap_or_else(|| panic!("expected stale UV trim rebuild, rep={rep:?}"));
+    assert!(rep.kept, "{rep:?}");
+    assert!(rep.rebuilt_trims >= 1, "{rep:?}");
+    assert!(rep.refused.is_empty(), "{rep:?}");
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected 0 failures after trim rebuild:\n{}",
+        after.text
+    );
+}
+
+#[test]
+fn repair_bad_gaps_reports_refusal_for_unrepairable_endpoint_and_trim_gaps() {
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1.0e-5,
+            edge: 1.0e-5,
+            vertex: 1.0e-5,
+        },
+    );
+    // Pull an edge endpoint 0.35 mm off its vertex (exceeds max_gap = 0.1 mm).
+    if let Curve::Line { start, .. } = &mut rec.edges[0].curve {
+        start[0] += 0.35;
+    } else {
+        panic!("expected line edge");
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.1).unwrap();
+    assert!(res.is_none() && !rep.kept, "{rep:?}");
+    assert!(
+        !rep.refused.is_empty(),
+        "expected non-empty refused reasons for unrepairable #61/#0 gap: {rep:?}"
+    );
+}
