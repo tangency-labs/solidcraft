@@ -700,11 +700,14 @@ or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its 
 
 ## Canvas to Sketch: selected regions and shared tolerance
 
-Open **Trace Region** from a canvas context menu. Click a shape, then Ctrl-click
-additional shapes. A plain click starts a new selection, as before.
+Open **Trace Region** from a canvas context menu. Click a shape to select its region.
+A plain click replaces the selection. Ctrl-click (Cmd-click on macOS) adds an
+unselected region or removes a selected one without making a duplicate row.
+Shift-click follows the shared selection setting: when Shift is set to add only,
+it adds an unselected region and leaves a selected region in the list.
 
-The tolerance slider adjusts all selected regions together. Additional Ctrl-clicked
-regions inherit the current tolerance. Selecting a numbered row highlights that
+The tolerance slider adjusts all selected regions together. Newly added
+regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
 **Remove** removes that region from the pending trace. **Trace** creates one sketch
 from the union of the selected regions. Cancel closes the card without tracing.

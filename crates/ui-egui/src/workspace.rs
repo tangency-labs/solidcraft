@@ -224,6 +224,7 @@ pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
     use serde_json::json;
     let mut items = Vec::new();
     if let Ok(view) = crate::panel_runtime::layout_preferences_view(app) {
+        let current = json!(view.entries.iter().find(|entry| entry.selected).map(|entry| &entry.name));
         let layouts: Vec<Item> = view
             .entries
             .iter()
@@ -233,8 +234,8 @@ pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
                     .then(|| view.workspaces.iter().find(|workspace| workspace.id == entry.layout.workspace))
                     .flatten()
                     .map_or(entry.name.as_str(), |workspace| app.tr_by_id(&workspace.title_key));
-                let item = cmd(app, "layout.apply", label).with(json!({ "name": entry.name }));
-                if entry.selected { item.key("current") } else { item.key("") }
+                let item = cmd(app, "layout.apply", label).with(json!({ "name": entry.name })).key("");
+                crate::context_menu::checked_choice(app, item, &current)
             })
             .collect();
         let mut group =

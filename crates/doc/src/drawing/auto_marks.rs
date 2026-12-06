@@ -5,7 +5,7 @@ use std::f64::consts::TAU;
 
 use crate::kernel::PlanarPiece;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Seg2, Vec2};
+use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
 
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
 use super::view::MAX_MARK_EXCLUSIONS;
@@ -104,6 +104,11 @@ pub struct CircularEdge {
     pub depth: f64,
     pub spans: Vec<(f64, f64)>,
     pub exact: bool,
+    /// The round hole (by its index in the kernel's bores of this body) whose wall this edge
+    /// runs round, when it is one. A hole a keyway or notch interrupts has only partial arcs
+    /// on its rims; the hole, not the arcs, then says they belong to one feature. A slot's end
+    /// is not a round hole and has none.
+    pub bore: Option<usize>,
 }
 
 /// Read one placed body's circular edges from the exact planar-edge facility, independently of
@@ -131,6 +136,16 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
     let count = named.mesh.edges.len();
     if count > MAX_SCANNED_EDGES {
         return Err(DocError::Invalid(format!("a body has more than {MAX_SCANNED_EDGES} edges to scan for centre marks")));
+    }
+    // The record's edge indices are the mesh's: a rim edge a bore names is one of `named`'s.
+    // A body the kernel cannot read the bores of is marked by its complete rims alone.
+    let mut bore_of = std::collections::BTreeMap::new();
+    for (bore, found) in solidcraft_feature_holes::hole_stacks_route::hole_bores(body.body.record()).unwrap_or_default().into_iter().enumerate() {
+        if found.slot.is_none() {
+            for rim in found.rims {
+                bore_of.insert(rim, bore);
+            }
+        }
     }
     let indices: Vec<usize> = (0..count).collect();
     let projected = body.body.planar_edges(basis, &indices);
@@ -174,7 +189,7 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
         let edge = ModelEdge { body: body.definition_name().to_string(), origin_feature: body.feature, name: name.to_string(), path: path.to_vec() };
         check_edge(&edge)?;
         let faces = named.mesh.edge_faces.get(index).cloned().unwrap_or_default();
-        out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index) });
+        out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index), bore: bore_of.get(&index).copied() });
     }
     Ok(out)
 }
@@ -312,7 +327,12 @@ pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
         if spans.len() > MAX_RIM_ARCS {
             return Err(DocError::Invalid(format!("a rim has more than {MAX_RIM_ARCS} arcs")));
         }
-        if !full_rim(&spans, RIM_GAP_RADIANS) {
+        // A hole a keyway interrupts never closes its rim: its arcs are the whole rim there. Its
+        // arcs name one bore; an arc of a wall piece the bore pass left out names none, but lies on
+        // the same circle of the same face, so it is that hole's rim too.
+        let mut bores = members.iter().filter_map(|edge| edge.bore);
+        let one_bore = bores.next().is_some_and(|bore| bores.all(|other| other == bore));
+        if !one_bore && !full_rim(&spans, RIM_GAP_RADIANS) {
             continue;
         }
         let mut sources: Vec<_> = members.iter().map(|edge| edge.edge.clone()).collect();
@@ -362,4 +382,203 @@ pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
             .then_with(|| a.radius.total_cmp(&b.radius))
     });
     Ok(marks)
+}
+
+/// A circle through the centres of holes laid evenly round it: a bolt circle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoltCircle {
+    pub center: Vec2,
+    pub diameter: f64,
+    /// The marks it passes through, by their index in the marks given, ascending. The circle is
+    /// drawn while any one of them is: excluding some of its marks keeps it.
+    pub holes: Vec<usize>,
+    /// Those marks' sources.
+    pub sources: Vec<ModelEdge>,
+}
+
+/// One placed body's marks that make no bolt circle, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoBoltCircle {
+    /// The body's name and its occurrence path; `None` for marks that name no source.
+    pub body: Option<(String, Vec<u64>)>,
+    /// How many hole centres the body has in the view, holes on one centre counted once.
+    pub holes: usize,
+    pub why: &'static str,
+}
+
+/// The bolt circles of one view's marks, and the bodies whose marks make none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoltCircles {
+    pub circles: Vec<BoltCircle>,
+    pub absent: Vec<NoBoltCircle>,
+}
+
+/// Why a body's holes make no bolt circle.
+pub const FEWER_THAN_THREE: &str = "fewer than three hole centres";
+pub const ON_NO_CIRCLE: &str = "neither the holes of one size nor all of its holes lie on one circle";
+pub const UNEVEN: &str = "the holes on its circle are not evenly spaced round it";
+pub const TOO_MANY: &str = "more than 64 holes on one circle";
+
+/// A view's hole centres beyond the world's limits are not holes the spacing can read.
+const BOLT_LIMIT: f64 = 1.0e9;
+
+/// One hole centre of one body in the view: the marks of holes that line up along the view's
+/// direction (a stack of plates, the two walls of a box section) fold onto one centre.
+struct Centre {
+    at: Vec2,
+    world: [f64; 3],
+    radius: f64,
+    marks: Vec<usize>,
+}
+
+/// The bolt circles of `marks`, all the marks of one view in `basis` before any is excluded, so
+/// that excluding a mark keeps its circle ([`BoltCircle::holes`]).
+///
+/// Each placed body is read on its own. Its marks on one centre in the view fold to one hole
+/// centre. A circle is proposed by the hole centres of each size (by the mark's radius) when there
+/// are three or more of them, and by all of the body's hole centres together; the kernel's
+/// `hole_spacing` decides what lies on a circle, to the zone tolerance for the body's size. A
+/// proposed circle then takes every one of the body's hole centres that lies on it, whatever its
+/// size, so a counterbored hole or a ring of alternating sizes keeps its circle, and is drawn when
+/// they are three to 64 and evenly round it. A row, a scatter, an uneven ring and a body with two
+/// rings of one size in other places draw none. Two bodies with the same circle in the view (two
+/// plates bolted together) draw it once. Everything that could make the spacing refuse (too few or
+/// too many items, a value out of range, two items on one centre) is decided here first, so a
+/// refusal from it is a real error and is returned.
+///
+/// # Errors
+/// The spacing's refusal of input this function has already checked.
+pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircles> {
+    use solidcraft_feature_holes::ops::hole_spacing::{MAX_ITEMS, Pattern, spacing, tolerance};
+    type Owner = Option<(String, u64, Vec<u64>)>;
+    let axis: [f64; 3] = basis.normal().into();
+    let mut owners = std::collections::BTreeMap::<Owner, Vec<(usize, [f64; 3])>>::new();
+    for (index, mark) in marks.iter().enumerate() {
+        let world: [f64; 3] = basis.to_world(mark.center).into();
+        if !mark.center.is_finite() || !mark.radius.is_finite() || mark.radius <= 0.0 || world.iter().any(|x| !x.is_finite() || x.abs() > BOLT_LIMIT)
+        {
+            continue;
+        }
+        let owner = mark.sources.first().map(|edge| (edge.body.clone(), edge.origin_feature, edge.path.clone()));
+        owners.entry(owner).or_default().push((index, world));
+    }
+    let run = |items: &[&Centre]| -> Result<Spaced> {
+        let items: Vec<([f64; 3], [f64; 3])> = items.iter().map(|c| (c.world, axis)).collect();
+        let found = spacing(&items).map_err(|e| DocError::Invalid(format!("bolt circle: {e}")))?;
+        let circle = found.circle.filter(|_| found.pattern == Pattern::Circle);
+        Ok(Spaced { circle: circle.map(|c| (c.centre, c.diameter)), even: found.even })
+    };
+    let mut out = BoltCircles::default();
+    for (owner, members) in owners {
+        let body = owner.as_ref().map(|(name, _, path)| (name.clone(), path.clone()));
+        let mut extent = 0.0f64;
+        for (i, (a, _)) in members.iter().enumerate() {
+            for (b, _) in members.iter().skip(i + 1) {
+                if let (Some(a), Some(b)) = (marks.get(*a), marks.get(*b)) {
+                    extent = extent.max(a.center.dist(b.center));
+                }
+            }
+        }
+        // The spacing's tolerance for any of these centres is at most this (it never falls as the
+        // size grows, and no set of them is wider than twice the widest pair here, whatever the
+        // rounding between the view's and the world's coordinates), so centres left apart are
+        // never one place to it.
+        let tol = tolerance(2.0 * extent);
+        let mut centres: Vec<Centre> = Vec::new();
+        for (index, world) in members {
+            let Some(mark) = marks.get(index) else { continue };
+            match centres.iter_mut().find(|c| c.at.dist(mark.center) <= tol) {
+                Some(c) => {
+                    c.radius = c.radius.min(mark.radius);
+                    c.marks.push(index);
+                }
+                None => centres.push(Centre { at: mark.center, world, radius: mark.radius, marks: vec![index] }),
+            }
+        }
+        if centres.len() < 3 {
+            out.absent.push(NoBoltCircle { body, holes: centres.len(), why: FEWER_THAN_THREE });
+            continue;
+        }
+        // The proposers: each size's hole centres, then all of them.
+        let mut sized: Vec<&Centre> = centres.iter().collect();
+        sized.sort_by(|a, b| a.radius.total_cmp(&b.radius));
+        let mut proposers: Vec<Vec<&Centre>> = Vec::new();
+        for c in sized {
+            match proposers.last_mut() {
+                Some(class) if class.first().is_some_and(|first| close_length(first.radius, c.radius)) => class.push(c),
+                _ => proposers.push(vec![c]),
+            }
+        }
+        if proposers.len() > 1 {
+            proposers.push(centres.iter().collect());
+        }
+        let mut why = if proposers.iter().any(|class| class.len() > MAX_ITEMS) { TOO_MANY } else { ON_NO_CIRCLE };
+        let mut proposed: Vec<(Vec2, f64)> = Vec::new();
+        for class in proposers.iter().filter(|class| (3..=MAX_ITEMS).contains(&class.len())) {
+            if let Some((centre, diameter)) = run(class)?.circle {
+                let centre = basis.to_local(Vec3::new(centre[0], centre[1], centre[2]));
+                let radius = diameter / 2.0;
+                if centre.is_finite()
+                    && radius.is_finite()
+                    && radius > 0.0
+                    && !proposed.iter().any(|(at, r)| at.dist(centre) <= tol && (r - radius).abs() <= tol)
+                {
+                    proposed.push((centre, radius));
+                }
+            }
+        }
+        let mut drawn = false;
+        for (centre, radius) in proposed {
+            let on: Vec<&Centre> = centres.iter().filter(|c| (c.at.dist(centre) - radius).abs() <= tol).collect();
+            if on.len() < 3 {
+                continue;
+            }
+            if on.len() > MAX_ITEMS {
+                why = TOO_MANY;
+                continue;
+            }
+            let spaced = run(&on)?;
+            let Some((at, diameter)) = spaced.circle.filter(|_| spaced.even) else {
+                why = UNEVEN;
+                continue;
+            };
+            let center = basis.to_local(Vec3::new(at[0], at[1], at[2]));
+            if !center.is_finite() || !diameter.is_finite() || diameter <= 0.0 {
+                continue;
+            }
+            let mut holes: Vec<usize> = on.iter().flat_map(|c| c.marks.iter().copied()).collect();
+            holes.sort_unstable();
+            let mut sources: Vec<_> = holes.iter().filter_map(|i| marks.get(*i)).flat_map(|m| m.sources.iter().cloned()).collect();
+            sources.sort_by(source_order);
+            sources.dedup();
+            drawn = true;
+            // Bodies with this circle in the view (two plates bolted together) share it.
+            let same = |c: &BoltCircle| {
+                let tol = tolerance(c.diameter.max(diameter));
+                c.center.dist(center) <= tol && (c.diameter - diameter).abs() <= tol
+            };
+            match out.circles.iter_mut().find(|c| same(c)) {
+                Some(c) => {
+                    c.holes.extend(holes);
+                    c.holes.sort_unstable();
+                    c.holes.dedup();
+                    c.sources.extend(sources);
+                    c.sources.sort_by(source_order);
+                    c.sources.dedup();
+                }
+                None => out.circles.push(BoltCircle { center, diameter, holes, sources }),
+            }
+        }
+        if !drawn {
+            out.absent.push(NoBoltCircle { body, holes: centres.len(), why });
+        }
+    }
+    Ok(out)
+}
+
+/// What one spacing call says of a bolt circle: its centre and diameter where the centres lie on
+/// one circle, and whether they are evenly spaced.
+struct Spaced {
+    circle: Option<([f64; 3], f64)>,
+    even: bool,
 }

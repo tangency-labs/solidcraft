@@ -245,12 +245,14 @@ pub struct Region {
     /// The body that has the material.
     pub material_of: String,
     /// Its volume (mm³), measured exactly on the pieces of the cut on its side (a − b or b − a)
-    /// that lie there; `null` when it isn't measured, never an estimate.
+    /// that lie there, or estimated by sampling (`measured_by: "sampled"`) if that cut failed,
+    /// ran past its work budget, or timed out; `null` when it isn't measured.
     pub volume_mm3: Option<f64>,
-    /// `boolean` when the volume, centre and box were measured on the cut, else `not measured`.
+    /// `boolean` when measured on the cut, `sampled` when estimated from mesh line sampling after
+    /// a cut failure/limit, else `not measured`.
     pub measured_by: MeasuredBy,
-    /// Why it isn't measured (the cut couldn't be made, was stopped after 30 s or at its work
-    /// budget, or wasn't asked for; a body encloses no volume; no piece fell here); `null` when it is.
+    /// Why it isn't measured (the cut was cancelled or wasn't asked for; a body encloses no volume;
+    /// no piece fell here; or sampling found no volume after a cut failure); `null` when it is.
     pub not_measured: Option<String>,
     /// Its surface on both bodies (mm²).
     pub area_mm2: f64,
@@ -260,7 +262,7 @@ pub struct Region {
     pub max_deviation_mm: f64,
     /// Where that is.
     pub at: [f64; 3],
-    /// Its centre of volume, measured with the volume; `null` when it isn't measured.
+    /// Its centre of volume, measured or sampled with the volume; `null` when it isn't measured.
     pub center: Option<[f64; 3]>,
     /// The measured pieces' box, or the box the region was found in when it isn't measured.
     pub bbox: Bounds,
@@ -278,6 +280,10 @@ pub enum MeasuredBy {
     /// Exactly, on the pieces of the cut that lie there.
     #[serde(rename = "boolean")]
     Boolean,
+    /// Estimated from line sampling through the region's box (when the exact cut failed, ran past
+    /// its work budget, or timed out).
+    #[serde(rename = "sampled")]
+    Sampled,
     /// Not at all: see `not_measured`.
     #[serde(rename = "not measured")]
     NotMeasured,

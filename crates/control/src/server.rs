@@ -136,9 +136,7 @@ impl Hub {
         patient: bool,
     ) -> std::io::Result<Stop> {
         let addr = listener.local_addr()?;
-        if !addr.ip().is_loopback() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the control channel listens on loopback only, not {addr}")));
-        }
+        require_loopback(addr)?;
         let (hub, open, max_line) = (Arc::clone(self), Arc::clone(&self.open), self.max_line);
         let token = Arc::new(token);
         let shared = Arc::new(Accepted::default());
@@ -158,6 +156,16 @@ impl Hub {
             })
             .map(drop)?;
         Ok(stop)
+    }
+}
+
+/// The control channel listens on loopback only: refuse any address that is not loopback, so the
+/// channel never goes on the network.
+fn require_loopback(addr: std::net::SocketAddr) -> std::io::Result<()> {
+    if addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the control channel listens on loopback only, not {addr}")))
     }
 }
 
@@ -1266,17 +1274,18 @@ mod tests {
         Arc::new(Hub::new(Plain, || {}, MAX_LINE).with_waits(waits).with_watch(watch))
     }
 
-    /// The channel never goes on the network: a listener on any address but loopback is refused,
-    /// and nothing is served on it.
+    /// The channel never goes on the network: an address that is not loopback is refused, and
+    /// loopback is accepted. The test checks the rule by address and opens no socket. A real
+    /// non-loopback listener triggers a firewall permission prompt for the test binary on every
+    /// build.
     #[test]
     fn a_listener_off_loopback_is_refused() {
-        let (tx, _rx) = channel::<ControlRequest>();
-        let open = TcpListener::bind("0.0.0.0:0").unwrap();
-        let e = hub(Waits::default(), &DOCUMENT_WATCH).listen(open, "0123456789abcdef0123456789abcdef".into(), tx.clone(), false).unwrap_err();
+        let e = require_loopback("0.0.0.0:0".parse().unwrap()).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
         assert!(e.to_string().contains("loopback only"), "{e}");
-        let local = TcpListener::bind("127.0.0.1:0").unwrap();
-        assert!(hub(Waits::default(), &DOCUMENT_WATCH).listen(local, "0123456789abcdef0123456789abcdef".into(), tx, false).is_ok());
+        assert!(require_loopback("192.168.1.5:8765".parse().unwrap()).is_err());
+        assert!(require_loopback("127.0.0.1:0".parse().unwrap()).is_ok());
+        assert!(require_loopback("[::1]:0".parse().unwrap()).is_ok());
     }
 
     /// #10967: a connection past the limit reads why it was refused, and then the end of the

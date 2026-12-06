@@ -3863,7 +3863,7 @@ fn opacity_of(app: &SolveApp, t: &Target) -> Item {
 }
 
 fn current(item: &Item) -> Vec<String> {
-    item.children.iter().filter(|i| i.shortcut == "current").map(|i| i.label.clone()).collect()
+    item.children.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect()
 }
 
 #[test]
