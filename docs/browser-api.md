@@ -51,7 +51,7 @@ designs itself and moves them with three [control methods](control-protocol.md):
 
 ```js
 const app = frame.contentWindow.solidcraft;
-const kept = await app.request("document.export"); // {name, revision, dirty, format: "json", text}
+const kept = await app.request("document.export"); // {document_id, name, revision, dirty, format: "json", text}
 // ...the page stores kept.text, and says so:
 await app.request("document.saved", {revision: kept.revision});
 // ...and later puts it back, timeline and parameters as saved:

@@ -372,9 +372,9 @@ def run_v3(d):
     d.click(d.at(handle="dialog:Direction 2"), settle=0.15)
     d.click(d.at(world=[-40, 0, 30]), settle=0.2)
     select_all_and_type(d, d.at(handle="dialog:Quantity"), "2", enter=False)
-    select_all_and_type(d, d.at(handle="dialog:Spacing"), "width - 2*inset", enter=False)
+    select_all_and_type(d, d.at(handle="dialog:ui.pattern_pitch"), "width - 2*inset", enter=False)
     select_all_and_type(d, d.at(handle="dialog:Quantity 2"), "2", enter=False)
-    select_all_and_type(d, d.at(handle="dialog:Spacing 2"), "-(depth - 2*inset)", enter=False)
+    select_all_and_type(d, d.at(handle="dialog:ui.pattern_pitch_2"), "-(depth - 2*inset)", enter=False)
     d.wait(0.4)
     d.click(d.at(handle="dialog:OK"), settle=0.4)
     # The original small orbit reveals the corners behind the walls.
@@ -460,7 +460,7 @@ def pattern(d, feature, rows):
         d.click(d.at(handle=f"dialog:Direction{suffix}"), settle=0.15)
         d.click(d.at(world=edge), settle=0.2)
         select_all_and_type(d, d.at(handle=f"dialog:Quantity{suffix}"), str(quantity), enter=False)
-        select_all_and_type(d, d.at(handle=f"dialog:Spacing{suffix}"), spacing, enter=False)
+        select_all_and_type(d, d.at(handle=f"dialog:ui.pattern_pitch{suffix.replace(' ', '_')}"), spacing, enter=False)
     d.wait(0.5)
     d.click(d.at(handle="dialog:OK"), settle=0.4)
 

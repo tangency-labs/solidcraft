@@ -1,6 +1,9 @@
 //! The dimension value window (Preferences › Sketch › Dimension values: In a window, #7246).
 //! Placing a dimension with the Dimension tool, or double-clicking one, opens a small window at
-//! its text, kept inside the view, instead of the box on the dimension:
+//! its text, kept inside the view, instead of the box on the dimension. So does double-clicking
+//! a dimension whose value names a user parameter, even with the preference on In the view
+//! (#26735): there the box would replace the parameter with the typed number and cut the link,
+//! while the window's rows change the parameter everywhere. The window holds:
 //! - the value field, which takes what the box takes (numbers, units, expressions, parameter
 //!   names, `w = 20`; a click on another dimension inserts its name);
 //! - arrows that step a plain number by the step preferences: a length by `dimension_step_mm`,
@@ -35,6 +38,17 @@ const AREA: &str = "sc_dim_window";
 /// The window is on (Preferences › Sketch).
 pub(super) fn on(app: &SolveApp) -> bool {
     app.preferences.dimension_input == DimensionInput::Window
+}
+
+/// Whether the open edit `e` edits in the window rather than the box: the preference says so
+/// (#7246), or the value names a user parameter (#26735). In the box a typed number replaces
+/// `corner_r` and cuts the dimension's link to the parameter and to every other dimension using
+/// it, with nothing said; the window's rows change the parameter everywhere, in one undo step,
+/// and its value field still takes anything the box takes, so breaking a link on purpose stays
+/// possible. A new dimension's value names no parameter yet (`draft`), and a drawing's text is
+/// no expression (`sheet`); both keep the preference's choice.
+pub(super) fn shows_window(app: &SolveApp, e: &Edit) -> bool {
+    on(app) || (e.draft.is_none() && e.sheet.is_none() && !parameter_rows(&app.session.doc, &e.param, &e.expr).is_empty())
 }
 
 /// What a step adds to a length (millimetres) and to an angle (degrees). A saved value outside
@@ -218,12 +232,12 @@ fn existing(
 /// Draw what the open window's value moves in the sketch, in the preview colour, over the sketch
 /// as it is. A value OK would refuse shows nothing.
 pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if !on(app) {
-        return;
-    }
     let Some((param, (expr, changes), draft)) = EDIT.with(|edit| {
         let edit = edit.borrow();
         let e = edit.as_ref()?;
+        if !shows_window(app, e) {
+            return None;
+        }
         let draft = e.draft.as_ref().map(|d| (d.sketch, d.preview.clone(), d.error.is_some()));
         let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
         Some((e.param.clone(), (e.expr.clone(), changes), draft))
@@ -354,6 +368,15 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     answer = Some(false);
                     escaped = true;
                 }
+                // The whole value is selected before the field reads its state, every frame until the
+                // person takes it over, so the first key replaces it (#25905, as in the in-viewport
+                // box, #11204): only on the first frame was not enough, since a frame without the
+                // keyboard collapses the field's selection to its caret.
+                if !e.owned {
+                    select_all(ctx, id, e);
+                    e.owned = ui.memory(|m| m.has_focus(id))
+                        && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
+                }
                 // The value, with its arrows at its right (the kit's own up and down arrows).
                 let (row, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
                 let (r, up, down) = ui
@@ -372,6 +395,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         if r.changed() || completed {
                             e.create_variable = None;
                         }
+                        // What is typed or completed is the person's own caret from here on.
+                        e.owned |= r.changed() || completed;
                         let can_step = step(&e.expr, 1.0).is_some();
                         let tip = |id: &str| {
                             if can_step {
@@ -387,6 +412,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         (r, up.clicked(), down.clicked())
                     })
                     .inner;
+                // A press into the field puts the caret where it landed, so typing goes there.
+                e.owned |= r.hovered() && ui.input(|i| i.pointer.any_pressed());
                 if up {
                     by += 1.0;
                 }
@@ -415,9 +442,6 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 }
                 if let Some(error) = &row_error {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_parameter_error", true));
-                }
-                if e.fresh == FRESH {
-                    select_all(ctx, id, e);
                 }
                 // A click on a row's field gives it the keyboard; the value field does not take it back.
                 let on_row =
