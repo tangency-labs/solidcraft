@@ -1,11 +1,11 @@
-use super::intent::{Effect, ModuleId, NodeId};
+use super::intent::{Effect, InstanceEpoch, ModuleId, NodeId};
 use std::collections::{HashMap, HashSet};
 
 /// Owned by one desktop host. Replacing a module instance also replaces its editing session.
 #[derive(Default)]
 pub struct PresentationState {
     pub(super) modules: HashMap<ModuleId, ModuleState>,
-    pub(super) focus_request: Option<NodeId>,
+    pub(super) focus_request: Option<(InstanceEpoch, NodeId)>,
 }
 
 #[derive(Default)]
@@ -19,8 +19,13 @@ pub(super) struct ModuleState {
     pub pages: HashMap<NodeId, NodeId>,
     pub visible_rows: HashMap<NodeId, std::ops::Range<u32>>,
     pub scroll: HashMap<NodeId, f32>,
-    pub drags: HashMap<NodeId, super::intent::ValueData>,
+    pub drags: HashMap<NodeId, Drag>,
     pub attention: HashMap<NodeId, f64>,
+}
+
+pub(super) struct Drag {
+    pub value: super::intent::ValueData,
+    pub sent_live: bool,
 }
 
 #[derive(Default)]
@@ -40,18 +45,22 @@ impl PresentationState {
         self.modules.get(module)?.visible_rows.get(collection).cloned()
     }
 
-    pub(super) fn module(&mut self, id: &ModuleId, epoch: u64) -> (&mut ModuleState, &mut Option<NodeId>) {
+    pub(super) fn module(&mut self, id: &ModuleId, epoch: u64) -> (&mut ModuleState, &mut Option<(InstanceEpoch, NodeId)>) {
         let state = self.modules.entry(id.clone()).or_default();
         if state.epoch != epoch {
+            if self.focus_request.as_ref().is_some_and(|(instance, _)| instance.module == id.as_str() && instance.instance != epoch) {
+                self.focus_request = None;
+            }
             *state = ModuleState { epoch, ..Default::default() };
         }
         (state, &mut self.focus_request)
     }
 
-    pub fn apply_effects(&mut self, ctx: &egui::Context, effects: &[(ModuleId, Effect)]) {
-        for (_, effect) in effects {
+    /// Tag each effect with the instance that produced it, even if a newer snapshot is already visible.
+    pub fn apply_effects(&mut self, ctx: &egui::Context, effects: &[(InstanceEpoch, Effect)]) {
+        for (instance, effect) in effects {
             if let Effect::FocusRequest { node, .. } = effect {
-                self.focus_request = Some(node.clone());
+                self.focus_request = Some((instance.clone(), node.clone()));
                 ctx.request_repaint();
             }
         }
