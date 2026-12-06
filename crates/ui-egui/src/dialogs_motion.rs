@@ -233,6 +233,171 @@ struct StudyCopy {
     generation: u64,
     session: Arc<Session>,
     study: Value,
+    /// The steps played on this copy from the shown one on, filled ahead of the dialog by a
+    /// `study poses` thread while any clone of the copy is kept ([`fill_step_poses`]).
+    poses: Arc<StepPoses>,
+}
+
+/// A step as played on a [`StudyCopy`]: the occurrences it places otherwise than the design the
+/// copy was made of, and the poses shown in place of that design's own (`None`: its own).
+type StepPose = (Vec<(u64, Mat)>, Option<Vec<PlacedPose>>);
+
+/// How many steps, from the shown one on, a study copy's list holds ([`StepPoses`]).
+const STEPS_AHEAD: u32 = 256;
+
+/// The steps of one study copy played so far, by step: at most `ahead` of them, from the shown
+/// step on and round past the last step to the first, so a long study on a large assembly holds
+/// a window of its steps rather than all of them. While the study plays, its thread plays the
+/// window's steps ([`fill_step_poses`]) and waits while they are all listed; it ends when play
+/// stops.
+struct StepPoses {
+    listed: std::sync::Mutex<ListedSteps>,
+    /// Told when the shown step moves or play stops, to wake the thread.
+    shown_moved: std::sync::Condvar,
+    /// The study's steps, `0..steps`.
+    steps: u32,
+    ahead: u32,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct ListedSteps {
+    shown: u32,
+    /// The study plays: the thread may play steps ahead.
+    playing: bool,
+    /// A thread plays the window's steps (or has stopped at a step it failed to play).
+    filling: bool,
+    poses: BTreeMap<u32, Arc<StepPose>>,
+}
+
+/// What a study copy's thread does next ([`StepPoses::next`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, PartialEq)]
+enum Next {
+    Play(u32),
+    /// The window is full: look again.
+    Wait,
+    /// Play stopped: end the thread.
+    Stop,
+}
+
+impl StepPoses {
+    fn new(total: u32, ahead: u32, shown: u32) -> Self {
+        let listed = ListedSteps { shown, playing: false, filling: false, poses: BTreeMap::new() };
+        Self { listed: std::sync::Mutex::new(listed), shown_moved: std::sync::Condvar::new(), steps: total.saturating_add(1), ahead }
+    }
+
+    fn listed(&self) -> std::sync::MutexGuard<'_, ListedSteps> {
+        self.listed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `step` is in the window that starts at `shown`.
+    fn in_window(&self, shown: u32, step: u32) -> bool {
+        let n = u64::from(self.steps);
+        (u64::from(step) + n - u64::from(shown)) % n < u64::from(self.ahead)
+    }
+
+    #[cfg(test)]
+    fn get(&self, step: u32) -> Option<Arc<StepPose>> {
+        self.listed().poses.get(&step).cloned()
+    }
+
+    /// The listed pose of `step`, made the shown step: the window moves to it and lets the
+    /// steps outside it go.
+    fn show(&self, step: u32) -> Option<Arc<StepPose>> {
+        let mut listed = self.listed();
+        if listed.shown != step {
+            listed.shown = step;
+            listed.poses.retain(|s, _| self.in_window(step, *s));
+            self.shown_moved.notify_all();
+        }
+        listed.poses.get(&step).cloned()
+    }
+
+    /// List `pose` of `step` if the step is in the window.
+    fn put(&self, step: u32, pose: StepPose) -> Arc<StepPose> {
+        let pose = Arc::new(pose);
+        let mut listed = self.listed();
+        if self.in_window(listed.shown, step) {
+            listed.poses.insert(step, pose.clone());
+        }
+        pose
+    }
+
+    /// Whether the study plays; `true` when a thread must start to play its steps ahead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_playing(&self, playing: bool) -> bool {
+        let mut listed = self.listed();
+        if listed.playing != playing {
+            listed.playing = playing;
+            self.shown_moved.notify_all();
+        }
+        let start = playing && !listed.filling;
+        listed.filling |= start;
+        start
+    }
+
+    /// What the thread does next: play the first step of the window not listed yet, or, when
+    /// they all are, wait up to `wait` for the shown step to move; stop when play has stopped.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn next(&self, wait: std::time::Duration) -> Next {
+        let missing = |l: &ListedSteps| {
+            (0..self.ahead.min(self.steps))
+                .map(|i| ((u64::from(l.shown) + u64::from(i)) % u64::from(self.steps)) as u32)
+                .find(|s| !l.poses.contains_key(s))
+        };
+        let mut listed = self.listed();
+        if listed.playing
+            && let Some(step) = missing(&listed)
+        {
+            return Next::Play(step);
+        }
+        if listed.playing {
+            listed = self.shown_moved.wait_timeout(listed, wait).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        if !listed.playing {
+            listed.filling = false;
+            return Next::Stop;
+        }
+        missing(&listed).map_or(Next::Wait, Next::Play)
+    }
+}
+
+/// Play `step` of `study` on the copy `session`, made of `design`.
+fn play_step(design: &Document, session: &Session, study: &Value, step: u32) -> Result<StepPose, String> {
+    let mut sc = session.scratch();
+    sc.execute("motion.play", &json!({"study": study, "step": step})).map_err(|e| e.to_string())?;
+    let was: std::collections::HashMap<u64, Mat> = design.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    let placed = sc.doc.occurrences.iter().filter(|o| was.get(&o.id) != Some(&o.transform)).map(|o| (o.id, o.transform)).collect();
+    let shown = &sc.doc.assembly.poses;
+    Ok((placed, (shown != &design.assembly.poses).then(|| shown.clone())))
+}
+
+/// While the study plays, play the steps of the copy's study in its list's window on a thread, so
+/// that a playing study finds its steps made. The thread ends when play stops (it starts again
+/// when play does), when the copy goes (a new generation of the study's parameters, another
+/// design or other pending moves) and when a step fails to play: the dialog then plays each step
+/// itself and shows why it fails.
+#[cfg(not(target_arch = "wasm32"))]
+fn fill_step_poses(copy: &StudyCopy, playing: bool) {
+    if !copy.poses.set_playing(playing) {
+        return;
+    }
+    let poses = Arc::downgrade(&copy.poses);
+    let (design, session, study) = (copy.design.clone(), copy.session.clone(), copy.study.clone());
+    let _ = std::thread::Builder::new().name("study poses".into()).spawn(move || {
+        loop {
+            let Some(made) = poses.upgrade() else { return };
+            let step = match made.next(std::time::Duration::from_millis(100)) {
+                Next::Play(step) => step,
+                Next::Wait => continue,
+                Next::Stop => return,
+            };
+            drop(made);
+            let Ok(pose) = play_step(&design, &session, &study, step) else { return };
+            let Some(made) = poses.upgrade() else { return };
+            made.put(step, pose);
+        }
+    });
 }
 
 impl std::fmt::Debug for StudyCopy {
@@ -721,33 +886,22 @@ pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
     }
 }
 
-/// The occurrence placements of `after` that differ from `before`, as pending moves over `base`:
-/// the moves shown before the dialog showed a pose of its own. Not over the pose it showed last:
-/// a part this pose puts back where the design has it would stay where that pose left it (#13511).
-fn moved(base: &BTreeMap<u64, Mat>, before: &Session, after: &Session) -> BTreeMap<u64, Mat> {
-    let mut out = base.clone();
-    for o in &after.doc.occurrences {
-        let was = before.doc.occurrences.iter().find(|b| b.id == o.id).map(|b| b.transform);
-        if was != Some(o.transform) {
-            out.insert(o.id, o.transform);
-        }
-    }
-    out
-}
-
 /// What a study's preview shows: the occurrence moves, and the poses shown in place of the
 /// design's own (`None`: the design's).
 type StudyPose = (BTreeMap<u64, Mat>, Option<Vec<PlacedPose>>);
 
-/// The study's pose at `step`, computed on a scratch copy: the occurrence moves over `base`
-/// ([`moved`]), and the poses the copy ends with for the parts of flexible occurrences of linked
-/// subassemblies. Such a part is no occurrence of its own, so no move can show it; its pose can.
-/// No poses when they are the design's own, as in every design without a flexible occurrence.
+/// The study's pose at `step`, played on a scratch copy: the occurrence moves over `base` (the
+/// occurrences the step places otherwise), and the poses the copy ends with for the parts of
+/// flexible occurrences of linked subassemblies. Such a part is no occurrence of its own, so no
+/// move can show it; its pose can. No poses when they are the design's own, as in every design
+/// without a flexible occurrence. A step the copy's thread has played already ([`fill_step_poses`])
+/// is taken from its list.
 fn study_pose(
     app: &SolveApp,
     params: &Value,
     generation: u64,
     step: u32,
+    total: u32,
     base: &BTreeMap<u64, Mat>,
     copy: &mut Option<StudyCopy>,
 ) -> Result<StudyPose, String> {
@@ -762,14 +916,28 @@ fn study_pose(
             *copy = None;
             let mut sc = s.scratch();
             let study = scratch_study(&mut sc, params)?;
-            copy.insert(StudyCopy { design: s.doc.clone(), model, pending: s.pending_moves.clone(), generation, session: Arc::new(sc), study })
+            let made = StudyCopy {
+                design: s.doc.clone(),
+                model,
+                pending: s.pending_moves.clone(),
+                generation,
+                session: Arc::new(sc),
+                study,
+                poses: Arc::new(StepPoses::new(total, STEPS_AHEAD, step)),
+            };
+            copy.insert(made)
         }
     };
-    let mut sc = made.session.scratch();
-    sc.execute("motion.play", &json!({"study": made.study, "step": step})).map_err(|e| e.to_string())?;
-    let shown = &sc.doc.assembly.poses;
-    let poses = (shown != &app.session.doc.assembly.poses).then(|| shown.clone());
-    Ok((moved(base, &app.session, &sc), poses))
+    let pose = match made.poses.show(step) {
+        Some(pose) => pose,
+        None => made.poses.put(step, play_step(&made.design, &made.session, &made.study, step)?),
+    };
+    // Over the moves shown before the dialog showed a pose of its own, not over the pose it showed
+    // last: a part this pose puts back where the design has it would stay where that pose left it
+    // (#13511).
+    let mut moves = base.clone();
+    moves.extend(pose.0.iter().copied());
+    Ok((moves, pose.1.clone()))
 }
 
 fn design_token_hash(app: &SolveApp) -> u64 {
@@ -1295,7 +1463,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             }
             // The moves from before the dialog showed anything (it keeps them in `saved`).
             let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
-            match params.and_then(|p| study_pose(app, &p, generation, now, base, &mut preview.copy)) {
+            match params.and_then(|p| study_pose(app, &p, generation, now, total, base, &mut preview.copy)) {
                 // Without poses of their own (no flexible subassembly): a frame of a drag.
                 Ok((m, None)) if app.session.pending_poses.is_none() && show_as_frame(app, saved, preview, &m) => {
                     *error = None;
@@ -1311,6 +1479,11 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             }
         }
         *shown = Some((u64::from(now), key));
+    }
+    // Steps are played ahead only while the study plays.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(copy) = &preview.copy {
+        fill_step_poses(copy, *playing);
     }
     if let Some(e) = error {
         host.show([Field::error_status("motion_error", solidcraft_ui_text::tr_label(e))]);
@@ -1512,6 +1685,123 @@ mod tests {
         assert_ne!(displaced(&h), 0, "the step before turns it again");
         show_step(&mut h, 10.0);
         assert_eq!(displaced(&h), 0, "and the last step puts it back again");
+    }
+
+    /// While the study plays, the study copy's thread plays every step into its list, each as
+    /// playing the step on the copy would, so a playing study takes its steps from there. The
+    /// thread ends when play stops, and the list goes with its copy when the study changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_study_s_steps_are_played_ahead_once_for_its_copy() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "name": "Hinge", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        h.app.start("motion.study");
+        h.frames(3);
+        show_step(&mut h, 4.0);
+        let copy = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Motion(Mo::MotionStudy { preview, .. })) => preview.copy.clone().expect("the step was played on a copy"),
+            _ => panic!("the study dialog is open"),
+        };
+        let play = |h: &mut crate::scenario::Harness, on: bool| {
+            if let Some(Kind::Motion(Mo::MotionStudy { playing, looping, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                (*playing, *looping) = (on, true);
+            }
+            h.frames(1);
+        };
+        let first = copy(&h);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let listed: Vec<u32> = first.poses.listed().poses.keys().copied().collect();
+        assert_eq!(listed, [4], "a stopped study plays only the step it shows");
+        play(&mut h, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while first.poses.listed().poses.len() < 11 {
+            assert!(std::time::Instant::now() < deadline, "the thread plays all 11 steps");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for step in 0..=10 {
+            let played = play_step(&first.design, &first.session, &first.study, step).unwrap();
+            let listed = first.poses.get(step).unwrap();
+            assert_eq!((&listed.0, &listed.1), (&played.0, &played.1), "step {step}");
+        }
+        assert!(!first.poses.get(0).unwrap().0.is_empty(), "step 0 turns the hinge to 90°");
+        // Another study: a new copy and list; the old list goes once its copy does.
+        let old = Arc::downgrade(&first.poses);
+        drop(first);
+        if let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            tracks[0].points[1].1 = "45 deg".into();
+        }
+        h.frames(3);
+        // The step shown is played at once; the thread plays the rest.
+        let new = copy(&h);
+        let shown = new.poses.listed().shown;
+        assert!(new.poses.get(shown).is_some(), "the new study's shown step is in its list");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while new.poses.get(10).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the thread plays the new study's steps");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!new.poses.get(10).unwrap().0.is_empty(), "the new study's last step turns the hinge");
+        // The old thread lets its list go once it wakes and finds the copy gone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while old.upgrade().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the old list goes with its copy");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        play(&mut h, false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while new.poses.listed().filling {
+            assert!(std::time::Instant::now() < deadline, "stopping play ends the thread");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A study copy's list holds the steps from the shown one on, round past the last step to the
+    /// first, never more than its window: its thread plays only those while the study plays, the
+    /// others go when the shown step moves, and the thread stops when play does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_study_copys_list_holds_only_the_steps_ahead_of_the_shown_one() {
+        let now = std::time::Duration::ZERO;
+        let poses = StepPoses::new(999, 8, 500);
+        let pose = || (Vec::new(), None);
+        assert_eq!(poses.next(now), Next::Stop, "a stopped study plays nothing ahead");
+        assert!(poses.set_playing(true), "play starts a thread");
+        assert!(!poses.set_playing(true), "one thread at a time");
+        assert_eq!(poses.next(now), Next::Play(500));
+        for step in 500..508 {
+            poses.put(step, pose());
+        }
+        poses.put(600, pose());
+        assert_eq!(poses.next(now), Next::Wait, "the window is full: the thread waits");
+        assert!(poses.get(600).is_none(), "a step past the window is not listed");
+        assert!(poses.show(996).is_none());
+        assert!(poses.listed().poses.is_empty(), "the steps behind the shown one go");
+        for step in [996, 997, 998, 999, 0, 1, 2, 3] {
+            assert_eq!(poses.next(now), Next::Play(step), "the window goes round to the first step");
+            poses.put(step, pose());
+        }
+        assert_eq!(poses.next(now), Next::Wait);
+        assert!(poses.show(1).is_some(), "a listed step is shown from the list");
+        assert_eq!(poses.listed().poses.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(poses.next(now), Next::Play(4));
+        // Whatever is shown and played, the list never holds more than the window.
+        for i in 0..1000 {
+            let shown = (i * 7) % 1000;
+            poses.show(shown);
+            for ahead in [0, 3, 7, 9, 500] {
+                poses.put((shown + ahead) % 1000, pose());
+            }
+            assert!(poses.listed().poses.len() <= 8, "shown {shown}: {} listed", poses.listed().poses.len());
+        }
+        poses.set_playing(false);
+        assert_eq!(poses.next(now), Next::Stop, "play stops: the thread ends");
+        assert!(poses.set_playing(true), "play again starts a new thread");
     }
 
     /// What a dialog shows goes away when it closes; an exploded view applied with OK stays.
