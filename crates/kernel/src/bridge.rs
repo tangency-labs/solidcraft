@@ -723,6 +723,12 @@ fn section(a: &Frame, b: &Frame, orders: [Continuity; 2], n: usize, speed: [f64;
 /// cross-sections leave each boundary (0: the plain bridge, up to 3: fuller, down to -0.9:
 /// flatter), which shapes the middle without touching the conditions at either end.
 pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]) -> Result<Body> {
+    bridge_round(a, b, orders, crown, false)
+}
+
+/// [`bridge`], `closed` between two closed chains: each side's last station is its first
+/// again, and the face runs on across that seam without a crease.
+fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2], closed: bool) -> Result<Body> {
     let (Some(&crown_a), Some(&crown_b)) = (crown.first(), crown.get(1)) else { return Err(KernelError::Failed("bridge: crown".into())) };
     if a.len() != b.len() || a.len() < 2 || a.len() > 4097 {
         return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations, the same on both sides".into()));
@@ -756,14 +762,22 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
         }
     }
     // Along the bridge: a cubic through the stations' cross-sections, so the face passes through
-    // each of them exactly.
+    // each of them exactly. Round two closed chains it is the closed cubic, back on the first
+    // station at the last: an open one leaves and returns at different slopes, a crease along
+    // the seam (1.2e-3 rad between rims of radius 15 and 25, which a 3 mm shell's offset opens
+    // into a gap of 3.7e-3 mm, tangency-labs/solidcore#3458).
     let params: Vec<f64> = (0..stations).map(|i| i as f64 / (stations - 1) as f64).collect();
-    let degree = 3.min(stations - 1);
+    let degree = if closed { 3 } else { 3.min(stations - 1) };
     let mut knots_u: Option<Vec<f64>> = None;
     let mut ctrl = vec![Vec3::ZERO; (n + 1) * stations];
     for (j, layer) in layers.iter().enumerate() {
         let points: Vec<[f64; 3]> = layer.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let curve = CurveN::<3>::interpolate(&params, &points, degree).map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
+        let curve = if closed {
+            CurveN::<3>::interpolate_closed(&params, points.get(..stations - 1).unwrap_or_default(), degree)
+        } else {
+            CurveN::<3>::interpolate(&params, &points, degree)
+        };
+        let curve = curve.map_err(|e| KernelError::Failed(format!("bridge: {e}")))?;
         if knots_u.is_none() {
             knots_u = Some(curve.knots.clone());
         }
@@ -979,7 +993,7 @@ pub fn blend_between(
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
     let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
     let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
-    let made = bridge(&frames_a, &frames_b, orders, crown)?;
+    let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
     let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;

@@ -1,7 +1,9 @@
-//! Clamped global interpolation using averaged knots and a pivoted linear solve.
+//! Clamped global interpolation using averaged knots and a pivoted linear solve, and its
+//! closed form, which continues itself across its seam.
 //! The same operator fits curve coordinates and tensor rows. See Piegl and Tiller,
 //! The NURBS Book, algorithm A9.1.
 
+use crate::eval::plan::basis::basis_derivatives;
 use crate::eval::plan::{basis_ders, span_of, MAX_SPLINE_DEGREE};
 use crate::{Result, SolidError, Vec3};
 
@@ -29,6 +31,81 @@ pub fn curve<const N: usize>(
 ) -> Result<Interpolated<N>> {
     let system = System::new(parameters, degree)?;
     let controls = system.solve(points)?;
+    Ok(Interpolated {
+        knots: system.knots,
+        controls,
+    })
+}
+
+/// Interpolate a closed sequence: `points[i]` at `parameters[i]`, and `points[0]` again at
+/// the last parameter (one parameter more than points), by a clamped spline of odd `degree`
+/// with its interior knots at the inner parameters and its first `degree - 1` derivatives
+/// equal at its two ends. It continues itself across the seam as across each inner knot:
+/// the periodic spline through the points, which an open fit of the same points (free at
+/// both ends) is not, its two ends then meeting at an angle. An even degree is refused: on
+/// evenly spaced parameters its periodic system is singular for an even count of points.
+pub fn closed_curve<const N: usize>(
+    parameters: &[f64],
+    points: &[[f64; N]],
+    degree: usize,
+) -> Result<Interpolated<N>> {
+    let m = points.len();
+    if degree % 2 == 0
+        || !(1..=MAX_SPLINE_DEGREE).contains(&degree)
+        || !(2..=1023).contains(&m)
+        || parameters.len() != m + 1
+        || parameters.iter().any(|t| !t.is_finite())
+        || parameters
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a >= b))
+    {
+        return Err(invalid(
+            "a closed fit needs an odd bounded degree, 2 to 1,023 points and one finite increasing parameter more",
+        ));
+    }
+    let (first, last) = match (parameters.first(), parameters.last()) {
+        (Some(&first), Some(&last)) => (first, last),
+        _ => return Err(invalid("missing closed interpolation parameters")),
+    };
+    let count = m + degree;
+    let mut knots = vec![first; degree + 1];
+    knots.extend(parameters.iter().skip(1).take(m - 1));
+    knots.extend(std::iter::repeat_n(last, degree + 1));
+    // Each function alive at `t` with its derivatives up to `degree - 1`, written into a row.
+    let ders = |t: f64| -> Result<Vec<Vec<f64>>> {
+        let (start, alive) = basis_derivatives(&knots, degree, count, t, degree - 1)
+            .ok_or_else(|| invalid("cannot evaluate closed interpolation basis"))?;
+        let mut rows = vec![vec![0.0; count]; degree];
+        for (j, function) in alive.iter().enumerate() {
+            for (row, value) in rows.iter_mut().zip(function) {
+                *row.get_mut(start + j)
+                    .ok_or_else(|| invalid("closed interpolation basis out of range"))? = *value;
+            }
+        }
+        Ok(rows)
+    };
+    let mut rows = Vec::with_capacity(count);
+    for &t in parameters {
+        let mut at = ders(t)?;
+        rows.push(std::mem::take(
+            at.first_mut()
+                .ok_or_else(|| invalid("missing closed interpolation row"))?,
+        ));
+    }
+    // Derivative k at the start minus derivative k at the end: zero for k = 1 .. degree - 1.
+    let (start, end) = (ders(first)?, ders(last)?);
+    for (a, b) in start.iter().zip(&end).skip(1) {
+        rows.push(a.iter().zip(b).map(|(x, y)| x - y).collect());
+    }
+    let mut values = points.to_vec();
+    values.push(
+        *points
+            .first()
+            .ok_or_else(|| invalid("missing first closed interpolation point"))?,
+    );
+    values.extend(std::iter::repeat_n([0.0; N], degree - 1));
+    let system = System { knots, rows };
+    let controls = system.solve(&values)?;
     Ok(Interpolated {
         knots: system.knots,
         controls,
@@ -215,5 +292,63 @@ mod tests {
             );
         }
         assert!(curve(&[0.0, 0.0, 1.0], &[[0.0]; 3], 2).is_err());
+    }
+
+    /// The point and derivatives up to `order` of a fitted curve at `t`.
+    fn jet(fit: &Interpolated<2>, degree: usize, t: f64, order: usize) -> Vec<[f64; 2]> {
+        let (start, alive) =
+            basis_derivatives(&fit.knots, degree, fit.controls.len(), t, order).unwrap();
+        let mut out = vec![[0.0; 2]; order + 1];
+        for (j, function) in alive.iter().enumerate() {
+            let c = fit.controls[start + j];
+            for (o, value) in out.iter_mut().zip(function) {
+                o[0] += value * c[0];
+                o[1] += value * c[1];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_closed_fit_continues_itself_across_its_seam() {
+        // Nine points round a unit circle at uneven parameters, closed at 1. The open fit of
+        // the same ten points (the first repeated) leaves and returns at different slopes; the
+        // closed one holds the first two derivatives equal at its two ends, as equations, so
+        // they differ only by the solve's rounding (operands of size up to 1e3 here, 1e-12
+        // is a thousand units of their last place).
+        let parameters = [0.0, 0.09, 0.2, 0.33, 0.41, 0.55, 0.62, 0.78, 0.9, 1.0];
+        let tau = std::f64::consts::TAU;
+        let points: Vec<[f64; 2]> = parameters[..9]
+            .iter()
+            .map(|t| [(tau * t).cos(), (tau * t).sin()])
+            .collect();
+        let fit = closed_curve(&parameters, &points, 3).unwrap();
+        assert_eq!(fit.controls.len(), 12);
+        for (t, p) in parameters.iter().zip(points.iter().chain([&points[0]])) {
+            let at = jet(&fit, 3, *t, 0)[0];
+            assert!(
+                (at[0] - p[0]).hypot(at[1] - p[1]) < 1e-12,
+                "{t}: {at:?} not {p:?}"
+            );
+        }
+        let (start, end) = (jet(&fit, 3, 0.0, 2), jet(&fit, 3, 1.0, 2));
+        for k in 1..=2 {
+            let gap = (start[k][0] - end[k][0]).hypot(start[k][1] - end[k][1]);
+            assert!(
+                gap < 1e-12,
+                "derivative {k}: {:?} at the start, {:?} at the end",
+                start[k],
+                end[k]
+            );
+        }
+        let mut repeated = points.clone();
+        repeated.push(points[0]);
+        let open = curve(&parameters, &repeated, 3).unwrap();
+        let (open_start, open_end) = (jet(&open, 3, 0.0, 1)[1], jet(&open, 3, 1.0, 1)[1]);
+        assert!((open_start[0] - open_end[0]).hypot(open_start[1] - open_end[1]) > 1e-3);
+        // Refused: an even degree, a missing closing parameter, too few points.
+        assert!(closed_curve(&parameters, &points, 2).is_err());
+        assert!(closed_curve(&parameters[..9], &points, 3).is_err());
+        assert!(closed_curve(&[0.0, 1.0], &points[..1], 3).is_err());
     }
 }
