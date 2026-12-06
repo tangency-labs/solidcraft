@@ -5249,7 +5249,10 @@ impl Session {
                 // while the editor was open (#9223).
                 let base = base.unwrap_or(original);
                 computed.doc = base.doc;
-                computed.model = base.model;
+                // What this session was offered (a preview's build, the window's Join) is
+                // offered to the editor's model too.
+                let offered = std::mem::replace(&mut computed.model, base.model);
+                computed.model.prime_as(&offered);
                 computed.world_cache = base.world_cache;
                 computed.pending_joint_bases = base.pending_joint_bases;
                 computed.last_capture_state = base.last_capture_state;
@@ -5550,6 +5553,13 @@ impl Session {
     /// less, or nothing, and is evaluated as usual).
     pub fn prime(&mut self, evaluated: &Evaluated) {
         self.model.prime(&evaluated.0);
+    }
+
+    /// Offer what `evaluated` computed as well as what was offered already ([`Session::prime`]):
+    /// a dialog's OK takes its live preview's build of the feature this way and only checks it
+    /// (#27101).
+    pub fn prime_also(&mut self, evaluated: &Evaluated) {
+        self.model.prime_also(&evaluated.0);
     }
 
     /// Stop offering what [`Session::prime`] offered.
@@ -5877,6 +5887,16 @@ impl Session {
             .map(|(after, replies)| Preview::new(self.model.state(), after.model.state(), self, &after, replies))
     }
 
+    /// [`Session::preview`], with the model it evaluated: OK offers it to its own evaluation
+    /// ([`Session::prime_also`]), which takes its builds of rounds and chamfers and only checks
+    /// them (#27101).
+    pub fn preview_evaluated(&self, commands: &[(String, Value)]) -> Result<(Preview, Evaluated)> {
+        self.preview_scratch().preview_in_place(commands, None).map(|(after, replies)| {
+            let preview = Preview::new(self.model.state(), after.model.state(), self, &after, replies);
+            (preview, Evaluated(after.model))
+        })
+    }
+
     /// The same evaluated preview in occurrence coordinates, including uncaptured moves.
     pub fn preview_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
@@ -5894,13 +5914,18 @@ impl Session {
     /// - The bodies it builds are not checked ([`solidcraft_kernel::Validation::Off`]): the check
     ///   took one to three times as long as the fillet it followed, on every preview. OK runs the
     ///   commands on the session, where the features are checked as before; the cache keeps
-    ///   results apart by check mode, so OK never takes up an unchecked preview.
+    ///   results apart by check mode, so OK never takes an unchecked preview as checked.
     /// - A feature that fails with "Certify geometry" off shows the fast run's refusal instead of
     ///   being run again certified ([`solidcraft_doc::Model::set_preview`]); OK runs it certified.
+    /// - A round or chamfer keeps what its steps combined, unchecked
+    ///   ([`solidcraft_doc::Model::set_records_unchecked`]): OK offered the preview's model
+    ///   ([`Session::preview_evaluated`]) takes that build and runs only the check, which refuses
+    ///   what it refuses as before (#27101).
     fn preview_scratch(&self) -> Session {
         let mut scratch = self.scratch();
         scratch.model.set_preview(true);
         scratch.model.set_validation(solidcraft_kernel::Validation::Off);
+        scratch.model.set_records_unchecked(true);
         scratch
     }
 

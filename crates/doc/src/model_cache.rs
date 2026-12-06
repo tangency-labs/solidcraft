@@ -1681,6 +1681,7 @@ impl Model {
                 unkept: false,
                 unkept_error: false,
                 state: state.clone(),
+                unchecked: None,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -1875,6 +1876,7 @@ impl Model {
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
+                unchecked: None,
             };
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies
@@ -2079,6 +2081,7 @@ fn cache_adopted_result(
         lost_projections: None,
         ms: r.ms,
         state: r.state.clone(),
+        unchecked: None,
     };
     // And what it changed, by what it read, as an evaluation keeps it: the first edit
     // after opening then evaluates only the features that read what the edit changed,
