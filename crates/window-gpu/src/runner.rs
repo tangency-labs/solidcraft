@@ -794,21 +794,34 @@ impl Runner<'_> {
 
     /// The main window's settings, then the app's save.
     fn save(&mut self) {
-        let settings = {
-            let mut shared = self.shared.borrow_mut();
-            let zoom = shared.ctx.zoom_factor();
-            let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
-            window.map(|window| {
-                let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
-                shared.normal_geometry = Some(settings.normal_geometry());
-                settings
-            })
-        };
+        let settings = self.capture_window_settings();
         if let Some(app) = self.app.as_mut() {
             if let Some(settings) = settings {
                 app.window_settings(settings);
             }
             app.save();
+        }
+    }
+
+    fn capture_window_settings(&mut self) -> Option<egui_winit::WindowSettings> {
+        let mut shared = self.shared.borrow_mut();
+        let zoom = shared.ctx.zoom_factor();
+        let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
+        window.map(|window| {
+            let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
+            shared.normal_geometry = Some(settings.normal_geometry());
+            settings
+        })
+    }
+
+    /// Hide every open OS window as exit cleanup begins so Windows DWM does not ghost a visible
+    /// window as "(Not Responding)" while settings flush, child agents stop, and GPU resources
+    /// tear down (#25422).
+    fn hide_windows(&self) {
+        for viewport in self.shared.borrow().viewports.values() {
+            if let Some(window) = &viewport.window {
+                window.set_visible(false);
+            }
         }
     }
 
@@ -1016,8 +1029,13 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.save();
+        let settings = self.capture_window_settings();
+        self.hide_windows();
         if let Some(app) = self.app.as_mut() {
+            if let Some(settings) = settings {
+                app.window_settings(settings);
+            }
+            app.save();
             app.on_exit();
         }
         self.shared.borrow_mut().painter.destroy();
@@ -1133,6 +1151,35 @@ mod tests {
         pending.clear();
         let again = ctx.run_ui(super::windowless_input(id), |_| {});
         super::set_aside(again, None);
+    }
+
+    /// #25444: exercise the runner callback, not just the input constructor. Before #24651's
+    /// fix, a non-root viewport without a window panicked in RawInput::viewport before its UI
+    /// ran. No design or GPU is needed to reproduce that backend invariant violation.
+    #[test]
+    fn a_windowless_immediate_callback_has_current_viewport_input() {
+        let ctx = egui::Context::default();
+        let id = egui::ViewportId::from_hash_of("design view before window creation");
+        // Repeated passes also cover the period while a native window is still pending.
+        for _ in 0..3 {
+            let mut ran = false;
+            super::run_without_window(
+                &ctx,
+                egui::ImmediateViewport {
+                    ids: egui::ViewportIdPair::from_self_and_parent(id, egui::ViewportId::ROOT),
+                    builder: egui::ViewportBuilder::default(),
+                    viewport_ui_cb: Box::new(|ui| {
+                        ui.input(|input| {
+                            assert_eq!(input.raw.viewport_id, id);
+                            assert!(input.raw.viewports.contains_key(&id));
+                            assert!(!input.viewport().close_requested());
+                        });
+                        ran = true;
+                    }),
+                },
+            );
+            assert!(ran, "the runner must execute the immediate callback before a window exists");
+        }
     }
 
     /// #24069: after a lost device is replaced, a pop-out window the new device gives no

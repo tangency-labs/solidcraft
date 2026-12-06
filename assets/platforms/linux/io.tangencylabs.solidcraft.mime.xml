@@ -14,4 +14,30 @@
     <!-- Compatibility shim (docs/compatibility.md): designs saved before .sc. -->
     <glob pattern="*.solidcraft"/>
   </mime-type>
+  <!-- Linked design files (docs/book/src/guide/files.md): the same design container as .sc, named
+       for what they hold. Each has its own document icon (assets/icons/documents). -->
+  <mime-type type="application/x-solidcraft-part">
+    <comment>SolidCraft Part</comment>
+    <icon name="io.tangencylabs.solidcraft.part"/>
+    <sub-class-of type="application/x-solidcraft"/>
+    <glob pattern="*.scprt"/>
+  </mime-type>
+  <mime-type type="application/x-solidcraft-assembly">
+    <comment>SolidCraft Assembly</comment>
+    <icon name="io.tangencylabs.solidcraft.assembly"/>
+    <sub-class-of type="application/x-solidcraft"/>
+    <glob pattern="*.scasm"/>
+  </mime-type>
+  <mime-type type="application/x-solidcraft-drawing">
+    <comment>SolidCraft Drawing</comment>
+    <icon name="io.tangencylabs.solidcraft.drawing"/>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.scdwg"/>
+  </mime-type>
+  <mime-type type="application/x-solidcraft-drawing-template">
+    <comment>SolidCraft Drawing Template</comment>
+    <icon name="io.tangencylabs.solidcraft.drawing-template"/>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.scdwgt"/>
+  </mime-type>
 </mime-info>

@@ -58,6 +58,7 @@ use crate::kernel::Kernel;
 use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
+use crate::nurbs::math::{NOW, NOZ};
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::surface::surf_of_revolution::p1::SurfOfRevolution;
 use crate::surface::surface::Surface;
@@ -127,6 +128,30 @@ impl Default for RepeatedSweepOptions {
     }
 }
 
+/// How far a piece of a profile may lie from its chord and still be straight
+/// ([`joined_free_form`]): [`STRAIGHT_ULPS`] units in the last place of its largest coordinate
+/// (at least 1), the rounding a line held in a spline carries, and never more than a thousandth
+/// of `tol`, the body's tolerance.
+///
+/// # Errors
+///
+/// Those of reading the piece's control points.
+fn straight_bound(piece: &BSplineCurve, tol: f64) -> Result<f64> {
+    let size = piece.control_points()?.iter().fold(1.0_f64, |m, c| {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        m.max((c.x / w).abs())
+            .max((c.y / w).abs())
+            .max((z / w).abs())
+    });
+    Ok((STRAIGHT_ULPS * f64::EPSILON * size).min(tol * 1e-3))
+}
+
+/// How far from its chord, in units in the last place of its largest coordinate, a profile
+/// piece that is a line held in a spline lies: rounding, the allowance a joint knot's removal
+/// has in a loft's section curves (`sweep::loft_sections::runs::REMOVAL`).
+const STRAIGHT_ULPS: f64 = 128.0;
+
 /// Not upstream (owner report 2026-11-28): `curve` cut where upstream cuts it
 /// (`SubdivideAtDiscontinuity` at `SM_CT_C1`: every joint C1 or worse, also one that is C1 or
 /// G1 without matching curvature), except where two free-form pieces meet smoothly: a joint
@@ -157,8 +182,11 @@ fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BS
             // polynomial piece only comes near a circle, and short Hermite pieces of a
             // free-form curve come within the tolerance of one.
             // Straight to rounding, as a line held in a spline is: a short Hermite piece near
-            // an inflection lies within the body's tolerance of its chord without being one.
-            Ok(p.is_rational()? || p.is_line(16, tol * 1e-3)?.is_some())
+            // an inflection lies within the body's tolerance of its chord without being one,
+            // and so does any piece short enough (a piece of chord c bending at radius r lies
+            // c^2 / 8r from its chord: 3e-9 at c = 1.5e-4, r = 1), so the bound is the
+            // rounding of the piece's own coordinates ([`straight_bound`]).
+            Ok(p.is_rational()? || p.is_line(16, straight_bound(p, tol)?)?.is_some())
         })
         .collect::<Result<Vec<bool>>>()?;
     let mut cuts = Vec::new();

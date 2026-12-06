@@ -126,7 +126,8 @@ impl Hub {
     }
 
     /// [`Hub::listen`], and a [`Stop`] that closes the listener and the connections it accepted
-    /// (a channel turned off in the app's settings). Dropping the [`Stop`] leaves it serving.
+    /// (a channel turned off in the app's settings). Dropping the [`Stop`] leaves it serving. An
+    /// error when the listener is not on loopback or the thread that accepts cannot be started.
     pub fn listen_stoppable(
         self: &Arc<Self>,
         listener: TcpListener,
@@ -135,24 +136,36 @@ impl Hub {
         patient: bool,
     ) -> std::io::Result<Stop> {
         let addr = listener.local_addr()?;
-        if !addr.ip().is_loopback() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the control channel listens on loopback only, not {addr}")));
-        }
+        require_loopback(addr)?;
         let (hub, open, max_line) = (Arc::clone(self), Arc::clone(&self.open), self.max_line);
         let token = Arc::new(token);
         let shared = Arc::new(Accepted::default());
         let (closed_tx, closed) = channel::<()>();
         let stop = Stop { addr, shared: Arc::clone(&shared), closed };
-        std::thread::spawn(move || {
-            // Dropped when this thread ends, after `accept` has dropped the listener: `Stop::stop`
-            // waits for that.
-            let _closed = closed_tx;
-            let connections = Arc::clone(&shared);
-            accept(listener, open, MAX_CONNECTIONS, max_line, REFUSAL_DRAIN, &shared, move |stream| {
-                hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections)))
-            });
-        });
+        // A thread the operating system refuses (its thread limit is reached) is an error here, not
+        // a panic: the app notes that the channel did not start and its settings show it off.
+        std::thread::Builder::new()
+            .spawn(move || {
+                // Dropped when this thread ends, after `accept` has dropped the listener: `Stop::stop`
+                // waits for that.
+                let _closed = closed_tx;
+                let connections = Arc::clone(&shared);
+                accept(listener, open, MAX_CONNECTIONS, max_line, REFUSAL_DRAIN, &shared, &spawn_thread, move |stream| {
+                    hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections)))
+                });
+            })
+            .map(drop)?;
         Ok(stop)
+    }
+}
+
+/// The control channel listens on loopback only: refuse any address that is not loopback, so the
+/// channel never goes on the network.
+fn require_loopback(addr: std::net::SocketAddr) -> std::io::Result<()> {
+    if addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the control channel listens on loopback only, not {addr}")))
     }
 }
 
@@ -200,13 +213,24 @@ impl Stop {
     }
 }
 
+/// Starts the thread that serves one connection: `Err` when the operating system gives us none,
+/// its thread limit reached. A parameter of [`accept`] so a test can take the threads away.
+type SpawnThread = dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> Result<(), std::io::Error>;
+
+/// Starts that thread for the app.
+fn spawn_thread(thread: Box<dyn FnOnce() + Send + 'static>) -> Result<(), std::io::Error> {
+    std::thread::Builder::new().spawn(thread).map(drop)
+}
+
 /// Serve each connection of `listener` on a thread of its own, at most `max` at once (`open`
 /// counts them). One past that is refused here, on the accepting thread, as [`refuse`] does, so the
 /// client reads why instead of a reset (#10967): it has usually sent its request already. A thread
 /// for each refusal is what the limit is there to prevent; a refusal holds up the next connection
-/// for at most `drain` ([`REFUSAL_DRAIN`] when serving). A [`Stop`] ends it through `shared`: the
-/// connections it accepted are listed there so stopping closes them too, and the listener is
-/// dropped before it returns.
+/// for at most `drain` ([`REFUSAL_DRAIN`] when serving). `spawn` starts the thread that serves one
+/// connection, and a connection it cannot start is refused the same way: the operating system
+/// refusing a thread is a reason to close one connection, not to end the app (#26214). A [`Stop`]
+/// ends it through `shared`: the connections it accepted are listed there so stopping closes them
+/// too, and the listener is dropped before it returns.
 fn accept(
     listener: TcpListener,
     open: Arc<AtomicUsize>,
@@ -214,35 +238,59 @@ fn accept(
     max_line: usize,
     drain: Duration,
     shared: &Arc<Accepted>,
+    spawn: &SpawnThread,
     handle: impl Fn(TcpStream) + Clone + Send + 'static,
 ) {
-    for stream in listener.incoming().flatten() {
+    for mut stream in listener.incoming().flatten() {
         if shared.stopped.load(Ordering::SeqCst) {
             break;
         }
         if open.fetch_add(1, Ordering::Relaxed) >= max {
             open.fetch_sub(1, Ordering::Relaxed);
-            if let Ok(socket) = stream.try_clone() {
-                let mut out = stream;
-                let mut reader = BufReader::new(ClientInput { socket, deadline: None, stopped: None });
-                refuse(&mut out, &mut reader, &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
-            }
+            // A second handle only buys the read of what it already sent; the refusal goes either
+            // way (#10967).
+            let mut out = stream;
+            let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
             continue;
         }
         let id = shared.next.fetch_add(1, Ordering::Relaxed);
-        if let Ok(copy) = stream.try_clone() {
+        // The socket moves into the thread that serves the connection, so a copy goes there and the
+        // one it was accepted on stays here: a connection with no thread still has to answer the
+        // client, and `Stop` still has a socket to close. A socket that gives no copy cannot be
+        // served on a thread at all, so it is refused here, on the socket itself (#26214).
+        let serving = match stream.try_clone() {
+            Ok(copy) => copy,
+            Err(_) => {
+                open.fetch_sub(1, Ordering::Relaxed);
+                refuse(&mut stream, None, &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
+                continue;
+            }
+        };
+        if let Ok(copy) = serving.try_clone() {
             shared.lock().push((id, copy));
         }
         // Stopped while this one was being accepted: it is closed with the rest.
         if shared.stopped.load(Ordering::SeqCst) {
             shared.close_all();
         }
-        let (handle, open, shared) = (handle.clone(), Arc::clone(&open), Arc::clone(shared));
-        std::thread::spawn(move || {
-            handle(stream);
-            open.fetch_sub(1, Ordering::Relaxed);
-            shared.lock().retain(|(i, _)| *i != id);
-        });
+        let (handle, serving_open, serving_shared) = (handle.clone(), Arc::clone(&open), Arc::clone(shared));
+        if spawn(Box::new(move || {
+            handle(serving);
+            serving_open.fetch_sub(1, Ordering::Relaxed);
+            serving_shared.lock().retain(|(i, _)| *i != id);
+        }))
+        .is_ok()
+        {
+            continue;
+        }
+        // No thread for it: its seat among `max` goes back to someone else, and the client reads
+        // why instead of a reset (#26214). The socket it was accepted on never left this thread, so
+        // the refusal goes out on it; a second handle only buys the read of what it already sent.
+        open.fetch_sub(1, Ordering::Relaxed);
+        shared.lock().retain(|(i, _)| *i != id);
+        let mut reader = stream.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+        refuse(&mut stream, reader.as_mut(), &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
     }
     // Before the caller's `Stop` hears the thread end, so the port is free by then (#14752).
     drop(listener);
@@ -250,6 +298,9 @@ fn accept(
 
 /// Connections served at once, so a flood must not be able to spawn threads without end.
 pub const MAX_CONNECTIONS: usize = 16;
+/// The error a connection is refused with when the operating system gives no thread to serve it,
+/// unrun, so the client reads why and sends the call again later rather than a reset (#26214).
+const NO_THREAD: &str = "no thread to serve this connection: try again";
 /// How long a refused connection's request is read before it is closed (see [`refuse`]).
 const REFUSAL_DRAIN: Duration = Duration::from_millis(500);
 /// Lines that are not JSON before the connection is closed, so garbage cannot loop forever.
@@ -343,13 +394,16 @@ fn unauthorized(docs: &str) -> Value {
 /// already sent read and dropped (for `drain` at most, and at most a request's length, `max_line`,
 /// which a connection refused before reading anything may have on its way). Closing a socket with
 /// unread input resets the connection, and a reset can reach the client before it has read the
-/// refusal.
-fn refuse(out: &mut TcpStream, reader: &mut BufReader<ClientInput>, reply: &Value, max_line: usize, drain: Duration) {
+/// refusal. Reading needs a second handle of the socket: `reader` is `None` when there is none,
+/// and the refusal still goes out before the connection ends.
+fn refuse(out: &mut TcpStream, reader: Option<&mut BufReader<ClientInput>>, reply: &Value, max_line: usize, drain: Duration) {
     use std::io::Read;
     let _ = send(out, reply);
     let _ = out.shutdown(std::net::Shutdown::Write);
-    reader.get_mut().deadline = Some(Instant::now() + drain);
-    let _ = std::io::copy(&mut reader.by_ref().take((max_line as u64).saturating_add(1)), &mut std::io::sink());
+    if let Some(reader) = reader {
+        reader.get_mut().deadline = Some(Instant::now() + drain);
+        let _ = std::io::copy(&mut reader.by_ref().take((max_line as u64).saturating_add(1)), &mut std::io::sink());
+    }
 }
 
 /// What a client sends. Until it shows the token, all of its reads share one deadline, so neither
@@ -593,6 +647,41 @@ impl Running {
         Listing { running: Arc::clone(self), key }
     }
 
+    /// The requests of connections other than `asker`'s, as `control.running` lists them.
+    fn others(&self, asker: u64) -> Vec<Value> {
+        let rows = self.result(asker);
+        rows.get("running").and_then(Value::as_array).into_iter().flatten().filter(|r| r.get("self").is_none()).cloned().collect()
+    }
+
+    /// `control.cancel {connection, id?}` from `asker`'s connection: cancel the request another
+    /// connection of this app (so with its token) has running, as that connection would. Waiting
+    /// its turn it is removed, computing off the window thread it is stopped; on the window thread
+    /// it cannot be. Its own connection's `control.pending` then reports how it ended.
+    fn cancel_other(&self, asker: u64, connection: u64, id: Option<&Value>) -> Value {
+        let id = id.filter(|v| !v.is_null());
+        let found = self
+            .lock()
+            .iter()
+            .find(|e| e.connection == connection && id.is_none_or(|id| *id == e.id))
+            .map(|e| (e.id.clone(), e.method.clone(), Arc::clone(&e.ticket)));
+        let Some((id, method, job)) = found else {
+            return json!({"ok": false, "error": format!(
+                "nothing to cancel: connection {connection} has no such request running (control.running lists them)"
+            )});
+        };
+        let (outcome, note) = match job.cancel() {
+            Cancel::Removed => ("removed", "cancelled: it was still waiting its turn and will not run; nothing was applied"),
+            Cancel::Stopped { .. } => ("stopped", "stopped: it was computing off the window thread; nothing was applied"),
+            Cancel::Already => ("already", "it was already cancelled or stopped; nothing of it was applied"),
+            Cancel::Running => {
+                return json!({"ok": false, "cancellable": false, "error": format!(
+                    "cannot be cancelled: request {id} of connection {connection} is running on the app's window thread; it finishes and its connection gets the reply"
+                )});
+            }
+        };
+        json!({"ok": true, "result": {"cancelled": id, "connection": connection, "by": asker, "method": method, "outcome": outcome, "note": note}})
+    }
+
     /// Cancel an active request owned by `owner` (from an authorized out-of-band side channel of
     /// the same client [`Connection`]).
     fn cancel_by_owner(&self, owner: &str, document: &str) -> Option<Value> {
@@ -790,6 +879,7 @@ impl Subscription {
         let lines = Arc::new(Lines { socket: out.try_clone().ok()?, turn: Mutex::new(()) });
         let stop = Arc::new(AtomicBool::new(false));
         let (from, changes) = (counted.from(), counted.changes());
+        let seen = (seen, in_progress_of(reply));
         let seat = Arc::new(Seat::new(counted));
         let first = lines.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let (l, s, watch_seat) = (lines.clone(), stop.clone(), Arc::clone(&seat));
@@ -810,6 +900,11 @@ fn document_of(reply: &Value) -> Option<(String, u64)> {
     Some((result.get("document_id")?.as_str()?.to_string(), result.get("revision")?.as_u64()?))
 }
 
+/// Whether a `control.subscribe` reply says a live edit (a sketch drag) is open (#25965).
+fn in_progress_of(reply: &Value) -> bool {
+    reply.get("result").and_then(|result| result.get("in_progress")).and_then(Value::as_bool) == Some(true)
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -825,10 +920,12 @@ impl Drop for Subscription {
 /// The events of a subscribed connection, until `stop`. From `cursor` (the subscriber's first
 /// posted event), each round sends `events.dropped` if the connection fell behind the watch's
 /// bound, then the one-off events posted since, in order; then the `design.changed` line if the
-/// design differs from the last one the connection was told of (`seen`), after those events. With
-/// `changes` (`control.subscribe {"changes": true}`, #25222) that line also carries `changes`: the
-/// revision they count from (`since`, the one in `seen`) and the features created, changed and
-/// deleted since then, or null where the watch does not know them.
+/// design differs from the last one the connection was told of (`seen`, with whether a live edit
+/// was open), after those events. With `changes` (`control.subscribe {"changes": true}`, #25222)
+/// that line also carries `changes`: the revision they count from (`since`, the one in `seen`)
+/// and the features created, changed and deleted since then, or null where the watch does not
+/// know them. While a live edit (a sketch drag) is open, the line carries `"in_progress": true`;
+/// its end is a line without it, even when the revision did not move (#25965).
 /// Holds the connection's seat on the watch (`seat`), which it leaves when the thread ends: on
 /// `stop`, or on the first write a closed client refuses (#7226).
 #[allow(clippy::too_many_arguments)]
@@ -837,13 +934,14 @@ fn send_events(
     event: &str,
     lines: &Lines,
     stop: &AtomicBool,
-    mut seen: (String, u64),
+    seen: ((String, u64), bool),
     mut cursor: u64,
     changes: bool,
     seat: Arc<Seat>,
 ) {
+    let (mut seen, mut seen_in_progress) = seen;
     'events: while !stop.load(Ordering::Relaxed) {
-        let n = watch.next(&seen, cursor, stop, Duration::from_secs(1));
+        let n = watch.next_live(&seen, seen_in_progress, cursor, stop, Duration::from_secs(1));
         cursor = n.cursor;
         if n.dropped > 0 && lines.send(&json!({"event": "events.dropped", "params": {"count": n.dropped}})).is_err() {
             break;
@@ -853,16 +951,21 @@ fn send_events(
                 break 'events;
             }
         }
-        let Some(now) = n.design.filter(|now| *now != seen) else { continue };
+        let Some(now) = n.design.filter(|now| *now != seen || n.in_progress != seen_in_progress) else { continue };
         let mut params = json!({"document_id": now.0, "revision": now.1});
         if changes && let Some(fields) = params.as_object_mut() {
             let since = seen.1;
             fields.insert("changes".into(), watch.changes(&seen, &now).map_or(Value::Null, |c| json!({"since": since, "features": c.to_json()})));
         }
+        if n.in_progress
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.insert("in_progress".into(), Value::Bool(true));
+        }
         if lines.send(&json!({"event": event, "params": params})).is_err() {
             break;
         }
-        seen = now;
+        (seen, seen_in_progress) = (now, n.in_progress);
         std::thread::sleep(EVENT_GAP);
     }
     // The client is gone: it is not counted on the watch any more, whatever the connection's own
@@ -929,7 +1032,7 @@ impl Hub {
                         authenticated = true;
                     }
                     _ => {
-                        refuse(&mut out, &mut reader, &unauthorized(self.protocol.docs()), self.max_line, REFUSAL_DRAIN);
+                        refuse(&mut out, Some(&mut reader), &unauthorized(self.protocol.docs()), self.max_line, REFUSAL_DRAIN);
                         break;
                     }
                 }
@@ -954,6 +1057,15 @@ impl Hub {
                         json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
                         json!({"ok": true, "result": self.protocol.capabilities()})
+                    } else if method == "control.cancel"
+                        && late.is_none()
+                        && let Some(other) = params.get("connection").and_then(Value::as_u64).filter(|c| *c != connection)
+                    {
+                        // Another connection's request: an agent that reconnected (a new MCP
+                        // session on the same bridge token) can stop what its old one left running.
+                        let r = running.cancel_other(connection, other, params.get("id"));
+                        (self.wake)();
+                        r
                     } else if method == "control.cancel" {
                         let r = if pending.is_none()
                             && params.get("id").is_none_or(Value::is_null)
@@ -968,7 +1080,20 @@ impl Hub {
                         r
                     } else if method == "control.pending" {
                         match (pending.take(), late) {
-                            (None, _) => json!({"ok": true, "result": with_background(json!({"pending": null}), &*self.protocol)}),
+                            (None, _) => {
+                                // What other connections of this app have running (#3654): a client
+                                // that reconnected sees its old connection's request, not "nothing".
+                                let mut r = json!({"pending": null});
+                                let others = running.others(connection);
+                                if !others.is_empty() {
+                                    r["note"] = json!(format!(
+                                        "nothing of this connection is running; {} request(s) of other connections are (cancel one with control.cancel {{connection, id}})",
+                                        others.len()
+                                    ));
+                                    r["others"] = Value::Array(others);
+                                }
+                                json!({"ok": true, "result": with_background(r, &*self.protocol)})
+                            }
                             (Some(p), Some(reply)) => {
                                 json!({"ok": true, "result": with_background(json!({"pending": p.id, "method": p.method, "done": true, "reply": reply}), &*self.protocol)})
                             }
@@ -1163,17 +1288,18 @@ mod tests {
         Arc::new(Hub::new(Plain, || {}, MAX_LINE).with_waits(waits).with_watch(watch))
     }
 
-    /// The channel never goes on the network: a listener on any address but loopback is refused,
-    /// and nothing is served on it.
+    /// The channel never goes on the network: an address that is not loopback is refused, and
+    /// loopback is accepted. The test checks the rule by address and opens no socket. A real
+    /// non-loopback listener triggers a firewall permission prompt for the test binary on every
+    /// build.
     #[test]
     fn a_listener_off_loopback_is_refused() {
-        let (tx, _rx) = channel::<ControlRequest>();
-        let open = TcpListener::bind("0.0.0.0:0").unwrap();
-        let e = hub(Waits::default(), &DOCUMENT_WATCH).listen(open, "0123456789abcdef0123456789abcdef".into(), tx.clone(), false).unwrap_err();
+        let e = require_loopback("0.0.0.0:0".parse().unwrap()).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
         assert!(e.to_string().contains("loopback only"), "{e}");
-        let local = TcpListener::bind("127.0.0.1:0").unwrap();
-        assert!(hub(Waits::default(), &DOCUMENT_WATCH).listen(local, "0123456789abcdef0123456789abcdef".into(), tx, false).is_ok());
+        assert!(require_loopback("192.168.1.5:8765".parse().unwrap()).is_err());
+        assert!(require_loopback("127.0.0.1:0".parse().unwrap()).is_ok());
+        assert!(require_loopback("[::1]:0".parse().unwrap()).is_ok());
     }
 
     /// #10967: a connection past the limit reads why it was refused, and then the end of the
@@ -1194,6 +1320,7 @@ mod tests {
                 MAX_LINE,
                 Duration::from_secs(30),
                 &Arc::new(Accepted::default()),
+                &spawn_thread,
                 |mut s: TcpStream| {
                     let _ = std::io::copy(&mut s, &mut std::io::sink());
                 },
@@ -1215,6 +1342,45 @@ mod tests {
         BufReader::new(late.try_clone().unwrap()).read_line(&mut line).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"ok": false, "error": "too many connections"}));
         assert_eq!(late.read(&mut [0u8; 1]).unwrap(), 0, "closed, not reset");
+    }
+
+    /// #26214: a connection the operating system has no thread for is refused the way one past the
+    /// limit is, and the seat it took goes back. Its panic ("failed to spawn thread: ... WouldBlock")
+    /// took the whole app down.
+    #[test]
+    fn a_connection_without_a_thread_reads_why_and_its_seat_goes_back() {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&open);
+        std::thread::spawn(move || {
+            accept(
+                listener,
+                counting,
+                MAX_CONNECTIONS,
+                MAX_LINE,
+                REFUSAL_DRAIN,
+                &Arc::new(Accepted::default()),
+                // No thread for any connection, as once the operating system's thread limit is
+                // reached. The listener keeps accepting meanwhile: a later call may get a thread.
+                &|_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread")),
+                |mut s: TcpStream| {
+                    let _ = std::io::copy(&mut s, &mut std::io::sink());
+                },
+            )
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // Its request is on its way, as in the report's case: closed with that request unread, the
+        // client reads a reset instead of the refusal (os error 10054 on Windows).
+        let request = json!({"id": 1, "method": "control.running", "token": "0123456789abcdef0123456789abcdef"});
+        client.write_all(format!("{request}\n").as_bytes()).unwrap();
+        let mut line = String::new();
+        BufReader::new(client.try_clone().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["error"], NO_THREAD, "why, and unrun");
+        assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "closed, not reset");
+        assert_eq!(open.load(Ordering::Relaxed), 0, "the seat it took is given back to the next connection");
     }
 
     /// A connection that doesn't show the token in time is closed without a word, however it fills
@@ -1387,6 +1553,22 @@ mod tests {
         let r = ask(&mut a, json!({"id": 8, "method": "control.cancel"}));
         assert!(r["ok"] == true && r["result"]["cancelled"].is_null(), "{r}");
         assert_eq!(*ran.lock().unwrap(), ["slow"], "the cancelled request never ran");
+
+        // Named by its connection (as `control.running` lists it), another connection's request
+        // is cancelled as its own would be: a client that reconnected stops what it left running.
+        let r = ask(&mut a, json!({"id": 9, "method": "queued"}));
+        assert_eq!(r["running"], true, "{r}");
+        let r = ask(&mut b, json!({"id": 3, "method": "control.pending"}));
+        assert_eq!(r["result"]["pending"], Value::Null, "{r}");
+        let others = r["result"]["others"].as_array().cloned().unwrap_or_default();
+        assert_eq!(others.len(), 1, "the other connection's request is shown: {r}");
+        assert_eq!(others[0]["id"], 9, "{r}");
+        let conn = others[0]["connection"].clone();
+        let r = ask(&mut b, json!({"id": 4, "method": "control.cancel", "params": {"connection": conn, "id": 99}}));
+        assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.starts_with("nothing to cancel")), "{r}");
+        let r = ask(&mut b, json!({"id": 5, "method": "control.cancel", "params": {"connection": conn, "id": 9}}));
+        assert_eq!((&r["ok"], &r["result"]["cancelled"], &r["result"]["outcome"]), (&json!(true), &json!(9), &json!("removed")), "{r}");
+        assert_eq!(*ran.lock().unwrap(), ["slow"], "the request cancelled from another connection never ran");
     }
 
     /// #1618: a request that outlasts its wait says it is still running; the connection keeps its
@@ -1549,6 +1731,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25965: while a live edit (a sketch drag) is open, each `design.changed` line carries
+    /// `"in_progress": true`, the latest of a burst too. The end of the drag is one more line
+    /// without it, at the same revision. Nothing else changes.
+    #[test]
+    fn a_drag_in_progress_is_marked_and_its_end_is_a_line_of_its_own() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                WATCH.publish("d-1", 3);
+                let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "d-1", "revision": 3}}));
+            }
+        });
+        let hub = hub(Waits::default(), &WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut out, mut lines) = (stream.try_clone().unwrap(), BufReader::new(stream));
+        let mut next = || -> Value {
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        let changed = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision}});
+        let dragged = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision, "in_progress": true}});
+        writeln!(out, "{}", json!({"id": 1, "method": "control.subscribe", "token": token})).unwrap();
+        assert_eq!(next()["result"]["revision"], 3);
+
+        WATCH.publish_live("d-1", 4, true);
+        assert_eq!(next(), dragged(4));
+        // A burst of frames: every line is marked, up to the latest.
+        for revision in 5..=9 {
+            WATCH.publish_live("d-1", revision, true);
+        }
+        let mut last = 4;
+        while last < 9 {
+            let e = next();
+            assert_eq!(e["params"]["in_progress"], true, "{e}");
+            last = e["params"]["revision"].as_u64().unwrap();
+        }
+        // The drag ends: the revision stays, and one line without the mark says so.
+        WATCH.publish_live("d-1", 9, false);
+        assert_eq!(next(), changed(9));
+        // The same design again is no news; the next edit is a plain line, as before.
+        WATCH.publish("d-1", 9);
+        WATCH.publish("d-1", 10);
+        assert_eq!(next(), changed(10));
     }
 
     /// #25222: a connection that subscribes with `changes: true` is told, on each `design.changed`

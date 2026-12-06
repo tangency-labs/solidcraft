@@ -237,6 +237,7 @@ fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
         forms: vec![],
         form_source: Some(("sample".into(), parse_manifest(&serde_json::to_vec(&manifest()).unwrap(), "sample").unwrap().runtime.unwrap().entries)),
         messages: vec![],
+        usage: None,
     };
     assert!(matches!(host.open_form("make", &json!({})), Err(HostError::InteractiveRequired { .. })));
     host.session.plugin_forms_interactive = true;
@@ -623,6 +624,7 @@ fn design_host(session: Session) -> SolidCraftHost {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
     }
 }
 
@@ -715,6 +717,7 @@ fn panel_host() -> SolidCraftHost {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
     }
 }
 
@@ -879,6 +882,7 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
@@ -914,6 +918,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
@@ -968,6 +973,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1053,6 +1059,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1091,6 +1098,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.session.plugin_state.file_grants = vec![
@@ -1155,6 +1163,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.session.plugin_state.file_grants = vec![FileGrant { name: "lib".into(), folder: lib.clone(), read: true, write: false }];
@@ -1207,6 +1216,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1243,6 +1253,7 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let before = host.session.design_token();
@@ -1287,6 +1298,7 @@ fn a_command_in_another_spelling_is_never_granted() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -2102,6 +2114,28 @@ mod native {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert_eq!(reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 72.);
     }
+    /// A finished run says what it used of its budgets, so an author sees the headroom before a
+    /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
+    #[test]
+    fn a_finished_run_reports_what_it_used_of_each_budget() {
+        let mut s = Session::default();
+        let one = Fixture::new("call $box").run(&mut s).unwrap()["usage"].clone();
+        let two = Fixture::new("call $box call $box").run(&mut s).unwrap()["usage"].clone();
+        let figure = |usage: &Value, name: &str| usage[name].as_u64().unwrap_or_else(|| panic!("no {name} in {usage}"));
+        for usage in [&one, &two] {
+            assert_eq!((figure(usage, "fuel_limit"), figure(usage, "host_calls_limit")), (100_000, 256), "the manifest's budgets: {usage}");
+            assert!(figure(usage, "fuel_consumed") > 0 && figure(usage, "fuel_consumed") < 100_000, "{usage}");
+            // The fixture's memory is one 64 KiB page, of the 1 MiB the manifest asks for.
+            assert_eq!((figure(usage, "memory_peak_bytes"), figure(usage, "memory_limit_bytes")), (65_536, 1_048_576), "{usage}");
+            assert!(figure(usage, "running_ms") < 5000 && figure(usage, "deadline_ms") == 5000, "{usage}");
+        }
+        // A plugin whose memory starts at three pages reports three pages.
+        let fixture = Fixture::new("call $box");
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), component_with_memory_pages("call $box", 3)).unwrap();
+        assert_eq!(fixture.run(&mut s).unwrap()["usage"]["memory_peak_bytes"], 3 * 65_536);
+        assert_eq!((figure(&one, "host_calls"), figure(&two, "host_calls")), (1, 2));
+        assert!(figure(&two, "fuel_consumed") > figure(&one, "fuel_consumed"), "a second command costs fuel: {one} then {two}");
+    }
     #[test]
     fn component_file_reads_and_writes_need_a_host_grant_even_when_declared() {
         for write in [false, true] {
@@ -2617,6 +2651,46 @@ mod native {
         std::fs::write(write.0.join("sample/plugin.json"), m.to_string()).unwrap();
         let error = write.run(&mut s).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })), "{error}");
+    }
+
+    /// #26186: `component.links` is a read command (still gated by the `file` command group), so
+    /// a plugin entry with `"effect": "read"` can list links without adding an undo step or
+    /// modifying the design, while omitting the `file` group approval is still refused.
+    #[test]
+    fn a_read_entry_with_file_group_can_list_links_without_an_undo_step() {
+        let mut code = String::new();
+        for (base, text) in [(2200, "component.links"), (2400, "{}")] {
+            for (i, byte) in text.bytes().enumerate() {
+                code.push_str(&format!("i32.const {} i32.const {byte} i32.store8\n", base + i));
+            }
+        }
+        code.push_str("i32.const 2200 i32.const 15 i32.const 2400 i32.const 2 i32.const 0 call $run\n");
+        let f = Fixture::new(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["runtime"]["commands"] = json!(["component.links"]);
+        m["runtime"]["permissions"] = json!({"command_groups": ["file"]});
+        m["runtime"]["entries"] = json!([{"name": "make", "effect": "read", "input_schema": {"type": "object"}}]);
+        std::fs::write(&path, m.to_string()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+
+        // Without approving the `file` command group, `component.links` is still refused.
+        let error = f.run(&mut s).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })), "{error}");
+
+        // With `file` approved, the read entry runs `component.links` cleanly with no undo step.
+        let package = read_package(&f.path()).unwrap();
+        s.plugin_state.grants.insert(
+            "sample".into(),
+            Grants { package_hash: Some(package.approval), command_groups: BTreeSet::from(["file".into()]), ..Default::default() },
+        );
+        let before = s.doc.to_json();
+        let undo = s.undo.len();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["links"], json!([]), "read entry with file group must return links: {reply}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "read entry must leave doc and undo unchanged");
     }
 
     #[test]
@@ -3274,6 +3348,7 @@ mod native {
             file_read_folders: Vec::new(),
             evaluation: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         assert_eq!(catalog_command("pointcloud.deviation").unwrap().effect, Effect::Read);
@@ -3448,6 +3523,7 @@ mod native {
                     forms: Vec::new(),
                     form_source: None,
                     messages: Vec::new(),
+                    usage: None,
                     user_data: None,
                 };
                 solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([f.0.clone()])), || {
@@ -4487,12 +4563,11 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
-    // `component.links` notes each linked file it looked at for the link-change events, so it is
-    // not a plain read.
-    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf", "component.links"] {
+    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf"] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Edit, "{command}");
     }
     for command in [
@@ -4506,7 +4581,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "sketch.inspect",
         "sketch.solve",
         "doc.info",
-        // Listings of the design that change nothing (#22038).
+        // Listings of the design that change nothing (#22038, #26186).
+        "component.links",
         "component.list",
         "component.metadata",
         "contact.list",
@@ -4518,6 +4594,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     ] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Read, "{command}");
     }
+    assert_eq!(command_group("component.links"), Some("file"));
     // A read listener has no command-group grants. It can query exact geometry anyway.
     host.session.execute("solid.box", &json!({"length":2, "width":3, "height":4, "body_name":"Block"})).unwrap();
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
@@ -4557,6 +4634,7 @@ fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(None, || {
@@ -4595,6 +4673,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([root.clone()])), || {
@@ -4737,6 +4816,37 @@ mod importers {
             assert!(refused.contains("one component"), "{refused}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_routes_an_importer_plugin_file_to_its_importer() {
+        let (mut s, root) = installed("insert-part-linked", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &design());
+        let direct = s.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let params = json!({"path": file, "format": "smp.convert", "options": {}, "name": "Part", "translate": [1, 2, 3]});
+        assert!(crate::cmd::runs_plugin_importer(&s, "file.insert_step", &params));
+        let part = s.execute("file.insert_step", &params).unwrap();
+        assert_eq!(part["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(part["bodies"].as_array().map(Vec::len), direct["bodies"].as_array().map(Vec::len));
+        let component = part["component"].as_u64().unwrap();
+        assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().format, "smp.convert");
+        for extra in [json!({"body_index": 0}), json!({"up": "z"}), json!({"link": false})] {
+            let mut params = json!({"path": file});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let error = s.execute("file.insert_step", &params).unwrap_err().to_string();
+            assert!(error.contains("importer files"), "{error}");
+        }
+        let error = s.execute("file.insert_step", &json!({"path": root.join("unknown.unclaimed")})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_without_an_importer_explains_how_to_install_one() {
+        let mut s = Session::default();
+        let error = s.execute("file.insert_step", &json!({"path": "part.unclaimed"})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        assert!(error.contains("Workshop") && error.contains("Insert Part or Insert Design"), "{error}");
     }
 
     /// A design's file bytes with a box of the given size: what the fixture hands back.
@@ -6097,6 +6207,7 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn release_metadata(archive: &[u8]) -> Value {
         use sha2::Digest;
         json!({
@@ -6107,6 +6218,7 @@ mod install_zip {
         })
     }
 
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn stub_fetch(s: &mut Session, metadata: Value, archive: Vec<u8>) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
         stub_host(
             s,
@@ -6118,6 +6230,7 @@ mod install_zip {
     }
 
     /// Recorded answers: the release API at `api` says `metadata`, and the one asset is at `asset`.
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn stub_host(
         s: &mut Session,
         api: &'static str,
@@ -6224,7 +6337,9 @@ mod install_zip {
         }
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_shorthand_with_a_ref_installs_that_githubs_tagged_release() {
         let (mut s, root) = session("url-shorthand");
         let archive = gears("0.1.0");
@@ -6240,7 +6355,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn install_url_refuses_unsupported_hosts_with_a_typed_error() {
         let (mut s, root) = session("url-refusal");
         for url in [
@@ -6263,7 +6380,64 @@ mod install_zip {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Every build but the Mac App Store one installs from an address (issue #26091).
     #[test]
+    #[cfg(not(feature = "mas"))]
+    fn every_other_build_installs_plugins_from_urls() {
+        let (mut s, root) = session("url-other-builds");
+        let downloads = stub_fetch(&mut s, release_metadata(&gears("0.1.0")), gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"url":"maker/gears","dry_run":true})).unwrap();
+        assert_eq!(dry["source"], json!("github.com/maker/gears"), "{dry}");
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The Mac App Store build (`mas`, issue #26091) refuses installs from an address with a typed
+    /// error before anything is asked or downloaded, dry run or not, and still installs a `.zip`
+    /// the user picked (App Review guideline 2.5.2).
+    #[test]
+    #[cfg(feature = "mas")]
+    fn the_store_build_refuses_url_installs_and_keeps_zip_installs() {
+        use crate::plugin::github::Client;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut s, root) = session("url-store-build");
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let (get_count, download_count) = (asked.clone(), asked.clone());
+        s.plugin_state.http = Some(Client {
+            get: std::sync::Arc::new(move |_| {
+                get_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }),
+            download: std::sync::Arc::new(move |_, _, _| {
+                download_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }),
+        });
+        for params in [
+            json!({"url":"maker/gears","dry_run":true}),
+            json!({"url":"https://github.com/maker/gears","dry_run":true}),
+            json!({"url":"maker/gears@v0.1.0","approval":"a","archive":"b"}),
+        ] {
+            let error = s.execute("plugin.install", &params).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::UnsupportedCapability { capability, reason })
+                if capability == "install_from_url" && reason.contains("from a file")),
+                "{params}: {error}"
+            );
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "nothing asked or downloaded");
+        assert!(!root.join("plugins").exists());
+        let path = put(&root, "gears.zip", &gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let reply = s.execute("plugin.install", &json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})).unwrap();
+        assert_eq!(reply["id"], "gears");
+        assert!(root.join("plugins/gears/plugin.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_fetched_url_uses_zip_review_and_records_the_repository_before_approval() {
         let (mut s, root) = session("url-valid");
         let archive = gears("0.1.0");
@@ -6303,7 +6477,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_url_archive_changed_after_review_is_refused_without_publishing_or_grants() {
         let (mut s, root) = session("url-changed");
         let original = gears("0.1.0");
@@ -6322,7 +6498,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn fetched_packages_reject_bad_digests_archives_versions_repositories_and_ambiguous_assets() {
         let archive = gears("0.1.0");
         let metadata = release_metadata(&archive);
@@ -6955,6 +7133,7 @@ fn user_storage_host(root: &Path, id: &str) -> SolidCraftHost {
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     }
 }
@@ -7394,6 +7573,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
     let host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: vec![grant.clone()],
@@ -7794,6 +7974,7 @@ fn a_design_a_plugin_links_keeps_the_plugins_folders_for_later_reads() {
     source.execute("file.save", &json!({"path":part})).unwrap();
     let mut host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: Vec::new(),
@@ -7835,6 +8016,7 @@ fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
     source.execute("file.save", &json!({"path":assembly})).unwrap();
     let mut host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: Vec::new(),

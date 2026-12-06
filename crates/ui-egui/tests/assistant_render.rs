@@ -1,6 +1,5 @@
 //! Render the actual Assistant panel with a public-safe transcript, without an agent or GPU.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use std::collections::HashMap;
 
