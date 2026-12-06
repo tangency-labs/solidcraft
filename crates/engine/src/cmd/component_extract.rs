@@ -467,7 +467,13 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let along: BTreeSet<u64> =
         source.occurrences.iter().filter(|o| subtree.contains(&o.parent) && !subtree.contains(&o.component)).map(|o| o.component).collect();
     let children: Vec<u64> = subtree.iter().copied().filter(|c| *c != comp).collect();
-    let along_features: BTreeSet<u64> = source.features.iter().filter(|f| along.contains(&f.component)).map(|f| f.id).collect();
+    let along_features: BTreeSet<u64> = along.iter().filter_map(|c| source.links.get(c).map(|link| link.feature)).collect();
+    // Only the shared file's Import can live in both designs. A feature added to the linked
+    // component in this assembly has local history, even if it currently produces no body.
+    if let Some(f) = source.features.iter().find(|f| along.contains(&f.component) && !along_features.contains(&f.id)) {
+        let part = part_name(f.component, &name);
+        return Err(bad(cmd, format!("linked part {part} has local feature {}, so its history can't be shared with {name}", f.name)));
+    }
     let mut inside: BTreeSet<u64> = source.features.iter().filter(|f| subtree.contains(&f.component)).map(|f| f.id).collect();
     let state = s.model.state();
     let owners: BTreeMap<String, u64> = state.bodies.iter().map(|b| (b.name.clone(), source.model_body_component(b))).collect();
@@ -2540,6 +2546,18 @@ mod tests {
 
         // Linked to a file of its own, Block goes along
         run(&mut s, "component.extract", json!({"component": "Block", "path": dir.join("block.sc")}));
+        {
+            let mut edited = s.scratch();
+            run(&mut edited, "component.activate", json!({"component":block}));
+            run(&mut edited, "solid.box", json!({"name":"LocalBox","length":2,"width":2,"height":2,"corner":[0,30,0],"operation":"new"}));
+            run(&mut edited, "component.activate", json!({"component":0}));
+            let before = serde_json::to_value(&*edited.doc).unwrap();
+            let target = dir.join("edited-holder.sc");
+            let err = edited.execute("component.extract", &json!({"component":holder,"path":target})).unwrap_err().to_string();
+            assert!(err.contains("Block has local feature LocalBox"), "{err}");
+            assert_eq!(serde_json::to_value(&*edited.doc).unwrap(), before);
+            assert!(!target.exists());
+        }
         let world = shapes(&s);
         let out = run(&mut s, "component.extract", json!({"component": "Holder", "path": dir.join("holder.sc")}));
         assert!(out["notices"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("stay here: Block")), "{out}");
