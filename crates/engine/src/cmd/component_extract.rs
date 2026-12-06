@@ -608,8 +608,7 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
         occurrences.insert(*single, 0);
     }
     if let Some(j) = source.assembly.joints.iter().find(|j| {
-        (inner.contains(&j.a.occurrence) || inner.contains(&j.b.occurrence))
-            && !(occurrences.contains_key(&j.a.occurrence) && occurrences.contains_key(&j.b.occurrence))
+        j.uses_any_occurrence(&inner) && !j.a.occurrences().chain(j.b.occurrences()).all(|o| occurrences.contains_key(&o))
     }) {
         return Err(bad(cmd, format!("joint {} connects a part of {name} to the rest of the design", j.name)));
     }
@@ -934,7 +933,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     for group in &mut a.rigid_groups {
         group.members.retain(|o| !inner.contains(o));
     }
-    a.joints.retain(|j| !inner.contains(&j.a.occurrence) && !inner.contains(&j.b.occurrence));
+    a.joints.retain(|j| !j.uses_any_occurrence(inner));
     a.origins.retain(|o| !o.origin.occurrences().any(|id| inner.contains(&id)));
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
