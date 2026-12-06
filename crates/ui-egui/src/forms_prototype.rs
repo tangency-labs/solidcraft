@@ -760,16 +760,18 @@ fn select_all(app: &mut SolveApp) {
     }
     selection::sync(app);
 }
+/// Remove a transient Insert Point pick for Backspace or the configured Undo binding.
+pub(crate) fn undo_insert_point_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers) -> bool {
+    can_undo_insert_point(app)
+        && ((mods.is_none() && key == egui::Key::Backspace)
+            || crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"edit.undo"))
+        && undo_insert_point(app)
+}
+
 /// Context shortcuts must never delete document bodies while a cage is being edited.
 pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     if app.session.forms_prototype.is_none() {
         return false;
-    }
-    if can_undo_insert_point(app) {
-        let backspace = mods.is_none() && key == egui::Key::Backspace;
-        if backspace || crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"edit.undo") {
-            return undo_insert_point(app);
-        }
     }
     if (tools::active(app) || tool_panel::active(app) || transform_job::active(app))
         && (matches!(key, egui::Key::Delete | egui::Key::Backspace) || (mods.command && matches!(key, egui::Key::A | egui::Key::Z | egui::Key::Y)))

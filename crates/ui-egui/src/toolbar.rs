@@ -3144,7 +3144,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     ran.push(index);
                 }
             }
-            drop_shortcut_text(ctx, &ran);
+            drop_shortcut_events(ctx, &ran, &[]);
         }
         app.last_escape = None;
         app.viewport.key_hold = None;
@@ -3318,11 +3318,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // A quick chord can press and release all modifiers in one frame. Dispatch each key
     // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
     // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867). Read after clipboard handlers drop
-    // their own events so `drop_shortcut_text` indices stay aligned with `i.events`.
+    // their own events so `drop_shortcut_events` indices stay aligned with `i.events`.
     let keys: Vec<_> =
         ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // The keys that ran a command: the character each one typed is dropped below.
     let mut ran = Vec::new();
+    let mut consumed = Vec::new();
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
@@ -3330,6 +3331,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
+        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+            ran.push(index);
+            consumed.push(index);
+            continue;
+        }
         if crate::forms_prototype::shortcut(app, ctx, k, mods) {
             continue;
         }
@@ -3580,13 +3586,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
         app.last_escape = None;
     }
-    drop_shortcut_text(ctx, &ran);
+    drop_shortcut_events(ctx, &ran, &consumed);
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
 /// the command opens could take it later in the frame, as a window drawn after this one does.
 /// `ran` counts the frame's key presses from 0, in order.
-fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
+/// A consumed press likewise cannot trigger a second handler later in the frame (e.g. Enter
+/// bound to Undo must not also commit an Insert Point chain). Match the exact event index.
+fn drop_shortcut_events(ctx: &egui::Context, ran: &[usize], consumed: &[usize]) {
     if ran.is_empty() {
         return;
     }
@@ -3595,8 +3603,9 @@ fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
         events.retain(|event| match event {
             egui::Event::Key { pressed: true, .. } => {
                 typed_by_shortcut = ran.contains(&presses);
+                let keep = !consumed.contains(&presses);
                 presses += 1;
-                true
+                keep
             }
             egui::Event::Text(_) if typed_by_shortcut => {
                 typed_by_shortcut = false;

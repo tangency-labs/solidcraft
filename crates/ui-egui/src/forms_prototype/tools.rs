@@ -600,9 +600,9 @@ mod tests {
         assert_eq!(app.forms_prototype.tools.chain.len(), 2);
         assert_eq!(app.forms_prototype.tools.chain.last().unwrap().0, curves::nearest(&app, &projection, b).unwrap().0);
 
-        assert!(shortcut(&mut app, &ctx, egui::Key::Backspace, egui::Modifiers::NONE));
+        assert!(undo_insert_point_key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE));
         assert_eq!(app.forms_prototype.tools.chain, first);
-        assert!(shortcut(&mut app, &ctx, egui::Key::Z, egui::Modifiers::COMMAND));
+        assert!(undo_insert_point_key(&mut app, egui::Key::Z, egui::Modifiers::COMMAND));
         assert!(curve::empty(&app));
         assert!(active(&app));
         assert!(!undo_insert_point(&mut app));
