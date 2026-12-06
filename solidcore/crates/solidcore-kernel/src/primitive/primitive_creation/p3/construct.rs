@@ -145,6 +145,71 @@ fn linear_section_centroid(
     Ok(Some(centroid))
 }
 
+/// Not upstream: the centroid of a planar section whose loops are curved (any degree, rational
+/// or not), by Green's theorem over each loop's joined B-spline: twice the area is the loop
+/// integral of `(p x p') . n`, the first moment that of `p (p x p') . n`, each span of the curve
+/// integrated by the eight-point Gauss-Legendre rule on its halves (the polygon formula of
+/// [`linear_section_centroid`] is the degree-one case). The skin only takes the centroid's side
+/// of the sections' planes from it; this replaces integrating the face to 1e-9, which took a
+/// millisecond and more per section of arcs. `None` for a loop that does not close or a section
+/// of no area: the face is then integrated.
+fn curved_section_centroid(
+    loops: &[(CompositeCurve, Vec<crate::topology::EdgeId>)],
+    normal: Vec3,
+) -> Result<Option<Point3>> {
+    let mut origin: Option<Point3> = None;
+    let mut twice_area = 0.0;
+    let mut moment = Vec3::ZERO;
+    for (composite, _) in loops {
+        let curve = composite.clone().make_composite_nurb()?;
+        let domain = curve.natural_interval();
+        let first = curve.evaluate_point(domain.min())?;
+        let last = curve.evaluate_point(domain.max())?;
+        let size = 1.0 + first.length();
+        if (first - last).length() > EFF_ZERO_SQRT * size {
+            return Ok(None);
+        }
+        let reference = *origin.get_or_insert(first);
+        let (knots, _) = curve.knots(None)?;
+        for span in knots.windows(2) {
+            let (Some(&a), Some(&b)) = (span.first(), span.get(1)) else {
+                continue;
+            };
+            if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) {
+                continue;
+            }
+            let half = 0.5 * (b - a);
+            for (lo, hi) in [(a, a + half), (a + half, b)] {
+                let (mid, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+                for &(x, w) in &crate::sweep::skin_ends::GAUSS_8 {
+                    let d = curve.evaluate(mid + h * x, 1, false, false)?;
+                    let (Some(&at), Some(&tangent)) = (d.first(), d.get(1)) else {
+                        return Ok(None);
+                    };
+                    let q = at - reference;
+                    let area = q.cross(tangent).dot(normal) * w * h;
+                    twice_area += area;
+                    moment += q * area;
+                }
+            }
+        }
+    }
+    let Some(origin) = origin else {
+        return Ok(None);
+    };
+    if !twice_area.is_finite() || twice_area == 0.0 {
+        return Ok(None);
+    }
+    let centroid = origin + moment / (1.5 * twice_area);
+    if ![centroid.x, centroid.y, centroid.z]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Ok(None);
+    }
+    Ok(Some(centroid))
+}
+
 /// Carry the winding through a turn before joining the section's constituent curves.
 /// Reorder the edge provenance with the curves, so skin history follows the new seam.
 fn align_section_loop(
@@ -635,7 +700,10 @@ impl PrimitiveCreation {
             );
             let composites = a.face_composites_with_edges(face)?;
             let mut section = if planar {
-                let centroid = match linear_section_centroid(&composites, normal)? {
+                let centroid = match linear_section_centroid(&composites, normal)?.map_or_else(
+                    || curved_section_centroid(&composites, normal),
+                    |c| Ok(Some(c)),
+                )? {
                     Some(centroid) => centroid,
                     None => {
                         a.with_primitive_brep(face.0, |k, b| {

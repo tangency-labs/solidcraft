@@ -1070,6 +1070,109 @@ pub fn compute_loop_orientation_3d(
     loop_orientation_3d(k, b, f, &edgeuses, uv_bounds)
 }
 
+/// Not upstream: the orientation of a loop on a planar face from its signed area, Green's
+/// theorem over the edge uses' 3D curves along the plane's natural normal (the plane's UV map is
+/// linear, so this has the UV area's sign): each knot span integrated by the eight-point
+/// Gauss-Legendre rule on the whole span and on its halves, the difference of the two the error.
+/// The side is taken only when the area clears eight times that error and the walk's floor (1e-8
+/// of the loop's box, as [`loop_orientation_3d`] takes it in UV); otherwise, and for a face that is
+/// not a plane or an edge it cannot evaluate, `None`: the walk decides. A loop of a skin's section
+/// face (a few dozen lines and arcs) took the walk a millisecond and more; this takes some hundred
+/// evaluations.
+fn planar_loop_orientation(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edgeuses: &[EdgeuseId],
+) -> Result<Option<OrientType>> {
+    let surface = surface_of(b, f)?;
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::p2::SurfaceKind::Plane(_)
+    ) || edgeuses.is_empty()
+    {
+        return Ok(None);
+    }
+    let domain = face2::uv_domain(b, f)?;
+    let Ok(normal) = surface.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left)
+    else {
+        return Ok(None);
+    };
+    let gauss = |curve: &Curve, lo: f64, hi: f64, reference: Point3| -> Result<Option<f64>> {
+        let (mid, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+        let mut sum = 0.0;
+        for &(x, w) in &crate::sweep::skin_ends::GAUSS_8 {
+            let d = curve.evaluate(k, mid + h * x, 1, false, false)?;
+            let (Some(&at), Some(&tangent)) = (d.first(), d.get(1)) else {
+                return Ok(None);
+            };
+            sum += (at - reference).cross(tangent).dot(normal) * w * h;
+        }
+        Ok(Some(sum))
+    };
+    let mut reference: Option<Point3> = None;
+    let (mut coarse, mut fine) = (0.0, 0.0);
+    let mut lo3 = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi3 = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &eu in edgeuses {
+        let Some(edge) = eu1::edge(b, eu)? else {
+            return Ok(None);
+        };
+        let curve = edge_curve(b, edge)?;
+        let interval = edge::interval(b, edge)?;
+        if interval.length() <= 0.0 {
+            return Ok(None);
+        }
+        let sign = if eu1::orientation(b, eu)? == OrientType::Same {
+            1.0
+        } else {
+            -1.0
+        };
+        let (knots, _) = curve.knots_with_status(k, Some(&interval))?.into_result()?;
+        let mut breaks = vec![interval.min()];
+        for &knot in &knots {
+            if breaks.last().is_some_and(|&last| knot > last) && knot < interval.max() {
+                breaks.push(knot);
+            }
+        }
+        breaks.push(interval.max());
+        for span in breaks.windows(2) {
+            let &[a, z] = span else { continue };
+            let start = curve.evaluate_point(k, a)?;
+            let reference = *reference.get_or_insert(start);
+            for q in [start, curve.evaluate_point(k, z)?] {
+                lo3 = Point3::new(lo3.x.min(q.x), lo3.y.min(q.y), lo3.z.min(q.z));
+                hi3 = Point3::new(hi3.x.max(q.x), hi3.y.max(q.y), hi3.z.max(q.z));
+            }
+            let m = 0.5 * (a + z);
+            let (Some(whole), Some(left), Some(right)) = (
+                gauss(curve, a, z, reference)?,
+                gauss(curve, a, m, reference)?,
+                gauss(curve, m, z, reference)?,
+            ) else {
+                return Ok(None);
+            };
+            coarse += sign * whole;
+            fine += sign * (left + right);
+        }
+    }
+    let error = (fine - coarse).abs();
+    let size = hi3 - lo3;
+    let floor = 1e-8 * size.length() * size.length();
+    if !(fine.is_finite() && error.is_finite() && floor.is_finite()) {
+        return Ok(None);
+    }
+    Ok(if fine.abs() > 8.0 * error + floor {
+        Some(if fine > 0.0 {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        })
+    } else {
+        None
+    })
+}
+
 /// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses.
 #[allow(clippy::too_many_lines)] // one upstream routine
 fn loop_orientation_3d(
@@ -1079,6 +1182,13 @@ fn loop_orientation_3d(
     edgeuses: &[EdgeuseId],
     mut uv_bounds: Option<&mut Extent2d>,
 ) -> Result<OrientType> {
+    // (not upstream) a loop on a plane, its UV bounds not asked for: its signed area, when
+    // that settles the side, without sampling and projecting it into UV
+    if uv_bounds.is_none() {
+        if let Some(orientation) = planar_loop_orientation(k, b, f, edgeuses)? {
+            return Ok(orientation);
+        }
+    }
     let surf_copy = surface_of(b, f)?.copy(k)?;
     let face_domain = face2::uv_domain(b, f)?;
     let width = face_domain.x_length();
