@@ -2417,6 +2417,71 @@ fn auto_turns_are_swept_where_built_and_mitred_where_not() {
     assert_eq!(c.counts().unwrap(), [15, 32, 20]);
 }
 
+/// [`Turn::MitreFirst`] on the bodies of [`auto_turns_are_swept_where_built_and_mitred_where_not`]:
+/// every turn mitred where the mitre builds, as it does on both (T-4834). The boss base's rounds
+/// meet in mitres round its convex upright edges, 12500 + 40 A + 8 M with the boss's 15 faces
+/// and no torus, where Auto sweeps them; along the pocket's floor the mitre, 11000 + 60 A - 8 M,
+/// as Auto. Each is the body [`Turn::Mitre`] builds, to the last bit of its volume.
+#[test]
+fn mitre_first_turns_are_the_mitre_where_it_builds() {
+    all_fixes();
+    let bx = |k: &mut Kernel, lo: [f64; 3], size: [f64; 3]| {
+        create_box(k, Vec3::new(lo[0], lo[1], lo[2]), size[0], size[1], size[2])
+    };
+    let turned = |b: &Body, order: &Order, edges: &[usize], turn: Turn| {
+        blend_ordered(
+            b,
+            order,
+            Blend::Round,
+            edges,
+            &[1.0],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        (b.volume(1e-10).unwrap(), b.counts().unwrap()[0])
+    };
+    let (a, m) = (1.0 - PI / 4.0, 5.0 / 6.0 - PI / 4.0);
+    let boss = || {
+        built(|k| {
+            let plate = bx(k, [0.0; 3], [40.0, 30.0, 10.0])?;
+            let boss = bx(k, [15.0, 10.0, 10.0], [10.0, 10.0, 5.0])?;
+            boolean_union(k, plate, boss)
+        })
+    };
+    let pocket = || {
+        built(|k| {
+            let plate = bx(k, [0.0; 3], [40.0, 30.0, 10.0])?;
+            let cut = bx(k, [10.0, 10.0, 5.0], [20.0, 10.0, 6.0])?;
+            boolean_difference(k, plate, cut)
+        })
+    };
+    let boss_rim = [[15.0, 10.0], [25.0, 10.0], [25.0, 20.0], [15.0, 20.0]];
+    let pocket_rim = [[10.0, 10.0], [30.0, 10.0], [30.0, 20.0], [10.0, 20.0]];
+    let body = |on_boss: bool| if on_boss { boss() } else { pocket() };
+    for (on_boss, rim, z, want, faces) in [
+        (true, boss_rim, 10.0, 12500.0 + 40.0 * a + 8.0 * m, Some(15)),
+        (false, pocket_rim, 5.0, 11000.0 + 60.0 * a - 8.0 * m, None),
+    ] {
+        let first = body(on_boss);
+        let (order, edges) = loop_edges(&first, rim, z);
+        let (v, n) = turned(&first, &order, &edges, Turn::MitreFirst);
+        assert!(rel(v, want) < 1e-9, "{v} against {want}");
+        if let Some(faces) = faces {
+            assert_eq!(n, faces);
+        }
+        let mitre = body(on_boss);
+        let (order, edges) = loop_edges(&mitre, rim, z);
+        let (vm, nm) = turned(&mitre, &order, &edges, Turn::Mitre);
+        assert_eq!((v.to_bits(), n), (vm.to_bits(), nm));
+    }
+}
+
 /// [`Turn::Auto`] never refuses a round the mitre builds (stress corpus S3267, 0.50.0): a 60 x
 /// 40 x 25 block with a 4.8 x 4.8 notch 12.5 deep centred on its top's +Y edge, the top's outer
 /// loop rounded r 2.8. The notch's inner upright edges are concave under convex rounds, so the

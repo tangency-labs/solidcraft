@@ -1661,7 +1661,7 @@
   "cmd.file_copy": "Copiar archivo de diseño",
   "cmd.file_export": "Exportar",
   "cmd.file_gerber_files": "Archivos de PCB",
-  "cmd.file_insert_gerber": "Insertar PCB (Gerber)",
+  "cmd.file_insert_gerber": "Insertar PCB",
   "cmd.file_insert_mesh": "Insertar malla",
   "cmd.file_insert_step": "Insertar STEP",
   "cmd.file_move": "Mover archivo de diseño",

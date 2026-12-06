@@ -74,6 +74,9 @@ pub enum Turn {
     /// per corner before anything is built: never refused where a mitre is made. Chamfers are
     /// mitred.
     Auto,
+    /// Every turn [`Turn::Mitre`], and [`Turn::Auto`]'s turns only where that blend does not
+    /// build (solidcore-ops' `Turn::MitreFirst`).
+    MitreFirst,
 }
 
 impl Turn {
@@ -83,6 +86,7 @@ impl Turn {
             Turn::Mitre => "mitre",
             Turn::Swept => "swept",
             Turn::Auto => "auto",
+            Turn::MitreFirst => "mitre_first",
         }
     }
 }
