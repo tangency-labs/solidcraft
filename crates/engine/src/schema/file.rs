@@ -1277,6 +1277,11 @@ pub struct OpenParams {
     /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// With `split_to_files`: keep each linked assembly's components (`structure: true`, the
+    /// default when splitting). False: each linked assembly is one component holding all its
+    /// bodies. Refused without `split_to_files`.
+    #[serde(default)]
+    pub structure: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
     /// saved-model cache. Default: true.
     #[serde(default)]

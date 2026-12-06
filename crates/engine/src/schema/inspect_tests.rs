@@ -281,6 +281,7 @@ fn mesh_box_session() -> Session {
                 triangles: mesh.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),

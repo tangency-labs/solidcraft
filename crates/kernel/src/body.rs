@@ -8,6 +8,10 @@ use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
 use crate::{EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
+/// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
+/// are none (solidcore-ops' own).
+pub use solidcore_ops::section_nearest::SectionNearest;
+
 #[path = "planar_regularize.rs"]
 mod planar_regularize;
 #[path = "planar_sources.rs"]
@@ -4293,11 +4297,15 @@ impl Body {
     /// by turns until the distance stops shrinking by more than `tol`
     /// ([`solidcore_ops::section_nearest::faces_nearest_in_section`]). A face sloping along
     /// `along` does not draw the points out of the plane, as [`Body::closest_to_point`]'s would.
-    /// `None` where a face has no nearest point or no normal at one.
+    /// A face that does not reach the plane, and a distance not settled to `tol`, are said so
+    /// ([`SectionNearest`]), never reported as a distance.
     ///
     /// # Errors
-    /// [`KernelError::Invalid`] for an index past either body's faces or a point that is not
-    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    /// [`KernelError::Invalid`] for an index past either body's faces, an `origin` or `along`
+    /// that is not finite, a zero `along`, a `tol` that is not finite and positive, and a face
+    /// with no normal at a point (a pole, an apex) or no side that faces out, as
+    /// [`Body::face_normal_at`] gives them; [`KernelError::Failed`] for a mesh body and the
+    /// kernel's failure.
     pub fn nearest_in_section(
         &self,
         face: usize,
@@ -4306,13 +4314,13 @@ impl Body {
         origin: [f64; 3],
         along: [f64; 3],
         tol: f64,
-    ) -> Result<Option<([[f64; 3]; 2], f64)>> {
+    ) -> Result<SectionNearest> {
         use solidcore_ops::section_nearest::{SectionFace, faces_nearest_in_section};
         const WHAT: &str = "nearest points in a section";
         let mine = self.exact_form(WHAT)?;
         let theirs = other.exact_form(WHAT)?;
         let faces = [SectionFace { body: &mine.0, order: &mine.1, face }, SectionFace { body: &theirs.0, order: &theirs.1, face: other_face }];
-        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| ops_failure(WHAT, e))
+        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| section_failure(WHAT, e))
     }
 
     /// The closest points of edge `edge` of `other` (over its interval) and faces `faces` and
@@ -5126,6 +5134,18 @@ pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     }
 }
 
+/// [`Body::nearest_in_section`]'s errors: a face's normal refused as [`Body::face_normal_at`]
+/// refuses it (no normal there, a pole or an apex; no side that faces out) is
+/// [`KernelError::Invalid`], as it was when the caller read the normals itself; the rest as
+/// [`ops_failure`].
+fn section_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Degenerate => KernelError::Invalid(format!("{what}: the face has no normal at that point")),
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("{what}: the face has no side that faces out: {why}")),
+        e => ops_failure(what, e),
+    }
+}
+
 /// solidcore-ops' closest points, field for field.
 fn members_closest(c: solidcore_ops::measure::MembersClosest) -> solidcraft_kernel_api::MembersClosest {
     solidcraft_kernel_api::MembersClosest { distance: c.distance, from: c.from, to: c.to }
@@ -5365,4 +5385,44 @@ fn sweep_definition_heap_bytes(d: &brep::sweep::SweepDefinition) -> usize {
         .saturating_add(size_of_val(d.stations.as_slice()))
         .saturating_add(size_of_val(d.half_angles.as_slice()))
         .saturating_add(law)
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    /// A pole or an apex refused by the normal query reaches the caller as `Invalid`, as
+    /// `Body::face_normal_at` gives it; an argument refused stays `Invalid`, a failure `Failed`.
+    #[test]
+    fn a_normal_refused_in_a_section_is_invalid_as_the_face_normal_gives_it() {
+        let what = "nearest points in a section";
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Degenerate), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Two boxes' faces parallel to the section and off it are said not to reach it; a zero or
+    /// not finite direction and a tolerance that is not finite and positive are `Invalid`.
+    #[test]
+    fn a_section_the_faces_do_not_reach_or_cannot_be_read_is_refused() {
+        let face_at = |b: &Body, x: f64| {
+            (0..b.face_count())
+                .find(|&f| b.face_square_level(f, [1.0, 0.0, 0.0].into(), [x, 0.0, 0.0].into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap()
+        };
+        let a = crate::box_solid(Vec3::new(0.0, -5.0, -5.0), Vec3::new(1.0, 5.0, 5.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(2.0, -5.0, -5.0), Vec3::new(3.0, 5.0, 5.0)).unwrap();
+        let (fa, fb) = (face_at(&a, 1.0), face_at(&b, 2.0));
+        let section = |origin: [f64; 3], along: [f64; 3], tol: f64| a.nearest_in_section(fa, &b, fb, origin, along, tol);
+        assert_eq!(section([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1e-9).unwrap(), SectionNearest::OffSection);
+        // across the gap at y = 0: the faces' points 1 apart
+        match section([1.5, 0.0, 0.0], [0.0, 1.0, 0.0], 1e-9).unwrap() {
+            SectionNearest::Found { gap, .. } => assert!((gap - 1.0).abs() < 1e-9, "{gap}"),
+            other => panic!("{other:?}"),
+        }
+        for (along, tol) in [([0.0; 3], 1e-9), ([f64::NAN, 0.0, 0.0], 1e-9), ([1.0, 0.0, 0.0], f64::INFINITY), ([1.0, 0.0, 0.0], 0.0)] {
+            assert!(matches!(section([1.5, 0.0, 0.0], along, tol), Err(KernelError::Invalid(_))), "{along:?} {tol}");
+        }
+    }
 }

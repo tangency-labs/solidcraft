@@ -64,8 +64,8 @@ The STEP reader reads its own surfaces of linear extrusion and of revolution, an
 9. Joins loops of one face that touch at one vertex into one loop through it (`assembly/touching.rs`): a hole whose rim touches the face's outer edge at one point, or two holes that touch. The kernel takes no face whose loops share a vertex ([validity-and-tolerances.md](validity-and-tolerances.md) §4), and the one loop bounds the same region with the same edges and vertices. Loops that touch at two vertices or as a ring (they cut the face in two), or three or more at one vertex, are left as written, and a note names the face and the point.
 10. Raises edge and vertex tolerances to the gaps the geometry measurably has.
 11. Orients an inconsistent closed solid shell by shared-edge parity: the two physical traversals of each shared edge must oppose. This determines relative face sides.
-12. Turns inside out a void that encloses volume of the outer shell's sign when no shell needed parity repair.
-13. Builds the regions and puts everything in the record's canonical order. After parity repair, certifies every shell's signed volume with the kernel's volume enclosure, turns the outer shell outward and the cavities inward, and restores canonical order.
+12. Builds the regions and puts everything in the record's canonical order.
+13. Uses the kernel's volume enclosure to turn an inward outer shell outward and an outward cavity inward, then restores canonical order if it turned a shell. After parity repair, every shell's absolute side must be certified. With consistent sides, an inconclusive cavity keeps its orientation, and an inconclusive outer shell keeps the orientation of the whole body. For a body declared as a solid without voids and with consistent sides, the check uses at most 16,384 enclosure cells even when its spline nets are small.
 14. Checks the record's structure (`record_check::validate`) and its geometry against its topology (`record_check::agreement`).
 
 The result is a `Solid`: the record, each face's and edge's origin, whether it is a sheet, the notes on what was repaired, and the faces turned over.

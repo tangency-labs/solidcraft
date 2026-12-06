@@ -189,6 +189,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyEdgeLinesResult>)
         .params("body: its name, or bodies: several names; show?: bool (default true): false draws the bodies without their edge lines in every visual style (an overlay such as a thin label), true draws them as the style says; saved in the design"),
+    CommandSpec::new("body.triangle_edges", "Triangle Edges", crate::checked!("body.triangle_edges", properties::body_triangle_edges))
+        .icon("eye")
+        .contract(&properties::BODY_TRIANGLE_EDGES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::BodyTriangleEdgesResult>)
+        .params("body: a mesh body's name, or bodies: several; show?: bool (default true): true draws each side of their triangles as a faint line in every visual style, edge lines shown or not, to inspect a mesh; false draws only their outlines; refused for a body that is not a mesh; saved in the design"),
     CommandSpec::new("component.physical_override", "Mass Override", crate::checked!("component.physical_override", properties::physical_override))
         .icon("measure")
         .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
