@@ -49,6 +49,7 @@ mod base;
 mod brep;
 mod curves;
 mod edge;
+pub(crate) use edge::edge_ends;
 mod face;
 mod loops;
 mod seams;
