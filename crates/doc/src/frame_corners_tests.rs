@@ -1,6 +1,6 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use super::*;
 use crate::frame::{self, Anchor};

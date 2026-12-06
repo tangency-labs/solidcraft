@@ -5,7 +5,7 @@ use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_feature_frames::frame_data::{PieceData, Segment};
 use solidcraft_feature_frames::frames_api::{PathFailure, PathRefusal};
 use solidcraft_kernel as kernel;
@@ -373,7 +373,9 @@ pub(super) fn wire_line(w: &solidcraft_sketch::Wire) -> Result<Option<PieceData>
         && let [a, b] = w.fit.as_slice()
     {
         solidcraft_feature_frames::frames_route::stock_line(*a, *b)
-    } else if let [solidcraft_sketch::WireCurve { curve: solidcore_record::brep::Curve::Line { start, end }, interval }] = w.exact.as_slice() {
+    } else if let [solidcraft_sketch::WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Line { start, end }, interval }] =
+        w.exact.as_slice()
+    {
         solidcraft_feature_frames::frames_route::stock_retained_line(Vec3::from(*start), Vec3::from(*end), *interval)
     } else {
         return Ok(None);

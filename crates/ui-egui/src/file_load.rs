@@ -869,8 +869,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         return Ok(());
     }
     default_reuse_import(app, &mut request);
-    if !app.file_picker_busy() && app.file_load.idle() && reuse_open(app, &request).is_some() {
-        return Ok(());
+    if !app.file_picker_busy()
+        && app.file_load.idle()
+        && let Some(reused) = reuse_open(app, &request)
+    {
+        return if request.reply.is_some() { Ok(()) } else { reused };
     }
     if matches!(request.kind, Kind::Open | Kind::Insert) && !request.plugin_import {
         // After `reuse_open`: an already open tab is kept whatever the import preferences say,
