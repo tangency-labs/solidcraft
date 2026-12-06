@@ -4991,6 +4991,65 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 3, "operation": "join", "targets": ["Blob"]}));
 }
 
+/// The owner's case (12-06): a filleted closed spline wall. The round between a wall pushed
+/// straight out of a plane and that plane is built on the profile itself (solidcore's
+/// `fillet_section::wall_plane`), so its rim on the top face is the profile's offset by the
+/// radius as one compact spline, where the traced build made it one cubic Hermite piece per
+/// station (536 control points, every interior knot three times, before #23883 merged the
+/// copies), and a sketch on the top face reads it as one spline of the same size. The rim is
+/// the offset: every point of it lies the radius from the profile (the wall's bottom edge, the
+/// sketch's spline, drawn as 200000 chords) to within a tenth of the round's tolerance.
+#[test]
+fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
+    use solidcraft_kernel::api::record::brep::Curve as RecCurve;
+    let mut s = Session::default();
+    filleted_spline_blob(&mut s);
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "Blob").unwrap();
+    let record = body.body.record();
+    let at_height =
+        |e: &solidcraft_kernel::api::record::brep::Edge, z: f64| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - z).abs() < 1e-6);
+    let spline_points = |e: &solidcraft_kernel::api::record::brep::Edge| match &e.curve {
+        RecCurve::Spline { points, .. } => Some(points.len()),
+        RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
+        _ => None,
+    };
+    let rim = record.edges.iter().find(|e| at_height(e, 10.0) && spline_points(e).is_some()).unwrap();
+    let base = record.edges.iter().find(|e| at_height(e, 0.0) && spline_points(e).is_some()).unwrap();
+    let rim_points = spline_points(rim).unwrap();
+    // at least three times fewer than the traced rail's 536
+    assert!(rim_points < 536 / 3, "the rim holds {rim_points} control points");
+    let eval = |e: &solidcraft_kernel::api::record::brep::Edge| solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+    let (rim_curve, base_curve) = (eval(rim), eval(base));
+    let [b0, b1] = base.interval;
+    let line: Vec<_> = (0..=200_000).map(|i| base_curve.point(b0 + (b1 - b0) * f64::from(i) / 200_000.0).unwrap()).collect();
+    let [r0, r1] = rim.interval;
+    let mut worst = 0.0_f64;
+    for i in 0..=400 {
+        let p = rim_curve.point(r0 + (r1 - r0) * f64::from(i) / 400.0).unwrap();
+        let mut flat = p;
+        flat.z = 0.0;
+        let d = line
+            .windows(2)
+            .map(|w| {
+                let (a, ab) = (w[0], w[1] - w[0]);
+                let t = ((flat - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+                flat.dist(a + ab * t)
+            })
+            .fold(f64::INFINITY, f64::min);
+        worst = worst.max((d - 2.0).abs());
+    }
+    // a tenth of the round's tolerance (4e-5), plus the chords' bulge (under 1e-7)
+    assert!(worst <= 4e-6, "the rim is {worst} mm off the profile's offset");
+    // The sketch on the top face reads it as one spline of that size.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}, "name": "Top"}));
+    let si = inspect(&mut s);
+    let lc = linked_curves(&si);
+    assert_eq!(lc.len(), 1, "one curve for the one rim edge: {lc:?}");
+    let n = lc[0]["points"].as_array().unwrap().len();
+    assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
+}
+
 /// `fillet-rim-sketch-0.51.2.sc`, saved by the released SolidCraft 0.51.2: the filleted blob, a
 /// sketch Top on its top face holding the rim as the two splines s1 and s2 (the budget split the
 /// rail), and Extrude2, a 3 mm boss on the profile named by exactly those curves. The rim is read
