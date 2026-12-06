@@ -1721,19 +1721,24 @@ fn newly_activated_dimension_preserves_focus_through_area_sizing() {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
         let cam = h.app.cam;
         let proj = crate::viewport::Proj { cam, vp: cam.view_proj(960.0 / 600.0, 100.0), rect, bounds: None };
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             super::boxes(&h.app, ui, &proj, &mut tool);
-        });
+        })
+        .textures_delta
+        .clear();
         let pending = ctx.data_mut(|data| data.get_temp::<Option<egui::Id>>(egui::Id::unique("sc_dim_refocus"))).flatten();
         assert_eq!(pending, Some(crate::sketch_dims::box_id(0)), "{command}: initial focus must survive sizing");
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             super::boxes(&h.app, ui, &proj, &mut tool);
-        });
+        })
+        .textures_delta
+        .clear();
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(crate::sketch_dims::box_id(0)), "{command}");
-        let _ =
-            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![egui::Event::Text("25".to_owned())], ..Default::default() }, |ui| {
-                super::boxes(&h.app, ui, &proj, &mut tool);
-            });
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![egui::Event::Text("25".to_owned())], ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
         assert_eq!(tool.dims[0].value, "25", "{command}: typing must reach the newly visible field");
         assert!(tool.dims[0].locked, "{command}: typing must lock the dimension");
     }
