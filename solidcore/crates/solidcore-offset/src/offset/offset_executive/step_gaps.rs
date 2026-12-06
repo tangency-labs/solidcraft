@@ -626,6 +626,11 @@ impl OffsetExecutive {
         segments: &mut Vec<GapSegment>,
     ) -> Result<()> {
         for f in bp1::faces(b, None)? {
+            // (not upstream, #27064) a kept face of a local operation has the input's loops,
+            // its edges and vertices unmoved and none shared with a moved face: no gap.
+            if self.is_kept_offset_face(f) {
+                continue;
+            }
             // Each gap closed changes the loop: look again until none is left (each gap
             // is closed once).
             let mut passes = 0;
@@ -3974,6 +3979,63 @@ mod tests {
         (
             executive, original, offset, face, first, input_face, input_edge,
         )
+    }
+
+    /// In a local operation, the gap search never reads an offset face whose source keeps its
+    /// surface and every edge and vertex: its loops are the input's own and have no gap
+    /// (#27064). Here the face has no face use, which the search reports for a face it reads;
+    /// a kept one is passed over.
+    #[test]
+    fn the_gap_search_passes_over_kept_faces() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::topology::{FaceuseId, RegionId};
+
+        let mut kernel = Kernel::default();
+        let original = Brep::new();
+        let mut b = Brep::new();
+        let shell = b.add_shell().unwrap();
+        let face = b.add_face(shell).unwrap();
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let dummy = ObjectRef {
+            key: ObjectKey(1),
+            type_code: 0,
+        };
+        let key_of = |_: EntityRef| dummy;
+        let curve_ref = |_: EdgeId, _: i64| dummy;
+        let source_lists = |_: bool, _: RegionId| [dummy, dummy];
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut attributes,
+            original_key_of: &key_of,
+            result_key_of: &key_of,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: dummy,
+            merge_identities: None,
+        };
+        let source_fu = FaceuseId::from_index(0);
+        let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
+        exec.relate_faceuse(source_fu, face);
+        let mut search = |exec: &mut OffsetExecutive, b: &mut Brep| {
+            let (mut closed, mut segments) = (Vec::new(), Vec::new());
+            let r = exec.close_gaps_of_faces(
+                &mut kernel,
+                &original,
+                b,
+                1.0e-6,
+                &mut notifications,
+                &mut closed,
+                &mut segments,
+            );
+            (r, closed.len(), segments.len())
+        };
+        // a face that is not kept is read
+        assert!(search(&mut exec, &mut b).0.is_err());
+        exec.kept_faceuses.insert(source_fu);
+        assert_eq!(search(&mut exec, &mut b), (Ok(()), 0, 0));
     }
 
     /// A gap the search cannot close is a defect of the search (the gaps are in the offset

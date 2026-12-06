@@ -145,7 +145,17 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
     let ids = |d: &Drawing| d.dimensions.iter().map(|d| d.id).collect::<Vec<_>>();
     let before = ids(&record);
     let kind = record.dimensions[0].kind.clone();
-    let new = NewDimension { view, kind, offset_mm: None, text: None, decimals: None, override_text: None, choose_diameter: false };
+    let new = NewDimension {
+        view,
+        kind,
+        offset_mm: None,
+        text: None,
+        decimals: None,
+        override_text: None,
+        tolerance: None,
+        choose_diameter: false,
+        fit_sheet: false,
+    };
     let (dimension, read) = placed(&mut s, &mut record, ADD, new).unwrap().unwrap_or_else(|e| panic!("{}", e.error()));
     assert!(!before.contains(&dimension.id) && read.is_some_and(|r| r.status == Status::Ok));
     assert_eq!(ids(&record), before);
@@ -1011,6 +1021,33 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!(read(&run(&mut s, ADD, ordinate(&far, json!([h10])))), ["50.00"]);
 }
 
+/// A corner 30 mm above the origin has a zero horizontal ordinate. On paper the origin's
+/// leader and 0 cover that distance, and the corner 80 mm along still gets its own leader.
+#[test]
+fn an_ordinate_set_prints_one_zero_at_its_origin() {
+    use solidcraft_geom::paper::Item;
+
+    let (mut s, view) = front_view();
+    let kind = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[0, 0, 30], [80, 0, 0]], "direction": "horizontal"}});
+    let added = add(&mut s, view, kind);
+    assert_eq!(added["status"].as_str(), Some("ok"), "{added}");
+
+    let sheet = sheet_now(&s);
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == id).unwrap();
+    let labels: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["0", "80.00"]);
+    let (leaders, _, _) = drawn_parts(&sheet, &added);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+}
+
 /// Each leader of ordinate set `added` on `sheet`, from its point out: its start, how far that is from
 /// the nearest solid line of a view (exactly), how much of the leader lies within 0.05 mm of one
 /// (sampled every 0.01 mm), and its far end. With the box round the views' solid lines.
@@ -1179,6 +1216,89 @@ fn drawn_box(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> Aabb2 {
     crate::drawing_scene::group_bounds(group, &sheet.scene.fonts)
 }
 
+/// A block ends 11 mm below the top of the paper. The usual 10 mm offset leaves too little
+/// room for the extension lines and text. The other side fits, while an explicit offset
+/// still puts the dimension where it was requested.
+#[test]
+fn a_default_linear_dimension_uses_the_side_inside_the_drawing_space() {
+    let (mut s, view) = front_view();
+    let record = &s.drawing("test").unwrap().sheets[0];
+    let paper = record.sheet.size_mm().unwrap();
+    let space = record.drawing_space().unwrap();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [200.0, paper.y - 15.0 - 11.0]}}}));
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    let automatic = run(&mut s, ADD, json!({"view": view, "kind": kind}));
+    let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": 10.0}));
+    let sheet = sheet_now(&s);
+    let bounds = drawn_box(&sheet, &automatic);
+    assert!(space.contains(bounds.min) && space.contains(bounds.max), "the default dimension {bounds:?} leaves {space:?}");
+    assert_eq!(automatic["record"]["offset_mm"], json!(-10.0));
+    assert_eq!(manual["record"]["offset_mm"], json!(10.0));
+    assert!(drawn_box(&sheet, &manual).max.y > paper.y);
+}
+
+/// The box's lower edge is 4 mm above the title block. The usual 10 mm offset puts its
+/// dimension text inside the block, while the opposite offset clears it.
+#[test]
+fn a_default_linear_dimension_keeps_clear_of_the_title_block() {
+    let (mut s, view) = front_view();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "compact"}));
+    let view = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [350.0, 78.0]}}}));
+    let record = &s.drawing("test").unwrap().sheets[0];
+    let space = record.drawing_space().unwrap();
+    let block = record.title_block_outline().unwrap().unwrap();
+    let kind = json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0], "direction": "horizontal"}});
+    let automatic = run(&mut s, ADD, json!({"view": view, "kind": kind}));
+    let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": -10.0}));
+    let sheet = sheet_now(&s);
+    let requested = drawn_box(&sheet, &manual);
+    assert!(space.contains(requested.min) && space.contains(requested.max), "the requested dimension {requested:?} leaves {space:?}");
+    assert!(block.overlaps(&requested), "the requested dimension {requested:?} misses the title block {block:?}");
+    let bounds = drawn_box(&sheet, &automatic);
+    assert!(!block.overlaps(&bounds), "the default dimension {bounds:?} overlaps the title block {block:?}");
+    assert!(space.contains(bounds.min) && space.contains(bounds.max), "the default dimension {bounds:?} leaves {space:?}");
+    assert_eq!(automatic["record"]["offset_mm"], json!(10.0));
+    assert_eq!(manual["record"]["offset_mm"], json!(-10.0));
+}
+
+/// A chain can flip above its points. The taller block's baseline needs both a flip and a
+/// shorter offset to bring its outer row inside the border.
+#[test]
+fn default_chain_and_baseline_sets_fit_inside_the_drawing_space() {
+    for (baseline, height, bottom, fitted_offset) in [(false, 30.0, 11.0, 10.0), (true, 251.0, 17.0, 7.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": height, "body_name": "Block"}));
+        run(&mut s, "solid.chamfer", json!({"body": "Block", "edges": [[80, 20, height]], "distance": 10}));
+        run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+        let view = run(
+            &mut s,
+            "drawing.view.base",
+            json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200.0, bottom + height * 0.5]}),
+        )["view"]
+            .clone();
+        let middle = [70.0, 0.0, height];
+        let kind = if baseline {
+            json!({"baseline": {"origin": [0, 0, 0], "targets": [middle, [80.0, 0.0, 0.0]], "direction": "horizontal"}})
+        } else {
+            json!({"chain": {"points": [[0.0, 0.0, 0.0], middle, [80.0, 0.0, 0.0]], "direction": "horizontal"}})
+        };
+        let automatic = run(&mut s, ADD, json!({"view": view, "kind": kind}));
+        let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": -10.0}));
+        let opposite = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": 10.0}));
+        let sheet = sheet_now(&s);
+        let space = s.drawing("test").unwrap().sheets[0].drawing_space().unwrap();
+        let fits = |bounds: Aabb2| space.contains(bounds.min) && space.contains(bounds.max);
+        let bounds = drawn_box(&sheet, &automatic);
+        assert!(fits(bounds), "default set {kind} draws at {bounds:?}, outside {space:?}");
+        assert_eq!(automatic["record"]["offset_mm"], json!(fitted_offset));
+        assert_eq!(manual["record"]["offset_mm"], json!(-10.0));
+        assert!(drawn_box(&sheet, &manual).min.y < 0.0);
+        assert_eq!(fits(drawn_box(&sheet, &opposite)), !baseline);
+    }
+}
+
 /// An ordinate set moved out past its view's outline keeps off the next view. The block from the front,
 /// and from the top 15 mm above it, as standard views stand about 20 mm apart: a set along the block's
 /// top corners, 10 above, would put its 60.00 over the top view. It goes 10 below instead, where
@@ -1205,6 +1325,44 @@ fn an_ordinate_set_keeps_off_the_view_beside_its_own() {
     let check = run(&mut s, "drawing.check", json!({}));
     let findings = check["findings"].as_array().cloned().unwrap_or_default();
     assert!(findings.iter().all(|f| f["kind"] != "overlapping_views"), "{check}");
+}
+
+/// A Dimension tool's preview of an ordinate set keeps off the view beside its own as the sheet will: laid
+/// out on a copy of the session that draws no views, it reads their boxes as the page last drew them. The
+/// block and its top view 15 mm above, as above: the preview draws the set 10 below, where the sheet does.
+#[test]
+fn an_ordinate_sets_preview_keeps_off_the_view_beside_its_own_as_the_sheet_will() {
+    let (mut s, front, _) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0});
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    let preview = preview_scene(&s, &params).unwrap_or_else(|e| panic!("preview_scene: {e}"));
+    let set = run(&mut s, ADD, params);
+    let drawn = drawn_box(&sheet_now(&s), &set);
+    let previewed = crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts);
+    assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
+}
+
+/// A preview reads a view changed since the page last drew it as the sheet will draw it, not as it was. The
+/// block and its top view 15 mm above, as above, shown; then the top view goes to 1:4, 15 by 10 mm, well
+/// clear of a set 10 above the block. The preview draws the set there, as the sheet does, not below it as
+/// the top view's old box would put it.
+#[test]
+fn an_ordinate_sets_preview_reads_a_view_changed_since_the_page_drew_it_as_the_sheet_will() {
+    let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0});
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(others[0]), "set": {"scale": "1:4"}}));
+    let preview = preview_scene(&s, &params).unwrap_or_else(|e| panic!("preview_scene: {e}"));
+    let set = run(&mut s, ADD, params);
+    let sheet = sheet_now(&s);
+    let (drawn, block) = (drawn_box(&sheet, &set), view_boundary(&sheet, front));
+    assert!(drawn.min.y > block.max.y, "the sheet draws the set {drawn:?} below the block {block:?}");
+    let previewed = crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts);
+    assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
 }
 
 /// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
@@ -1256,6 +1414,35 @@ fn an_ordinate_set_kept_off_another_view_never_leaves_the_paper() {
     assert!(findings.iter().all(|f| f["kind"] != "outside_sheet"), "{check}");
     let over: Vec<_> = findings.iter().filter(|f| f["kind"] == "overlapping_views").map(|f| f["object"]["id"].clone()).collect();
     assert_eq!(over, [set["dimension"].clone()], "{check}");
+}
+
+/// A set stays inside its sheet's drawing space, not only on the paper: ISO 5457 and ASME Y14.1 keep the
+/// drawing inside the border, as a view is held ([`crate::drawing_view::Room`]). The block from the
+/// front 28 mm above the paper's bottom edge, 18 above the border: a set along its bottom corners, 10
+/// below, would stay on the paper but run its numbers past the border into the margin. It goes 10 above
+/// instead, where the drawing space holds it, and stays clear of the title block.
+#[test]
+fn an_ordinate_set_keeps_inside_the_border_not_only_on_the_paper() {
+    let (mut s, front, _) = the_block_beside(&[]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [120.0, 38.0]}}}));
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 0.0], "targets": [[60.0, 0.0, 0.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": -10.0}));
+    let sheet = sheet_now(&s);
+    let block = view_boundary(&sheet, front);
+    assert!((block.min.y - 28.0).abs() < 1e-6, "{block:?}");
+    let d = s.drawing("test").unwrap().clone();
+    let room = crate::drawing_view::Room::on(&d.sheets[0], "test").unwrap();
+    assert!(room.space.min.y > 0.0 && room.space.min.y < block.min.y, "the border lies between the paper's edge and the block: {room:?}");
+    let drawn = drawn_box(&sheet, &set);
+    assert!(room.holds(&drawn), "the set {drawn:?} leaves the drawing space {room:?}");
+    let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    for (start, _, _, end) in &leaders {
+        assert!((start.y - (block.max.y + GAP_MM)).abs() < 1e-6 && (end.y - (block.max.y + 10.0)).abs() < 1e-6, "{start:?} to {end:?}");
+    }
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().cloned().unwrap_or_default();
+    assert!(findings.iter().all(|f| f["kind"] != "outside_sheet"), "{check}");
 }
 
 /// Where no place keeps a set off the views round its own, it stays where it was and Check Drawing lists
@@ -1737,6 +1924,92 @@ fn an_overall_size_reads_to_the_tangent_of_a_round_end() {
     let (mut s, view) = drawn_from(s, NamedView::Top);
     let across = add(&mut s, view, json!({"overall": {"body": "Shaft"}}));
     reads(&across, 32.0, "32.00");
+}
+
+/// A sphere centred at x = 4 with radius 10, cut at x = 7, reaches x = 14 at its tangent.
+/// The remaining cap is 7 mm wide in the front view. Its centre and opposite tangent were cut off.
+#[test]
+fn an_overall_size_reads_to_the_tangent_of_a_spherical_cap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [4, 0, 0], "body_name": "Cap"}));
+    run(&mut s, "solid.box", json!({"length": 25, "width": 40, "height": 40, "corner": [-18, -20, -20], "operation": "cut", "targets": ["Cap"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let added = s.execute(ADD, &json!({"view": ids::encode(view), "kind": {"overall": {"body": "Cap"}}}));
+    assert!(added.is_ok(), "{added:?}");
+    let added = added.unwrap();
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    reads(&read, 7.0, "7.00");
+    // The view centres the cap's outline at (200, 150) at 1:1. The tangent is half the
+    // 7 mm width to its right, at mid-height, and the extension line starts a gap above it.
+    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + GAP_MM);
+    let extensions = layout_lines(&read, "extension_lines");
+    assert!(extensions.iter().any(|line| line.first().is_some_and(|start| start.dist(tangent_start) < 1e-9)), "{read}");
+}
+
+/// A cone's base is the only flat face square to its height.
+#[test]
+fn a_refused_overall_size_names_its_only_square_flat_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": 10, "height": 16, "body_name": "Cone"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Cone", "direction": "vertical"}}}));
+    assert!(refusal.contains("only one flat face square to the view's height"), "{refusal}");
+    assert!(refusal.contains("(16.000 mm)"), "{refusal}");
+}
+
+/// An overall size of a round body is its diameter where no two flat faces bound it (#25951): a
+/// disc of radius 20 and height 10 along Z, called Disc, seen side on from the front, is Ø40 wide
+/// between its silhouettes (the cylinder kind) and 10 high between its end faces (the faces kind,
+/// as before). Seen end on from the top, it is Ø40 across its rim's circle both ways (a diameter).
+/// A box still reads between its two flat faces.
+#[test]
+fn an_overall_size_of_a_round_body_is_its_diameter() {
+    let disc = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Disc"}));
+        s
+    };
+    let (mut s, front) = drawn_from(disc(), NamedView::Front);
+    let width = add(&mut s, front, json!({"overall": {"body": "Disc"}}));
+    reads(&width, 40.0, "Ø40.00");
+    assert_eq!(width["exact"], json!(true), "{width}");
+    assert!(width["record"]["kind"]["cylinder"]["face"]["body"] == "Disc", "{width}");
+    let height = add(&mut s, front, json!({"overall": {"body": "Disc", "direction": "vertical"}}));
+    reads(&height, 10.0, "10.00");
+    assert!(height["record"]["kind"].get("faces").is_some(), "{height}");
+
+    let (mut s, top) = drawn_from(disc(), NamedView::Top);
+    for direction in ["horizontal", "vertical"] {
+        let across = add(&mut s, top, json!({"overall": {"body": "Disc", "direction": direction}}));
+        reads(&across, 40.0, "Ø40.00");
+        assert_eq!(across["record"]["kind"]["radial"]["diameter"], json!(true), "{direction}: {across}");
+    }
+
+    let (mut s, view) = front_view();
+    let width = add(&mut s, view, json!({"overall": {"body": "Box"}}));
+    reads(&width, 80.0, "80.00");
+    assert!(width["record"]["kind"].get("faces").is_some(), "{width}");
+}
+
+/// A shaft or sphere of radius 20 with the side past x = 12 cut away is 32 mm wide in the front
+/// view, from the tangent at x = -20 to the flat at x = 12. Each is saved as a faces dimension.
+#[test]
+fn an_overall_size_of_a_body_with_one_flat_reads_to_its_round() {
+    let flatted = |solid: &str, params: Value| {
+        let mut s = Session::default();
+        run(&mut s, solid, params);
+        run(&mut s, "solid.box", json!({"length": 20, "width": 50, "height": 70, "corner": [12, -25, -25], "operation": "cut", "targets": ["D"]}));
+        drawn_from(s, NamedView::Front)
+    };
+    let (mut s, front) = flatted("solid.cylinder", json!({"radius": 20, "height": 20, "base": [0, 0, -10], "body_name": "D"}));
+    let across = add(&mut s, front, json!({"overall": {"body": "D"}}));
+    reads(&across, 32.0, "32.00");
+    assert!(across["record"]["kind"].get("faces").is_some(), "{across}");
+
+    let (mut s, front) = flatted("solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "D"}));
+    let across = add(&mut s, front, json!({"overall": {"body": "D"}}));
+    reads(&across, 32.0, "32.00");
+    assert!(across["record"]["kind"].get("faces").is_some(), "{across}");
 }
 
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the
@@ -4205,4 +4478,252 @@ fn dimensions_follow_greek_mu_drawing_units_across_templates_undo_and_reopen() {
     let mut opened = reopened(&mut s, drawing, "greek-mu-units.solidcraft");
     assert_eq!(run(&mut opened, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": "\u{3bc}m"}}));
     assert_texts(&mut opened, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+}
+
+/// On an ASME drawing (ANSI B by default, or ISO A3 switched via `drawing.gdt.standard`), linear
+/// dimensions place horizontal unidirectional text inside a broken dimension line
+/// (ASME Y14.5-2018 §1.7.1), including when dragged or on a rotated view; switching to ISO
+/// immediately invalidates the sheet cache back to aligned text above an unbroken line (ISO 129-1).
+#[test]
+fn asme_dimensions_use_unidirectional_horizontal_text_in_a_broken_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 30, "body_name": "Box"}));
+    run(
+        &mut s,
+        "drawing.create",
+        json!({
+            "projection": "third",
+            "units": "mm",
+            "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"},
+            "line_group": "0.7",
+        }),
+    );
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = d.allocate_id(&mut ids::IdSource::seeded(4896)).unwrap();
+    let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
+    d.add_views([Arc::new(View {
+        id: view,
+        sheet,
+        kind: ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) },
+        place: ViewPlace::At([200.0, 150.0]),
+        settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+
+    let horiz = add(&mut s, view, json!({"length": {"edge": [25, 0, 30]}}))["dimension"].clone();
+    let vert = add(&mut s, view, json!({"length": {"edge": [0, 0, 15]}}))["dimension"].clone();
+    let diag = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [50, 0, 30], "direction": "aligned"}}))["dimension"].clone();
+
+    let scene_text_angle = |s: &mut Session, dim: &Value| -> f64 {
+        let dim_id = ids::decode(dim.as_str().unwrap()).unwrap();
+        let scene = run(s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+        let group = scene["scene"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["kind"] == "dimension" && g["object"].as_u64() == Some(dim_id))
+            .unwrap_or_else(|| panic!("no dimension group for {dim}: {scene}"));
+        let text = group["items"].as_array().unwrap().iter().find(|item| item["kind"] == "text").unwrap_or_else(|| panic!("no text item in {group}"));
+        text["angle"].as_f64().unwrap()
+    };
+
+    for dim in [&horiz, &vert, &diag] {
+        let angle = scene_text_angle(&mut s, dim);
+        assert!(angle.abs() < 1e-9, "ASME dimension {dim} text angle should be 0, got {angle}");
+        let inspected = run(&mut s, INSPECT, json!({"dimension": dim}));
+        let lines = layout_lines(&inspected, "dimension_lines");
+        assert_eq!(lines.len(), 2, "ASME dimension {dim} line should be broken in two: {inspected}");
+        let corners = &layout_boxes(&inspected)[0];
+        assert!(
+            corners[1].x > corners[0].x && (corners[1].y - corners[0].y).abs() < 1e-9,
+            "ASME text box {dim} should run horizontally: {corners:?}"
+        );
+    }
+
+    // Vertical dimension text centre sits directly on the vertical dimension line (not shifted left).
+    let vert_inspect = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    let vert_lines = layout_lines(&vert_inspect, "dimension_lines");
+    let vert_box = &layout_boxes(&vert_inspect)[0];
+    let vert_centre = (vert_box[0] + vert_box[1] + vert_box[2] + vert_box[3]) * 0.25;
+    assert!((vert_centre.x - vert_lines[0][0].x).abs() < 1e-9, "text centred on vertical line: {vert_centre:?} {vert_lines:?}");
+
+    // Dragging the vertical dimension's text lands its box centre exactly on the target point.
+    let target = Vec2::new(155.0, 155.0);
+    edit(&mut s, &vert, json!({"text_to_mm": [target.x, target.y]}));
+    let dragged_inspect = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    let dragged_box = &layout_boxes(&dragged_inspect)[0];
+    let dragged_centre = (dragged_box[0] + dragged_box[1] + dragged_box[2] + dragged_box[3]) * 0.25;
+    assert!(dragged_centre.dist(target) < 1e-9, "dragged ASME text centre {dragged_centre:?} != {target:?}");
+
+    // Turning the view 90° keeps ASME text horizontal on the sheet with a broken dimension line.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 90.0}}));
+    assert!(scene_text_angle(&mut s, &horiz).abs() < 1e-9, "rotated view ASME text stays horizontal");
+    let rotated_horiz = run(&mut s, INSPECT, json!({"dimension": &horiz}));
+    assert_eq!(layout_lines(&rotated_horiz, "dimension_lines").len(), 2, "rotated ASME line stays broken: {rotated_horiz}");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 0.0}}));
+
+    // Switching the drawing's standard to ISO invalidates the scene cache and switches to aligned text above an unbroken line.
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "iso"}));
+    let iso_angle = scene_text_angle(&mut s, &vert);
+    assert!((iso_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "ISO vertical text angle should be pi/2, got {iso_angle}");
+    let iso_vert = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    assert_eq!(layout_lines(&iso_vert, "dimension_lines").len(), 1, "ISO line should be unbroken: {iso_vert}");
+
+    // Switching back to ASME restores unidirectional horizontal text.
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    assert!(scene_text_angle(&mut s, &vert).abs() < 1e-9, "restored ASME text angle should be 0");
+    let asme_again = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    assert_eq!(layout_lines(&asme_again, "dimension_lines").len(), 2, "restored ASME line should be broken: {asme_again}");
+
+    // On a default ISO A3 drawing, dimensions start aligned and switch to unidirectional when ASME is chosen.
+    let (mut iso_s, iso_view) = front_view();
+    let iso_sheet = iso_s.drawing("test").unwrap().sheets[0].id;
+    let iso_dim = add(&mut iso_s, iso_view, json!({"length": {"edge": [0, 0, 15]}}))["dimension"].clone();
+    let iso_dim_id = ids::decode(iso_dim.as_str().unwrap()).unwrap();
+    let iso_scene_angle = |s: &mut Session| -> f64 {
+        let scene = run(s, "drawing.scene", json!({"sheet": ids::encode(iso_sheet)}));
+        let group = scene["scene"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["kind"] == "dimension" && g["object"].as_u64() == Some(iso_dim_id))
+            .unwrap();
+        group["items"].as_array().unwrap().iter().find(|item| item["kind"] == "text").unwrap()["angle"].as_f64().unwrap()
+    };
+    assert!((iso_scene_angle(&mut iso_s) - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "A3 default is ISO aligned");
+    run(&mut iso_s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    assert!(iso_scene_angle(&mut iso_s).abs() < 1e-9, "A3 switched to ASME is unidirectional");
+}
+
+/// Adding, editing, undoing, reopening, exporting, and checking drawing dimensions with
+/// symmetric ± deviations, unequal stacked deviations, limits, and ISO 286 fit codes (#26390).
+#[test]
+fn a_dimension_tolerance_or_fit_adds_edits_undoes_reopens_exports_and_passes_check() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 24, "base": [10, -2, 10], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let drawing = s.drawing("test").unwrap().id;
+    let view_id = ids::encode(view);
+
+    // 1. Symmetric ± deviation: 20 ±0.1
+    let sym = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"length": {"edge": [10, 0, 20]}}, "decimals": 0, "tolerance": {"plus": 0.1, "minus": 0.1}}),
+    );
+    reads(&sym, 20.0, "20 ±0.1");
+    assert_eq!(sym["measured_text"], json!("20"));
+    assert_eq!(sym["record"]["tolerance"], json!({"plus": 0.1, "minus": 0.1}));
+
+    // 2. Limits: 20.1 / 19.9
+    let lim = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"length": {"edge": [10, 0, 0]}}, "decimals": 0, "tolerance": {"upper": 20.1, "lower": 19.9}}),
+    );
+    reads(&lim, 20.0, "20.1/19.9");
+    assert_eq!(lim["record"]["tolerance"], json!({"upper": 20.1, "lower": 19.9}));
+
+    // 3. Fit code on hole diameter: Ø12 H7
+    let hole = json!({"body": "Box", "index": round_index(&s, [10.0, 0.0, 10.0], 6.0)});
+    let fit = run(&mut s, ADD, json!({"view": view_id, "kind": {"radial": {"edge": hole}}, "decimals": 0, "tolerance": {"fit": "H7"}}));
+    reads(&fit, 12.0, "Ø12 H7");
+    assert_eq!(fit["record"]["tolerance"], json!({"fit": "H7"}));
+
+    // `drawing.check` sees none of these as Overridden (unlike raw override_text without {value}).
+    let checked = run(&mut s, "drawing.check", json!({}));
+    assert_eq!(checked["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "overridden").count(), 0, "{checked}");
+
+    // Edit to unequal stacked deviations, undo, redo, and clear with `null`.
+    let sym_id = sym["dimension"].clone();
+    let edited = edit(&mut s, &sym_id, json!({"tolerance": {"plus": 0.2, "minus": 0.05}}));
+    assert_eq!(edited["changed"], json!(["tolerance"]));
+    reads(&run(&mut s, INSPECT, json!({"dimension": sym_id})), 20.0, "20 +0.20/−0.05");
+
+    run(&mut s, "edit.undo", json!({}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": sym_id})), 20.0, "20 ±0.1");
+    run(&mut s, "edit.redo", json!({}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": sym_id})), 20.0, "20 +0.20/−0.05");
+
+    // SVG and DXF export succeed with stacked deviations, stacked limits, and fit code.
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    assert!(run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}))["svg"].as_str().is_some());
+    assert!(run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "dxf"}))["dxf"].as_str().is_some());
+
+    // Save and reopen preserves all tolerance records and formatted texts.
+    let mut opened = reopened(&mut s, drawing, "dimension-tolerance.solidcraft");
+    reads(&run(&mut opened, INSPECT, json!({"dimension": sym_id})), 20.0, "20 +0.20/−0.05");
+    reads(&run(&mut opened, INSPECT, json!({"dimension": lim["dimension"]})), 20.0, "20.1/19.9");
+    reads(&run(&mut opened, INSPECT, json!({"dimension": fit["dimension"]})), 12.0, "Ø12 H7");
+
+    // Clearing tolerance restores plain nominal display.
+    let cleared = edit(&mut opened, &sym_id, json!({"tolerance": null}));
+    assert_eq!(cleared["changed"], json!(["tolerance"]));
+    reads(&run(&mut opened, INSPECT, json!({"dimension": sym_id})), 20.0, "20");
+    assert_eq!(run(&mut opened, INSPECT, json!({"dimension": sym_id}))["record"].get("tolerance"), None);
+}
+
+/// Tolerance conversions follow drawing units (`in` <-> `mm`) and degrees on angle dimensions,
+/// compose with `{value}` templates, warn when rounding moves nominal outside tolerance, and
+/// refuse invalid inputs.
+#[test]
+fn tolerance_respects_drawing_units_angles_overrides_and_refusals() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 25.4, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let view_id = ids::encode(view);
+
+    // Inch drawing scales tolerance input from inches and stays physical when switched back to mm.
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let inch_dim =
+        run(&mut s, ADD, json!({"view": view_id, "kind": {"length": {"edge": [12.7, 0, 10]}}, "tolerance": {"plus": 0.01, "minus": 0.01}}));
+    reads(&inch_dim, 25.4, "1.00 ±0.01");
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": inch_dim["dimension"]})), 25.4, "25.40 ±0.254");
+
+    // Angle dimension takes degrees and prints degree marks on tolerances; fit code is refused.
+    let top_edge = json!({"body": "Box", "index": edge_index(&s, [0.0, 0.0, 10.0], [25.4, 0.0, 10.0])});
+    let left_edge = json!({"body": "Box", "index": edge_index(&s, [0.0, 0.0, 0.0], [0.0, 0.0, 10.0])});
+    let ang = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"angle": {"a": top_edge, "b": left_edge}}, "decimals": 0, "tolerance": {"plus": 0.5, "minus": 0.5}}),
+    );
+    reads(&ang, 90.0, "90° ±0.5°");
+    let bad_angle_fit = s.execute(ADD, &json!({"view": view_id, "kind": {"angle": {"a": top_edge, "b": left_edge}}, "tolerance": {"fit": "H7"}}));
+    assert!(bad_angle_fit.is_err());
+
+    // Override template with `{value}` combines cleanly with tolerance.
+    let wrapped = edit(&mut s, &inch_dim["dimension"], json!({"override_text": "W = {value}"}));
+    assert_eq!(wrapped["changed"], json!(["override_text"]));
+    reads(&run(&mut s, INSPECT, json!({"dimension": inch_dim["dimension"]})), 25.4, "W = 25.40 ±0.254");
+
+    // Rounding nominal outside tolerance surfaces a warning in inspect.
+    let rounded_out = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"length": {"edge": [12.7, 0, 0]}}, "decimals": 0, "tolerance": {"plus": 0.1, "minus": 0.1}}),
+    );
+    assert!(
+        rounded_out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|t| t.contains("outside its tolerance"))),
+        "{rounded_out}"
+    );
+
+    // Invalid tolerances are refused.
+    for bad in [
+        json!({"plus": 0.1, "minus": -0.1}),
+        json!({"plus": 0.0, "minus": 0.0}),
+        json!({"upper": 19.9, "lower": 20.1}),
+        json!({"fit": "H99"}),
+        json!({"fit": "I7"}),
+    ] {
+        let err = refused(&mut s, json!({"view": view_id, "kind": {"length": {"edge": [12.7, 0, 10]}}, "tolerance": bad}));
+        assert!(!err.is_empty());
+    }
 }

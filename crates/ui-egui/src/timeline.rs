@@ -159,8 +159,7 @@ fn transport_view(app: &SolveApp) -> crate::timeline_fold::View {
     if side_history {
         return crate::timeline_fold::View::of(doc, None, app.tree.history_show_hidden);
     }
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden)
+    crate::timeline_fold::component_view(app)
 }
 
 /// The History controls' menu: shows or hides the Play button, and — when the design marks any
@@ -187,10 +186,11 @@ pub(crate) fn transport_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
 /// components marked out of it, keeps the folders, which can hold features it does not show
 /// (#15969). The features are those the bar draws, not the stepping view ([`transport_view`]),
 /// which with `history_steps_component` off also lists the components marked out of the bar.
+/// A cut another component owns that the bar lists because it changed one of this component's
+/// bodies stays: it belongs to that component's history (#25288).
 pub(crate) fn clear_targets(app: &SolveApp) -> (Vec<u64>, Vec<u64>) {
     let doc = &app.session.doc;
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    let view = crate::timeline_fold::owned_view(app);
     match view.shown() {
         None => {
             let features = doc.features.iter().map(|f| f.id).collect();
@@ -429,6 +429,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Sphere { .. } => "sphere",
         FeatureKind::Torus { .. } => "torus",
         FeatureKind::Cone { .. } => "cone",
+        FeatureKind::Wedge { .. } => "wedge",
         FeatureKind::Combine { .. } => "combine",
         FeatureKind::FingerJoint { .. } => "finger_joint",
         FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Rectangular { .. }, .. } => "pattern_rect",
@@ -795,9 +796,8 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
     }
     let marker = doc.marker.unwrap_or(doc.features.len());
-    // The features the bar shows (`timeline_scope`), as it draws them.
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    // The features the bar shows (`timeline_scope`), less those another component owns (#25288).
+    let view = crate::timeline_fold::owned_view(app);
     if let Some((label, ids)) = after_marker(app, id, index, marker, view.shown()) {
         // Its own id, so `ui.menuPick` can tell it from Delete.
         v.push(Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({ "features": ids })));
@@ -2026,6 +2026,93 @@ mod tests {
         assert_eq!(names(View::of(doc, Some(&within), true)), ["CopyBox", "InnerBox"], "Copy owns CopyBox and InnerBox");
     }
 
+    /// Parts A and B, each with a box, and a cut `CutBoth` made while A was active that changes
+    /// both boxes (#25288). Returns the cut's id and A's id.
+    fn two_parts_one_cut(h: &mut Harness) -> (u64, u64) {
+        h.app.run("component.create", json!({ "name": "A" })).unwrap();
+        h.app.run("solid.box", json!({ "length": 10, "width": 10, "height": 10, "name": "BoxA", "body_name": "BoxA" })).unwrap();
+        h.app.run("component.activate", json!({ "component": "root" })).unwrap();
+        h.app.run("component.create", json!({ "name": "B" })).unwrap();
+        h.app
+            .run("solid.box", json!({ "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "BoxB", "body_name": "BoxB" }))
+            .unwrap();
+        h.app.run("component.activate", json!({ "component": "A" })).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({
+                    "corner": [-1, -1, 4],
+                    "length": 40,
+                    "width": 14,
+                    "height": 2,
+                    "operation": "cut",
+                    "targets": ["BoxA", "BoxB"],
+                    "name": "CutBoth"
+                }),
+            )
+            .unwrap();
+        let doc = &h.app.session.doc;
+        let cut = doc.features.iter().find(|f| f.name == "CutBoth").expect("the cut is a feature");
+        let a = doc.components.iter().find(|c| c.name == "A").expect("part A").id;
+        (cut.id, a)
+    }
+
+    /// A cut made while one component is active still shows in the other component's History
+    /// when that cut changed its body (#25288). The cut stays owned by the component that was
+    /// active.
+    #[test]
+    fn a_cut_that_changes_another_components_body_shows_in_that_components_history() {
+        let mut h = Harness::new();
+        let (cut_id, a) = two_parts_one_cut(&mut h);
+        let cut_owner = h.app.session.doc.feature(cut_id).map(|f| f.component);
+        assert_eq!(cut_owner, Some(a), "the cut stays on the component that was active");
+        let names = |app: &crate::SolveApp| {
+            let view = crate::timeline_fold::component_view(app);
+            view.indices(0, view.len()).iter().map(|i| app.session.doc.features[*i].name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&h.app), ["BoxA", "CutBoth"], "A's history lists the cut it owns");
+        h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+        assert_eq!(names(&h.app), ["BoxB", "CutBoth"], "B's history lists the cut that changed BoxB");
+        let built = h.app.session.body_features();
+        assert!(built.get("BoxB").is_some_and(|ids| ids.contains(&cut_id)), "the cut did change BoxB");
+    }
+
+    /// Clearing B's History, or deleting after the marker in it, leaves A's cut in the design and
+    /// owned by A, though B's History lists it (#25288).
+    #[test]
+    fn clearing_a_components_history_keeps_another_components_cut() {
+        let mut h = Harness::new();
+        let (cut_id, a) = two_parts_one_cut(&mut h);
+        h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+        h.app
+            .run("solid.box", json!({ "corner": [20, 20, 0], "length": 5, "width": 5, "height": 5, "name": "BoxB2", "body_name": "BoxB2" }))
+            .unwrap();
+        let id = |app: &crate::SolveApp, name: &str| app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id).expect("feature");
+        let (box_b, box_b2) = (id(&h.app, "BoxB"), id(&h.app, "BoxB2"));
+        let (features, groups) = crate::timeline::clear_targets(&h.app);
+        assert_eq!((features, groups), (vec![box_b, box_b2], vec![]), "Clear History on B deletes only B's own features");
+
+        // The marker before BoxB: Delete after marker on BoxB2 offers B's features, not A's cut.
+        h.app.run("timeline.roll_to", json!({ "position": 1 })).unwrap();
+        let offered =
+            crate::timeline::feature_items(&h.app, box_b2).into_iter().find(|item| item.id == "ui.deleteAfterMarker").and_then(|item| item.params);
+        assert_eq!(offered, Some(json!({ "features": [box_b, box_b2] })), "Delete after marker on B leaves A's cut");
+        h.app.run("timeline.roll_to", json!({ "position": 4 })).unwrap();
+
+        // Clear History asks first, naming A's cut, which works on BoxB too, and offers to delete
+        // only B's features; Delete there deletes those.
+        crate::timeline::clear_history(&mut h.app);
+        let asked = h.app.dialog.take().map(|dialog| dialog.kind);
+        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail }) = asked else {
+            panic!("Clear History asks before deleting a feature A's cut works on");
+        };
+        assert_eq!((features.as_slice(), with.as_slice(), fail.as_slice()), (&[box_b, box_b2][..], &[][..], &["CutBoth".to_string()][..]));
+        h.app.run("timeline.delete", crate::timeline::delete_params(&features, &groups)).unwrap();
+        let doc = &h.app.session.doc;
+        assert!(doc.feature(box_b).is_none() && doc.feature(box_b2).is_none(), "B's features are gone");
+        assert_eq!(doc.feature(cut_id).map(|f| f.component), Some(a), "A's cut is still in the design and still A's");
+    }
+
     #[test]
     fn history_status_translates_prefixes_and_both_diagnostics() {
         crate::i18n::install();
@@ -2192,7 +2279,7 @@ mod tests {
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
             ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point() }),
-            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into() }),
+            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
@@ -2203,7 +2290,7 @@ mod tests {
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
             ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None }),
-            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into() }),
+            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));
@@ -3393,6 +3480,7 @@ mod tests {
             triangles: [0, 1, 2].into(),
             color: None,
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         };
         let imported = doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Import Scan")).unwrap();
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());

@@ -525,7 +525,11 @@ impl Harness {
             if page.contains(at) {
                 return Ok(point);
             }
-            self.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":if at.y < page.top() {100} else {-100}}));
+            // Scroll by the widget's distance from the page's middle, at least a notch: each scroll
+            // waits out the wheel's smoothing below, and a notch at a time took about 17 s to reach
+            // the driver choice on the 3D mouse page of Preferences (#25666).
+            let distance = (at.y - page.center().y).abs().max(100.0);
+            self.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":if at.y < page.top() {distance} else {-distance}}));
             // Follow the wheel's actual smoothing, rather than clicking its moving content.
             for _ in 0..120 {
                 if self.ctx.input(|input| !input.is_scrolling()) {

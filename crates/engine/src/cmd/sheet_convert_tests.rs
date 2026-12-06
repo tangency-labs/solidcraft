@@ -2511,6 +2511,42 @@ fn walls_standing_apart_round_an_opening_convert_with_their_corners_cut_on_the_d
     assert!((four - ring).abs() < 1e-6, "walls apart {four}, ring {ring}");
 }
 
+/// Walls standing apart at a corner of the plate's outline, not of an opening, are no opening's
+/// corner: a 200 x 150 plate 0.8 thick (GI_0.8T) with walls 0.8 thick and 20 high on its south
+/// and west edges, their outer faces on the edges, each ending `gap` short of the other's inner
+/// face. Their lines on the plate's top face stop `gap` short of where they cross, and the plate's
+/// square between their ends lies past both, as round an opening's corner; but the plate runs on
+/// past the square, and the walls lie flat outward, away from each other. They convert as they
+/// did before walls standing apart round an opening did: as walls standing further apart than the
+/// sheet's thickness, which no corner of an opening reaches, with nothing cut at the corner.
+/// Walls apart by 0.5 or 0.8 were refused for a while ("the slit that parts two walls at a corner
+/// of an opening would cut the sheet apart").
+#[test]
+fn walls_standing_apart_at_a_corner_of_the_plates_outline_convert_as_walls_further_apart_do() {
+    let tray = |gap: f64| {
+        let mut s = Session::default();
+        let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "corner_relief_shape": "tear", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tray"}));
+        run(&mut s, "solid.box", json!({"corner": [-99.2 + gap, -75, 0.8], "length": 199.2 - gap, "width": 0.8, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [-100, -74.2 + gap, 0.8], "length": 0.8, "width": 149.2 - gap, "height": 20, "operation": "join"}));
+        let r = run(&mut s, "sheet.convert", json!({"body": "Tray", "face": [0, 0, 0.8], "bends": [[0, -74.2, 0.8], [-99.2, 0, 0.8]]}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let f = flat(&mut s);
+        let mut lengths: Vec<f64> =
+            f["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect();
+        lengths.sort_by(f64::total_cmp);
+        (r["warning"].clone(), m["bodies"][0]["kernel"]["shells"].clone(), volume(&mut s), lengths)
+    };
+    let (warning, shells, folded, lengths) = tray(2.0);
+    assert!(warning.is_null() && shells == 1 && lengths.len() == 2, "{warning} {shells} {lengths:?}");
+    for gap in [0.5, 0.8] {
+        let (w, sh, v, l) = tray(gap);
+        assert!(w.is_null() && sh == 1, "{gap}: {w} {sh}");
+        assert!((v - folded).abs() < 1e-6 && l.iter().zip(&lengths).all(|(a, b)| (a - b).abs() < 1e-6), "{gap}: {v} {l:?} vs {folded} {lengths:?}");
+    }
+}
+
 /// #11903's B_SOLID: a ring of walls 0.8 thick and 20 high round the 100 x 80 opening, closed
 /// where they meet, read from the plate's top face (GI_0.8T: R 0.5, K 0.44, gap 0.5). Laid flat in
 /// the opening, the walls would both take the square at each corner: each corner is cut on its

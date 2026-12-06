@@ -177,6 +177,14 @@ pub struct SurfaceConversion {
     pub modelled_radii: Vec<(usize, f64)>,
     /// The rule's bend radius, every bend's.
     pub rule_radius: f64,
+    /// The widest gap (mm) the rule can have at the body's corners where two flanges stand apart
+    /// and close, without cutting the body's flanges back: the least over those corners, where the
+    /// body's flanges lie within it of the corner's mitre line (see [`solidcraft_feature_sheet_metal::flat::rip_gap_limit`]). None where
+    /// no corner closed, or one's flanges are not straight-sided.
+    pub own_gap: Option<f64>,
+    /// Where Recognize cut flanges back, each as `at` shows it: the corners whose flanges stand
+    /// closer than the rule's gap lets them.
+    pub cut_corners: Vec<String>,
     /// The flat's pieces, cut once for both the flat and the folded solid.
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
@@ -1217,6 +1225,19 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
     match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
+    }
+}
+
+/// The gap `rule` can have where `mb`'s flanges stand apart at a corner without cutting them back
+/// (#24293): the least over the corners Recognize closes, read as [`convert_surfaces`] closes them
+/// (see [`SurfaceConversion::own_gap`]). `None` where it closes none, or the body does not convert
+/// under `rule`.
+pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
+    let plain = crate::sheet_plain_threads::plain_threads(mb);
+    let source = plain.as_ref().map_or(mb, |(p, _)| p);
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world) {
+        Ok(Reading::Converted(c)) => c.own_gap,
+        _ => None,
     }
 }
 
@@ -2746,11 +2767,19 @@ fn read_surfaces(
     };
     let before: Vec<Option<(Vec2, Vec2)>> = model.joints.iter().map(ends_of).collect();
     let body_joints = model.joints.clone();
+    let (mut own_gap, mut cut_corners) = (None::<f64>, Vec::new());
     for j in 0..made {
         if before.get(j).copied().flatten().is_some() {
-            let (_, next_origins) =
-                crate::sheet_surface_features::close_corners_on(&mut model, &panel_origins, &framed, rule.gap, j, Some(&body_joints), &|_, _| false)?;
-            panel_origins = next_origins;
+            let closed = close_body_corners(&mut model, &panel_origins, &framed, rule.gap, j, &body_joints, tol)?;
+            panel_origins = closed.origins;
+            own_gap = match (own_gap, closed.limit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if recognizing {
+                cut_corners
+                    .extend(closed.cut.iter().map(|(panel, c)| places.get(*panel).map_or(String::new(), |place| at(place.point(c.extend(0.0))))));
+            }
         }
     }
     // A point on each new rip's edge, as each joint has.
@@ -2780,10 +2809,10 @@ fn read_surfaces(
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
         let n = opening_corners.len();
         let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        let (volume, less) = ((given_up * t).abs(), if given_up < 0.0 { "more" } else { "less" });
         notes.push(format!(
-            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {:.3} mm³ less",
-            at(p),
-            given_up * t
+            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {volume:.3} mm³ {less}",
+            at(p)
         ));
     }
     // Where the rule's tooling changes the body, say so.
@@ -2889,6 +2918,8 @@ fn read_surfaces(
         recesses,
         modelled_radii,
         rule_radius: rule.bend_radius,
+        own_gap,
+        cut_corners,
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,
         rip_origins,
@@ -2959,6 +2990,57 @@ fn ring_tol(dev: &Development) -> f64 {
         .reduce(|a, b| a.union(&b))
         .map_or(0.0, |b| b.size().len());
     (size * 1e-6).max(1e-6)
+}
+
+/// What closing the corners of one bend left (see [`close_body_corners`]).
+struct ClosedCorners {
+    origins: Vec<RegionOrigins>,
+    /// The widest gap the corners' rips could have without cutting the body's flanges back.
+    limit: Option<f64>,
+    /// Each corner whose flanges the rule's gap cuts back: its panel, and the corner there.
+    cut: Vec<(usize, Vec2)>,
+}
+
+/// The corners where the bend `j` meets a bend of the body's, closed as [`close_corners_on`] closes
+/// a flanged sheet's, its rips the rule's `gap` wide: only a corner the body left open closes, and
+/// the body's flanges stand some way apart there already. A rip of the rule's gap cuts each flange
+/// back from the corner's mitre line by a length that grows with the gap (see
+/// [`solidcraft_feature_sheet_metal::Lap::cuts`]), so a gap wider than the body's own cuts the body's
+/// flanges back, and a gap the body's own to within `tol` would leave a step of that size where the
+/// cut meets the flange's end, a sliver no face is built from. The gap is the body's own where it
+/// lies within `tol` of it (the cut moves a flange's end by less than `tol`: the geometry's own
+/// tolerance, a millionth of the body's size). Wider, the rule's gap stands and the corner is said
+/// to be cut back.
+#[allow(clippy::too_many_arguments)]
+fn close_body_corners(
+    model: &mut Sheet,
+    origins: &[RegionOrigins],
+    places: &[Option<Rigid3>],
+    gap: f64,
+    j: usize,
+    body_joints: &[Joint],
+    tol: f64,
+) -> Result<ClosedCorners> {
+    let t = model.thickness;
+    let before = model.clone();
+    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let limits: Vec<(f64, f64, usize, Vec2)> = model
+        .joints
+        .iter()
+        .skip(before.joints.len())
+        .filter_map(|joint| solidcraft_feature_sheet_metal::flat::rip_gap_limit(&before, joint, t))
+        .collect();
+    let Some(&(limit, slope, ..)) = limits.iter().min_by(|x, y| x.0.total_cmp(&y.0)) else {
+        return Ok(ClosedCorners { origins: next, limit: None, cut: Vec::new() });
+    };
+    // A flange end moves by `slope` for each mm of gap.
+    if gap != limit && (gap - limit).abs() * slope <= tol {
+        *model = before;
+        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
+    }
+    let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
+    Ok(ClosedCorners { origins: next, limit: Some(limit), cut })
 }
 
 /// The corners of an opening that two walls of `model` meet at, cut on their diagonals (#11903):
@@ -3048,7 +3130,7 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
             // Each wall cut back along the slit's side facing it, carried on across its bend: what
             // lies on the corner's side of that line goes. A wall standing apart first runs on to
             // the corner, as walls meeting there do: the cut leaves it what its bend needs to run
-            // on to the slit's side, and it gives up only what it had.
+            // on to the slit's side.
             let shorts = apart.map(|(_, short)| short);
             for (j, on, side, w, an, wside, bend, at_end, short) in [
                 (j1, on1, side1, w1, an1, wside1, bend1, end1, shorts.map(|s| s.0)),
@@ -3105,7 +3187,9 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                 let ([trimmed], [torigins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
                     return err("not supported yet: a wall at a corner of an opening that cutting it on the corner's diagonal leaves in pieces");
                 };
-                given_up += (wall.area().abs() - trimmed.area().abs()).max(0.0);
+                // What the wall had less what it keeps: a wall standing apart may keep more of
+                // the strip it ran on with than the cut takes of its own.
+                given_up += wall.area().abs() - trimmed.area().abs();
                 if let Some(panel) = model.panels.get_mut(*w) {
                     panel.region = trimmed.clone();
                 }
