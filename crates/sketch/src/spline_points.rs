@@ -100,7 +100,7 @@ impl Sketch {
         }
         let end = if at_start { pts.first() } else { pts.last() }.copied().ok_or_else(|| SketchError::Invalid("empty spline".into()))?;
         let joined = self.curves.iter().enumerate().any(|(i, c)| i != ci && c.kind.uses(end))
-            || self.constraints.iter().any(|k| {
+            || self.driving_constraints().any(|k| {
                 let (points, curves) = k.kind.indices();
                 points.contains(&end) || (curves.contains(&ci) && matches!(k.kind, ConstraintKind::Tangent { .. } | ConstraintKind::Smooth { .. }))
             });
@@ -193,7 +193,7 @@ impl Sketch {
         let own = |c: &crate::model::Curve| c.spline_handle_of.as_deref() == Some(spline_id.as_str());
         if !periodic && (at == 0 || at == last) {
             let joined = self.curves.iter().enumerate().any(|(i, c)| i != ci && !own(c) && c.kind.uses(p))
-                || self.constraints.iter().any(|k| {
+                || self.driving_constraints().any(|k| {
                     let (points, curves) = k.kind.indices();
                     points.contains(&p) || (curves.contains(&ci) && matches!(k.kind, ConstraintKind::Tangent { .. } | ConstraintKind::Smooth { .. }))
                 });

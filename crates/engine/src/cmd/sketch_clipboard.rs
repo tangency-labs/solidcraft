@@ -79,6 +79,8 @@ pub struct ClipConstraint {
     pub kind: ConstraintKind,
     pub param: Option<(String, String)>,
     pub driven: bool,
+    /// Suppressed in the original: the copy is too, so it drives nothing until restored (#26053).
+    pub suppressed: bool,
     pub text: Option<Vec2>,
 }
 
@@ -93,6 +95,8 @@ pub struct ClipExternalEqual {
     pub external_id: String,
     /// `true` when the external curve was `a` in `Equal { a, b }`, `false` when it was `b`.
     pub external_first: bool,
+    /// The original Equal is suppressed, so is the re-attached one (#26053).
+    pub suppressed: bool,
 }
 
 /// A group whose members were all copied: a paste makes a new group of their copies.
@@ -219,7 +223,7 @@ fn external_equal(cmap: &BTreeMap<usize, usize>, sk: &Sketch, a: usize, b: usize
         _ => return None,
     };
     let external_id = sk.curves.get(ext_idx)?.id.clone();
-    Some(ClipExternalEqual { copied, external_id, external_first })
+    Some(ClipExternalEqual { copied, external_id, external_first, suppressed: false })
 }
 
 /// The clipboard copy of the entities `ids` of sketch `id` (`sk`, in `doc`), and what it holds.
@@ -332,8 +336,9 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         if !kind.remap(&|q| pmap.get(&q).copied(), &|k| cmap.get(&k).copied()) {
             if !whole
                 && let ConstraintKind::Equal { a, b } = c.kind
-                && let Some(eq) = external_equal(&cmap, sk, a, b)
+                && let Some(mut eq) = external_equal(&cmap, sk, a, b)
             {
+                eq.suppressed = c.suppressed;
                 clip.external_equals.push(eq);
             }
             continue;
@@ -343,7 +348,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             None => (format!("{}", kind.value().unwrap_or_default()), if kind.is_angle() { "rad".into() } else { "mm".into() }),
         });
         copied.insert(c.id.as_str(), clip.constraints.len());
-        clip.constraints.push(ClipConstraint { kind, param, driven: c.driven, text: c.text });
+        clip.constraints.push(ClipConstraint { kind, param, driven: c.driven, suppressed: c.suppressed, text: c.text });
     }
     for (b, mut group) in whole_groups {
         group.held = holds.get(b.id.as_str()).into_iter().flatten().filter_map(|h| copied.get(h.as_str()).copied()).collect();
@@ -632,28 +637,66 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     let mut cons = Vec::new();
     // Each clipboard constraint's id in the sketch, once pasted.
     let mut pasted: Vec<Option<String>> = Vec::with_capacity(clip.constraints.len());
+    // The constraints this paste really made (not a kept one a pasted one said the same as).
+    let mut fresh: Vec<String> = Vec::new();
     for c in &clip.constraints {
         let mut kind = c.kind.clone();
         if !kind.remap(&|q| pts.get(q).copied(), &|k| made.get(k).copied()) {
             pasted.push(None);
             continue;
         }
+        // A suppressed twin of one already made by this paste (an old or hand-edited file)
+        // leaves the first's state alone: saying it again must not bring a suppressed one back.
+        // A driving twin always goes on to add_constraint, which brings a suppressed one back.
+        if c.suppressed {
+            let twin = sk.same_constraint(&kind).filter(|t| fresh.iter().any(|f| f == t)).map(str::to_string);
+            if let Some(twin) = twin {
+                pasted.push(Some(twin));
+                continue;
+            }
+        }
         // Each pasted dimension gets its own parameter, with the same expression.
-        let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
+        // A constraint kind that takes no dimension gets none (a hostile clip may carry one).
+        let param = c.param.as_ref().filter(|_| kind.is_dimension()).map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
+        let before = sk.constraints.len();
         let id = sk.add_constraint(kind, param)?;
-        if let Some(nc) = sk.constraints.last_mut() {
+        // Only a constraint that is really new takes the copied state: one that said the same as
+        // a kept one (add_constraint answers with that one) must leave the kept one as it is.
+        if sk.constraints.len() > before
+            && let Some(nc) = sk.constraints.iter_mut().find(|k| k.id == id)
+        {
             nc.driven = c.driven;
+            nc.suppressed = c.suppressed;
             nc.text = c.text;
+            fresh.push(id.clone());
         }
         pasted.push(Some(id.clone()));
-        cons.push(id);
+        if !cons.contains(&id) {
+            cons.push(id);
+        }
     }
     if same_sketch {
         for eq in &clip.external_equals {
             let Some(&copied_idx) = made.get(eq.copied) else { continue };
             let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
             let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
-            cons.push(sk.add_constraint(ConstraintKind::Equal { a, b }, None)?);
+            let kind = ConstraintKind::Equal { a, b };
+            // A suppressed twin of one this paste already made leaves that one as it is; a driving
+            // one goes on to add_constraint, which brings a suppressed twin back to driving.
+            if eq.suppressed && sk.same_constraint(&kind).is_some_and(|t| fresh.iter().any(|f| f == t)) {
+                continue;
+            }
+            let before = sk.constraints.len();
+            let id = sk.add_constraint(kind, None)?;
+            if sk.constraints.len() > before
+                && let Some(nc) = sk.constraints.iter_mut().find(|c| c.id == id)
+            {
+                nc.suppressed = eq.suppressed;
+                fresh.push(id.clone());
+            }
+            if !cons.contains(&id) {
+                cons.push(id);
+            }
         }
     }
     for b in &clip.groups {

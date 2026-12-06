@@ -826,6 +826,9 @@ pub struct Constraint {
     /// A driven (reference) dimension: it measures, it does not constrain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub driven: bool,
+    /// Kept in the design but left out of every solve (#26053). Drawn greyed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
     /// For a driven dimension: the read-only parameter name exposing its measured value (#14426).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driven_param: Option<String>,
@@ -833,6 +836,29 @@ pub struct Constraint {
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec2>,
+}
+
+/// Why a constraint cannot be suppressed (#26053), for a panel to show before the click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuppressRefusal {
+    /// A group holds it.
+    Held,
+    /// A driven dimension constrains nothing.
+    Driven,
+    /// It belongs to a pattern.
+    Pattern,
+    /// It belongs to an offset.
+    Offset,
+    /// It keeps an offset parallel to its source.
+    FollowsOffset,
+}
+
+impl Constraint {
+    /// Does it take part in solving: it is not suppressed. (A driven dimension takes part in a
+    /// solve as a measurement, not a constraint; that is `driven`, a separate question.)
+    pub fn drives(&self) -> bool {
+        !self.suppressed
+    }
 }
 
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
@@ -1299,29 +1325,50 @@ impl Sketch {
 
     pub fn add_constraint(&mut self, kind: ConstraintKind, param: Option<String>) -> Result<String> {
         self.validate(&kind)?;
-        if let Some(same) = self.same_constraint(&kind) {
-            return Ok(same.to_string());
+        if let Some(same) = self.same_constraint(&kind).map(str::to_string) {
+            // Saying again what a suppressed constraint says brings that one back (#26053): the
+            // new one would drive, and a suppressed twin is as if deleted, so it must not stand
+            // for it. Every caller gets this, whichever way it adds a constraint.
+            if let Some(twin) = self.constraints.iter_mut().find(|c| c.id == same) {
+                twin.suppressed = false;
+            }
+            return Ok(same);
         }
         if self.constraints.len() >= crate::limits::max_constraints() {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("k")?;
-        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, text: None });
+        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, suppressed: false, text: None });
         Ok(id)
     }
 
     /// The id of a geometric (not dimensional) constraint that already says what `kind` says: the
-    /// same kind on the same entities, in either order where the order doesn't matter.
+    /// same kind on the same entities, in either order where the order doesn't matter. A driving
+    /// twin is preferred to a suppressed one (#26053); a suppressed one is found only when there
+    /// is no driving one.
     pub fn same_constraint(&self, kind: &ConstraintKind) -> Option<&str> {
+        let mut found = None;
+        for c in self.constraints.iter().filter(|c| Self::says_same(c, kind)) {
+            if c.drives() {
+                return Some(c.id.as_str());
+            }
+            found.get_or_insert(c.id.as_str());
+        }
+        found
+    }
+
+    /// Does a constraint that takes part in solving already say what `kind` says? A suppressed
+    /// twin does not count: it is as if deleted (#26053).
+    pub fn same_driving_constraint(&self, kind: &ConstraintKind) -> bool {
+        self.constraints.iter().any(|c| c.drives() && Self::says_same(c, kind))
+    }
+
+    fn says_same(c: &Constraint, kind: &ConstraintKind) -> bool {
         use ConstraintKind::*;
         // A pierce names a curve of another sketch by id, so its identity is not a pair of
         // indices: the same point pierced by the same curve of the same sketch.
         if let Pierce { p, sketch, curve, .. } = kind {
-            return self
-                .constraints
-                .iter()
-                .find(|c| matches!(&c.kind, Pierce { p: q, sketch: s, curve: k, .. } if q == p && s == sketch && k == curve))
-                .map(|c| c.id.as_str());
+            return matches!(&c.kind, Pierce { p: q, sketch: s, curve: k, .. } if q == p && s == sketch && k == curve);
         }
         let pair = |x: usize, y: usize| if x <= y { (x, y) } else { (y, x) };
         let key = |k: &ConstraintKind| -> Option<(u8, usize, usize, usize)> {
@@ -1346,8 +1393,7 @@ impl Sketch {
                 _ => return None,
             })
         };
-        let want = key(kind)?;
-        self.constraints.iter().find(|c| key(&c.kind) == Some(want)).map(|c| c.id.as_str())
+        key(kind).is_some() && key(&c.kind) == key(kind)
     }
 
     /// The meeting end points `(end_of_a, end_of_b)` of two distinct open curves `a` and `b` for a
@@ -1370,8 +1416,7 @@ impl Sketch {
         for pa in [a0, a1] {
             for pb in [b0, b1] {
                 let linked = self
-                    .constraints
-                    .iter()
+                    .driving_constraints()
                     .any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)));
                 if linked {
                     return Some((pa, pb));
@@ -1492,17 +1537,17 @@ impl Sketch {
                 let radius = |cap: usize| {
                     self.constraints
                         .iter()
-                        .filter(|c| !c.driven)
+                        // A suppressed one is as if deleted (#26053).
+                        .filter(|c| !c.driven && !c.suppressed)
                         .find_map(|dimension| match dimension.kind {
                             Radius { c, value } if c == cap => Some(value),
                             Diameter { c, value } if c == cap => Some(value / 2.0),
                             // Slot caps are constrained equal; a diameter on either drives both.
                             Diameter { c, value } | Radius { c, value }
                                 if (c == a || c == b)
-                                    && self
-                                        .constraints
-                                        .iter()
-                                        .any(|e| matches!(e.kind, Equal { a: x, b: y } if (x == a && y == b) || (x == b && y == a))) =>
+                                    && self.constraints.iter().any(|e| {
+                                        !e.suppressed && matches!(e.kind, Equal { a: x, b: y } if (x == a && y == b) || (x == b && y == a))
+                                    }) =>
                             {
                                 Some(if matches!(dimension.kind, Diameter { .. }) { value / 2.0 } else { value })
                             }
@@ -1737,7 +1782,7 @@ impl Sketch {
                 }
             }
         }
-        for c in self.constraints.iter().filter(|c| !c.driven) {
+        for c in self.constraints.iter().filter(|c| !c.driven && c.drives()) {
             let (mut points, curves) = c.kind.indices();
             // An explicit endpoint or the length of the axis segment does give a size.
             if !axes.is_empty()
@@ -1805,7 +1850,7 @@ impl Sketch {
     fn tied_to_axes(&self) -> bool {
         let held_point = |i: usize| i == 0 || self.points.get(i).is_some_and(|p| p.link.is_some());
         let held_curve = |i: usize| self.curves.get(i).is_some_and(|c| c.link.is_some());
-        self.constraints.iter().filter(|c| !c.driven).any(|c| {
+        self.constraints.iter().filter(|c| !c.driven && c.drives()).any(|c| {
             let (points, curves) = c.kind.indices();
             points.into_iter().any(held_point) || curves.into_iter().any(held_curve)
         })
@@ -1852,11 +1897,59 @@ impl Sketch {
         }
     }
 
+    /// The constraints that take part in solving: all but the suppressed ones (#26053). A
+    /// suppressed constraint is as if deleted for every solve and every decision, so anything
+    /// that asks what holds the sketch reads these; only what is about a constraint itself
+    /// (listing, deleting, remapping, restoring it) reads `constraints`.
+    pub fn driving_constraints(&self) -> impl Iterator<Item = &Constraint> {
+        self.constraints.iter().filter(|c| c.drives())
+    }
+
+    /// Open a design file's suppressed constraints the way a command leaves them: one that
+    /// cannot be suppressed (a held, driven, pattern or offset constraint) opens driving.
+    pub fn clear_refused_suppression(&mut self) {
+        let refused: Vec<usize> =
+            self.constraints.iter().enumerate().filter(|(_, c)| c.suppressed && self.suppress_refusal(c).is_some()).map(|(i, _)| i).collect();
+        for i in refused {
+            if let Some(c) = self.constraints.get_mut(i) {
+                c.suppressed = false;
+            }
+        }
+    }
+
+    /// Why constraint `c` cannot be suppressed, if it cannot (#26053): the one check behind
+    /// `sketch.suppress`, the constraint list, and the cleaning of a design file that says
+    /// otherwise.
+    pub fn suppress_refusal(&self, c: &Constraint) -> Option<SuppressRefusal> {
+        use ConstraintKind::*;
+        if self.is_held(&c.id) {
+            return Some(SuppressRefusal::Held);
+        }
+        if c.driven {
+            return Some(SuppressRefusal::Driven);
+        }
+        match c.kind {
+            PatternPoint { .. } | PatternRadius { .. } => Some(SuppressRefusal::Pattern),
+            OffsetDistance { .. } => Some(SuppressRefusal::Offset),
+            Parallel { a, b } => {
+                let (x, y) = (self.curves.get(a)?, self.curves.get(b)?);
+                self.offsets
+                    .iter()
+                    .any(|o| {
+                        (o.sources.iter().any(|(s, _)| *s == x.id) && o.owns_output(&y.id))
+                            || (o.sources.iter().any(|(s, _)| *s == y.id) && o.owns_output(&x.id))
+                    })
+                    .then_some(SuppressRefusal::FollowsOffset)
+            }
+            _ => None,
+        }
+    }
+
     /// Does something already fix a size of the sketch: a driving length dimension, a fix,
     /// pattern or pierce constraint, a pattern, a group of fixed scale, an offset or a 3D curve? Fixed and projected
     /// geometry is left to the callers, since a linked sketch axis gives no size.
     fn has_size(&self) -> bool {
-        let sizes = self.constraints.iter().any(|c| match c.kind {
+        let sizes = self.constraints.iter().filter(|c| c.drives()).any(|c| match c.kind {
             ConstraintKind::Fix { .. } | ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. } => true,
             // A pierce holds its point where another sketch's curve crosses this plane:
             // scaling the sketch would move it off the crossing.
@@ -1876,8 +1969,8 @@ impl Sketch {
     /// point of a fixed curve, or held there by a pierce.
     pub fn point_locked(&self, i: usize) -> bool {
         self.points.get(i).is_some_and(|p| p.fixed || p.link.is_some())
-            || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
-            || self.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
+            || self.constraints.iter().any(|c| c.drives() && c.kind == ConstraintKind::Fix { p: i })
+            || self.constraints.iter().any(|c| c.drives() && matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
     }
 
@@ -1903,7 +1996,7 @@ impl Sketch {
                 *x = true;
             }
         };
-        for c in &self.constraints {
+        for c in self.constraints.iter().filter(|c| c.drives()) {
             if let ConstraintKind::Fix { p } = c.kind {
                 set(p);
             }
@@ -1944,14 +2037,17 @@ impl Sketch {
             .constraints
             .iter()
             .filter_map(|k| match k.kind {
-                ConstraintKind::Midpoint { p, l } if !k.driven && p == *c => Some(l),
+                ConstraintKind::Midpoint { p, l } if !k.driven && k.drives() && p == *c => Some(l),
                 _ => None,
             })
             .collect();
         held.sort_unstable();
         held.dedup();
-        let on =
-            |q: usize| self.constraints.iter().any(|k| !k.driven && matches!(k.kind, ConstraintKind::PointOnCurve { p, c: on } if p == q && on == e));
+        let on = |q: usize| {
+            self.constraints
+                .iter()
+                .any(|k| !k.driven && k.drives() && matches!(k.kind, ConstraintKind::PointOnCurve { p, c: on } if p == q && on == e))
+        };
         let major = held.iter().find_map(|&l| match line(l) {
             Some((a, b)) if a == *m || b == *m => Some((l, if a == *m { b } else { a })),
             _ => None,
@@ -1988,7 +2084,7 @@ impl Sketch {
             .constraints
             .iter()
             .filter_map(|k| match k.kind {
-                ConstraintKind::Midpoint { p, l: m } if !k.driven && m == l => Some(p),
+                ConstraintKind::Midpoint { p, l: m } if !k.driven && k.drives() && m == l => Some(p),
                 _ => None,
             })
             .collect();
@@ -2005,9 +2101,9 @@ impl Sketch {
         if ci >= self.curves.len() {
             return Vec::new();
         }
-        // Points made one by coincident constraints.
+        // Points made one by driving coincident constraints.
         let mut root: Vec<usize> = (0..self.points.len()).collect();
-        for c in &self.constraints {
+        for c in self.constraints.iter().filter(|c| c.drives()) {
             if let ConstraintKind::Coincident { p, q } = c.kind {
                 union(&mut root, p, q);
             }
@@ -2084,7 +2180,7 @@ impl Sketch {
         }
         let mut incidence = vec![Vec::new(); self.points.len()];
         let mut seen = std::collections::HashSet::new();
-        for constraint in &self.constraints {
+        for constraint in self.driving_constraints() {
             let ConstraintKind::PointOnCurve { p, c } = constraint.kind else { continue };
             if p == 0 || used.get(p).copied() != Some(false) || !self.point(p).is_some_and(|p| p.is_finite()) {
                 continue;
@@ -2190,7 +2286,7 @@ impl Sketch {
             v.extend(f.radii.iter().map(|(c, _)| n + c));
             v
         });
-        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
+        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven && c.drives()).map(|c| {
             let (mut v, curves) = c.kind.indices();
             v.extend(curves.into_iter().flat_map(curve_nodes));
             v
@@ -2840,7 +2936,7 @@ impl Sketch {
     /// its end there only through the line). Pairs already in one coincident group are left out.
     fn points_on_ends_of(&self, which: &[usize]) -> Vec<(usize, usize)> {
         let mut groups: Vec<usize> = (0..self.points.len()).collect();
-        for c in &self.constraints {
+        for c in self.driving_constraints() {
             if let ConstraintKind::Coincident { p, q } = c.kind
                 && p < groups.len()
                 && q < groups.len()
@@ -2849,7 +2945,7 @@ impl Sketch {
             }
         }
         let mut pairs = Vec::new();
-        for k in &self.constraints {
+        for k in self.driving_constraints() {
             let ConstraintKind::PointOnCurve { p, c } = k.kind else { continue };
             let Some((a, b)) = which.contains(&c).then(|| self.curves.get(c).and_then(|k| k.kind.ends())).flatten() else { continue };
             let Some(at) = self.point(p) else { continue };
@@ -2875,7 +2971,7 @@ impl Sketch {
         let n = self.points.len();
         // Coincident groups with every point, and with the points that stay only.
         let (mut all, mut kept): (Vec<usize>, Vec<usize>) = ((0..n).collect(), (0..n).collect());
-        for c in &self.constraints {
+        for c in self.driving_constraints() {
             if let ConstraintKind::Coincident { p, q } = c.kind {
                 union(&mut all, p, q);
                 if !gone.contains(&p) && !gone.contains(&q) {

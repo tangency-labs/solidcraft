@@ -2001,6 +2001,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
         });
     }
@@ -2022,6 +2023,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
                 param: None,
                 driven: false,
                 driven_param: None,
+                suppressed: false,
                 text: None,
             });
             assert_eq!(sketch.constraints.len(), 707);
@@ -2500,4 +2502,16 @@ fn the_streamed_reader_reads_every_field_a_drawing_saves() {
     wire.sort_unstable();
     record.sort_unstable();
     assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
+}
+
+/// A drawing sheet sketch is cleaned of a suppression no command makes as a design's sketch is
+/// (#26053): a hand-edited file that marks a driven dimension suppressed opens with it driven only.
+#[test]
+fn a_sheet_sketch_dimension_saved_driven_and_suppressed_opens_driven() {
+    let mut input = paper_sketch_file();
+    input["sketches"][0]["sketch"]["constraints"][0]["driven"] = json!(true);
+    input["sketches"][0]["sketch"]["constraints"][0]["suppressed"] = json!(true);
+    let loaded = read(&input).unwrap();
+    let c = &loaded.sketches[0].sketch.constraints[0];
+    assert!(c.driven && !c.suppressed, "{c:?}");
 }
