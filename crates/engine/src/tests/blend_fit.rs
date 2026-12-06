@@ -346,22 +346,24 @@ fn a_tapered_round_past_a_low_wall_tapers_to_the_room() {
     assert!((added - 4.171_806_655_787).abs() < 1e-4, "{added}");
 }
 
-/// Both edges of a rib in one fillet are
-/// 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3, with the default fit as with keep_edge.
+/// Both edges of a rib in one fillet, apart: each round carries its side of the rib on as when
+/// rounded alone, 840 + 2 * 20 * 0.3332194 mm3, with the default tangent chain too. keep_edge
+/// rolls both onto the rib's top edges, 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3, which #24737
+/// built for the default too.
 #[test]
-fn edge_contact_round_on_both_edges_of_a_rib() {
+fn both_edges_of_a_rib_in_one_fillet_carry_its_sides_on() {
+    let want = 840.0 + 40.0 * carried_on_section(1.25, 1.0);
     let mut s = rib_on_plate(1.0);
     run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
-    let got = volume(&mut s);
-    assert!((got - 852.318_569_0).abs() < 1e-6, "{got}");
-    assert!((got - (840.0 + 40.0 * keep_edge_section(1.25, 1.0))).abs() < 1e-9);
-    // With the default tangent chain the same edges give the same body.
+    assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
     let mut t = rib_on_plate(1.0);
     run(&mut t, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25}));
-    assert!((volume(&mut t) - got).abs() < 1e-9);
+    assert!((volume(&mut t) - want).abs() < 1e-6, "{} vs {want}", volume(&mut t));
     let mut k = rib_on_plate(1.0);
     run(&mut k, "solid.fillet", keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
-    assert!((volume(&mut k) - got).abs() < 1e-9);
+    let got = volume(&mut k);
+    assert!((got - 852.318_569_0).abs() < 1e-6, "{got}");
+    assert!((got - (840.0 + 40.0 * keep_edge_section(1.25, 1.0))).abs() < 1e-9);
 }
 
 /// A 60 x 40 x 6 block (`Body1`) with each box `(corner, size)` of `cuts` cut from it.
@@ -395,6 +397,38 @@ fn run_over_2() -> (f64, f64) {
     (carried_on_section(2.0, 1.0), 2.0 - 3.0_f64.sqrt())
 }
 
+/// The block's top lowered 1 over its whole length between y = 8 and y = 32 (a slot): the floor
+/// edges at its walls rounded 2 in one fillet, as each is alone: each carries its wall on, adds
+/// the section along its 60 mm, grows its top face by the strip, and has its axis 2 from the
+/// wall and 2 over the floor. With a convex upright corner of the block in the fillet as well,
+/// that corner loses (4 - pi) r^2 / 4 along its 6 mm, as alone. #24737 rolled both rounds onto
+/// the walls' top edges whenever the fillet held two edges.
+#[test]
+fn rounds_past_low_walls_in_one_fillet_carry_each_wall_on() {
+    let (section, strip) = run_over_2();
+    let slot = ([0.0, 8.0, 5.0], [60.0, 24.0, 1.0]);
+    let mut s = cut_block(&[slot]);
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", concave_round(json!([[30, 8, 5], [30, 32, 5]]), 2.0));
+    let added = volume(&mut s) - before;
+    assert!((added - 120.0 * section).abs() < 1e-6, "{added}");
+    assert!((added - 92.5956).abs() < 1e-4, "{added}");
+    let (tops, axes) = tops_and_axes(&mut s, 6.0);
+    assert_eq!(tops.len(), 2, "{tops:?}");
+    assert!(tops.iter().all(|a| (a - (480.0 + 60.0 * strip)).abs() < 1e-6), "{tops:?}");
+    for y in [10.0, 30.0] {
+        assert!(axes.iter().any(|o| (o[1] - y).abs() < 1e-6 && (o[2] - 7.0).abs() < 1e-6), "{y}: {axes:?}");
+    }
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()));
+
+    let mut m = cut_block(&[slot]);
+    let before = volume(&mut m);
+    run(&mut m, "solid.fillet", concave_round(json!([[30, 8, 5], [0, 0, 3]]), 2.0));
+    let added = volume(&mut m) - before;
+    assert!((added - (60.0 * section - 6.0 * (4.0 - PI))).abs() < 1e-6, "{added}");
+    assert!((added - 41.1474).abs() < 1e-4, "{added}");
+}
+
 /// The wall ends at another 1 mm wall in a concave corner: at one end (the top lowered from
 /// x = 0 to 50, a notch) or at both (from x = 10 to 50, a pocket). The round carries its wall on
 /// as where the wall ends open, and ends flat on the side walls: they gain no face, and the
@@ -421,6 +455,25 @@ fn a_round_past_a_low_wall_ending_at_a_low_wall_ends_flat_on_it() {
         assert_eq!(s.model.state().body("Body1").unwrap().body.face_count(), faces, "{length}");
         assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{length}");
     }
+}
+
+/// `fillet-pocket-two-0.55.0.sc`, saved by a 0.55.0 build with #24737: the pocket of
+/// [`a_round_past_a_low_wall_ending_at_a_low_wall_ends_flat_on_it`], both its long floor edges
+/// rounded 2 in one fillet with the default fit, which that build rolled onto the walls' top
+/// edges (40.2945 mm3 on the part's 13,440). It opens with both rounds carried on, the form the
+/// default documents: 2 x 40 x 0.7716303 = 61.7304 mm3.
+#[test]
+fn a_pocket_round_saved_rolled_onto_its_walls_opens_with_them_carried_on() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-pocket-two-0.55.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|res| res.error.is_none()), "{:?}", s.model.results);
+    let (section, strip) = run_over_2();
+    let added = volume(&mut s) - 13440.0;
+    assert!((added - 80.0 * section).abs() < 1e-6, "{added}");
+    assert!((added - 61.7304).abs() < 1e-4, "{added}");
+    let (tops, _) = tops_and_axes(&mut s, 6.0);
+    assert!(tops.len() == 1 && (tops[0] - (1440.0 + 80.0 * strip)).abs() < 1e-6, "{tops:?}");
 }
 
 /// A wall as high as the radius, or higher, is rounded tangent to both faces, which adds
@@ -500,14 +553,9 @@ fn keep_edge_round_under_a_curved_top_face() {
     assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
-/// a ring (radius 13 to 14, 2 thick) with a tab 1 high over 0.8 rad across it, radial side
-/// walls, its ends on the ring's own cylinders. The round on one wall is cut by those cylinders:
-/// at a distance x from the wall's plane, which passes through the ring's axis, the ring is
-/// sqrt(14^2 - x^2) - sqrt(13^2 - x^2) long, so the round adds the integral over its section
-/// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length.
-#[test]
-fn keep_edge_round_between_curved_ends() {
-    let (r, h) = (1.02_f64, 1.0_f64);
+/// A ring (radius 13 to 14, 2 thick) with a tab `h` high over 0.8 rad across it, radial side
+/// walls, its ends on the ring's own cylinders; the pick on the foot of one side wall.
+fn ring_tab(h: f64) -> (Session, [f64; 3]) {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 14}));
@@ -522,8 +570,18 @@ fn keep_edge_round_between_curved_ends() {
     run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [13.0 * c4, -13.0 * s4], "end": [13.0 * c4, 13.0 * s4]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": h, "operation": "join"}));
+    (s, [13.5 * c4, 13.5 * s4, 0.0])
+}
+
+/// [`ring_tab`]'s round with keep_edge is cut by the ring's cylinders: at a distance x from the
+/// wall's plane, which passes through the ring's axis, the ring is
+/// sqrt(14^2 - x^2) - sqrt(13^2 - x^2) long, so the round adds the integral over its section
+/// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length.
+#[test]
+fn keep_edge_round_between_curved_ends() {
+    let (r, h) = (1.02_f64, 1.0_f64);
+    let (mut s, at) = ring_tab(h);
     let joined = volume(&mut s);
-    let at = [13.5 * c4, 13.5 * s4, 0.0];
     run(&mut s, "solid.fillet", keep_edge(json!([at]), r));
     // sum over the round's section of the ring's length at each distance from the wall
     let c = (r * r - (r - h) * (r - h)).sqrt();
@@ -542,6 +600,21 @@ fn keep_edge_round_between_curved_ends() {
     assert!((got - added).abs() < 1e-5, "{got} vs {added}");
     let state = s.model.state();
     assert!(state.body("Main").unwrap().body.validity().is_empty());
+}
+
+/// [`ring_tab`]'s round with the default fit: the tab's wall ends on the ring's cylinders, so it
+/// cannot be carried on, and SMLib builds the round only rolled onto the wall's top edge. The
+/// default never keeps that round: it refuses it as 0.54.0 did, naming keep_edge, and the part
+/// stays as it was. #24737 built the rolled round for the default.
+#[test]
+fn a_round_past_a_low_wall_that_cannot_be_carried_on_is_refused_naming_keep_edge() {
+    let (mut s, at) = ring_tab(1.0);
+    let joined = volume(&mut s);
+    let e = s.execute("solid.fillet", &concave_round(json!([at]), 1.02)).unwrap_err().to_string();
+    assert!(e.contains("a contact line leaves the face it rolls on"), "{e}");
+    assert!(e.contains("the largest radius that fits is"), "{e}");
+    assert!(e.contains("fit: keep_edge builds it rolled onto that face's edge"), "{e}");
+    assert!((volume(&mut s) - joined).abs() < 1e-9, "the part stays as it was");
 }
 
 /// the round is cut by an opening in the floor, as the ordinary round is, not added over

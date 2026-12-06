@@ -853,10 +853,12 @@ the rails of a round rolled onto an edge only, and the solver's rolled rails tak
 pipe's singularity for their domain, the 3D check of a rail's UV end, nor the clamped fan ends.
 Those rounds are refused as before (`wr696_fit_sizes.rs`
 `without_lone_edge_contact_a_concave_round_past_a_wall_fits_where_its_rail_reaches_the_top`).
-SolidCraft's default fillet builds a lone round that takes a face of its edge whole a second
-time with the switch off; where that is refused, it carries the face on, also with the switch
-off, as 0.54.0 did. Its `fit: keep_edge` keeps the edge-contact round
-(`crates/kernel/src/blend.rs`, `fillet_removing`).
+SolidCraft's default fillet builds rounds that take a face of their edge whole a second time
+with the switch off. Where that is refused, a single edge's round carries the face on, also with
+the switch off, as 0.54.0 did, and the faces the edge ends on too where the round runs off a low
+one; several such edges are rounded in turn where none shares a vertex with another picked edge.
+Otherwise the fillet is refused, naming `fit: keep_edge`, which keeps the edge-contact round;
+`fit: reduce` searches with the switch off (`crates/kernel/src/blend.rs`, `fillet_removing`).
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified

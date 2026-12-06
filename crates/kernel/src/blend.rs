@@ -322,10 +322,11 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// one of them removes whole is not rounded (the others round what is left of their edges).
 /// Where SMLib refuses the round of a single edge as too large or fails it as an operation, the
 /// concave round whose contact line runs off the flat face it rolls on is built by carrying that
-/// face on ([`concave_overflow_round`]); where that does not apply, SMLib's error. So is a single
-/// edge's round that SMLib builds by taking one of its faces whole only with lone edge contact
-/// ([`carried_on_without_lone_edge_contact`]): a round past a wall lower than the radius carries
-/// the wall's plane on, and the top face grows to meet it.
+/// face on ([`concave_overflow_round`]); where that does not apply, SMLib's error. Rounds that
+/// SMLib builds by taking one of their edge's faces whole only with lone edge contact are built
+/// without it ([`without_lone_edge_contact`]): a round past a wall lower than the radius carries
+/// the wall's plane on, and the top face grows to meet it; where that does not build, SMLib's
+/// refusal, naming `fit: keep_edge` ([`fillet_keep_edge`]), which keeps those rounds.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     fillet_removing_with(body, edges, radius, turn, false)
 }
@@ -343,12 +344,14 @@ fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTu
     match crate::blend_smlib::fillet_removing(body, edges, radius, turn) {
         Ok((b, gone)) => {
             let b = closed(body, b)?;
-            match edges {
-                [pick] if !keep_edge && gone.is_empty() && takes_a_face_whole(body, &b, *pick)? => {
-                    Ok((carried_on_without_lone_edge_contact(body, *pick, radius, turn)?.unwrap_or(b), gone))
-                }
-                _ => Ok((b, gone)),
+            if keep_edge || !gone.is_empty() {
+                return Ok((b, gone));
             }
+            let rolled = rolled_picks(body, &b, edges)?;
+            if rolled.is_empty() {
+                return Ok((b, gone));
+            }
+            Ok((without_lone_edge_contact(body, edges, &rolled, radius, turn)?.unwrap_or(b), gone))
         }
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
@@ -366,33 +369,110 @@ fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTu
     }
 }
 
-/// Whether `rounded`, `body` with its edge at `pick` rounded, keeps part of one of the edge's two
-/// faces and nothing of the other, as a round that rolls off that face onto its sharp edge does.
-fn takes_a_face_whole(body: &Body, rounded: &Body, pick: Vec3) -> Result<bool> {
+/// The indices of the picks whose edge's round in `rounded` (`body` with those edges rounded)
+/// keeps part of one of the edge's two faces and nothing of the other, as a round that rolls off
+/// that face onto its sharp edge does. None where `rounded` has no history.
+fn rolled_picks(body: &Body, rounded: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     use crate::history::FaceOrigin;
-    let Some(h) = rounded.history() else { return Ok(false) };
-    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(false) };
-    let [e] = picked.as_slice() else { return Ok(false) };
-    let survives = |f: &u32| h.faces.iter().any(|rf| rf.origins.contains(&FaceOrigin::Face { operand: 0, face: *f as usize }));
-    let (kept, taken): (Vec<u32>, Vec<u32>) = Faces::of(body)?.faces_of(*e).into_iter().partition(survives);
-    Ok(kept.len() == 1 && taken.len() == 1)
+    let Some(h) = rounded.history() else { return Ok(Vec::new()) };
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(Vec::new()) };
+    let survivors: BTreeSet<usize> = h
+        .faces
+        .iter()
+        .flat_map(|f| f.origins.iter())
+        .filter_map(|o| match o {
+            FaceOrigin::Face { operand: 0, face } => Some(*face),
+            _ => None,
+        })
+        .collect();
+    let rec = Faces::of(body)?;
+    let rolled = |e: usize| {
+        let (kept, taken): (Vec<u32>, Vec<u32>) = rec.faces_of(e).into_iter().partition(|f| survivors.contains(&(*f as usize)));
+        kept.len() == 1 && taken.len() == 1
+    };
+    Ok(picked.iter().enumerate().filter(|(_, e)| rolled(**e)).map(|(i, _)| i).collect())
 }
 
-/// The round of `body`'s edge at `pick` as SMLib built it before #24374, without lone edge contact
-/// ([`solidcore_ops::session::with_lone_edge_contact`]): where SMLib refuses it then, the round
-/// with the face it rolls on carried on, and the faces its edge ends on with it where the round
-/// runs off one ([`concave_overflow_round`], its own round of the carried body also without lone
-/// edge contact, which would otherwise roll onto the carried face's edge).
-/// `None` where SMLib builds it without lone edge contact too, or carrying the face on does not
-/// apply: SMLib's round stands.
-fn carried_on_without_lone_edge_contact(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn) -> Result<Option<Body>> {
-    solidcore_ops::session::with_lone_edge_contact(false, || match crate::blend_smlib::fillet_removing(body, &[pick], radius, turn) {
-        Ok(_) => Ok(None),
-        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => {
-            concave_overflow_round(body, pick, radius, true, |carried| crate::blend_smlib::fillet(carried, &[pick], radius, turn))
+/// The rounds of `body`'s edges at `picks` as SMLib built them before #24374, without lone edge
+/// contact ([`solidcore_ops::session::with_lone_edge_contact`]), where SMLib's rounds of those at
+/// `rolled` take one of their edge's faces whole with it. `None` where SMLib builds them without
+/// lone edge contact too: SMLib's rounds stand. Where SMLib refuses them then, a single edge's
+/// round is built with the face it rolls on carried on, and the faces its edge ends on with it
+/// where the round runs off one ([`concave_overflow_round`], its own round of the carried body
+/// also without lone edge contact, which would otherwise roll onto the carried face's edge);
+/// several edges are rounded in turn ([`rolled_in_turn`]). Where neither builds, SMLib's refusal
+/// naming `fit: keep_edge` ([`keep_edge_refusal`]): the default never keeps those rounds.
+fn without_lone_edge_contact(body: &Body, picks: &[Vec3], rolled: &[usize], radius: f64, turn: FilletTurn) -> Result<Option<Body>> {
+    use solidcore_ops::session::with_lone_edge_contact;
+    let refused = match with_lone_edge_contact(false, || crate::blend_smlib::fillet_removing(body, picks, radius, turn)) {
+        Ok(_) => return Ok(None),
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => e,
+        Err(e) => return Err(e),
+    };
+    let built = match picks {
+        [pick] => with_lone_edge_contact(false, || {
+            concave_overflow_round(body, *pick, radius, true, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+        })?,
+        _ => rolled_in_turn(body, picks, rolled, radius, turn)?,
+    };
+    built.map(Some).ok_or_else(|| keep_edge_refusal(refused))
+}
+
+/// `body`'s edges at `picks` rounded in turn, where SMLib rolls the rounds of those at `rolled`
+/// onto a sharp edge of one of their faces when they are rounded together: the others together
+/// first, then each rolled one alone ([`fillet_removing`]), the result's history composed over
+/// `body` through every step. `None` where a rolled pick's edge shares a vertex with another
+/// pick's (rounded in turn, their rounds would not meet as one fillet's do), or a step removes
+/// a picked edge.
+fn rolled_in_turn(body: &Body, picks: &[Vec3], rolled: &[usize], radius: f64, turn: FilletTurn) -> Result<Option<Body>> {
+    let rec = Faces::of(body)?;
+    let (picked, _) = crate::blend_smlib::picked_edges(body, picks)?;
+    let ends = |i: usize| -> BTreeSet<u32> {
+        picked.get(i).and_then(|e| rec.rec.edges.get(*e)).map(|e| e.vertices.into_iter().collect()).unwrap_or_default()
+    };
+    for &i in rolled {
+        let own = ends(i);
+        if own.is_empty() || (0..picks.len()).any(|j| j != i && !ends(j).is_disjoint(&own)) {
+            return Ok(None);
         }
-        Err(e) => Err(e),
-    })
+    }
+    let others: Vec<Vec3> = picks.iter().enumerate().filter(|(i, _)| !rolled.contains(i)).map(|(_, p)| *p).collect();
+    let alone = rolled.iter().filter_map(|i| picks.get(*i)).map(|p| vec![*p]);
+    let mut out: Option<Body> = None;
+    for step in std::iter::once(others).filter(|o| !o.is_empty()).chain(alone) {
+        let (next, gone) = fillet_removing(out.as_ref().unwrap_or(body), &step, radius, turn)?;
+        if !gone.is_empty() {
+            return Ok(None);
+        }
+        out = Some(match out {
+            Some(prev) => composed(body, &prev, next),
+            None => next,
+        });
+    }
+    Ok(out)
+}
+
+/// `next`, made from `prev` (itself made from `body`), with its history over `body`: the two
+/// steps' histories composed, or none where either has none or they do not compose.
+fn composed(body: &Body, prev: &Body, next: Body) -> Body {
+    let history = match (prev.history(), next.history()) {
+        (Some(first), Some(then)) => then.clone().substituted(0, first).ok(),
+        _ => None,
+    };
+    match history {
+        Some(h) => next.clone().with_history(h, &[body]).unwrap_or_else(|_| next.without_history()),
+        None => next.without_history(),
+    }
+}
+
+/// SMLib's refusal `e` of rounds it builds only by rolling them onto a face's sharp edge,
+/// naming the fit that keeps them that way.
+fn keep_edge_refusal(e: KernelError) -> KernelError {
+    const KEEP_EDGE: &str = "; fit: keep_edge builds it rolled onto that face's edge, tangent to the other face only";
+    match e {
+        KernelError::TooLarge(why) => KernelError::TooLarge(format!("{why}{KEEP_EDGE}")),
+        e => e.failed_and(KEEP_EDGE),
+    }
 }
 
 /// A concave blend (a round or a chamfer) on one straight edge whose contact line runs off the
@@ -1253,9 +1333,16 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// `Ok(None)` when no radius fits. One radius for all (as [`fillet_max`]) when the groups,
 /// each reduced to fit, are too large together, or there are too many to search (each search is
 /// up to 22 fillets, and this runs in the live preview). Any failure other than a refusal as too
-/// large is the error.
+/// large is the error. Searched without lone edge contact
+/// ([`solidcore_ops::session::with_lone_edge_contact`]): a radius that fits only by rolling a
+/// round onto a face's sharp edge is `fit: keep_edge`'s ([`fillet_keep_edge`]), not reduce's.
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    solidcore_ops::session::with_lone_edge_contact(false, || fillet_max_each_search(body, edges, radius, turn))
+}
+
+/// [`fillet_max_each`]'s search.
+fn fillet_max_each_search(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
     let one = || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max(body, edges, radius, turn)?.map(|(r, b)| (vec![r; edges.len()], b))) };
