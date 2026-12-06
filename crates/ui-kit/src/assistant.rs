@@ -400,8 +400,11 @@ pub fn assistant_add(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     ui.add_enabled_ui(enabled, |ui| {
         let size = t.control_height + t.space_2;
         let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
-        let fill =
-            if response.hovered() { if t.hover == t.control_fill { t.hover.lerp_to_gamma(t.form_ink, 0.12) } else { t.hover } } else { t.panel };
+        let fill = if response.hovered() {
+            if t.hover == t.control_fill { t.hover.lerp_to_gamma(t.form_ink, 0.12) } else { t.hover }
+        } else {
+            t.control_fill
+        };
         ui.painter().circle_filled(rect.center(), size / 2.0, fill);
         ui.painter().circle_stroke(rect.center(), size / 2.0 - 0.5, t.control_border_stroke(t.control_border));
         crate::icons::paint_ink(ui.painter(), rect.shrink(t.space_6), "plus", t.text);
@@ -448,10 +451,10 @@ pub fn assistant_composer_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R)
         ui,
         egui::Frame::NONE
             .fill(egui::Color32::TRANSPARENT)
-            // No outer padding so the rounded composer box aligns edge to edge with the conversation column.
-            .inner_margin(0),
+            // Symmetric horizontal margin and vertical breathing room above/below the footer row.
+            .inner_margin(egui::Margin { left: t.space_10 as i8, right: t.space_10 as i8, top: t.space_4 as i8, bottom: t.space_8 as i8 }),
         |ui| {
-            ui.spacing_mut().item_spacing.y = t.space_6;
+            ui.spacing_mut().item_spacing.y = t.space_8;
             add(ui)
         },
     )

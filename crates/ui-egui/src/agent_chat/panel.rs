@@ -1447,8 +1447,13 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 solidcraft_ui_registry::publish_rect("agent_chat:other_tab_banner", banner.response.rect);
             }
             let boxed = ui_kit::assistant_composer(ui, focused && input_enabled, |ui| {
-                // The files for the next message (#1744), as chips of their own.
-                ui.add_enabled_ui(input_enabled, |ui| attachment_chips(chat, ui));
+                // The files for the next message (#1744), as chips of their own. Only create the
+                // child scope when files are attached so an empty scope does not add phantom top spacing.
+                if chat.files() > 0 {
+                    ui.add_enabled_ui(input_enabled, |ui| attachment_chips(chat, ui));
+                } else {
+                    chat.thumbs.clear();
+                }
                 // Ctrl/Cmd+V: files and pictures on the clipboard attach; text goes to the box below.
                 #[cfg(not(target_arch = "wasm32"))]
                 if input_enabled
@@ -1460,8 +1465,60 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 // A message waits for files still being read.
                 let reading = !chat.loading.is_empty();
                 let min_row_h = Tokens::get().control_height + Tokens::get().space_2;
-                ui.allocate_ui_with_layout(vec2(ui.available_width().max(0.0), min_row_h), Layout::right_to_left(Align::Center), |ui| {
-                    ui.set_min_height(min_row_h);
+                let gap = ui.spacing().item_spacing.x;
+                let avail_w = ui.available_width().max(0.0);
+                let right_w_id = egui::Id::unique("sc_agent_chat_composer_right_w");
+                let right_w = if busy || compact_setup {
+                    ui.ctx().data(|d| d.get_temp::<f32>(right_w_id)).unwrap_or(min_row_h).max(min_row_h)
+                } else {
+                    min_row_h
+                };
+                let text_w = (avail_w - min_row_h - right_w - 2.0 * gap).max(40.0);
+                let row_top = ui.cursor().min;
+                let text_rect = egui::Rect::from_min_size(egui::pos2(row_top.x + min_row_h + gap, row_top.y), vec2(text_w, edit_max));
+                let text_child = ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::LEFT)), |ui| {
+                    let r = ui
+                        .add_enabled_ui(input_enabled, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("sc_agent_chat_input_scroll")
+                                .max_height(edit_max)
+                                .min_scrolled_height(0.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    pill_input(
+                                        chat,
+                                        view,
+                                        ui,
+                                        focused && input_enabled,
+                                        tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                    )
+                                })
+                                .inner
+                        })
+                        .inner;
+                    solidcraft_ui_registry::publish_rect("agent_chat:input", r.rect);
+                    chat.report.focus.push(r.clone());
+                    // macOS shows a window's cursors only while it is the active window: over the text box of a
+                    // chat window that isn't, the pointer stays an arrow. Coming from the main window, the chat
+                    // window becomes active, so the text cursor shows and the first click places the caret.
+                    let (chat_active, main_active) =
+                        (ui.ctx().input(|i| i.viewport().focused), ui.ctx().input_for(egui::ViewportId::ROOT, |i| i.viewport().focused));
+                    if input_enabled && take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                });
+                let row_h = text_child.response.rect.height().clamp(min_row_h, edit_max);
+                // Centered on a single line (row_h == min_row_h) and anchored to the bottom row
+                // as the input grows upward so `+` and send stay fixed in place.
+                let btn_y = row_top.y + (row_h - min_row_h);
+                let left_rect = egui::Rect::from_min_size(egui::pos2(row_top.x, btn_y), vec2(min_row_h, min_row_h));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
+                });
+                let right_rect =
+                    egui::Rect::from_min_max(egui::pos2(row_top.x + min_row_h + gap, btn_y), egui::pos2(row_top.x + avail_w, btn_y + min_row_h));
+                let right_child = ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
                     let action = ui_kit::assistant_send(
                         ui,
                         busy || (!reading && !no_agent && input_enabled),
@@ -1489,41 +1546,11 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                             chat.actions.push(PanelAction::AddAgent);
                         }
                     }
-                    let left_w = ui.available_width().max(0.0);
-                    ui.allocate_ui_with_layout(vec2(left_w, min_row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
-                        let r = ui
-                            .add_enabled_ui(input_enabled, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("sc_agent_chat_input_scroll")
-                                    .max_height(edit_max)
-                                    .min_scrolled_height(0.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        pill_input(
-                                            chat,
-                                            view,
-                                            ui,
-                                            focused && input_enabled,
-                                            tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
-                                        )
-                                    })
-                                    .inner
-                            })
-                            .inner;
-                        solidcraft_ui_registry::publish_rect("agent_chat:input", r.rect);
-                        chat.report.focus.push(r.clone());
-                        // macOS shows a window's cursors only while it is the active window: over the text box of a
-                        // chat window that isn't, the pointer stays an arrow. Coming from the main window, the chat
-                        // window becomes active, so the text cursor shows and the first click places the caret.
-                        let (chat_active, main_active) =
-                            (ui.ctx().input(|i| i.viewport().focused), ui.ctx().input_for(egui::ViewportId::ROOT, |i| i.viewport().focused));
-                        if input_enabled && take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
-                        }
-                        enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                    });
                 });
+                if busy || compact_setup {
+                    ui.ctx().data_mut(|d| d.insert_temp(right_w_id, right_child.response.rect.width().max(min_row_h)));
+                }
+                ui.advance_cursor_after_rect(egui::Rect::from_min_size(row_top, vec2(avail_w, row_h)));
                 if no_agent && !compact_setup {
                     ui.horizontal_wrapped(|ui| {
                         let hint = ui_kit::text(ui, tr!("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
