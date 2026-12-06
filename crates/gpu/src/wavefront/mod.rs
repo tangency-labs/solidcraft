@@ -12,6 +12,8 @@ mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod core;
 mod film;
+mod automatic;
+pub use automatic::automatic_host;
 mod hdr_environment;
 pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
@@ -1437,6 +1439,10 @@ fn camera(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_r
 }
 
 fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4]) -> Result<Vec<u8>> {
+    camera_window_aspect(request, o, studio, sun, sun_rgb, glass, film, [film[0], film[1]])
+}
+
+fn camera_window_aspect(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4], sensor: [u32; 2]) -> Result<Vec<u8>> {
     if glass.iter().any(|g| g.straight_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
     }
@@ -1454,7 +1460,7 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     let c = &request.camera;
     let (right, up, back) = c.basis();
     let half_vertical = if c.fov > 0.0 { (c.fov * 0.5).tan() } else { c.half_height() };
-    let half_horizontal = half_vertical * f64::from(film[0]) / f64::from(film[1]);
+    let half_horizontal = half_vertical * f64::from(sensor[0]) / f64::from(sensor[1]);
     if !(0.00001..=10_000.0).contains(&half_vertical) || !(0.00001..=10_000.0).contains(&half_horizontal) {
         return Err(invalid("camera projection outside experimental Render v2 limits"));
     }
