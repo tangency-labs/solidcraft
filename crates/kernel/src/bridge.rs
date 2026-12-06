@@ -769,7 +769,10 @@ fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 
     let params: Vec<f64> = (0..stations).map(|i| i as f64 / (stations - 1) as f64).collect();
     let degree = if closed { 3 } else { 3.min(stations - 1) };
     let mut knots_u: Option<Vec<f64>> = None;
-    let mut ctrl = vec![Vec3::ZERO; (n + 1) * stations];
+    // control points along: one per station on an open fit, the closed one's `degree` more
+    // than its distinct stations
+    let along = if closed { stations - 1 + degree } else { stations };
+    let mut ctrl = vec![Vec3::ZERO; (n + 1) * along];
     for (j, layer) in layers.iter().enumerate() {
         let points: Vec<[f64; 3]> = layer.iter().map(|p| [p.x, p.y, p.z]).collect();
         let curve = if closed {
@@ -782,7 +785,7 @@ fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 
             knots_u = Some(curve.knots.clone());
         }
         for (i, c) in curve.ctrl.iter().enumerate() {
-            if let Some(slot) = ctrl.get_mut(j * stations + i) {
+            if let Some(slot) = ctrl.get_mut(j * along + i) {
                 *slot = Vec3::new(c[0], c[1], c[2]);
             }
         }
