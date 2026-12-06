@@ -13191,12 +13191,12 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // The centre of the circle or arc hovered last: a cross in a ring, where a click takes it.
     if let Some((sketch, id)) = &app.viewport.woken_centre
         && previewed != Some(*sketch)
-        && !matches!(&app.viewport.hover, Some(Hit::SketchPoint { id: h, .. }) if h == id)
+        && !matches!(&app.viewport.hover, Some(Hit::SketchPoint { sketch: owner, id: h, .. }) if owner == sketch && h == id)
         && let Some(ss) = st.sketch(*sketch)
         && let Some(at) = ss.sketch.resolve_point(id).and_then(|i| ss.sketch.point(i))
         && let Some(p) = proj.to_screen(ss.plane.to_world(at))
     {
-        let stroke = Stroke::new(1.5, col);
+        let stroke = Stroke::new(1.5, t.hover_profile_edge);
         painter.circle_stroke(p, 5.0, stroke);
         painter.line_segment([p - vec2(4.0, 0.0), p + vec2(4.0, 0.0)], stroke);
         painter.line_segment([p - vec2(0.0, 4.0), p + vec2(0.0, 4.0)], stroke);

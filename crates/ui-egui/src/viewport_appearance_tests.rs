@@ -1437,6 +1437,17 @@ fn editing_a_sketch_fades_other_sketch_geometry_on_the_same_plane() {
     assert_eq!(super::standalone_point_colour(&app, reference), super::c4(t.sketch), "finishing returns to the ordinary finished-sketch appearance");
 }
 
+fn ring_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
+    fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, at, colour)),
+            egui::Shape::Circle(circle) => circle.center.distance(at) < 1.0 && circle.stroke.width == 1.5 && circle.stroke.color == colour,
+            _ => false,
+        }
+    }
+    shapes.iter().any(|shape| walk(&shape.shape, at, colour))
+}
+
 /// The Rectangle tool can hover another sketch's line, but its source is marked as a reference.
 /// The same line id in the working sketch retains ordinary hover feedback (#26221).
 #[test]
@@ -1467,6 +1478,7 @@ fn rectangle_hover_distinguishes_an_external_sketch_without_projecting_it() {
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[-20,10],[20,10]],"ids":["edge"],"infer":false})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[7,-4],"radius":10})).unwrap();
     let working = h.app.session.active_sketch.unwrap();
     h.app.cam.distance = 100.0;
     h.settle();
@@ -1477,6 +1489,8 @@ fn rectangle_hover_distinguishes_an_external_sketch_without_projecting_it() {
             h.frames(3);
             assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.two_point"));
         }
+        h.step(&json!({"move":{"world":[17,-4,0]}})).unwrap();
+        h.frames(2);
         for (sketch, y, colour) in [
             (reference, -10.0, solidcraft_theme::Tokens::get().sketch_projected),
             (working, 10.0, solidcraft_theme::Tokens::get().hover_profile_edge),
@@ -1493,6 +1507,13 @@ fn rectangle_hover_distinguishes_an_external_sketch_without_projecting_it() {
                 outline_at(&h.shapes, egui::pos2(x as f32, screen_y as f32), colour),
                 "the actual hovered source is outlined in its own feedback colour"
             );
+            if sketch == reference {
+                let [cx, cy] = h.at(&json!({"handle":"woken_centre"})).unwrap();
+                assert!(
+                    ring_at(&h.shapes, egui::pos2(cx as f32, cy as f32), solidcraft_theme::Tokens::get().hover_profile_edge),
+                    "the working circle keeps its own centre colour over a reference line"
+                );
+            }
             assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "hovering does not project or change either sketch");
         }
     }
@@ -1666,16 +1687,6 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     assert!(crate::sketch_tools::current_snap_labels().contains(&"Mid"), "the actual selected inference is MID");
     let actual = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
     assert!(actual.distance(kernel::api::Vec2::new(0.0, -10.0)) < 1e-9, "the actual Rectangle point follows the reference middle");
-    fn ring_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
-        fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
-            match shape {
-                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, at, colour)),
-                egui::Shape::Circle(circle) => circle.center.distance(at) < 1.0 && circle.stroke.width == 1.5 && circle.stroke.color == colour,
-                _ => false,
-            }
-        }
-        shapes.iter().any(|shape| walk(&shape.shape, at, colour))
-    }
     let at = egui::pos2(x as f32, y as f32);
     assert!(ring_at(&h.shapes, at, solidcraft_theme::Tokens::view().sketch_projected), "the Rectangle cursor marks its actual external inference");
     assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "waking and snapping do not project geometry");
@@ -1683,4 +1694,18 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     h.frames(2);
     assert!(h.app.viewport.woken.points.is_empty(), "the existing snap preference still disables the handles");
     assert!(ring_at(&h.shapes, at, solidcraft_theme::Tokens::view().sketch_accent), "the ordinary cursor returns with the snap disabled");
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    for tool in ["sketch.trim", "sketch.break"] {
+        h.app.start("sketch.rectangle.two_point");
+        h.frames(3);
+        h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"move":[x,y]})).unwrap();
+        h.frames(2);
+        assert!(crate::sketch_tools::reference_snap_at(actual), "Rectangle has picked the external midpoint");
+        h.app.start(tool);
+        assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} starts without Rectangle's inference");
+        h.frames(2);
+        assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
+    }
 }
