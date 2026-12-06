@@ -1225,6 +1225,27 @@ fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut
                 } else if !enabled {
                     button.backing_on_disabled_hover_text(tr!("ui.agent_chat_export_empty"));
                 }
+                if view.shared_session {
+                    let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
+                    if view.active_dedicated {
+                        ui.painter().rect_filled(rect.shrink(t.space_2), t.radius_sm, t.selected_bg);
+                    }
+                    let dedicated = ui_kit::icon_button_at(
+                        ui,
+                        rect,
+                        "status_pin",
+                        if view.active_dedicated { tr!("ui.agent_chat_view_dedicated_tip") } else { tr!("ui.agent_chat_open_dedicated_tip") },
+                    );
+                    solidcraft_ui_registry::publish_target("agent_chat:dedicated-assistant", dedicated.rect);
+                    solidcraft_ui_registry::publish_handle("agent_chat:dedicated-assistant", dedicated.rect.center());
+                    if dedicated.clicked() {
+                        if view.active_dedicated {
+                            chat.actions.push(PanelAction::SwitchDedicatedView(!view.viewing_dedicated));
+                        } else {
+                            chat.actions.push(PanelAction::OpenDedicatedChat);
+                        }
+                    }
+                }
                 let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
                 if view.follow_opened_tabs {
                     ui.painter().rect_filled(rect.shrink(t.space_2), t.radius_sm, t.selected_bg);
@@ -1936,47 +1957,36 @@ fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn dedicated_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
-    if !view.shared_session {
+    if !view.shared_session || !view.active_dedicated {
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        if view.active_dedicated {
-            let main_label = if view.main_busy_elsewhere.is_some() { tr!("ui.agent_chat_view_main_busy") } else { tr!("ui.agent_chat_view_main") };
-            let main_btn =
-                ui_kit::button(ui, main_label, if !view.viewing_dedicated { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small })
-                    .backing_on_hover_text(tr!("ui.agent_chat_view_main_tip"));
-            solidcraft_ui_registry::publish_rect("agent_chat:view_main", main_btn.rect);
-            solidcraft_ui_registry::publish_handle("agent_chat:view_main", main_btn.rect.center());
-            if main_btn.clicked() && view.viewing_dedicated {
-                chat.actions.push(PanelAction::SwitchDedicatedView(false));
-            }
+        let main_label = if view.main_busy_elsewhere.is_some() { tr!("ui.agent_chat_view_main_busy") } else { tr!("ui.agent_chat_view_main") };
+        let main_btn = ui_kit::button(ui, main_label, if !view.viewing_dedicated { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small })
+            .backing_on_hover_text(tr!("ui.agent_chat_view_main_tip"));
+        solidcraft_ui_registry::publish_rect("agent_chat:view_main", main_btn.rect);
+        solidcraft_ui_registry::publish_handle("agent_chat:view_main", main_btn.rect.center());
+        if main_btn.clicked() && view.viewing_dedicated {
+            chat.actions.push(PanelAction::SwitchDedicatedView(false));
+        }
 
-            let ded_btn = ui_kit::button(
-                ui,
-                tr!("ui.agent_chat_view_dedicated"),
-                if view.viewing_dedicated { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
-            )
-            .backing_on_hover_text(tr!("ui.agent_chat_view_dedicated_tip"));
-            solidcraft_ui_registry::publish_rect("agent_chat:view_dedicated", ded_btn.rect);
-            solidcraft_ui_registry::publish_handle("agent_chat:view_dedicated", ded_btn.rect.center());
-            if ded_btn.clicked() && !view.viewing_dedicated {
-                chat.actions.push(PanelAction::SwitchDedicatedView(true));
-            }
+        let ded_btn = ui_kit::button(
+            ui,
+            tr!("ui.agent_chat_view_dedicated"),
+            if view.viewing_dedicated { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
+        )
+        .backing_on_hover_text(tr!("ui.agent_chat_view_dedicated_tip"));
+        solidcraft_ui_registry::publish_rect("agent_chat:view_dedicated", ded_btn.rect);
+        solidcraft_ui_registry::publish_handle("agent_chat:view_dedicated", ded_btn.rect.center());
+        if ded_btn.clicked() && !view.viewing_dedicated {
+            chat.actions.push(PanelAction::SwitchDedicatedView(true));
+        }
 
-            let close_btn = ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("ui.agent_chat_close_dedicated_tip"));
-            solidcraft_ui_registry::publish_rect("agent_chat:close_dedicated", close_btn.rect);
-            solidcraft_ui_registry::publish_handle("agent_chat:close_dedicated", close_btn.rect.center());
-            if close_btn.clicked() {
-                chat.actions.push(PanelAction::CloseDedicatedChat);
-            }
-        } else {
-            let open_btn = ui_kit::button(ui, tr!("ui.agent_chat_open_dedicated"), ui_kit::Button::Small)
-                .backing_on_hover_text(tr!("ui.agent_chat_open_dedicated_tip"));
-            solidcraft_ui_registry::publish_rect("agent_chat:open_dedicated", open_btn.rect);
-            solidcraft_ui_registry::publish_handle("agent_chat:open_dedicated", open_btn.rect.center());
-            if open_btn.clicked() {
-                chat.actions.push(PanelAction::OpenDedicatedChat);
-            }
+        let close_btn = ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("ui.agent_chat_close_dedicated_tip"));
+        solidcraft_ui_registry::publish_rect("agent_chat:close_dedicated", close_btn.rect);
+        solidcraft_ui_registry::publish_handle("agent_chat:close_dedicated", close_btn.rect.center());
+        if close_btn.clicked() {
+            chat.actions.push(PanelAction::CloseDedicatedChat);
         }
     });
 }
