@@ -39,8 +39,8 @@ use std::f64::consts::TAU;
 
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
-    Body, BoolOp, CylinderFace, FaceSurface, FillFailure, FillOptions, KernelError, affine, boolean, bridge_walls, cylinder_between_rims,
-    edge_circle, extrude_planar_regions, face_edge_indices, face_surface, fill_channel, points, profiles,
+    Body, BoolOp, CylinderFace, EdgeCurveKind, FaceSurface, FillFailure, FillOptions, KernelError, affine, boolean, bridge_walls,
+    cylinder_between_rims, edge_circle, extrude_planar_regions, face_edge_indices, face_surface, fill_channel, points, profiles,
 };
 
 use crate::weld_groove::ALLOWANCE;
@@ -279,20 +279,36 @@ fn round_at(body: &Body, at: [f64; 3], zone: f64, what: &'static str) -> Result<
     faces.iter().find_map(|&(face, _)| whole_side(body, face)).ok_or(FlareRefusal::NotRound)
 }
 
-/// Face `face` as a bar's whole side: a cylinder with the material inside, between two rims each
-/// all the way round (their edges at each end spanning a full turn). A bar trimmed along its
-/// length (half a bar) is not one.
+/// Face `face` as a bar's whole side: a cylinder with the material inside, bounded only by two
+/// rims each all the way round (their edges at each end spanning a full turn) and seams running
+/// straight from one rim to the other. A bar trimmed along its length (half a bar), or with a
+/// notch, pocket or hole in its side (edges between the rims), is not one.
 fn whole_side(body: &Body, face: usize) -> Option<CylinderFace> {
     let c = cylinder_between_rims(body, face).filter(|c| !c.internal)?;
     let (o, a) = (xyz(c.axis_point), xyz(c.axis.vec()));
     let tol = (c.end - c.start) * 1e-9;
-    let mut turned = [0.0, 0.0];
-    for rim in face_edge_indices(body, face).into_iter().filter_map(|e| edge_circle(body, e)) {
-        let along = affine::distance_along(o, a, xyz(rim.center));
+    let at_end = |p: Vec3| {
+        let along = affine::distance_along(o, a, xyz(p));
         if (along - c.start).abs() <= tol {
-            turned[0] += rim.angle;
+            Some(0)
         } else if (along - c.end).abs() <= tol {
-            turned[1] += rim.angle;
+            Some(1)
+        } else {
+            None
+        }
+    };
+    let mut turned = [0.0, 0.0];
+    for e in face_edge_indices(body, face) {
+        if let Some(rim) = edge_circle(body, e) {
+            turned[at_end(rim.center)?] += rim.angle;
+            continue;
+        }
+        // a seam: a straight edge from one rim to the other
+        let curve = body.edge_curve(e)?;
+        let [t0, t1] = curve.interval();
+        let ends = [at_end(curve.point(t0)?)?, at_end(curve.point(t1)?)?];
+        if !matches!(curve.kind(), EdgeCurveKind::Line) || ends[0] == ends[1] {
+            return None;
         }
     }
     turned.iter().all(|t| *t >= TAU * (1.0 - 1e-9)).then_some(c)
@@ -392,7 +408,8 @@ mod tests {
     /// CodeRabbit on #27469: a hole through the plate under the bead's strip between the rod's
     /// ends and middle (at x = 30, y 30.5 to 34.5), and a pinhole of radius 0.1 on the toe line,
     /// each refuse the +y side, and the −y side, whose plate is whole, still builds. A point on the rod's rim (its side and its end both within
-    /// reach) reads the side. Half a bar (its side trimmed at its axis) is not a round.
+    /// reach) reads the side. Half a bar (its side trimmed at its axis), and a bar with a pocket in
+    /// its side between whole rims, are not rounds.
     #[test]
     fn a_hole_under_the_bead_half_a_bar_and_a_pick_on_a_rim_are_read_right() {
         let (rod, plate) = rod_and_plate(0.0, 60.0);
@@ -412,6 +429,11 @@ mod tests {
         let half = boolean(&rod, &top_half, BoolOp::Intersect).unwrap().unwrap();
         let side = [50.0, 30.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2];
         assert_eq!(rod_on_plate(&half, side, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NotRound);
+        // a pocket in the rod's side between its ends (x 40 to 60, from y = 33 out): both rims
+        // whole, the side still one face, but not a whole side
+        let pocket = box_solid(Vec3::new(40.0, 33.0, 13.0), Vec3::new(60.0, 40.0, 17.0)).unwrap();
+        let notched = boolean(&rod, &pocket, BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(rod_on_plate(&notched, MINUS_Y, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NotRound);
     }
 
     /// Two rods of radius 5, 80 long along x, axes at z = 0 and y = ∓(5 + gap / 2).
