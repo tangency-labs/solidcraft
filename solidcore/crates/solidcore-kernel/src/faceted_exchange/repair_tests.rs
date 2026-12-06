@@ -3604,6 +3604,55 @@ fn rings_whose_ray_is_dense_ask_the_ray_once() {
     assert!(work < 20_000_000, "{work}");
 }
 
+/// `n` square rings of [`square_ring`], ring i from 3i + 1 to 3i + 2 mm from their common
+/// axis, all given looking in, with their coordinates turned by `turn` (so the common axis can
+/// be x or y), and the volume they hold as solids.
+fn rings_round_an_axis(n: u32, turn: fn(V3) -> V3) -> (Vec<V3>, Vec<Tri>, f64) {
+    let (mut points, mut rings) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let r = f64::from(3 * i);
+        let (p, ring) = square_ring(r + 1.0, r + 2.0);
+        let base = points.len() as u32;
+        points.extend(p.iter().map(|q| turn(*q)));
+        rings.extend(ring.iter().map(|x| x.map(|c| c + base)));
+    }
+    let solid = volume(&points, &rings);
+    let given: Vec<Tri> = rings.iter().map(|x| [x[0], x[2], x[1]]).collect();
+    (points, given, solid)
+}
+
+#[test]
+fn rings_round_x_or_y_are_searched_along_their_own_axis() {
+    // #26934: 2,000 rings round x, or round y, given looking in. A ray up z from a ring passes
+    // through the shadows of every larger ring, so the search for the shells round each ring
+    // asked it, found too many facets, and went on through every larger ring by bounds: work
+    // growing with the square of their number (73.5 million units for 2,000 rings round x,
+    // and 25,000 rings went past the limit). The ray now runs along the first axis with few
+    // facets by it: along the rings' own axis, a ray from a ring meets only that ring's
+    // neighbours. Each ring is a solid, turned out.
+    let round_x: fn(V3) -> V3 = |q| [q[2], q[0], q[1]];
+    let round_y: fn(V3) -> V3 = |q| [q[1], q[2], q[0]];
+    for (name, turn) in [("x", round_x), ("y", round_y)] {
+        let (points, given, solid) = rings_round_an_axis(2000, turn);
+        assert!(solid > 0.0);
+        let mut tris = given.clone();
+        let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+        let v = volume(&points, &tris);
+        assert!(
+            (v - solid).abs() < 1e-6 * solid,
+            "round {name}: {v} vs {solid}"
+        );
+        let turned_out: Vec<Tri> = given.iter().map(|x| [x[0], x[2], x[1]]).collect();
+        assert_eq!(
+            windings(&tris),
+            windings(&turned_out),
+            "round {name}: each ring turned out"
+        );
+        eprintln!("work for 2,000 rings round {name}: {work}");
+        assert!(work < 15_000_000, "round {name}: {work}");
+    }
+}
+
 #[test]
 fn a_side_a_move_would_change_is_not_read_moved() {
     // CodeRabbit's case, h = 2^-266 mm: a wedge over y = 1..9, its floor at z = -1 and its roof

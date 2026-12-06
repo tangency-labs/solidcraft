@@ -2978,8 +2978,9 @@ fn by_nesting(
         listed: None,
         dense: false,
     };
-    // The shells a ray up from a corner of shell `me` meets, whose bounds hold its, after
-    // `last`, smallest first; `None` where more than [`Views::FEW`] facets lie by the ray. A
+    // The shells a ray from a corner of shell `me` meets, whose bounds hold its, after
+    // `last`, smallest first; `None` where more than [`Views::FEW`] facets lie by the ray
+    // along every axis. A
     // shell `me` lies inside holds that corner, so the ray leaves it through a facet over the
     // corner: one whose shadow's bounds hold the corner's, with a corner no lower. So a shell
     // with no such facet holds no corner of `me`, and is passed over, however its bounds lie
@@ -3009,13 +3010,55 @@ fn by_nesting(
                     owners.push(shell);
                 }
             }
-            let grid = FacetGrid::new(points, &facets, work, cancelled)?;
-            grids.all = Some((grid, facets, owners));
+            grids.all = Some((facets, owners));
         }
-        let Some((grid, facets, owners)) = grids.all.as_ref() else {
+        // The ray runs up the first axis (z, then x, then y) along which at most
+        // [`Views::FEW`] facets lie by it, as [`reading_over`] chooses for one shell: shells
+        // laid across z (rings round x) put the shadows of many over a ray up z, and few over
+        // one along their own axis (#26934). Each axis's grid is made the first time it is
+        // asked. Turning the axes keeps every facet's shadow and which side of it a point lies
+        // on, so a shell round the corner has a facet over it along every axis.
+        let mut chosen: Option<(Vec<usize>, usize)> = None;
+        for axis in 0..3usize {
+            if let Some(turned) = axis.checked_sub(1).and_then(|k| grids.turned.get_mut(k)) {
+                if turned.is_empty() {
+                    for p in points {
+                        charge(work, 1, cancelled)?;
+                        turned.push(Views::turn(*p, axis));
+                    }
+                }
+            }
+            let corners = match axis.checked_sub(1) {
+                Some(k) => grids.turned.get(k).map_or(points, Vec::as_slice),
+                None => points,
+            };
+            let Some(slot) = grids.all_grids.get_mut(axis) else {
+                continue;
+            };
+            if slot.is_none() {
+                let Some((facets, _)) = grids.all.as_ref() else {
+                    return Ok(None);
+                };
+                *slot = Some(FacetGrid::new(corners, facets, work, cancelled)?);
+            }
+            let Some(grid) = slot.as_ref() else {
+                continue;
+            };
+            let at = Views::turn(corner, axis);
+            if let Some(near) = grid.near([at[0], at[1]], Views::FEW, work, cancelled)? {
+                chosen = Some((near, axis));
+                break;
+            }
+        }
+        let Some((near, axis)) = chosen else {
             return Ok(None);
         };
-        let Some(near) = grid.near([corner[0], corner[1]], Views::FEW, work, cancelled)? else {
+        let corners = match axis.checked_sub(1) {
+            Some(k) => grids.turned.get(k).map_or(points, Vec::as_slice),
+            None => points,
+        };
+        let up = Views::turn(corner, axis)[2];
+        let Some((facets, owners)) = grids.all.as_ref() else {
             return Ok(None);
         };
         let mut found: BTreeSet<(u64, usize)> = BTreeSet::new();
@@ -3026,8 +3069,8 @@ fn by_nesting(
             };
             let over = t
                 .iter()
-                .filter_map(|c| points.get(*c as usize))
-                .any(|q| q[2] >= corner[2]);
+                .filter_map(|c| corners.get(*c as usize))
+                .any(|q| q[2] >= up);
             let holds = bounds.get(*shell).is_some_and(|(l, h)| {
                 l.iter().zip(&lo).all(|(a, b)| a <= b) && h.iter().zip(&hi).all(|(a, b)| b <= a)
             });
@@ -3566,9 +3609,12 @@ struct Views {
     /// A grid of each shell's facets seen along each axis, by shell and axis (0 along z, 1
     /// along x, 2 along y).
     grids: HashMap<(usize, usize), FacetGrid>,
-    /// A grid of every shell's facets seen along z, with the facets and the shell of each,
-    /// made the first time a search for the shells round one gives many ([`Round`]).
-    all: Option<(FacetGrid, Vec<Tri>, Vec<usize>)>,
+    /// Every shell's facets, with the shell of each, gathered the first time a search for the
+    /// shells round one gives many ([`Round`]).
+    all: Option<(Vec<Tri>, Vec<usize>)>,
+    /// A grid of those facets seen along each axis (0 along z, 1 along x, 2 along y), made the
+    /// first time a ray along that axis is asked (#26934).
+    all_grids: [Option<FacetGrid>; 3],
 }
 
 impl Views {
