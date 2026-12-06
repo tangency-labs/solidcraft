@@ -5,6 +5,7 @@
 //! `SmTopologyTraverser` in `source/SMLib`, and `SM_API/SmApiQueries`.
 
 pub mod api_queries;
+pub mod ball_patch_gap;
 pub mod brep;
 pub mod contact;
 pub mod continuity;

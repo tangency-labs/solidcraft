@@ -3860,7 +3860,7 @@ fn edge_face_gap_bound(
 /// # Errors
 ///
 /// Those of `curve_face_gap_bound_within`.
-pub(crate) fn curve_face_gap_bound(
+pub fn curve_face_gap_bound(
     k: &Kernel,
     b: &Brep,
     (curve, interval): (&Curve, &Extent1d),
@@ -3885,7 +3885,23 @@ pub(crate) fn curve_face_gap_bound(
     let ivl = *interval;
     // (the caller only asks whether the bound is within `within`)
     let enough = within / (1.0 + 4.0 * f64::EPSILON) - slack;
-    let gap = crate::query::curve_surface_gap::curve_face_gap_bound_within(
+    // (#21124: a corner patch of a round's ball answers in closed form where its witness shows
+    // the gap within `enough`; the bisection below is the answer otherwise, unchanged)
+    if let Some(surface) = b.face(f)?.surface.as_ref() {
+        let (shown, pieces) = crate::query::ball_patch_gap::ball_patch_gap_bound(
+            k,
+            surface,
+            bs,
+            [ivl.min(), ivl.max()],
+            [enough, over],
+        )?;
+        k.work_counters.add_ball_patch_gap_pieces(pieces);
+        if let Some(g) = shown {
+            k.work_counters.add_ball_patch_gap_bound();
+            return Ok(Some((g + slack) * (1.0 + 4.0 * f64::EPSILON)));
+        }
+    }
+    let (gap, pieces) = crate::query::curve_surface_gap::curve_face_gap_bound_within_counted(
         k,
         b,
         f,
@@ -3894,6 +3910,7 @@ pub(crate) fn curve_face_gap_bound(
         TRIM_BOUND_FLOOR * fit,
         [enough, over],
     )?;
+    k.work_counters.add_face_gap_pieces(pieces);
     Ok(gap.map(|g| (g + slack) * (1.0 + 4.0 * f64::EPSILON)))
 }
 
