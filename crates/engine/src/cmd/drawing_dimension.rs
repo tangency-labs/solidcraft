@@ -82,7 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              would overlap moved apart; a target before the origin can't be measured}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point}, {edges: [2 to 16 edges]} or {centre: an edge that is a circle or an arc}, and a face a point on \
              it, {point} or {body, index}, each with path?: the \
-             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear one uses the other side if only that side fits in the drawing space); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
+             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall one uses the other side if only that side fits in the drawing space); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -151,6 +151,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         KindParam::Overall { body, path, direction } => Some(overall_kind(s, &record, view, body, path, *direction == Some(OverallAxis::Vertical))?),
         _ => None,
     };
+    let is_overall = overall.is_some();
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
     let corner = |c: &CornerParam| doc.corner_reference(model, &c.pick, &c.path).map_err(|why| bad(ADD, why.to_string()));
@@ -210,6 +211,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     if drag.is_some() && (request.offset_mm.is_some() || request.text.is_some()) {
         return Err(bad(ADD, "a drag sets `offset_mm` and `text` itself: give the drag or them"));
     }
+    let fit_sheet = drag.is_none() && (is_overall || matches!(kind, DimensionKind::Radial { .. }));
     let new = NewDimension {
         view,
         kind,
@@ -218,6 +220,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         decimals: request.decimals,
         override_text: request.override_text,
         choose_diameter,
+        fit_sheet,
     };
     let (mut dimension, _) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
     let id = dimension.id;
@@ -255,6 +258,8 @@ pub(crate) struct NewDimension {
     pub override_text: Option<String>,
     /// A radial dimension whose diameter is left to the default.
     pub choose_diameter: bool,
+    /// A radial or overall dimension placed without a drag.
+    pub fit_sheet: bool,
 }
 
 /// Why [`placed`] won't place a new dimension, as the command would say it.
@@ -276,8 +281,8 @@ impl Refused {
 /// `new` as `drawing.dimension.add` places it on `record`, with how it reads, and nothing added:
 /// refused when its view doesn't draw what it measures or can't measure it; a new id; a radial one
 /// a diameter when it is a whole circle, if left to the default; a linear, length or chain one,
-/// with no offset given, on the side away from what it measures. A single linear one uses the other
-/// side if only that side fits in the drawing space. It is read on `record` itself,
+/// with no offset given, on the side away from what it measures. A single linear, radial or overall
+/// one uses the other side if only that side fits in the drawing space. It is read on `record` itself,
 /// which is left as it was, on the session its view draws from, so on a view that draws its parts
 /// apart it measures them where the view draws them (#13048). One rule for every command that adds
 /// a dimension.
@@ -306,17 +311,26 @@ pub(crate) fn placed(
     // newest, so taking it out again leaves the record as it was.
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
     let from = sessions.of_view(record, new.view);
-    record.add_dimensions([Arc::new(dimension.clone())]);
-    let read = from.doc.resolve_dimensions(&from.model, record, &[id]).map_err(|e| bad(cmd, e.to_string()));
-    record.dimensions.retain(|d| d.id != id);
-    let read = read?;
+    let mut resolve = |dimension: &Dimension| {
+        record.add_dimensions([Arc::new(dimension.clone())]);
+        let read = from.doc.resolve_dimensions(&from.model, record, &[id]).map_err(|e| bad(cmd, e.to_string()));
+        record.dimensions.retain(|d| d.id != id);
+        read
+    };
+    let mut read = resolve(&dimension)?;
     if let Some(Status::Unmeasurable(why)) = read.first().map(|r| &r.status) {
         return Ok(Err(Refused::Unmeasurable(bad(cmd, why.clone()))));
     }
+    let fit_sheet = new.offset_mm.is_none() && (new.fit_sheet || matches!(dimension.kind, DimensionKind::Linear { .. }));
     if new.choose_diameter
         && let DimensionKind::Radial { diameter, .. } = &mut dimension.kind
+        && read.first().is_some_and(|r| diameter_by_default(&r.points))
     {
-        *diameter = read.first().is_some_and(|r| diameter_by_default(&r.points));
+        *diameter = true;
+        if fit_sheet {
+            // The diameter's value and symbol determine the bounds of its text.
+            read = resolve(&dimension)?;
+        }
     }
     if new.offset_mm.is_none()
         && let DimensionKind::Linear { direction, .. }
@@ -327,17 +341,19 @@ pub(crate) fn placed(
         && let Some(r) = read.first()
     {
         dimension.offset_mm = DEFAULT_OFFSET_MM * side_by_default(from, record, new.view, *direction, &r.points);
-        if matches!(dimension.kind, DimensionKind::Linear { .. })
-            && let Some(offset) = opposite_offset(s, record, &dimension, r, cmd)
-        {
-            dimension.offset_mm = offset;
-        }
+    }
+    if fit_sheet
+        && let Some(r) = read.first()
+        && let Some(offset) = opposite_offset(s, record, &dimension, r, cmd)
+    {
+        dimension.offset_mm = offset;
     }
     Ok(Ok((dimension, read.into_iter().next())))
 }
 
-/// A new linear dimension's opposite offset, if its full paper layout fits there and its default
-/// side does not. A placement we cannot lay out leaves the default alone.
+/// A new dimension's opposite offset, if its full paper layout fits there and its default side
+/// does not. A radial dimension's offset is relative to its rim, so a negative one goes inside it.
+/// A placement we cannot lay out leaves the default alone.
 fn opposite_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Option<f64> {
     let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
     let space = sheet.drawing_space().ok()?.inflated(EPS);
