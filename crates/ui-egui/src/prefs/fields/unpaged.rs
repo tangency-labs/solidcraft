@@ -162,6 +162,8 @@ macro_rules! unpaged_preferences {
             /// so fingers move the view on a device with a pen; once they have, their choice stays.
             /// Settings loaded from another tab or an older build are not a change made here.
             touchscreen_navigation_set_by_user: bool = false;
+            /// Remember the opt-in from the Trace Region card. Off keeps Alt-wheel for camera zoom.
+            trace_tolerance_wheel: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
             /// URDF export writes motion links as `<mimic>`. Default false: each joint is free, as

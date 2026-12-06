@@ -152,6 +152,7 @@ use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p5::make_curve_cache;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
+use crate::error::topology::DropStop;
 use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
@@ -171,7 +172,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::plane::PlaneDropCurve;
 use crate::surface::surface::p1::{map_to_2d_dir, zone_tol_3d, SurfaceSolveContext};
 use crate::surface::surface::p2::{
-    CreateUvTrimCurvePathType, DropCurveFailArgs, SurfaceKind, UNSURE,
+    CreateUvTrimCurvePathType, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
 };
 use crate::surface::surface::p4::FaceTest;
 use crate::surface::surface::Surface;
@@ -183,13 +184,10 @@ use super::clamped_sliver::{
     gap_bound, is_clamped_sliver, is_knot_line_pole_sliver, restored_pole, Span,
 };
 use super::knot_lines::{derivative_jumps, KnotLine, KnotLines};
-use super::p1::{
-    remove_duplicate_drop_point_solutions, DropFailRecord, DropPt, SM_ERR_OUTSIDE_OF_DOMAIN,
-    SM_SUCCESS,
-};
+use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt};
 use super::p2::{
     add_span_with_policy, add_to_curve_with_policy, flush_curve_with_policy, near_pole_polygon,
-    seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SM_ERR_NOT_WITHIN_TOLERANCE, SS_NONE,
+    seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SS_NONE,
 };
 
 /// `SM_ERR_NOT_CONVERGING` (`SmMessages.h`).
@@ -1378,7 +1376,7 @@ impl<O: SolutionObject> FailState<'_, O> {
         &self,
         record: &mut Option<DropFailRecord<'_, O>>,
         level: u8,
-        status: i32,
+        outcome: DropOutcome,
         path: CreateUvTrimCurvePathType,
         out: &FailOut<'_, O>,
     ) {
@@ -1386,7 +1384,7 @@ impl<O: SolutionObject> FailState<'_, O> {
             return;
         };
         let mut args = DropCurveFailArgs {
-            fail_status: status,
+            outcome,
             from_call: 1,
             create_path_type: path,
             has_context: true,
@@ -2020,7 +2018,7 @@ impl Surface {
             fs.set(
                 &mut record,
                 1,
-                SM_ERR_DEGENERATE_SURFACE,
+                DropOutcome::Stopped(DropStop::DegenerateSurface),
                 CreateUvTrimCurvePathType::DegenSurfaceFail,
                 &early,
             );
@@ -2035,7 +2033,7 @@ impl Surface {
             fs.set(
                 &mut record,
                 1,
-                SM_ERR_OUTSIDE_OF_DOMAIN,
+                DropOutcome::Stopped(DropStop::OutsideDomain),
                 CreateUvTrimCurvePathType::DropDomainUncontainedFail,
                 &early,
             );
@@ -2137,7 +2135,7 @@ impl Surface {
             fs.set(
                 &mut record,
                 4,
-                SM_SUCCESS,
+                DropOutcome::Dropped,
                 path,
                 &FailOut {
                     rd_max_drop: out.max_drop_to_surf,
@@ -2227,7 +2225,7 @@ impl Surface {
             fs.set(
                 &mut record,
                 2,
-                SM_ERR_OUTSIDE_OF_DOMAIN,
+                DropOutcome::Stopped(DropStop::OutsideDomain),
                 CreateUvTrimCurvePathType::FirstDropUncontainedFail,
                 &early,
             );
@@ -2331,7 +2329,7 @@ impl Surface {
                     fs.set(
                         &mut record,
                         4,
-                        SM_ERR_BAD_FIND_DEGEN_PARAM,
+                        DropOutcome::Stopped(DropStop::NoDegenerateParameter),
                         CreateUvTrimCurvePathType::BadFindDegenParamWarning,
                         &FailOut {
                             solutions: Some(&solutions),
@@ -2845,7 +2843,7 @@ impl Surface {
                             fs.set(
                                 &mut record,
                                 3,
-                                SM_ERR_NOT_WITHIN_TOLERANCE,
+                                DropOutcome::Stopped(DropStop::NotWithinTolerance),
                                 CreateUvTrimCurvePathType::KeptBeyondTolDrop,
                                 &FailOut {
                                     rd_max_drop: out.max_drop_to_surf,
@@ -2865,7 +2863,7 @@ impl Surface {
                             fs.set(
                                 &mut record,
                                 3,
-                                ret_status.status(),
+                                DropOutcome::from_status(ret_status.status()),
                                 path,
                                 &FailOut {
                                     rd_max_drop: out.max_drop_to_surf,
@@ -3672,7 +3670,7 @@ impl Surface {
                         fs.set(
                             &mut record,
                             3,
-                            ret_status.status(),
+                            DropOutcome::from_status(ret_status.status()),
                             span_failure_path,
                             &FailOut {
                                 rd_max_drop: out.max_drop_to_surf,
@@ -3811,7 +3809,7 @@ impl Surface {
         fs.set(
             &mut record,
             4,
-            SM_SUCCESS,
+            DropOutcome::Dropped,
             path,
             &FailOut {
                 rd_max_drop: out.max_drop_to_surf,
@@ -3881,7 +3879,7 @@ mod tests {
         assert!(
             matches!(&r, Err(e) if e.intersect_failure().is_some() && e.sm_status() == Some(SM_ERR))
         );
-        assert_eq!(fail.fail_status, SM_ERR_OUTSIDE_OF_DOMAIN);
+        assert_eq!(fail.outcome, DropOutcome::Stopped(DropStop::OutsideDomain));
         assert_eq!(
             fail.create_path_type,
             CreateUvTrimCurvePathType::DropDomainUncontainedFail
@@ -3943,7 +3941,7 @@ mod tests {
                 }),
             );
             let o = r.map(|o| (o.uv_curves.len(), o.max_drop_to_surf, o.max_approx_dev));
-            (format!("{o:?}"), fail.fail_status, fail.create_path_type)
+            (format!("{o:?}"), fail.outcome, fail.create_path_type)
         };
         assert_eq!(run(-1.0), run(1.0));
         assert_eq!(run(-1.0e-4), run(1.0e-4));
@@ -4288,7 +4286,10 @@ mod tests {
         assert!(
             matches!(&r, Err(e) if e.intersect_failure().is_some() && e.sm_status() == Some(SM_ERR))
         );
-        assert_eq!(fail.fail_status, SM_ERR_DEGENERATE_SURFACE);
+        assert_eq!(
+            fail.outcome,
+            DropOutcome::Stopped(DropStop::DegenerateSurface)
+        );
         assert_eq!(
             fail.create_path_type,
             CreateUvTrimCurvePathType::DegenSurfaceFail
@@ -4312,7 +4313,10 @@ mod tests {
         assert!(
             matches!(&r, Err(e) if e.intersect_failure().is_some() && e.sm_status() == Some(SM_ERR))
         );
-        assert_eq!(fail.fail_status, SM_ERR_DEGENERATE_SURFACE);
+        assert_eq!(
+            fail.outcome,
+            DropOutcome::Stopped(DropStop::DegenerateSurface)
+        );
         assert_eq!(
             fail.create_path_type,
             CreateUvTrimCurvePathType::DegenSurfaceFail
@@ -4336,13 +4340,13 @@ mod tests {
             .is_empty());
         assert_eq!(
             (
-                fail.fail_status,
+                fail.outcome,
                 fail.create_path_type,
                 fail.degen_surf_u,
                 fail.degen_surf_v,
             ),
             (
-                SM_ERR_OUTSIDE_OF_DOMAIN,
+                DropOutcome::Stopped(DropStop::OutsideDomain),
                 CreateUvTrimCurvePathType::FirstDropUncontainedFail,
                 0,
                 0

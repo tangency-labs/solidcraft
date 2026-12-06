@@ -251,6 +251,10 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     }
     // Preserve a closed collinear sliver's T-junction by splitting the sole triangle on
     // its long edge. Other zero-area triangles add no surface and are discarded.
+    // A sliver is a triangle whose third corner lies within the weld distance of its long
+    // side: the distance at which two corners are one vertex. Kept as a face, such a needle
+    // runs its short sides back along its long one, closer than the kernel's tolerance, and
+    // the solid fails the check booleans run (#18259).
     let mut kept = Vec::new();
     let mut slivers = Vec::new();
     for &[a, b, c] in source_triangles {
@@ -260,15 +264,16 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
         let (Some(&pa), Some(&pb), Some(&pc)) = (positions.get(a as usize), positions.get(b as usize), positions.get(c as usize)) else {
             return Err(invalid("missing triangle vertex"));
         };
-        if normalize((pb - pa).cross(pc - pa)).is_some() {
+        let cross = (pb - pa).cross(pc - pa);
+        let long =
+            [(pa.distance(pb), c, a, b), (pb.distance(pc), a, b, c), (pc.distance(pa), b, c, a)].into_iter().max_by(|x, y| x.0.total_cmp(&y.0));
+        let thin = long.is_some_and(|(length, ..)| cross.length() <= epsilon * length);
+        if normalize(cross).is_some() && !thin {
             kept.push([a, b, c]);
         } else if a != b && b != c && c != a {
-            slivers.extend(
-                [(pa.distance(pb), c, a, b), (pb.distance(pc), a, b, c), (pc.distance(pa), b, c, a)]
-                    .into_iter()
-                    .max_by(|x, y| x.0.total_cmp(&y.0))
-                    .map(|(_, middle, u, v)| (u, v, middle)),
-            );
+            // A needle with area keeps its triangle, for when no kept triangle runs its long side.
+            let source = normalize(cross).is_some().then_some([a, b, c]);
+            slivers.extend(long.map(|(_, middle, u, v)| (u, v, middle, source)));
         }
     }
     remove_fins(&mut kept);
@@ -333,7 +338,9 @@ fn remove_fins(kept: &mut Vec<[u32; 3]>) {
 /// A sliver splits the one kept triangle on its long side. Where that side is instead a short side
 /// of another sliver, no kept triangle runs it until the other has split its own neighbour, so the
 /// sliver waits on the side and is taken again when a split makes it, whatever order they came in.
-fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Result<()> {
+/// Needles still waiting at the end, such as two that share their long side, are kept as their own
+/// triangles only where that closes the mesh ([`restore_closing_needles`]); the rest are dropped.
+fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32, Option<[u32; 3]>)]) -> Result<()> {
     let edge = |a: u32, b: u32| (a.min(b), a.max(b));
     let sides = |[a, b, c]: [u32; 3]| [(a, b, c), (b, c, a), (c, a, b)];
     let mut users = BTreeMap::<(u32, u32), Vec<usize>>::new();
@@ -343,10 +350,10 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
         }
     }
     let mut ready: VecDeque<_> = slivers.iter().copied().collect();
-    let mut waiting = BTreeMap::<(u32, u32), Vec<(u32, u32, u32)>>::new();
-    while let Some((u, v, middle)) = ready.pop_front() {
+    let mut waiting = BTreeMap::<(u32, u32), Vec<(u32, u32, u32, Option<[u32; 3]>)>>::new();
+    while let Some((u, v, middle, source)) = ready.pop_front() {
         let Some(&[i]) = users.get(&edge(u, v)).map(Vec::as_slice) else {
-            waiting.entry(edge(u, v)).or_default().push((u, v, middle));
+            waiting.entry(edge(u, v)).or_default().push((u, v, middle, source));
             continue;
         };
         let t = kept.get(i).copied().ok_or_else(|| invalid("missing sliver neighbour"))?;
@@ -373,7 +380,68 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
             ready.extend(waiting.remove(&side).into_iter().flatten());
         }
     }
+    let needles = waiting.into_values().flatten().filter_map(|(.., source)| source).collect();
+    restore_closing_needles(kept, &users, needles);
     Ok(())
+}
+
+/// Keep the waiting needles that close a gap, and drop the rest. Needles that share a side form a
+/// group. A group is kept when every side it touches has at most one kept triangle and ends with
+/// exactly two, at least one of them a kept triangle's: two needles on the long side no kept
+/// triangle runs (#26804). A group on sides the kept triangles already close, such as a stray
+/// needle, a duplicate of one that has split its neighbour, or a fin pair, is dropped as it was
+/// before needles were kept, so a mesh that closed without them converts as it did.
+fn restore_closing_needles(kept: &mut Vec<[u32; 3]>, users: &BTreeMap<(u32, u32), Vec<usize>>, mut needles: Vec<[u32; 3]>) {
+    let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+    let sides = |[a, b, c]: [u32; 3]| [edge(a, b), edge(b, c), edge(c, a)];
+    // The same needle given twice counts once; a fin pair bounds nothing.
+    for needle in &mut needles {
+        if let Some(first) = needle.iter().enumerate().min_by_key(|&(_, &v)| v).map(|(i, _)| i) {
+            needle.rotate_left(first);
+        }
+    }
+    needles.sort_unstable();
+    needles.dedup();
+    remove_fins(&mut needles);
+    let mut on_side = BTreeMap::<(u32, u32), Vec<usize>>::new();
+    for (i, &needle) in needles.iter().enumerate() {
+        for side in sides(needle) {
+            on_side.entry(side).or_default().push(i);
+        }
+    }
+    let mut seen = vec![false; needles.len()];
+    for start in 0..needles.len() {
+        match seen.get_mut(start) {
+            Some(s) if !*s => *s = true,
+            _ => continue,
+        }
+        let mut group = Vec::new();
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            let Some(&needle) = needles.get(i) else { continue };
+            group.push(needle);
+            for side in sides(needle) {
+                // Every needle on a side joins the group the first time the side is read.
+                for j in on_side.remove(&side).into_iter().flatten() {
+                    if let Some(s) = seen.get_mut(j).filter(|s| !**s) {
+                        *s = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        let mut added = BTreeMap::<(u32, u32), usize>::new();
+        for &needle in &group {
+            for side in sides(needle) {
+                *added.entry(side).or_default() += 1;
+            }
+        }
+        let before = |side: &(u32, u32)| users.get(side).map_or(0, Vec::len);
+        let closes = added.iter().all(|(side, &n)| before(side) <= 1 && before(side) + n == 2) && added.keys().any(|side| before(side) == 1);
+        if closes {
+            kept.extend(group);
+        }
+    }
 }
 
 /// What a mesh may hold between the two caps of a [`prism`].
