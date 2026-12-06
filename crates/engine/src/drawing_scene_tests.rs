@@ -8679,8 +8679,9 @@ fn automatic_marks_skip_flat_views_but_scan_ordinary_views() {
     let base =
         ids::decode(run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:2","position_mm":[100,150]}))["view"].as_str().unwrap())
             .unwrap();
-    assert!(automatic_mark_candidates(&s, flat).unwrap().is_empty());
-    assert!(!automatic_mark_candidates(&s, base).unwrap().is_empty());
+    let (marks, lines) = automatic_mark_candidates(&s, flat).unwrap();
+    assert!(marks.is_empty() && lines.is_empty());
+    assert!(!automatic_mark_candidates(&s, base).unwrap().0.is_empty());
     run(&mut s, "drawing.auto_center_mark.set", json!({"view":ids::encode(base),"enabled":true}));
     assert!(s.execute("drawing.auto_center_mark.set", &json!({"view":ids::encode(flat),"enabled":true})).is_err());
     // A previously saved rule can remain when a view becomes flat.
