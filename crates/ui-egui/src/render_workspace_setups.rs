@@ -305,6 +305,9 @@ fn saved_or_initial(app: &SolveApp) -> RenderSetup {
 /// A setup switch/reload replaces its numeric editor draft, never a completed image or camera.
 pub(super) fn load(app: &mut SolveApp) {
     let persisted = app.session.doc.render.setups.contains_key(&app.render_workspace.view.name);
+    if persisted || app.render_workspace.view.clean_name != app.render_workspace.view.name {
+        app.render_workspace.view.explicit_image_method = false;
+    }
     let setup = saved_or_initial(app);
     load_values(&mut app.render_workspace.view, setup);
     app.render_workspace.view.dirty = false;
