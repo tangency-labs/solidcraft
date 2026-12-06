@@ -377,6 +377,30 @@ fn an_offset_given_keeps_its_sign() {
     assert_eq!(offset_of(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}), json!({"offset_mm": -5})), -5.0, "into the box");
 }
 
+/// At the upper-right sheet edge the unbroken 80 mm span extends 20 mm past the drawing space.
+/// The 20..60 mm break with a 5 mm gap removes 35 mm, so the shortened span fits horizontally.
+/// Only its inward (negative) offset fits vertically; the fit check must use those same anchors.
+#[test]
+fn a_broken_views_default_dimension_fits_using_its_shortened_paper_span() {
+    let (mut s, view) = front_view();
+    let record = &s.drawing("test").unwrap().sheets[0];
+    let paper = record.sheet.size_mm().unwrap();
+    let space = record.drawing_space().unwrap();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view":view,"set":{"place":{"at":[space.max.x-20.0,paper.y-15.0-11.0]}}}));
+    run(&mut s, "drawing.view.break", json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":20,"end":60,"gap_mm":5}]}));
+    let kind = json!({"linear":{"a":[0,0,30],"b":[80,0,30],"direction":"horizontal"}});
+    let automatic = run(&mut s, ADD, json!({"view":view,"kind":kind}));
+    let manual = run(&mut s, ADD, json!({"view":view,"kind":kind,"offset_mm":10.0}));
+    reads(&automatic, 80.0, "80.00");
+    assert_eq!(automatic["record"]["offset_mm"], json!(-10.0));
+    assert_eq!(manual["record"]["offset_mm"], json!(10.0));
+    let sheet = sheet_now(&s);
+    let bounds = drawn_box(&sheet, &automatic);
+    assert!(space.contains(bounds.min) && space.contains(bounds.max), "the default dimension {bounds:?} leaves {space:?}");
+    assert!(drawn_box(&sheet, &manual).max.y > paper.y);
+}
+
 /// A copied view's dimensions are copies with ids of their own, measuring the same, and one undo
 /// step takes the copy and them out.
 #[test]
