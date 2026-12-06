@@ -106,3 +106,61 @@ impl Scope<'_> {
         })
     }
 }
+
+/// Choice lists have a budget independent of the manifest and panel layouts.
+pub const MAX_CHOICE_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_CHOICE_FILES_BYTES: usize = 1024 * 1024;
+
+/// Resolve only schema positions: constants and annotation payloads are data, not schemas.
+pub(crate) fn resolve_choice_files(manifest: &mut Value, read: &mut impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Vec<String>> {
+    fn visit(value: &mut Value, read: &mut impl FnMut(&str) -> Result<Vec<u8>>, total: &mut usize, files: &mut Vec<String>) -> Result<()> {
+        if let Some(choice) = value.get_mut("oneOf")
+            && choice.is_object()
+        {
+            let file = choice.get("file").and_then(Value::as_str).ok_or_else(|| invalid("oneOf.file", "must name a package JSON file"))?.to_owned();
+            let refuse = |reason: String| invalid(format!("choices {file}"), reason);
+            if choice.as_object().is_none_or(|object| object.len() != 1) {
+                return Err(refuse("file cannot be combined with inline choice fields".into()));
+            }
+            let safe = file.strip_suffix(".json").is_some_and(|stem| crate::images::valid_path(&format!("{stem}.svg")));
+            if file.len() > 128 || !safe {
+                return Err(refuse("must be a relative .json path inside the package, with no . or .. components".into()));
+            }
+            let bytes = read(&file).map_err(|e| refuse(e.to_string()))?;
+            if bytes.len() > MAX_CHOICE_FILE_BYTES {
+                return Err(refuse("choice file exceeds 256 KiB".into()));
+            }
+            *total = total.saturating_add(bytes.len());
+            if *total > MAX_CHOICE_FILES_BYTES {
+                return Err(refuse("plugin choice files exceed 1 MiB in total (including repeated uses)".into()));
+            }
+            let options: Value = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))?;
+            if !options.is_array() {
+                return Err(refuse("expected an array of choice options".into()));
+            }
+            *choice = options;
+            files.push(file);
+        }
+        for key in ["properties", "$defs"] {
+            if let Some(children) = value.get_mut(key).and_then(Value::as_object_mut) {
+                for child in children.values_mut() {
+                    visit(child, read, total, files)?;
+                }
+            }
+        }
+        if let Some(items) = value.get_mut("items") {
+            visit(items, read, total, files)?;
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    if let Some(entries) = manifest.pointer_mut("/runtime/entries").and_then(Value::as_array_mut) {
+        for entry in entries {
+            if let Some(schema) = entry.get_mut("input_schema") {
+                visit(schema, read, &mut total, &mut files)?;
+            }
+        }
+    }
+    Ok(files)
+}

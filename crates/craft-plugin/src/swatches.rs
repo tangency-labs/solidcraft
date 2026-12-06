@@ -7,7 +7,7 @@ use serde_json::Value;
 
 pub const KEY: &str = "x-solidcraft-swatch";
 pub const MAX_BYTES: usize = 64 * 1024;
-const MAX_IMAGES: usize = 256;
+const MAX_SWATCHES: usize = 256;
 
 /// The annotation for a larger picture of an option (a part, say) that the choice list shows as a
 /// thumbnail and bigger for the highlighted option. Same package rules as a swatch, bigger limits.
@@ -67,9 +67,9 @@ pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<
                     if !seen.insert((key, path)) {
                         continue;
                     }
-                    if seen.len() > MAX_IMAGES {
-                        report.warnings.push(format!("{key}: at most {MAX_IMAGES} distinct {what}s; remaining {what}s omitted"));
-                        return report;
+                    if key == KEY && seen.iter().filter(|(kind, _)| *kind == KEY).count() > MAX_SWATCHES {
+                        report.warnings.push(format!("{key}: at most {MAX_SWATCHES} distinct {what}s; remaining {what}s omitted"));
+                        continue;
                     }
                     let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_limited(path, &bytes, limits));
                     match image {
