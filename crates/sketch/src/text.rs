@@ -1,6 +1,7 @@
 //! Sketch text: glyph outlines of a font as lines, conics and cubic splines, so text closes
 //! into profiles that can be extruded. TrueType quadratic Béziers are conics with rho = 0.5;
-//! OpenType (CFF) cubic Béziers are cubic control splines, both exact. A glyph's counters (the
+//! OpenType (CFF) cubic Béziers are cubic control splines. Tiny nearly straight
+//! hooks are cleaned only when making sketch profiles; other curves stay exact. A glyph's counters (the
 //! holes of A, B, 8…) are loops inside its outline; profile detection makes them holes.
 //!
 //! The default font is embedded (Liberation Sans, SIL OFL 1.1; see `crates/sketch/assets/fonts/liberation-sans/OFL.txt` and
@@ -24,6 +25,42 @@ use crate::model::{Result, Sketch, SketchError};
 /// Most characters in one text.
 pub const MAX_TEXT_CHARS: usize = 1000;
 
+// Glyph noise may move the outline by at most 0.2% of cap height
+// (0.1524 mm for 76.2 mm text). This is a font cleanup, not a kernel tolerance.
+const GLYPH_NOISE_FRACTION: f64 = 1.0 / 500.0;
+
+// The distance-to-segment neighborhood is convex. De Casteljau control hulls
+// therefore certify a bound on the whole curve, not just sampled positions.
+// Projection along the chord is continuous from one end to the other, so the
+// same bound holds in both directions between the curve and the replacement.
+fn glyph_near_chord(points: [Vec2; 4], a: Vec2, b: Vec2, tolerance: f64, depth: u8) -> bool {
+    let chord = b - a;
+    let length = chord.len();
+    if length <= 1e-12 || tolerance <= 0.0 {
+        return false;
+    }
+    let near = |p: Vec2| {
+        let along = (p - a).dot(chord) / length;
+        let across = (p - a).cross(chord).abs() / length;
+        // L1 bounds Euclidean distance, including beyond either end.
+        across + (-along).max(0.0) + (along - length).max(0.0) <= tolerance
+    };
+    if points.iter().all(|p| near(*p)) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let [p0, p1, p2, p3] = points;
+    let q0 = (p0 + p1) * 0.5;
+    let q1 = (p1 + p2) * 0.5;
+    let q2 = (p2 + p3) * 0.5;
+    let r0 = (q0 + q1) * 0.5;
+    let r1 = (q1 + q2) * 0.5;
+    let mid = (r0 + r1) * 0.5;
+    glyph_near_chord([p0, q0, r0, mid], a, b, tolerance, depth - 1) && glyph_near_chord([mid, r1, q2, p3], a, b, tolerance, depth - 1)
+}
+
 /// A glyph's outline as it is walked: its loops of lines, quadratics (conics of weight 1) and cubics, each point
 /// placed by `map`.
 struct Outline {
@@ -31,6 +68,7 @@ struct Outline {
     start: Vec2,
     cur: Vec2,
     map: Box<dyn Fn(f32, f32) -> Vec2>,
+    noise: f64,
 }
 
 impl Outline {
@@ -71,6 +109,21 @@ impl Outline {
         let chord = b - a;
         let l = chord.len().max(1e-12);
         let off = (chord.cross(c1 - a).abs() / l).max(chord.cross(c2 - a).abs() / l);
+        let start = c1 - a;
+        let end = b - c2;
+        let middle = c2 - c1;
+        let suspect = start.dot(chord) < 0.0
+            || end.dot(chord) < 0.0
+            || start.dot(middle) < 0.0
+            || end.dot(middle) < 0.0
+            || (start.len() > 0.0 && start.len() < self.noise)
+            || (end.len() > 0.0 && end.len() < self.noise);
+        if suspect && glyph_near_chord([a, c1, c2, b], a, b, self.noise, 10) {
+            // Collapsing both end handles traces this chord. Emit the line
+            // directly, as the existing straight-cubic path does below.
+            self.line(to);
+            return;
+        }
         // Straight (controls on the chord, between its ends): a line.
         let between = |c: Vec2| (c - a).dot(chord) >= -1e-9 && (c - b).dot(chord) <= 1e-9;
         if a.dist(b) < 1e-9 || (off < 1e-6 && between(c1) && between(c2)) {
@@ -421,7 +474,7 @@ impl<'a> TextMetrics<'a> {
     /// The outline of glyph `id` in font units, as loops, by the rule sketch text draws with.
     pub(crate) fn outline(&self, id: ttf_parser::GlyphId) -> Vec<Vec<Seg2>> {
         let map = Box::new(|x: f32, y: f32| Vec2::new(f64::from(x), f64::from(y)));
-        let mut ob = Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map };
+        let mut ob = Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, noise: 0.0, map };
         let _ = self.face.outline_glyph(id, &mut ob);
         ob.finish();
         ob.loops.retain(|l| !l.is_empty());
@@ -628,7 +681,7 @@ fn lay_text(
                 let (gx, gy) = (f64::from(gx) * k, f64::from(gy) * k);
                 origin + dir * (gx + gy * shear) + up * (gy + rise)
             });
-            let mut ob = Outline { loops: Vec::new(), start: origin, cur: origin, map };
+            let mut ob = Outline { loops: Vec::new(), start: origin, cur: origin, noise: height * GLYPH_NOISE_FRACTION, map };
             let _ = metrics.face.outline_glyph(gid, &mut ob);
             ob.finish();
             out.extend(ob.loops.iter().flatten().filter_map(LinkGeom::from_seg));
@@ -959,7 +1012,13 @@ mod tests {
 
     #[test]
     fn cubic_outlines_stay_exact_splines() {
-        let mut ob = Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))) };
+        let mut ob = Outline {
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
         ttf_parser::OutlineBuilder::move_to(&mut ob, 0.0, 0.0);
         ttf_parser::OutlineBuilder::curve_to(&mut ob, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0);
         // A cubic with its controls on the chord is a line.
@@ -970,12 +1029,136 @@ mod tests {
         assert!(matches!(out[1], LinkGeom::Line(..)));
     }
 
+    #[test]
+    fn a_glyph_without_hooks_keeps_identical_curves() {
+        let data = crate::fonts::font_data(None).unwrap();
+        let metrics = TextMetrics::new(&data, &TextStyle::default()).unwrap();
+        let id = metrics.face.glyph_index('O').unwrap();
+        let build = |noise| {
+            let mut ob =
+                Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, noise, map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))) };
+            metrics.face.outline_glyph(id, &mut ob);
+            ob.finish();
+            ob.loops
+        };
+        assert_eq!(build(0.0), build(metrics.cap * GLYPH_NOISE_FRACTION));
+        // A regular cubic also keeps every control point bit for bit.
+        let points = [Vec2::ZERO, Vec2::new(0.0, 10.0), Vec2::new(10.0, 10.0), Vec2::new(10.0, 0.0)];
+        let mut ob = Outline {
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 0.06,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        ob.cubic(points[1], points[2], points[3]);
+        assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
+    }
+
+    #[test]
+    fn a_glyph_with_a_short_forward_handle_extrudes() {
+        let v = Vec2::new;
+        let mut ob = Outline {
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 0.06,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        ob.cubic(v(0.0001, -0.0001), v(12.0, 0.0), v(12.0, 0.0));
+        assert_eq!(ob.loops[0], vec![Seg2::Line { a: Vec2::ZERO, b: v(12.0, 0.0) }]);
+        ob.line(v(12.0, 30.0));
+        ob.line(v(0.0, 30.0));
+        ob.line(Vec2::ZERO);
+        let region =
+            solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
+        let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 3.0).unwrap();
+        assert!(solidcraft_kernel::failing_check(&body).unwrap().is_none());
+        // A larger excursion must remain a cubic, even with a reversed handle.
+        ob.cur = Vec2::ZERO;
+        ob.cubic(v(-4.0, -1.0), v(12.0, 0.0), v(12.0, 0.0));
+        assert!(matches!(ob.loops.last().unwrap().last(), Some(Seg2::Cubic { .. })));
+    }
+
+    #[test]
+    fn a_glyph_with_a_reversed_cubic_handle_extrudes() {
+        // Original millimeter stem: the lower edge initially turns left before
+        // returning right, with the far handle collapsed.
+        let v = |x, y| Vec2::new(x, y);
+        let region = solidcraft_kernel::api::record::Region2 {
+            outer: solidcraft_kernel::api::record::Loop2 {
+                segs: vec![
+                    Seg2::Cubic { p0: v(0.0, 0.0), p1: v(-0.4, -0.001), p2: v(12.0, 0.0), p3: v(12.0, 0.0) },
+                    Seg2::Line { a: v(12.0, 0.0), b: v(12.0, 30.0) },
+                    Seg2::Line { a: v(12.0, 30.0), b: v(0.0, 30.0) },
+                    Seg2::Line { a: v(0.0, 30.0), b: v(0.0, 0.0) },
+                ],
+            },
+            holes: vec![],
+        };
+        let mut ob = Outline {
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        for seg in region.outer.segs {
+            match seg {
+                Seg2::Cubic { p1, p2, p3, .. } => ob.cubic(p1, p2, p3),
+                Seg2::Line { b, .. } => ob.line(b),
+                other => panic!("the test outline has only lines and cubics, not {other:?}"),
+            }
+        }
+        let region =
+            solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
+        let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 3.0).unwrap();
+        let check = solidcraft_kernel::failing_check(&body).unwrap();
+        assert!(check.is_none(), "{check:?}");
+    }
+    /// #26442: a cubic whose handle on an end lies on that end (as some fonts draw the point
+    /// where two curves of a letter meet) stays the cubic it is, its handles as given: no
+    /// polynomial or rational curve traces the same points with a non-zero speed there, and the
+    /// kernel takes the zero-speed end as it is.
+    #[test]
+    fn cubics_with_a_collapsed_handle_stay_exact() {
+        use ttf_parser::OutlineBuilder as _;
+        let mut ob = Outline {
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        ob.move_to(0.0, 0.0);
+        ob.curve_to(6.0, 0.0, 10.0, 10.0, 10.0, 10.0);
+        ob.curve_to(10.0, 10.0, 6.0, 20.0, 0.0, 20.0);
+        ob.close();
+        let out: Vec<LinkGeom> = ob.loops.iter().flatten().filter_map(LinkGeom::from_seg).collect();
+        let v = Vec2::new;
+        let tip = v(10.0, 10.0);
+        let cubic = |g: &LinkGeom| match g {
+            LinkGeom::Spline { pts, control: true, degree: 3, .. } => Some(pts.clone()),
+            _ => None,
+        };
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(cubic(&out[0]), Some(vec![v(0.0, 0.0), v(6.0, 0.0), tip, tip]));
+        assert_eq!(cubic(&out[1]), Some(vec![tip, tip, v(6.0, 20.0), v(0.0, 20.0)]));
+        assert!(matches!(out[2], LinkGeom::Line(..)));
+    }
+
     /// A CFF2 glyph's last contour comes without `close` (#20813): walking it ends with its closing
     /// line all the same, and a contour the font did close gets nothing more.
     #[test]
     fn a_glyphs_last_contour_is_closed_when_the_font_leaves_it_open() {
         use ttf_parser::OutlineBuilder as _;
-        let new = || Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))) };
+        let new = || Outline {
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
         // A "1" as Noto Sans CJK JP's CFF2 gives it: two closed contours walked the way ttf-parser
         // walks them, the first closed by the second's move, the last never closed.
         let mut ob = new();

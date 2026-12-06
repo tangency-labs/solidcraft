@@ -19,7 +19,7 @@
 //! | [`BSplineCurve::trim_gap_intersection`], [`GapIntersection`], [`GapCurves`] | the first half of `TrimGap` |
 //! | [`BSplineCurve::assert_valid`]                    | `AssertValid`                          |
 //! | [`BSplineCurve::assert_no_periodic_jump`], [`assert_no_periodic_jump_of`] | `AssertNoPeriodicJump` |
-//! | `is_zero_speed_tangent_end`, `zero_speed_radius_stretch` (private; fork, WR-668) | `sm_IsZeroSpeedTangentEnd`, `sm_ZeroSpeedRadiusStretch` |
+//! | `is_zero_speed_tangent_end`, `zero_speed_radius_stretch` (private; fork, WR-668; planar faces not in the fork, #26442) | `sm_IsZeroSpeedTangentEnd`, `sm_ZeroSpeedRadiusStretch` |
 //! | `span_bounds`, `SpanBounds` (crate; not upstream, tangency-labs/solidcraft#11574) | none |
 //!
 //! The other members of the file belong to `nurbs.b_spline_curve_p1`, `_p2` and
@@ -602,12 +602,30 @@ pub(crate) struct EdgeEnds {
     /// evaluation fails, as the fork; an [`SolidError::Unported`] is kept and passed on
     /// only when the end is consulted).
     pub faces_tangent: [Result<bool>; 2],
+    /// Not in the fork (tangency-labs/solidcraft#26442): whether a face of the edge's
+    /// uses lies on a plane, so the edge bounds a planar face (the cap of a sweep of a
+    /// planar profile, a planar sheet's outline).
+    pub bounds_plane: bool,
 }
 
 /// Whether end `end` (0: the start, 1: the end) of `curve` is a zero-speed tangent
 /// end (the fork's `sm_IsZeroSpeedTangentEnd`, WR-668): its two end control points
 /// coincide to `scaled_zero` and its second derivative there does not vanish, and
 /// the end is a vertex of its edge at which the edge's faces are tangent.
+///
+/// Not in the fork (tangency-labs/solidcraft#26442): at a vertex of an edge that bounds
+/// a planar face ([`EdgeEnds::bounds_plane`]) whatever the angle between its faces. A
+/// planar outline drawn with cubics whose handle on a shared point is collapsed (as
+/// fonts draw letters) has that point for a zero-speed end, and no polynomial or
+/// rational curve traces the same points with a non-zero speed there: near the end the
+/// curve is `P + 3 u^2 a + u^3 b` (`u` the parameter's distance from the end), its
+/// tangent `a` (the second derivative's direction, which must not vanish) and its
+/// radius of curvature growing as `u`, so as the square root of the arc length, where
+/// a regular curve's radius tends to a positive limit. The exact outline is the
+/// planar face's boundary; the radius test still reads it past the stretch that growth
+/// puts below the tolerance ([`zero_speed_radius_stretch`]), and a curve whose second
+/// derivative vanishes there as well (coincident points that stop the curve) stays a
+/// fault.
 ///
 /// # Errors
 ///
@@ -661,6 +679,11 @@ fn is_zero_speed_tangent_end(
     };
     if (edge_end - param).abs() > EFF_ZERO * (1.0 + ivl.length()) {
         return Ok(false);
+    }
+
+    // (#26442, above) the boundary of a planar face
+    if edge.bounds_plane {
+        return Ok(true);
     }
 
     // the edge's faces tangent there
@@ -4586,6 +4609,7 @@ mod tests {
         EdgeEnds {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
+            bounds_plane: false,
         }
     }
 
@@ -4631,6 +4655,7 @@ mod tests {
                 }),
                 Ok(true),
             ],
+            bounds_plane: false,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -4733,6 +4758,53 @@ mod tests {
         let on_edge = edge_failed_tests(&k, &c, Some(&tangent));
         assert!(on_edge.contains(&3), "{on_edge:?}");
         assert_eq!(edge_failed_tests(&k, &c, None), on_edge);
+        // nor on a planar face's boundary
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
+        assert_eq!(edge_failed_tests(&k, &c, Some(&planar)), on_edge);
+    }
+
+    /// tangency-labs/solidcraft#26442: a zero-speed end at a vertex of an edge bounding a
+    /// planar face is no kink whatever the angle between the edge's faces (a letter's
+    /// outline whose cubics have the handle on a shared point collapsed, extruded: the
+    /// cap and the wall meet square). [`zero_speed_end_curve`] and its reverse, as a 3D
+    /// curve (test 14) and a UV trim (test 13): tests 3 and 14 at its start pass, and
+    /// the radius test at its end. At no end of the edge, or on an edge bounding no
+    /// plane with its faces at an angle, they still fail, as
+    /// `wr_668_zero_speed_tangent_end_is_no_kink` has it.
+    #[test]
+    fn a_zero_speed_end_bounding_a_plane_is_no_kink() {
+        let k = Kernel::default();
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let c = zero_speed_end_curve();
+        assert!(is_zero_speed_tangent_end(&c, 0, 1e-15, Some(&planar)).unwrap());
+        assert!(!is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+        assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+        let inner = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.25, 1.0), false)
+        };
+        assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
+        assert_eq!(
+            edge_failed_tests(&k, &c, Some(&ends((0.0, 1.0), false))),
+            vec![3, 14]
+        );
+        for (dim, radius_test) in [(3, 14), (2, 13)] {
+            let c = zero_speed_at_end_curve(dim);
+            assert!(is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+            assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+            let longer = EdgeEnds {
+                bounds_plane: true,
+                ..ends((0.0, 1.25), false)
+            };
+            assert_eq!(edge_failed_tests(&k, &c, Some(&longer)), vec![radius_test]);
+        }
     }
 
     #[test]
