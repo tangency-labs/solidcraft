@@ -173,6 +173,8 @@ impl Walk for crate::shaft_spline::SplineMaster {}
 impl Walk for crate::thread_forms::ThreadItem {}
 impl Walk for crate::thread_forms::ThreadHand {}
 impl Walk for crate::thread_forms::ThreadTip {}
+impl Walk for crate::thread_forms::ThreadPoint {}
+impl Walk for crate::thread_forms::ThreadPointDepth {}
 impl Walk for crate::thread_forms::SteepFlank {}
 impl Walk for crate::MoveSpace {}
 // An Align frame's joint origin: picks in its component's coordinates, found by their names.

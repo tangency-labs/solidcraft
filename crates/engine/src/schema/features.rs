@@ -2040,9 +2040,7 @@ pub struct ThreadFacePoint(pub solidcore_record::Vec3);
 
 impl<'de> Deserialize<'de> for ThreadFacePoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        thread_point(&Value::deserialize(d)?)
-            .map(ThreadFacePoint)
-            .ok_or_else(|| D::Error::custom(whole("`face` must be a point [x, y, z] on a cylindrical face")))
+        thread_point(&Value::deserialize(d)?).map(ThreadFacePoint).ok_or_else(|| D::Error::custom(whole("`face` must be a point [x, y, z]")))
     }
 }
 
@@ -2053,7 +2051,7 @@ impl JsonSchema for ThreadFacePoint {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A point on the cylindrical face to thread, in mm: [x, y, z], {\"x\", \"y\", \"z\"} or {\"point\": [x, y, z]}. Give it or `faces`.",
+            "description": "A point on the cylindrical face (or conical face for a modelled thread) to thread, in mm: [x, y, z], {\"x\", \"y\", \"z\"} or {\"point\": [x, y, z]}. Give it or `faces`.",
             "anyOf": [point, {"type": "object", "properties": {"point": point}, "required": ["point"]}]
         })
     }
@@ -2071,9 +2069,9 @@ impl<'de> Deserialize<'de> for ThreadFaces {
         let entries = v
             .as_array()
             .filter(|entries| !entries.is_empty() && entries.len() <= MAX_THREAD_FACES)
-            .ok_or_else(|| D::Error::custom(whole("`faces` must contain between 1 and 1024 points on cylindrical faces")))?;
+            .ok_or_else(|| D::Error::custom(whole("`faces` must contain between 1 and 1024 face picks")))?;
         if entries.iter().any(|e| thread_point(e).is_none()) {
-            return Err(D::Error::custom(whole("`faces` must be finite points [x, y, z] on cylindrical faces")));
+            return Err(D::Error::custom(whole("`faces` must contain finite points [x, y, z]")));
         }
         if entries.iter().any(|e| e.get("body").and_then(Value::as_str).is_none()) {
             return Err(D::Error::custom(whole("each entry of `faces` must be {body, point}")));
@@ -2089,7 +2087,7 @@ impl JsonSchema for ThreadFaces {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "The cylindrical faces to thread with the same options, 1 to 1024, each {\"body\", \"point\"}: the body's exact world name or an unambiguous definition name, and a point on the face in mm. Every body must belong to the same component. An automatic size fits each face on its own. Not with `face`.",
+            "description": "The cylindrical faces (or conical faces for modelled threads) to thread with the same options, 1 to 1024, each {\"body\", \"point\"}: the body's exact world name or an unambiguous definition name, and a point on the face in mm. Every body must belong to the same component. An automatic size fits each face on its own. Not with `face`.",
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_THREAD_FACES,
@@ -2149,6 +2147,30 @@ fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
         "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). Default: none.",
         "type": ["string", "null"],
         "enum": ["none", "start", "both", null]
+    })
+}
+
+fn thread_point_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    thread_word(d, &["none", "follow"], |_| "`point` must be `none` or `follow`".to_string())
+}
+
+fn thread_point_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Continue a modelled thread onto a joined conical screw point: none (shank only) or follow (continue onto the point; requires `modeled: true`, not with a chamfered `tip` or positive `offset`). Default: none.",
+        "type": ["string", "null"],
+        "enum": ["none", "follow", null]
+    })
+}
+
+fn thread_point_depth<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    thread_word(d, &["fade", "full"], |_| "`point_depth` must be `fade` or `full`".to_string())
+}
+
+fn thread_point_depth_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Groove depth on a followed screw point: fade (taper depth into the point) or full (keep nominal depth as far as stock allows). Default: fade.",
+        "type": ["string", "null"],
+        "enum": ["fade", "full", null]
     })
 }
 
@@ -2273,7 +2295,7 @@ impl JsonSchema for ThreadUpTo {
     }
 }
 
-/// Put a cosmetic or modelled thread on cylindrical faces: a shaft's (external) or a hole's
+/// Put a cosmetic or modelled thread on cylindrical faces (or conical faces for modelled threads): a shaft's (external) or a hole's
 /// (internal). Cosmetic: the model is unchanged and `model.threads` lists the thread. Modelled
 /// (`modeled: true`): the face is set to the thread's own size first (a shaft's to its major
 /// diameter, a hole's to its minor: the middle of the class's limits with a class, else the basic
@@ -2347,6 +2369,12 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "thread_tip")]
     #[schemars(schema_with = "thread_tip_schema")]
     pub tip: Option<String>,
+    #[serde(default, deserialize_with = "thread_point_opt")]
+    #[schemars(schema_with = "thread_point_schema")]
+    pub point: Option<String>,
+    #[serde(default, deserialize_with = "thread_point_depth")]
+    #[schemars(schema_with = "thread_point_depth_schema")]
+    pub point_depth: Option<String>,
     /// A chamfered end's angle to the axis, on any thread, cosmetic or modelled: a shaft's tip, a
     /// hole's countersunk entry. Default: 45 deg. Only with `tip: start` or `both`.
     #[serde(default)]

@@ -1,0 +1,18 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-threads"
+description = "SolidCraft threads: conical thread and screw-point cutter geometry and round-face queries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cad-values = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
+solidcraft-math = { workspace = true }
+thiserror = { workspace = true }

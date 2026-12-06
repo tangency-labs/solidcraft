@@ -440,7 +440,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The last automatic size; a different value is a manual override. Keep automatic
                 /// features automatic when applying, even though their resolved size is visible.
                 suggested: Option<String>,
-                /// The picks used for the suggestion, so an unchanged dialog does no geometry work.
+                /// The picks used for point availability and the suggestion, so an unchanged dialog does no geometry work.
                 of: Vec<Sel>,
                 options: crate::dialogs_thread::Options,
                 /// The side of the face picked (a shaft's or a hole's): the Class row offers its
@@ -2036,23 +2036,25 @@ impl Dialog {
         editor.sync_selection(&s.doc, &bodies, index);
     }
 
-    /// Resolve a newly selected face without replacing an authored size or changing the
-    /// document. Clearing the face also clears a suggestion that no longer applies.
-    fn sync_thread(&mut self, s: &Session) {
+    /// Refresh point availability, face side and the suggested size when the face picks or
+    /// `modeled` mode change, keeping an authored size.
+    pub(crate) fn sync_thread(&mut self, s: &Session) {
+        let modeled = self.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
         let Kind::Thread { designation, suggested, of, options, side, .. } = &mut self.kind else { return };
         let picks = self.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
-        // The side of the face picked, for the Class row, an authored size or not: worked out
-        // again only when the picks change.
-        side.sync(s, picks);
-        let automatic = suggested.as_deref() == Some(designation.as_str());
-        if !designation.trim().is_empty() && !automatic {
-            return;
-        }
+        // The side and diameter of the face picked, for the Class and Custom rows, an authored
+        // size or not: worked out again only when the picks or modeled mode change.
+        side.sync(s, picks, modeled);
         if picks == of.as_slice() {
             return;
         }
         *of = picks.to_vec();
-        *suggested = crate::dialogs_thread::suggested(s, picks, options);
+        options.has_point = crate::dialogs_thread::selected_have_points(s, picks);
+        let automatic = suggested.as_deref() == Some(designation.as_str());
+        if !designation.trim().is_empty() && !automatic {
+            return;
+        }
+        *suggested = crate::dialogs_thread::suggested(s, picks, options, modeled);
         *designation = suggested.clone().unwrap_or_default();
     }
 
@@ -7179,14 +7181,19 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
-        (Kind::Thread { designation, suggested, of, side, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, side: fresh_side, .. }) => {
+        (
+            Kind::Thread { designation, suggested, of, options, side, .. },
+            Kind::Thread { suggested: fresh_suggested, of: fresh_of, options: fresh_options, side: fresh_side, .. },
+        ) => {
             // A remembered auto-suggestion belonged to the old face: the new face gets its own,
-            // and its side, whose classes the Class row offers. An authored designation stays.
+            // its point availability, and its side, whose classes the Class row offers. An authored
+            // designation stays.
             if suggested.as_deref() == Some(designation.as_str()) {
                 *designation = fresh_suggested.clone().unwrap_or_default();
             }
             *suggested = fresh_suggested.clone();
             *of = fresh_of.clone();
+            options.has_point = fresh_options.has_point;
             *side = fresh_side.clone();
         }
         (Kind::BoundaryFill { cells, of, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, .. }) => {
@@ -10034,6 +10041,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             ("solid.transform_face", p)
         }
         Kind::Thread { designation, length, suggested, options, .. } => {
+            if sels(d, 0).is_empty() && d.extra.get("modeled").and_then(Value::as_bool) == Some(true) {
+                return Err(tr!("thread.select_modeled_face").to_string());
+            }
             need(0, "a cylindrical face")?;
             // A custom thread's row that is no length or angle makes no designation to apply.
             if let Some(error) = options.custom_error() {
@@ -10048,10 +10058,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if !designation.trim().is_empty() && suggested.as_deref() != Some(designation.as_str()) {
                 common["designation"] = json!(designation.trim());
             }
-            crate::dialogs_thread::put_params(&mut common, length, options, &d.inputs);
-            if common.get("tip").is_some() && options.tip != crate::dialogs_thread::sent_tip(options, &app.session.doc) {
-                common["tip"] = json!(crate::dialogs_thread::sent_tip(options, &app.session.doc));
-            }
+            crate::dialogs_thread::put_params(&mut common, length, options, &d.inputs, &app.session.doc);
             let mut seen = std::collections::BTreeSet::new();
             let mut faces = Vec::new();
             for pick in sels(d, 0) {
@@ -13176,7 +13183,6 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         FeatureKind::Thread { .. } => {
             let mut d = start("solid.thread")?;
             crate::dialogs_thread::reopen(&mut d, s, &f);
-            d.sync_thread(s);
             d
         }
         FeatureKind::ShaftSpline { .. } => {

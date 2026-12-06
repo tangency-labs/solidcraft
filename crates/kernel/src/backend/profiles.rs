@@ -68,6 +68,46 @@ impl Profiles for Solidcore {
         body(sweep::revolve(&ops_curves(profile), origin, axis, angle, cap), place)
     }
 
+    fn loft_curves(
+        &self,
+        sections: &[Vec<ProfileCurve>],
+        degree: u32,
+        apex: Option<[f64; 3]>,
+        place: Option<&Matrix>,
+    ) -> Result<Body, ProfileRefused> {
+        let first = sections.first().ok_or_else(|| ProfileRefused("invalid argument".into()))?;
+        let count = first.len();
+        if !(2..=3).contains(&degree)
+            || sections.len() <= degree as usize
+            || count == 0
+            || sections.len().saturating_mul(count) > sweep::MAX_CURVES
+            || sections.iter().any(|section| section.len() != count)
+            || apex.is_some_and(|p| p.iter().any(|c| !c.is_finite() || c.abs() > sweep::MAX_COORD))
+        {
+            return Err(ProfileRefused("invalid argument".into()));
+        }
+        let ops_sections: Vec<Vec<Curve>> = sections.iter().map(|s| ops_curves(s)).collect();
+        let through_record = |made: solidcore_ops::Body| -> Result<solidcore_ops::Body, ProfileRefused> {
+            let (record, _) = made.to_record().map_err(refused)?;
+            solidcore_ops::Body::from_record(&record, true).map(|(b, _)| b).map_err(refused)
+        };
+        let mut made = sweep::loft(&ops_sections, degree, true).map_err(refused)?;
+        if let Some(apex) = apex {
+            let first_ops = ops_sections.first().ok_or_else(|| ProfileRefused("invalid argument".into()))?;
+            let tip = sweep::loft_to_point(first_ops, apex).map_err(refused)?;
+            made = solidcore_ops::boolean::boolean(through_record(made)?, through_record(tip)?, solidcore_ops::boolean::BooleanOp::Union)
+                .map_err(refused)?
+                .ok_or_else(|| ProfileRefused("the result is empty".into()))?;
+        }
+        if let Some(m) = place {
+            let canon = through_record(made)?;
+            canon.transform(m).map_err(refused)?;
+            body(Ok(canon), None)
+        } else {
+            body(Ok(made), None)
+        }
+    }
+
     fn extrude_curves(&self, profile: &[ProfileCurve], direction: [f64; 3], distance: f64, cap: bool) -> Result<Body, ProfileRefused> {
         body(sweep::extrude(&ops_curves(profile), direction, distance, 0.0, sweep::DraftCorner::default(), cap), None)
     }

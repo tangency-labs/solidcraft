@@ -54,6 +54,18 @@ pub fn revolve_curves(
     kernel().revolve_curves(profile, origin, axis, angle, cap, place)
 }
 
+/// A capped skin through aligned closed sections of curves in space (`degree` 2 or 3),
+/// keeping the caller's curve order, optionally continued from the first section to `apex`.
+/// With `place`, the body is then moved by that affine map (rows the images of x, y and z,
+/// then the translation), by the kernel's own move of the body it made.
+///
+/// # Errors
+///
+/// The kernel's refusal.
+pub fn loft_curves(sections: &[Vec<ProfileCurve>], degree: u32, apex: Option<[f64; 3]>, place: Option<&Matrix>) -> Result<Body, ProfileRefused> {
+    kernel().loft_curves(sections, degree, apex, place)
+}
+
 /// The closed `profile` moved `distance` along `direction`, its walls straight; `cap` closes
 /// both ends.
 ///

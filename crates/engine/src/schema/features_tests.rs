@@ -244,6 +244,28 @@ fn schemas_and_the_key_check_agree() {
 }
 
 #[test]
+fn thread_schema_covers_face_forms_and_point_options() {
+    let schema = input_schema_for::<ThreadParams>();
+    let schema = schema.as_value();
+    for face in [json!({"face":[4,0,2]}), json!({"face":{"point":[4,0,2]}}), json!({"faces":[{"body":"Shaft","point":[4,0,2]}]})] {
+        let mut params = face.clone();
+        params["modeled"] = json!(true);
+        params["point"] = json!("follow");
+        params["point_depth"] = json!("full");
+        assert!(conforms(schema, schema, &params), "{params}");
+        assert!(serde_json::from_value::<ThreadParams>(params.clone()).is_ok(), "{params}");
+        params["point_depth"] = json!("wrong");
+        assert!(!conforms(schema, schema, &params), "{params}");
+        assert!(serde_json::from_value::<ThreadParams>(params).is_err());
+    }
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    s.execute("solid.cylinder", &json!({"radius":4,"height":5,"body_name":"Shaft"})).unwrap();
+    let result = s.execute("solid.thread", &json!({"faces":[{"body":"Shaft","point":[4,0,2]}]})).unwrap();
+    let schema = output_schema_for::<ThreadFeatureResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &result), "{result}");
+}
+
+#[test]
 fn combine_schema_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<CombineParams>(),
@@ -288,6 +310,8 @@ fn combine_schema_and_the_key_check_agree() {
             "offset",
             "old_auto_size",
             "participants",
+            "point",
+            "point_depth",
             "series",
             "single_face_selection",
             "starts",
@@ -301,6 +325,7 @@ fn combine_schema_and_the_key_check_agree() {
 #[test]
 fn strict_keeps_todays_errors() {
     assert_strict_keeps_todays_errors(&[
+        ("solid.thread", json!({"face": [4, 0, 2], "starts": 9})),
         ("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "bogus"})),
         ("solid.box", json!({"length": true, "width": 5, "height": 5})),
         ("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [1, 2]})),

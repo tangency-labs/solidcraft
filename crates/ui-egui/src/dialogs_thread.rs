@@ -1,5 +1,5 @@
 //! The thread dialog and a tapped hole's thread rows. The Thread dialog: the series, size, class,
-//! hand, starts, extent, runouts, tip and the modelled option of `solid.thread`; the Hole dialog's
+//! hand, starts, extent, runouts, tip, point and the modelled option of `solid.thread`; the Hole dialog's
 //! tapped rows: the series, size, class and drill of `solid.hole`'s thread. Choices only build the
 //! commands' parameters: the command checks the geometry and its error text is what the dialog
 //! shows. Browsing choices does not edit the model or freeze an automatic feature.
@@ -19,7 +19,9 @@ use std::rc::Rc;
 use std::thread::LocalKey;
 
 use serde_json::{Value, json};
-use solidcraft_engine::doc::thread_forms::{self as threads, ClassLimitsMm, ScrewThread, SteepFlank, ThreadHand, ThreadTip};
+use solidcraft_engine::doc::thread_forms::{
+    self as threads, ClassLimitsMm, ScrewThread, SteepFlank, ThreadHand, ThreadPoint, ThreadPointDepth, ThreadTip,
+};
 use solidcraft_engine::doc::{Document, Expr, Feature, FeatureKind, ThreadLimit, ThreadRunout};
 use solidcraft_engine::{Sel, Session};
 use solidcraft_kernel::threads as kernel_threads;
@@ -343,6 +345,11 @@ fn is_buttress(series: ThreadItem) -> bool {
 /// A series of an inch standard: a tapped hole's class gives its limits in inches too.
 fn inch(series: ThreadItem) -> bool {
     entry(series).unit == ThreadUnit::Inch
+}
+
+/// A taper pipe series (NPT, NPTF, BSPT): tapers across its own length and does not follow a screw point.
+fn is_taper(series: ThreadItem) -> bool {
+    matches!(series, ThreadItem::Npt | ThreadItem::Nptf | ThreadItem::BsptR)
 }
 
 /// Under a size of a series whose round form is never cut into the model (the knuckle thread's):
@@ -743,6 +750,8 @@ const CHAMFER_AT: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Start", 
 /// The chamfered ends of a thread with an offset: its start lies inside the face, which no
 /// chamfer reaches, so none, or every free end it reaches.
 const CHAMFER_AT_OFFSET: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Both", ThreadTip::Both)];
+const POINTS: &[(&str, ThreadPoint)] = &[("None", ThreadPoint::None), ("thread.follow_point", ThreadPoint::Follow)];
+const POINT_DEPTHS: &[(&str, ThreadPointDepth)] = &[("ui.fade", ThreadPointDepth::Fade), ("thread.point_full_depth", ThreadPointDepth::Full)];
 /// The thread's inner end: a square stop (the groove ends in its own profile) or a fade
 /// (ISO 3508's runout).
 const ENDS_AT: &[&str] = &["thread.end_square", "ui.fade"];
@@ -756,7 +765,11 @@ const UP_TO_ACCEPT: Accept = FACES | PLANES;
 
 /// The selection inputs of a new thread dialog.
 pub(crate) fn inputs() -> Vec<SelInput> {
-    vec![SelInput::new("Cylindrical face", FACES, false)]
+    vec![SelInput::new(face_input(false), FACES, false)]
+}
+
+fn face_input(modeled: bool) -> &'static str {
+    if modeled { "thread.modeled_face" } else { "Cylindrical face" }
 }
 
 /// The inner end: square or a fade, the fade's typed length (empty: ISO 3508's runout, the
@@ -813,6 +826,10 @@ pub struct Options {
     /// A modelled internal thread runs down to a blind hole's bottom (#22616).
     pub to_bottom: bool,
     pub tip: ThreadTip,
+    pub point: ThreadPoint,
+    pub point_depth: ThreadPointDepth,
+    /// Cached with the face picks, like the suggested size.
+    pub has_point: bool,
     pub chamfer_angle: String,
     pub chamfer_depth: String,
     pub steep_flank: SteepFlank,
@@ -834,6 +851,9 @@ impl Default for Options {
             ease_out: Ease::default(),
             to_bottom: false,
             tip: ThreadTip::default(),
+            point: ThreadPoint::default(),
+            point_depth: ThreadPointDepth::default(),
+            has_point: false,
             chamfer_angle: String::new(),
             chamfer_depth: String::new(),
             steep_flank: SteepFlank::default(),
@@ -844,9 +864,17 @@ impl Default for Options {
 
 impl Options {
     /// Does the thread start at one end of the face (a length or an Up To extent, an offset, a
-    /// runout or a tip)? Then the end to start from can be picked.
-    pub fn starts_at_an_end(&self, doc: &Document) -> bool {
-        self.extent != FULL || self.has_offset(doc) || self.ease_out.fade || self.tip != ThreadTip::None
+    /// runout, a tip, or following a screw point)? Then the end to start from can be picked.
+    pub fn starts_at_an_end(&self, doc: &Document, modeled: bool) -> bool {
+        self.extent != FULL || self.has_offset(doc) || self.ease_out.fade || self.tip != ThreadTip::None || self.follows_point(modeled, doc)
+    }
+
+    fn follows_point(&self, modeled: bool, doc: &Document) -> bool {
+        self.offers_point(modeled, doc) && self.point == ThreadPoint::Follow
+    }
+
+    fn offers_point(&self, modeled: bool, doc: &Document) -> bool {
+        modeled && self.has_point && !is_taper(self.series) && !self.has_offset(doc)
     }
 
     /// Is an offset given? Then the thread starts inside the face, not at its end. A blank one, or
@@ -1202,31 +1230,40 @@ pub(crate) fn rows(
         o.ease_out = Ease::default();
     }
     if host.expanded("thread_ends", "Ends", true) {
-        // The chamfered ends, the command's `tip`: none, the free end the thread starts from, or
-        // every free end it reaches (a stud's two ends); a shaft's tip (ISO 4753), a hole's
-        // countersunk entry, on a cosmetic or a modelled thread. An offset start lies inside the
-        // face, which no chamfer reaches: with an offset the row offers None and Both, and a
-        // Start chosen shows as the `tip: both` it is sent as (`sent_tip`), which chamfers the
-        // free far end the thread reaches. The choice kept is the user's own, so clearing the
-        // offset brings back what they chose.
-        let choices = if o.has_offset(doc) { CHAMFER_AT_OFFSET } else { CHAMFER_AT };
-        let labels: Vec<&str> = choices.iter().map(|c| c.0).collect();
-        let shown = sent_tip(o, doc);
-        let mut chamfer = choices.iter().position(|c| c.1 == shown).unwrap_or(0);
-        let before = chamfer;
-        render(host, [Field::choice("thread_chamfer", "Chamfer", &mut chamfer, &labels)]);
-        if chamfer != before
-            && let Some(c) = choices.get(chamfer)
-        {
-            o.tip = c.1;
+        if o.offers_point(*modeled, doc) {
+            pick(host, "thread.point", "thread_point", &mut o.point, POINTS);
         }
-        if o.tip != ThreadTip::None {
-            enter |= render(host, [Field::expr("chamfer_angle", "Chamfer Angle", &mut o.chamfer_angle, tr!("ui.iso_4753"))]);
-            // ISO 4753 gives an ISO metric shaft's depth (the catalogue's `tip`); every other
-            // thread's default goes as far past its root, which the thread works out.
-            let iso_4753 = !internal.unwrap_or(false) && entry(s).tip == Some(TipStandard::Iso4753);
-            enter |=
-                render(host, [Field::expr("chamfer_depth", "Chamfer Depth", &mut o.chamfer_depth, if iso_4753 { tr!("ui.iso_4753") } else { "" })]);
+        if o.follows_point(*modeled, doc) {
+            pick(host, "thread.point_depth", "thread_point_depth", &mut o.point_depth, POINT_DEPTHS);
+        } else {
+            // The chamfered ends, the command's `tip`: none, the free end the thread starts from, or
+            // every free end it reaches (a stud's two ends); a shaft's tip (ISO 4753), a hole's
+            // countersunk entry, on a cosmetic or a modelled thread. An offset start lies inside the
+            // face, which no chamfer reaches: with an offset the row offers None and Both, and a
+            // Start chosen shows as the `tip: both` it is sent as (`sent_tip`), which chamfers the
+            // free far end the thread reaches. The choice kept is the user's own, so clearing the
+            // offset brings back what they chose.
+            let choices = if o.has_offset(doc) { CHAMFER_AT_OFFSET } else { CHAMFER_AT };
+            let labels: Vec<&str> = choices.iter().map(|c| c.0).collect();
+            let shown = sent_tip(o, doc);
+            let mut chamfer = choices.iter().position(|c| c.1 == shown).unwrap_or(0);
+            let before = chamfer;
+            render(host, [Field::choice("thread_chamfer", "Chamfer", &mut chamfer, &labels)]);
+            if chamfer != before
+                && let Some(c) = choices.get(chamfer)
+            {
+                o.tip = c.1;
+            }
+            if o.tip != ThreadTip::None {
+                enter |= render(host, [Field::expr("chamfer_angle", "Chamfer Angle", &mut o.chamfer_angle, tr!("ui.iso_4753"))]);
+                // ISO 4753 gives an ISO metric shaft's depth (the catalogue's `tip`); every other
+                // thread's default goes as far past its root, which the thread works out.
+                let iso_4753 = !internal.unwrap_or(false) && entry(s).tip == Some(TipStandard::Iso4753);
+                enter |= render(
+                    host,
+                    [Field::expr("chamfer_depth", "Chamfer Depth", &mut o.chamfer_depth, if iso_4753 { tr!("ui.iso_4753") } else { "" })],
+                );
+            }
         }
         if *modeled {
             enter |= end_rows(host, &mut o.ease_out);
@@ -1457,37 +1494,58 @@ fn limit_row(host: &mut impl ToolBody, label: &str, min: Option<f64>, max: Optio
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Side {
     of: Vec<Sel>,
+    modeled: bool,
     pub(crate) internal: Option<bool>,
     /// The face's diameter (mm).
     pub(crate) diameter: Option<f64>,
 }
 
 impl Side {
-    /// Work the side and the diameter out again when the picks changed.
-    pub(crate) fn sync(&mut self, s: &Session, picks: &[Sel]) {
-        if self.of.as_slice() != picks {
+    /// Work the side and the diameter out again when the picks or modeled mode changed.
+    pub(crate) fn sync(&mut self, s: &Session, picks: &[Sel], modeled: bool) {
+        if self.of.as_slice() != picks || self.modeled != modeled {
             self.of = picks.to_vec();
-            let face = picked_face(s, picks);
+            self.modeled = modeled;
+            let face = picked_face(s, picks, modeled);
             self.internal = face.map(|(internal, _)| internal);
             self.diameter = face.map(|(_, diameter)| diameter);
         }
     }
 }
 
-/// Whether the first face picked is a hole's (the material outside its cylinder), and its
-/// diameter, found as the Thread command finds its face and side (`kernel::cylinder_face_at`), so
-/// the Class row offers what the command takes; none for no pick or a face that is not round.
-fn picked_face(s: &Session, picks: &[Sel]) -> Option<(bool, f64)> {
+/// Whether the first face picked is a hole's (the material outside its cylinder or cone), and its
+/// diameter, found as the Thread command finds its face and side (`feature_threads::thread_face_at` when
+/// modelled, else `kernel::cylinder_face_at`), so the Class row offers what the command takes; none
+/// for no pick or a face that is not round.
+fn picked_face(s: &Session, picks: &[Sel], modeled: bool) -> Option<(bool, f64)> {
     let Some(Sel::Face { body, point, .. }) = picks.first() else { return None };
     let world = crate::open_meshing::session_world(s);
-    solidcraft_engine::kernel::cylinder_face_at(&world.body(body)?.body, *point).map(|c| (c.internal, 2.0 * c.radius))
+    let body = &world.body(body)?.body;
+    if modeled {
+        solidcraft_engine::doc::feature_threads::thread_face_at(body, *point).map(|(_, face)| (face.axis.internal, 2.0 * face.axis.radius))
+    } else {
+        solidcraft_engine::kernel::cylinder_face_at(body, *point).map(|c| (c.internal, 2.0 * c.radius))
+    }
 }
 
 /// Add the picks the options use, and take away the others: the end to start from (optional,
 /// so it does not take the next click), and the Up To place (which does).
-pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Options, doc: &Document, drafts: &mut crate::dialogs::ModeDrafts) {
+pub(crate) fn sync_inputs(
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    o: &Options,
+    doc: &Document,
+    drafts: &mut crate::dialogs::ModeDrafts,
+    modeled: bool,
+) {
+    if let Some(input) = inputs.first_mut() {
+        input.label = face_input(modeled);
+    }
     let was = *active;
-    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc));
+    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc, modeled));
+    if let Some(input) = inputs.iter_mut().find(|input| input.label == START_END) {
+        input.tip = o.follows_point(modeled, doc).then_some("thread.pick_point_end");
+    }
     *active = was.min(inputs.len().saturating_sub(1));
     drafts.pick(inputs, active, UP_TO, UP_TO_ACCEPT, o.extent == UP_TO_EXTENT);
 }
@@ -1500,7 +1558,7 @@ pub(crate) fn sent_tip(o: &Options, doc: &Document) -> ThreadTip {
     if o.tip == ThreadTip::Start && o.has_offset(doc) { ThreadTip::Both } else { o.tip }
 }
 
-pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[SelInput]) {
+pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[SelInput], doc: &Document) {
     if !threads::is_default_series(&o.series) {
         p["series"] = json!(o.series);
     }
@@ -1528,20 +1586,26 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
         }
         _ => {}
     }
+    let modeled = p.get("modeled").and_then(Value::as_bool).unwrap_or(false);
     put(p, &[("offset", o.offset.as_str())]);
-    if let Some(from) = object_point(inputs, START_END) {
+    if o.starts_at_an_end(doc, modeled)
+        && let Some(from) = object_point(inputs, START_END)
+    {
         p["from"] = from;
     }
-    if p.get("modeled").and_then(Value::as_bool).unwrap_or(false)
-        && let Some(e) = o.ease_out.param()
-    {
+    if modeled && let Some(e) = o.ease_out.param() {
         p["ease_out"] = e;
     }
-    if o.to_bottom && !o.ease_out.fade && p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
+    if o.to_bottom && !o.ease_out.fade && modeled {
         p["to_bottom"] = json!(true);
     }
-    if o.tip != ThreadTip::None {
-        p["tip"] = json!(o.tip);
+    if o.follows_point(modeled, doc) {
+        p["point"] = json!(o.point);
+        if o.point_depth != ThreadPointDepth::default() {
+            p["point_depth"] = json!(o.point_depth);
+        }
+    } else if o.tip != ThreadTip::None {
+        p["tip"] = json!(sent_tip(o, doc));
         put(p, &[("chamfer_angle", o.chamfer_angle.as_str()), ("chamfer_depth", o.chamfer_depth.as_str())]);
     }
     if o.buttress() && o.steep_flank != SteepFlank::default() {
@@ -1557,19 +1621,31 @@ fn up_to(inputs: &[SelInput]) -> Option<Value> {
     }
 }
 
+/// Point is a common option, so every selected face must have a point it can follow.
+pub(crate) fn selected_have_points(s: &Session, picks: &[Sel]) -> bool {
+    if picks.is_empty() {
+        return false;
+    }
+    let world = crate::open_meshing::session_world(s);
+    picks.iter().all(|pick| {
+        let Sel::Face { body, index, point } = pick else { return false };
+        *index != usize::MAX && world.body(body).is_some_and(|target| solidcraft_engine::doc::feature_threads::has_thread_point(&target.body, *point))
+    })
+}
+
 /// The face's size in the dialog's series, for an automatic size: the size the thread service fits
 /// to the face, past the series' last size too (a Ø150 shaft in ISO metric coarse takes ISO 261's
 /// M150x8, its coarsest pitch at 150 mm).
-pub(crate) fn suggested(s: &Session, picks: &[Sel], o: &Options) -> Option<String> {
-    picks.first().and_then(|sel| match sel {
-        Sel::Face { body, point, .. } => {
-            let world = crate::open_meshing::session_world(s);
-            let mut state = solidcraft_engine::doc::ModelState::default();
-            state.bodies = world.bodies.iter().filter(|candidate| candidate.name == *body).cloned().collect();
-            solidcraft_engine::doc::suggested_thread_in(&state, *point, o.series).ok()
-        }
-        _ => None,
-    })
+pub(crate) fn suggested(s: &Session, picks: &[Sel], o: &Options, modeled: bool) -> Option<String> {
+    let Sel::Face { body, point, .. } = picks.first()? else { return None };
+    let world = crate::open_meshing::session_world(s);
+    let mut state = solidcraft_engine::doc::ModelState::default();
+    state.bodies = world.bodies.iter().filter(|candidate| candidate.name == *body).cloned().collect();
+    if modeled {
+        solidcraft_engine::doc::suggested_modeled_thread_in(&state, *point, o.series).ok()
+    } else {
+        solidcraft_engine::doc::suggested_thread_in(&state, *point, o.series).ok()
+    }
 }
 
 /// A saved thread's dialog: every option as saved, with its picks.
@@ -1591,6 +1667,8 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         ease_out,
         to_bottom,
         tip,
+        point,
+        point_depth,
         chamfer_angle,
         chamfer_depth,
         steep_flank,
@@ -1636,6 +1714,9 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         ease_out: Ease::of(ease_out),
         to_bottom: *to_bottom,
         tip: *tip,
+        point: *point,
+        point_depth: *point_depth,
+        has_point: false,
         chamfer_angle: chamfer_angle.as_ref().map(expr).unwrap_or_default(),
         chamfer_depth: chamfer_depth.as_ref().map(expr).unwrap_or_default(),
         steep_flank: *steep_flank,
@@ -1673,7 +1754,18 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
             .filter_map(|(slot, pick)| refill(slot, pick.0))
             .collect();
     }
-    sync_inputs(&mut d.inputs, &mut d.active, &options, &s.doc, &mut Default::default());
+    d.kind = Kind::Thread {
+        designation: designation.clone().unwrap_or_default(),
+        length: length.as_ref().map(expr).unwrap_or_default(),
+        suggested: None,
+        of: Vec::new(),
+        options,
+        side: Side::default(),
+    };
+    d.sync_thread(s);
+    if let Kind::Thread { options, .. } = &d.kind {
+        sync_inputs(&mut d.inputs, &mut d.active, options, &s.doc, &mut Default::default(), *modeled);
+    }
     // A place no pick finds again (the model changed) is still the place saved.
     let place = |sel: Option<Sel>, p| sel.unwrap_or(Sel::Vertex { body: String::new(), point: p });
     let set = |d: &mut Dialog, label: &str, sel: Sel| {
@@ -1694,14 +1786,6 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         None => {}
     }
     d.active = 0;
-    d.kind = Kind::Thread {
-        designation: designation.clone().unwrap_or_default(),
-        length: length.as_ref().map(expr).unwrap_or_default(),
-        suggested: None,
-        of: Vec::new(),
-        options,
-        side: Side::default(),
-    };
 }
 
 #[cfg(test)]

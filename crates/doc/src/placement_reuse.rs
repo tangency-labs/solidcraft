@@ -590,6 +590,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             ease_out: _,
             to_bottom: _,
             tip: _,
+            point: _,
+            point_depth: _,
             chamfer_angle: _,
             chamfer_depth: _,
             steep_flank: _,
