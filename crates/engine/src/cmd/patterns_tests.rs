@@ -4795,7 +4795,11 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the bore's thread");
     // A tapped hole over the same bore: it removes nothing, and asks for 20 mm of thread on a
     // wall 10 mm long, so its thread is skipped and the hole is left as the bore was.
-    let r = run(&mut s, "solid.hole", json!({"position": [10, 15, 12], "thread": "M4", "depth": 10, "thread_depth": 20, "modeled": false, "name": "Tapped"}));
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 15, 12], "thread": "M4", "depth": 10, "thread_depth": 20, "modeled": false, "name": "Tapped"}),
+    );
     assert!(r["error"].is_null(), "{r}");
     assert!(r.to_string().contains("the hole removes no material"), "{r}");
     assert!(r.to_string().contains("the hole is not threaded: its wall cannot take the thread"), "{r}");
