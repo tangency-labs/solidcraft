@@ -6,8 +6,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, Mat, apply_point, mat_mul};
 use solidcraft_geom::Aabb3;

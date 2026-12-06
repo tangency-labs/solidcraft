@@ -65,6 +65,22 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Whether every triangle has one normal at its three corners (a mesh of flat facets, such
+    /// as an imported STL), so its simplified levels are lit flat too
+    /// (`solidcore_tess::simplify::Level::smoothed` is for the other meshes). Normals are compared as
+    /// the renderer does: as `f32`, with `-0.0` and `0.0` the same.
+    #[must_use]
+    pub fn is_flat_lit(&self) -> bool {
+        self.triangles.iter().all(|t| {
+            let n = |i: u32| {
+                self.normals
+                    .get(i as usize)
+                    .map(|n| n.to_f32().map(|x| (x + 0.0).to_bits()))
+            };
+            n(t[0]) == n(t[1]) && n(t[1]) == n(t[2])
+        })
+    }
+
     /// Validate only buffer sizes, finite coordinates, indices and metadata
     /// shape. This performs no geometric measurement or construction.
     #[must_use]

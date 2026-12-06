@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::{self as kernel, BoolOp};
 use solidcraft_sketch::{CurveKind, Sketch};
@@ -889,7 +889,7 @@ fn stage_fits(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: 
 /// else fits (`fitted`): a T-junction. The member ending there gives way, whatever its place in the laying order and
 /// whether or not Fit Ends is ticked: its end is cut to fit the members passing there and the ends there laid before it
 /// (as [`crowded`] lays them), as Auto fits a T-junction.
-fn tees(
+pub(crate) fn tees(
     segments: &[(String, Vec3, Vec3)],
     planes: &[MemberPlane],
     drawn: &[usize],
@@ -898,14 +898,16 @@ fn tees(
 ) -> Vec<Fit> {
     let tol = frame_corners::CORNER_TOL;
     let ends: Vec<(usize, bool, Vec3)> = segments.iter().enumerate().flat_map(|(m, (_, a, b))| [(m, true, *a), (m, false, *b)]).collect();
-    // ponytail: every end against every member, O(n²) on at most MAX_MEMBERS; a grid as `meetings` has if it shows.
+    // Only the members whose box holds the end can be within `tol` of it.
+    let index = frame_corners::SegmentIndex::new(segments);
     let found: Vec<(usize, bool, Vec3, Vec<usize>)> = ends
         .iter()
         .filter(|e| !fitted.contains(&(e.0, e.1)))
         .filter_map(|&(m, at_start, p)| {
-            let passing: Vec<usize> = (segments.iter().enumerate())
-                .filter(|(k, (_, a, b))| *k != m && p.dist_to_segment(*a, *b) <= tol && p.dist(*a) > tol && p.dist(*b) > tol)
-                .map(|(k, _)| k)
+            let passing: Vec<usize> = (index.near(p).into_iter())
+                .filter_map(|k| segments.get(k).map(|(_, a, b)| (k, a, b)))
+                .filter(|&(k, a, b)| k != m && frame_corners::dist_to_seg(p, *a, *b) <= tol && p.dist(*a) > tol && p.dist(*b) > tol)
+                .map(|(k, _, _)| k)
                 .collect();
             (!passing.is_empty()).then_some((m, at_start, p, passing))
         })
@@ -921,10 +923,17 @@ fn tees(
         }
     }
     let place = |m: usize| (laid.get(m).copied().unwrap_or(usize::MAX), m);
+    // The ends within `tol` of a point sit in its cell or the next ones.
+    let near_ends = frame_corners::PointGrid::new(ends.iter().map(|e| e.2));
     found
         .into_iter()
         .map(|(m, at_start, p, mut against)| {
-            against.extend(ends.iter().filter(|e| e.0 != m && e.2.dist(p) <= tol && place(e.0) < place(m)).map(|e| e.0));
+            let near = near_ends.near(p).into_iter().filter_map(|j| ends.get(j)).filter(|e| {
+                #[cfg(test)]
+                frame_corners::probe::bump(&frame_corners::probe::END_DISTS);
+                e.0 != m && e.2.dist(p) <= tol && place(e.0) < place(m)
+            });
+            against.extend(near.map(|e| e.0));
             against.sort_by_key(|&k| place(k));
             against.dedup();
             Fit { member: m, at_start, against, gap: None }

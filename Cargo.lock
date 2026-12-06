@@ -6439,7 +6439,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
@@ -6531,6 +6530,7 @@ version = "0.57.0"
 dependencies = [
  "cad-values",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
@@ -6764,27 +6764,8 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.57.0"
 dependencies = [
- "log",
- "occt-capi",
- "proptest",
- "rayon",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "solidcore-ops",
- "solidcore-record",
- "solidcore-step",
- "solidcore-tess",
- "solidcraft-geom",
  "solidcraft-kernel-api",
- "solidcraft-kernel-probe",
- "solidcraft-kernel-services",
- "solidcraft-profile",
- "solidcraft-smlib",
- "spade",
- "sysinfo",
- "thiserror 2.0.21",
- "web-time",
+ "solidcraft-kernel-solidcore",
 ]
 
 [[package]]
@@ -6810,6 +6791,33 @@ name = "solidcraft-kernel-services"
 version = "0.57.0"
 dependencies = [
  "solidcore-ops",
+]
+
+[[package]]
+name = "solidcraft-kernel-solidcore"
+version = "0.57.0"
+dependencies = [
+ "log",
+ "occt-capi",
+ "proptest",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcore-step",
+ "solidcore-tess",
+ "solidcraft-geom",
+ "solidcraft-kernel-api",
+ "solidcraft-kernel-probe",
+ "solidcraft-kernel-services",
+ "solidcraft-profile",
+ "solidcraft-smlib",
+ "spade",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
