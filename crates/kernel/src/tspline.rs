@@ -56,7 +56,7 @@ fn recharted(surface: &NurbsSurface, boundaries: &[Vec<[f64; 2]>], tolerance: f6
     }
     // Only this fitted subdivision API may use a different nonplanar atlas.
     let body = planar_supported(body)?;
-    if body.record().faces.iter().all(|face| matches!(face.surface, b::Surface::Plane { .. })) {
+    if body.kernel_record().faces.iter().all(|face| matches!(face.surface, b::Surface::Plane { .. })) {
         return Ok((body, 0.0));
     }
     let [[u0, u1], [v0, v1]] = surface.domain();
@@ -77,7 +77,7 @@ pub fn nurbs_region_sheet_with_planar_support(surface: &NurbsSurface, boundaries
 }
 
 fn planar_supported(body: Body) -> Result<Body> {
-    let mut planar = body.record().clone();
+    let mut planar = body.kernel_record().as_ref().clone();
     for face in &mut planar.faces {
         solidcore_ops::face_surface::planar_tensor(face, &planar.edges).map_err(|error| fail(error.to_string()))?;
     }

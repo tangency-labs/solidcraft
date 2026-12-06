@@ -327,3 +327,147 @@ fn leaving_a_component_that_a_history_step_turned_and_turned_back_is_refused() {
     assert!(error.contains("history"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+#[test]
+fn a_moved_part_inside_the_component_does_not_keep_the_extrude_in_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let outer = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    let outer_occurrence = s.doc.occurrence_of(outer).unwrap().id;
+    let inner = run(&mut s, "component.create", json!({"name": "Inner", "parent": outer, "activate": false, "grounded": false}));
+    let inner_occurrence = inner["occurrence"].as_u64().unwrap();
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": inner_occurrence, "path": [outer_occurrence, inner_occurrence], "translate": [20, 0, 0], "capture": false}),
+    );
+    run(&mut s, "component.capture_position", json!({}));
+    let step = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => Some(moves.clone()),
+        _ => None,
+    });
+    let moves = step.unwrap();
+    assert!(moves.iter().all(|m| m.occurrence == inner_occurrence));
+    assert!(
+        moves.iter().any(|m| m.path.as_ref().is_some_and(|path| path.contains(&outer_occurrence))),
+        "the move names the outer placement in its path"
+    );
+    // Only the inner part moved, so the outer component is still where its parent has it.
+    redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(s.doc.find_feature("E").unwrap().component, 0);
+    assert!(s.doc.components.iter().any(|c| c.id == outer), "the outer component stays because it holds the inner one");
+}
+
+/// A 10 × 10 square on XY from x = 10 to 20, turned about the sketch's y axis: a ring of volume
+/// π × (20² − 10²) × 10.
+fn ring_sketch() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+const RING: f64 = std::f64::consts::PI * 300.0 * 10.0;
+
+fn redefine_revolve(s: &mut Session, feature: &str, params: Value) -> crate::Result<Value> {
+    s.execute("timeline.redefine", &json!({"feature": feature, "command": "solid.revolve", "params": params}))
+}
+
+#[test]
+fn a_revolve_in_a_new_component_follows_the_component_save_and_undo() {
+    let mut s = ring_sketch();
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let r = run(&mut s, "solid.revolve", json!({"axis": "y", "operation": "new_component", "component_name": "Ring", "name": "R"}));
+    let component = r["component"].as_u64().unwrap();
+    assert_eq!(component_name(&s, component), "Ring");
+    assert_eq!(s.active_component, 0, "the active component stays");
+    assert_eq!(s.undo.len(), undo + 1, "one step to undo");
+    assert_eq!(s.doc.find_feature("R").unwrap().component, component);
+    assert_eq!(component_of(&s, "Body1"), component);
+    assert!((volume(&s, "Body1") - RING).abs() < 1.0, "{}", volume(&s, "Body1"));
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(component_of(&reopened, "Body1"), component);
+    assert_eq!(reopened.doc.component_started_by(reopened.doc.find_feature("R").unwrap().id), Some(component));
+
+    run(&mut s, "timeline.suppress", json!({"feature": "R"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert!(s.model.state().bodies.is_empty());
+    for _ in 0..2 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(*s.doc, *before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(component_of(&s, "Body1"), component);
+}
+
+#[test]
+fn a_revolve_goes_between_new_body_and_new_component_and_back() {
+    let mut s = ring_sketch();
+    run(&mut s, "solid.revolve", json!({"axis": "y", "name": "R"}));
+    let before = s.doc.clone();
+
+    redefine_revolve(&mut s, "R", json!({"axis": "y", "operation": "new_component", "component_name": "Ring"})).unwrap();
+    let component = s.doc.find_component("Ring").unwrap();
+    assert_eq!(component_of(&s, "Body1"), component);
+    assert!((volume(&s, "Body1") - RING).abs() < 1.0);
+    assert_eq!(s.doc.component_started_by(s.doc.find_feature("R").unwrap().id), Some(component));
+
+    redefine_revolve(&mut s, "R", json!({"axis": "y", "operation": "new_component", "component_name": "Washer"})).unwrap();
+    assert_eq!(component_name(&s, component), "Washer");
+
+    redefine_revolve(&mut s, "R", json!({"axis": "y", "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(component_of(&s, "Body1"), 0);
+    assert_eq!(s.doc.components.len(), before.components.len(), "the emptied component is gone");
+    assert!((volume(&s, "Body1") - RING).abs() < 1.0);
+    assert_eq!(errors(&s), Vec::<String>::new());
+}
+
+#[test]
+fn refused_revolve_new_component_calls_leave_nothing_behind() {
+    let mut s = ring_sketch();
+    for params in [
+        json!({"axis": "y", "operation": "join", "new_component": true}),
+        json!({"axis": "y", "operation": "new_component", "new_component": false}),
+        json!({"axis": "y", "component_name": "Loose"}),
+        json!({"axis": "y", "angle": "0 deg", "operation": "new_component"}),
+    ] {
+        let before = s.doc.to_json();
+        assert!(s.execute("solid.revolve", &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+        assert_eq!(s.active_component, 0, "{params}");
+    }
+}
+
+#[test]
+fn a_revolve_that_joins_becomes_a_new_body_in_a_new_component() {
+    let mut s = ring_sketch();
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "E"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [12, 0], "p1": [18, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch2", "axis": "y", "operation": "new", "name": "J"}));
+    let bodies = s.model.state().bodies.len();
+    redefine_revolve(&mut s, "J", json!({"axis": "y", "sketch": "Sketch2", "operation": "new_component", "component_name": "Hub"})).unwrap();
+    let component = s.doc.find_component("Hub").unwrap();
+    assert_eq!(s.model.state().bodies.len(), bodies);
+    assert_eq!(s.doc.component_started_by(s.doc.find_feature("J").unwrap().id), Some(component));
+    assert_eq!(errors(&s), Vec::<String>::new());
+}
+
+#[test]
+fn a_new_component_made_behind_the_history_marker_still_reopens_as_new_component() {
+    let mut s = one_profile();
+    run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new", "body_name": "Later"}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let component = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let id = s.doc.find_feature("E").unwrap().id;
+    assert_eq!(s.doc.component_started_by(id), Some(component));
+    redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(s.doc.find_feature("E").unwrap().component, 0);
+}

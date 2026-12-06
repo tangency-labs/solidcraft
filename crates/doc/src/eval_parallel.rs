@@ -23,8 +23,8 @@ use solidcraft_kernel as kernel;
 use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
     IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
-    copy_instances, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs, param_names,
-    track_altered_sheets, with_named_face_points,
+    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs,
+    param_names, track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -71,28 +71,35 @@ impl PrefetchedComponents {
 
 #[cfg(test)]
 thread_local! {
-    /// Forces [`available_cores`] to return 1 on this thread so tests can compare parallel cold
-    /// evaluation against an otherwise identical sequential run (with caching still enabled).
-    static FORCE_SEQUENTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Forces [`available_cores`] to return this many cores on this thread: 1 so tests can compare
+    /// parallel cold evaluation against an otherwise identical sequential run (with caching still
+    /// enabled), or more so tests of the work done ahead of the timeline run it on any machine.
+    static FORCED_CORES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Runs `f` with [`available_cores`] giving `cores` on this thread.
 #[cfg(test)]
-fn without_parallel<R>(f: impl FnOnce() -> R) -> R {
-    let prev = FORCE_SEQUENTIAL.with(|flag| flag.replace(true));
-    struct Restore(bool);
+pub(super) fn with_cores<R>(cores: usize, f: impl FnOnce() -> R) -> R {
+    let prev = FORCED_CORES.with(|forced| forced.replace(Some(cores)));
+    struct Restore(Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            FORCE_SEQUENTIAL.with(|flag| flag.set(self.0));
+            FORCED_CORES.with(|forced| forced.set(self.0));
         }
     }
     let _restore = Restore(prev);
     f()
 }
 
+#[cfg(test)]
+fn without_parallel<R>(f: impl FnOnce() -> R) -> R {
+    with_cores(1, f)
+}
+
 pub(super) fn available_cores() -> usize {
     #[cfg(test)]
-    if FORCE_SEQUENTIAL.with(std::cell::Cell::get) {
-        return 1;
+    if let Some(cores) = FORCED_CORES.with(std::cell::Cell::get) {
+        return cores;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -104,10 +111,10 @@ pub(super) fn available_cores() -> usize {
     }
 }
 
-/// Exact [`EvalKey::reads`] cache key for a non-empty [`FeatureKind::Import`] feature (when below
-/// the naming depth limit, where `depth_digest == 0`).
-fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, shared_ctx: u64, digests: &ImportDigests) -> u64 {
-    let local = fingerprint(doc, 0, f, vals, false, digests);
+/// Exact [`EvalKey::reads`] cache key for a non-empty [`FeatureKind::Import`] feature whose model
+/// before it gives `depth` ([`depth_digest`]: not 0 past the naming depth limit).
+fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, shared_ctx: u64, digests: &ImportDigests, depth: u64) -> u64 {
+    let local = fingerprint(doc, 0, f, vals, false, digests) ^ depth;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "import-reads".hash(&mut h);
     own_inputs(doc, vals, f, local, shared_ctx, digests, &mut h);
@@ -168,6 +175,18 @@ pub(super) fn prefetch_imports(
         return PreparedImports::default();
     }
     let same_ctx = previous_context == ctx;
+    // Whether the model before an import is past the naming depth limit is in the key it is
+    // replayed by ([`depth_digest`]): read here from the model before it in the last evaluation,
+    // where the timeline will most likely find it again. Past the limit (a model whose bodies were
+    // named through some 400 features), a key without it never found the import's change, and
+    // every edit that changed the design's components read every later import's file ahead for
+    // nothing. A guess the evaluation proves wrong reads one file ahead for nothing, or leaves it
+    // to the timeline: never a wrong result.
+    let last = std::cell::OnceCell::new();
+    let depth_before = |id: u64| {
+        let last: &HashMap<u64, usize> = last.get_or_init(|| prev_results.iter().enumerate().map(|(j, r)| (r.id, j)).collect());
+        last.get(&id).and_then(|j| j.checked_sub(1)).and_then(|j| prev_results.get(j)).map_or(0, |r| depth_digest(&r.state))
+    };
     let mut jobs: Vec<ImportJob> = Vec::new();
     let mut by_digest: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
     let cache_guard = cache.lock().ok();
@@ -198,7 +217,7 @@ pub(super) fn prefetch_imports(
         }
         // An import's change is held for its feature outside the other changes
         // ([`EvalCache::imports`]); the main loop finds it there, so look where it looks.
-        let reads_key = import_reads_key(doc, vals, f, shared_ctx, import_digests);
+        let reads_key = import_reads_key(doc, vals, f, shared_ctx, import_digests, depth_before(f.id));
         if cache_guard.as_ref().is_some_and(|m| m.peek_change(reads_key).is_some()) {
             continue;
         }
@@ -275,6 +294,7 @@ fn relative_chain_candidate(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
             | FeatureKind::Sketch { .. }
             | FeatureKind::Extrude { .. }
@@ -618,7 +638,8 @@ fn eval_component_chain(
         let Some(rel_key) = key.relative else {
             break;
         };
-        let cached = CachedEval { error: None, error_code: None, warning, import_report, repair, lost_projections: None, ms, state: change };
+        let cached =
+            CachedEval { error: None, error_code: None, warning, import_report, repair, lost_projections: None, ms, state: change, unchecked: None };
         emitted.push((
             (f.id, rel_key),
             PrefetchedChange {

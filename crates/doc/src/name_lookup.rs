@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
@@ -259,6 +259,44 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     let wanted = without_face_ties(name)?;
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
     (without_face_ties(naming::edge_name_index(b).names.get(j)?)? == wanted).then_some(j)
+}
+
+/// The edge a blend's stored edge name `name` meant when it names two faces of body `b` by their
+/// numbers (`Block:face:1|Block:face:5`: a body past the naming depth limit, #20956) and found
+/// edge `found`, which the blend's own pick `near` does not lie on, or found no edge at all
+/// (`found` is `None`): the edge `near` lies on (exactly, clear of its ends, see
+/// [`edge_through`]), when that edge is named by its faces' numbers too and runs the way the
+/// picked edge ran (`dir`, from the pick's reference; zero, for a curved edge, says nothing). The
+/// numbers are only the faces' places in the kernel's order, and builds have ordered the same
+/// body's faces otherwise (#26833): by the name one build saved for a block's top round, another
+/// build finds a bottom edge, and the bottom round saved after it finds no edge at all. The point
+/// was picked on the edge the name was given to, so, as for [`retied_edge`], it says which one
+/// that is on the body it was picked on. The caller checks that the body has not moved.
+pub(crate) fn renumbered_positional_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usize>, near: Vec3, dir: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() || !by_face_numbers(b, name) || found.is_some_and(|found| edge_near(b, m, found, near)) {
+        return None;
+    }
+    let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
+    (by_face_numbers(b, naming::edge_name_index(b).names.get(j)?) && runs_along(b, j, dir)).then_some(j)
+}
+
+/// Whether edge name `name` names two faces of body `b` by their numbers (`<body>:face:<k>`, see
+/// [`positional_face`]), whatever the numbers are.
+fn by_face_numbers(b: &ModelBody, name: &str) -> bool {
+    let faces = split_top_level_bars(strip_edge_number(name));
+    let numbered = |f: &&str| {
+        f.strip_prefix(b.name.as_str()).and_then(|k| k.strip_prefix(":face:")).is_some_and(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()))
+    };
+    faces.len() == 2 && faces.iter().all(numbered)
+}
+
+/// Whether edge `i` of body `b` is a straight line that runs along `dir`, either way (the kernel
+/// answers with the edge's exact line). Any edge does when `dir` is zero.
+fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
+    dir.len() < 0.5
+        || solidcraft_kernel::datum::edge_line(&b.body, i)
+            .ok()
+            .is_some_and(|(_, along)| solidcraft_kernel::directions_parallel(along, dir, solidcraft_kernel::PARALLEL_ANGLE))
 }
 
 /// Find a saved edge in its body when it may be named with numbered pieces: a Sketch Project edge, or
@@ -1132,6 +1170,85 @@ fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3
         same_feature && is_revolve && (qualified(lost_name) || other.and_then(|f| faces.faces.get(f)).is_some_and(|n| n.contains(":side:")));
     let replaced = same_feature && !side_migration;
     (bounds_face && !replaced).then_some(edge)
+}
+
+/// The edge that took the place of a stored edge name's edge once that edge is gone although
+/// both its faces are still there: an upstream edit moved a cut so that one of them no longer
+/// meets the other (a window in a wall moved up off the floor it used to open onto: its corner
+/// there now lies between two of its own sides). A blend of that corner means the corner, not
+/// whatever the old pick `near` now lies on (often a vertex where three edges meet, or a long
+/// edge nearby). The edge taken is a straight crease between two flat faces, one of them a face
+/// the name gives exactly ([`exactly`]) and the other made by the same feature, running along
+/// `dir` (the picked edge's direction), not one of `taken` (the edges the blend's other references
+/// found), and nearest `near`, within a quarter of the body's size. `None` for a curved edge (`dir`
+/// zero), a name saved before format 14, a mesh body, a name one of whose faces no longer exists
+/// (that is [`renamed_edge`]'s), two faces that still meet somewhere (a split edge's pieces), or an
+/// edge another feature covered: never an edge against another feature's face. Never a seam where
+/// a round meets a wall tangent (#775). The caller says the name moved.
+pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
+    // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
+    let parallel = |a: Vec3, b: Vec3| solidcraft_kernel::directions_parallel(a, b, 1e-3);
+    if !parallel(dir, dir) || legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let topology = b.body.topology();
+    let faces = naming::names(b);
+    let count = faces.faces.len();
+    let wanted = strip_edge_number(name);
+    let answers = |f: usize, x: &str| crate::history_names::matches(&faces, f, x).is_some_and(exactly);
+    // The ways the name splits into two face names that are both still on the body (a face name
+    // may hold `|` itself).
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for (i, _) in wanted.match_indices('|') {
+        let (Some(x), Some(y)) = (wanted.get(..i), wanted.get(i + 1..)) else { continue };
+        if (0..count).any(|f| answers(f, x)) && (0..count).any(|f| answers(f, y)) {
+            pairs.push((x, y));
+        }
+    }
+    // The two faces still meet: the edge was split, or is numbered among others between them, and
+    // which of those the blend meant is not this guess's to make (#13332).
+    let between = |fa: u32, fb: u32, (x, y): (&str, &str)| {
+        (answers(fa as usize, x) && answers(fb as usize, y)) || (answers(fa as usize, y) && answers(fb as usize, x))
+    };
+    let still_meet = (0..topology.edge_count()).any(|i| topology.edge_face_pair(i).is_some_and(|[fa, fb]| pairs.iter().any(|&p| between(fa, fb, p))));
+    if pairs.is_empty() || still_meet {
+        return None;
+    }
+    // Face `f` answers to a face of the name, and face `g` was made by the same feature: the
+    // edge between them is that feature's own corner, never one against another feature's face.
+    let made_by = |f: u32| faces.faces.get(f as usize).and_then(|n| crate::persistent_name::made_by(n));
+    let own = |f: u32, g: u32| {
+        pairs
+            .iter()
+            .flat_map(|&(x, y)| [x, y])
+            .any(|x| answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m)))
+    };
+    let named = |fa: u32, fb: u32| own(fa, fb) || own(fb, fa);
+    let plane = |f: u32| match solidcraft_kernel::face_surface(&b.body, f as usize) {
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) => Some(Vec3::from(normal)),
+        _ => None,
+    };
+    let crease = |fa: u32, fb: u32| plane(fa).zip(plane(fb)).is_some_and(|(na, nb)| !parallel(na, nb));
+    let reach = (b.body.size() * 0.25).max(1e-3);
+    let mut best: Option<(f64, usize)> = None;
+    for i in 0..topology.edge_count() {
+        let Some([fa, fb]) = topology.edge_face_pair(i) else { continue };
+        if taken.contains(&i) || !named(fa, fb) || !crease(fa, fb) {
+            continue;
+        }
+        // A straight edge along `dir`, read from its exact curve.
+        let Ok((_, d)) = solidcraft_kernel::datum::edge_line(&b.body, i) else { continue };
+        if !parallel(d, dir) {
+            continue;
+        }
+        let Some(dist) = solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten() else { continue };
+        if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, i));
+        }
+    }
+    let (_, i) = best?;
+    let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
+    Some(EdgeHit { edge: i, point, verified: false, on_point: false })
 }
 
 /// The edge a stored edge name `wanted` (without its number) meant when one of its faces is named
@@ -2851,7 +2968,10 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
     let record = body.body.record().faces.get(face)?;
-    let round = matches!(record.surface, solidcore_record::brep::Surface::Cylinder { .. } | solidcore_record::brep::Surface::Cone { .. });
+    let round = matches!(
+        record.surface,
+        solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
+    );
     if !round {
         return None;
     }
@@ -2913,7 +3033,10 @@ fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
     }
     let face = found?;
     let record = body.body.record().faces.get(face)?;
-    let round = matches!(record.surface, solidcore_record::brep::Surface::Cylinder { .. } | solidcore_record::brep::Surface::Cone { .. });
+    let round = matches!(
+        record.surface,
+        solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
+    );
     (round && names.info.get(face)?.verified).then(|| on_face(body, face, pick)).flatten()
 }
 

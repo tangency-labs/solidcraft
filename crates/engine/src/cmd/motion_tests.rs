@@ -1,5 +1,5 @@
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -3713,6 +3713,47 @@ fn route_check_reports_the_tubes_clearance_to_a_part() {
     assert!(s.execute("route.check", &json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "against": ["Wall"], "joint": "Turn", "from": 0, "to": 360})).is_err());
 }
 
+/// A route's clearance to the parts it is given counts only those parts and the way down to them
+/// against the placement budget: a design placing a part 4225 times elsewhere refused it
+/// (#27045). The clearance is the one `route_check_reports_the_tubes_clearance_to_a_part` derives.
+#[test]
+fn route_check_clearance_is_not_refused_for_the_designs_other_placements() {
+    let mut s = arm();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -50], "length": 10, "width": 100, "height": 100, "body_name": "Wall"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Wall:1", "grounded": true}));
+    // A 1 mm cube placed 65 × 65 times, well clear of the arm and the wall: 4225 placements.
+    run(&mut s, "component.create", json!({"name": "Peg", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 500, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 65, "spacing1": 2, "dir2": [0, 1, 0], "count2": 65, "spacing2": 2}),
+    );
+    assert!(s.doc.occurrences.len() > 4096, "{} placements", s.doc.occurrences.len());
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}],
+            "od": 6,
+            "against": ["Wall"],
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    let clearance = &checked["clearance"];
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
+    assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
+    assert!(clearance["stopped_at"].is_null(), "{checked}");
+}
+
 #[test]
 fn route_check_names_the_mesh_body_it_cannot_measure() {
     let mut s = arm();
@@ -3730,6 +3771,7 @@ fn route_check_names_the_mesh_body_it_cannot_measure() {
                     triangles: vec![0, 1, 2].into(),
                     color: None,
                     corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
                 }],
             },
             Some("Imported guard"),
@@ -4126,6 +4168,16 @@ fn a_route_edit_between_keyed_study_steps_keeps_the_baseline() {
     assert_eq!(reach(&mut s), 30.0);
     assert_eq!((s.doc.cable_routes.len(), s.doc.cable_routes[0].name.as_str()), (1, "Dress pack"), "the step back kept the deletion");
 
+    // A route created and deleted again leaves the routes as they were and moves only the
+    // id counter: the baseline is kept all the same.
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    let net_zero =
+        run(&mut s, "route.create", json!({"anchors": [{"occurrence": "root", "point": [0, 0, 1]}, {"occurrence": "root", "point": [5, 0, 1]}]}));
+    run(&mut s, "route.delete", json!({"route": net_zero["name"].as_str().unwrap()}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 30.0, "a net-zero route edit keeps the baseline");
+    assert_eq!(s.doc.cable_routes.len(), 1, "the routes stand as they were");
+
     // A model edit is not a route-only change: the pre-study baseline is discarded, so the
     // step back does not revert the edit, and the study-modified value stands.
     run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
@@ -4137,6 +4189,49 @@ fn a_route_edit_between_keyed_study_steps_keeps_the_baseline() {
         run(&mut s, "parameters.list", json!({}))["parameters"].as_array().unwrap().iter().any(|p| p["name"] == "spare"),
         "the step back kept the model edit"
     );
+}
+
+/// A keyed study grows a pattern, a route is made on the grown copy, and the same step is
+/// played again: the replay must regrow the copy under its saved id, so the anchor keeps
+/// holding instead of naming an occurrence that was never made again. A step without the
+/// growth removes the copy and breaks the anchor; the step back regrows it under the same
+/// id again.
+#[test]
+fn a_route_anchor_keeps_its_generated_copy_through_a_replayed_step() {
+    let anchor = |s: &mut Session| {
+        let listed = run(s, "route.list", json!({}));
+        let a = &listed["routes"][0]["anchors"][0];
+        (a["state"].as_str().unwrap_or("missing").to_string(), a["reason"].as_str().unwrap_or("").to_string(), a["at"].clone())
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "copies", "expression": "2", "unit": ""}));
+    run(&mut s, "component.create", json!({"name": "Guide"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"name": "Guides", "components": ["Guide"], "dir1": [1, 0, 0], "count1": "copies", "spacing1": 50}),
+    );
+    run(&mut s, "motion.study", json!({"name": "Grow", "steps": 2, "params": [{"step": 2, "name": "copies", "value": "3"}]}));
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 2, "quiet": true}));
+    assert!(s.doc.occurrences.iter().any(|o| o.name == "Guide:3"), "the study grew the pattern");
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "Guide:3", "point": [102, 2, 2]}, {"occurrence": "root", "point": [160, 2, 2]}]}));
+
+    // The same step again: the replay regrows the copy under the id the anchor names.
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 2, "quiet": true}));
+    let (state, _, at) = anchor(&mut s);
+    assert_eq!((state.as_str(), at), ("at", json!([102.0, 2.0, 2.0])), "the generated copy keeps its id");
+
+    // A step without the growth: the copy is gone, and the anchor says so.
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 0, "quiet": true}));
+    let (state, reason, _) = anchor(&mut s);
+    assert_eq!((state.as_str(), reason.as_str()), ("broken", "path"), "the pattern is back to two copies");
+
+    // Back to the growing step: the copy returns under the same id.
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 2, "quiet": true}));
+    let (state, _, at) = anchor(&mut s);
+    assert_eq!((state.as_str(), at), ("at", json!([102.0, 2.0, 2.0])), "the copy regrows under its saved id");
 }
 
 /// Corrupt stored counts or bends are not valid polylines, even when a call supplies a radius.

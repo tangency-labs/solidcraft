@@ -12,7 +12,7 @@ pub fn gpu_plan(plan: &TessPlan) -> solidcraft_kernel::services::tess::TessPlan 
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     /// A body's GPU plan shares the display plan's single cached allocation per display quality,
     /// by the body and its clones (the viewport keys its uploads by it), without cloning it.

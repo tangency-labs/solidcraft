@@ -1,5 +1,5 @@
-//! Extrude's New Component operation in its window: the fifth Operation choice, the Component
-//! row under it for the name, and the parameters OK sends for it (`solid.extrude`'s `new_component`).
+//! New Component in the Extrude and Revolve windows: the fifth Operation choice, the Component
+//! row under it for the name, and the parameters OK sends for it (`new_component`).
 
 use serde_json::{Value, json};
 
@@ -8,18 +8,18 @@ use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind, OP_LABELS};
 use crate::tool_form::Field;
 
-/// New Component's place in [`LABELS`]: the one operation only Extrude offers. It has no entry
+/// New Component's place in [`LABELS`]: the one operation only Extrude and Revolve offer. It has no entry
 /// in [`crate::dialogs::OPS`], so everything that reads those takes it as New Body.
 pub(crate) const NEW_COMPONENT: usize = OP_LABELS.len();
 
-/// Extrude's Operation choices.
+/// The Operation choices of Extrude and Revolve.
 pub(crate) const LABELS: [&str; NEW_COMPONENT + 1] = ["New Body", "Join", "Cut", "Intersect", "New Component"];
 
 /// The dialog's draft of the component's name, kept in [`Dialog::extra`].
 pub(crate) const NAME: &str = "component_name";
 
 fn chosen(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Extrude { operation: NEW_COMPONENT, .. })
+    matches!(d.kind, Kind::Extrude { operation: NEW_COMPONENT, .. } | Kind::Revolve { operation: NEW_COMPONENT, .. })
 }
 
 /// The component the edited extrude started, when the window edits one that did.
@@ -31,7 +31,7 @@ fn edited(app: &SolveApp, d: &Dialog) -> Option<u64> {
 pub(crate) fn seed_edit(app: &SolveApp, d: &mut Dialog, feature: u64) {
     let doc = &app.session.doc;
     let Some(component) = doc.component_started_by(feature) else { return };
-    let Kind::Extrude { operation, .. } = &mut d.kind else { return };
+    let (Kind::Extrude { operation, .. } | Kind::Revolve { operation, .. }) = &mut d.kind else { return };
     *operation = NEW_COMPONENT;
     if let Some(component) = doc.components.iter().find(|c| c.id == component) {
         d.extra.insert(NAME.into(), json!(component.name));
@@ -53,7 +53,7 @@ pub(crate) fn name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
 /// Writes the window's component choice into its commands: `new_component` and the typed name,
 /// or, for an edit that moved away from New Component, `new_component: false`.
 pub(crate) fn apply(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -> Result<(), String> {
-    if !matches!(d.kind, Kind::Extrude { .. }) {
+    if !matches!(d.kind, Kind::Extrude { .. } | Kind::Revolve { .. }) {
         return Ok(());
     }
     let new = chosen(d);

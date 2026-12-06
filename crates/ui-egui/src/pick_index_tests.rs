@@ -111,6 +111,7 @@ fn hover_yields_to_the_worker_but_a_click_can_pick_a_large_scan() {
         triangles: [0, 1, 2].repeat(525_000).into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Scan")).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());

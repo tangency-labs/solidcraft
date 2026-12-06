@@ -396,6 +396,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
+    s.trim_undo_history();
     s.trim_step_evaluations();
     reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
 }
@@ -3864,7 +3865,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
-    let ownership = if cid == "solid.extrude" && matches!(old.kind, FeatureKind::Extrude { .. }) {
+    let ownership = if matches!((cid, &old.kind), ("solid.extrude", FeatureKind::Extrude { .. }) | ("solid.revolve", FeatureKind::Revolve { .. })) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
         super::extrude_component::Change::Stay(None)
@@ -4166,6 +4167,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
     ) && params.get("participants").is_none()
         && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
