@@ -2830,6 +2830,16 @@ fn bounded_number_field<T: egui::emath::Numeric>(
 /// by the arrows' column, so its text keeps its room. Tokens: `control_height`, number_field and
 /// step arrow tokens.
 pub fn whole_number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str) -> Response {
+    whole_number_field_with_step(ui, value, range, suffix).0
+}
+
+/// Also report an accepted arrow activation, which need not have pointer input or editor focus.
+pub(crate) fn whole_number_field_with_step<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    suffix: &str,
+) -> (Response, bool) {
     let reserve = (Tokens::get().control_height * 0.75).round();
     let mut response = ui
         .scope(|ui| {
@@ -2839,11 +2849,14 @@ pub fn whole_number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, r
         .inner;
     let row = label(ui).to_owned();
     let (now, lo, hi) = (value.to_f64(), range.start().to_f64(), range.end().to_f64());
-    if let Some(next) = step_arrows(ui, response.rect, reserve, &row, "1", |delta| step_whole(now, lo, hi, delta)) {
+    let stepped = if let Some(next) = step_arrows(ui, response.rect, reserve, &row, "1", |delta| step_whole(now, lo, hi, delta)) {
         *value = T::from_f64(next);
         response.mark_changed();
-    }
-    response
+        true
+    } else {
+        false
+    };
+    (response, stepped)
 }
 
 /// `now` stepped by `delta` whole numbers within `lo..=hi`, or None when that does not move it the
