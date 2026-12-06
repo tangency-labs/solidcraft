@@ -84,6 +84,7 @@ pub(crate) struct State {
     owner: Option<(u64, u64)>,
     selected: Option<Clip>,
     export: ExportSettings,
+    pub(crate) video: Option<crate::animation_video::Task>,
     back: bool,
     cursor: f64,
     playing: bool,
@@ -315,8 +316,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut app.animation_workspace_state);
     if state.owner != Some(owner) {
         // Keep only an in-flight reply to drain the worker. Never show its pose in a different view.
-        state = State { owner: Some(owner), pending: state.pending.take(), ..State::default() };
+        state = State { owner: Some(owner), pending: state.pending.take(), video: state.video.take(), ..State::default() };
     }
+    if let Some(result) = state.video.as_ref().and_then(|task| task.poll()) {
+        state.video = None;
+        match result {
+            Ok(path) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
+            Err(error) => app.set_status(error, true),
+        }
+    }
+    let mut export = None;
     let prior = state.selected;
     let was_back = state.back;
     state.selected = choose(&clips, prior);
@@ -371,11 +380,6 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui.add_enabled_ui(idle, |ui| ui_kit::checkbox(ui, tr!(app, "animation.workspace.reassemble"), &mut state.back));
                 }
             });
-            if animation_export_settings::show(app, ui, id, &mut state.export, idle && state.selected.is_some())
-                && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
-            {
-                crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name, state.export.size);
-            }
             if prior != state.selected || was_back != state.back {
                 state.cursor = 0.0;
                 state.playing = false;
@@ -388,6 +392,55 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 Some(Clip::Exploded(_)) => 40,
                 None => 1,
             };
+            if let Some(action) =
+                animation_export_settings::show(app, ui, id, &mut state.export, idle && state.selected.is_some() && state.video.is_none())
+                && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
+            {
+                export = Some((action, clip.selector(state.back), name.clone(), steps));
+            }
+            if let Some(task) = &state.video {
+                let progress = task.progress();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Penumbra MP4 · {} / {}", progress.done, progress.total));
+                    let state = if progress.cancelling {
+                        tr!(app, "animation.workspace.video_cancelling")
+                    } else if progress.encoding {
+                        tr!(app, "animation.workspace.video_encoding")
+                    } else if progress.pausing && progress.paused {
+                        tr!(app, "animation.workspace.video_paused")
+                    } else if progress.pausing {
+                        tr!(app, "animation.workspace.video_pausing")
+                    } else {
+                        ""
+                    };
+                    if !state.is_empty() {
+                        ui.label(state);
+                    }
+                    if let Some(eta) = progress.remaining {
+                        let s = eta.as_secs_f64().ceil() as u64;
+                        let time =
+                            if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) };
+                        ui.label(format!("{} ≈ {time}", tr!(app, "animation.workspace.video_remaining")));
+                    }
+                    let (label, icon) = if progress.pausing {
+                        (tr!(app, "animation.workspace.video_resume"), "play")
+                    } else {
+                        (tr!(app, "ui.point_cloud_pause"), "pause")
+                    };
+                    let pause = ui_kit::compact_icon_label_button(ui, label, icon, !progress.encoding && !progress.cancelling);
+                    crate::scenario::publish_target("animation:video:pause", pause.rect);
+                    if pause.clicked() {
+                        task.set_paused(!progress.pausing);
+                    }
+                    let cancel = ui_kit::compact_icon_label_button(ui, tr!(app, "ui.cancel"), "cancel", !progress.cancelling);
+                    crate::scenario::publish_target("animation:video:cancel", cancel.rect);
+                    if cancel.clicked() {
+                        task.cancel();
+                    }
+                });
+                ui_kit::progress(ui, "animation:video:progress", progress.fraction);
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
             let last = f64::from(steps);
             state.cursor = state.cursor.min(last);
             let mut model_keys = Vec::new();
@@ -513,7 +566,14 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut viewport = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     crate::viewport::show(app, &mut viewport);
     app.animation_preview = None;
+    let output_size = state.export.size;
     app.animation_workspace_state = state;
+    if let Some((action, selector, name, steps)) = export {
+        match action {
+            animation_export_settings::Action::Cad => crate::dialogs_motion::export_saved_animation(app, selector, &name, output_size),
+            animation_export_settings::Action::Video(options) => crate::animation_video::open_picker(app, selector, &name, steps as usize, options),
+        }
+    }
 }
 
 #[cfg(test)]
