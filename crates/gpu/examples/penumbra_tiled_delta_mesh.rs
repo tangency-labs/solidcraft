@@ -359,7 +359,7 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
                     "punctual_lights":lamps,"area_lights":panels}}),
     )?;
     if args.get(4).is_some_and(|v| v == "--admission-only") {
-        let normal = wavefront::tiled_final_host()?;
+        let normal = wavefront::tiled_final_strict_host()?;
         let refusal = normal
             .prepare_submission(s, r, o, None, CancelToken::default())
             .err()

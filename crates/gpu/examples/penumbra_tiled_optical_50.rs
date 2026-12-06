@@ -181,7 +181,7 @@ fn main() -> R<()> {
         .ok_or("usage: penumbra_tiled_optical_50 OUT_DIR")?;
     let out = Path::new(&arg);
     fs::create_dir(out)?;
-    let host = wavefront::tiled_final_host()?;
+    let host = wavefront::tiled_final_strict_host()?;
     let standard = wavefront::host()?;
     let r: ImageRequest = serde_json::from_value(json!({
         "width":WIDTH,"height":HEIGHT,"transparent_background":false,"background":[18,20,22],

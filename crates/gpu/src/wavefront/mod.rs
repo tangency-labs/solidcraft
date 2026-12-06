@@ -20,7 +20,7 @@ mod core;
 mod film;
 mod hdr_environment;
 #[doc(hidden)]
-pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host, tiled_delta_mesh_receivers_host, tiled_delta_mesh_distinct_host, tiled_delta_mesh_shells_host};
+pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_final_strict_host, tiled_delta_mesh_witness_host, tiled_delta_mesh_receivers_host, tiled_delta_mesh_distinct_host, tiled_delta_mesh_shells_host};
 #[doc(hidden)]
 pub use tile_capture::{CompletedTileCapture, TileCaptureAudit};
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
@@ -1054,6 +1054,7 @@ const DELTA_DISTINCT_BIT: u32 = 1 << 31;
 // Nominated shell bits, populated exclusively by the opt-in delta witness.
 const CAMERA_DELTA_WITNESS_OFFSET: usize = tile_capture::FILM_WINDOW_OFFSET + 16 + 40 * 16 + 12;
 const OPTICAL_FINITE_SLAB_BIT: u32 = 1 << 2;
+const OPTICAL_RESILIENT_BIT: u32 = 1 << 3;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
 const _: () = assert!(OPTICAL_VOLUME_CAP <= 64 && 0xffff_fe00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
 fn optical_body_error(error: JobError, name: &str, index: usize) -> JobError {

@@ -922,6 +922,15 @@ impl Run {
             if !source.contains(switch) { return Err("missing finite slab shader switch".into()); }
             std::borrow::Cow::Owned(source.replace(switch, "const FINITE_THROUGH_SLAB: bool = true;"))
         } else {source};
+        // This is a pipeline policy, not a per-tile camera setting.
+        let resilient = camera.get(feature_at..feature_at+4).is_some_and(|word| {
+            u32::from_le_bytes([word[0],word[1],word[2],word[3]]) & super::OPTICAL_RESILIENT_BIT != 0
+        });
+        let source = if resilient {
+            let switch = "const RESILIENT_OPTICS: bool = false;";
+            if !source.contains(switch) { return Err("missing optical resilience shader switch".into()); }
+            std::borrow::Cow::Owned(source.replace(switch, "const RESILIENT_OPTICS: bool = true;"))
+        } else {source};
         let witness_at=super::CAMERA_DELTA_WITNESS_OFFSET;
         let delta_flags = u32::from_le_bytes(camera.get(witness_at..witness_at+4)
             .ok_or("missing delta witness shell mask")?.try_into()?);

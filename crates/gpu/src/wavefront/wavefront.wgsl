@@ -19,6 +19,7 @@ struct Camera {
 };
 const HDR_ENABLED: bool = false;
 const AGING_ENABLED: bool = false;
+const RESILIENT_OPTICS: bool = false;
 struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
     color: vec4<f32>, // w is emitted radiance multiplier
@@ -470,7 +471,8 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                 let index=node.start+i;
                 let t=triangles[index];
                 if only!=0.0 && t.a.w!=only {continue;}
-                let shell=camera.optical_meta.x>0u && t.glass.w>0.0;
+                let sheet=t.glass.w>=1.0 && t.brush.x<0.0;
+                let shell=camera.optical_meta.x>0u && t.glass.w>0.0 && !sheet;
                 var dist=result.distance;
                 var take=false;
                 var orientation=false;
@@ -1901,7 +1903,12 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         rays[i]=ray;return;
     }
     if ray.state.y==MISS {
-        if ray.medium.w>0.0 {ray.state.w|=4u;rays[i]=ray;return;}
+        if ray.medium.w>0.0 {
+            // No known exit: absorb only this continuation. Never inject
+            // environment radiance or clear an unrelated traversal error.
+            if !RESILIENT_OPTICS {ray.state.w|=4u;}
+            rays[i]=ray;return;
+        }
         if ray.value.w>0.0 || camera.environment.w==0.0 {
             if HDR_ENABLED {
                 // Lambert already saw the entire HDR source through NEE; a
@@ -2003,10 +2010,30 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let primary_hit=ray.value.w==0.0;
     if primary_hit {ray.o.w=occurrence;}
     ray.value.w=1.0;
+    if !analytic_hit && glass.w>=1.0 && triangles[ray.state.y].brush.x<0.0 {
+        // Conservative, lossless thin dielectric proxy. Unresolved closed
+        // shells no longer own a medium. Each facet is treated as a sheet;
+        // it reflects or transmits straight, without bulk absorption or
+        // angular refraction. Its direct-light shadow is still opaque.
+        let against=select(-n0,n0,dot(ray.d.xyz,n0)<0.0);
+        var rng=ray.state.x;
+        let f=smooth_interface(ray.d.xyz,against,1.0,glass.w,0.5).reflectance;
+        let reflectance=(2.0*f)/(1.0+f);
+        let reflects=random(&rng)<reflectance && ray.medium.w==0.0;
+        let direction=select(ray.d.xyz,reflect(ray.d.xyz,against),reflects);
+        ray.state.x=rng;
+        ray.d=vec4(direction,1.0);
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w),ray.weight.w);
+        ray.o=vec4(ray.hit.xyz+direction*(8.0*EPS),ray.o.w);
+        let q=atomicAdd(&outgoing.size,1u);
+        if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        rays[i]=ray;return;
+    }
     if glass.w>0.0 {
         let entering=select(dot(ray.d.xyz,n0)<0.0,ray.medium.w==0.0,analytic_hit);
         if (entering && ray.medium.w!=0.0) || (!entering && ray.medium.w!=occurrence) {
-            ray.state.w|=8u;rays[i]=ray;return;
+            if !RESILIENT_OPTICS {ray.state.w|=8u;}
+            rays[i]=ray;return;
         }
         let n=select(-n0,n0,entering);
         let n_glass=select(glass.w,optics[camera_band(i)],optics.x!=optics.z);
@@ -2093,7 +2120,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let slot=curved_contact_slot();
         if slot>=50u || camera.optical[slot].lo.w!=ray.medium.w ||
             camera.optical[slot].planes[4].x!=t.a.w {
-            ray.state.w|=16u;rays[i]=ray;return;
+            if !RESILIENT_OPTICS {ray.state.w|=16u;}
+            rays[i]=ray;return;
         }
         let model=camera.optical[slot].planes[2];
         let normal=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
@@ -2196,7 +2224,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var n=ng;
     // The certified support uses its native geometric normal in both media.
-    let use_normals=!on_contact_support && dot(t.na.xyz,t.na.xyz)>0.0;
+    var use_normals=!on_contact_support && dot(t.na.xyz,t.na.xyz)>0.0;
     if use_normals {
         let a=t.b.xyz-t.a.xyz;
         let b=t.c.xyz-t.a.xyz;

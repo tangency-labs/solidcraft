@@ -239,7 +239,7 @@ fn main() -> R<()> {
             vec![g.clone(), m.clone()]
         },
     };
-    let normal = wavefront::tiled_final_host()?;
+    let normal = wavefront::tiled_final_strict_host()?;
     let problem = normal
         .prepare_submission(scene(false), r.clone(), opt, None, CancelToken::default())
         .err()
@@ -447,6 +447,13 @@ fn main() -> R<()> {
             "MIXED_DIRECT_TILED_CONTACT positive RGB channel samples {covered}; reversed identical, second pair refused"
         );
         return Ok(());
+    }
+    if args.len() == 1 {
+        let resilient = wavefront::tiled_final_host()?;
+        let sheet = render(&resilient, 70, "resilient-sheet", scene(false), &r, opt)?;
+        let reversed_sheet = render(&resilient, 71, "resilient-sheet-reversed", scene(true), &r, opt)?;
+        assert_eq!(sheet, reversed_sheet, "fallback changed with body order");
+        println!("RESILIENT_CONTACT_PASS strict refused, sheet exported, reverse identical");
     }
     let exact = render(&test, 1, "contact", scene(false), &r, opt)?;
     if capture_only {

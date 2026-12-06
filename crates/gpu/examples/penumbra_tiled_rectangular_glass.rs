@@ -171,7 +171,7 @@ fn main() -> R<()> {
     };
     let o = options(lighting(3.0))?;
     let host = wavefront::tiled_final_host_with_rectangular_glass()?;
-    let old = wavefront::tiled_final_host()?;
+    let old = wavefront::tiled_final_strict_host()?;
     assert!(refused(&old, &r, o)?.contains("directional only"));
     let mut mixed = lighting(3.0);
     mixed["punctual_lights"] = json!([{"position_mm":[0,0,8],
@@ -186,6 +186,9 @@ fn main() -> R<()> {
         &r,
         o,
     )?;
+    let resilient = wavefront::tiled_final_host()?;
+    let ordinary = submit(&resilient, out, "resilient-separated", 9, scene(196, true)?, &r, o)?;
+    assert_eq!(authored, ordinary, "resilience must not change disjoint finite-light optics");
     let no_flag = submit(
         &host,
         out,

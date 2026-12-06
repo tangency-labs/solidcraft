@@ -165,7 +165,11 @@ pub(super) fn certify_pair(
     steps: &mut usize,
     cancel: &CancelToken,
 ) -> Result<()> {
-    match classify_pair(a, b, both_shells, clearance, steps, cancel)? {
+    check_evidence(classify_pair(a, b, both_shells, clearance, steps, cancel)?)
+}
+
+fn check_evidence(evidence: PairEvidence) -> Result<()> {
+    match evidence {
         PairEvidence::Separated => Ok(()),
         PairEvidence::SurfaceConflict => Err(scene_error(
             "Penumbra rejects touching or overlapping surfaces",
@@ -460,7 +464,28 @@ pub(super) fn validate(
     certified_curved_pair: Option<(usize, usize)>,
     cancel: &CancelToken,
 ) -> Result<()> {
+    separation(packed, glass, count, certified_curved_pair, false, cancel).map(drop)
+}
+
+pub(super) fn surface_fallbacks(
+    packed: &[PackedTriangle],
+    glass: &[OpticalVolume],
+    count: usize,
+    cancel: &CancelToken,
+) -> Result<Vec<bool>> {
+    separation(packed, glass, count, None, true, cancel)
+}
+
+fn separation(
+    packed: &[PackedTriangle],
+    glass: &[OpticalVolume],
+    count: usize,
+    certified_curved_pair: Option<(usize, usize)>,
+    surface_fallback: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<bool>> {
     let inventory = inventory(packed, count, cancel)?;
+    let mut fallback = vec![false; count];
     let mut optics = vec![None; count];
     for shell in glass {
         let slot = optics
@@ -507,6 +532,25 @@ pub(super) fn validate(
                 continue;
             };
             let body = &bodies[i];
+            if surface_fallback {
+                // A failed optical proof affects the implicated shells,
+                // never unrelated geometry. Real resource/cancel errors
+                // still propagate; only the proof quota permits a fallback.
+                let doubtful = if other.is_some_and(|g| !g.mesh) || steps == 0 {
+                    true
+                } else {
+                    match classify_pair(&bodies[shell.body], body, other.is_some(), clearance, &mut steps, cancel) {
+                        Ok(evidence) => evidence != PairEvidence::Separated,
+                        Err(e) if steps == 0 && e.code == ErrorCode::LimitExceeded => true,
+                        Err(e) => return Err(e),
+                    }
+                };
+                if doubtful {
+                    fallback[shell.body] = true;
+                    if other.is_some_and(|g| g.mesh) { fallback[i] = true; }
+                }
+                continue;
+            }
             let checked = if other.is_some_and(|g| !g.mesh) {
                 Err(scene_error(
                     "Penumbra retains the bounds guard for analytic optical volumes",
@@ -547,7 +591,7 @@ pub(super) fn validate(
             })?;
         }
     }
-    Ok(())
+    Ok(fallback)
 }
 
 #[cfg(test)]

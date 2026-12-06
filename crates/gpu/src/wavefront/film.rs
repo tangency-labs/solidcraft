@@ -76,13 +76,14 @@ impl CurvedContactPair {
 enum TiledOptics {
     #[default]
     Existing,
+    Resilient,
     RectangularPaths { contact: Option<CurvedContactPair> },
     DeltaMeshWitness { receivers: Vec<String>, shells: Option<Vec<String>>, contact: Option<CurvedContactPair>, scout: Option<Vec3>, distinct: bool },
 }
 impl TiledOptics {
     fn contact(&self) -> Option<&CurvedContactPair> {
         match self {
-            Self::Existing => None,
+            Self::Existing | Self::Resilient => None,
             Self::RectangularPaths { contact } | Self::DeltaMeshWitness { contact, .. } => contact.as_ref(),
         }
     }
@@ -90,6 +91,17 @@ impl TiledOptics {
     fn prepare_lighting(&self, scene: &ProductScene, glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u32>> {
         match self {
             Self::Existing => Ok(Vec::new()),
+            Self::Resilient => {
+                if !studio.lights.is_empty() || sun_rgb == [0.; 3] {
+                    // Preserve authored intent in the document. Straight
+                    // shadows cannot estimate refracted finite-light paths:
+                    // use ordinary opaque visibility and keep BSDF transport.
+                    for g in glass.iter_mut().filter(|g| g.straight_shadow) {
+                        g.physical_area_shadow = true;
+                    }
+                }
+                Ok(Vec::new())
+            }
             Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb).map(|()| Vec::new()),
             Self::DeltaMeshWitness { receivers, shells, scout, distinct, .. } => {
                 let active = delta_shell_mask(scene, glass, shells.as_deref())?;
@@ -466,13 +478,28 @@ fn prepare_trace_inputs(
     }
     if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
         let certified = curved_contact.map(|contact| contact.certify(scene, &geometry, &mut glass, origin, cancel)).transpose()?;
-        retained_separation::validate(&geometry, &glass, scene.meshes.len(), certified, cancel)?;
+        if matches!(optics, TiledOptics::Resilient) {
+            let fallback = retained_separation::surface_fallbacks(&geometry, &glass, scene.meshes.len(), cancel)?;
+            for chunk in geometry.chunks_mut(1024) {
+                cancel.check()?;
+                for tri in chunk {
+                    if fallback[tri.occurrence as usize - 1] {
+                        // Thin-sheet closure belongs to packed render data.
+                        // Stable project IDs, geometry and material remain intact.
+                        tri.brush[0] = -1.0;
+                    }
+                }
+            }
+            glass.retain(|shell| !fallback[shell.body]);
+        } else {
+            retained_separation::validate(&geometry, &glass, scene.meshes.len(), certified, cancel)?;
+        }
     } else if curved_contact.is_some() {
         return Err(scene_error("Penumbra curved contact requires a closed glass mesh"));
     }
     let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
     let [fw, fh] = plan.sampled_size();
-    let camera = camera_window_at(
+    let mut camera = camera_window_at(
         tile_request,
         options,
         &studio,
@@ -482,6 +509,12 @@ fn prepare_trace_inputs(
         [fw, fh, 0, 0],
         origin,
     )?;
+    if matches!(optics, TiledOptics::Resilient) {
+        let start = super::CAMERA_OPTICAL_FEATURES_OFFSET;
+        let feature = &mut camera[start..start + 4];
+        let flags = u32::from_le_bytes(feature.try_into().expect("camera feature word"));
+        feature.copy_from_slice(&(flags | super::OPTICAL_RESILIENT_BIT).to_le_bytes());
+    }
     cancel.check()?;
     let environment = request
         .environment
@@ -578,6 +611,12 @@ const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 /// registered interactive executor or the document's renderer selection.
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::Resilient)
+}
+
+/// Physical-reference host: fail if any retained contact lacks a certificate.
+#[doc(hidden)]
+pub fn tiled_final_strict_host() -> Result<ImageHost> {
     tiled_final_host_from(None, GeometryBudget::Fixed, false)
 }
 
@@ -733,7 +772,7 @@ impl TiledExecutor {
         let mut loss = false;
         match attempt(preferred, &mut loss) {
             Err(_) if loss && preferred != Vec3::ZERO && self.origin.is_none()
-                && matches!(self.optics, TiledOptics::Existing) => {
+                && matches!(self.optics, TiledOptics::Existing | TiledOptics::Resilient) => {
                 // Both attempts run the full validator and are sequential:
                 // the rejected packing never overlaps the replacement lease.
                 // All world inputs, including camera, textures and lighting,

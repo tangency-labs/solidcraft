@@ -193,3 +193,51 @@ The same current-rig witness also lights 48/48 pixels and preserves
 bytes under reversal on software Vulkan
 (`43a12404951a7320224f28782c3989cca6ea5e93895dd91cd81c6a5877cc91b5`).
 The punctual isolation also preserves bytes under reversal on Radeon.
+
+## Rendering despite uncertified mesh contacts
+
+The strict-profile results above are still reproducible with
+`tiled_final_strict_host` (or `penumbra_preserved_contact_gate DESIGN SHOT
+--strict`). The normal registered Tiled Final now has a separate
+resilience policy:
+
+- Retained closed meshes still undergo the separation proof. A failed
+  proof tags only the implicated dielectric mesh volumes for a render-time
+  surface approximation (both if two uncertified mesh dielectrics
+  interact). Reopened design bytes, mesh vertices, light declarations,
+  and material assignments are not modified.
+- Those facets use a lossless thin dielectric proxy: Fresnel reflection
+  or straight transmission without a tracked volume, volumetric tint,
+  or refractive bending. Direct-light visibility treats the proxy as an
+  occluder. Unaffected certified glass keeps its existing BSDF. With
+  finite lights or no directional source, the normal profile uses ordinary
+  visibility rather than a straight-shadow claim it cannot support.
+  In particular this is not finite-light punctual caustic parity.
+- If an otherwise valid path nevertheless loses its optical side or
+  cannot establish a volume exit, only its unresolved continuation is
+  absorbed. Previously accumulated radiance is preserved and the sample
+  still counts. This does not suppress traversal integrity, resource,
+  shader validation, cancellation, or malformed-geometry errors.
+- The strict audit, diagnostic contact and caustic witnesses, and
+  legacy renderer are unchanged. This policy neither changes the
+  document renderer choice nor asserts support for arbitrary analytic
+  overlaps or invalid closed meshes.
+
+The current authored 981-body shot on RX 9070 XT is admitted at its
+saved 3840×2160 settings and launched at 480×270, eight samples. Native
+PNG and finite premultiplied EXR were exported through the registered
+engine entry point without changing the saved archive, all four
+rectangles, seven point/spot lights, and environment still present.
+The 480×270 raw EXR SHA-256 is
+`8aac138aaf569bd400ba64939333fa76bdcb4cf10b690249a4413fdbf8a2879c`.
+This is a full-scene pilot, not a 4K master.
+
+A second 960×540, 24-spp Radeon pilot also completed at the saved
+framing and lighting, including a continuous multi-tile pass and
+export. End-to-end probe wall time was 58.16 s. Raw EXR:
+`2cdb09568e51ec50b9d5c23ce5b4782f4ab8be46d2b1a7bf6c241dca95cd5bcb`.
+Its coverage and all linear channels passed finite/range checks.
+The synthetic crossing exports in resilient mode on software Vulkan
+and matches its reverse-order EXR. The separated rectangular-glass
+control is byte-identical to the physical reference. All nine retained
+separation tests pass. No installed desktop default was changed.
