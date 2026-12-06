@@ -854,6 +854,152 @@ fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
     assert!(matches!(past, Err(Error::Argument)), "{past:?}");
 }
 
+/// The flat bead of legs [`LEG`] at the foot of a web standing at x = 45 on a base's top (z = 10),
+/// the web's side flat up to z = 15 and then turning over a round of radius 3 (centre x = 48,
+/// z = 15) that breaks its top edge: the leg up the web runs on over the round, its toe on it
+/// [`LEG`] from the root (what a leg gauge reads). Its section's area: the quadrilateral root, toe
+/// on the base, toe on the round, the round's start, less the round's segment under its chord.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn section_over_the_round() -> f64 {
+    let (a, r) = (5.0_f64, 3.0_f64);
+    let toe = |phi: f64| [45.0 + r * (1.0 - phi.cos()), 10.0 + a + r * phi.sin()];
+    let reach = |phi: f64| {
+        let [x, z] = toe(phi);
+        ((x - 45.0).powi(2) + (z - 10.0).powi(2)).sqrt()
+    };
+    let (mut lo, mut hi) = (0.0, std::f64::consts::FRAC_PI_2);
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if reach(mid) < LEG {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let phi = 0.5 * (lo + hi);
+    let corners = [[45.0, 10.0], [39.0, 10.0], toe(phi), [45.0, 15.0]];
+    let mut twice = 0.0;
+    for (i, p) in corners.iter().enumerate() {
+        let q = corners[(i + 1) % corners.len()];
+        twice += p[0] * q[1] - q[0] * p[1];
+    }
+    0.5 * twice.abs() - 0.5 * r * r * (phi - phi.sin())
+}
+
+/// T201 (a toe lands on a rounded edge): a web 8 high on a base, its top edge at x = 45 broken by
+/// a round of radius 3, welded with legs 6: the leg up the web runs past the flat side (5) and on
+/// over the round instead of being refused. Between the two parts ([`Meet`], [`weld_among`]) in
+/// place and with both parts turned by 37 degrees about (1, 2, 3) and moved, each read back from its
+/// record; and on one part (the two united, its edge). The bead is the section of
+/// [`section_over_the_round`] along the joint: a point above where a leg of 5 would end is inside,
+/// a point of the round's material under the chord to the toe is not (the bead follows the round).
+/// A leg of 10, past the round onto the web's top, is still refused. No part changes.
+#[test]
+fn a_leg_past_a_rounded_edge_runs_on_over_the_round() {
+    let none = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let want = section_over_the_round() * LENGTH;
+    let rounded_web = || {
+        let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 8.0]).unwrap();
+        let e = edge_at(&web, [45.0, 50.0, 18.0]);
+        solidcore_ops::blend(
+            &web,
+            solidcore_ops::Blend::Round,
+            &[e],
+            &[3.0],
+            &[],
+            solidcore_ops::Corners::Filled,
+        )
+        .unwrap();
+        web
+    };
+    let base = || make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    for (name, a, shift) in [
+        ("in place", none, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let moved = |b: Body| {
+            let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+            b.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+                .unwrap();
+            let (record, _) = b.to_record().unwrap();
+            Body::from_record(&record, false).unwrap().0
+        };
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let web = moved(rounded_web());
+        let base = moved(base());
+        let before = [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()];
+        let (side, web_order) = record_face_at(&web, at([45.0, 50.0, 12.0]));
+        let (top, base_order) = record_face_at(&base, at([30.0, 50.0, 10.0]));
+        let parts = [(&web, &web_order), (&base, &base_order)];
+        let meet = |legs: [f64; 2]| Meet {
+            parts: [0, 1],
+            faces: [side, top],
+            size: Size::Legs(legs),
+        };
+        let bead = weld_among(
+            &parts,
+            &[Placed::Meet(meet([LEG, LEG]))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        // within the round's own fit (the face's tolerance) of the closed form
+        assert!(
+            (v - want).abs() <= 1e-6 * want,
+            "{name}: {v} against {want}"
+        );
+        // above z = 15 (a leg of 5) but under the chord to the toe on the round: inside; between
+        // that chord and the round (x 45.04 to 45.09 at z = 15.5): the round's, outside
+        let points = [
+            at([43.0, 50.0, 12.0]),
+            at([44.5, 50.0, 15.2]),
+            at([45.06, 50.0, 15.5]),
+        ];
+        let got = bead.classify_points(&points).unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [PointClass::Inside, PointClass::Inside, PointClass::Outside],
+            "{name}"
+        );
+        // 10 up the web reaches past the round (at most sqrt(3^2 + 8^2) = 8.54 from the root)
+        let past = weld_among(
+            &parts,
+            &[Placed::Meet(meet([10.0, LEG]))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        );
+        assert!(past.is_err(), "{name}: a leg past the round was built");
+        assert_eq!(
+            [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
+            before,
+            "{name}: a part changed"
+        );
+    }
+    // one part: the rounded web united with the base, the edge at its foot
+    let t = union_all(vec![base(), rounded_web()]).unwrap();
+    let before = t.to_smb(false).unwrap();
+    let e = edge_at(&t, [45.0, 50.0, 10.0]);
+    let got = beads(&[&t], &[joint(0, e, [LEG, LEG])], 0.0).unwrap();
+    got[0].check_solid().unwrap();
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(
+        (v - want).abs() <= 1e-6 * want,
+        "one part: {v} against {want}"
+    );
+    assert_eq!(t.to_smb(false).unwrap(), before, "the part changed");
+}
+
 /// Q286 with the parts moved (T216): two webs, separate parts, stand on a base and meet in a
 /// square inside corner at the origin, the first's side along x and the second's along y. One weld
 /// lays a bead along each web's foot, from the corner over the spans 0..0.5 and 0.6..1 of its 40,
