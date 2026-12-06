@@ -111,7 +111,7 @@ fn empty_space_offers_view_items_and_greys_out_undo() {
 }
 
 /// Measure sits at the top level of the empty-space menu too (#27137), as it does on a face or
-/// an edge: with nothing picked it measures the whole model, one right-click away.
+/// an edge: it opens Measure, which asks for what to measure, one right-click away.
 #[test]
 fn the_empty_space_menu_offers_measure() {
     let mut app = sample_app();
