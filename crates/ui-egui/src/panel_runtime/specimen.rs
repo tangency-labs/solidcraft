@@ -746,6 +746,7 @@ fn drop_target_observation(target: &HostDropTargetId) -> Value {
         HostDropTargetId::Relative { section, placement } => json!({"type":"relative","section":section,"placement":placement}),
         HostDropTargetId::Window => json!({"type":"window"}),
         HostDropTargetId::Float => json!({"type":"float"}),
+        HostDropTargetId::Return => json!({"type":"return"}),
     }
 }
 
