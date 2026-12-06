@@ -9,6 +9,18 @@ fn value_row<R>(ui: &mut Ui, id: egui::Id, title: &str, add: impl FnOnce(&mut Ui
     crate::row(ui, title, |ui| ui.scope_builder(egui::UiBuilder::new().scope_id(id.with("value")), add).inner)
 }
 
+/// The kit's ranged widgets panic on a minimum above the maximum. `present` may get a
+/// description that never went through validation, so such a value uses the plain editor.
+fn reversed_bounds(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::Number { min: Some(lo), max: Some(hi), .. } => {
+            !matches!(lo.partial_cmp(hi), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
+        }
+        ValueType::Integer { min: Some(lo), max: Some(hi) } => lo > hi,
+        _ => false,
+    }
+}
+
 fn display(value: &ValueData) -> String {
     match value {
         ValueData::Number(x) | ValueData::Length(x) => x.to_string(),
@@ -165,6 +177,9 @@ impl Presenter<'_> {
     // Let the kit render the resting value (including units, precision, count arrows and scrubbing).
     // Once it takes keyboard focus the revision-aware editor owns the unrounded draft and caret.
     fn number_at_rest(&mut self, ui: &mut Ui, node: &Node, v: &ValueNode, title: &str) -> bool {
+        if reversed_bounds(&v.ty) {
+            return false;
+        }
         let id = widget_id(self.instance, &node.id);
         if self.wants_focus(&node.id) || ui.memory(|m| m.has_focus(id)) || self.state.edits.get(&node.id).is_some_and(|e| e.focused) {
             return false;
@@ -208,6 +223,9 @@ impl Presenter<'_> {
     }
 
     fn slider(&mut self, ui: &mut Ui, node: &Node, v: &ValueNode, title: &str) -> bool {
+        if reversed_bounds(&v.ty) {
+            return false;
+        }
         let current = self.state.drags.get(&node.id).map_or(&v.value, |drag| &drag.value);
         let id = widget_id(self.instance, &node.id);
         let (r, changed) = match (&v.ty, current) {
