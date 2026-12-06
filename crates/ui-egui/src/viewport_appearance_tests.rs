@@ -1665,7 +1665,7 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     );
     assert!(crate::sketch_tools::current_snap_labels().contains(&"Mid"), "the actual selected inference is MID");
     let actual = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
-    assert!(actual.distance(solidcore_record::Vec2::new(0.0, -10.0)) < 1e-9, "the actual Rectangle point follows the reference middle");
+    assert!(actual.distance(kernel::api::Vec2::new(0.0, -10.0)) < 1e-9, "the actual Rectangle point follows the reference middle");
     fn ring_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
         fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
             match shape {
