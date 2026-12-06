@@ -710,6 +710,12 @@ it adds an unselected region and leaves a selected region in the list.
 The tolerance slider adjusts all selected regions together. Newly added
 regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
+To adjust the shared tolerance from the image, tick **Adjust tolerance with
+Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
+slowly for 0.01 percentage-point steps, or faster for larger changes. The
+setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.
+Ordinary wheel input still zooms when the option is on.
+
 **Remove** removes that region from the pending trace. **Trace** creates one sketch
 from the union of the selected regions. Cancel closes the card without tracing.
 
