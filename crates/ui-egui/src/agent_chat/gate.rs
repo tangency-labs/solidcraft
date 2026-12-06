@@ -172,6 +172,7 @@ const FILE_EXTENSIONS: &[&str] = &[
     "py",
     "toml",
     "scdwg",
+    "scdwgt",
     "hdr",
     "exr",
     "tif",
