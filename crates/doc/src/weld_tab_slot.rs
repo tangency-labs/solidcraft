@@ -20,9 +20,9 @@
 //! the slot is welded round with a fillet ([`crate::weld_fillet_apart::fillet_weld_between_joints`]);
 //! the slot is not filled round it (Q224).
 
-use solidcraft_kernel::api::{Plane, Region2, RegionPlace, Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::{Plane, Region2, Seg2, Vec2};
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, affine, extrude_planar_regions, planar_faces_on, planar_regions_boolean, profiles, region_place, regions_overlap,
+    Body, BoolOp, KernelError, affine, extrude_planar_regions, planar_faces_on, planar_regions_boolean, profiles, regions_overlap,
 };
 
 use crate::weld_edge::{EdgeFace, EdgeRefusal, EdgeWeld, edge_weld, proposed_height};
@@ -56,7 +56,7 @@ type Result<T> = std::result::Result<T, SlotRefusal>;
 pub struct TabInSlot {
     /// The plate's top face's plane, facing out of the plate.
     plane: Plane,
-    /// That plane's unit normal.
+    /// The plate's top face's outward unit normal (the tab's top faces the same way).
     normal: [f64; 3],
     /// The slot, as a region of the plane.
     hole: Region2,
@@ -83,12 +83,17 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
     let Some(plane) = plate.planar_face(plate_top) else {
         return Ok(None);
     };
-    let regions = |b: &Body, f: usize| -> Result<Option<Vec<Region2>>> {
-        Ok(planar_faces_on(b, &plane, zone)?.into_iter().find(|p| p.face == f).map(|p| p.regions))
+    let regions = |b: &Body, f: usize| -> Result<Option<([f64; 3], Vec<Region2>)>> {
+        Ok(planar_faces_on(b, &plane, zone)?.into_iter().find(|p| p.face == f).map(|p| (p.outward.into(), p.regions)))
     };
-    let (Some(top), Some(tab_regions)) = (regions(plate, plate_top)?, regions(tab, tab_top)?) else {
+    let (Some((outward, top)), Some((tab_outward, tab_regions))) = (regions(plate, plate_top)?, regions(tab, tab_top)?) else {
         return Ok(None);
     };
+    // both tops face the same way: a part standing on the plate's top (facing down) is no tab
+    let o = [0.0; 3];
+    if affine::distance_along(o, outward, tab_outward) <= 0.0 {
+        return Ok(None);
+    }
     let [tab_region] = &tab_regions[..] else {
         return Ok(None);
     };
@@ -107,8 +112,7 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
     };
 
     // the plate's thickness: a ray down from just over the face at `at`
-    let o = [0.0; 3];
-    let [normal, _] = affine::frame_axes(plane.y.into(), plane.x.into())?;
+    let normal = outward;
     let thickness = || -> Result<Option<f64>> {
         let Some(foot) = plate.closest_to_point(&[plate_top], &[], at)? else {
             return Ok(None);
@@ -124,29 +128,38 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
     Ok(Some(TabInSlot { plane, normal, hole, tab: tab_region.clone(), depth }))
 }
 
-/// The butt weld round `slot`: the clearance between the slot and the tab filled through the
-/// plate, from its top face down its thickness. None where there is no clearance (the tab fills the
-/// slot within the zone tolerance): no groove, the weld is a flat mark ([`slot_cap`], flush).
+/// The butt weld round `slot`: the clearance between the slot and the tab filled from the plate's
+/// top face down `depth` (a partial penetration's `s`), else down its whole thickness; never past
+/// it. None where there is no clearance (the tab fills the slot within the zone tolerance): no
+/// groove, the weld is a flat mark ([`slot_cap`], flush).
 ///
 /// # Errors
-/// The kernel's failure.
-pub fn slot_groove(slot: &TabInSlot) -> Result<Option<Body>> {
+/// [`SlotRefusal::Invalid`] for a depth that is not a size; the kernel's failure.
+pub fn slot_groove(slot: &TabInSlot, depth: Option<f64>) -> Result<Option<Body>> {
     let zone = zone()?;
+    let d = depth.map_or(slot.depth, |d| d.min(slot.depth));
+    if !(d.is_finite() && d > 0.0) {
+        return Err(SlotRefusal::Invalid("a penetration depth that is not finite and positive"));
+    }
     let ring = planar_regions_boolean(std::slice::from_ref(&slot.hole), std::slice::from_ref(&slot.tab), BoolOp::Cut, zone)?;
     if ring.is_empty() {
         return Ok(None);
     }
-    Ok(Some(extrude_planar_regions(&slot.plane, &ring, -slot.depth, 0.0)?))
+    // into the plate: against the outward normal, whichever way the face's plane is turned
+    let [plane_normal, _] = affine::frame_axes(slot.plane.y.into(), slot.plane.x.into())?;
+    let (start, end) = if affine::distance_along([0.0; 3], plane_normal, slot.normal) >= 0.0 { (-d, 0.0) } else { (0.0, d) };
+    Ok(Some(extrude_planar_regions(&slot.plane, &ring, start, end)?))
 }
 
 /// The edge weld round `slot`: a cap `width` wide over the clearance on top, the clearance left
 /// open below, laid along the tab's top edges and wrapped round its corners. Each side's cap
-/// reaches as far onto the tab as onto the plate past the gap on that side (read from `plate` at the
-/// side's middle). With no `width`, the clearance and the plate's thickness (the cap spans what an
+/// reaches as far onto the tab as onto the plate past the gap on that side (the widest gap to
+/// `plate` along the side, read at its ends and middle). With no `width`, the clearance and the plate's thickness (the cap spans what an
 /// edge weld's stack would). `flush`: a flat mark instead of a convex cap (the edge weld's).
 ///
 /// # Errors
-/// [`SlotRefusal::Invalid`] for a tab with a curved side or a width that is not a size;
+/// [`SlotRefusal::Invalid`] for a tab with a curved side, a side with no plate beside it or a width
+/// that is not a size;
 /// [`SlotRefusal::CapTooNarrow`] for a cap no wider than the gap; the edge weld's refusals.
 pub fn slot_cap(slot: &TabInSlot, plate: &Body, width: Option<f64>, flush: bool) -> Result<Body> {
     let zone = zone()?;
@@ -161,26 +174,50 @@ pub fn slot_cap(slot: &TabInSlot, plate: &Body, width: Option<f64>, flush: bool)
     if n < 3 {
         return Err(SlotRefusal::Invalid("the tab's top has fewer than three sides"));
     }
+    let o = [0.0; 3];
     let (origin, x, y): ([f64; 3], [f64; 3], [f64; 3]) = (slot.plane.origin.into(), slot.plane.x.into(), slot.plane.y.into());
     let world = |v: Vec2| affine::parallelogram_point(origin, x, y, v.x, v.y);
     let middle = |a: Vec2, b: Vec2| Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-    // whether the tab lies to the left of its outline (about the plane's normal)
-    let (a, b) = (corners[0], corners[1 % n]);
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
-    if !(dx.is_finite() && dy.is_finite() && dx.abs() + dy.abs() > zone) {
-        return Err(SlotRefusal::Invalid("the tab's top has a side of no length"));
-    }
-    let m = middle(a, b);
-    // a thousandth of the side's length off its middle, square to it
-    let step = 1e-3;
-    let tab_left = matches!(region_place(&slot.tab, Vec2::new(m.x - dy * step, m.y + dx * step))?, RegionPlace::Inside);
-    // the gap beside each side, from its middle to the plate
-    let gaps: Vec<f64> = (0..n)
-        .map(|i| {
-            let p = world(middle(corners[i], corners[(i + 1) % n]));
-            plate.nearest_face(Vec3::from(p)).map_or(0.0, |(d, _)| d)
-        })
-        .collect();
+    // the tab's outline counter-clockwise in the plane (the kernel's signed area): the tab lies to
+    // the left of each side there, the plate to the right
+    let Some(ccw) = affine::loop_signed_area(&slot.tab.outer)?.sign() else {
+        return Err(SlotRefusal::Invalid("the tab's top has no area"));
+    };
+    // the plane turned against the top's outward normal mirrors left and right for the cap
+    let [plane_normal, _] = affine::frame_axes(y, x)?;
+    let flipped = affine::distance_along(o, plane_normal, slot.normal) < 0.0;
+    let tab_left = ccw != flipped;
+    // the gap beside each side: the widest of rays square to it, away from the tab, from its ends
+    // and its middle, just under the top (a slot wall that tapers is widest at an end)
+    let eps = 10.0 * zone;
+    let under = affine::parallelogram_point(o, slot.normal, o, -eps, 0.0);
+    let gap_beside = |a: Vec2, b: Vec2| -> Result<f64> {
+        let no_length = SlotRefusal::Invalid("the tab's top has a side of no length");
+        let wa = world(a);
+        let side = affine::parallelogram_point(world(b), wa, o, -1.0, 0.0);
+        let along = affine::directed_unit(side).ok_or(no_length.clone())?;
+        let len = affine::distance_along(o, along, side);
+        if !(len.is_finite() && len > zone) {
+            return Err(no_length);
+        }
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let (ux, uy) = if ccw { (dy, -dx) } else { (-dy, dx) };
+        let away = affine::directed_unit(affine::parallelogram_point(o, x, y, ux, uy)).ok_or(no_length)?;
+        // the ends taken a little in, off the corners where the walls meet
+        let inset = (1e-3_f64).min(0.25 * len) / len;
+        let mut widest: f64 = 0.0;
+        for t in [inset, 0.5, 1.0 - inset] {
+            // a point of the side, a little into the tab and just under the top
+            let on = affine::parallelogram_point(wa, side, away, t, -eps);
+            let from = affine::parallelogram_point(on, under, o, 1.0, 0.0);
+            let Some(hit) = plate.face_hits_by_ray(from, away)?.first().map(|h| h.distance) else {
+                return Err(SlotRefusal::Invalid("no plate beside a side of the tab"));
+            };
+            widest = widest.max(hit - eps);
+        }
+        Ok(widest.max(0.0))
+    };
+    let gaps = (0..n).map(|i| gap_beside(corners[i], corners[(i + 1) % n])).collect::<Result<Vec<f64>>>()?;
     let widest = gaps.iter().copied().fold(0.0, f64::max);
     let width = width.unwrap_or(widest + slot.depth);
     if !(width.is_finite() && width > 0.0) {
@@ -196,7 +233,7 @@ pub fn slot_cap(slot: &TabInSlot, plate: &Body, width: Option<f64>, flush: bool)
     };
     // from the middle of the first side round to it again, so every corner lies inside the path
     let mut path: Vec<SeamPiece> = (1..=n).map(|i| SeamPiece::Line { to: world(corners[i % n]) }).collect();
-    let start = world(m);
+    let start = world(middle(corners[0], corners[1 % n]));
     path.push(SeamPiece::Line { to: start });
     let mut across: Vec<[f64; 2]> = gaps.iter().map(|&g| across_of(g)).collect();
     across.push(across_of(gaps[0]));

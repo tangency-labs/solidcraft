@@ -465,13 +465,18 @@ fn slot_of(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usiz
 
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let groove = picked(s, "groove", parts)?;
+    let passes_not_shown = || if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
     // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it
     if let Some((slot, plate)) = slot_of(parts, &groove) {
-        let body = match slot_groove(&slot)? {
+        if s.add_fillet {
+            return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
+        }
+        let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
+        let body = match slot_groove(&slot, depth)? {
             Some(body) => body,
             None => slot_cap(&slot, parts[plate].1, None, true)?,
         };
-        return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
+        return Ok(BuiltWeld { bodies: vec![body], notices: passes_not_shown() });
     }
     let area = picked(s, "area", parts)?;
     let order = named(&[&groove]);
@@ -485,7 +490,6 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     }
     let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
     let options = FillOptions { face: contour(s), second_face: None, depth };
-    let passes_not_shown = || if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
     let groove_notes = |notes: Vec<WeldNote>| notes.into_iter().map(WeldNotice::Groove).chain(passes_not_shown()).collect();
     // a joint with no groove (square ends touching): its flat mark on each side it has
     let unmarked = |ng: Box<NoGroove>| -> Result<BuiltWeld> {

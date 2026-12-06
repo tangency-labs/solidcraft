@@ -202,19 +202,20 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
     out
 }
 
-/// Whether a weld in `out` already has `picks` (the same faces of the same parts) and those faces
-/// are the tops of a flush tab in a slot ([`tab_in_slot`]): `parts` the two parts, `faces` their
-/// faces, part 0's first, as `picks` holds them.
+/// Whether a weld in `out` already has `picks` (the same faces of the same parts) and is read, at
+/// its own picked points, as a flush tab in a slot ([`tab_in_slot`]): that weld builds all round
+/// the slot, so this seam is in it. A weld whose own read fails builds on its seam alone and
+/// covers no other. `parts` the two parts, `faces` their faces, part 0's first, as `picks` holds
+/// them.
 fn welded_round_slot(out: &JointWelds, group: &str, picks: &[WeldPick], parts: [&Body; 2], faces: [PartFace; 2]) -> bool {
-    let same = |p: &Vec<WeldPick>| p.len() == picks.len() && p.iter().zip(picks).all(|(a, b)| a.body == b.body && a.index == b.index);
-    if !out.welds.iter().any(|(_, w)| w.picks.get(group).is_some_and(same)) {
-        return false;
-    }
-    let [Some(a), Some(b)] = [0, 1].map(|k| picks.get(k).and_then(|p| p.face)) else {
-        return false;
-    };
-    let at = [a, b];
-    (0..2).any(|k| tab_in_slot(parts[k], faces[k].face, at[k], parts[1 - k], faces[1 - k].face).ok().flatten().is_some())
+    let same = |p: &&Vec<WeldPick>| p.len() == picks.len() && p.iter().zip(picks).all(|(a, b)| a.body == b.body && a.index == b.index);
+    out.welds.iter().filter_map(|(_, w)| w.picks.get(group).filter(same)).any(|earlier| {
+        let [Some(a), Some(b)] = [0, 1].map(|k| earlier.get(k).and_then(|p| p.face)) else {
+            return false;
+        };
+        let at = [a, b];
+        (0..2).any(|k| tab_in_slot(parts[k], faces[k].face, at[k], parts[1 - k], faces[1 - k].face).ok().flatten().is_some())
+    })
 }
 
 /// The joint a weld from [`welds_on_joints`] runs along, found again between its two parts as
