@@ -3003,28 +3003,56 @@ pub fn face_intersect_breps_cached(
         // A crossing curve that bounds a cap within the tolerance is a touch at the
         // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
         // the cap's centre, once for all the pieces of one cap.
+        //
+        // Supported analytic and plane/B-spline pairs are decided by the proved interval
+        // enclosure (`cap_enclosure::enclose_cap`); pair kinds without an enclosure yet
+        // (such as B-spline/B-spline) fall through explicitly to the legacy sampled check.
         let mut caps: Vec<Point3> = Vec::new();
         let mut ii = 0;
         while ii < curves_3d.len() {
             let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
             let cap = match curves_3d.get(ii) {
-                Some(curve) if !touching => cap_centre_within_tolerance(
-                    k,
-                    curve,
-                    [
-                        (
-                            &surface,
-                            &domain,
-                            uv_curves1.get(ii).and_then(Option::as_ref),
-                        ),
-                        (
-                            other_surface,
-                            &other_domain,
-                            uv_curves2.get(ii).and_then(Option::as_ref),
-                        ),
-                    ],
-                    approx_tol_3d,
-                )?,
+                Some(curve) if !touching => {
+                    let uv1 = uv_curves1.get(ii).and_then(Option::as_ref);
+                    let uv2 = uv_curves2.get(ii).and_then(Option::as_ref);
+                    let mut cap_breps = match other_brep.as_deref_mut() {
+                        Some(ob) => super::cap_enclosure::CapBreps::Two(this_brep, ob),
+                        None => super::cap_enclosure::CapBreps::One(this_brep),
+                    };
+                    match super::cap_enclosure::enclose_cap(
+                        k,
+                        &mut cap_breps,
+                        [f, other],
+                        [&surface, other_surface],
+                        [uv1, uv2],
+                        curve,
+                        approx_tol_3d,
+                    )? {
+                        super::cap_enclosure::CapVerdict::Collapse(centre) => {
+                            k.work_counters.add_cap_enclosure_collapsed();
+                            Some(centre)
+                        }
+                        super::cap_enclosure::CapVerdict::KeepCrossing => {
+                            k.work_counters.add_cap_enclosure_proved_crossing();
+                            None
+                        }
+                        super::cap_enclosure::CapVerdict::Undecided => {
+                            k.work_counters.add_cap_enclosure_undecided();
+                            None
+                        }
+                        super::cap_enclosure::CapVerdict::Unsupported => {
+                            cap_centre_within_tolerance(
+                                k,
+                                curve,
+                                [
+                                    (&surface, &domain, uv1),
+                                    (other_surface, &other_domain, uv2),
+                                ],
+                                approx_tol_3d,
+                            )?
+                        }
+                    }
+                }
                 _ => None,
             };
             let Some(centre) = cap else {

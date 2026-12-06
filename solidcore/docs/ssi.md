@@ -501,13 +501,16 @@ coincidence check first and returns the faces' own edge curves trimmed to each o
 
 `face_intersect` (`topology/face/p3.rs`) calls `global_surface_intersect_with_context` over the two
 faces' UV domains with the curve angle tolerance, then for each curve:
-- a crossing curve that bounds a cap within the tolerance is a touch at the B-rep's tolerance: at each
-  of eight points the surfaces' crossing angle θ over twice the curve's curvature κ (the cap's height
-  to second order: r² / 2R for a sphere cut in a circle of radius r) is at most the tolerance, its
-  centre of curvature lies within the tolerance of both surfaces (which a tangent curve's does not),
-  and the curve becomes a touch point at that centre, once per cap (`cap_centre_within_tolerance`,
-  WR-79, #2412). An edge there would join faces within tolerance of each other across a band
-  tol / θ wide, wider than the cap, which the merge pairs as coincident;
+- a crossing curve that bounds a cap within the tolerance is a touch at the B-rep's tolerance
+  (WR-79, #2412). For plane/sphere (and `BallPatch`), sphere/sphere, and plane/B-spline (and
+  `ProceduralBlend`) pairs, `cap_enclosure::enclose_cap` (`topology/face/cap_enclosure.rs`) decides
+  collapse or crossing with outward-rounded interval arithmetic, division-free Bernstein residual
+  enclosure, certified 2D rational ray-casting, and certified global Bézier trim-boundary clearance
+  (keeping the curve if undecided). All other pair kinds (such as B-spline/B-spline) still use the
+  eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI switchover
+  (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there would join
+  faces within tolerance of each other across a band tol / θ wide, wider than the cap, which the
+  merge pairs as coincident;
 - a degenerate curve (a touch point) is classified at its point on both faces and kept as a point when
   it is on or inside both;
 - every other curve is classified on each face (`curve_on_classify_mut`), with its UV curve when SSI
@@ -644,7 +647,7 @@ and why the approximation tolerance is half of it.
 | touch point inside both faces (#17 gap 1) | no boundary start, normals within 5° at every seed | missed (#394); found by the tangential contact search (WR-74) | a proved extremum of g at zero | always on |
 | branch point (#17 gap 3) | the marcher steps straight through; one curve where two end | wrong topology (#393); fixed by the singular-point split | a proved saddle; branches joined through it, vertex reported | #393 |
 | small loop, nearly tangent (#17 gap 2) | every seed below the 5°/2° thresholds | missed (#396); found by the start points on probation (WR-79) | loop-free pairs cannot hide it; closed form for plane/sphere and degree-2 | always on |
-| small circle taken as a point | gap to tangency within tolerance though the circle is not | fixed (WR-79): the sphere's closed forms collapse a circle only when its radius is within the tolerance; `FaceIntersect` takes a circle whose cap lies within the tolerance as a touch (§4.6) | the radius from √((R − \|d\|)(R + \|d\|)) | |
+| small circle taken as a point | gap to tangency within tolerance though the circle is not | fixed (WR-79, #2412): the sphere's closed forms collapse a circle only when its radius is within the tolerance; `FaceIntersect` takes a circle whose cap is proved within tolerance as a touch for plane/sphere, sphere/sphere and plane/B-spline pairs (`cap_enclosure`), and falls back to the sampled check for other pairs (§4.6) | the radius from √((R − \|d\|)(R + \|d\|)) | |
 | coincident faces | normals parallel everywhere | closed forms for planes, coaxial revolutions, parallel cylinders; else the boolean's coincidence check before SSI | region boundary from the field's zero coefficients | |
 | near-coincident strip | two planes within tolerance across a strip; the crossing is fixed only to tol / sin θ | the crossing is no event, decided before the faces are intersected (by default) | patches 1e-8 apart, separating only at second order: refused (`y23_fig1d_two_quads`) | |
 | grazing | boxes just touch; a boundary meets the other surface tangentially | `grazing_box_process`, `do_boundary_plane_test` | the pair is apart or refused | |

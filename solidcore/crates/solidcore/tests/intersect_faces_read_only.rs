@@ -364,3 +364,443 @@ fn bodies_an_earlier_intersection_left_its_caches_on_are_read_and_left_so() {
     is_foot(&k, &got);
     in_place_agrees(&k, &got, &mut r, side, &mut p, top);
 }
+
+/// Sphere of radius 10 cut by a plane just above and just below `approx_tol_3d` (`5e-6`).
+/// The raw surface intersector sees a crossing circle of radius `sqrt(2 R h - h^2)` on both
+/// sides; at the boolean seam (`face_intersect_breps`), the cap above tolerance stays a
+/// crossing curve while the sub-tolerance cap collapses to a touch point (#2412).
+#[test]
+fn shallow_sphere_plane_crossing_straddling_touch_tolerance() {
+    use solidcore::surface::surface::p2::TsectCurveType;
+    use solidcore::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
+
+    let mut k = k();
+    let tol = k.tolerances.approx_tol_3d;
+    let r_sphere = 10.0;
+
+    for (label, h, expect_crossing) in [
+        ("above_tol", 2.0 * tol, true),
+        ("below_tol", 0.5 * tol, false),
+    ] {
+        let z_plane = r_sphere - h;
+        let expected_r = (2.0 * r_sphere * h - h * h).sqrt();
+        let mut sphere = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), r_sphere).unwrap();
+        let mut plate = block(&mut k, [-20.0, -20.0, z_plane - 5.0], [40.0, 40.0, 5.0]);
+        let sf = *sphere.face_list().first().unwrap();
+        let pf = face_at(&k, &plate, [0.0, -20.0, z_plane], [-20.0, 0.0, z_plane]);
+
+        let s_surf = sphere.face(sf).unwrap().surface.as_ref().unwrap();
+        let p_surf = plate.face(pf).unwrap().surface.as_ref().unwrap();
+        let s_dom = s_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let p_dom = p_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let raw = s_surf
+            .global_surface_intersect(&k, &s_dom, p_surf, &p_dom, [true, true], Some(tol), None)
+            .unwrap();
+        assert!(
+            !raw.curves_3d.is_empty()
+                && raw
+                    .curve_types
+                    .iter()
+                    .all(|&t| matches!(t, TsectCurveType::Crossing | TsectCurveType::NearTangent)),
+            "{label}: raw SSI expected Crossing/NearTangent, got {:?}",
+            raw.curve_types
+        );
+
+        let opts = FaceIntersectOptions {
+            want_points: true,
+            want_this_classes: true,
+            want_other_classes: true,
+            ..FaceIntersectOptions::default()
+        };
+        let seam = face_intersect_breps(
+            &k,
+            FaceBreps::Two(&mut sphere, &mut plate),
+            sf,
+            pf,
+            tol,
+            k.tolerances.ang_tol_deg,
+            &opts,
+        )
+        .unwrap();
+
+        if expect_crossing {
+            assert!(
+                !seam.curves_3d.is_empty(),
+                "{label}: seam collapsed genuine crossing above tol to touch: points={:?}",
+                seam.points_3d
+            );
+            for c in &seam.curves_3d {
+                let ivl = c.natural_interval();
+                for i in 0..=16 {
+                    let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 16.0;
+                    let q = c.evaluate_point(&k, t).unwrap();
+                    let rad = det::hypot(q.x, q.y);
+                    assert!(
+                        (rad - expected_r).abs() < 1e-6 && (q.z - z_plane).abs() < 1e-6,
+                        "{label}: seam point {q:?} off circle r={expected_r} z={z_plane}"
+                    );
+                }
+            }
+        } else {
+            assert!(
+                seam.curves_3d.is_empty(),
+                "{label}: sub-tolerance cap kept as {} crossing curves instead of touch",
+                seam.curves_3d.len()
+            );
+            let pts = seam.points_3d.as_deref().unwrap_or(&[]);
+            assert!(
+                pts.iter()
+                    .any(|q| q.distance(Point3::new(0.0, 0.0, z_plane)) <= tol),
+                "{label}: expected touch point at cap centre (0, 0, {z_plane}), got {pts:?}"
+            );
+        }
+    }
+}
+
+/// Two spheres of radii 10 and 6 meeting in both external and internal shallow caps just above
+/// and just below `approx_tol_3d` (#2412).
+#[test]
+fn shallow_sphere_sphere_crossing_straddling_touch_tolerance() {
+    use solidcore::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
+
+    let mut k = k();
+    let tol = k.tolerances.approx_tol_3d;
+    let r1 = 10.0;
+    let r2 = 6.0;
+
+    let cases = [
+        (
+            "ext_above_tol",
+            r1 + r2 - 2.0 * tol,
+            true,
+            Point3::new(0.0, 0.0, r1),
+        ),
+        (
+            "ext_below_tol",
+            r1 + r2 - 0.5 * tol,
+            false,
+            Point3::new(0.0, 0.0, r1 - 0.25 * tol),
+        ),
+        (
+            "int_above_tol",
+            r1 - r2 + 2.0 * tol,
+            true,
+            Point3::new(0.0, 0.0, r1),
+        ),
+        (
+            "int_below_tol",
+            r1 - r2 + 0.5 * tol,
+            false,
+            Point3::new(0.0, 0.0, r1 + 0.25 * tol),
+        ),
+    ];
+
+    for (label, dist, expect_crossing, expected_touch) in cases {
+        let mut s1 = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), r1).unwrap();
+        let mut s2 = create_sphere(&mut k, Point3::new(0.0, 0.0, dist), r2).unwrap();
+        let f1 = *s1.face_list().first().unwrap();
+        let f2 = *s2.face_list().first().unwrap();
+
+        let opts = FaceIntersectOptions {
+            want_points: true,
+            want_this_classes: true,
+            want_other_classes: true,
+            ..FaceIntersectOptions::default()
+        };
+        let seam = face_intersect_breps(
+            &k,
+            FaceBreps::Two(&mut s1, &mut s2),
+            f1,
+            f2,
+            tol,
+            k.tolerances.ang_tol_deg,
+            &opts,
+        )
+        .unwrap();
+
+        if expect_crossing {
+            assert!(
+                !seam.curves_3d.is_empty(),
+                "{label}: genuine sphere-sphere crossing above tol was collapsed to touch: points={:?}",
+                seam.points_3d
+            );
+        } else {
+            assert!(
+                seam.curves_3d.is_empty(),
+                "{label}: sub-tolerance sphere-sphere cap kept as {} crossing curves",
+                seam.curves_3d.len()
+            );
+            let pts = seam.points_3d.as_deref().unwrap_or(&[]);
+            assert!(
+                pts.iter().any(|q| q.distance(expected_touch) <= tol),
+                "{label}: expected touch point near {expected_touch:?}, got {pts:?}"
+            );
+        }
+    }
+}
+
+/// A sub-tolerance sphere cap (`h = 0.5 * tol`, radius `~7.07e-3`) intersecting a planar face
+/// with a central through-hole (`2e-3` half-width) strictly inside the cap circle: the cap
+/// interior is missing from the trimmed planar face, so collapsing the crossing circle to a
+/// touch at `(0, 0, z_plane)` would drop the entire intersection inside the hole (#2412).
+#[test]
+fn shallow_sphere_cap_cut_by_plane_hole_is_not_collapsed_to_a_touch() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
+
+    let mut k = k();
+    let tol = k.tolerances.approx_tol_3d;
+    let r_sphere = 10.0;
+    let h = 0.5 * tol;
+    let z_plane = r_sphere - h;
+    let expected_r = (2.0 * r_sphere * h - h * h).sqrt();
+    assert!(
+        expected_r > 0.006,
+        "cap radius {expected_r} must surround the hole"
+    );
+
+    let raw_plate = block(&mut k, [-20.0, -20.0, z_plane - 5.0], [40.0, 40.0, 5.0]);
+    let hole = block(&mut k, [-0.002, -0.002, z_plane - 6.0], [0.004, 0.004, 7.0]);
+    let mut plate = boolean_difference(&mut k, raw_plate, hole).unwrap();
+    let mut sphere = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), r_sphere).unwrap();
+
+    let sf = *sphere.face_list().first().unwrap();
+    let pf = face_at(&k, &plate, [0.0, -20.0, z_plane], [-20.0, 0.0, z_plane]);
+
+    let opts = FaceIntersectOptions {
+        want_points: true,
+        want_this_classes: true,
+        want_other_classes: true,
+        ..FaceIntersectOptions::default()
+    };
+    let seam = face_intersect_breps(
+        &k,
+        FaceBreps::Two(&mut sphere, &mut plate),
+        sf,
+        pf,
+        tol,
+        k.tolerances.ang_tol_deg,
+        &opts,
+    )
+    .unwrap();
+
+    assert!(
+        !seam.curves_3d.is_empty(),
+        "crossing circle around a trim hole inside a shallow cap was collapsed and lost: points={:?}",
+        seam.points_3d
+    );
+}
+
+/// Exact monomial-to-Bernstein control points for a radial polynomial
+/// `f(x, y) = c1 (r^2 - 1) + c2 r^2 (r^2 - 1)^3` over `[-half, half]^2` (`r^2 = x^2 + y^2`),
+/// bidegree `(8, 8)` when `c2 != 0` or `(2, 2)` when `c2 == 0`.
+fn radial_cap_bspline_surface(c1: f64, c2: f64) -> solidcore::surface::surface::Surface {
+    use solidcore::nurbs::b_spline_curve::p1::KnotType;
+    use solidcore::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::surface::surface::Surface;
+
+    let deg: usize = if c2 == 0.0 { 2 } else { 8 };
+    let half = if c2 == 0.0 { 5.0_f64 } else { 1.5_f64 };
+
+    let mut p = vec![vec![0.0_f64; deg + 1]; deg + 1];
+    *p.get_mut(0).unwrap().get_mut(0).unwrap() -= c1;
+    *p.get_mut(2).unwrap().get_mut(0).unwrap() += c1;
+    *p.get_mut(0).unwrap().get_mut(2).unwrap() += c1;
+
+    let binom = |n: usize, k: usize| -> f64 {
+        let mut r = 1.0_f64;
+        for m in 0..k {
+            r = r * ((n - m) as f64) / ((m + 1) as f64);
+        }
+        r
+    };
+    if c2 != 0.0 {
+        let r_terms: [(usize, f64); 4] = [(4, 1.0), (3, -3.0), (2, 3.0), (1, -1.0)];
+        for (pow, coeff) in r_terms {
+            for a in 0..=pow {
+                let b = pow - a;
+                *p.get_mut(2 * a).unwrap().get_mut(2 * b).unwrap() += c2 * coeff * binom(pow, a);
+            }
+        }
+    }
+
+    let mut q = vec![vec![0.0_f64; deg + 1]; deg + 1];
+    for (i, p_row) in p.iter().enumerate() {
+        for (j, &cij) in p_row.iter().enumerate() {
+            if cij == 0.0 {
+                continue;
+            }
+            let scale = det::powi(half, (i + j) as i32);
+            for (a, q_row) in q.iter_mut().enumerate().take(i + 1) {
+                let sign_a = if (i - a) % 2 == 0 { 1.0 } else { -1.0 };
+                let ca = binom(i, a) * sign_a * det::powi(2.0_f64, a as i32);
+                for (b, slot) in q_row.iter_mut().enumerate().take(j + 1) {
+                    let sign_b = if (j - b) % 2 == 0 { 1.0 } else { -1.0 };
+                    let cb = binom(j, b) * sign_b * det::powi(2.0_f64, b as i32);
+                    *slot += cij * scale * ca * cb;
+                }
+            }
+        }
+    }
+
+    let mut ctrl = Vec::with_capacity((deg + 1) * (deg + 1));
+    for i in 0..=deg {
+        let x = -half + 2.0 * half * (i as f64) / (deg as f64);
+        for j in 0..=deg {
+            let y = -half + 2.0 * half * (j as f64) / (deg as f64);
+            let mut z = 0.0_f64;
+            for (a, q_row) in q.iter().enumerate().take(i + 1) {
+                let fa = binom(i, a) / binom(deg, a);
+                for (b, &qab) in q_row.iter().enumerate().take(j + 1) {
+                    let fb = binom(j, b) / binom(deg, b);
+                    z += qab * fa * fb;
+                }
+            }
+            ctrl.push(Point3::new(x, y, z));
+        }
+    }
+
+    let knots = [0.0, 1.0];
+    let mults = [deg + 1, deg + 1];
+    let bsp = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+        u_degree: deg,
+        v_degree: deg,
+        control_points: &ctrl,
+        form: BSplineSurfaceForm::Unspecified,
+        u_multiplicities: &mults,
+        v_multiplicities: &mults,
+        u_knots: &knots,
+        v_knots: &knots,
+        knot_type: KnotType::Unspecified,
+        weights: None,
+        uv_domain: None,
+    })
+    .unwrap();
+    Surface::from(bsp)
+}
+
+/// Smooth bidegree-(8,8) patch cutting `z = 0` along `x^2 + y^2 = 1` with boundary slope
+/// `|n1 x n2| / (2 kappa) = 0.2 tol` everywhere and center height `0.2 tol`, yet dipping
+/// `> 10 tol` below the plane at `r = 0.5`. The sampled `cap_centre_within_tolerance`
+/// misclassifies this genuine crossing as a touch; the proved enclosure keeps it (#2412).
+#[test]
+fn volcano_cap_ten_times_tolerance_is_not_collapsed_to_a_touch() {
+    use solidcore::blend::fillet_executive::api::create_face_from_surface;
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
+
+    let mut k = k();
+    let tol = k.tolerances.approx_tol_3d;
+    let surf = radial_cap_bspline_surface(0.2 * tol, (256.0 / 27.0) * 10.0 * tol);
+
+    let at_center = surf.evaluate_point(&k, Point2::new(0.5, 0.5)).unwrap();
+    assert!(at_center.z.abs() < 0.25 * tol, "center z={}", at_center.z);
+    let at_ring = surf
+        .evaluate_point(&k, Point2::new(2.0 / 3.0, 0.5))
+        .unwrap();
+    assert!(at_ring.z < -10.0 * tol, "ring dip z={}", at_ring.z);
+
+    let mut sheet = solidcore::topology::brep::p3::new_brep(
+        &mut k,
+        solidcore::geom::tol::USE_DEFAULT,
+        solidcore::geom::tol::USE_DEFAULT,
+    )
+    .unwrap();
+    create_face_from_surface(&mut k, &mut sheet, &surf).unwrap();
+    let mut plate = block(&mut k, [-6.0, -6.0, -1.0], [12.0, 12.0, 1.0]);
+    let sf = *sheet.face_list().first().unwrap();
+    let pf = face_at(&k, &plate, [0.0, -6.0, 0.0], [-6.0, 0.0, 0.0]);
+
+    let opts = FaceIntersectOptions {
+        want_points: true,
+        want_this_classes: true,
+        want_other_classes: true,
+        ..FaceIntersectOptions::default()
+    };
+    let seam = face_intersect_breps(
+        &k,
+        FaceBreps::Two(&mut sheet, &mut plate),
+        sf,
+        pf,
+        tol,
+        k.tolerances.ang_tol_deg,
+        &opts,
+    )
+    .unwrap();
+
+    assert!(
+        !seam.curves_3d.is_empty(),
+        "genuine 10x-tolerance crossing cap was falsely collapsed to touch: points={:?}",
+        seam.points_3d
+    );
+}
+
+/// End-to-end local-minimum trap on a rational ellipse hole (Doot Round 5):
+/// Plane `z = 0` with a closed rational ellipse through-hole `(3 cos t, 1.1 + sin t)` cut by
+/// a sphere of radius `1000` centered at `(0, 0, -sqrt(999999))` (cap radius `1.0`, height
+/// `~0.0005`, `tol = 0.001`). The cap center `(0, 0, 0)` lies strictly on the planar face
+/// (`PointClassType::Face`) and the ellipse's far point `(0, 2.1, 0)` is a strict local
+/// minimum of distance (`4.41 + 6.9 t^2 + O(t^4)`), while the near point `(0, 0.1, 0)` cuts
+/// through the cap. The certified global Bézier edge-clearance proof must keep the surviving
+/// crossing arc rather than collapsing it to a touch at `(0, 0, 0)` (#2412).
+#[test]
+fn shallow_sphere_cap_cut_by_rational_ellipse_hole_is_not_collapsed_to_a_touch() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::curve::ellipse::Ellipse;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
+
+    let mut k = k();
+    let cap_tol = 0.001;
+
+    let ellipse_frame = Axis2Placement::new(
+        Vec3::new(0.0, 1.1, -2.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let ellipse =
+        Curve::from(Ellipse::create_canonical(&k, &ellipse_frame, 3.0, 1.0, None, None).unwrap());
+    let hole = create_linear_sweep(
+        &mut k,
+        &[Some(&ellipse)],
+        Vec3::new(0.0, 0.0, 1.0),
+        4.0,
+        true,
+    )
+    .unwrap();
+    let raw_plate = block(&mut k, [-6.0, -6.0, -1.0], [12.0, 12.0, 1.0]);
+    let mut plate = boolean_difference(&mut k, raw_plate, hole).unwrap();
+    let mut sphere = create_sphere(
+        &mut k,
+        Point3::new(0.0, 0.0, -(999_999.0_f64.sqrt())),
+        1000.0,
+    )
+    .unwrap();
+
+    let sf = *sphere.face_list().first().unwrap();
+    let pf = face_at(&k, &plate, [0.0, -6.0, 0.0], [-6.0, 0.0, 0.0]);
+
+    let opts = FaceIntersectOptions {
+        want_points: true,
+        want_this_classes: true,
+        want_other_classes: true,
+        ..FaceIntersectOptions::default()
+    };
+    let seam = face_intersect_breps(
+        &k,
+        FaceBreps::Two(&mut sphere, &mut plate),
+        sf,
+        pf,
+        cap_tol,
+        k.tolerances.ang_tol_deg,
+        &opts,
+    )
+    .unwrap();
+
+    assert!(
+        !seam.curves_3d.is_empty(),
+        "surviving crossing arc around a cutting rational ellipse hole was collapsed to touch: points={:?}",
+        seam.points_3d
+    );
+}
