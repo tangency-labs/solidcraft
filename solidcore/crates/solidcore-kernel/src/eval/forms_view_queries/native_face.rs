@@ -180,15 +180,28 @@ impl PreparedFace {
         screen::validate(region, remaining)?;
         self.qualify_join_bands(proj, region, remaining)?;
         let mut front = 0;
+        // A window containing every complete projected surface hull contains all
+        // retained material. Use the same outward bounds as near-plane validation.
+        // A crossing still needs a material witness, and a lasso may be concave.
+        let mut window_contains_all = !region.crossing() && region.vertices().len() == 0;
         for tile in &self.tiles {
             spend(remaining, tile.controls.len())?;
-            front += usize::from(project_tile(proj, tile)?.is_some());
+            if let Some(bounds) = project_tile(proj, tile)? {
+                front += 1;
+                if window_contains_all {
+                    spend(remaining, 1)?;
+                    window_contains_all = region_contains_box(region, bounds);
+                }
+            }
         }
         if front == 0 {
             return Ok(false);
         }
         if front != self.tiles.len() {
             return Err("the Form face crosses the camera near plane; rotate or zoom out".into());
+        }
+        if window_contains_all {
+            return Ok(true);
         }
         let crossing = region.crossing() && region.vertices().len() == 0;
         let mut uncertain = None;

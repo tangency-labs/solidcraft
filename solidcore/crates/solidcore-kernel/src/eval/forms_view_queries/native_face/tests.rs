@@ -1292,6 +1292,21 @@ fn skew_native_join_bounds_enclose_the_dual_ellipse_and_near_singular_axes_refus
     assert_eq!(joins.len(), count);
 }
 #[test]
+fn containing_window_reuses_the_certified_surface_hulls() {
+    let mut face = square_with_hole();
+    // Two adjacent bilinear roots: four controls and one rectangle test each.
+    face.tiles = Vec::from(split_tile(&face.tiles[0], 0, &mut 1_000).unwrap());
+    let window = region(false, [-1., -1.], [21., 21.]);
+    let mut remaining = 10;
+    assert_eq!(face.takes(&projection(), &window, &mut remaining), Ok(true));
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        face.takes(&projection(), &window, &mut 9),
+        Err(QueryError::Budget)
+    );
+}
+
+#[test]
 fn hostile_input_and_near_plane_cases_refuse_without_substituting_samples() {
     let face = square_with_hole();
     assert!(face
