@@ -3613,6 +3613,7 @@ fn touching_faces_first(
         dropped,
         holes: Vec::new(),
         made,
+        setbacks_kept: rounded.setbacks_kept,
     }))
 }
 
