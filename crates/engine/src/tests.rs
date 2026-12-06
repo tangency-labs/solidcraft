@@ -8541,6 +8541,28 @@ fn a_run_of_deferred_edits_evaluates_the_design_once() {
     assert!((s.model.state().body("A").unwrap().mesh().bounds().max.z - 15.0).abs() < 1e-9);
 }
 
+/// A hole's `direction: null` in a run of deferred edits (#26506) looks for the face at its
+/// position in the design with the edits before it, as one by one: a plate raised past the
+/// hole's position leaves no face there, not the face the design had before the run.
+#[test]
+fn a_null_hole_direction_in_a_deferred_run_reads_the_design_after_the_edits_before_it() {
+    for deferred in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let plate = s.doc.features[0].id;
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+        );
+        s.set_defer_edit_refreshes(deferred);
+        run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"height": "20"}}));
+        let r = s.execute("timeline.edit", &json!({"feature": "Tilted", "set": {"direction": null}}));
+        s.set_defer_edit_refreshes(false);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("no face at the hole's position")), "deferred {deferred}: {r:?}");
+    }
+}
+
 #[test]
 fn adopting_a_computed_component_keeps_its_warm_world_geometry() {
     let mut s = Session::default();
