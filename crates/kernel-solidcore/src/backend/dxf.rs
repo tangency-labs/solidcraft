@@ -173,8 +173,7 @@ mod tests {
 
     use super::*;
 
-    const ENCODING: ScalarEncoding =
-        ScalarEncoding { length: Some, dimensionless: Some, min_ellipse_ratio: 1e-12, turn_snap_radians: 1e-12 };
+    const ENCODING: ScalarEncoding = ScalarEncoding { length: Some, dimensionless: Some, min_ellipse_ratio: 1e-12, turn_snap_radians: 1e-12 };
     const OPS_ENCODING: ops::export::ScalarEncoding =
         ops::export::ScalarEncoding { length: Some, dimensionless: Some, min_ellipse_ratio: 1e-12, turn_snap_radians: 1e-12 };
 

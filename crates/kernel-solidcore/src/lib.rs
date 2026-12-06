@@ -518,7 +518,6 @@ pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
 pub use route::Which;
-pub use route::affine;
 pub use route::boolean;
 pub use route::box_solid;
 pub use route::chamfer;

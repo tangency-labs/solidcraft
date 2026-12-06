@@ -7,7 +7,7 @@
 //!
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
-//! ([`developables`], [`dxf`], [`hatch`], [`nets`], [`planar`], [`probe`], [`runtime`],
+//! ([`affine`], [`developables`], [`dxf`], [`hatch`], [`nets`], [`planar`], [`probe`], [`runtime`],
 //! [`sections`], [`tessellate`], [`threads`]), each calling a kernel's adapter through the kernel
 //! interface. Every other item is still the adapter's, re-exported under the path it always had
 //! (§12, step 10: the split moved the code and changed no caller); an item defined here shadows
@@ -17,6 +17,7 @@
 
 pub use solidcraft_kernel_solidcore::*;
 
+pub mod affine;
 pub mod developables;
 pub mod dxf;
 pub mod hatch;

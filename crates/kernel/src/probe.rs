@@ -8,8 +8,8 @@ use solidcraft_kernel_api::{OpKind, Probes};
 
 pub use solidcraft_kernel_api::probe::{BodyProbe, PointMaterial, ProbeHit, SplineNet};
 
-use crate::{Which, which};
 use crate::Result;
+use crate::{Which, which};
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// A surface made ready for evaluation ([`surface_eval`]), in the form of the kernel answering

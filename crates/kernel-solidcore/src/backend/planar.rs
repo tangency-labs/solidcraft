@@ -134,7 +134,10 @@ mod tests {
         assert_eq!(Solidcore.left_side_along_line(a, [2.0, 0.0], a, b, 1e-9), sketch_arc::left_side_along_line(a, [2.0, 0.0], a, b, 1e-9));
         assert_eq!(Solidcore.left_side_along_line(a, [2.0, 0.0], a, b, 1e-9), Some(true));
         let quarter = std::f64::consts::FRAC_PI_2;
-        assert_eq!(Solidcore.left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9), sketch_arc::left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9));
+        assert_eq!(
+            Solidcore.left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9),
+            sketch_arc::left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9)
+        );
         assert_eq!(Solidcore.left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9), Some(true));
         let square = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]];
         let region = std::slice::from_ref(&square);

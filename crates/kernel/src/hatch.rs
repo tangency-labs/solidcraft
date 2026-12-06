@@ -1,10 +1,10 @@
 //! The router's hatching ([`solidcraft_kernel_api::hatch::Hatching`]), as
 //! `solidcraft_kernel::hatch`: line families clipped to a region into marks, and a pen dot.
 
-use solidcraft_kernel_api::record::profile::line_family::{Invalid, LineFamily};
-use solidcraft_kernel_api::record::{Region2, Vec2};
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::hatch::Hatching;
+use solidcraft_kernel_api::record::profile::line_family::{Invalid, LineFamily};
+use solidcraft_kernel_api::record::{Region2, Vec2};
 
 pub use solidcraft_kernel_api::record::profile::line_family::Mark;
 
