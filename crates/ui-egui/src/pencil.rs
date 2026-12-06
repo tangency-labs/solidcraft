@@ -572,7 +572,7 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
         && let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut()
         && let Some(pos) = stroke.held_release.take()
     {
-        events.push((Source::Pen, stroke.id, Phase::Up, Some(0), 0, true, pos));
+        events.insert(0, (Source::Pen, stroke.id, Phase::Up, Some(0), 0, true, pos));
     }
     let mut started = None;
     for (source, id, phase, button, buttons, on_canvas, pos) in events {

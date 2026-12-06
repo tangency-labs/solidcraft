@@ -14813,7 +14813,7 @@ mod tests {
     fn a_pen_sketch_stroke_keeps_its_lift_before_hover() {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
         for queued in [false, true] {
-            for typing in [false, true] {
+            for (typing, replay_hover) in [(false, false), (true, false), (true, true)] {
                 let mut h = pencil_box();
                 let from = screen(&mut h, [3.0, 4.0, 10.0]);
                 let to = screen(&mut h, [7.0, 4.0, 10.0]);
@@ -14847,13 +14847,19 @@ mod tests {
                 raw.extend([egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerMoved(to)]);
                 h.frame_with_input(raw, PointerFrame { events, ..Default::default() });
                 if typing {
-                    h.frame_with_input(Vec::new(), PointerFrame::default());
+                    if replay_hover {
+                        let mut hover = PointerEvent::new(Source::Pen, 42, Phase::Move, to, 0.0);
+                        hover.buttons = 0;
+                        h.frame_with_input(vec![egui::Event::PointerMoved(to)], PointerFrame { events: vec![hover], ..Default::default() });
+                    } else {
+                        h.frame_with_input(Vec::new(), PointerFrame::default());
+                    }
                 }
                 let sid = h.app.session.active_sketch.expect("the released pen stroke opens its sketch");
                 assert_eq!(
                     h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
                     1,
-                    "a valid pen lift survives later hover events: queued {queued}, typing {typing}"
+                    "a valid pen lift survives later hover events: queued {queued}, typing {typing}, replay hover {replay_hover}"
                 );
                 assert!(h.app.viewport.pen_sketch_stroke.is_none(), "the viewport consumes the completed stroke");
             }
