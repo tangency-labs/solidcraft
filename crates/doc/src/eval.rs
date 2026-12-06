@@ -3638,6 +3638,27 @@ fn chain_fingerprint(
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
     let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st) };
     let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions);
+    // When a referenced sketch is absent from the state before this feature (e.g. reordered later
+    // in the timeline), the diagnostic names that sketch; hash its current document name so
+    // renaming it refreshes the cached error without changing valid features' fingerprints (#9076).
+    if !rolled_back
+        && !f.suppressed
+        && let Some(st) = st
+    {
+        let missing: Vec<(u64, &str)> = f
+            .kind
+            .input_sketches()
+            .into_iter()
+            .filter(|&sk| st.sketch(sk).is_none())
+            .filter_map(|sk| doc.feature(sk).map(|g| (sk, g.name.as_str())))
+            .collect();
+        if !missing.is_empty() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            fp.hash(&mut h);
+            missing.hash(&mut h);
+            fp = h.finish();
+        }
+    }
     // A pose-only copy's geometry can change without changing its own chain entry. Preserve that
     // dependency at an object-relative extrude: a later replay still reads this input even if
     // the reference body and the extrude's result are both gone by the time it runs.
@@ -4579,6 +4600,19 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     starts.hash(h);
 }
 
+fn missing_sketches_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for id in f.kind.input_sketches() {
+        if st.sketch(id).is_none() {
+            any = true;
+            id.hash(&mut h);
+            doc.feature(id).map(|g| g.name.as_str()).hash(&mut h);
+        }
+    }
+    if any { h.finish() } else { 0 }
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -4599,7 +4633,8 @@ impl EvalKey {
             ^ construct_digest(doc, vals, f, Some(st), constructions)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
-            ^ depth_digest(st);
+            ^ depth_digest(st)
+            ^ missing_sketches_digest(doc, f, st);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st);
         let read = f.reads(doc, st).or_else(|| hole_reads(vals, f, st));
@@ -9601,17 +9636,18 @@ impl Model {
     /// Follow a rename of feature `id` to `doc`'s name for it without evaluating anything: a
     /// feature's name labels it (its result, its sketch, its construction geometry) but builds
     /// nothing. False, leaving the model as it was, when the model isn't the design's, the
-    /// feature failed, or a later failed feature's error quotes its old name: evaluate then.
+    /// feature failed, or any failed feature's error quotes its old name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
             return false;
         }
         let Some(name) = doc.feature(id).map(|f| f.name.clone()) else { return false };
         let Some(at) = self.results.iter().position(|r| r.id == id) else { return false };
-        // An error may quote the old name: the feature's own, or a later one's that refers to it
-        // by id (a pattern of it: "{name} cannot be patterned or mirrored yet").
+        // An error may quote the old name: the feature's own, a later one's that refers to it by
+        // id (a pattern of it: "{name} cannot be patterned or mirrored yet"), or an earlier one's
+        // reordered ahead of the sketch it needs.
         let old = self.results.get(at).map(|r| r.name.clone()).unwrap_or_default();
-        if self.results.iter().skip(at).any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
+        if self.results.iter().any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
             return false;
         }
         if let Some(r) = self.results.get_mut(at) {
@@ -14367,6 +14403,17 @@ pub(crate) fn hole_point_role(id: &str) -> String {
     }
 }
 
+/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076).
+pub(crate) fn require_sketch<'a>(doc: &Document, st: &'a ModelState, id: u64, what: &str) -> Result<&'a SolvedSketch> {
+    st.sketch(id).ok_or_else(|| {
+        let target = match doc.feature(id) {
+            Some(f) => format!("`{}`", f.name),
+            None => id.to_string(),
+        };
+        DocError::Unknown(format!("{what} {target} (it must come earlier in the timeline)"))
+    })
+}
+
 /// Where a hole feature drills (each on the surface) and in which direction: at its sketch
 /// points perpendicular to the sketch (into the material), else at its position. A point gone
 /// from the sketch drops only its own hole ([`hole_points_gone`]); with none left it fails.
@@ -14384,8 +14431,7 @@ pub(crate) fn hole_spots<'a>(
     }
     let (mut spots, dir) = match points {
         Some(sp) if !sp.single => {
-            let ss =
-                st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
+            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_001);
             if v.is_empty() && !sp.ids.is_empty() {
                 return Err(DocError::Unknown(format!("sketch point(s) {} (none of the hole's points is left in its sketch)", backticked(&sp.ids))));
@@ -14396,7 +14442,7 @@ pub(crate) fn hole_spots<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points)?;
             if *from_position {
                 // The start is the position, in the air by intent; only one inside the material
                 // (a sealed void nobody can see) is said, as for a free start in a component.
@@ -14511,6 +14557,7 @@ pub(crate) fn hole_axis_shift(given: Vec3, at: Vec3, dir: Vec3) -> f64 {
 /// (the hole's spots moved onto its surface, along `dir`); none for a hole measured from its entry
 /// face, whose depths are used as given.
 pub(crate) fn hole_measure_shifts(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
@@ -14520,7 +14567,7 @@ pub(crate) fn hole_measure_shifts(
     if !matches!(&f.kind, FeatureKind::Hole { measure_from: crate::HoleMeasure::Position, .. }) {
         return Ok(Vec::new());
     }
-    let (given, _) = hole_spots_raw(vals, st, f, None)?;
+    let (given, _) = hole_spots_raw(doc, vals, st, f, None)?;
     Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
 }
 
@@ -14554,6 +14601,7 @@ pub(crate) fn hole_kind_shifted(vals: &BTreeMap<String, Value>, hole: &HoleKind,
 /// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
 /// reference edges are found in `placed_in`, the model the hole was placed in, when given.
 fn hole_spots_raw<'a>(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &'a Feature,
@@ -14564,7 +14612,7 @@ fn hole_spots_raw<'a>(
     };
     match points {
         Some(sp) if !sp.single => {
-            let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", sp.sketch)))?;
+            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_000);
             let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
             let dir = if sp.flip { -dir } else { dir };
@@ -14572,7 +14620,7 @@ fn hole_spots_raw<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points)?;
             if *from_position {
                 return Ok((vec![HoleSpot { at: p, point: None }], dir));
             }
@@ -14599,6 +14647,7 @@ fn hole_spots_raw<'a>(
 /// Where a hole placed by position is drilled: at its sketch point where the sketch has it now,
 /// for a Single hole snapped to one (#2110), else as [`hole_position`].
 fn single_hole_position(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     position: &crate::FacePick,
@@ -14606,7 +14655,7 @@ fn single_hole_position(
     points: &Option<crate::SketchPoints>,
 ) -> Result<Vec3> {
     let Some(sp) = points else { return hole_position(vals, position, at) };
-    let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
+    let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
     let id = sp.ids.first().ok_or_else(|| DocError::Invalid("a Single hole needs its sketch point".into()))?;
     let p = ss.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
     Ok(ss.plane.to_world(p.pos))
@@ -14798,7 +14847,7 @@ fn hole_feature_tools(
     let bodies = if *from_position { hole_targets(st, f) } else { Vec::new() };
     let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     // A hole measured from its position counts its depths from the entry face all the same (#21556).
-    let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
+    let shifts = hole_measure_shifts(doc, vals, st, f, &spots, dir)?;
     // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
     let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
     let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
@@ -16262,11 +16311,7 @@ fn feature_tools_with_constructor(
     match &f.kind {
         FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let regions = match thin {
                 Some(thin) => thin_regions(vals, &ss, thin)?,
                 None if SLIVERS.with(|s| s.wanted.get()) => {
@@ -17203,11 +17248,7 @@ fn feature_tools_with_constructor(
             Ok(tools)
         }
         FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, join_profile_arcs, to, .. } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
             let (o, d) = revolve_axis(
                 Some(doc),
@@ -17221,8 +17262,7 @@ fn feature_tools_with_constructor(
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);
                     }
-                    let solved =
-                        st.sketch(owner).ok_or_else(|| DocError::Unknown(format!("sketch {owner} (it must come earlier in the timeline)")))?;
+                    let solved = require_sketch(doc, st, owner, "sketch")?;
                     sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
                 },
             )?;
@@ -17380,13 +17420,13 @@ fn feature_tools_with_constructor(
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
             let (prof, pt) = if a.point.is_some() { (b, a) } else { (a, b) };
-            let ss = st.sketch(prof.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", prof.sketch)))?;
+            let ss = require_sketch(doc, st, prof.sketch.0, "sketch")?;
             let ss_framed = sketch_in_feature_frame(doc, ss, f.component)?;
             let ss = &ss_framed;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &prof.profiles)?);
             let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
             refuse_loft_holes(r)?;
-            let ps = st.sketch(pt.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", pt.sketch)))?;
+            let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
             let ps_framed = sketch_in_feature_frame(doc, ps, f.component)?;
             let ps = &ps_framed;
             let id = pt.point.as_deref().unwrap_or_default();
@@ -17485,8 +17525,7 @@ fn feature_tools_with_constructor(
                 Some(AxisRef::SketchLine { curve, sketch: owner }) => {
                     let owner =
                         owner.or(sketch.map(|id| id.0)).ok_or_else(|| DocError::Invalid("a sketch-line axis needs its owning sketch".into()))?;
-                    let solved =
-                        st.sketch(owner).ok_or_else(|| DocError::Unknown(format!("sketch {owner} (it must come earlier in the timeline)")))?;
+                    let solved = require_sketch(doc, st, owner, "sketch")?;
                     sketch_line_world(&constructor_profile_in_frame(doc, solved, f)?, curve)?
                 }
                 Some(AxisRef::World { axis }) => {
@@ -17535,7 +17574,7 @@ fn feature_tools_with_constructor(
                 return Err(DocError::Invalid("a coil's `profiles` need a `sketch`".into()));
             }
             if let Some(sk) = sketch {
-                let stored = st.sketch(sk.0).ok_or_else(|| DocError::Unknown(format!("sketch {sk} (it must come earlier in the timeline)")))?;
+                let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
                 let regions = select_profiles(&ss, profiles)?;
                 if regions.iter().any(|r| !r.holes.is_empty()) {
@@ -17619,9 +17658,7 @@ fn feature_tools_with_constructor(
             let mapped = sections
                 .iter()
                 .map(|sec| {
-                    let ss = st
-                        .sketch(sec.sketch.0)
-                        .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
+                    let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
                     sketch_in_feature_frame(doc, ss, f.component)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -17687,7 +17724,7 @@ fn feature_tools_with_constructor(
             Ok(vec![roles.tool(body)])
         }
         FeatureKind::Sweep { sketch, profiles, path_sketch, path, path_body, path_edges, orientation, twist, scale, rails, rail_fit, .. } => {
-            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?;
+            let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
@@ -17744,9 +17781,7 @@ fn feature_tools_with_constructor(
             let segs = match path_body {
                 Some(body) => edge_path_segments(st, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
                 None => {
-                    let ps = st
-                        .sketch(path_sketch.0)
-                        .ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+                    let ps = require_sketch(doc, st, path_sketch.0, "sketch")?;
                     let mapped = path_in_frame(doc, ps, f.component)?;
                     let ps = mapped.as_ref();
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
@@ -17865,8 +17900,7 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
             let mut mapped: Vec<(crate::SketchId, std::rc::Rc<SolvedSketch>)> = Vec::new();
             for sketch in rail.sketches() {
-                let rs =
-                    st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch} (it must come earlier in the timeline)")))?;
+                let rs = require_sketch(doc, st, sketch.0, "rail sketch")?;
                 mapped.push((sketch, std::rc::Rc::new(path_in_frame(doc, rs, consumer)?.into_owned())));
             }
             let mut curves: Vec<PathCurve> = Vec::with_capacity(rail.curves.len());
@@ -17889,9 +17923,7 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
     }
-    let cs = st
-        .sketch(line.sketch.0)
-        .ok_or_else(|| DocError::Unknown(format!("centerline sketch {} (it must come earlier in the timeline)", line.sketch)))?;
+    let cs = require_sketch(doc, st, line.sketch.0, "centerline sketch")?;
     let mapped = path_in_frame(doc, cs, consumer)?;
     // A centerline is one sketch's chain: its entries are curves of that sketch.
     let ids = line
@@ -18085,7 +18117,7 @@ fn path_curves(
     for entry in path {
         let (sid, _) = entry.split(path_sketch);
         if !mapped.iter().any(|(s, _)| *s == sid.0) {
-            let sk = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid} (it must come earlier in the timeline)")))?;
+            let sk = require_sketch(doc, st, sid.0, "sketch")?;
             let owner = doc.feature(sid.0).map(|f| f.component).unwrap_or(0);
             let sketch = std::rc::Rc::new(path_with_frame(sk, &frames.relative(doc, owner)?, &inverse)?.into_owned());
             mapped.push((sid.0, sketch));
@@ -19646,7 +19678,7 @@ pub fn pattern_marker_info(
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
-            let (spots, dir) = hole_spots_raw(&vals, st, src, None)?;
+            let (spots, dir) = hole_spots_raw(doc, &vals, st, src, None)?;
             let side = pattern_hole_side(st, src);
             for copy in &copies {
                 let d = pattern_hole_direction(st, src, &copy.transform, &spots, dir, side)?;
@@ -19732,7 +19764,7 @@ fn pattern_seed_center(
                 continue;
             }
             if matches!(src.kind, FeatureKind::Hole { .. }) {
-                let (spots, _) = hole_spots_raw(vals, st, src, None)?;
+                let (spots, _) = hole_spots_raw(doc, vals, st, src, None)?;
                 for spot in spots {
                     bounds.add(spot.at);
                 }
@@ -20328,7 +20360,10 @@ fn source_pattern_transforms(
                 spacing_list: spacing_list1,
                 copy_at_end: *copy_at_end1,
             };
-            let d1 = dir1.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?;
+            let unit_dir = |d: &crate::Dir, which: &str| {
+                d.normalized().ok_or_else(|| DocError::Invalid(format!("the {which} pattern direction must be non-zero and finite")))
+            };
+            let d1 = unit_dir(dir1, "first")?;
             let reference_data = if reference1.is_some() || reference2.is_some() {
                 if bodies.is_empty() && !features.is_empty() && features.iter().all(|id| doc.feature(id.0).is_some_and(|f| f.suppressed)) {
                     return Ok(Vec::new());
@@ -20361,13 +20396,11 @@ fn source_pattern_transforms(
             };
             let (row2, d2) = match (dir2, reference2, count2) {
                 (Some(d), Some(end), Some(c)) => {
-                    let d = d.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?;
+                    let d = unit_dir(d, "second")?;
                     (reference_row(end, d, count(c)?)?, d)
                 }
                 (_, Some(_), _) => return Err(DocError::Invalid("the second reference needs a direction and quantity".into())),
-                (Some(d), None, _) if complete => {
-                    (pattern_row(vals, values2, *alignment2)?, d.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?)
-                }
+                (Some(d), None, _) if complete => (pattern_row(vals, values2, *alignment2)?, unit_dir(d, "second")?),
                 _ => (PatternRow { count: 1, step: 0.0, end: None, gaps: Vec::new() }, Vec3::Y),
             };
             if row1.count.saturating_mul(row2.count) > MAX_INSTANCES {
@@ -20419,7 +20452,7 @@ fn source_pattern_transforms(
                     (segs, normal.unwrap_or(Vec3::Z))
                 }
                 None => {
-                    let ps = st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("path sketch {path_sketch}")))?;
+                    let ps = require_sketch(doc, st, path_sketch.0, "path sketch")?;
                     let mapped = path_in_frame(doc, ps, component)?;
                     let ps = mapped.as_ref();
                     (kernel::PathSeg::flattened(&path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?), ps.plane.normal())
@@ -22421,7 +22454,7 @@ fn replay_planned(
                 }
                 None => None,
             };
-            let (spots, dir) = hole_spots_raw(vals, &from, src, placed_in.as_deref())?;
+            let (spots, dir) = hole_spots_raw(doc, vals, &from, src, placed_in.as_deref())?;
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
@@ -25740,7 +25773,7 @@ fn eval_feature_kind(
             // How deep each hole goes (through all: as far as the wall goes), read before the cut:
             // the pieces of a wall the thread runs along lie within it.
             let reaches: Vec<f64> = if thread.is_some() {
-                let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
+                let shifts = hole_measure_shifts(doc, vals, st, f, &spots, dir)?;
                 spots
                     .iter()
                     .enumerate()
@@ -26127,7 +26160,7 @@ fn eval_feature_kind(
                     kernel::SplitTool::Face { body: &tb.body, face }
                 }
                 (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
-                    let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
+                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
                     // The 3D curves, and the direction (given in this feature's frame), in the
                     // frame the target body is stored in (its component's placement and its own
                     // offset), each curve as its exact segments.
@@ -26140,7 +26173,7 @@ fn eval_feature_kind(
                     kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
                 }
                 (None, Some(sid)) => {
-                    let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
+                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
                     // Each curve's exact segments (lines and arcs split by their own plane and cylinder),
                     // or with `loops` the curves joined end to end: a closed chain is not extended.
                     let curves: Vec<Vec<solidcore_record::Seg2>> = if *loops {
@@ -26200,13 +26233,13 @@ fn eval_feature_kind(
                     }
                     match ids.as_slice() {
                         [] => return Err(DocError::Invalid("a sketch tool needs its line or its curves".into())),
-                        [one] if *extend && !mb.is_surface() && sketch_curve_is_line(st, sketch.0, one)? => {
-                            split_by_plane_traced(&input, &sketch_line_plane(st, sketch.0, one)?)?
+                        [one] if *extend && !mb.is_surface() && sketch_curve_is_line(doc, st, sketch.0, one)? => {
+                            split_by_plane_traced(&input, &sketch_line_plane_in(doc, st, sketch.0, one)?)?
                         }
                         _ => {
                             // In the sketch's own frame, as a straight line's plane is read, so a
                             // line cuts at the same place whatever `extend` says.
-                            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+                            let ss = require_sketch(doc, st, sketch.0, "sketch")?;
                             let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend)?;
                             // A surface body, even split by one straight line, is cut into its
                             // regions, each a surface body, as by a whole surface body tool
@@ -29956,8 +29989,8 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
 
 /// Whether curve `id` of sketch `sketch` is one straight line, which splits as a plane
 /// ([`sketch_line_plane`]).
-fn sketch_curve_is_line(st: &ModelState, sketch: u64, id: &str) -> Result<bool> {
-    let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+fn sketch_curve_is_line(doc: &Document, st: &ModelState, sketch: u64, id: &str) -> Result<bool> {
+    let ss = require_sketch(doc, st, sketch, "sketch")?;
     let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
     Ok(matches!(ss.sketch.segs(ci).as_slice(), [solidcore_record::Seg2::Line { .. }]))
 }
@@ -30036,6 +30069,11 @@ pub fn sketch_line_plane(st: &ModelState, sketch: u64, line: &str) -> Result<Pla
     let (wa, wb) = (ss.plane.to_world(a), ss.plane.to_world(b));
     let x = (wb - wa).normalized().ok_or_else(|| DocError::Invalid(format!("`{line}` has no length")))?;
     Ok(Plane { origin: wa, x, y: ss.plane.normal() })
+}
+
+fn sketch_line_plane_in(doc: &Document, st: &ModelState, sketch: u64, line: &str) -> Result<Plane> {
+    let _ = require_sketch(doc, st, sketch, "sketch")?;
+    sketch_line_plane(st, sketch, line)
 }
 
 #[cfg(test)]

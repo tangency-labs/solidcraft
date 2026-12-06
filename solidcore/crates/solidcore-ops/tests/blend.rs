@@ -8386,6 +8386,7 @@ fn fit_point_ellipse(x: f64, a: f64, b: f64, phase: f64) -> Vec<Curve> {
 /// its definition after the join, its bound the proved one, or the join is refused and the
 /// fillet with it: the body reopens from its record, or the fillet fails.
 #[test]
+#[allow(deprecated)] // the kernel's bare `SM_ERR` is one of the refusals
 fn a_rim_round_across_a_loft_s_creases_is_certified_or_refused() {
     all_fixes();
     let sections = [
