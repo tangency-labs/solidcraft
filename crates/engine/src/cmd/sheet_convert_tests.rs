@@ -1333,7 +1333,7 @@ fn contains(s: &Session, p: [f64; 3]) -> bool {
         .state()
         .bodies
         .first()
-        .is_some_and(|b| b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        .is_some_and(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
 }
 
 /// Count actual LINE geometry on an owned layer after the shared layered read.
@@ -1896,7 +1896,7 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
         // each, so each circle is counted once.
         if shape == "round" {
             let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
-            let mut arcs: Vec<(solidcore_record::Vec2, f64)> = Vec::new();
+            let mut arcs: Vec<(cad_values::Vec2, f64)> = Vec::new();
             for g in solidcraft_io::read_dxf(&dxf).unwrap_or_default() {
                 if let solidcraft_io::Geom2::Arc { c, a, .. } = g {
                     let rr = a.dist(c);
@@ -1906,12 +1906,10 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
                 }
             }
             assert_eq!(arcs.len(), 4, "{arcs:?}");
-            let lo = solidcore_record::Vec2::new(
-                arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min),
-                arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min),
-            );
+            let lo =
+                cad_values::Vec2::new(arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min), arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min));
             for (x, y) in [(0.0, 0.0), (92.0 + ba, 0.0), (92.0 + ba, 52.0 + ba), (0.0, 52.0 + ba)] {
-                let at = lo + solidcore_record::Vec2::new(x, y);
+                let at = lo + cad_values::Vec2::new(x, y);
                 assert!(arcs.iter().any(|(c, r)| c.dist(at) < 1e-6 && (r - 4.0).abs() < 1e-6), "({x}, {y}): {arcs:?}");
             }
         }
@@ -2306,7 +2304,7 @@ fn converted_plate_attachment_ref(s: &Session, sketch: u64) -> &solidcraft_doc::
 
 fn check_converted_plate_side(s: &Session, attached: u64, fixed: u64, axis: usize, expected: f64, initial: f64) {
     use solidcraft_doc::FaceAttachmentStatus;
-    let on_axis = |p: solidcore_record::Vec3| if axis == 0 { p.x } else { p.y };
+    let on_axis = |p: cad_values::Vec3| if axis == 0 { p.x } else { p.y };
     let plane = s.model.state().sketch(attached).unwrap().plane;
     assert!((on_axis(plane.origin) - expected).abs() < 1e-6, "attached: {plane:?}; expected axis {axis} at {expected}");
     assert!(on_axis(plane.normal()) > 1.0 - 1e-9, "{plane:?}");
