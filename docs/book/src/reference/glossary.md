@@ -629,6 +629,20 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### Linked design
+
+A way of working where parts, assemblies and drawings are files of their own that link each other:
+a part file (`.scprt`), an assembly file (`.scasm`) that links part files, and a drawing file
+(`.scdwg`) that draws a part or an assembly file. It mixes freely with a *Unified design*.
+
+- **In SolidCraft:** the file types in Save As and in the file managers; the extension is only a
+  label and a starting template. A `.scprt` and a `.scasm` hold the same design file as a `.sc`,
+  and renaming between them loses nothing. `drawing.save_file` and `drawing.open_file` keep a
+  drawing in a `.scdwg` file.
+- **Don't use:** distributed design, split files, hybrid design.
+- **Elsewhere:** part and assembly files.
+- **For translators:** "linked" as a component link is linked: the files point to each other.
+
 ### linked subassembly
 
 A linked component whose link keeps the components of the linked design as components inside it.
@@ -806,6 +820,17 @@ agent's command. A new one goes on top; one that ends fades out.
 - **Elsewhere:** progress panel, background tasks.
 - **For translators:** an operation is work under way, not a feature's *operation* (join, cut,
   intersect).
+
+### Overhang Analysis
+
+A view that highlights the parts of downward-facing surfaces that are steeper than a chosen
+angle from vertical before 3D printing.
+
+- **In SolidCraft:** Inspect › Check › Overhang; `inspect.overhang` takes the build direction as
+  `direction` and the angle limit as `angle`. The build plate is at the lowest point along
+  the build direction. Contact with that plate is excluded.
+- **For translators:** the tilt of a surface relative to the direction in which the printed part
+  grows. A vertical wall is at 0° and a horizontal underside is at 90°.
 
 ### part number
 
@@ -1209,6 +1234,16 @@ straight edge square to them.
 - **Elsewhere:** mitred corner, swept corner, corner sweep.
 - **For translators:** "Mitre" and "Swept" name the two shapes, not a direction of travel;
   "Auto" names the choice between them, made at each corner.
+
+### Unified design
+
+A way of working where one `.sc` file holds everything: its parts, its assemblies and its drawings.
+The default. It mixes freely with a *Linked design*: a `.sc` may link part and assembly files too.
+
+- **In SolidCraft:** a `.sc` design; its drawings are in its own file (`drawings/` in the container).
+- **Don't use:** hybrid design, single-file mode.
+- **Elsewhere:** multi-body part file.
+- **For translators:** one file holds all of the design.
 
 ### view angles
 

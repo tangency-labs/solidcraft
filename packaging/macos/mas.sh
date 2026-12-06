@@ -87,6 +87,10 @@ cp "$WORK/bin/solidcraft" "$APP/Contents/MacOS/SolidCraft"
 cp "$WORK/bin/solidcraft-cli-bundle" "$APP/Contents/MacOS/solidcraft-cli"
 cp "$ROOT/assets/icons/app/macos/exports/Assets.car" "$APP/Contents/Resources/Assets.car"
 cp "$ROOT/assets/icons/app/macos/exports/icon.icns" "$APP/Contents/Resources/SolidCraft.icns"
+# The file types' document icons (CFBundleTypeIconFile and UTTypeIconFile in Info.plist).
+for kind in part:Part assembly:Assembly drawing:Drawing drawing-template:DrawingTemplate; do
+  cp "$ROOT/assets/icons/documents/macos/exports/${kind%%:*}.icns" "$APP/Contents/Resources/${kind#*:}.icns"
+done
 copy_docs "$APP/Contents/Resources/Licenses"
 PLIST="$APP/Contents/Info.plist"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" "$ROOT/assets/platforms/macos/Info.plist.in" >"$PLIST"

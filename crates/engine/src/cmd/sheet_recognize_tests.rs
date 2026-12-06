@@ -666,9 +666,11 @@ fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on
 
 /// Material standing on a plate stays refused from the face it stands on, whatever its faces in
 /// front of the plate: a block (its top no wall's end), and a hollow square tube 0.8 thick on a
-/// plate with no opening under it (its top only the ends of walls of the plate's thickness, but
-/// the walls' insides end on the plate's own face, not its other side). Neither is a sheet bent
-/// up from the plate; the body is left as it was.
+/// plate (its top only the ends of walls of the plate's thickness, but the walls' insides end on
+/// the plate's own face, not its other side). So is the tube over an opening as long as its inside
+/// but narrower: its long walls' insides run on through the opening to the plate's other side, but
+/// its short walls' end on the strips of the plate's face left inside the tube. None is a sheet
+/// bent up from the plate; the body is left as it was.
 #[test]
 fn material_standing_on_a_plate_is_not_read_as_walls_bent_up_from_it() {
     let mut s = Session::default();
@@ -681,17 +683,23 @@ fn material_standing_on_a_plate_is_not_read_as_walls_bent_up_from_it() {
     assert!(e.contains("is raised at"), "{e}");
     assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
 
-    let mut s = Session::default();
-    let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "active": true});
-    run(&mut s, "sheet.manage_rules", rule);
-    run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tube"}));
-    run(&mut s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
-    run(&mut s, "solid.box", json!({"corner": [-50, -40, 0.8], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
-    let solid = volume(&mut s);
-    let bends = json!([[0, -40.8, 0.8], [0, 40.8, 0.8], [-50.8, 0, 0.8], [50.8, 0, 0.8]]);
-    let e = s.execute("sheet.recognize", &json!({"body": "Tube", "face": [-80, 0, 0.8], "bends": bends, "rule": "GI_0.8T"})).unwrap_err().to_string();
-    assert!(e.contains("is not between two faces of the sheet"), "{e}");
-    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    for opening in [None, Some(json!({"corner": [-50, -30, -1], "length": 100, "width": 60, "height": 4, "operation": "cut"}))] {
+        let mut s = Session::default();
+        let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tube"}));
+        if let Some(opening) = opening.clone() {
+            run(&mut s, "solid.box", opening);
+        }
+        run(&mut s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [-50, -40, 0.8], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
+        let solid = volume(&mut s);
+        let bends = json!([[0, -40.8, 0.8], [0, 40.8, 0.8], [-50.8, 0, 0.8], [50.8, 0, 0.8]]);
+        let pick = json!({"body": "Tube", "face": [-80, 0, 0.8], "bends": bends, "rule": "GI_0.8T"});
+        let e = s.execute("sheet.recognize", &pick).unwrap_err().to_string();
+        assert!(e.contains("is not between two faces of the sheet"), "{opening:?}: {e}");
+        assert!(rel(volume(&mut s), solid) < 1e-9, "{opening:?}: {} vs {solid}", volume(&mut s));
+    }
 }
 
 /// STEP text of a solid with flat faces, each given as its outward normal and its corners in
@@ -815,4 +823,104 @@ fn a_bent_wall_widened_by_a_strip_a_hair_off_its_faces_keeps_the_strip() {
     let (flush_size, (flush_area, flush_bends)) = recognized(0.0);
     assert!(same_size(size, flush_size, 1e-3), "{size:?} vs {flush_size:?}");
     assert!((area - flush_area).abs() < 1e-2 && bends.len() == 1 && flush_bends.len() == 1, "{area} {bends:?} vs {flush_area} {flush_bends:?}");
+}
+
+/// #24293: a channel of plain solids, 3 thick, R 1.5 inside, walls 25 high and 80 long, and a tab
+/// 18 high bent up from the web's end between the walls. The tab's sides stand 1.5 from the walls'
+/// inner faces, so the nearest corners of a wall's end and of the tab are 1.5 √2 = 2.12132 apart.
+/// Volume 21235.698886 mm³.
+fn channel_with_end_tab(s: &mut Session) {
+    let (r, c) = (std::f64::consts::FRAC_1_SQRT_2, 1.5_f64);
+    // The point at angle 225° on a circle of radius `rad` round (cx, cy), swept `from` → `to`.
+    let mid = |cx: f64, cy: f64, rad: f64, sx: f64, sy: f64| [cx + sx * rad * r, cy + sy * rad * r];
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(s, "sketch.create", json!({"plane": plane, "name": "ChannelProfile"}));
+    let lines = |s: &mut Session, a: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.line", json!({"points": [a, b]}));
+    };
+    let arc = |s: &mut Session, a: [f64; 2], b: [f64; 2], m: [f64; 2]| {
+        run(s, "sketch.arc.three_point", json!({"start": a, "end": b, "through": m}));
+    };
+    lines(s, [15.5, 0.0], [-15.5, 0.0]);
+    arc(s, [-15.5, 0.0], [-20.0, 4.5], mid(-15.5, 4.5, 4.5, -1.0, -1.0));
+    lines(s, [-20.0, 4.5], [-20.0, 25.0]);
+    lines(s, [-20.0, 25.0], [-17.0, 25.0]);
+    lines(s, [-17.0, 25.0], [-17.0, 4.5]);
+    arc(s, [-17.0, 4.5], [-15.5, 3.0], mid(-15.5, 4.5, c, -1.0, -1.0));
+    lines(s, [-15.5, 3.0], [15.5, 3.0]);
+    arc(s, [15.5, 3.0], [17.0, 4.5], mid(15.5, 4.5, c, 1.0, -1.0));
+    lines(s, [17.0, 4.5], [17.0, 25.0]);
+    lines(s, [17.0, 25.0], [20.0, 25.0]);
+    lines(s, [20.0, 25.0], [20.0, 4.5]);
+    arc(s, [20.0, 4.5], [15.5, 0.0], mid(15.5, 4.5, 4.5, 1.0, -1.0));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "ChannelProfile", "distance": 80.0, "operation": "new", "body_name": "Channel"}));
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    run(s, "sketch.create", json!({"plane": plane, "name": "TabProfile"}));
+    arc(s, [0.0, 0.0], [4.5, 4.5], mid(0.0, 4.5, 4.5, 1.0, -1.0));
+    lines(s, [4.5, 4.5], [4.5, 18.0]);
+    lines(s, [4.5, 18.0], [1.5, 18.0]);
+    lines(s, [1.5, 18.0], [1.5, 4.5]);
+    arc(s, [1.5, 4.5], [0.0, 3.0], mid(0.0, 4.5, c, 1.0, -1.0));
+    lines(s, [0.0, 3.0], [0.0, 0.0]);
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "TabProfile", "distance": 31.0, "direction": "symmetric", "operation": "join", "targets": ["Channel"]}));
+}
+
+/// The channel with its end tab (see `channel_with_end_tab`) is sheet metal already, and
+/// `new_rule` reads its sizes from it: thickness, radius and the gap its flanges stand apart at
+/// a corner. Recognized, it keeps its volume (it took the rule's default gap, 3 mm, and cut 126.749
+/// mm³ off the tab and the walls' ends with no warning), and the rule made has the body's gap, the
+/// nearest corners' 1.5 √2.
+#[test]
+fn a_tab_between_two_walls_keeps_its_material_when_the_rule_is_made_from_the_body() {
+    let mut s = Session::default();
+    channel_with_end_tab(&mut s);
+    let before = volume(&mut s);
+    assert!((before - 21235.698886).abs() < 1e-5, "{before}");
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Channel", "new_rule": "Read"}));
+    assert!(r["warning"].is_null(), "{r}");
+    assert!((volume(&mut s) - before).abs() < 1e-6, "{} vs {before}", volume(&mut s));
+    let made = s.doc.sheet.rules.iter().find(|r| r.name == "Read").cloned();
+    let want = 1.5 * SQRT_2;
+    let gap = made.as_ref().and_then(|r| r.gap.trim_end_matches(" mm").parse::<f64>().ok());
+    assert!(gap.is_some_and(|g| (g - want).abs() < 1e-6), "{made:?}");
+}
+
+/// A rule whose gap is wider than the flanges stand apart in the body takes material off them:
+/// it does, and says so, in the warning, with the volume (here a 5 mm gap, 415.249 mm³ off the
+/// tab and the walls' ends, said nowhere).
+#[test]
+fn a_rule_gap_wider_than_the_body_has_at_a_corner_says_what_it_cuts_away() {
+    let mut s = Session::default();
+    channel_with_end_tab(&mut s);
+    let before = volume(&mut s);
+    run(&mut s, "sheet.manage_rules", json!({"name": "Wide", "thickness": "3 mm", "bend_radius": "1.5 mm", "gap": "5 mm", "active": true}));
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Channel", "rule": "Wide"}));
+    let cut = before - volume(&mut s);
+    assert!((cut - 415.249).abs() < 1e-3, "{cut}");
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("415.249 mm³ less"), "{r}");
+}
+
+/// A rule gap within the geometry's tolerance of the body's own, 1.5 √2 = 2.1213203 mm, leaves the
+/// tab and the walls as they are. The tolerance is a millionth of the body's size, 1e-4 mm for
+/// this 100 mm one, and a rule gap `d` off the body's moves a flange's end by `d / √2` (the mitre's
+/// cut is linear in the gap): 2.1213 (2e-5 under) was refused ("not supported yet: an edge not read
+/// exactly in the plane", a step 1.4e-5 wide at the walls' ends), and the gap itself and one 1e-9
+/// either side were accepted.
+#[test]
+fn a_rule_gap_a_hair_off_the_bodys_own_at_a_corner_is_recognized() {
+    let own = 1.5 * SQRT_2;
+    for gap in [own, 2.1213, 2.1214, own - 1e-9, own + 1e-9] {
+        let mut s = Session::default();
+        channel_with_end_tab(&mut s);
+        let before = volume(&mut s);
+        let rule = json!({"name": "Given", "thickness": "3 mm", "bend_radius": "1.5 mm", "gap": format!("{gap} mm"), "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        let r = run(&mut s, "sheet.recognize", json!({"body": "Channel", "rule": "Given"}));
+        let cut = before - volume(&mut s);
+        // Within the tolerance of the body's own gap the rule cuts nothing and says nothing.
+        assert!(cut.abs() < 1e-6 && r["warning"].is_null(), "{gap}: {cut} {r}");
+    }
 }

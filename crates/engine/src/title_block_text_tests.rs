@@ -108,7 +108,12 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
     let scene = build(&s, &d, sheet).unwrap().scene;
     let group = scene.groups.last().unwrap();
     let record = &d.sheets[0];
-    let lines = solidcraft_doc::drawing::projection_symbol::title_block_paper(&record.title_block_layout().unwrap().unwrap(), sheet, d.projection);
+    let lines = solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group(
+        &record.title_block_layout().unwrap().unwrap(),
+        sheet,
+        d.projection,
+        Some(d.line_group),
+    );
     assert_eq!(group.items[..lines.items.len()], lines.items[..]);
     assert!(group.items[lines.items.len()..].iter().all(|item| matches!(item, Item::Text(_))));
     // The drawing names no font: all of it in the built-in one, listed once.
@@ -238,15 +243,16 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
 }
 
 /// A value with a character no font has is left off the sheet, which is drawn all the same, and
-/// `drawing.inspect` says why; a right-to-left one is set as such. The character is a noncharacter,
-/// which no font maps (an installed icon font may fill the private-use area).
+/// `drawing.inspect` says why; a right-to-left one is set as such. The character is U+FFFF, a
+/// noncharacter no font maps: an installed icon font may fill the private-use area, and Unifont draws
+/// even the noncharacters U+FDD0 to U+FDEF (#26297).
 #[test]
 fn a_value_the_font_cant_set_is_left_off_and_noted() {
     let (mut s, sheet) = drawing();
-    typed(&mut s, json!({"title": "A \u{fdd0}", "material": "פלדה 12"}));
+    typed(&mut s, json!({"title": "A \u{FFFF}", "material": "פלדה 12"}));
     let drawn = runs(&s, sheet);
     find(&drawn, "Title");
-    assert!(drawn.iter().all(|r| !r.text.contains('\u{fdd0}')));
+    assert!(drawn.iter().all(|r| !r.text.contains('\u{FFFF}')));
     assert!(drawn.iter().any(|r| r.rtl && r.text.contains("פלדה")));
     let refused = notes(&mut s, "title");
     assert!(refused[0]["refused"].as_str().unwrap().contains("has no glyph for"), "{refused}");

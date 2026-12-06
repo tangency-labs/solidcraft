@@ -144,6 +144,7 @@ mod sheet_surface_convert;
 mod sheet_surface_cuts;
 mod sheet_surface_features;
 mod sheet_surface_fold;
+mod sheet_surface_jog;
 mod sheet_surface_perforation;
 mod sheet_surface_shadow;
 mod sheet_surface_tab;
@@ -162,6 +163,7 @@ pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
 pub use sheet_surface_convert::measure_sheet_body;
+pub use sheet_surface_convert::recognized_gap;
 pub use sheet_surface_cuts::Countersink;
 pub use sheet_surface_cuts::Loose;
 pub use sheet_surface_cuts::Recess;
@@ -170,6 +172,7 @@ pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod weld_build;
 pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;
@@ -772,7 +775,7 @@ mod tolerance_tests;
 mod weld_motion_tests;
 
 mod anchor_frame;
-pub use anchor_frame::state_in_face_anchor_frame;
+pub use anchor_frame::{state_for_face_anchor_bodies, state_for_face_anchor_only, state_in_face_anchor_frame};
 
 /// Shared compile-time input: `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
 pub const SURF_027_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");
