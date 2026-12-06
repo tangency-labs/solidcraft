@@ -6,6 +6,8 @@ use crate::SolveApp;
 use crate::ui_kit::{Button, button};
 use serde_json::{Value, json};
 use solidcraft_views::ViewKind;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_ANIMATION").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -38,60 +40,236 @@ fn choose(clips: &[(Clip, String)], prior: Option<Clip>) -> Option<Clip> {
     prior.filter(|id| clips.iter().any(|(clip, _)| clip == id)).or_else(|| clips.first().map(|(clip, _)| *clip))
 }
 
-fn open_timeline(app: &mut SolveApp, selected: Option<Clip>) {
+fn open_timeline(app: &mut SolveApp, selected: Option<Clip>, at: f64) {
     app.start("motion.study");
     if let Some(Clip::Study(id)) = selected
         && let Some(crate::dialogs::Kind::Motion(dialog)) = app.dialog.as_mut().map(|d| &mut d.kind)
-        && let Err(error) = crate::dialogs_motion::preset(&app.session, dialog, &json!({"study":id}))
     {
-        app.set_status(error, true);
+        match crate::dialogs_motion::preset(&app.session, dialog, &json!({"study":id})) {
+            Ok(()) => {
+                if let crate::dialogs_motion::Mo::MotionStudy { step, .. } = dialog {
+                    *step = at;
+                }
+            }
+            Err(error) => app.set_status(error, true),
+        }
     }
+}
+
+const FPS: f64 = 24.0;
+// Limit solver replay for interactive previews. The time ruler retains the
+// native study duration; export is still the native command, not this cache.
+const INTERACTIVE_LAST: usize = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PoseKey {
+    owner: (u64, u64),
+    revision: u64,
+    clip: Clip,
+    back: bool,
+    index: usize,
+    last: usize,
+}
+
+pub(crate) struct Pose {
+    pub(crate) doc: Arc<solidcraft_engine::doc::Document>,
+    pub(crate) world: Arc<solidcraft_engine::doc::ModelState>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    owner: Option<(u64, u64)>,
+    selected: Option<Clip>,
+    back: bool,
+    cursor: f64,
+    playing: bool,
+    looping: bool,
+    pending: Option<(PoseKey, mpsc::Receiver<Result<Pose, String>>)>,
+    shown: Option<(PoseKey, Pose)>,
+    failed: Option<PoseKey>,
+}
+
+fn frame_at(cursor: f64, duration_steps: u32) -> (usize, usize) {
+    let source_last = duration_steps.max(1) as usize;
+    let last = source_last.min(INTERACTIVE_LAST);
+    let at = (cursor / source_last as f64).clamp(0.0, 1.0);
+    ((last as f64 * at).round() as usize, last)
+}
+
+fn queue_pose(app: &SolveApp, key: PoseKey, window: egui::Context) -> mpsc::Receiver<Result<Pose, String>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    let session = app.session.scratch();
+    std::thread::spawn(move || {
+        let mut frame = None;
+        let result = session
+            .visit_animation_poses(
+                &key.clip.selector(key.back),
+                key.last + 1,
+                key.index..key.index + 1,
+                || false,
+                |_, pose| {
+                    frame = Some(Pose { doc: pose.doc.clone(), world: pose.world_state()? });
+                    Ok(())
+                },
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|_| frame.ok_or_else(|| "No native pose was evaluated.".to_owned()));
+        let _ = send.send(result);
+        window.request_repaint();
+    });
+    receive
 }
 
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let sources = &app.session.doc.assembly;
-    let clips: Vec<_> = sources.studies.iter().map(|s| (Clip::Study(s.id), s.name.clone()))
+    let clips: Vec<_> = sources
+        .studies
+        .iter()
+        .map(|s| (Clip::Study(s.id), s.name.clone()))
         .chain(sources.exploded.iter().map(|v| (Clip::Exploded(v.id), v.name.clone())))
         .collect();
-    let id = ui.id().with(("native_animation", app.session.uid, app.docs.views.active().id));
-    let prior = ui.data_mut(|d| d.get_temp::<Clip>(id));
-    let mut selected = choose(&clips, prior);
-    let mut back = ui.data_mut(|d| d.get_temp::<bool>(id.with("return"))).unwrap_or_default();
+    let owner = (app.session.uid, app.docs.views.active().id);
+    let id = ui.id().with(("native_animation", owner));
+    let mut state = std::mem::take(&mut app.animation_workspace_state);
+    if state.owner != Some(owner) {
+        // Keep only an in-flight reply to drain the worker. Never show its pose in a different view.
+        state = State { owner: Some(owner), pending: state.pending.take(), ..State::default() };
+    }
+    let prior = state.selected;
+    let was_back = state.back;
+    state.selected = choose(&clips, prior);
     let idle = crate::workspace::switcher_available(app) && app.dialog.is_none() && app.tool.is_none();
     ui.horizontal_wrapped(|ui| {
         ui.strong(tr!(app, "tab_strip.workspace_animation"));
-        let selected_text = selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id)).map_or("No saved clip", |(_, name)| name.as_str());
+        let selected_text =
+            state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id)).map_or("No saved clip", |(_, name)| name.as_str());
         ui.add_enabled_ui(idle && !clips.is_empty(), |ui| {
             egui::ComboBox::from_id_salt(id).selected_text(selected_text).show_ui(ui, |ui| {
                 for (clip, name) in &clips {
-                    let group = match clip { Clip::Study(_) => "Study", Clip::Exploded(_) => "Exploded view" };
-                    ui.selectable_value(&mut selected, Some(*clip), format!("{group} · {name}"));
+                    let group = match clip {
+                        Clip::Study(_) => "Study",
+                        Clip::Exploded(_) => "Exploded view",
+                    };
+                    ui.selectable_value(&mut state.selected, Some(*clip), format!("{group} · {name}"));
                 }
             });
         });
-        if button(ui, "Motion study / timeline", Button::Enabled(idle)).clicked() {
-            open_timeline(app, selected);
+        if crate::ui_kit::compact_icon_label_button(ui, "Edit joint keys", "motion_link", idle).clicked() {
+            open_timeline(app, state.selected, if state.selected == prior { state.cursor.round() } else { 0.0 });
         }
-        if button(ui, "Exploded view", Button::Enabled(idle)).clicked() {
+        if crate::ui_kit::compact_icon_label_button(ui, "Exploded view", "explode", idle).clicked() {
             app.start("explode.create");
         }
-        if matches!(selected, Some(Clip::Exploded(_))) {
-            crate::ui_kit::checkbox(ui, "Come back together", &mut back);
+        if matches!(state.selected, Some(Clip::Exploded(_))) {
+            crate::ui_kit::checkbox(ui, "Come back together", &mut state.back);
         }
-        if button(ui, "Export viewport animation…", Button::Enabled(idle && selected.is_some())).clicked()
-            && let Some((clip, name)) = selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
+        if button(ui, "Export viewport animation…", Button::Enabled(idle && state.selected.is_some())).clicked()
+            && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
         {
-            crate::dialogs_motion::export_saved_animation(app, clip.selector(back), name);
+            crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name);
         }
     });
-    ui.small("Viewport GIF / APNG only. Penumbra frame export and camera / light tracks are not wired here yet.");
-    if let Some(clip) = selected {
-        ui.data_mut(|d| d.insert_temp(id, clip));
+    if prior != state.selected || was_back != state.back {
+        state.cursor = 0.0;
+        state.playing = false;
+        state.shown = None;
+        state.failed = None;
     }
-    ui.data_mut(|d| d.insert_temp(id.with("return"), back));
+    let steps = match state.selected {
+        Some(Clip::Study(id)) => app.session.doc.assembly.studies.iter().find(|s| s.id == id).map_or(1, |s| s.steps).max(1),
+        Some(Clip::Exploded(_)) if state.back => 80,
+        Some(Clip::Exploded(_)) => 40,
+        None => 1,
+    };
+    let last = f64::from(steps);
+    state.cursor = state.cursor.min(last);
+    ui.horizontal_wrapped(|ui| {
+        let interactive = idle && state.selected.is_some();
+        if button(ui, "Start", Button::Enabled(interactive)).clicked() {
+            state.cursor = 0.0;
+            state.playing = false;
+        }
+        if button(ui, "Previous", Button::Enabled(interactive)).clicked() {
+            state.cursor = (state.cursor.round() - 1.0).max(0.0);
+            state.playing = false;
+        }
+        let icon = if state.playing { "timeline_stop" } else { "timeline_play" };
+        let label = if state.playing { "Pause" } else { "Play" };
+        if crate::ui_kit::compact_icon_label_button(ui, label, icon, interactive).clicked() {
+            if !state.playing && state.cursor >= last {
+                state.cursor = 0.0;
+            }
+            state.playing = !state.playing;
+        }
+        if button(ui, "Next", Button::Enabled(interactive)).clicked() {
+            state.cursor = (state.cursor.round() + 1.0).min(last);
+            state.playing = false;
+        }
+        if button(ui, "End", Button::Enabled(interactive)).clicked() {
+            state.cursor = last;
+            state.playing = false;
+        }
+        ui.add_enabled_ui(interactive, |ui| {
+            crate::ui_kit::checkbox(ui, "Loop", &mut state.looping);
+            let mut cursor = state.cursor.round();
+            if ui.add(egui::Slider::new(&mut cursor, 0.0..=last).integer().show_value(false).text("Timeline")).changed() {
+                state.cursor = cursor;
+                state.playing = false;
+            }
+        });
+        ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
+    });
+    let target = state.selected.filter(|_| idle && app.dialog.is_none()).map(|clip| {
+        let (index, last) = frame_at(state.cursor, steps);
+        PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }
+    });
+    if let Some((key, receiver)) = state.pending.take() {
+        match receiver.try_recv() {
+            Ok(Ok(pose)) if Some(key) == target => state.shown = Some((key, pose)),
+            Ok(Err(error)) if Some(key) == target => {
+                state.failed = Some(key);
+                state.playing = false;
+                app.set_status(error, true);
+            }
+            Err(mpsc::TryRecvError::Empty) => state.pending = Some((key, receiver)),
+            Err(mpsc::TryRecvError::Disconnected) if Some(key) == target => {
+                state.failed = Some(key);
+                state.playing = false;
+                app.set_status("The native animation preview stopped.", true);
+            }
+            _ => {}
+        }
+    }
+    if let Some(key) = target
+        && state.pending.is_none()
+        && state.shown.as_ref().map(|(shown, _)| *shown) != Some(key)
+        && state.failed != Some(key)
+    {
+        state.pending = Some((key, queue_pose(app, key, ui.ctx().clone())));
+    }
+    if state.playing && state.pending.is_none() && target.is_some() {
+        let elapsed = ui.input(|input| f64::from(input.stable_dt)).clamp(0.0, 0.1);
+        (state.cursor, state.playing) = crate::dialogs_motion::advance(state.cursor, elapsed * FPS, steps, state.looping);
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
+    if state.pending.is_some() {
+        ui.small("Evaluating native pose…");
+        ui.ctx().request_repaint_after(Duration::from_millis(32));
+    } else {
+        ui.small("Viewport GIF / APNG only. Penumbra frame export and camera / light tracks are not wired here yet.");
+    }
+    // A read-only scratch pose is visible only while drawing this animation canvas.
+    // Leaving the view or entering a native tool exposes the real CAD session again.
+    app.animation_preview = state.shown.as_ref().and_then(|(key, pose)| {
+        let t = target?;
+        (key.owner == t.owner && key.revision == t.revision && key.clip == t.clip && key.back == t.back)
+            .then(|| Pose { doc: pose.doc.clone(), world: pose.world.clone() })
+    });
     let rect = ui.available_rect_before_wrap();
     let mut viewport = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     crate::viewport::show(app, &mut viewport);
+    app.animation_preview = None;
+    app.animation_workspace_state = state;
 }
 
 #[cfg(test)]
@@ -106,6 +284,14 @@ mod tests {
         assert_eq!(choose(&clips[..1], Some(study)), Some(exploded));
         assert_eq!(choose(&[], Some(study)), None);
     }
+    #[test]
+    fn bounded_interactive_frames_preserve_time_endpoints() {
+        assert_eq!(frame_at(0.0, 1440), (0, 120));
+        assert_eq!(frame_at(720.0, 1440), (60, 120));
+        assert_eq!(frame_at(1440.0, 1440), (120, 120));
+        assert_eq!(frame_at(40.0, 80), (40, 80));
+    }
+
     #[test]
     fn saved_motion_selectors_do_not_confuse_studies_with_explosion() {
         assert_eq!(Clip::Study(3).selector(true), json!({"study":3}));
