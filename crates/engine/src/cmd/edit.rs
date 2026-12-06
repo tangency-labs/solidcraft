@@ -4166,6 +4166,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
     ) && params.get("participants").is_none()
         && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
