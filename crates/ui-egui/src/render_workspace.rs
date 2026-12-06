@@ -442,6 +442,9 @@ pub struct ViewState {
     cpu_sampling_initialized: bool,
     /// An explicit method choice also counts when it equals the opening method.
     explicit_image_method: bool,
+    /// The supported numerical baseline of a genuinely new shot in this document session.
+    #[cfg(not(target_arch = "wasm32"))]
+    automatic_shot: Option<(String, Box<RenderSetup>)>,
     clean_setup: Option<RenderSetup>,
     /// Whether the clean baseline existed in the design, distinguishing Undo removal from
     /// an unsaved initial choice that must survive preference or host changes.
@@ -577,6 +580,8 @@ impl Default for ViewState {
             framings: Default::default(),
             cpu_sampling_initialized: false,
             explicit_image_method: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            automatic_shot: None,
             clean_setup: None,
             clean_persisted: false,
             clean_name: "Studio".into(),
