@@ -117,7 +117,77 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
+// Only a genuinely new draft may use the preferred executor. The pristine
+// check is camera-neutral, but never ignores a numerical edit or an optical
+// authoring draft when projecting the launch onto the GPU route.
+fn eligible_new_shot(app: &SolveApp) -> bool {
+    let view = &app.render_workspace.view;
+    if app.preferences.render_legacy_image_defaults
+        || view.explicit_image_method
+        || view.clean_persisted
+        || app.session.doc.render.setups.contains_key(&view.name)
+        || view.clean_name != view.name
+        || super::setups::has_runtime_inputs(app)
+    {
+        return false;
+    }
+    let Some(clean) = &view.clean_setup else { return false };
+    super::setups::draft(app).is_ok_and(|draft| RenderSetup { camera: clean.camera, ..draft } == *clean)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultRoute {
+    Preparing,
+    Penumbra,
+    Existing,
+}
+
+fn default_route(app: &SolveApp) -> Option<DefaultRoute> {
+    if !prepare::enabled(app) || !eligible_new_shot(app) {
+        return None;
+    }
+    Some(match &app.render_workspace.penumbra_host {
+        PathHost::NotStarted | PathHost::Preparing(..) => DefaultRoute::Preparing,
+        PathHost::Ready(host)
+            if host.is_available()
+                && host.descriptor().is_ok_and(|descriptor| {
+                    descriptor.profiles.iter().any(|profile| profile.features.contains(&solidcraft_engine::render::RenderFeature::Progressive))
+                }) =>
+        {
+            DefaultRoute::Penumbra
+        }
+        PathHost::Ready(_) | PathHost::Failed(_) => DefaultRoute::Existing,
+    })
+}
+
+pub(super) fn automatic_request(app: &SolveApp) -> Option<Result<Value, String>> {
+    match default_route(app)? {
+        DefaultRoute::Preparing => Some(Err(tr!(app, "render.gpu_path_preparing").to_string())),
+        DefaultRoute::Penumbra => Some(if app.session.model.is_stale() {
+            Err(tr!(app, "render.image_scene_stale").to_string())
+        } else {
+            // Method and saved settings are untouched. Only this bounded
+            // request chooses Penumbra; preparation still owns scene admission.
+            request(app, true)
+        }),
+        // Fall back only if the device/profile is unavailable. A failed
+        // preflight or render must never silently launch a second executor.
+        DefaultRoute::Existing => None,
+    }
+}
+
+pub(super) fn automatic_label(app: &SolveApp) -> Option<String> {
+    Some(match default_route(app)? {
+        DefaultRoute::Preparing => tr!(app, "render.penumbra.auto_preparing").to_string(),
+        DefaultRoute::Penumbra => tr!(app, "render.penumbra.auto_ready").to_string(),
+        DefaultRoute::Existing => tr!("render.penumbra.auto_fallback", method = app.tr_by_id(app.render_workspace.view.method.label())),
+    })
+}
+
 pub(super) fn sync(app: &mut SolveApp) {
+    if super::active(app) && matches!(default_route(app), Some(DefaultRoute::Preparing)) {
+        app.render_workspace.penumbra_host.start(make_host);
+    }
     let host = &mut app.render_workspace.penumbra_host;
     let _ = host.poll();
     if let PathHost::Ready(ready) = host {
@@ -129,6 +199,91 @@ pub(super) fn sync(app: &mut SolveApp) {
             let error = error.to_string();
             *host = PathHost::failed(error.clone());
             app.set_status(error, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::Harness;
+    use solidcraft_engine::render::{ExecutorDescriptor, ExecutorId, ProductScene, RenderFeature, job};
+    use std::{sync::Arc, time::Duration};
+
+    struct TestHost(bool);
+    impl job::ImageExecutor for TestHost {
+        fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
+            let mut result = job::CpuHost::cooperative().descriptor()?;
+            result.id = ExecutorId::new("test-penumbra-default").unwrap();
+            for profile in &mut result.profiles {
+                profile.features.retain(|f| f != &RenderFeature::Progressive);
+                if self.0 {
+                    profile.features.push(RenderFeature::Progressive);
+                }
+            }
+            Ok(result)
+        }
+
+        fn admit(&self, _: &ProductScene, _: &job::ImageRequest, _: job::JobOptions) -> job::Result<job::Admission> {
+            panic!("default policy tests must not open a device")
+        }
+
+        fn begin(&self, _: ProductScene, _: job::ImageRequest, _: job::JobOptions, _: job::CancelToken) -> job::Result<Box<dyn job::ImageWork>> {
+            panic!("default policy tests must not submit jobs")
+        }
+    }
+
+    fn fixture() -> Harness {
+        let mut h = Harness::new();
+        h.app.session.set_render_job_host(Some(job::CpuHost::cooperative())).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":15,"height":10,"body_name":"Subject"})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        super::super::setups::load(&mut h.app);
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h
+    }
+
+    #[test]
+    fn new_shot_auto_checks_capability_and_keeps_source_unchanged() {
+        let mut h = fixture();
+        let method = h.app.render_workspace.view.method;
+        let before = h.app.session.doc.clone();
+        let history = (h.app.session.revision, h.app.session.undo.len());
+        assert!(super::super::single_image_params(&h.app).is_err(), "wait while host capability is unknown");
+        h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(false))).unwrap());
+        let ordinary = super::super::image_params(&h.app).expect("existing CPU route available");
+        assert_eq!(super::super::single_image_params(&h.app).unwrap(), ordinary);
+        h.app.render_workspace.penumbra_host = PathHost::Failed("device unavailable".into());
+        assert_eq!(super::super::single_image_params(&h.app).unwrap(), ordinary);
+
+        h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap());
+        h.app.cam.yaw += 0.25;
+        let automatic = super::super::single_image_params(&h.app).unwrap();
+        assert_eq!(automatic["experimental_executor"], "wavefront_v2");
+        assert_eq!(automatic["settings"]["camera"], json!(h.app.cam));
+        assert_eq!(automatic["settings"]["width"], h.app.render_workspace.view.draft.width);
+        assert!(h.app.render_workspace.view.job.is_none());
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        assert_eq!(history, (h.app.session.revision, h.app.session.undo.len()));
+        assert_eq!(h.app.render_workspace.view.method, method);
+    }
+
+    #[test]
+    fn saved_explicit_edited_and_compatibility_shots_do_not_auto_route() {
+        for case in 0..4 {
+            let mut h = fixture();
+            assert!(eligible_new_shot(&h.app));
+            match case {
+                0 => super::super::setups::save(&mut h.app).unwrap(),
+                1 => {
+                    let same_method = h.app.render_workspace.view.method;
+                    super::super::select_image_method(&mut h.app, same_method);
+                }
+                2 => h.app.render_workspace.view.draft.width += 1,
+                _ => h.app.preferences.render_legacy_image_defaults = true,
+            }
+            assert!(!eligible_new_shot(&h.app), "case {case}");
+            assert!(automatic_request(&h.app).is_none());
         }
     }
 }
