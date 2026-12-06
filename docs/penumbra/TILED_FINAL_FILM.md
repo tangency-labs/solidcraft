@@ -1,0 +1,78 @@
+# Tiled final film
+
+Penumbra's explicit native final-film API takes a resolved product scene and
+streams a full-resolution, scene-linear RGBA32 master. It is not the Render
+Workspace's interactive job route and does not change saved presets, the default
+engine, or the legacy job's single-image limit.
+
+- Output dimensions use SolidCraft's existing 8192-side / 33,554,432-pixel
+  envelope. This includes UHD 4K (3840×2160) and UHD 8K (7680×4320), not DCI 8K.
+- At 2×, UHD 8K actually traces a 15360×8640 grid. The four independently sampled
+  subpixels are averaged in linear, coverage-premultiplied RGBA before any
+  tone mapping or compositing. There is no upscaling or frame interpolation.
+- Default tiles are 256×128 **output** pixels. Peak active path slots at 2× are
+  131,072 regardless of output size; the CPU assembles one horizontal band
+  (15 MiB for UHD 8K with the default tile shape), plus the current tile's
+  readback and the sink's row buffer. This is not a bound on total process memory:
+  the scene, driver's allocations and output/storage cache are separate.
+- A single BVH, scene upload, texture allocation and pipeline set are prepared
+  for the frame. Projection, Sobol/path/lens seeds, spectral band selection and
+  texture footprints address the global sampled raster. Only dispatch and
+  accumulation use local tile coordinates. A partial edge tile follows the
+  same sampling contract.
+- The streaming EXR writer preserves the existing FLOAT32, linear-sRGB/D65
+  premultiplied master format. It refuses out-of-order, invalid or incomplete
+  scanlines. The example uses a temporary sibling and publishes only a completed
+  file, without overwriting an existing master.
+- The path retains Standard scene admission. It does not silently disable
+  unsupported settings, and does not yet include a desktop job adapter,
+  progressive thumbnail, denoiser, or Opus qualification.
+
+## Reproduce
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_high_resolution -- /tmp/penumbra-tiles
+python tools/penumbra/checks/check_hires.py /tmp/penumbra-tiles
+cargo run -p solidcraft-gpu --example penumbra_high_resolution -- /tmp/penumbra-4k 4k
+python tools/penumbra/checks/check_hires.py /tmp/penumbra-4k/native-2x.exr --large 4k
+cargo run -p solidcraft-gpu --example penumbra_high_resolution -- /tmp/penumbra-8k 8k
+python tools/penumbra/checks/check_hires.py /tmp/penumbra-8k/native-2x.exr --large 8k
+```
+
+The small test uses a sloped, partially covered edge and a finite-aperture camera
+at eight samples per subpixel. It checks full EXR bytes against the existing
+monolithic renderer at nominal and doubled resolution, exact independent
+linear 2× reconstruction, mismatch refusal, and cancellation between rows.
+The UHD runs are one-sample-per-subpixel throughput and coverage checks on
+one procedural triangle. They do not measure final Opus quality or throughput.
+
+## Native results
+
+At eight samples per subpixel on both the RX 9070 XT and software Vulkan, the
+tiled 87×49 and 174×98 raw masters were byte-for-byte identical to their
+monolithic counterparts. Independent RGBA reconstruction exactly matched all
+4,263 output pixels of the 2× render, including fractional edge coverage.
+
+| Output | Traced grid | Tiles | Radeon render + EXR | EXR size |
+|---|---:|---:|---:|---:|
+| UHD 4K | 7680×4320 | 255 | 0.613 s | 132,745,587 bytes |
+| UHD 8K | 15360×8640 | 1020 | 2.278 s | 530,911,347 bytes |
+
+These timings are for the one-triangle fixture, including writing each EXR.
+The independent checker read and validated all 33,177,600 8K pixels; it found
+8,168 pixels with partial coverage.
+See [machine-readable evidence](../../tools/penumbra/evidence/tiled-final-film.json).
+
+## Integration gates
+
+1. Add an explicit native final-output job that preflights scene+paths+disk,
+   emits bounded preview/progress, and commits a private spill artifact only
+   on completion. Do not retain both a half-gigabyte master and its working
+   film in the interactive frame cache.
+2. Validate physical material and glass seams, and HDR and optical profiles as
+   each production feature becomes eligible. Keep the existing stricter
+   scene limits in place until the individual gates pass.
+3. Add a separate image-wide or overlapped denoised derivative, then qualify
+   temporal edges on an Opus motion sequence. Keep raw masters immutable.
+4. Only then run the original complete scene at 4K Final, followed by 8K and
+   the 60-second 4K showcase. No upscaling or synthetic image substitutes.

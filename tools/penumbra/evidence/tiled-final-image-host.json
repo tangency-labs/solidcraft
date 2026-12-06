@@ -1,0 +1,32 @@
+{
+  "scope": "separately registered final native tiled ImageHost executor; procedural calibration scene",
+  "solidcraft_saved_workspace_registered": false,
+  "original_opus_rendered": false,
+  "source_or_default_modified": false,
+  "backends": {
+    "radeon": {
+      "untiled_1x_equals_tiled_png_exr": true,
+      "separately_windowed_2x_exr_identical": true,
+      "oversampling_3_refused": true,
+      "active_cancellation_no_png_exr_or_preview": true,
+      "native_hosted_uhd": {
+        "size": [
+          3840,
+          2160
+        ],
+        "samples": 1,
+        "png_bytes": 48427,
+        "exr_bytes": 132745587,
+        "png_sha256": "8a803728de87db5fd3f9b7013c05a36be87bccf5198dcfa09126680149e5e1d5",
+        "exr_sha256": "6640a42ea31abefc2fd709c8f0456dcfa1db30f8d7f1bb1ef40995d8700a1334",
+        "old_host_still_refuses_same_dimensions": true
+      }
+    },
+    "software": {
+      "untiled_1x_equals_tiled_png_exr": true,
+      "separately_windowed_2x_exr_identical": true,
+      "oversampling_3_refused": true,
+      "active_cancellation_no_png_exr_or_preview": true
+    }
+  }
+}

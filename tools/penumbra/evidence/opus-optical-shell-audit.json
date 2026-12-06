@@ -1,0 +1,103 @@
+{
+  "scope": "body-local optical shell audit, no solved placement and no render admission",
+  "original_shells": 30,
+  "original_triangles": 192198,
+  "topology_contact_and_exact_plane_pass": 29,
+  "certified_local_triangles": 192148,
+  "robust_plane_fallback_count": 4,
+  "largest_shell": {
+    "triangles": 89600,
+    "exact_planes": 89600,
+    "contact_index_bytes": 15450616,
+    "index_visits": 17490250,
+    "exact_pair_tests": 918978,
+    "cpu_milliseconds": 549
+  },
+  "retained_triangle_count_in_refusal": 50,
+  "archive_F64_pair_witnesses_confirmed": 2,
+  "retained_F32_pair_witnesses_confirmed": 2,
+  "synthetic": {
+    "triangles": 65536,
+    "volume_mm3": 85.33333333333333,
+    "exact_planes": 4,
+    "contact_index_bytes": 8389112,
+    "index_visits": 6472688,
+    "exact_pair_tests": 519642
+  },
+  "closed_mesh_unit_tests_passed": 11,
+  "original_inputs_unchanged": true,
+  "production_limits_unchanged": true,
+  "render_launched": false,
+  "source_F64_clipped_crossing_length_mm": 5.783806863233,
+  "paired_world_diagnostics": {
+    "world_bounds_verified": 30,
+    "max_world_aabb_error_mm": 0.0,
+    "conservative_optical_pairs": 2,
+    "observable_pairs": [
+      [
+        {
+          "precision": "f32",
+          "triangles": [
+            89600,
+            2352
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 6.815535944612915e-17
+        },
+        {
+          "precision": "f64",
+          "triangles": [
+            89600,
+            2352
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 1.2719975496098262e-16
+        }
+      ],
+      [
+        {
+          "precision": "f32",
+          "triangles": [
+            89600,
+            5880
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 7.857397533842187e-17
+        },
+        {
+          "precision": "f64",
+          "triangles": [
+            89600,
+            5880
+          ],
+          "index_visits": 179200,
+          "triangle_pairs_after_bounds": 0,
+          "surface_contact": false,
+          "three_face_centroid_winding_witness_both_directions": "outside",
+          "max_winding_residual": 6.484039432021075e-17
+        }
+      ]
+    ]
+  },
+  "optical_opaque_world_diagnostics": {
+    "other_pairs": 134,
+    "other_placements_verified": 91,
+    "other_triangles": 191980,
+    "max_other_aabb_error_mm": 0.0,
+    "scope": "surface contacts only; no opaque closure or containment certification",
+    "tested": 134,
+    "contact_confirmed_both": 3,
+    "no_surface_contact_both": 131,
+    "contact_F64_only": 0,
+    "contact_F32_only": 0
+  }
+}

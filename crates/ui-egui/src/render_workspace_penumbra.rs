@@ -21,6 +21,17 @@ fn ready(app: &SolveApp) -> bool {
 
 fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     let v = &app.render_workspace.view;
+    // With no manual overrides, a clean saved GPU shot is authoritative for
+    // camera, lighting, bindings and job options. Other launches retain the
+    // existing transient draft path rather than silently discarding edits.
+    use solidcraft_engine::doc::render_settings::RenderJob;
+    if !manual
+        && !v.dirty
+        && v.clean_persisted
+        && app.session.doc.render.setups.get(&v.name).is_some_and(|s| matches!(s.job, Some(RenderJob::GpuPath { .. })))
+    {
+        return Ok(json!({"setup":v.name,"experimental_executor":"wavefront_v2"}));
+    }
     // Keep saved/open shape, camera, bindings and feature intent; make only
     // this launch explicit. The host is the authority on unsupported effects.
     let mut setup = RenderSetup { camera: app.cam, job: None, ..v.draft.clone() };

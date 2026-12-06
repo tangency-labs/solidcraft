@@ -36,6 +36,12 @@ impl AtlasPolicy {
         }
     }
 }
+/// Keep the standard conventions for small jobs; the extended lane is
+/// explicitly limited to its qualified 512-square legacy source textures.
+pub(super) fn tiled_atlas_policy(maps:&RuntimeTextures) -> AtlasPolicy {
+    if maps.bindings().len() > MAX_BINDINGS {AtlasPolicy::ExtendedAuthored} else {AtlasPolicy::Standard}
+}
+
 const LEGACY_SAMPLER: &str = include_str!("../path/textures.wgsl");
 
 pub(super) fn validate(gpu: &Device, maps: &RuntimeTextures, scene: &ProductScene, origin: Vec3, options: JobOptions, policy: AtlasPolicy) -> Result<u64> {
