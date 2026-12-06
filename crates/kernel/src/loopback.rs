@@ -1031,7 +1031,7 @@ mod tests {
                 crate::chamfer_vertices(&held, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap(),
             )
         });
-                let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
+        let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
         let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
         for (what, got, want) in [
             ("fillet", &rounded, &want_fillet),
