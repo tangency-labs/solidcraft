@@ -1,4 +1,7 @@
 //! Native qualification for the final film path. The geometry is procedural, not Opus.
+#[path = "support/exr_publication.rs"]
+mod exr_publication;
+use exr_publication::stage_and_publish;
 use solidcraft_geom::{Mesh, MeshGeom};
 use solidcraft_gpu::wavefront::{self, FilmPlan, render_linear_scanlines};
 use solidcraft_kernel_api::Vec3;
@@ -12,7 +15,7 @@ use solidcraft_render::{
 use solidcraft_viewport::Camera;
 use std::{
     error::Error,
-    fs::{self, File},
+    fs,
     io::BufWriter,
     path::Path,
     sync::Arc,
@@ -66,35 +69,6 @@ fn request(width: u32, height: u32) -> ImageRequest {
     }
 }
 
-fn stage_and_publish(
-    out: &Path,
-    encode: impl FnOnce(File) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    let temporary = out.with_extension("incomplete");
-    // Reserve ownership before entering the cleanup path. An earlier
-    // invocation's staging file must survive a create_new collision.
-    let file = File::options()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
-    let result = encode(file).and_then(|()| fs::hard_link(&temporary, out).map_err(Into::into));
-    match (result, fs::remove_file(&temporary)) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(cause), Ok(())) => Err(cause),
-        (Err(cause), Err(cleanup)) => Err(format!(
-            "{cause}; could not remove stage {}: {cleanup}",
-            temporary.display()
-        )
-        .into()),
-        (Ok(()), Err(cleanup)) => Err(format!(
-            "{} was published, but could not remove stage {}: {cleanup}",
-            out.display(),
-            temporary.display()
-        )
-        .into()),
-    }
-}
-
 fn master(
     out: &Path,
     scene: &ProductScene,
@@ -103,8 +77,8 @@ fn master(
     plan: FilmPlan,
 ) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
-    stage_and_publish(out, |file| {
-        let cancel = CancelToken::default();
+    let cancel = CancelToken::default();
+    stage_and_publish(out, &cancel, |file| {
         let mut writer =
             ExrScanlineWriter::new(BufWriter::new(file), req.width, req.height, cancel.clone())?;
         render_linear_scanlines(scene, req, opt, plan, &cancel, |i, p| {
@@ -274,8 +248,10 @@ mod tests {
         let out = dir.0.join("frame.exr");
         let stage = out.with_extension("incomplete");
         fs::write(&stage, b"another run").unwrap();
-        let error =
-            stage_and_publish(&out, |_| panic!("preexisting stage was opened")).unwrap_err();
+        let error = stage_and_publish(&out, &CancelToken::default(), |_| {
+            panic!("preexisting stage was opened")
+        })
+        .unwrap_err();
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::AlreadyExists
@@ -289,7 +265,7 @@ mod tests {
         let dir = OutputDir::new();
         let out = dir.0.join("frame.exr");
         fs::write(&out, b"existing").unwrap();
-        let err = stage_and_publish(&out, |mut file| {
+        let err = stage_and_publish(&out, &CancelToken::default(), |mut file| {
             file.write_all(b"new")?;
             file.sync_all()?;
             Ok(())
