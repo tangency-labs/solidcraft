@@ -6,14 +6,15 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
-//! The comparison is on the exact geometry, within each vertex's own tolerance: topology counts,
-//! every vertex's place and every face's surface. Rounding that differs between builds and
-//! operating systems stays far inside it.
+//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts
+//! and every vertex's place, then points along every edge and every face's surface. An edge or a
+//! face held another way is the same, so those count only when the volume or the area changed
+//! too. Rounding that differs between builds and operating systems stays far inside it.
 
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
-use super::remove_history::{FrozenPayload, freeze};
+use super::remove_history::{FrozenPayload, freeze, moved};
 use crate::{Session, Snapshot};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
@@ -45,10 +46,66 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     if let Some(moved) = moved_vertex(a, b) {
         return Some(with_volume(moved, saved, rebuilt));
     }
-    if let Some(face) = changed_face(a, b) {
-        return Some(with_volume(face, saved, rebuilt));
+    // An edge or a face held another way (a plane by another of its points, a circle from
+    // another start) is the same; one that really changed shape between the same corners (a
+    // straight edge become an arc, a face bulging another way) changes the volume or the area.
+    if let Some(what) = moved_edge(a, b).or_else(|| changed_face(a, b))
+        && !same_measure(a, b)
+    {
+        return Some(with_volume(what, saved, rebuilt));
     }
     None
+}
+
+/// The same volume and area, to a ten-millionth of their size (what integrating the same
+/// faces again gives).
+fn same_measure(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    let (Ok(x), Ok(y)) = (solidcraft_kernel::measure(a), solidcraft_kernel::measure(b)) else { return false };
+    let close = |p: f64, q: f64| (p - q).abs() <= 1e-7 * p.abs().max(q.abs()).max(1.0);
+    close(x.volume, y.volume) && close(x.area, y.area)
+}
+
+/// An edge of `a` with points (at a quarter, half and three quarters of it) on no edge of `b`
+/// within tolerance, said in plain words: a straight edge that became an arc between the same
+/// corners.
+fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
+    let tol = body_tolerance(a).max(body_tolerance(b));
+    let theirs: Vec<_> = (0..b.edge_count()).map(|j| b.edge_exact(j)).collect();
+    let on = |j: usize, p: [f64; 3]| {
+        theirs
+            .get(j)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| matches!(solidcraft_kernel::curves::closest_point(e.parameters(), p, tol), Ok(Some(c)) if c.distance <= tol + BASE_TOL))
+    };
+    for i in 0..a.edge_count() {
+        let Some(curve) = a.edge_curve(i) else { continue };
+        let same_place = b.edge_curve(i);
+        let [t0, t1] = curve.interval();
+        for f in [0.25, 0.5, 0.75] {
+            let Some(q) = curve.point(t0 + f * (t1 - t0)).filter(|p| p.is_finite()) else { continue };
+            // The edge in the same place, held the same way, has the same point there.
+            let there = same_place.as_ref().and_then(|c| {
+                let [u0, u1] = c.interval();
+                c.point(u0 + f * (u1 - u0))
+            });
+            if there.is_some_and(|r| r.dist(q) <= tol + BASE_TOL) {
+                continue;
+            }
+            let p = [q.x, q.y, q.z];
+            if on(i, p) {
+                continue;
+            }
+            if theirs.len() > MAX_FACE_SCAN || !(0..theirs.len()).any(|j| on(j, p)) {
+                return Some(format!("its edge through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
+            }
+        }
+    }
+    None
+}
+
+/// The largest of `body`'s vertex tolerances, and never under [`BASE_TOL`].
+fn body_tolerance(body: &solidcraft_kernel::Body) -> f64 {
+    (0..body.vertex_count()).filter_map(|i| body.vertex_tolerance(i)).filter(|t| t.is_finite()).fold(BASE_TOL, f64::max)
 }
 
 /// `what` and, when the volumes differ, both of them.
@@ -109,7 +166,7 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Opt
 /// A face of `a` whose surface no face of `b` has, within tolerance, said in plain words.
 fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
     let n = a.face_count();
-    let tol = (0..a.vertex_count()).filter_map(|i| a.vertex_tolerance(i)).filter(|t| t.is_finite()).fold(BASE_TOL, f64::max);
+    let tol = body_tolerance(a);
     let theirs: Vec<_> = (0..b.face_count()).map(|j| b.face_exact(j)).collect();
     for i in 0..n {
         let Some(mine) = a.face_exact(i) else { continue };
@@ -150,85 +207,151 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     }
     let before = Snapshot::of(s, LABEL);
     let mut doc: Document = (*s.doc).clone();
-    let taken = |doc: &Document, n: &str| doc.features.iter().any(|f| f.name == n);
-    let free = |doc: &Document, n: String| if taken(doc, &n) { solidcraft_doc::copy_name(&n, |c| taken(doc, c)) } else { n };
-    let mut at = doc.marker.unwrap_or(doc.features.len()).min(doc.features.len());
-    let mut kept: Vec<(String, String, String)> = Vec::new();
+    let mut kept: Vec<Kept> = Vec::new();
     let mut warnings = Vec::new();
+    let not_kept = |name: &str, why: &str, how: &str| {
+        format!(
+            "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
+        )
+    };
     for (body, why, still_built) in &changes {
         let why = why.clone().unwrap_or_default();
-        let frozen = match freeze(s, body) {
-            Ok(frozen) => frozen,
-            Err(e) => {
-                warnings.push(format!(
-                    "{} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept: {e}",
-                    body.name
-                ));
-                continue;
-            }
-        };
-        let (step, records) = match &frozen.payload {
-            FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
-            FrozenPayload::Step(st) => (st.clone(), None),
-        };
-        let component = frozen.component;
-        let mut added = Vec::new();
-        if *still_built {
-            let name = free(&doc, format!("Remove {}", body.name));
-            if let Ok(id) = doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(body.name.clone())] }, Some(&name)) {
-                added.push(id);
-            }
+        match keep_body(s, &mut doc, body, *still_built) {
+            Ok(k) => kept.push(Kept { why, ..k }),
+            Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
-        let base_name = free(&doc, format!("{} Saved Model", body.name));
-        let Ok(base) = doc.add_feature(
-            FeatureKind::Import { file: body.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None },
-            Some(&base_name),
-        ) else {
-            continue;
-        };
-        added.push(base);
-        // Added at the end: they go where the history marker is, in the order they were added.
-        let moved: Vec<_> = added.iter().filter_map(|id| doc.feature(*id).cloned()).collect();
-        doc.features.retain(|f| !added.contains(&f.id));
-        for mut f in moved {
-            f.component = component;
-            if f.id == base {
-                f.body_names = vec![body.name.clone()];
-            }
-            doc.features.insert(at.min(doc.features.len()), f);
-            at += 1;
-        }
-        if let Some(marker) = doc.marker.as_mut() {
-            *marker = at;
-        }
-        kept.push((body.name.clone(), why, base_name));
     }
     if kept.is_empty() {
         return warnings;
     }
     s.set_doc(doc);
     s.refresh();
-    // Each kept body must now be its saved shape; what is not is said, and when none is the
-    // rebuild stays as it was.
-    let now = s.model.state();
-    let (good, bad): (Vec<_>, Vec<_>) =
-        kept.into_iter().partition(|(name, _, _)| saved_state.body(name).is_some_and(|body| difference(body, now.body(name)).is_none()));
-    for (name, why, _) in &bad {
-        warnings.push(format!(
-            "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be brought back"
-        ));
-    }
-    if good.is_empty() {
-        let doc = before.doc.clone();
-        s.set_doc((*doc).clone());
+    // Each kept body must now be its saved shape. One that is not keeps its rebuild: its features
+    // go again, and the rest are checked once more.
+    loop {
+        let now = s.model.state();
+        let bad: Vec<usize> = kept
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| saved_state.body(&k.body).is_none_or(|body| difference(body, now.body(&k.body)).is_some()))
+            .map(|(i, _)| i)
+            .collect();
+        if bad.is_empty() {
+            break;
+        }
+        let mut doc: Document = (*s.doc).clone();
+        for i in bad.iter().rev() {
+            let k = kept.remove(*i);
+            warnings.push(not_kept(&k.body, &k.why, "it did not come back the same"));
+            doc.features.retain(|f| !k.features.contains(&f.id));
+            if let Some(marker) = doc.marker.as_mut() {
+                *marker = marker.saturating_sub(k.features.len());
+            }
+        }
+        if kept.is_empty() {
+            // Nothing is kept: the design is as it opened, nothing to undo.
+            s.set_doc((*before.doc).clone());
+            s.refresh();
+            return warnings;
+        }
+        s.set_doc(doc);
         s.refresh();
-        return warnings;
     }
     s.undo.push(before);
-    for (name, why, feature) in good {
+    for k in kept {
         warnings.push(format!(
-            "{name} came out differently when this version of SolidCraft rebuilt the design ({why}). The body as it was saved is kept, as the base feature {feature}; Undo shows the rebuilt one instead"
+            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}; Undo shows the rebuilt one instead",
+            k.body, k.why, k.base
         ));
     }
     warnings
+}
+
+/// A body kept as it was saved: its name, how its rebuild differed, the base feature's name and
+/// the features added for it.
+#[derive(Default)]
+struct Kept {
+    body: String,
+    why: String,
+    base: String,
+    features: Vec<u64>,
+}
+
+/// Put the saved `body` in `doc` where the history marker is: a Remove feature for the rebuilt
+/// one (when `still_built`) and a base feature with its B-rep, with what names its faces (an
+/// appearance, a print face, a joint) moved to the base feature's faces. All or nothing: on an
+/// error `doc` is as it was.
+fn keep_body(s: &Session, doc: &mut Document, body: &ModelBody, still_built: bool) -> crate::Result<Kept> {
+    let frozen = freeze(s, body)?;
+    let (step, records) = match &frozen.payload {
+        FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
+        FrozenPayload::Step(st) => (st.clone(), None),
+    };
+    let taken = |doc: &Document, n: &str| doc.features.iter().any(|f| f.name == n);
+    let free = |doc: &Document, n: String| if taken(doc, &n) { solidcraft_doc::copy_name(&n, |c| taken(doc, c)) } else { n };
+    let mut next = doc.clone();
+    let mut added = Vec::new();
+    if still_built {
+        let name = free(&next, format!("Remove {}", body.name));
+        added.push(next.add_feature(FeatureKind::Remove { bodies: vec![BodyName(body.name.clone())] }, Some(&name))?);
+    }
+    let base_name = free(&next, format!("{} Saved Model", body.name));
+    let base = next.add_feature(
+        FeatureKind::Import { file: body.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None },
+        Some(&base_name),
+    )?;
+    added.push(base);
+    // Added at the end: they go where the history marker is, in the order they were added.
+    let mut at = next.marker.unwrap_or(next.features.len()).min(next.features.len());
+    let placed: Vec<_> = added.iter().filter_map(|id| next.feature(*id).cloned()).collect();
+    next.features.retain(|f| !added.contains(&f.id));
+    for mut f in placed {
+        f.component = frozen.component;
+        if f.id == base {
+            f.body_names = vec![body.name.clone()];
+        }
+        next.features.insert(at.min(next.features.len()), f);
+        at += 1;
+    }
+    if let Some(marker) = next.marker.as_mut() {
+        *marker = at;
+    }
+    // The saved body's face names, each to the base feature's face it became (a name two faces
+    // share is left alone).
+    let mut map: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    for (k, old) in frozen.names.iter().enumerate() {
+        if old.is_empty() {
+            continue;
+        }
+        let new = frozen.faces.get(k).copied().flatten().map(|i| format!("F{base}:face:{i}"));
+        map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
+    }
+    let map: std::collections::BTreeMap<String, Option<String>> = map.into_iter().filter(|(_, new)| new.is_some()).collect();
+    let none = std::collections::BTreeMap::new();
+    let none_bodies = std::collections::BTreeMap::new();
+    let rename = |text: &str| -> Option<String> {
+        if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
+            return None;
+        }
+        let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+        let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok()?;
+        (mapped != baseline).then_some(mapped)
+    };
+    for joint in &mut next.assembly.joints {
+        moved(joint, &rename)?;
+    }
+    for face in next.appearances.faces.iter_mut().filter(|face| face.body == body.name) {
+        if let Some(new) = face.name.as_deref().and_then(rename) {
+            face.name = Some(new);
+        }
+    }
+    for target in next.print_faces.values_mut().filter(|target| target.body == body.name) {
+        if let Some(new) = rename(&target.name) {
+            target.name = new;
+            target.origin_feature = base;
+            target.certificate = None;
+        }
+    }
+    *doc = next;
+    Ok(Kept { body: body.name.clone(), why: String::new(), base: base_name, features: added })
 }
