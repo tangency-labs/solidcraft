@@ -610,6 +610,67 @@ fn a_click_on_a_small_rim_measures_the_rim_not_its_woken_centre() {
     assert!(matches!(picked.as_slice(), [Sel::Edge { .. }]), "{picked:?}");
 }
 
+/// A 30 x 40 x 12 box in the iso view, fitted, with Measure open on its two top corners.
+fn measuring_two_box_corners() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 12, "body_name": "Box"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(4);
+    h.app.start("inspect.measure");
+    for corner in [[0, 0, 12], [30, 40, 12]] {
+        h.step(&json!({"click":{"world":corner}})).unwrap();
+    }
+    assert_eq!(measure_picks(&h), 2);
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 50.).abs() < 1e-6, "{}", result(&h));
+    h
+}
+
+/// Empty space at the left edge of the viewport, away from the part and the view overlays.
+fn empty_viewport_point(h: &Harness) -> [f32; 2] {
+    let rect = h.app.viewport.rect.unwrap();
+    [rect.left() + 12., rect.center().y]
+}
+
+/// #11331: a click on empty space clears Measure's picks and readout and keeps Measure open,
+/// waiting for the next pick, as the field's Clear the selection button does.
+#[test]
+fn measuring_and_clicking_empty_space_clears_the_picks_and_keeps_measure_open() {
+    let mut h = measuring_two_box_corners();
+    let [x, y] = empty_viewport_point(&h);
+    h.step(&json!({"click":[x, y]})).unwrap();
+    let dialog = h.app.dialog.as_ref().expect("Measure stays open");
+    assert!(matches!(dialog.kind, Kind::Measure { result: None, .. }), "the readout is cleared: {:?}", dialog.kind);
+    assert!(dialog.inputs[0].items.is_empty(), "{:?}", dialog.inputs[0].items);
+    assert!(dialog.awaiting_pick, "Measure waits for the next pick");
+    // The next measurement starts straight away.
+    h.step(&json!({"click":{"world":[0, 0, 12]}})).unwrap();
+    assert!(matches!(h.app.dialog.as_ref().unwrap().inputs[0].items.as_slice(), [Sel::Vertex { .. }]));
+    h.step(&json!({"click":{"world":[30, 0, 12]}})).unwrap();
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 30.).abs() < 1e-6, "{}", result(&h));
+}
+
+/// A click while the view is moving (an orbit, a pan or a view animation ending) does not pick,
+/// so it is not a click on empty space: Measure keeps its picks (#11331).
+#[test]
+fn a_click_that_ends_a_view_move_keeps_the_measure_picks() {
+    let mut h = measuring_two_box_corners();
+    let [x, y] = empty_viewport_point(&h);
+    let mut moving = solidcraft_viewport::CameraAnim::new(h.app.cam, h.app.cam, 0.0);
+    moving.duration = 1e9;
+    h.app.cam_anim = Some(moving);
+    h.step(&json!({"click":[x, y]})).unwrap();
+    assert!(h.app.cam_anim.is_some(), "the view was still moving when the click came");
+    h.app.cam_anim = None;
+    h.frames(2);
+    assert_eq!(measure_picks(&h), 2, "{:?}", h.app.dialog.as_ref().unwrap().inputs[0].items);
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 50.).abs() < 1e-6, "{}", result(&h));
+}
+
 /// In a sketch, hovering a line wakes its middle, and a click there takes the middle, not the
 /// line it lies on (#5912).
 #[test]
