@@ -118,23 +118,31 @@ impl SolveApp {
         self.module_presentation.agent.reply();
     }
 
+    /// Apply queued intents now, without painting (see `ui.intent` in control.rs).
+    pub(crate) fn apply_module_intents(&mut self, ctx: &egui::Context) {
+        self.run_module_frame(ctx, None);
+    }
+
     pub(crate) fn present_modules(&mut self, ui: &mut egui::Ui) {
         self.run_module_frame(&ui.ctx().clone(), Some(ui));
     }
 
     fn run_module_frame(&mut self, ctx: &egui::Context, ui: Option<&mut egui::Ui>) {
         let mut rt = std::mem::take(&mut self.ui_runtime);
-        if ui.is_some() && self.module_wanted("status") {
+        let painting = ui.is_some();
+        if painting && self.module_wanted("status") {
             if !rt.visible.contains("status")
                 && let Ok(id) = ModuleId::new("status")
             {
                 rt.visible.insert(id);
             }
-        } else {
+        } else if painting || !self.module_wanted("status") {
             rt.visible.remove("status");
         }
         let mut state = std::mem::take(&mut self.module_presentation);
-        state.painted = ui.is_some().then(|| (ctx.cumulative_frame_nr(), self.session.uid));
+        if painting {
+            state.painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        }
         let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
         let mut report = rt.frame(self, &mut host);
         self.ui_runtime = rt;

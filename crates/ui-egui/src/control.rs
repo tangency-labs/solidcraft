@@ -953,7 +953,15 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
             if req.method == "ui.intent" {
                 return match app.post_module_intents(ctx, &p, req.reply.clone()) {
-                    Ok(()) => Outcome::Deferred,
+                    Ok(()) => {
+                        // A caller with folders is authorised against this design and scope only:
+                        // apply its intents now, inside them, rather than in a later frame where
+                        // another request may have switched designs. The reply still follows the frame.
+                        if stored.is_some() {
+                            app.apply_module_intents(ctx);
+                        }
+                        Outcome::Deferred
+                    }
                     Err(e) => err(e),
                 };
             }
@@ -2902,6 +2910,26 @@ pub(crate) mod tests {
             );
             assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
         }
+    }
+
+    #[test]
+    fn control_scoped_intent_applies_inside_its_request() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let folder = std::env::temp_dir();
+        let mut params = units_intent();
+        params["allow_paths"] = json!([folder.to_string_lossy()]);
+        let (req, rx) = ControlRequest::new("ui.intent", params);
+        assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+        // Applied before any later request can switch designs; answered after the frame.
+        assert!(h.app.viewport.context_menu.is_some());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(h.call("ui.describe", json!({"module":"status"}))["result"]["modules"][0]["visible"], true);
+        h.frame();
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["result"]["results"], json!([{"node":"status/units","outcome":"handled"}]));
     }
 
     #[test]
