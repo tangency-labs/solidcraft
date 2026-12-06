@@ -2439,7 +2439,6 @@
   "document.save_selected": "Auswahl speichern",
   "document.tab_unsaved_changes": "Ungespeicherte Änderungen",
   "document.unsaved_changes": "{name} enthält ungespeicherte Änderungen. Wenn Sie nicht speichern, gehen sie verloren.",
-  "drawing.template_saved_as_scdwg": "Gespeichert als {name} (Vorlagen mit Bildern werden als .scdwg gespeichert)",
   "drawing_export.cancelled": "Blattexport abgebrochen",
   "drawing_export.exporting": "Blatt wird exportiert",
   "drawing_export.progress.rows": "Die Zeilen des Blatts werden gezeichnet",

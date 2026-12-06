@@ -1011,6 +1011,33 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!(read(&run(&mut s, ADD, ordinate(&far, json!([h10])))), ["50.00"]);
 }
 
+/// A corner 30 mm above the origin has a zero horizontal ordinate. On paper the origin's
+/// leader and 0 cover that distance, and the corner 80 mm along still gets its own leader.
+#[test]
+fn an_ordinate_set_prints_one_zero_at_its_origin() {
+    use solidcraft_geom::paper::Item;
+
+    let (mut s, view) = front_view();
+    let kind = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[0, 0, 30], [80, 0, 0]], "direction": "horizontal"}});
+    let added = add(&mut s, view, kind);
+    assert_eq!(added["status"].as_str(), Some("ok"), "{added}");
+
+    let sheet = sheet_now(&s);
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == id).unwrap();
+    let labels: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["0", "80.00"]);
+    let (leaders, _, _) = drawn_parts(&sheet, &added);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+}
+
 /// Each leader of ordinate set `added` on `sheet`, from its point out: its start, how far that is from
 /// the nearest solid line of a view (exactly), how much of the leader lies within 0.05 mm of one
 /// (sampled every 0.01 mm), and its far end. With the box round the views' solid lines.
@@ -1224,6 +1251,27 @@ fn an_ordinate_sets_preview_keeps_off_the_view_beside_its_own_as_the_sheet_will(
     assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
 }
 
+/// A preview reads a view changed since the page last drew it as the sheet will draw it, not as it was. The
+/// block and its top view 15 mm above, as above, shown; then the top view goes to 1:4, 15 by 10 mm, well
+/// clear of a set 10 above the block. The preview draws the set there, as the sheet does, not below it as
+/// the top view's old box would put it.
+#[test]
+fn an_ordinate_sets_preview_reads_a_view_changed_since_the_page_drew_it_as_the_sheet_will() {
+    let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0});
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(others[0]), "set": {"scale": "1:4"}}));
+    let preview = preview_scene(&s, &params).unwrap_or_else(|e| panic!("preview_scene: {e}"));
+    let set = run(&mut s, ADD, params);
+    let sheet = sheet_now(&s);
+    let (drawn, block) = (drawn_box(&sheet, &set), view_boundary(&sheet, front));
+    assert!(drawn.min.y > block.max.y, "the sheet draws the set {drawn:?} below the block {block:?}");
+    let previewed = crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts);
+    assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
+}
+
 /// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
 /// as it is: the drawing's standing, which reads every sheet's views at once, still has it current.
 #[test]
@@ -1273,6 +1321,35 @@ fn an_ordinate_set_kept_off_another_view_never_leaves_the_paper() {
     assert!(findings.iter().all(|f| f["kind"] != "outside_sheet"), "{check}");
     let over: Vec<_> = findings.iter().filter(|f| f["kind"] == "overlapping_views").map(|f| f["object"]["id"].clone()).collect();
     assert_eq!(over, [set["dimension"].clone()], "{check}");
+}
+
+/// A set stays inside its sheet's drawing space, not only on the paper: ISO 5457 and ASME Y14.1 keep the
+/// drawing inside the border, as a view is held ([`crate::drawing_view::Room`]). The block from the
+/// front 28 mm above the paper's bottom edge, 18 above the border: a set along its bottom corners, 10
+/// below, would stay on the paper but run its numbers past the border into the margin. It goes 10 above
+/// instead, where the drawing space holds it, and stays clear of the title block.
+#[test]
+fn an_ordinate_set_keeps_inside_the_border_not_only_on_the_paper() {
+    let (mut s, front, _) = the_block_beside(&[]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [120.0, 38.0]}}}));
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 0.0], "targets": [[60.0, 0.0, 0.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": -10.0}));
+    let sheet = sheet_now(&s);
+    let block = view_boundary(&sheet, front);
+    assert!((block.min.y - 28.0).abs() < 1e-6, "{block:?}");
+    let d = s.drawing("test").unwrap().clone();
+    let room = crate::drawing_view::Room::on(&d.sheets[0], "test").unwrap();
+    assert!(room.space.min.y > 0.0 && room.space.min.y < block.min.y, "the border lies between the paper's edge and the block: {room:?}");
+    let drawn = drawn_box(&sheet, &set);
+    assert!(room.holds(&drawn), "the set {drawn:?} leaves the drawing space {room:?}");
+    let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    for (start, _, _, end) in &leaders {
+        assert!((start.y - (block.max.y + GAP_MM)).abs() < 1e-6 && (end.y - (block.max.y + 10.0)).abs() < 1e-6, "{start:?} to {end:?}");
+    }
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().cloned().unwrap_or_default();
+    assert!(findings.iter().all(|f| f["kind"] != "outside_sheet"), "{check}");
 }
 
 /// Where no place keeps a set off the views round its own, it stays where it was and Check Drawing lists
@@ -1754,6 +1831,65 @@ fn an_overall_size_reads_to_the_tangent_of_a_round_end() {
     let (mut s, view) = drawn_from(s, NamedView::Top);
     let across = add(&mut s, view, json!({"overall": {"body": "Shaft"}}));
     reads(&across, 32.0, "32.00");
+}
+
+/// An overall size of a round body is its diameter where no two flat faces bound it (#25951): a
+/// disc of radius 20 and height 10 along Z, called Disc, seen side on from the front, is Ø40 wide
+/// between its silhouettes (the cylinder kind) and 10 high between its end faces (the faces kind,
+/// as before). Seen end on from the top, it is Ø40 across its rim's circle both ways (a diameter).
+/// A box still reads between its two flat faces.
+#[test]
+fn an_overall_size_of_a_round_body_is_its_diameter() {
+    let disc = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Disc"}));
+        s
+    };
+    let (mut s, front) = drawn_from(disc(), NamedView::Front);
+    let width = add(&mut s, front, json!({"overall": {"body": "Disc"}}));
+    reads(&width, 40.0, "Ø40.00");
+    assert_eq!(width["exact"], json!(true), "{width}");
+    assert!(width["record"]["kind"]["cylinder"]["face"]["body"] == "Disc", "{width}");
+    let height = add(&mut s, front, json!({"overall": {"body": "Disc", "direction": "vertical"}}));
+    reads(&height, 10.0, "10.00");
+    assert!(height["record"]["kind"].get("faces").is_some(), "{height}");
+
+    let (mut s, top) = drawn_from(disc(), NamedView::Top);
+    for direction in ["horizontal", "vertical"] {
+        let across = add(&mut s, top, json!({"overall": {"body": "Disc", "direction": direction}}));
+        reads(&across, 40.0, "Ø40.00");
+        assert_eq!(across["record"]["kind"]["radial"]["diameter"], json!(true), "{direction}: {across}");
+    }
+
+    let (mut s, view) = front_view();
+    let width = add(&mut s, view, json!({"overall": {"body": "Box"}}));
+    reads(&width, 80.0, "80.00");
+    assert!(width["record"]["kind"].get("faces").is_some(), "{width}");
+}
+
+/// A shaft with one flat, Ø40 × 60 along Z with the side past x = 12 cut away, is bounded across
+/// the front view by that flat on one side and its round on the other: it reads 32, from the flat
+/// to the round's silhouette, not the round's Ø40. A ball of radius 20 cut the same way has no
+/// cylinder across from its flat (its cut circle, Ø32 too, is seen edge-on), so it is refused, as
+/// a flat on one side only, at 32.000 mm, not as flat faces in one plane.
+#[test]
+fn an_overall_size_of_a_body_with_one_flat_reads_to_its_round_or_says_why_not() {
+    let flatted = |solid: &str, params: Value| {
+        let mut s = Session::default();
+        run(&mut s, solid, params);
+        run(&mut s, "solid.box", json!({"length": 20, "width": 50, "height": 70, "corner": [12, -25, -25], "operation": "cut", "targets": ["D"]}));
+        drawn_from(s, NamedView::Front)
+    };
+    let (mut s, front) = flatted("solid.cylinder", json!({"radius": 20, "height": 20, "base": [0, 0, -10], "body_name": "D"}));
+    let across = add(&mut s, front, json!({"overall": {"body": "D"}}));
+    reads(&across, 32.0, "32.00");
+    assert!(across["record"]["kind"].get("faces").is_some(), "{across}");
+
+    let (mut s, front) = flatted("solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "D"}));
+    let e = refused(&mut s, json!({"view": ids::encode(front), "kind": {"overall": {"body": "D"}}}));
+    assert!(e.contains("a flat face square to the view's width on one side only"), "{e}");
+    assert!(e.contains("(32.000 mm)"), "{e}");
+    assert!(!e.contains("one plane"), "{e}");
 }
 
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the
