@@ -5633,11 +5633,19 @@ impl SolveApp {
             self.pen_release = self.pen_release.or(self.held_pen_release.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
-        if let Some(i) = button
-            && raw.events[..i].iter().any(issue_report::typing)
-        {
-            self.held_click = raw.events.split_off(i);
-            self.held_pen_release = self.pen_release.take();
+        if let Some(i) = button {
+            let tool_tap = self.pointers.tool_tap(true).is_some() || self.pointers.has_held_tool_tap();
+            let trailing = tool_tap && raw.events[i..].iter().any(issue_report::typing);
+            if raw.events[..i].iter().any(issue_report::typing) || trailing {
+                self.held_click = raw.events.split_off(i);
+                if trailing {
+                    // A pen or finger tap waits for typing after its button too.
+                    let (typing, clicks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_click).into_iter().partition(issue_report::typing);
+                    raw.events.extend(typing);
+                    self.held_click = clicks;
+                }
+                self.held_pen_release = self.pen_release.take();
+            }
         }
     }
 
