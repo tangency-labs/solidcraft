@@ -2849,9 +2849,9 @@ pub(crate) mod tests {
         h.frame();
         assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
         let hidden = h.call("ui.describe", json!({"all":true}));
-        assert_eq!(hidden["result"]["modules"][0]["id"], "status");
-        assert_eq!(hidden["result"]["modules"][0]["visible"], false);
-        assert_eq!(hidden["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+        let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
+        assert_eq!(status["visible"], false);
+        assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
     }
 
     #[test]

@@ -83,7 +83,11 @@ impl SolveApp {
         // A preference can hide a module before the next paint: the cached tree is
         // only reported as visible while the app still wants it shown.
         let shown = |id: &ModuleId| painted && self.ui_runtime.visible.contains(id) && self.module_wanted(std::borrow::Borrow::<str>::borrow(id));
-        let hidden = if query.all { self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id)) } else { Frame::default() };
+        let hidden = if query.all || query.module.is_some() {
+            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id))
+        } else {
+            Frame::default()
+        };
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
         let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
         agent::AgentView::describe(state.frame, modules)
