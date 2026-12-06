@@ -4416,6 +4416,9 @@ M30
         part.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
         part.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
         part.execute("file.save", &serde_json::json!({"path": path, "cache": false})).unwrap();
+        // The insert above left this STEP text among the recent imports, and a staged open now
+        // takes an import found there without reading the file: forget it, so this open reads.
+        solidcraft_kernel::forget_recent_step_imports();
 
         let ctx = crate::fonts::test_context();
         let mut app = SolveApp::new(Session::default(), Default::default());

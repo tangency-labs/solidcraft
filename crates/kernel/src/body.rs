@@ -2744,6 +2744,116 @@ impl Body {
         Ok((self.exact_bounds()?, true))
     }
 
+    /// Whether [`Body::exact_bounds`] has a populated tight bounding box cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_exact_bounds(&self) -> bool {
+        self.bounds.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_mass(&self) -> bool {
+        self.mass.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.
+    pub(crate) fn cached_mass(&self) -> Option<(f64, f64, Vec3)> {
+        self.mass.lock().ok().and_then(|g| *g)
+    }
+
+    /// Cached tight bounding box ([`Body::exact_bounds`]) if already measured on this record.
+    pub(crate) fn cached_bounds(&self) -> Option<Aabb3> {
+        self.bounds.lock().ok().and_then(|g| *g)
+    }
+
+    /// Whether this body's cached SMLib mass properties are authoritative for [`crate::measure_mass`].
+    pub(crate) fn caches_smlib_mass(&self) -> bool {
+        !self.is_mesh() && (self.own().is_some() || self.held_body().is_none())
+    }
+
+    /// Pre-populate this body's cached mass properties and/or exact bounds from a trusted local
+    /// cache entry. Only populates empty slots and ignores non-applicable bodies (mesh or external
+    /// held kernels that measure themselves).
+    pub(crate) fn seed_cached_measure(&self, mass: Option<(f64, f64, Vec3)>, bounds: Option<Aabb3>) {
+        if self.is_mesh() {
+            return;
+        }
+        if let Some(b) = bounds
+            && b.min.is_finite()
+            && b.max.is_finite()
+            && !b.is_empty()
+        {
+            let mut slot = self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert(b);
+        }
+        if let Some((volume, area, centroid)) = mass
+            && self.caches_smlib_mass()
+            && volume.is_finite()
+            && area.is_finite()
+            && area >= 0.0
+            && centroid.is_finite()
+        {
+            let mut slot = self.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert((volume, area, centroid));
+            if let Some(cell) = &self.volume
+                && let Ok(mut vslot) = cell.lock()
+            {
+                vslot.get_or_insert((0, volume));
+            }
+        }
+    }
+
+    /// Cached SMLib mass properties and tight bounds as exact IEEE-754 bit patterns, for local
+    /// persistent caches (`[volume, area, cx, cy, cz]` and `[min_x, min_y, min_z, max_x, max_y, max_z]`).
+    #[doc(hidden)]
+    pub fn cached_measure_bits(&self) -> (Option<[u64; 5]>, Option<[u64; 6]>) {
+        if self.is_mesh() {
+            return (None, None);
+        }
+        let mass = self
+            .caches_smlib_mass()
+            .then(|| self.cached_mass())
+            .flatten()
+            .map(|(v, a, c)| [v.to_bits(), a.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
+        let bounds = self
+            .cached_bounds()
+            .map(|b| [b.min.x.to_bits(), b.min.y.to_bits(), b.min.z.to_bits(), b.max.x.to_bits(), b.max.y.to_bits(), b.max.z.to_bits()]);
+        (mass, bounds)
+    }
+
+    /// Validate and seed cached mass properties and tight bounds from exact IEEE-754 bit patterns.
+    /// Returns `false` if any supplied bit pattern is non-finite, has negative area, or forms an
+    /// inverted bounding box.
+    #[doc(hidden)]
+    pub fn seed_cached_measure_bits(&self, mass_bits: Option<[u64; 5]>, bounds_bits: Option<[u64; 6]>) -> bool {
+        let mass = match mass_bits {
+            Some([v, a, cx, cy, cz]) => {
+                let (volume, area, centroid) =
+                    (f64::from_bits(v), f64::from_bits(a), Vec3::new(f64::from_bits(cx), f64::from_bits(cy), f64::from_bits(cz)));
+                if !(volume.is_finite() && area.is_finite() && area >= 0.0 && centroid.is_finite()) {
+                    return false;
+                }
+                Some((volume, area, centroid))
+            }
+            None => None,
+        };
+        let bounds = match bounds_bits {
+            Some([lx, ly, lz, hx, hy, hz]) => {
+                let (min, max) = (
+                    Vec3::new(f64::from_bits(lx), f64::from_bits(ly), f64::from_bits(lz)),
+                    Vec3::new(f64::from_bits(hx), f64::from_bits(hy), f64::from_bits(hz)),
+                );
+                if !(min.is_finite() && max.is_finite() && min.x <= max.x && min.y <= max.y && min.z <= max.z) {
+                    return false;
+                }
+                Some(Aabb3 { min, max })
+            }
+            None => None,
+        };
+        self.seed_cached_measure(mass, bounds);
+        true
+    }
+
     /// The exact box of the body's faces, edges and vertices (SMLib's tight box); a mesh body's
     /// is its triangles'. Measured once per record: a boolean asks for the box of every body it
     /// meets, and the same bodies come back feature after feature. A failure is not kept.
