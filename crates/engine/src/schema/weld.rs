@@ -132,6 +132,36 @@ mod tests {
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
     }
+    /// T355: a fillet's leg up to a plate's edge is measured once, as a number; nothing is saved,
+    /// and a pick off the joint's faces is refused in words.
+    #[test]
+    fn weld_size_up_to_measures_once_and_saves_nothing() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([8.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let edge = base
+            .edge_faces_and_points()
+            .iter()
+            .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.x - 12.0).abs() < 1e-9 && (q.z - 8.0).abs() < 1e-9))
+            .unwrap();
+        let weld = json!({"weld_type":"fillet","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let before = s.doc.clone();
+        let reply = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"edge":[12,0,8],"body":"Base","index":edge}})).unwrap();
+        assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 8.0).abs() < 1e-9), "{reply}");
+        assert_eq!(s.doc, before, "nothing saved");
+        let schema = serde_json::to_value(output_schema_for::<WeldSizeMeasured>()).unwrap();
+        assert!(conforms(&schema, &schema, &reply));
+        let refused = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[50,0,50]}}));
+        assert!(matches!(&refused, Err(crate::EngineError::BadParams { .. })), "{refused:?}");
+        assert!(refused.is_err_and(|e| e.to_string().contains("not on one of the joint's faces")));
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -368,6 +398,25 @@ pub struct WeldDeleteParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldDeleted {
     pub deleted: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Measure a fillet weld's size up to a picked edge, face or vertex, once: nothing is saved.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSizeUpToParams {
+    /// The weld as weld.create takes it; its line picks name the joint. Its sizes are not read.
+    pub weld: WeldCreateParams,
+    /// The size measured: z, a, z1 or z2 (fillet welds).
+    pub size: String,
+    /// The edge, face or fixed point (a vertex) the size goes up to.
+    pub target: WeldPickParams,
+}
+/// The size measured, for the size field.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSizeMeasured {
+    /// The size in mm.
+    pub value_mm: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
