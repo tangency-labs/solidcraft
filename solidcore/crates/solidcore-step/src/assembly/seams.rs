@@ -456,15 +456,24 @@ impl Assembly<'_> {
             }
             let Some((lo, hi, seam)) = widest else { continue };
             // Across the start: a whole number of periods from it lies inside the reach, clear of
-            // its ends (a face that only meets the start there runs inside the knots already).
+            // its ends (a face that only meets the start there runs inside the knots already), or
+            // a near-miss boundary sits just clear of `u0` while a wide free gap remains.
             let start = u0 + ((hi - u0) / period).floor() * period;
             let clear = 1e-9 * period;
             let crossing = hi - start > clear && start - lo > clear;
+            let near = 0.02 * period;
+            let near_miss = !crossing
+                && (period - (hi - lo)) > 4.0 * near
+                && [lo, hi].into_iter().any(|u| {
+                    let d = (u - u0).rem_euclid(period);
+                    let dist = d.min(period - d);
+                    dist > clear && dist < near
+                });
             if winds {
                 continue;
             }
             let at = if hi - lo < period {
-                if !crossing {
+                if !crossing && !near_miss {
                     continue;
                 }
                 // The middle of the stretch the face leaves free.

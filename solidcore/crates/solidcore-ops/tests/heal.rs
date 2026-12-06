@@ -2759,3 +2759,187 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         Err(solidcore_ops::Error::Argument)
     ));
 }
+
+#[test]
+fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
+    let mut rec = hair_step_box(3e-4, TOLS);
+    for v in &mut rec.vertices {
+        if v.point[0].abs() < 1e-9 && (v.point[1] - 5.0).abs() < 1e-9 {
+            v.tolerance = 1e-5;
+        }
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let v0 = body.volume(1e-12).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("one valid short edge should still be kept");
+    assert!(report.kept, "{report:?}");
+    assert_eq!(report.squeezed_edges, 1, "{report:?}");
+    assert_eq!(report.re_ended_edges, 4, "{report:?}");
+    assert!(!report.refused.is_empty(), "{report:?}");
+    let before = report.before.as_ref().unwrap();
+    let after = report.after.as_ref().unwrap();
+    assert!(after.failures < before.failures, "{report:?}");
+
+    let (before_rec, _) = body.to_record().unwrap();
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    assert!(
+        report.largest_bound > 0.0 && report.largest_bound <= TOLS.edge,
+        "{report:?}"
+    );
+    no_tolerance_grew(&before_rec, &after_rec, report.largest_bound);
+
+    let v1 = healed.body.volume(1e-12).unwrap();
+    assert!((v1 - v0).abs() <= 1.0, "volume drifted: {v0} -> {v1}");
+}
+
+#[test]
+fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_box, make_cylinder, BooleanOp};
+
+    let raise_tols = |rec: &mut Record, tol: f64| {
+        rec.tolerance = rec.tolerance.max(tol);
+        for e in &mut rec.edges {
+            e.tolerance = e.tolerance.max(tol);
+        }
+        for v in &mut rec.vertices {
+            v.tolerance = v.tolerance.max(tol);
+        }
+    };
+
+    // 1. Half cylinder (y >= 0) re-backed with a closed 360-deg periodic cylinder whose
+    // seam sits 0.0005 rad (~0.005 mm on R=10) from the y=0 straight edge (SmFace::Test #36).
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 10.0, 20.0).unwrap();
+    let (cyl_rec, _) = cyl.to_record().unwrap();
+    let cyl_side = cyl_rec
+        .faces
+        .iter()
+        .find(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap()
+        .clone();
+    let cutter = make_box([-15.0, -15.0, -1.0], [30.0, 15.0, 22.0]).unwrap();
+    let half_cyl = boolean(cyl, cutter, BooleanOp::Subtract).unwrap().unwrap();
+    let (mut partial_rec, _) = half_cyl.to_record().unwrap();
+    raise_tols(&mut partial_rec, 0.02);
+
+    let shift_rad = -0.0005_f64;
+    let (s, c) = det::sin_cos(shift_rad);
+    for f in &mut partial_rec.faces {
+        if !matches!(f.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let mut surf = cyl_side.surface.clone();
+        if let Surface::Cylinder { frame, .. } = &mut surf {
+            let rot = |p: [f64; 3]| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+            frame.x_axis = rot(frame.x_axis);
+            frame.y_axis = rot(frame.y_axis);
+        }
+        let mut nurbs = cyl_side.nurbs.clone();
+        let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        }) = &mut nurbs
+        {
+            for row in homogeneous.iter_mut() {
+                for h in row.iter_mut() {
+                    let nx = h[0] * c - h[1] * s;
+                    let ny = h[0] * s + h[1] * c;
+                    h[0] = nx;
+                    h[1] = ny;
+                }
+            }
+            let du = u_knots.len().saturating_sub(homogeneous.len() + 1);
+            let dv = v_knots
+                .len()
+                .saturating_sub(homogeneous.first().map_or(0, Vec::len) + 1);
+            let n_v = homogeneous.first().map_or(0, Vec::len);
+            (
+                u_knots[du],
+                u_knots[homogeneous.len()] - u_knots[du],
+                v_knots[dv],
+                v_knots[n_v] - v_knots[dv],
+            )
+        } else {
+            (0.0, std::f64::consts::TAU, 0.0, 20.0)
+        };
+        let uv_of = |p: [f64; 3]| -> [f64; 2] {
+            let a = (det::atan2(p[1], p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+            let u = u_min + a * (u_period / std::f64::consts::TAU);
+            let v = v_min + (p[2] / 20.0) * v_period;
+            [u, v]
+        };
+        f.surface = surf;
+        f.nurbs = nurbs;
+        f.domain = [
+            [
+                u_min + 0.0005 * (u_period / std::f64::consts::TAU),
+                u_min + (std::f64::consts::PI + 0.0005) * (u_period / std::f64::consts::TAU),
+            ],
+            [v_min, v_min + v_period],
+        ];
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for oe in edges {
+                let ed = &partial_rec.edges[oe.edge as usize];
+                let p0 = partial_rec.vertices[ed.vertices[0] as usize].point;
+                let p1 = partial_rec.vertices[ed.vertices[1] as usize].point;
+                let [t0, t1] = ed.interval;
+                let uv0 = uv_of(p0);
+                let uv1 = uv_of(p1);
+                oe.pcurve = Curve2::Spline {
+                    knots: vec![t0, t0, t1, t1],
+                    points: vec![uv0, uv1],
+                };
+            }
+        }
+    }
+    let (partial_body, partial_order) = Body::from_record(&partial_rec, true).unwrap();
+    let before_check = partial_body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before_check.is_valid(),
+        "expected near-miss check failure on partial cylinder"
+    );
+    let before_vol = partial_body.volume(1e-6).unwrap();
+    let before_area = partial_body.area(1e-6).unwrap();
+
+    let (healed_opt, report) =
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order).unwrap();
+    assert!(report.kept, "expected seam heal kept: {report:?}");
+    let healed = healed_opt.unwrap();
+    let after_check = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after_check.is_valid(),
+        "expected 0 failures after partial cylinder heal: {}",
+        after_check.text
+    );
+    assert!(healed.record.edges.iter().all(|e| e.uses.len() == 2));
+    assert!((healed.body.volume(1e-6).unwrap() - before_vol).abs() < 1e-4);
+    assert!((healed.body.area(1e-6).unwrap() - before_area).abs() < 1e-4);
+    assert_eq!(healed.face_source.len(), healed.record.faces.len());
+    assert!(healed
+        .face_source
+        .iter()
+        .all(|&i| i < partial_rec.faces.len()));
+    no_tolerance_grew(&partial_rec, &healed.record, 1e-6);
+
+    // 2. Clean body untouched, cancellation, and invalid face order.
+    let (clean_res, clean_rep) =
+        solidcore_ops::heal::heal_periodic_seams(&healed.body, &healed.body.to_record().unwrap().1)
+            .unwrap();
+    assert!(clean_res.is_none() && !clean_rep.kept);
+
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let cancelled = solidcore_ops::cancel::within(&token, || {
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order)
+    });
+    assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
+
+    let mut bad_order = partial_order.clone();
+    bad_order.faces.pop();
+    assert!(matches!(
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &bad_order),
+        Err(solidcore_ops::Error::Argument)
+    ));
+}
