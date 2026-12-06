@@ -90,6 +90,34 @@ fn the_edge_weld_caps_the_clearance_round_the_tab_in_one_piece() {
     assert!(matches!(slot_cap(&slot, &plate, Some(0.3), false), Err(SlotRefusal::CapTooNarrow { .. })));
 }
 
+/// Welding all the joints found round the flush tab: its four seams get one butt weld, or one edge
+/// weld, on the first; the other three are left as the same slot. That one weld fills the whole
+/// clearance.
+#[test]
+fn welding_all_found_joints_round_a_flush_tab_gives_its_slot_one_weld() {
+    use crate::weld::WeldSettings;
+    use crate::weld_build::build_weld;
+    use crate::weld_joints::{DEFAULT_REACH_MM, JointKind, NotApplied, find_joints_among, welds_on_joints};
+    let ([plate, tab], _) = flush_tab(0.3);
+    let parts = [&plate, &tab];
+    let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap();
+    let flush: Vec<usize> = (0..joints.len()).filter(|&i| joints[i].joint.kind == JointKind::Flush).collect();
+    assert_eq!(flush.len(), 4, "{joints:?}");
+    for (weld_type, w) in [("butt", None), ("edge", Some(3.0))] {
+        let template =
+            WeldSettings { weld_type: weld_type.into(), size: w.map(|w| ("w".to_owned(), w)).into_iter().collect(), ..WeldSettings::default() };
+        let made = welds_on_joints(&template, &joints, &parts, &["plate", "tab"]);
+        assert_eq!(made.welds.len(), 1, "{weld_type}: {:?}", made.not_applied);
+        assert_eq!(made.welds[0].0, flush[0], "{weld_type}: on the first seam");
+        let same: Vec<usize> = made.not_applied.iter().filter(|(_, why)| *why == NotApplied::SameSlot).map(|(i, _)| *i).collect();
+        assert_eq!(same, flush[1..].to_vec(), "{weld_type}");
+        if weld_type == "butt" {
+            let bodies = build_weld(&made.welds[0].1, &[("plate", &plate), ("tab", &tab)]).unwrap().bodies;
+            close(bodies[0].volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 6.0, "the one butt weld");
+        }
+    }
+}
+
 /// From a weld's settings, as the weld tool saves them: the two tops picked beside one seam (as
 /// welding a found flush joint picks them). The butt weld fills the clearance all round; the edge
 /// weld 3 wide caps it all round, a quarter of its width high.
