@@ -636,10 +636,12 @@ pub(crate) fn preview_cache(s: &Session) -> Cache {
     let state = s.pending_moves.is_empty().then(|| s.world_state().ok()).flatten();
     let boxes = match (source, s.drawing("drawing.dimension.preview"), state) {
         (Some(source), Ok(d), Some(state)) => {
+            // One for every view: it works out once whether the design is in the configuration views name.
+            let sessions = ViewSessions::new(s);
             let current = |id: u64, entry: &Entry| {
                 let Ok(view) = d.resolve_view(id) else { return false };
                 let view = DrawnView::new(s, view);
-                !entry.retold && source.fresh(id, &state, &view) && ViewSessions::new(s).choice(&view).is_placed()
+                !entry.retold && source.fresh(id, &state, &view) && sessions.choice(&view).is_placed()
             };
             source.views.iter().filter(|(id, entry)| current(**id, entry)).filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()
         }
