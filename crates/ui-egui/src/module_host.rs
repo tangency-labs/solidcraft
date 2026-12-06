@@ -1,49 +1,65 @@
+#[path = "module_host_agent.rs"]
+mod agent;
+
 use crate::SolveApp;
 use crate::ui_intent::{
     ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
 };
 use crate::ui_kit::{PresentationState, present::status_line};
+pub(crate) use agent::Describe;
+use serde_json::Value;
 use std::collections::BTreeSet;
+use std::sync::mpsc::Sender;
 
 #[derive(Default)]
 pub(super) struct DesktopState {
     presentation: PresentationState,
     unplaced: BTreeSet<Role>,
+    agent: agent::AgentView,
+    frame: u64,
+    painted: Option<u64>,
+    waiting: Option<(egui::Context, bool)>,
 }
 
 struct DesktopHost<'a> {
-    ui: &'a mut egui::Ui,
+    ui: Option<&'a mut egui::Ui>,
+    ctx: &'a egui::Context,
     state: DesktopState,
     presented: bool,
     status_rect: Option<egui::Rect>,
 }
 
+fn desktop_caps() -> HostCaps {
+    use ActKind::*;
+    HostCaps {
+        inputs: BTreeSet::from([InputSource::Mouse, InputSource::Keyboard]),
+        hover: true,
+        pointer_precision: PointerPrecision::Fine,
+        text_entry: TextEntry::Cheap,
+        producible: BTreeSet::from([Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]),
+        dimensions: Dimensions::Flat,
+        screen: Screen::Desktop,
+    }
+}
+
 impl Host for DesktopHost<'_> {
     fn caps(&self) -> HostCaps {
-        use ActKind::*;
-        HostCaps {
-            inputs: BTreeSet::from([InputSource::Mouse, InputSource::Keyboard]),
-            hover: true,
-            pointer_precision: PointerPrecision::Fine,
-            text_entry: TextEntry::Cheap,
-            producible: BTreeSet::from([Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]),
-            dimensions: Dimensions::Flat,
-            screen: Screen::Desktop,
-        }
+        desktop_caps()
     }
 
     fn present(&mut self, frame: &Frame, sink: &IntentSink) {
         // A settle snapshot follows dispatched input. Paint it on the next pass so
         // the edge only consumes space once and a click only posts one activation.
+        let Some(ui) = self.ui.as_deref_mut() else { return };
         if self.presented {
-            self.ui.ctx().request_repaint();
+            ui.ctx().request_repaint();
             return;
         }
         self.presented = true;
         for module in &frame.modules {
             // Classic placement until the layout catalogue supplies bands (D4, PR-28).
             match module.role {
-                Role::StatusLine => self.status_rect = Some(status_line::show(self.ui, module, sink)),
+                Role::StatusLine => self.status_rect = Some(status_line::show(ui, module, sink)),
                 role if self.state.unplaced.insert(role) => log::warn!("UI role {role:?}: no placement yet"),
                 _ => {}
             }
@@ -51,14 +67,63 @@ impl Host for DesktopHost<'_> {
     }
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
-        self.state.presentation.apply_effects(self.ui.ctx(), effects);
+        self.state.presentation.apply_effects(self.ctx, effects);
     }
 }
 
 impl SolveApp {
+    pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
+        let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        let state = &self.module_presentation;
+        // A page can bypass the module host altogether (e.g. Home). Discard its
+        // previous page's visibility once a frame has passed without presentation.
+        let painted =
+            state.painted.is_some_and(|n| ctx.cumulative_frame_nr().saturating_sub(n) <= 1) && ctx.input(|i| i.viewport().visible() != Some(false));
+        let selected = |id: &ModuleId| query.module.as_ref().is_none_or(|filter| filter == id);
+        // A preference can hide a module before the next paint: the cached tree is
+        // only reported as visible while the app still wants it shown.
+        let shown = |id: &ModuleId| painted && self.ui_runtime.visible.contains(id) && self.module_wanted(std::borrow::Borrow::<str>::borrow(id));
+        let hidden = if query.all { self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id)) } else { Frame::default() };
+        let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
+        let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
+        agent::AgentView::describe(state.frame, modules)
+    }
+
+    /// Whether the app wants a module on screen now (Classic placement, D4).
+    fn module_wanted(&self, id: &str) -> bool {
+        match id {
+            "status" => crate::status_bar::shown(self),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn post_module_intents(&mut self, ctx: &egui::Context, p: &Value, reply: Sender<Value>) -> Result<(), String> {
+        self.module_presentation.agent.enqueue(p, &self.ui_runtime.post(), reply)?;
+        self.module_presentation.waiting.get_or_insert_with(|| (ctx.clone(), false));
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    /// Called at the control frame boundary. A minimized window gets logic
+    /// ticks only, and some pages can finish a paint without placing modules.
+    pub(crate) fn finish_module_replies(&mut self) {
+        if let Some((ctx, waited_for_paint)) = self.module_presentation.waiting.take() {
+            if waited_for_paint || ctx.input(|i| i.viewport().visible() == Some(false)) {
+                self.run_module_frame(&ctx, None);
+            } else {
+                self.module_presentation.waiting = Some((ctx, true));
+            }
+        }
+        self.module_presentation.agent.reply();
+    }
+
     pub(crate) fn present_modules(&mut self, ui: &mut egui::Ui) {
+        self.run_module_frame(&ui.ctx().clone(), Some(ui));
+    }
+
+    fn run_module_frame(&mut self, ctx: &egui::Context, ui: Option<&mut egui::Ui>) {
         let mut rt = std::mem::take(&mut self.ui_runtime);
-        if crate::status_bar::shown(self) {
+        if ui.is_some() && self.module_wanted("status") {
             if !rt.visible.contains("status")
                 && let Ok(id) = ModuleId::new("status")
             {
@@ -67,11 +132,17 @@ impl SolveApp {
         } else {
             rt.visible.remove("status");
         }
-        let mut host = DesktopHost { ui, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
-        let report = rt.frame(self, &mut host);
+        let mut state = std::mem::take(&mut self.module_presentation);
+        state.painted = ui.is_some().then(|| ctx.cumulative_frame_nr());
+        let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
+        let mut report = rt.frame(self, &mut host);
         self.ui_runtime = rt;
         self.shell.status_bar = host.status_rect;
         self.module_presentation = host.state;
+        let state = &mut self.module_presentation;
+        state.frame = state.frame.saturating_add(1);
+        state.waiting = None;
+        state.agent.applied(state.frame, &mut report);
         for intent in report.stale {
             log::warn!("Stale UI intent for {} ({:?})", intent.node, intent.instance);
         }
@@ -82,7 +153,7 @@ impl SolveApp {
             log::warn!("Invalid UI module {module}: {errors:?}");
         }
         if let Some(ms) = report.repaint_after_ms {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         }
     }
 }

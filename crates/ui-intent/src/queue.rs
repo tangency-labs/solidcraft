@@ -41,13 +41,18 @@ impl IntentSink {
     }
 
     pub fn post(&self, intent: Intent) -> Result<(), PostError> {
+        self.post_tracked(intent).map(|_| ())
+    }
+
+    /// Return the queue sequence used to find this input in the frame report.
+    pub fn post_tracked(&self, intent: Intent) -> Result<u64, PostError> {
         // Assign and send under the same lock so a preempted producer can never
         // deliver a lower sequence number after a later post or frame boundary.
         let mut producer = self.producer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let sequence = producer.last_sequence.checked_add(1).ok_or(PostError::SequenceExhausted)?;
         producer.sender.send(StampedIntent { host: self.host, sequence, intent }).map_err(|_| PostError::Closed)?;
         producer.last_sequence = sequence;
-        Ok(())
+        Ok(sequence)
     }
 }
 
