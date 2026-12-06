@@ -249,9 +249,9 @@ fn rims_by_end(
     b: &Brep,
     face: FaceId,
     (frame, middle): (Axis2Placement, f64),
-    cuts: &[crate::topology::EdgeId],
-) -> Result<[Vec<crate::topology::EdgeId>; 2]> {
-    let mut rims: [Vec<crate::topology::EdgeId>; 2] = [Vec::new(), Vec::new()];
+    cuts: &[EdgeId],
+) -> Result<[Vec<EdgeId>; 2]> {
+    let mut rims: [Vec<EdgeId>; 2] = [Vec::new(), Vec::new()];
     for e in face4::edges(b, face, None, false, None)? {
         // (#18252) a cut across the wall is no rim
         if cuts.contains(&e) {
@@ -507,7 +507,7 @@ fn complete_cylinder_boundary(
 struct SideBoundary {
     /// (#18252) The edges of the wall's loop that run across it, off its box's sides: where
     /// recesses (a notch through a rim) cut into it.
-    cuts: Vec<crate::topology::EdgeId>,
+    cuts: Vec<EdgeId>,
     /// The planar faces across its rims.
     ends: Vec<FaceId>,
 }
@@ -736,7 +736,7 @@ impl OldWall {
         k: &Kernel,
         b: &Brep,
         g: FaceId,
-        wall_edges: &[crate::topology::EdgeId],
+        wall_edges: &[EdgeId],
         wall_vertices: &[crate::topology::VertexId],
     ) -> Result<bool> {
         let Some(surface) = face_ops::surface(b, g)? else {
@@ -808,7 +808,7 @@ impl OldWall {
         &self,
         k: &Kernel,
         b: &Brep,
-        e: crate::topology::EdgeId,
+        e: EdgeId,
         wall_vertices: &[crate::topology::VertexId],
     ) -> Result<bool> {
         use crate::curve::curve::CurveKind;
