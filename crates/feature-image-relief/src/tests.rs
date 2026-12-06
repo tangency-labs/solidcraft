@@ -32,6 +32,20 @@ fn closed(m: &ReliefMesh) -> bool {
     sides.iter().all(|(&(a, b), &n)| n == 1 && sides.get(&(b, a)) == Some(&1))
 }
 
+/// The height of the mesh's highest triangle over `(x, y)`.
+fn top_at(m: &ReliefMesh, x: f64, y: f64) -> f64 {
+    let mut top = f64::MIN;
+    for t in &m.triangles {
+        let [a, b, c] = t.map(|i| m.positions[i as usize]);
+        let side = |p: Vec3, q: Vec3| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+        let n = map_cross(b - a, c - a);
+        if n.z > 0.0 && side(a, b) >= -1e-12 && side(b, c) >= -1e-12 && side(c, a) >= -1e-12 {
+            top = top.max(a.z - (n.x * (x - a.x) + n.y * (y - a.y)) / n.z);
+        }
+    }
+    top
+}
+
 fn top_relief() -> Relief {
     Relief {
         face: 0,
@@ -308,14 +322,15 @@ fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
 /// are fine only along the top edge. The top takes what the image's one step asks: along its
 /// 34 mm, sides of 0.5 mm growing by 0.25 mm a millimetre away on both sides, which is
 /// 34 × 2 / (0.433 × 0.25 × 0.5) ≈ 1260 equilateral triangles; sides up to 1.5 times as long
-/// before they are split cover up to 2.25 times the area, so at least 1260 / 2.25.
+/// before they are split cover up to 2.25 times the area, so at least 1260 / 2.25 (as meshed,
+/// before the points its shape does not need are taken out).
 #[test]
 fn the_fine_triangles_stay_on_the_picked_face() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(60.0, 40.0, 8.0)).unwrap();
     let (w, h) = (64, 64);
     let image = Grey::new(w, h, (0..w * h).map(|i| if i % w < w / 2 { 1.0 } else { 0.0 }).collect()).unwrap();
     let r = Relief { face: face_at(&body, v(30.0, 20.0, 8.0)), anchor: v(30.0, 20.0, 8.0), width: 34.0, resolution: 0.5, ..top_relief() };
-    let m = relief(&body, &image, &r).unwrap();
+    let m = relief_with(&body, &image, &r, true, FINER, false).unwrap();
     let centre_z = |t: &[u32; 3]| t.iter().map(|&i| m.positions[i as usize].z).sum::<f64>() / 3.0;
     let bottom = m.triangles.iter().filter(|t| centre_z(t) < 1e-9).count();
     let sides = m.triangles.iter().filter(|t| (1e-9..8.0 - 1e-9).contains(&centre_z(t))).count();
@@ -338,7 +353,7 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
         Grey::new(n, n, (0..n * n).map(|k| if ((k % n) as f64 - 31.5).hypot((k / n) as f64 - 31.5) < 20.0 { 1.0 } else { 0.0 }).collect()).unwrap();
     let r =
         Relief { face: face_at(&body, v(20.0, 20.0, 8.0)), anchor: v(20.0, 20.0, 8.0), width: 32.0, height: 2.0, resolution: 0.5, ..top_relief() };
-    let (turned, kept) = (relief(&body, &image, &r).unwrap(), relief_with(&body, &image, &r, false, FINER).unwrap());
+    let (turned, kept) = (relief_with(&body, &image, &r, true, FINER, false).unwrap(), relief_with(&body, &image, &r, false, FINER, false).unwrap());
     let sharp = |m: &ReliefMesh, deg: f64| {
         let p = |i: u32| m.positions[i as usize];
         let normal = |t: &[u32; 3]| {
@@ -385,7 +400,7 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
     };
     // As fine as the resolution, the wall's sides run about half a millimetre; at most `FINER`
     // times finer, the steeper part of the wall asks less, and the sides shrink on average.
-    let coarse = relief_with(&body, &image, &r, true, 1.0).unwrap();
+    let coarse = relief_with(&body, &image, &r, true, 1.0, false).unwrap();
     let ((n_fine, fine, _), (n_coarse, plain, _)) = (wall(&turned), wall(&coarse));
     assert!(n_fine > n_coarse && fine < 0.75 * plain, "{fine} mm against {plain} mm");
 }
@@ -509,7 +524,7 @@ fn a_tiled_image_repeats_over_the_whole_face() {
     let ratio = tiled.moved as f64 / one.moved as f64;
     assert!((8.0..=24.0).contains(&ratio), "{} / {} = {ratio}", tiled.moved, one.moved);
     // A disc rises at each tile's centre and nowhere between them.
-    let risen = |x: f64, y: f64| tiled.positions.iter().any(|p| p.z > 10.5 && (p.x - x).hypot(p.y - y) < 0.5);
+    let risen = |x: f64, y: f64| top_at(&tiled, x, y) > 10.5;
     assert!(risen(5.0, 15.0) && risen(15.0, 5.0) && !risen(7.5, 7.5));
 }
 
@@ -635,7 +650,8 @@ fn a_mesh_body_takes_a_relief_as_the_solid_does() {
 /// the half pixel (0.25 mm and 1/6 mm) round its edge, and its smoothing spreads no wider at this
 /// resolution; so where both stand in full (x from 7.5 to 8.5) the top is at 10 + 1 + 2 = 13 mm,
 /// where only the second (x from 9.5 to 10.5), at 12 mm, and where only the first (x from 4 to
-/// 6), at 11 mm. The body stays closed and holds more than the box.
+/// 6), at 11 mm: each less the twentieth of the resolution (0.015 mm) that each of the two may lie
+/// off when its points are thinned. The body stays closed and holds more than the box.
 #[test]
 fn a_relief_takes_another_relief_on_its_own_mesh() {
     let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
@@ -648,12 +664,99 @@ fn a_relief_takes_another_relief_on_its_own_mesh() {
     println!("{} triangles in {:?}", m.triangles.len(), started.elapsed());
     assert!(closed(&m));
     assert!(volume(&m) > 4000.0);
-    let top_over = |x0: f64, x1: f64| {
-        let zs: Vec<f64> = m.positions.iter().filter(|p| (x0..=x1).contains(&p.x) && (p.y - 10.0).abs() <= 1.5 && p.z > 5.0).map(|p| p.z).collect();
-        (zs.iter().copied().fold(f64::MAX, f64::min), zs.iter().copied().fold(f64::MIN, f64::max))
-    };
-    let tops = [top_over(7.5, 8.5), top_over(9.5, 10.5), top_over(4.0, 6.0)];
-    for (got, want) in tops.iter().zip([13.0, 12.0, 11.0]) {
-        assert!((got.0 - want).abs() < 1e-6 && (got.1 - want).abs() < 1e-6, "{tops:?}");
+    for (x0, x1, want) in [(7.5, 8.5, 13.0), (9.5, 10.5, 12.0), (4.0, 6.0, 11.0)] {
+        for k in 0..=100 {
+            let (x, y) = (x0 + (x1 - x0) * f64::from(k % 11) / 10.0, 8.5 + 3.0 * f64::from(k) / 100.0);
+            let z = top_at(&m, x, y);
+            assert!((z - want).abs() <= 2.0 * 0.015 + 1e-9, "{z} at ({x}, {y}), not {want}");
+        }
     }
+}
+
+/// The points a relief's shape does not need are taken out, and the surface stays where it was. A
+/// disc (level top, steep wall) beside an even ramp, on a plate: each point of the mesh as it was
+/// raised lies within a twentieth of the resolution of the mesh left, whose points are all its
+/// own; the mesh is closed. The disc's top and the ramp are flat, so most of the points are on
+/// nothing but flats: at most a third of the triangles are left.
+///
+/// The limit on triangles counts those left, not those the relief was raised with.
+#[test]
+fn points_the_shape_does_not_need_go_and_the_surface_stays() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 30.0, 5.0)).unwrap();
+    let (w, h) = (128, 64);
+    let level = |x: f64, y: f64| if x < 64.0 { f64::from((x - 32.0).hypot(y - 32.0) < 20.0) } else { ((x - 70.0) / 50.0).clamp(0.0, 1.0) };
+    let image = Grey::new(w, h, (0..w * h).map(|i| level((i % w) as f64 + 0.5, (i / w) as f64 + 0.5) as f32).collect()).unwrap();
+    let at = v(20.0, 15.0, 5.0);
+    let r = Relief { face: face_at(&body, at), anchor: at, width: 32.0, height: 1.5, resolution: 0.4, ..top_relief() };
+    for r in [r, Relief { engrave: true, ..r }] {
+        let raw = relief_with(&body, &image, &r, true, FINER, false).unwrap();
+        let m = relief(&body, &image, &r).unwrap();
+        assert!(closed(&raw) && closed(&m));
+        assert!(m.triangles.len() * 3 <= raw.triangles.len(), "{} of {} left", m.triangles.len(), raw.triangles.len());
+        let key = |p: &Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let own: std::collections::HashSet<_> = raw.positions.iter().map(key).collect();
+        assert!(m.positions.iter().all(|p| own.contains(&key(p))));
+        for p in &raw.positions {
+            let off = m.triangles.iter().map(|t| {
+                let [a, b, c] = t.map(|i| m.positions[i as usize]);
+                len3(on_mesh::nearest_on(*p, a, b, c) - *p)
+            });
+            let off = off.fold(f64::MAX, f64::min);
+            assert!(off <= 0.05 * r.resolution + 1e-12, "{off} mm off {p:?}");
+        }
+        let cap = (m.triangles.len() + raw.triangles.len()) / 2;
+        assert_eq!(relief(&body, &image, &Relief { max_triangles: cap, ..r }).unwrap(), m);
+    }
+}
+
+/// A soft hill stays soft: the triangles left lean at most 1° from the surface at their corners,
+/// so two that share a side meet at no more than 2°, where the tolerance alone would let them
+/// meet at far more. The hill is (1 − cos)/2 each way over 30 mm, 1 mm high: it bends by at most
+/// (2π / 30)² / 2 = 0.022 a millimetre, so triangles 0.5 mm long lean 0.3° or so as meshed (less
+/// than 1° / 1.5: the rougher rule does not come in), and 0.025 mm off it they could be
+/// √(8 × 0.025 / 0.022) = 3 mm long and meet at 3 × 0.022 rad = 3.8°.
+#[test]
+fn a_soft_hill_keeps_its_softness() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 40.0, 5.0)).unwrap();
+    let n = 240;
+    let rise = |i: usize| 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64 + 0.5) / n as f64).cos();
+    let image = Grey::new(n, n, (0..n * n).map(|i| (rise(i % n) * rise(i / n)) as f32).collect()).unwrap();
+    let at = v(20.0, 20.0, 5.0);
+    let r = Relief { face: face_at(&body, at), anchor: at, ..top_relief() };
+    let (raw, m) = (relief_with(&body, &image, &r, true, FINER, false).unwrap(), relief(&body, &image, &r).unwrap());
+    assert!(closed(&m) && m.triangles.len() * 3 <= raw.triangles.len(), "{} of {} left", m.triangles.len(), raw.triangles.len());
+    let normal = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|i| m.positions[i as usize]);
+        let n = map_cross(b - a, c - a);
+        n * (1.0 / len3(n))
+    };
+    let sides: std::collections::HashMap<(u32, u32), usize> =
+        m.triangles.iter().enumerate().flat_map(|(i, t)| (0..3).map(move |k| ((t[k], t[(k + 1) % 3]), i))).collect();
+    let mut widest = 0.0f64;
+    for (&(a, b), &i) in &sides {
+        let (p, q) = (m.positions[a as usize], m.positions[b as usize]);
+        // On the hill: not the plate's own edges.
+        if p.z > 5.0 + 1e-9 || q.z > 5.0 + 1e-9 {
+            widest = widest.max(map_dot(normal(&m.triangles[i]), normal(&m.triangles[sides[&(b, a)]])).clamp(-1.0, 1.0).acos().to_degrees());
+        }
+    }
+    assert!(widest <= 2.0 + 1e-6, "two triangles meet at {widest}°");
+}
+
+/// A relief on a mesh body leaves the body's own points alone where the image does not raise them:
+/// a plate's top cut into 1 mm squares (an import's triangles, more than its flat top needs)
+/// keeps every point outside a 6 mm white square raised in its middle.
+#[test]
+fn a_mesh_bodys_own_points_stay_outside_the_image() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 4.0)).unwrap();
+    let (fine, _) = solid.welded_mesh(&MeshSpec { chord: 1e-3, size: Some(1.0), min_angle: MESH_MIN_ANGLE }, None).unwrap();
+    let body = solidcraft_kernel::mesh_body(&fine.positions, &fine.triangles).unwrap();
+    let r = Relief { anchor: v(10.0, 10.0, 4.0), width: 6.0, resolution: 0.3, ..top_relief() };
+    let m = relief(&body, &flat(12, 12, 1.0), &r).unwrap();
+    assert!(closed(&m));
+    let outside = |p: &&Vec3| (p.x - 10.0).abs().max((p.y - 10.0).abs()) > 3.5;
+    let before: Vec<&Vec3> = fine.positions.iter().filter(outside).collect();
+    assert!(before.len() > 400, "{}", before.len());
+    assert!(before.iter().all(|p| m.positions.iter().any(|q| q == *p)));
+    assert!((top_at(&m, 10.0, 10.0) - 5.0).abs() <= 0.015 + 1e-9);
 }

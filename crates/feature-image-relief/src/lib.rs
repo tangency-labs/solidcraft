@@ -9,7 +9,9 @@
 //! steeper than it is wide, and coarser ones farther from it. Each point inside the face then
 //! moves along the face's normal there by the image's level under it; the face's border points
 //! stay, so the face still meets its neighbours and the mesh stays closed. The face's sides are
-//! last turned to run along the walls rather than across them (`align`).
+//! then turned to run along the walls rather than across them (`align`), and the points its
+//! shape does not need (on a level top, an even slope, along a straight wall) are taken out
+//! (`thin`).
 //! A relief that would fold into itself (taller than a concave face's curvature allows) is
 //! refused with the height that fits.
 
@@ -18,6 +20,7 @@ mod grey;
 mod map;
 mod on_mesh;
 mod picture;
+mod thin;
 
 pub use grey::{Grey, MAX_PIXELS, image_info};
 pub use map::Mapping;
@@ -34,6 +37,10 @@ pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
 
 /// The most times finer than the resolution a steep wall's triangles are.
 const FINER: f64 = 2.0;
+
+/// How many times more triangles than the result may have the relief may be raised with, before
+/// the points its shape does not need are taken out (`thin`).
+const BEFORE_THINNING: usize = 8;
 
 /// The chord tolerance of the body's other faces, as a share of its size: a standard export's
 /// (`MeshQuality::Standard` in the io crate).
@@ -107,7 +114,7 @@ pub struct Relief {
 pub struct ReliefMesh {
     pub positions: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
-    /// How many points moved off the face.
+    /// How many points moved off the face, those taken out after among them.
     pub moved: usize,
 }
 
@@ -121,12 +128,13 @@ fn positive(x: f64) -> bool {
 /// [`ReliefError`]: numbers out of range, a face or centre not on the body, a mesh
 /// the kernel refuses, too many triangles, or a relief that folds.
 pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, ReliefError> {
-    relief_with(body, image, r, true, FINER)
+    relief_with(body, image, r, true, FINER, true)
 }
 
 /// [`relief`], its face's sides turned to follow the image ([`align::align_edges`]) or not, and
-/// its steep walls' triangles at most `finer` times finer than the resolution (1: as fine).
-pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, finer: f64) -> Result<ReliefMesh, ReliefError> {
+/// its steep walls' triangles at most `finer` times finer than the resolution (1: as fine), and
+/// the points its shape does not need taken out ([`thin::thin`]) or not.
+pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, finer: f64, thin: bool) -> Result<ReliefMesh, ReliefError> {
     for (name, v) in [("width", r.width), ("height", r.height), ("resolution", r.resolution)] {
         if !positive(v) {
             return Err(ReliefError::Input(format!("the {name} must be a length above 0, not {v}")));
@@ -136,7 +144,7 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         return Err(ReliefError::Input("the image's centre and angle must be numbers".into()));
     }
     if body.is_mesh() {
-        return on_mesh::relief_on_mesh(body, image, r, align, finer);
+        return on_mesh::relief_on_mesh(body, image, r, align, finer, thin);
     }
     let map = FaceMap::new(body, r.face, r.anchor, r.angle, r.mapping)?;
     let (w, h) = (image.width() as f64, image.height() as f64);
@@ -157,9 +165,7 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
     let spec = MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
     let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if picture.has_detail() { Some(&size_at) } else { None };
     let (mesh, _) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
-    if mesh.triangles.len() > r.max_triangles {
-        return Err(ReliefError::TooManyTriangles { count: mesh.triangles.len(), cap: r.max_triangles });
-    }
+    within(mesh.triangles.len(), r, thin)?;
     // The points inside the face: on its triangles and on no other face's.
     let n = mesh.positions.len();
     let (mut on_face, mut elsewhere) = (vec![false; n], vec![false; n]);
@@ -222,7 +228,21 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
             triangles = turned;
         }
     }
+    if thin {
+        let on: Vec<bool> = mesh.tri_face.iter().map(|&f| f as usize == r.face).collect();
+        let unfolded = |from: [Vec3; 3], to: [Vec3; 3]| folds_at(from, to) > 1.0;
+        triangles = thin::thin(&mesh.positions, &positions, &triangles, &on, r.resolution, |_| true, unfolded);
+        (positions, triangles) = thin::used(&positions, &triangles);
+    }
+    within(triangles.len(), r, false)?;
     Ok(ReliefMesh { positions, triangles, moved })
+}
+
+/// Refuses `count` triangles when the result `r` asks may not have as many; `raw`: they are still
+/// to be thinned, and may be [`BEFORE_THINNING`] times more.
+pub(crate) fn within(count: usize, r: &Relief, raw: bool) -> Result<(), ReliefError> {
+    let most = if raw { r.max_triangles.saturating_mul(BEFORE_THINNING) } else { r.max_triangles };
+    if count > most { Err(ReliefError::TooManyTriangles { count, cap: most }) } else { Ok(()) }
 }
 
 /// Where an image relief's image lies at its centre, for handles that move and turn it.
@@ -297,23 +317,29 @@ fn fold_limit(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], tri_face: &[u3
         else {
             continue;
         };
-        // Sides at share s: e(s) = e0 + s de; the normal (e1 × e2)(s) is quadratic in s, and so is
-        // its dot with the normal before the move: q(s) = k0 + k1 s + k2 s².
-        let (e1, e2) = (b - a, c - a);
-        let (d1, d2) = ((b1 - a1) - e1, (c1 - a1) - e2);
-        let n0 = map_cross(e1, e2);
-        let k0 = map_dot(n0, n0);
-        if !(k0 > 0.0) {
-            continue;
-        }
-        let k1 = map_dot(map_cross(e1, d2) + map_cross(d1, e2), n0);
-        let k2 = map_dot(map_cross(d1, d2), n0);
-        let s = first_root(k0, k1, k2);
+        let s = folds_at([a, b, c], [a1, b1, c1]);
         if s <= 1.0 {
             limit = limit.min(s.max(0.0));
         }
     }
     limit
+}
+
+/// The share of the move from `from` to `to` at which a triangle turns over; infinite when it does
+/// not (or has no area to turn).
+fn folds_at([a, b, c]: [Vec3; 3], [a1, b1, c1]: [Vec3; 3]) -> f64 {
+    // Sides at share s: e(s) = e0 + s de; the normal (e1 × e2)(s) is quadratic in s, and so is
+    // its dot with the normal before the move: q(s) = k0 + k1 s + k2 s².
+    let (e1, e2) = (b - a, c - a);
+    let (d1, d2) = ((b1 - a1) - e1, (c1 - a1) - e2);
+    let n0 = map_cross(e1, e2);
+    let k0 = map_dot(n0, n0);
+    if !(k0 > 0.0) {
+        return f64::INFINITY;
+    }
+    let k1 = map_dot(map_cross(e1, d2) + map_cross(d1, e2), n0);
+    let k2 = map_dot(map_cross(d1, d2), n0);
+    first_root(k0, k1, k2)
 }
 
 /// The smallest root above 0 of k0 + k1 s + k2 s² (k0 > 0); infinite when there is none.

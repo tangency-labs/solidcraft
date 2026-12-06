@@ -4,7 +4,8 @@
 //! the image has detail (each cut halves a triangle's longest side, and its neighbour's, so the
 //! mesh stays closed and its triangles keep their shape), and their points then move by the
 //! image's level under them: along that direction when projected, along the surface's own
-//! normals when wrapped. The patch's border points stay, so it still meets the rest of the body;
+//! normals when wrapped. The points the shape does not need are then taken out (`thin`), but none
+//! of the body's own that the image did not raise. The patch's border points stay, so it still meets the rest of the body;
 //! a relief's own mesh body takes another relief the same way.
 
 use std::collections::{HashMap, HashSet};
@@ -14,7 +15,7 @@ use solidcraft_kernel::body::Body;
 
 use crate::map::{cross, dot, unit, upright};
 use crate::picture::Picture;
-use crate::{Mapping, Relief, ReliefError, ReliefMesh, align, fold_limit};
+use crate::{Mapping, Relief, ReliefError, ReliefMesh, align, fold_limit, folds_at, thin, within};
 
 /// A triangle faces the image's way when its normal leans toward it by more than this (cosine):
 /// a side square to it (a box's) takes none of the image.
@@ -45,7 +46,7 @@ fn corners(ps: &[Vec3], t: &[u32; 3]) -> Option<(Vec3, Vec3, Vec3)> {
 }
 
 /// The point of triangle `abc` nearest `p`.
-fn nearest_on(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+pub(crate) fn nearest_on(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     // By the triangle's regions (vertex, side, inside), as in Ericson's Real-Time Collision
     // Detection, section 5.1.5.
     let (ab, ac, ap) = (b - a, c - a, p - a);
@@ -80,6 +81,40 @@ fn nearest_on(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
         return a;
     }
     a + ab * (vb / denom) + ac * (vc / denom)
+}
+
+/// The area of the triangle `corners` (unit normal `n`) within `reach` of `centre`: the ball cuts
+/// its plane in a disc, and the triangle's share of the disc is summed over its sides, each with
+/// the disc's middle (a triangle where the side runs inside the disc, a sector where it does not).
+fn area_within(corners: [Vec3; 3], n: Vec3, centre: Vec3, reach: f64) -> f64 {
+    let off = dot(corners[0] - centre, n);
+    let r2 = reach * reach - off * off;
+    if !(r2 > 0.0) {
+        return 0.0;
+    }
+    let middle = centre + n * off;
+    let [a, b, c] = corners.map(|p| p - middle);
+    // Twice the signed area between the middle and the side from `p` to `q`, within the disc.
+    let turn = |p: Vec3, q: Vec3| dot(cross(p, q), n);
+    let sector = |p: Vec3, q: Vec3| r2 * turn(p, q).atan2(dot(p, q));
+    let side = |p: Vec3, q: Vec3| -> f64 {
+        let d = q - p;
+        let (l2, pd) = (dot(d, d), dot(p, d));
+        let disc = pd * pd - l2 * (dot(p, p) - r2);
+        if !(l2 > 0.0 && disc > 0.0) {
+            return sector(p, q);
+        }
+        // Where the side's line enters and leaves the disc, along it.
+        let (enter, leave) = ((-pd - disc.sqrt()) / l2, (-pd + disc.sqrt()) / l2);
+        if enter >= 1.0 || leave <= 0.0 {
+            return sector(p, q);
+        }
+        let (s, e) = (if enter > 0.0 { p + d * enter } else { p }, if leave < 1.0 { p + d * leave } else { q });
+        let before = if enter > 0.0 { sector(p, s) } else { 0.0 };
+        let after = if leave < 1.0 { sector(e, q) } else { 0.0 };
+        before + turn(s, e) + after
+    };
+    ((side(a, b) + side(b, c) + side(c, a)) / 2.0).max(0.0)
 }
 
 /// Each triangle's sides keyed by their two points, the lower first, with the triangles on them.
@@ -121,9 +156,9 @@ fn patch(triangles: &[[u32; 3]], sides: &HashMap<(u32, u32), Vec<usize>>, start:
 }
 
 /// The frame of an image `width` wide centred at the point of the mesh nearest `anchor`, turned by
-/// `angle`: the way it faces is the way most of the triangles within half its width of the centre
-/// face (those facing within a right angle of the triangle there, by their areas), so an earlier
-/// relief's walls under it do not tip it.
+/// `angle`: the way it faces is the way most of the surface within half its width of the centre
+/// faces (of the triangles facing within a right angle of the one there, each by its area within
+/// it), so an earlier relief's walls under it do not tip it.
 pub(crate) fn mesh_frame(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec3, angle: f64, width: f64) -> Result<MeshFrame, ReliefError> {
     let mut best: Option<(f64, usize, Vec3)> = None;
     for (i, t) in triangles.iter().enumerate() {
@@ -144,18 +179,20 @@ pub(crate) fn mesh_frame(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec
     let first =
         normal_of(start).and_then(unit).ok_or_else(|| ReliefError::Input("the mesh has no direction at the image's centre; move it".into()))?;
     let reach = (width / 2.0).max(0.0);
-    let near = |t: usize| -> bool {
-        triangles.get(t).and_then(|tri| corners(positions, tri)).is_some_and(|(a, b, c)| {
-            let mid = (a + b + c) * (1.0 / 3.0);
-            dot(mid - centre, mid - centre).sqrt() <= reach
-        })
+    // A triangle's normal, as long as its area within reach: a large one whose middle is far off
+    // still counts for what lies there.
+    let reached = |t: usize| -> Option<Vec3> {
+        let (a, b, c) = corners(positions, triangles.get(t)?)?;
+        let n = unit(cross(b - a, c - a))?;
+        let area = area_within([a, b, c], n, centre, reach);
+        (area > 0.0).then(|| n * area)
     };
     let sides = sides(triangles);
-    let round = patch(triangles, &sides, start, |t| near(t) && normal_of(t).is_some_and(|n| dot(n, first) > 0.0));
+    let round = patch(triangles, &sides, start, |t| reached(t).is_some_and(|n| dot(n, first) > 0.0));
     // The way most of the area faces: the triangles' normals averaged, then again weighed by how
     // near each leans to that average (to the 64th power), so walls standing across it (an
     // earlier relief's, cut through by the circle) count for next to nothing.
-    let around: Vec<Vec3> = round.iter().enumerate().filter(|(_, on)| **on).filter_map(|(t, _)| normal_of(t)).collect();
+    let around: Vec<Vec3> = round.iter().enumerate().filter(|(_, on)| **on).filter_map(|(t, _)| reached(t)).collect();
     let mut normal = unit(around.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, n| s + *n)).unwrap_or(first);
     for _ in 0..LEAN_ROUNDS {
         let leaned = around.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, n| {
@@ -171,7 +208,14 @@ pub(crate) fn mesh_frame(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec
 
 /// The relief `r` of `image` on the mesh body `body` (see the module's comment), as
 /// [`relief_with`](crate::relief_with) makes it on a solid.
-pub(crate) fn relief_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, align_sides: bool, finer: f64) -> Result<ReliefMesh, ReliefError> {
+pub(crate) fn relief_on_mesh(
+    body: &Body,
+    image: &crate::Grey,
+    r: &Relief,
+    align_sides: bool,
+    finer: f64,
+    thin: bool,
+) -> Result<ReliefMesh, ReliefError> {
     let Some((positions, triangles)) = body.triangle_mesh() else {
         return Err(ReliefError::Input("the body has no triangles".into()));
     };
@@ -182,6 +226,7 @@ pub(crate) fn relief_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, align
     let (w, h) = (image.width() as f64, image.height() as f64);
     let picture = Picture::new(image, r, r.width, r.width * h / w, finer);
 
+    let bodys_own = positions.len();
     let mut positions = positions.to_vec();
     let mut triangles = triangles.to_vec();
     let normal_of = |ps: &[Vec3], t: &[u32; 3]| corners(ps, t).map(|(a, b, c)| cross(b - a, c - a));
@@ -284,14 +329,10 @@ pub(crate) fn relief_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, align
             }
             triangles = cut;
             region = cut_region;
-            if triangles.len() > r.max_triangles {
-                return Err(ReliefError::TooManyTriangles { count: triangles.len(), cap: r.max_triangles });
-            }
+            within(triangles.len(), r, thin)?;
         }
     }
-    if triangles.len() > r.max_triangles {
-        return Err(ReliefError::TooManyTriangles { count: triangles.len(), cap: r.max_triangles });
-    }
+    within(triangles.len(), r, thin)?;
 
     // The patch's points move; its border points (on a triangle outside it too) stay.
     let n = positions.len();
@@ -348,6 +389,18 @@ pub(crate) fn relief_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, align
             triangles = turned;
         }
     }
+    if thin {
+        // The body's own points stay where the image does not raise them: it is not the relief's
+        // to change there.
+        let may_go = |i: usize| i >= bodys_own || positions.get(i) != from.get(i);
+        let unfolded = |flat: [Vec3; 3], up: [Vec3; 3]| match r.mapping {
+            Mapping::Project => [flat, up].iter().all(|[a, b, c]| dot(cross(*b - *a, *c - *a), n0) > 0.0),
+            Mapping::Wrap => folds_at(flat, up) > 1.0,
+        };
+        triangles = thin::thin(&from, &positions, &triangles, &region, r.resolution, may_go, unfolded);
+        (positions, triangles) = thin::used(&positions, &triangles);
+    }
+    within(triangles.len(), r, false)?;
     Ok(ReliefMesh { positions, triangles, moved })
 }
 
@@ -379,4 +432,31 @@ fn halve(t: [u32; 3], positions: &[Vec3], mids: &HashMap<(u32, u32), u32>, out: 
     // The pieces' sides on `t`'s are `a`-`m`, `m`-`b` (new, never marked), `b`-`c` and `c`-`a`.
     halve([a, m, c], positions, mids, out);
     halve([m, b, c], positions, mids, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A triangle's area within a ball: all of it when the ball holds it; the plane's whole disc
+    /// when it holds the disc (3 above the plane of a ball of 5: radius 4, 16π); half of that when
+    /// a side runs through the disc's middle; a quarter at a right-angled corner there; none when
+    /// the ball stops short of the plane, or of the triangle.
+    #[test]
+    fn a_triangles_area_within_a_ball() {
+        let v = Vec3::new;
+        let up = v(0.0, 0.0, 1.0);
+        let pi = std::f64::consts::PI;
+        let large = [v(-100.0, -100.0, 0.0), v(100.0, -100.0, 0.0), v(0.0, 200.0, 0.0)];
+        let half = [v(-100.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(0.0, 100.0, 0.0)];
+        let quarter = [v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(0.0, 100.0, 0.0)];
+        let small = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)];
+        let beside = small.map(|p| p + v(50.0, 0.0, 0.0));
+        for (t, z, want) in
+            [(large, 3.0, 16.0 * pi), (half, 3.0, 8.0 * pi), (quarter, 3.0, 4.0 * pi), (small, 3.0, 0.5), (large, 5.5, 0.0), (beside, 0.0, 0.0)]
+        {
+            let got = area_within(t, up, v(0.0, 0.0, z), 5.0);
+            assert!((got - want).abs() < 1e-9, "{got}, not {want}");
+        }
+    }
 }
