@@ -1203,7 +1203,9 @@ fn updating_an_early_import_keeps_later_independent_imports() {
 fn an_import_change_needs_the_frame_member_end_records_unchanged() {
     use crate::frame_corners::{EndCut, MemberEnds};
     let before = ModelState::default();
-    let import = 7;
+    let mut doc = Document::new("import change");
+    let (_, id) = add_imported_part(&mut doc, "Part", "Block", 0.0, 10.0);
+    let import = doc.feature(id).unwrap();
     assert!(before.clone().import_change_from(&before, import).is_some(), "nothing else changed: the Import's own change");
     let mut after = before.clone();
     let ends = MemberEnds { body: "Member 1".into(), member: "L1".into(), ends: [EndCut::Square, EndCut::Coped] };
@@ -1265,6 +1267,74 @@ fn import_cache_recomputes_when_body_name_collisions_change() {
     assert_eq!(names(&model), ["Cap", "Cap (2)"]);
     let mut fresh = Model::new();
     fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// A design that stores its imports' body names (any design saved after they were read) deletes a
+/// part of one import without reading again the imports after it whose parts were numbered after
+/// that part's name: a part takes its stored name wherever that name is free, whatever names come
+/// before it, so only the import that lost the part is read again, by a model that read the
+/// imports under their stored names and on the first edit after opening the design. A part whose
+/// stored name was taken, and so was numbered, still needs the names before it. (In a design of
+/// 29 STEP imports, deleting one plate from the first import read later imports again.)
+#[test]
+fn deleting_a_part_keeps_later_imports_numbered_after_its_name() {
+    let mut doc = Document::new("stored import names");
+    let mut import = |name: &str, parts: [(Vec3, Vec3); 2], skip: Vec<u64>, stored: [&str; 2]| {
+        let solids: Vec<_> = parts.iter().map(|(lo, hi)| kernel::box_solid(*lo, *hi).unwrap()).collect();
+        let step: Arc<str> = kernel::step_export(&solids.iter().collect::<Vec<_>>(), name).unwrap().into();
+        let comp = doc.add_component(Some(name), 0).unwrap();
+        let kind = FeatureKind::Import { file: format!("{name}.step"), step, components: Vec::new(), skip, records: None, body_index: None };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = stored.map(Into::into).to_vec();
+        id
+    };
+    let boxed = |x: f64, y: f64, size: f64| (Vec3::new(x, y, 0.0), Vec3::new(x + size, y + size, size));
+    let feat_a = import("StationA", [boxed(0.0, 0.0, 10.0), boxed(0.0, 20.0, 6.0)], Vec::new(), ["Plate", "Gear"]);
+    // StationB's first part was deleted before: its plate is the file's second part.
+    import("StationB", [boxed(40.0, 20.0, 4.0), boxed(40.0, 0.0, 10.0)], vec![0], ["Spacer", "Plate (2)"]);
+    // StationC's gear finds `Gear` taken and is numbered `Gear (2)`; its plate takes its name.
+    import("StationC", [boxed(60.0, 0.0, 10.0), boxed(60.0, 20.0, 6.0)], Vec::new(), ["Plate (3)", "Gear"]);
+
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 3, "{initial:?}");
+    let names = |m: &Model| m.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&model), ["Plate", "Gear", "Plate (2)", "Plate (3)", "Gear (2)"]);
+    let saved = model.saved(&doc).unwrap();
+    let mut reopened = Model::adopt(&doc, &saved).unwrap();
+
+    // StationA's plate is deleted: the names `Plate (2)` and `Plate (3)` were numbered after it.
+    if let FeatureKind::Import { skip, .. } = &mut doc.feature_mut(feat_a).unwrap().kind {
+        skip.push(0);
+    }
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(names(&fresh), ["Gear", "Plate (2)", "Plate (3)", "Gear (2)"]);
+    let expected = import_snapshot(&fresh);
+
+    for (what, candidate) in [("stored names read", &mut model), ("opened", &mut reopened)] {
+        let work = counted(|| candidate.evaluate(&doc));
+        assert!(candidate.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(work.imports_read, 1, "{what}: only StationA is read again: {work:?}");
+        assert_eq!(candidate.last_recomputed, 1, "{what}: {work:?}");
+        assert_eq!(import_snapshot(candidate), expected, "{what}: cached replay must match fresh evaluation");
+    }
+
+    // A stored name taken by an earlier part still reads the import again: StationB's `Plate (2)`
+    // once StationA's gear is named so. StationC's gear was numbered after `Gear`, which is gone
+    // now: it is read again and takes `Gear`.
+    doc.feature_mut(feat_a).unwrap().body_names = vec!["Plate".into(), "Plate (2)".into()];
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.imports_read, 3, "StationA, StationB and StationC: {work:?}");
+    assert_eq!(model.last_recomputed, 3, "{work:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(names(&fresh), ["Plate (2)", "Plate (2) (2)", "Plate (3)", "Gear"]);
     assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
 }
 
