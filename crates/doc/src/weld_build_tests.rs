@@ -14,7 +14,7 @@ use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, sam
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index) }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None }
 }
 
 /// The settings of a weld of `weld_type` with `size` and `picks`, saved as a record and read back.
@@ -41,6 +41,58 @@ fn placed<const N: usize>(parts: [Body; N], there: bool) -> [Body; N] {
     if there { parts.each_ref().map(moved_read_back) } else { parts }
 }
 
+/// Whether weld `s`, built from its record among `parts`, gets the all-around mark: in its settings
+/// and in its symbol, made from its settings, alike.
+fn marked(s: WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let symbol = s.symbol().ok();
+    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol };
+    super::build_record(&mut record, parts).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(record.symbol.as_ref().map(|w| w.all_round), Some(record.settings.all_around), "the symbol and the settings agree");
+    record.settings.all_around
+}
+
+/// T326: a fillet that runs closed round its joint gets the all-around mark when it is built from
+/// its record: round a rod standing on a plate, and round a pocket's floor along its four edges. One
+/// along a web's straight foot does not, nor the one round the rod with the mark kept off.
+#[test]
+fn a_weld_that_runs_closed_round_its_joint_gets_the_all_around_mark() {
+    let legs = |s: &mut WeldSettings| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    };
+    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 8.0].into(), UP.into(), 10.0, 30.0).unwrap();
+    let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+    let side = rod.face_hits_by_ray([30.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let line = vec![face("rod", side.face, side.point), face("plate", face_at(&plate, UP, top), top)];
+    let round_rod = saved("fillet", &[("z", 4.0)], vec![("line", line)], legs);
+    assert!(marked(round_rod.clone(), &[("rod", &rod), ("plate", &plate)]), "round a rod");
+    let kept_off = WeldSettings { all_around_kept_off: true, ..round_rod };
+    assert!(!marked(kept_off, &[("rod", &rod), ("plate", &plate)]), "round a rod, kept off");
+
+    let pocket =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 20.0]), &block([-15.0, -15.0, 8.0], [15.0, 15.0, 21.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let floor = face_at(&pocket, UP, [0.0, 0.0, 8.0]);
+    let walls = [
+        ([0.0, -15.0, 14.0], [0.0, 1.0, 0.0], [0.0, -10.0, 8.0]),
+        ([15.0, 0.0, 14.0], [1.0, 0.0, 0.0], [10.0, 0.0, 8.0]),
+        ([0.0, 15.0, 14.0], [0.0, 1.0, 0.0], [0.0, 10.0, 8.0]),
+        ([-15.0, 0.0, 14.0], [1.0, 0.0, 0.0], [-10.0, 0.0, 8.0]),
+    ];
+    let line: Vec<WeldPick> = walls.iter().flat_map(|&(w, n, f)| [face("box", face_at(&pocket, n, w), w), face("box", floor, f)]).collect();
+    let round_floor = saved("fillet", &[("z", 4.0)], vec![("line", line)], legs);
+    assert!(marked(round_floor, &[("box", &pocket)]), "round a pocket's floor");
+
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, 0.0, 20.0], [-15.0, 0.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let along_foot = saved("fillet", &[("z", 4.0)], vec![("line", line)], legs);
+    assert!(!marked(along_foot, &[("web", &web), ("base", &base)]), "along a web's straight foot");
+}
+
 #[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
@@ -54,6 +106,35 @@ fn a_fillet_between_two_parts_builds_from_its_record() {
         built(&s, &[("web", &web), ("base", &base)])
     };
     same_moved(&build(false), &build(true), "fillet");
+}
+
+/// T264: a 20 × 6 tab through a slot 0.3 wider all round, 3 mm out on top, its four sides and the
+/// plate's top picked: one fillet across the clearance round the tab, its corners wrapped (the
+/// legs-2.5 triangle along 52 mm and turned a quarter round each corner, 178.862 mm³).
+#[test]
+fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+    let sides = [
+        ([10.0, 0.0, 1.5], [1.0, 0.0, 0.0], [15.0, 0.0, 0.0]),
+        ([-10.0, 0.0, 1.5], [-1.0, 0.0, 0.0], [-15.0, 0.0, 0.0]),
+        ([0.0, 3.0, 1.5], [0.0, 1.0, 0.0], [0.0, 8.0, 0.0]),
+        ([0.0, -3.0, 1.5], [0.0, -1.0, 0.0], [0.0, -8.0, 0.0]),
+    ];
+    let line: Vec<WeldPick> =
+        sides.iter().flat_map(|&(t, n, p)| [face("tab", face_at(&tab, n, t), t), face("plate", face_at(&plate, UP, p), p)]).collect();
+    let s = saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    });
+    let bodies = built(&s, &[("tab", &tab), ("plate", &plate)]);
+    assert_eq!(bodies.len(), 1);
+    let v = bodies[0].volume_at(1e-9).unwrap();
+    assert!((v - 178.862_461_737_446_84).abs() < 1e-4, "{v}");
+    assert_eq!(bodies[0].lumps().unwrap().len(), 1);
 }
 
 #[test]
@@ -363,4 +444,18 @@ fn a_plug_weld_from_its_hole_s_wall_alone_builds_from_its_record() {
         built(&s, &[("top", &top), ("below", &below)])
     };
     same_moved(&build(false), &build(true), "plug from its wall");
+}
+
+#[test]
+fn a_plug_weld_from_its_wall_alone_takes_the_part_down_its_hole_not_the_part_nearest_its_rim() {
+    let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
+    let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
+    // the part below 1.5 mm under the hole; a part on the top face 0.5 mm beside the hole's rim
+    let below = block([-30.0, -30.0, -6.5], [30.0, 30.0, -1.5]);
+    let beside = block([10.5, -10.0, 8.0], [20.0, 10.0, 12.0]);
+    let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [0.0, 1.0, 0.0]).unwrap()[0];
+    let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
+    let built = build_weld(&s, &[("top", &top), ("beside", &beside), ("below", &below)]).unwrap();
+    assert_eq!(built.bodies.len(), 1);
+    assert!(matches!(built.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 1.5).abs() < 1e-6), "{:?}", built.notices);
 }

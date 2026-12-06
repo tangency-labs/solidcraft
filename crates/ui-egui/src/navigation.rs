@@ -10,9 +10,9 @@
 //! canvases must call `navigation::handle` rather than reading drags or the wheel themselves;
 //! `hand_rolled_camera_input_is_rejected` fails when they do.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::points::{centroid_and_mean_radius, point_displacement, point_distance};
 use solidcraft_viewport::Camera;
@@ -440,6 +440,44 @@ pub(crate) fn axis_wheel(ctx: &egui::Context, page_height: f32) -> (f32, f32, f3
     (zoom, sideways, pinch)
 }
 
+/// Whether a tool has a matching vertical wheel event, without consuming camera input.
+pub(crate) fn modifier_wheel_pending(ctx: &egui::Context, matches: impl Fn(egui::Modifiers) -> bool) -> bool {
+    ctx.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(event,
+        egui::Event::MouseWheel { delta, modifiers, phase: egui::TouchPhase::Move, .. }
+            if delta.y.is_finite() && delta.y != 0.0 && matches(*modifiers))
+        })
+    })
+}
+
+/// A tool's modifier wheel in line-sized notches, consumed before camera navigation.
+/// Keep unrelated wheel events and gesture boundaries available to their existing owners.
+pub(crate) fn modifier_wheel(ctx: &egui::Context, page_height: f32, matches: impl Fn(egui::Modifiers) -> bool) -> f64 {
+    let options = ctx.options(|o| o.input_options);
+    let mut notches = 0.0_f64;
+    let mut consumed = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::MouseWheel { unit, delta, modifiers, phase: egui::TouchPhase::Move, .. } = event else { return true };
+            if !matches(*modifiers) || !delta.y.is_finite() || delta.y == 0.0 {
+                return true;
+            }
+            let points = wheel_points(*unit, *delta, options, page_height).y;
+            if !points.is_finite() {
+                return true;
+            }
+            notches += f64::from(points) / f64::from(options.line_scroll_speed.max(1.0));
+            consumed = true;
+            false
+        });
+        if consumed {
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+    });
+    if notches.is_finite() { notches.clamp(-10000.0, 10000.0) } else { 0.0 }
+}
+
 /// Give this frame's wheel to the widget under the pointer that uses it itself (a value field
 /// stepping its number, `value_step`): no scroll area or camera under it moves as well. A
 /// gesture's `Start` and `End` stay, with nothing to scroll: the camera follows the bracket
@@ -809,6 +847,50 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     app.session.camera = request;
     app.viewport.orbit_free = free;
     app.viewport.spin = spin;
+}
+
+/// The drag under way in a camera view drawn in the same frame as the model view (the Endplate
+/// Connector's sketch), swapped in round its navigation: neither view takes up the other's drag,
+/// nor ends it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ViewDrag {
+    button_nav: Option<crate::viewport::ButtonNav>,
+    primary_nav: Option<NavMode>,
+    modifier_nav: Option<(NavMode, Pos2)>,
+    right_drag: bool,
+    zoom_shortcut_drag: bool,
+    form_shift_press: bool,
+    orbit_from: Option<OrbitFrom>,
+    orbit_flip: Option<bool>,
+    orbit_roll: Option<bool>,
+    orbit_pivot: Option<Vec3>,
+    orbit_pivot_at: Option<Pos2>,
+    orbit_mark: Option<Vec3>,
+    cursor_wrap: Option<egui::Vec2>,
+}
+
+impl ViewDrag {
+    /// A drag of this view's is under way: its button still down, or let go this frame.
+    pub(crate) fn active(&self) -> bool {
+        self.button_nav.is_some() || self.primary_nav.is_some() || self.right_drag || self.zoom_shortcut_drag || self.orbit_from.is_some()
+    }
+
+    pub(crate) fn swap(&mut self, app: &mut SolveApp) {
+        let v = &mut app.viewport;
+        std::mem::swap(&mut self.button_nav, &mut v.button_nav);
+        std::mem::swap(&mut self.primary_nav, &mut v.primary_nav);
+        std::mem::swap(&mut self.modifier_nav, &mut v.modifier_nav);
+        std::mem::swap(&mut self.right_drag, &mut v.right_drag);
+        std::mem::swap(&mut self.zoom_shortcut_drag, &mut v.zoom_shortcut_drag);
+        std::mem::swap(&mut self.form_shift_press, &mut v.form_shift_press);
+        std::mem::swap(&mut self.orbit_from, &mut v.orbit_from);
+        std::mem::swap(&mut self.orbit_flip, &mut v.orbit_flip);
+        std::mem::swap(&mut self.orbit_roll, &mut v.orbit_roll);
+        std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
+        std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
+        std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
+        std::mem::swap(&mut self.cursor_wrap, &mut v.cursor_wrap);
+    }
 }
 
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
@@ -2435,7 +2517,7 @@ impl TouchNavigation {
         });
         let events: Vec<egui::Event> = promoted.chain(own).collect();
         let mut ended_last = false;
-        let mut lifted_pair = None;
+        let mut lifted_pair: Option<[egui::Pos2; 2]> = None;
         let mut replaced = false;
         for event in &events {
             let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { continue };
@@ -2496,6 +2578,11 @@ impl TouchNavigation {
                     {
                         if pos.is_finite() {
                             if let Some((_, _, at)) = self.contacts.first_mut() {
+                                *at = *pos;
+                            }
+                            if let Some(index) = before.iter().position(|(d, t, _)| d == device_id && t == id)
+                                && let Some(at) = lifted_pair.as_mut().and_then(|pair| pair.get_mut(index))
+                            {
                                 *at = *pos;
                             }
                             ended_last = true;
@@ -2762,6 +2849,44 @@ fn orbit_camera_styled(app: &mut SolveApp, dx: f64, dy: f64, free_style: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canvas_trace_modifier_wheel_normalises_notches_and_keeps_other_events() {
+        use egui::vec2;
+        let ctx = egui::Context::default();
+        let speed = ctx.options(|o| o.input_options.line_scroll_speed);
+        let event = |unit, delta, modifiers| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit,
+            delta,
+            modifiers,
+            phase: egui::TouchPhase::Move,
+        };
+        let raw = egui::RawInput {
+            events: vec![
+                event(egui::MouseWheelUnit::Line, vec2(0.0, 1.0), egui::Modifiers::ALT),
+                event(egui::MouseWheelUnit::Point, vec2(0.0, speed * 0.5), egui::Modifiers::ALT),
+                event(egui::MouseWheelUnit::Line, vec2(0.0, 2.0), egui::Modifiers::NONE),
+                event(egui::MouseWheelUnit::Line, vec2(1.0, 0.0), egui::Modifiers::ALT),
+                egui::Event::Zoom(1.2),
+            ],
+            ..Default::default()
+        };
+        let _ =
+            ctx.run_ui(raw, |ui| {
+                assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |m| m.matches_exact(egui::Modifiers::ALT)), 1.5);
+                ui.input(|i| {
+                    assert!(i.events.iter().any(
+                        |e| matches!(e, egui::Event::MouseWheel { delta, modifiers, .. } if *modifiers == egui::Modifiers::NONE && delta.y == 2.0)
+                    ));
+                    assert!(i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.x == 1.0 && delta.y == 0.0)));
+                    assert!(i.events.iter().any(|e| matches!(e, egui::Event::Zoom(f) if *f == 1.2)));
+                });
+            });
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |_| true), 0.0, "no smoothed replay");
+        });
+    }
+
     use solidcraft_engine::geom::prelude::*;
     use solidcraft_ui_kit::panel_scroll_offset;
 
@@ -4004,6 +4129,8 @@ mod tests {
         // Shift+middle is Fusion's orbit: Shift is needed, and Alt on top of it is spare.
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT), Some(false));
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::ALT), Some(true));
+        // Ctrl+Shift+middle is Fusion's zoom (#26242), not an orbit with Ctrl to spare.
+        assert_eq!(flip("fusion", "ctrl", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::CTRL), Some(false));
         // Ctrl+middle pans in Solidworks: no orbit, so nothing to switch.
         assert_eq!(flip("solidworks", "ctrl", Some(NavButton::Middle), Modifiers::CTRL), Some(false));
         assert_eq!(flip("solidworks", "alt", Some(NavButton::Middle), Modifiers::ALT), Some(true));
@@ -6191,6 +6318,42 @@ mod tests {
     }
 
     #[test]
+    fn touchscreen_twist_uses_both_terminal_positions_for_a_same_frame_lift() {
+        use crate::prefs::TouchTwistSnap;
+        use egui::TouchPhase::{End, Start};
+        for snap in [TouchTwistSnap::Off, TouchTwistSnap::Ninety] {
+            for degrees in [0.0_f64, 50.0] {
+                for reverse in [false, true] {
+                    let ctx = crate::fonts::test_context();
+                    let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+                    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+                    app.preferences.touchscreen_navigation = true;
+                    app.preferences.touch_twist_turns = true;
+                    app.preferences.touch_twist_snap = snap;
+                    let mut time = 0.0;
+                    touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+                    let mut events = pointer(300.0, 300.0, Some(true));
+                    events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
+                    touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+                    let (sin, cos) = degrees.to_radians().sin_cos();
+                    let a = (300.0 - 100.0 * cos as f32, 400.0 + 100.0 * sin as f32);
+                    let b = (300.0 + 100.0 * cos as f32, 400.0 - 100.0 * sin as f32);
+                    let mut ends = vec![finger(1, End, a.0, a.1), finger(2, End, b.0, b.1)];
+                    if reverse {
+                        ends.reverse();
+                    }
+                    touchscreen_frame(&mut app, &ctx, ends, &mut time, true);
+                    let expected = if snap == TouchTwistSnap::Ninety && degrees != 0.0 { 90.0_f64 } else { degrees };
+                    assert!(
+                        (app.settled_cam().roll + expected.to_radians()).abs() < 1e-6,
+                        "both terminal positions define the lift twist: snap {snap:?}, degrees {degrees}, reverse {reverse}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn touchscreen_twist_keeps_3d_rotation_when_lift_follows_motion_in_one_frame() {
         use egui::TouchPhase::{End, Move, Start};
         let ctx = crate::fonts::test_context();
@@ -7483,7 +7646,7 @@ mod view_key_tests {
     /// sketch's own normal (X × Z, along -Y here), its +X points to the screen's right.
     #[test]
     fn a_sketch_look_at_under_a_frame_keeps_its_x_to_the_right() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_viewport::{Camera, ViewFrame};
         let f = ViewFrame::new(Vec3::Z, -Vec3::Y).unwrap();
         let cam = Camera { frame: Some(f), ..Default::default() }.looking_from(-Vec3::Y);

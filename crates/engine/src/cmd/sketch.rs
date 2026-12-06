@@ -1,7 +1,7 @@
 //! Sketch commands: create/edit/finish sketches, draw curves, constraints and dimensions.
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
@@ -9,15 +9,17 @@ use solidcraft_sketch::{
     seed_distance, solve, solve_with,
 };
 
+use super::drawing_dimension::tolerance_in;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
     AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
     EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult, HorizontalVerticalParams,
     MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
 };
-use crate::schema::sketch_dimension::{DimensionResult, SketchDimensionParams};
+use crate::schema::sketch_dimension::{DimensionResult, DimensionToleranceParams, DimensionToleranceResult, RoleParam, SketchDimensionParams};
 use crate::schema::sketch_dimensioned::{DrawDimensionedParams, DrawDimensionedResult};
 use crate::schema::sketch_session::{
     Activated, Attachment, BrokenLink, ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, CurveGroupKind,
@@ -33,6 +35,8 @@ use crate::schema::sketch_shapes::{
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, SketchEntry, Snapshot};
+use solidcraft_sketch::DimensionRole;
+use solidcraft_sketch::tolerance::check_annotation;
 
 #[path = "sketch_dimensioned.rs"]
 mod dimensioned;
@@ -68,6 +72,7 @@ const MOVE_POINTS_CONTRACT: TypedContract<MovePointsParams> = TypedContract::new
 const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const DRAG_END_CONTRACT: TypedContract<DragEndParams> = TypedContract::new();
 const DIMENSION_TEXT_CONTRACT: TypedContract<DimensionTextParams> = TypedContract::new();
+const DIMENSION_TOLERANCE_CONTRACT: TypedContract<DimensionToleranceParams> = TypedContract::new();
 const OPTIONS_CONTRACT: TypedContract<OptionsParams> = TypedContract::new();
 const SET_COLOR_CONTRACT: TypedContract<SetColorParams> = TypedContract::new();
 const CHAIN_CONTRACT: TypedContract<ChainParams> = TypedContract::new();
@@ -458,6 +463,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIMENSION_TEXT_CONTRACT)
         .output(output_schema_for::<DimensionTextResult>)
         .params("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)"),
+    CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
+        .icon("edit")
+        .doc_only()
+        .contract(&DIMENSION_TOLERANCE_CONTRACT)
+        .output(output_schema_for::<DimensionToleranceResult>)
+        .params("sketch?: id|name (default active); dimension: constraint id or parameter name; tolerance?: {plus, minus} | {upper, lower} (design units, degrees for an angle) | {fit: \"H7\"} | null (none); role?: normal|auxiliary|exact; count?: 2..10000 | null → the tolerance as saved (mm or radians), role, count, changed. Sets a dimension's tolerance without typing its value again; a drawing that shows the dimension shows the same tolerance (RFC 0025). One undo step"),
     CommandSpec::new("sketch.options", "Sketch Palette Options", crate::checked!("sketch.options", sketch_options))
         .in_sketch_part()
         .icon("sketch")
@@ -784,8 +795,8 @@ pub(super) fn wire_collapse(before: &Sketch, after: &Sketch) -> Option<String> {
     }
     let (lo, hi) = old.values().flat_map(|w| w.fit.iter().copied()).fold(
         (
-            solidcore_record::Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-            solidcore_record::Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            cad_values::Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            cad_values::Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
         ),
         |(lo, hi), p| (lo.min(p), hi.max(p)),
     );
@@ -1995,9 +2006,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             section,
             evaluated: None,
         });
-        if s.undo.len() > crate::MAX_UNDO {
-            s.undo.remove(0);
-        }
+        s.trim_undo_history();
     }
     // Redo of a step undone while editing must not reopen a finished temporary rollback.
     for snap in &mut s.redo {
@@ -3501,6 +3510,9 @@ fn apply_in_order_with_size(
                 driven: false,
                 driven_param: None,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             }));
             let ok = solve_with(&mut trial, h, None, Analysis::StatusOnly, None).ok();
             trial.constraints.retain(|c| c.id != TEMP);
@@ -4887,7 +4899,79 @@ pub(super) fn line_pts(sk: &Sketch, l: usize) -> Option<(Vec2, Vec2)> {
 }
 
 fn dimension(s: &mut Session, p: &Value) -> Result<Value> {
-    reply("sketch.dimension", dimension_result(s, p)?)
+    let cmd = "sketch.dimension";
+    let tolerance: Option<ToleranceParam> = match p.get("tolerance").filter(|v| !v.is_null()) {
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`tolerance` is {plus, minus}, {upper, lower} or {fit}"))?),
+        None => None,
+    };
+    let made = dimension_result(s, p)?;
+    if let Some(tolerance) = tolerance {
+        if made.constraint.is_some() {
+            return Err(bad(cmd, "a 3D sketch dimension takes no tolerance yet"));
+        }
+        // The dimension just placed is the sketch's last; a failure here restores the design.
+        let (_, info) = edit_solve(s, p, cmd, false, |sk, doc| {
+            let units = doc.units.clone();
+            let c = sk.constraints.iter_mut().rev().find(|c| c.kind.is_dimension()).ok_or_else(|| bad(cmd, "the dimension was not stored"))?;
+            let tol = tolerance_in(tolerance, c.kind.is_angle(), &units);
+            check_annotation(c.role, Some(&tol), c.count, c.kind.is_angle()).map_err(|why| bad(cmd, why))?;
+            c.tolerance = Some(tol);
+            Ok(())
+        })?;
+        let mut made = made;
+        if info.is_some() {
+            made.sketch = info.and_then(|i| serde_json::to_value(i).ok()).unwrap_or(made.sketch);
+        }
+        return reply(cmd, made);
+    }
+    reply(cmd, made)
+}
+
+/// `sketch.dimension_tolerance`: a dimension's tolerance, role and count, set without its value.
+fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.dimension_tolerance";
+    let request: DimensionToleranceParams = crate::schema::read(cmd, p)?;
+    let key = request.dimension.clone();
+    let (result, _) = edit_solve(s, p, cmd, false, |sk, doc| {
+        let units = doc.units.clone();
+        if sk.wire_constraints.iter().any(|c| c.kind.is_dimension() && (c.id == key || c.param.as_deref() == Some(key.as_str()))) {
+            return Err(bad(cmd, format!("`{key}` is a 3D dimension: 3D dimensions take no tolerance yet")));
+        }
+        let c = sk
+            .constraints
+            .iter_mut()
+            .find(|c| c.kind.is_dimension() && (c.id == key || c.param.as_deref() == Some(key.as_str())))
+            .ok_or_else(|| bad(cmd, format!("no dimension `{key}` in this sketch")))?;
+        let is_angle = c.kind.is_angle();
+        let before = (c.tolerance.clone(), c.role, c.count);
+        if let Some(tolerance) = request.tolerance {
+            c.tolerance = tolerance.map(|t| tolerance_in(t, is_angle, &units));
+        }
+        if let Some(role) = request.role {
+            c.role = match role {
+                RoleParam::Normal => DimensionRole::Normal,
+                RoleParam::Auxiliary => DimensionRole::Auxiliary,
+                RoleParam::Exact => DimensionRole::Exact,
+            };
+        }
+        if let Some(count) = request.count {
+            c.count = count;
+        }
+        check_annotation(c.role, c.tolerance.as_ref(), c.count, is_angle).map_err(|why| bad(cmd, why))?;
+        let role = match c.role {
+            DimensionRole::Normal => RoleParam::Normal,
+            DimensionRole::Auxiliary => RoleParam::Auxiliary,
+            DimensionRole::Exact => RoleParam::Exact,
+        };
+        Ok(DimensionToleranceResult {
+            dimension: c.id.clone(),
+            tolerance: c.tolerance.as_ref().and_then(|t| serde_json::to_value(t).ok()),
+            role,
+            count: c.count,
+            changed: before != (c.tolerance.clone(), c.role, c.count),
+        })
+    })?;
+    reply(cmd, result)
 }
 
 /// [`dimension`]'s reply, as the typed value the output schema describes.
@@ -4906,11 +4990,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     }
     let ty = str_(p, "type").unwrap_or("auto").to_ascii_lowercase();
     let ty = match (ty.as_str(), str_(p, "orientation").map(str::to_ascii_lowercase).as_deref()) {
+        ("distance" | "auto", Some("aligned")) => "distance".to_string(),
         ("distance" | "auto", Some("horizontal")) => "horizontal".to_string(),
         ("distance" | "auto", Some("vertical")) => "vertical".to_string(),
+        ("aligned" | "offset", _) => "distance".to_string(),
         ("distance_x", _) => "horizontal".to_string(),
         ("distance_y", _) => "vertical".to_string(),
-        ("offset", _) => "distance".to_string(),
         _ => ty,
     };
     // The model's optional-value compatibility stays untouched. A sheet value,
@@ -5711,7 +5796,7 @@ fn diameter_about(sk: &Sketch, l: usize, ty: &str) -> bool {
 
 fn arc_len(sk: &Sketch, c: usize) -> Option<f64> {
     match sk.segs(c).first()? {
-        solidcore_record::Seg2::Arc { radius, sweep, .. } if matches!(sk.curves.get(c)?.kind, CurveKind::Arc { .. }) => Some(radius * sweep),
+        cad_values::Seg2::Arc { radius, sweep, .. } if matches!(sk.curves.get(c)?.kind, CurveKind::Arc { .. }) => Some(radius * sweep),
         _ => None,
     }
 }
@@ -6116,9 +6201,9 @@ fn find_mirrored_curve(
     })
 }
 
-fn seg2_to_record_curve(seg: &solidcore_record::Seg2) -> Option<(solidcore_record::brep::Curve, Option<[f64; 2]>)> {
-    use solidcore_record::Seg2;
-    use solidcore_record::brep::{Curve as RecordCurve, Frame};
+fn seg2_to_record_curve(seg: &cad_values::Seg2) -> Option<(solidcraft_kernel::api::record::brep::Curve, Option<[f64; 2]>)> {
+    use cad_values::Seg2;
+    use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Frame};
     match *seg {
         Seg2::Line { a, b } => Some((RecordCurve::Line { start: [a.x, a.y, 0.0], end: [b.x, b.y, 0.0] }, None)),
         Seg2::Arc { center, radius, start, sweep } => {
@@ -6165,7 +6250,7 @@ fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -
         return None;
     }
     let pos = sk.point(pi)?;
-    let pieces: Vec<(solidcore_record::brep::Curve, Option<[f64; 2]>)> = if let Some(segs) = sk.exact_segs(ci) {
+    let pieces: Vec<(solidcraft_kernel::api::record::brep::Curve, Option<[f64; 2]>)> = if let Some(segs) = sk.exact_segs(ci) {
         segs.iter().filter_map(seg2_to_record_curve).collect()
     } else if let Some(record) = super::sketch_rational::record(sk, ci) {
         vec![(record, None)]
@@ -6597,6 +6682,8 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
 /// evaluate first.
 fn drag_end(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.drag_end";
+    // The drag ends here, also when the design does not change (#25965).
+    s.live_drag = false;
     let id = sketch_store::target(s, p, cmd)?;
     let start = s.doc.clone();
     let mut constraint = Value::Null;

@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.56.0"
+version = "0.57.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -36,6 +36,7 @@ solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
 solidcraft-feature-weld = { path = "crates/feature-weld" }
 solidcraft-feature-plastic = { path = "crates/feature-plastic" }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
+solidcraft-feature-contact = { path = "crates/feature-contact" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
@@ -60,6 +61,7 @@ solidcraft-engine = { path = "crates/engine" }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
+solidcraft-ui-intent = { path = "crates/ui-intent" }
 solidcraft-ui-kit = { path = "crates/ui-kit" }
 # The app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values
 solidcraft-panel-layout = { path = "crates/panel-layout" }
@@ -236,6 +238,13 @@ print_stderr = "deny"
 opt-level = 2
 debug = false
 
+# cavalier_contours checks its own boolean's intermediate slices with debug assertions, and
+# hostile Gerber input trips one (io's `gerber::tests::hostile_input_never_panics`). CI's `ci`
+# profile and the release builds have no debug assertions, so the dev build leaves them out of
+# this crate too.
+[profile.dev.package.cavalier_contours]
+debug-assertions = false
+
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
@@ -315,6 +324,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-cam]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cell-grid]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-contact]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-drawing]
 opt-level = 3

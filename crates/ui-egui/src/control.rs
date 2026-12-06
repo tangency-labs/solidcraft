@@ -72,6 +72,7 @@ pub(crate) use solidcraft_control::{ControlRequest, ControlResponse, DOCUMENT_WA
 /// each frame's logic (which runs while the window is hidden too) and of its drawing, so a
 /// change made in either goes out in that frame.
 pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
+    app.finish_module_replies();
     if !watch.subscribed() {
         app.open_designs_seen = None;
         return;
@@ -88,6 +89,7 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
 fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
     let revision = app.session.design_revision();
     let id = &app.session.document_id;
+    let in_progress = app.session.live_drag_open();
     if watch.wants_features(id, revision) {
         let doc = &app.session.doc;
         let fingerprints = app.session.model.own_fingerprints(doc);
@@ -97,9 +99,9 @@ fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
             .zip(fingerprints)
             .map(|(f, (id, fingerprint))| solidcraft_control::KeptFeature { id, component: f.component, fingerprint })
             .collect();
-        watch.publish_features(id, revision, features);
+        watch.publish_features_live(id, revision, features, in_progress);
     } else {
-        watch.publish(id, revision);
+        watch.publish_live(id, revision, in_progress);
     }
     revision
 }
@@ -941,7 +943,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
-    if req.method == "assistant.wait" {
+    if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();
         if let Some(o) = p.as_object_mut() {
             o.remove("allow_paths");
@@ -950,6 +952,30 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
             o.remove("param_check");
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
+            if req.method == "ui.intent" {
+                // A scoped caller is authorised against the active design only. An intent that
+                // switches or loads a design would let the rest of its batch run on another one.
+                if stored.is_some()
+                    && let Some(c) = app
+                        .intent_commands(&p)
+                        .iter()
+                        .find_map(|step| switches_design(step).or_else(|| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id))))
+                {
+                    return err(format!("ui.intent: an intent runs {c}, which changes the active design; send it through engine.execute"));
+                }
+                return match app.post_module_intents(ctx, &p, req.reply.clone()) {
+                    Ok(()) => {
+                        // A caller with folders is authorised against this design and scope only:
+                        // apply its intents now, inside them, rather than in a later frame where
+                        // another request may have switched designs. The reply still follows the frame.
+                        if stored.is_some() {
+                            app.apply_module_intents(ctx);
+                        }
+                        Outcome::Deferred
+                    }
+                    Err(e) => err(e),
+                };
+            }
             let q: params::AssistantWait = match params::parse(&p) {
                 Ok(q) => q,
                 Err(e) => return err(e),
@@ -969,7 +995,8 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         };
     }
     let in_chat_turn = req.chat_turn.is_some();
-    if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    if scope.is_none() && level.is_none() && !strip_document {
         return dispatch(app, ctx, &req.method, &req.params, in_chat_turn);
     }
     let mut p = req.params.clone();
@@ -978,6 +1005,9 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         o.remove("design_folders");
         o.remove("allow_open_design");
         o.remove("param_check");
+        if strip_document {
+            o.remove("document");
+        }
     }
     let run = |app: &mut SolveApp| match level {
         Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, in_chat_turn),
@@ -1122,11 +1152,17 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "control.subscribe" => {
             let watch = app.design_watch;
             let revision = publish_revision(app, watch);
+            let in_progress = app.session.live_drag_open();
             // The open designs are taken here too, so a tab opened before the next frame is reported.
             if app.open_designs_seen.is_none() {
                 app.open_designs_seen = Some(open_designs(app));
             }
-            ok(json!({"document_id": app.session.document_id, "revision": revision}))
+            // Only while a sketch drag is open, as on `design.changed` (#25965).
+            let mut answer = json!({"document_id": app.session.document_id, "revision": revision});
+            if in_progress && let Some(fields) = answer.as_object_mut() {
+                fields.insert("in_progress".into(), Value::Bool(true));
+            }
+            ok(answer)
         }
         // The solved joint pose the preview shows: what a client follows a joint with (#19437).
         "control.joint_pose" => ok(crate::control_joint_pose::snapshot(app)),
@@ -1134,6 +1170,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "mcp.options" => ok(json!({"compact": app.preferences.mcp_compact})),
         "ui.messages" => ok(crate::messages::control(app, p)),
         "ui.inspect" => ui_inspect(app),
+        "ui.describe" => with(p, |q| wrap(app.describe_modules(ctx, q))),
         "ui.file" => with(p, |q| ui_file(app, q)),
         "ui.documents" => {
             if p.get("ask").and_then(Value::as_bool) == Some(false) && p.get("action").and_then(Value::as_str) == Some("close") {
@@ -1936,7 +1973,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
             crate::viewport::origin_plane_target(app, &crate::viewport::projection(app, rect), &n)
         }
         At::Axis(n) => {
-            let size = crate::viewport::origin_axis_size_at(app, solidcore_record::Vec3::ZERO);
+            let size = crate::viewport::origin_axis_size_at(app, cad_values::Vec3::ZERO);
             crate::viewport::origin_axes(app).into_iter().find(|(name, _)| *name == n).map(|(_, d)| d * (size * 0.8))
         }
         At::Gizmo { name, by, turn } => crate::gizmo::handle_point(&name, by, turn),
@@ -1951,7 +1988,7 @@ fn ui_world_to_screen(app: &mut SolveApp, q: params::Points<[f64; 3]>) -> Outcom
     let Some(rect) = app.viewport.rect else { return err("no viewport") };
     let proj = crate::viewport::projection(app, rect);
     let pts: Vec<Value> =
-        q.points.iter().map(|&[x, y, z]| proj.to_screen(solidcore_record::Vec3::new(x, y, z)).map_or(Value::Null, |q| json!([q.x, q.y]))).collect();
+        q.points.iter().map(|&[x, y, z]| proj.to_screen(cad_values::Vec3::new(x, y, z)).map_or(Value::Null, |q| json!([q.x, q.y]))).collect();
     ok(json!(pts))
 }
 
@@ -1966,7 +2003,7 @@ fn ui_sketch_to_screen(app: &mut SolveApp, q: params::Points<[f64; 2]>) -> Outco
     let pts: Vec<Value> = q
         .points
         .iter()
-        .map(|&[x, y]| proj.to_screen(ss.plane.to_world(solidcore_record::Vec2::new(x, y))).map_or(Value::Null, |p| json!([p.x, p.y])))
+        .map(|&[x, y]| proj.to_screen(ss.plane.to_world(cad_values::Vec2::new(x, y))).map_or(Value::Null, |p| json!([p.x, p.y])))
         .collect();
     ok(json!(pts))
 }
@@ -1996,8 +2033,9 @@ fn ui_scroll(app: &mut SolveApp, ctx: &egui::Context, q: params::Scroll) -> Outc
     if !delta.is_finite() {
         return err("x, y and delta must fit finite screen coordinates");
     }
-    let modifiers = if ctrl { egui::Modifiers::CTRL } else { Default::default() };
-    let explicit = q.ctrl.is_some();
+    let mut modifiers = if ctrl { egui::Modifiers::CTRL } else { Default::default() };
+    modifiers.alt = q.alt.unwrap_or(false);
+    let explicit = q.ctrl.is_some() || q.alt.is_some();
     app.synthetic.push(egui::Event::PointerMoved(at));
     if explicit {
         app.synthetic.push(egui::Event::ModifiersChanged(modifiers));
@@ -2009,7 +2047,7 @@ fn ui_scroll(app: &mut SolveApp, ctx: &egui::Context, q: params::Scroll) -> Outc
         modifiers,
         phase: egui::TouchPhase::Move,
     });
-    if explicit {
+    if explicit && !q.hold_modifiers {
         app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     }
     ok(Value::Null)
@@ -2294,7 +2332,7 @@ pub(crate) fn post_background_saved(app: &mut SolveApp, events: Vec<BackgroundSa
 pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &mut Camera, fov: f64) {
     let bounds = solidcraft_engine::view::bounds(session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
     if bounds.is_empty() {
-        cam.target = solidcore_record::Vec3::ZERO;
+        cam.target = cad_values::Vec3::ZERO;
         cam.distance = 150.0;
         return;
     }
@@ -2322,14 +2360,19 @@ pub(crate) fn handle_background_slot(
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
-    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = if req.chat_turn.is_some() {
+        let chat = shared_chat.unwrap_or(agent_chat);
+        let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+            handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
+        });
+        chat.clear_model_changes();
+        reply
+    } else {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
-    });
-    chat.clear_model_changes();
+    };
     session.set_background_checks(background);
     reply
 }
@@ -2351,7 +2394,8 @@ fn handle_background_request(
         Err(e) => return outcome_value(err(e)),
     };
     let p_owned;
-    let p = if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    let p = if scope.is_none() && level.is_none() && !strip_document {
         &req.params
     } else {
         let mut p = req.params.clone();
@@ -2360,6 +2404,9 @@ fn handle_background_request(
             o.remove("design_folders");
             o.remove("allow_open_design");
             o.remove("param_check");
+            if strip_document {
+                o.remove("document");
+            }
         }
         p_owned = p;
         &p_owned
@@ -2803,6 +2850,199 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    fn units_intent() -> Value {
+        json!({"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"})
+    }
+
+    fn describe_before_paint(h: &crate::scenario::Harness, all: bool) -> Value {
+        h.app.describe_modules(&h.ctx, crate::module_host::Describe { module: None, all }).unwrap()
+    }
+
+    #[test]
+    fn control_describe_status_visibility_and_translated_action() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.app.preferences.language = "de".into();
+        h.frame();
+        // Change the model between paints. Only an on-demand description can see this yet.
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+        let visible = h.call("ui.describe", json!({"module":"status"}));
+        let view = &visible["result"];
+        assert_eq!(view["modules"].as_array().unwrap().len(), 1);
+        let status = &view["modules"][0];
+        assert_eq!(status["id"], "status");
+        assert_eq!(status["role"], "status_line");
+        assert_eq!(status["visible"], true);
+        assert_eq!(view["caps"]["inputs"], json!(["mouse", "keyboard"]));
+        let units = &status["root"]["kind"]["group"]["children"][0];
+        assert_eq!(units["id"], "status/units");
+        assert_eq!(units["kind"]["action"]["label"], json!({"user":"mm"}));
+        assert_eq!(units["kind"]["action"]["help"]["msg"]["id"], "status.units_tip");
+        {
+            let _language = solidcraft_ui_text::scope("de");
+            let tip = solidcraft_ui_text::tr_by_id("status.units_tip");
+            assert_ne!(tip, "status.units_tip");
+            assert_eq!(view["strings"]["status.units_tip"], tip);
+        }
+        h.app.home.open = true;
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        assert_eq!(describe_before_paint(&h, true)["modules"][0]["visible"], false);
+        h.app.home.open = false;
+        h.app.preferences.status_bar = false;
+        // Hidden by a preference before any repaint: not reported as visible.
+        assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
+        h.frame();
+        assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
+        let hidden = h.call("ui.describe", json!({"all":true}));
+        let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
+        assert_eq!(status["visible"], false);
+        assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+    }
+
+    #[test]
+    fn control_describe_status_after_document_activation_before_paint() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("file.new", json!({"name":"A"})).unwrap();
+        let first = h.app.session.document_id.clone();
+        h.app.run("file.new", json!({"name":"B","new_tab":true})).unwrap();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let units = "/modules/0/root/kind/group/children/0/kind/action/label/user";
+        assert_eq!(describe_before_paint(&h, false).pointer(units), Some(&json!("in")));
+        h.app.run("document.activate", json!({"document_id":first})).unwrap();
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        let all = describe_before_paint(&h, true);
+        let Some(status) = all["modules"].as_array().and_then(|m| m.iter().find(|m| m["id"] == "status")) else { panic!("no status module: {all}") };
+        let current = json!({"modules": [status]});
+        assert_eq!(current.pointer(units), Some(&json!("mm")));
+        assert_eq!(status["visible"], false);
+    }
+
+    #[test]
+    fn control_status_intent_replies_after_units_menu_toggles() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        for open in [true, false] {
+            let (req, rx) = ControlRequest::new("ui.intent", units_intent());
+            assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+            assert!(rx.try_recv().is_err());
+            assert_ne!(h.app.viewport.context_menu.is_some(), open);
+            h.frame();
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(h.app.viewport.context_menu.is_some(), open);
+            assert_eq!(h.app.menu.target, crate::context_menu::Target::Units);
+            let description = h.call("ui.describe", json!({"module":"status"}));
+            assert_eq!(
+                reply,
+                json!({"ok":true,"result":{"frame":description["result"]["frame"],"results":[{"node":"status/units","outcome":"handled"}],"effects":[]}})
+            );
+            assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
+        }
+    }
+
+    #[test]
+    fn control_scoped_intent_refuses_a_design_switch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frame();
+        let all = describe_before_paint(&h, true).to_string();
+        // Any catalog action that loads a file or switches designs will do.
+        let ids: Vec<String> = ["file.insert_step", "file.insert_mesh", "doc.open", "view.next_tab", "document.close"]
+            .iter()
+            .filter_map(|c| {
+                let needle = format!(r#""command":{{"id":"{c}""#);
+                let at = all.find(&needle)?;
+                let start = all[..at].rfind(r#""id":"catalog/"#)? + 6;
+                Some(all[start..start + all[start..].find('"')?].to_string())
+            })
+            .collect();
+        let Some(node) = ids.first() else { panic!("no design-changing catalog action") };
+        let intent = json!({"node":node,"instance":{"module":"catalog","instance":0},"act":"activate","phase":"commit",
+            "allow_paths":[std::env::temp_dir().to_string_lossy()]});
+        let reply = h.call("ui.intent", intent);
+        assert!(reply.to_string().contains("changes the active design"), "{reply}");
+    }
+
+    #[test]
+    fn control_scoped_intent_applies_inside_its_request() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let folder = std::env::temp_dir();
+        let mut params = units_intent();
+        params["allow_paths"] = json!([folder.to_string_lossy()]);
+        let (req, rx) = ControlRequest::new("ui.intent", params);
+        assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+        // Applied before any later request can switch designs; answered after the frame.
+        assert!(h.app.viewport.context_menu.is_some());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(h.call("ui.describe", json!({"module":"status"}))["result"]["modules"][0]["visible"], true);
+        h.frame();
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["result"]["results"], json!([{"node":"status/units","outcome":"handled"}]));
+    }
+
+    #[test]
+    fn control_status_batch_rejects_stale_unknown_and_malformed_input() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let mut stale = units_intent();
+        stale["instance"]["instance"] = json!(17);
+        let mut unknown = units_intent();
+        unknown["node"] = json!("status/missing");
+        let reply = h.call_queued("ui.intent", json!({"intents":[stale,unknown]})).0;
+        assert_eq!(reply["result"]["results"], json!([{"node":"status/units","outcome":"stale"},{"node":"status/missing","outcome":"unroutable"}]));
+        assert_eq!(reply["result"]["effects"], json!([]));
+        assert!(h.app.viewport.context_menu.is_none());
+        for (field, bad) in [
+            ("act", json!("bogus")),
+            ("act", json!({"activate":null})),
+            ("act", json!({"select":[[],"replace"]})),
+            ("node", json!("//")),
+            ("instance", json!(false)),
+            ("phase", json!(null)),
+            ("extra", json!(0)),
+        ] {
+            let mut malformed = units_intent();
+            malformed[field] = bad;
+            let reply = h.call("ui.intent", json!({"intents":[units_intent(),malformed]}));
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert!(reply["error"].as_str().unwrap().contains(field), "{reply}");
+            assert!(h.app.viewport.context_menu.is_none(), "malformed batch posted its first intent");
+        }
+    }
+
+    #[test]
+    fn control_status_intent_completes_on_minimized_and_headless_logic_ticks() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        let (tx, requests) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(requests);
+        for minimized in [Some(true), None] {
+            let (req, rx) = ControlRequest::new("ui.intent", units_intent());
+            tx.send(req).unwrap();
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = minimized;
+            let _ = h.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+            if minimized.is_none() {
+                assert!(rx.try_recv().is_err(), "give the presenter a frame to post its inputs");
+                let _ = h.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+            }
+            assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+            assert_eq!(h.app.viewport.context_menu.is_some(), minimized.is_some());
+            assert_eq!(h.app.menu.target, crate::context_menu::Target::Units);
+        }
+    }
+
     /// A noninteractive force cannot override a person's in-progress save question.
     #[test]
     fn noninteractive_close_and_quit_leave_existing_save_prompts_untouched() {
@@ -4017,6 +4257,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn canvas_trace_control_scroll_can_hold_alt_for_a_continuous_gesture() {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        let ctx = crate::fonts::test_context();
+        for hold in [false, true] {
+            let (request, _) = ControlRequest::new("ui.scroll", json!({"x":200,"y":300,"delta":40,"alt":true,"hold_modifiers":hold}));
+            assert!(matches!(handle(&mut app, &ctx, &request), Outcome::Done(_)));
+            let mut events = Vec::new();
+            for _ in 0..4 {
+                let mut raw = egui::RawInput::default();
+                app.raw_input_hook(&mut raw);
+                events.extend(raw.events);
+            }
+            assert_eq!(
+                events.iter().filter(|e| matches!(e, egui::Event::MouseWheel { modifiers, .. } if modifiers.alt && !modifiers.ctrl)).count(),
+                1
+            );
+            let changes: Vec<_> = events.iter().filter_map(|e| if let egui::Event::ModifiersChanged(m) = e { Some(*m) } else { None }).collect();
+            assert_eq!(changes.last().copied(), Some(if hold { egui::Modifiers::ALT } else { egui::Modifiers::NONE }));
+            assert!(app.synthetic.is_empty());
+        }
+    }
+
+    #[test]
     fn scroll_rejects_invalid_input_without_queuing_events() {
         let mut app = SolveApp::new(Session::default(), Services::default());
         let ctx = crate::fonts::test_context();
@@ -4305,6 +4568,53 @@ pub(crate) mod tests {
         assert!(now().is_some_and(|(other, _)| other != id), "{:?}", now());
         drop(counted);
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25965: a sketch drag run as the window runs its own (live frames, then `sketch.drag_end`)
+    /// is published in progress from its first frame, also after a read. Its end publishes the
+    /// same revision without it, which a subscribed connection is sent as a line of its own. A
+    /// `control.subscribe` answered during the drag says so too.
+    #[test]
+    fn subscribed_frames_publish_a_drag_in_progress_and_its_end() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let stop = AtomicBool::new(false);
+        let now = || {
+            let n = WATCH.next_live(&(String::new(), 0), false, u64::MAX, &stop, Duration::ZERO);
+            (n.design.map(|(_, revision)| revision), n.in_progress)
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.design_watch = &WATCH;
+        let counted = WATCH.join();
+        let exec = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            let r = h.call("engine.execute", json!({"command": command, "params": params}));
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            r
+        };
+        exec(&mut h, "sketch.create", json!({"plane": "XY"}));
+        exec(&mut h, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(before), false) = now() else { panic!("{:?}", now()) };
+
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [20, 0], "to": [22, 3], "live": true}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(first), true) = now() else { panic!("{:?}", now()) };
+        assert!(first > before, "{first} after {before}");
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [22, 3], "to": [24, 6], "live": true}));
+        h.call("document.revision", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(second), true) = now() else { panic!("{:?}", now()) };
+        assert!(second > first, "{second} after {first}");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert_eq!(subscribed["result"]["in_progress"], true, "{subscribed}");
+
+        exec(&mut h, "sketch.drag_end", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        assert_eq!(now(), (Some(second), false), "the end keeps the revision and ends the drag");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert!(subscribed["result"].get("in_progress").is_none(), "{subscribed}");
+        drop(counted);
     }
 
     /// #25222: while a connection asked for the features that changed, each published revision
@@ -6087,7 +6397,7 @@ pub(crate) mod tests {
         );
 
         // What is under the pointer is a selection-like item, not the viewport's Debug text.
-        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Body1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) });
+        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Body1".into(), index: 2, point: cad_values::Vec3::new(1.0, 2.0, 3.0) });
         let hover = json!({"type": "face", "body": "Body1", "index": 2, "point": [1.0, 2.0, 3.0]});
         assert_eq!(h.call("ui.selection", json!({}))["result"]["hover"], hover);
     }

@@ -1277,6 +1277,11 @@ pub struct OpenParams {
     /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// With `split_to_files`: keep each linked assembly's components (`structure: true`, the
+    /// default when splitting). False: each linked assembly is one component holding all its
+    /// bodies. Refused without `split_to_files`.
+    #[serde(default)]
+    pub structure: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
     /// saved-model cache. Default: true.
     #[serde(default)]
@@ -1386,6 +1391,9 @@ pub struct OpenedDesign {
     /// With `verify: true`, when the file carries a signature: what verification found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureReport>,
+    /// Only when a drawing file (`.scdwg`) was opened: the drawing, now open on the design it draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_file: Option<crate::schema::drawing_file::OpenFileResult>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1587,10 +1595,15 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
-    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt; absent
-    /// when its solids came in as one Import feature.
+    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
+    /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
+    /// absent when its solids came in alone as one Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    /// A FreeCAD file only, with `history`: the ids of the features the rebuild added (with
+    /// `sketches`, the sketches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_added: Option<Vec<u64>>,
     /// A KiCad PCB opened from a project file: the board file that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_path: Option<String>,

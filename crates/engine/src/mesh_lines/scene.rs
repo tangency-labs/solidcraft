@@ -104,6 +104,16 @@ struct Shared {
     incident: Vec<usize>,
 }
 impl Shared {
+    /// The heap it holds: its mesh's buffers, its tree and its edges' triangles.
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        super::meshes::buffer_bytes(&self.mesh)
+            + self.tree.nodes.capacity() * size_of::<Node>()
+            + self.tree.ids.capacity() * size_of::<usize>()
+            + self.edges.capacity() * size_of::<Edge>()
+            + self.incident.capacity() * size_of::<usize>()
+    }
+
     fn new(mesh: &Arc<Mesh>, eps: f64, progress: &Stage) -> Result<Self, Refused> {
         let welded = weld(&mesh.positions, eps, progress)?;
         let mut boxes = Vec::with_capacity(mesh.triangles.len());
@@ -542,6 +552,24 @@ fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
 }
 
 impl KeptIndex {
+    /// The heap what is kept holds: each mesh's buffers and what was built on them.
+    pub(crate) fn bytes(&self) -> usize {
+        self.kept.iter().map(|(_, shared)| shared.heap_bytes()).fold(0, usize::saturating_add)
+    }
+
+    /// Lets go of what was made of the first meshes until what is kept holds at most `most` bytes.
+    pub(crate) fn trim(&mut self, most: usize) {
+        let mut bytes = self.bytes();
+        let mut first = 0;
+        while bytes > most
+            && let Some((_, old)) = self.kept.get(first)
+        {
+            bytes = bytes.saturating_sub(old.heap_bytes());
+            first += 1;
+        }
+        self.kept.drain(..first);
+    }
+
     /// What was made of a mesh the same as `mesh` at `eps`.
     fn find(&self, mesh: &Mesh, eps: f64) -> Option<Arc<Shared>> {
         self.kept.iter().find(|(at, kept)| *at == eps.to_bits() && same_mesh(&kept.mesh, mesh)).map(|(_, kept)| kept.clone())

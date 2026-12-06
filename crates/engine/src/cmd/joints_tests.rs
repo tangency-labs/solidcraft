@@ -668,6 +668,42 @@ fn unground_reports_a_joint_whose_origin_was_removed() {
     assert!(s.doc.occurrences.iter().find(|o| o.id == b).unwrap().grounded);
 }
 
+/// The session keeps what the last solve after a change said of each joint it left out, for the
+/// marks the Browser and the History draw every frame (#27039): set by the edit that breaks the
+/// joint, cleared by its undo, set again by the redo, gone with the joint.
+#[test]
+fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let joint = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Foot joint", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}}),
+    )["joint"]
+        .as_u64()
+        .unwrap();
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let why = s.joint_issues().errors.get(&joint).cloned().unwrap_or_default();
+    assert!(why.contains("no longer exists"), "{:?}", s.joint_issues());
+    assert!(s.joint_issues().conflicts.is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
+    run(&mut s, "joint.delete", json!({"joint": joint}));
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    // Undoing the delete brings the joint back to the same design and model: still in error.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
+    // An edit computed on a copy and accepted here brings that copy's report with it.
+    let mut copy = s.scratch();
+    run(&mut copy, "timeline.suppress", json!({"feature": "Foot", "suppressed": false}));
+    s.accept_computed(copy).unwrap();
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+}
+
 #[test]
 fn unground_reports_the_solved_placement_and_moves() {
     let mut s = two_cubes();
@@ -2945,6 +2981,20 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     pin(&mut s, "revolute", "Azimuth", "Pedestal", "Turret", Vec3::new(51.0, 1.0, 2.0), Vec3::Z);
     let corner = Vec3::new(52.0, 0.0, 2.0);
     let start = place(&s, "Turret", corner);
+    // Author the study and route before driving any joint. In particular, a rebuild during
+    // authoring must not consume the new value stored by a drive that didn't move the turret.
+    let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
+    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
+    let fixed = Vec3::new(0.0, 0.0, 2.0);
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Turret cable", "anchors": [
+            {"occurrence": [], "point": [fixed.x, fixed.y, fixed.z]},
+            {"occurrence": "Turret", "point": [start.x, start.y, start.z]}
+        ]}),
+    );
+    assert!(near(place(&s, "Turret", corner), start), "authoring must not move the turret");
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 30, "quiet": true}));
     assert_eq!((&r["moved"], &r["unconnected"]), (&json!(false), &json!("Pedestal:1")), "{r}");
     assert!(r["reason"].as_str().is_some_and(|w| w.starts_with("Pedestal:1 is not connected to anything grounded")), "{r}");
@@ -2954,15 +3004,46 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     assert!(near(place(&s, "Turret", corner), start));
     let l = run(&mut s, "joint.list", json!({}));
     assert_eq!(l["floating"], json!([{"occurrences": ["Pedestal:1", "Turret:1"], "joints": ["Azimuth"]}]), "{l}");
+    // Editing a route changes no joint inputs and must not start applying the stored angle.
+    let placed = s.doc.occurrences.clone();
+    run(&mut s, "route.edit", json!({"route": "Turret cable", "name": "Cable"}));
+    assert_eq!(s.doc.occurrences, placed, "renaming a route moved the turret");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.occurrences, placed, "undoing a rename moved the turret");
+    let anchors = json!([{"occurrence": [], "point": [0, 0, 2]}, {"occurrence": "Turret", "point": [start.x, start.y, start.z]}]);
+    let extra = run(&mut s, "route.create", json!({"name": "Extra", "anchors": anchors}));
+    assert_eq!(s.doc.occurrences, placed, "creating a route moved the turret");
+    run(&mut s, "route.delete", json!({"route": extra["route"]}));
+    assert_eq!(s.doc.occurrences, placed, "deleting a route moved the turret");
+    for cmd in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        run(&mut s, cmd, json!({}));
+        assert_eq!(s.doc.occurrences, placed, "{cmd} of a route edit moved the turret");
+    }
+    assert_eq!(s.doc.cable_routes.len(), 1);
     // A study keying both joints moves the arm and says the turret can't move.
-    let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
-    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
     let r = run(&mut s, "motion.play", json!({"study": "Scan", "step": 10, "quiet": true}));
     assert_eq!(r["moved"], true, "{r}");
     let unmoved = r["unmoved"].as_array().cloned().unwrap_or_default();
     assert!(unmoved.len() == 1 && unmoved[0]["name"] == "Azimuth" && unmoved[0]["reason"].as_str().is_some_and(|w| w.contains("Pedestal:1")), "{r}");
     // Quiet: only the arm, which moved, has its pose in the answer.
     assert_eq!(r["positions"].as_array().map(|p| p.iter().map(|x| x["occurrence"].clone()).collect::<Vec<_>>()), Some(vec![json!("Arm:1")]), "{r}");
+    // Playback and a sampled check must agree about the floating part after the
+    // command's refresh, not just in the reply built before the refresh.
+    assert!(near(place(&s, "Turret", corner), start), "playback moved the turret after reporting it unmoved");
+    let checked = run(&mut s, "route.check", json!({"route": "Turret cable", "study": "Scan", "samples": 2}));
+    let lengths = checked["lengths_mm"].as_array().unwrap();
+    assert_eq!(lengths.len(), 2, "both study poses must be reached: {checked}");
+    let length = start.dist(fixed);
+    for value in lengths {
+        assert!((value.as_f64().unwrap() - length).abs() < 1e-9, "a floating turret cannot change the route: {checked}");
+    }
+    for step in [0, 10] {
+        run(&mut s, "motion.play", json!({"study": "Scan", "step": step}));
+        let listed = run(&mut s, "route.list", json!({}));
+        let point = listed["routes"][0]["anchors"][1]["at"].as_array().unwrap();
+        let at = Vec3::new(point[0].as_f64().unwrap(), point[1].as_f64().unwrap(), point[2].as_f64().unwrap());
+        assert!(near(at, start), "the route anchor moved at step {step}: {listed}");
+    }
     // Fixed to the chassis, the pedestal is placed and the turret turns.
     run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Chassis", "b": "Pedestal", "name": "Mount"}));
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 60}));
@@ -6927,4 +7008,36 @@ fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressio
         assert!(err.contains("lateral"), "{err}");
         assert_eq!(s.doc, before_doc);
     }
+}
+
+/// The name of `component`'s one body and that body's lowest world corner, where the design now
+/// places it.
+fn body_min(s: &Session, component: &str) -> (String, Vec3) {
+    let c = s.doc.find_component(component).unwrap_or(0);
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| s.doc.model_body_component(b) == c).unwrap_or_else(|| panic!("{component} has no body"));
+    let w = s.world_state().unwrap_or_else(|e| panic!("{e}"));
+    let min = w.body(&body.name).unwrap_or_else(|| panic!("no body {}", body.name)).mesh().bounds().min;
+    (body.name.clone(), min)
+}
+
+/// #26624: Move/Copy on the body of a part a Mate holds on a plane keeps the move along that
+/// plane, which the Mate leaves free, instead of the joint solve putting the part back.
+#[test]
+fn body_move_on_a_mated_part_slides_along_the_plane() {
+    let mut s = two_cubes();
+    run(&mut s, "assembly.constraint.create", json!({"type": "mate", "name": "Mate1", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let (body, before) = body_min(&s, "B");
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [10, 0, 0]}));
+    let (_, after) = body_min(&s, "B");
+    assert!(near(after, before + Vec3::new(10.0, 0.0, 0.0)), "{before:?} -> {after:?}");
+    // Off the plane the Mate holds B on it: a move up and across keeps only the move across.
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [0, 5, 3]}));
+    let (_, last) = body_min(&s, "B");
+    assert!(near(last, after + Vec3::new(0.0, 5.0, 0.0)), "{after:?} -> {last:?}");
+    // A turn about the plane's normal stays too: B's footprint turns a quarter about its corner.
+    let corner = [last.x, last.y, last.z];
+    run(&mut s, "solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "90 deg", "origin": corner}));
+    let (_, turned) = body_min(&s, "B");
+    assert!(near(turned, last - Vec3::new(10.0, 0.0, 0.0)), "{last:?} -> {turned:?}");
 }
