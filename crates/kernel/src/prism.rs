@@ -142,8 +142,7 @@ pub fn sharp_corners(regions: &[Region2], below: f64) -> Result<Vec<solidcore_op
 /// ([`solidcore_ops::prism::reach_beyond`]).
 pub fn reach_beyond(upper: &[Region2], lower: &[Region2], min: f64, step: f64, tolerance: f64) -> Result<Vec<solidcore_ops::prism::Reach>> {
     crate::guard("reach past the section below", || {
-        solidcore_ops::prism::reach_beyond(upper, lower, min, step, tolerance)
-            .map_err(|e| plane_read_error("reach past the section below", e))
+        solidcore_ops::prism::reach_beyond(upper, lower, min, step, tolerance).map_err(|e| plane_read_error("reach past the section below", e))
     })
 }
 
