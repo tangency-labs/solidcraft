@@ -111,7 +111,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let mut pt = Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false };
     if let Some(pick) = &app.parts_pick {
         pt.from_gallery = true;
-        let lib = library_read(app);
+        // The gallery has read the library already: reading it again costs most of a second.
+        let lib = app.parts_gallery.library().map_or_else(|| library_read(app), <[Family]>::to_vec);
         if let Some(index) = lib.iter().position(|f| f.id == pick.family)
             && let Some(f) = lib.get(index)
         {
@@ -220,6 +221,59 @@ pub(crate) fn picture_recipe(f: &Family) -> Option<Value> {
     Some(recipe)
 }
 
+/// The diameter of the hole a pick names: a round edge's own circle, or the wall of a round face.
+/// `None` for any other pick, and for a shape the kernel cannot read.
+fn hole_diameter(s: &Session, sel: &Sel) -> Option<f64> {
+    use solidcraft_engine::kernel::FaceSurface;
+    let diameter = match sel {
+        Sel::Edge { body, index, .. } => crate::dialogs::edge_circle(s, body, *index).map(|(_, _, r)| 2.0 * r),
+        Sel::Face { body, index, .. } => {
+            let st = crate::open_meshing::session_world(s);
+            let b = st.body(body)?;
+            match solidcraft_engine::kernel::guard("hole diameter", || Ok(solidcraft_engine::kernel::face_surface(&b.body, *index))).ok().flatten()? {
+                FaceSurface::Cylinder { radius, .. } => Some(2.0 * radius),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    diameter.filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// How near a hole must be to a tap drill to be taken for it: a drilled hole is modelled at the
+/// drill's own diameter, and this keeps a hole 0.05 mm off it its own size.
+const TAP_DRILL_TOL: f64 = 0.03;
+
+/// The size a hole was made for, out of the family's own table: the size whose tap drill (its
+/// diameter less its pitch) is the hole, else the largest size whose diameter is smaller than the
+/// hole. So a 2.5 mm hole sizes to M3, whose tap drill it is, while a 3.2 mm clearance hole and a
+/// 2.55 mm hole size to M3 and M2.5 by their diameters. A family without diameters (bearings) has
+/// no such answer.
+fn size_for_hole(f: &Family, hole: f64) -> Option<usize> {
+    let number = |i: usize, key: &str| -> Option<f64> { f.sizes.get(i).and_then(|(_, row)| row.get(key)).and_then(Value::as_f64) };
+    let tap_drill = |i: usize| -> Option<f64> { Some(number(i, "d")? - number(i, "pitch")?) };
+    let indices = 0..f.sizes.len();
+    if let Some(tapped) = indices.clone().find(|i| tap_drill(*i).is_some_and(|drill| (drill - hole).abs() <= TAP_DRILL_TOL)) {
+        return Some(tapped);
+    }
+    indices
+        .filter(|i| number(*i, "d").is_some_and(|d| d < hole - TAP_DRILL_TOL))
+        .max_by(|a, b| number(*a, "d").unwrap_or(0.0).total_cmp(&number(*b, "d").unwrap_or(0.0)))
+}
+
+/// The resource string of the picture a dialog's part has: what [`prepare_preview`] registers and
+/// what the dialog's model view reads. Empty for a family with no part to draw.
+pub(crate) fn preview_resource_of(f: &Family, k: &Pt) -> String {
+    part_recipe(f, k.size, selected_length(f, k.size, k.length)).as_ref().map(preview_resource).unwrap_or_default()
+}
+
+/// [`preview_resource_of`] for a family's own picture: its default size at its default length,
+/// which is what the gallery draws on the family's card.
+pub(crate) fn family_picture_resource(f: &Family) -> String {
+    let size = default_size(f);
+    part_recipe(f, size, selected_length(f, size, None)).as_ref().map(preview_resource).unwrap_or_default()
+}
+
 /// Keep just the current catalog picture in the desktop host across changes and dialog reopenings.
 pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut Pt) {
     let lib = k.lib.get_or_insert_with(|| library_read(app));
@@ -233,6 +287,12 @@ pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut P
     }
     if let Some(previous) = previous {
         crate::tool_form::register_model_preview(ctx, &previous, None);
+    }
+    // A picture already drawn for this resource is shown as it is: the gallery hands its card's
+    // over, so opening the dialog on that part draws nothing again.
+    if ctx.data(|d| d.get_temp::<std::sync::Arc<crate::ui_kit::PreviewTextures>>(egui::Id::unique(resource.as_str())).is_some()) {
+        ctx.data_mut(|d| d.insert_temp(slot, resource));
+        return;
     }
     // Show the catalog shape head up with a cosmetic thread, independent of placement.
     recipe["point"] = json!([0.0, 0.0, 0.0]);
@@ -249,6 +309,15 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         host.fields(vec![Field::hint("parts_unavailable", solidcraft_ui_text::tr_label("the parts library is not available"))]);
         return;
     };
+    // The first hole picked sizes the part, while the size is still the family's own default: a
+    // person who has picked a size keeps it, and a gallery card that named one is not overridden.
+    if k.size == default_size(f)
+        && let Some(hole) = inputs.first().and_then(|i| i.items.first()).and_then(|sel| hole_diameter(&app.session, sel))
+        && let Some(size) = size_for_hole(f, hole)
+    {
+        k.size = size;
+        k.length = selected_length(f, size, None);
+    }
     let current_system = SYSTEMS.iter().position(|s| s.0 == f.system).unwrap_or(0);
     let mut system = current_system;
     let shown: Vec<_> = lib.iter().enumerate().filter(|(_, family)| family.system == f.system).collect();

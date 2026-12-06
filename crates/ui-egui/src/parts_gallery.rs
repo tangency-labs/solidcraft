@@ -54,8 +54,9 @@ pub struct Gallery {
     units: String,
     /// The library, read once.
     lib: Option<Vec<Family>>,
-    /// Each family's picture, once drawn (a family with no picture is not queued again).
-    pictures: HashMap<String, Option<ui_kit::PreviewTextures>>,
+    /// Each family's picture, once drawn (a family with no picture is not queued again), shared
+    /// with the dialog the card opens so that part is drawn once.
+    pictures: HashMap<String, Option<std::sync::Arc<ui_kit::PreviewTextures>>>,
     /// Families still to draw, with the recipe their picture is drawn from.
     queued: Vec<(String, Value)>,
     /// The pictures the drawing thread sends as it finishes them.
@@ -84,6 +85,11 @@ fn system_of(units: &str) -> usize {
 }
 
 impl Gallery {
+    /// The library the gallery read, for the dialog a card opens: it need not read it again.
+    pub fn library(&self) -> Option<&[Family]> {
+        self.lib.as_deref()
+    }
+
     /// Queue the picture of every family that has none yet.
     fn queue(&mut self) {
         let Some(lib) = &self.lib else { return };
@@ -233,7 +239,7 @@ fn cards_list(ui: &mut egui::Ui, gallery: &mut Gallery, words: &GridWords<'_>, a
         return;
     }
     let pictures: Vec<Option<ui_kit::PreviewArt>> =
-        shown.iter().map(|family| gallery.pictures.get(&family.id).and_then(Option::as_ref).map(ui_kit::PreviewTextures::art)).collect();
+        shown.iter().map(|family| gallery.pictures.get(&family.id).and_then(Option::as_ref).map(|textures| textures.art())).collect();
     let size = ui_kit::PartCardSize::Medium;
     let room = ui.available_width();
     let gap = ui_kit::PartCardSize::gap();
@@ -339,7 +345,34 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(pick) = chosen {
         app.parts_pick = Some(pick);
         app.start("parts.fastener");
+        hand_over(app, ctx);
     }
+}
+
+/// Keep a drawn picture, shared: the dialog a card opens can show the very same textures, so the
+/// part it starts on is not drawn a second time.
+fn keep(
+    pictures: &mut HashMap<String, Option<std::sync::Arc<ui_kit::PreviewTextures>>>,
+    ctx: &egui::Context,
+    family: &str,
+    image: Option<ui_kit::PreviewImage>,
+) {
+    let textures = image.map(|image| std::sync::Arc::new(ui_kit::PreviewTextures::load(ctx, &format!("parts_gallery:{family}"), image)));
+    pictures.insert(family.to_string(), textures);
+}
+
+/// Put the picture the card drew where the dialog's model view reads it, when the dialog opens on
+/// exactly that part: the card and the dialog then show one drawing, and only one is made.
+fn hand_over(app: &SolveApp, ctx: &egui::Context) {
+    let Some(dialog) = &app.dialog else { return };
+    let crate::dialogs::Kind::Part(k) = &dialog.kind else { return };
+    let Some(family) = app.parts_gallery.lib.as_ref().and_then(|lib| lib.get(k.family)) else { return };
+    if dialogs_parts::preview_resource_of(family, k) != dialogs_parts::family_picture_resource(family) {
+        return;
+    }
+    let Some(Some(picture)) = app.parts_gallery.pictures.get(&family.id) else { return };
+    let picture = std::sync::Arc::clone(picture);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(dialogs_parts::family_picture_resource(family)), picture));
 }
 
 /// Take the pictures that are drawn: from the thread on the desktop, one a frame on the web.
@@ -349,7 +382,7 @@ fn install(app: &mut SolveApp, ctx: &egui::Context) {
         let mut live = true;
         loop {
             match rx.try_recv() {
-                Ok((family, image)) => crate::home::install_texture(&mut app.parts_gallery.pictures, ctx, &family, image),
+                Ok((family, image)) => keep(&mut app.parts_gallery.pictures, ctx, &family, image),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     live = false;
@@ -364,7 +397,7 @@ fn install(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     if let Some((family, recipe)) = app.parts_gallery.queued.pop() {
         let image = picture(&recipe);
-        crate::home::install_texture(&mut app.parts_gallery.pictures, ctx, &family, image);
+        keep(&mut app.parts_gallery.pictures, ctx, &family, image);
     }
 }
 
