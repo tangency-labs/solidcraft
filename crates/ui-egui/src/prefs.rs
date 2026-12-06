@@ -14303,7 +14303,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
         let response = answer.clone();
-        h.app.services.pick_open = Some(Box::new(move |_: &[&str]| {
+        h.app.services.pick_open = Some(Box::new(move |_| {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));
