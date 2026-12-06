@@ -262,20 +262,19 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let joined = if resolving { joints(&segments, &planes, &drawn, plan.as_ref(), crossing.as_ref()) } else { HashSet::new() };
     // Only an Auto frame builds by Auto's rules; an Auto override elsewhere is the frame's own type (corner_ends).
     // The cut ends each member is built with ([`frame_ends`] gives the same), for the tools of tubes that overlap others.
-    let (mut cut, dropped, ends, coped_at) = if let Some(plan) = plan {
+    let (mut cut, dropped, ends) = if let Some(plan) = plan {
         auto_members(&segments, &regions, (&placed, &unreversed), plan, (sketch_x, &drawn), (coped, !f.section_face_order), gap)?
     } else if corner.is_none() && corners.is_empty() {
         // A frame with no corners to finish is built exactly as it always was.
-        (Vec::new(), Vec::new(), Vec::new(), HashSet::new())
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
         let tie = (planes.as_slice(), sketch_x, drawn.as_slice());
         let overrides = (corners.as_slice(), overlap_overrides.as_slice());
         let ((ends, copes), fits) = corner_ends(&segments, &regions, &placed, (*corner, *flip, gap), overrides, tie, crossing.as_ref(), coped)?;
-        let coped_at = coped_ends(&copes, &segments);
         let mut cut = cut_members(&segments, &regions, (&placed, &|_, _| None), &ends, copes, !f.section_face_order)?;
         let mut dropped = vec![false; segments.len()];
         fit_members(&segments, &regions, &placed, &ends, &fits, (&mut cut, &crossed, &mut dropped), (coped, gap))?;
-        (cut, dropped, ends, coped_at)
+        (cut, dropped, ends)
     };
     // Each member's body; `None` for a piece left wholly inside the tubes it is fitted to.
     let mut made = Vec::with_capacity(segments.len());
@@ -328,7 +327,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         &crossed,
         gap,
     )?;
-    let finished = finished_ends(segments.len(), &ends, &coped_at, &refitted);
+    let finished = finished_ends(segments.len(), &ends, &refitted);
     let mut split = if resolving {
         // How far each member reaches from its line: its section, and its ends built past the line's.
         let section = ats.iter().map(|at| section_reach(&regions, *at)).fold(0.0, f64::max);
@@ -449,15 +448,15 @@ fn piece_id(member: &str, by: Cutter, lines: &[String], earlier_ids: &[String]) 
 }
 
 /// Each member's two ends as it was built: its plane cuts, coped and fitted ends (`ends`, as [`corner_ends`] or
-/// [`auto_ends`] give them; none listed: square), `coped` the coped ones ([`coped_ends`]), and `refitted` those Fit
-/// Ends cut to earlier tubes ([`fit_to_earlier`]).
-fn finished_ends(n: usize, ends: &[[Option<CutEnd>; 2]], coped: &HashSet<(usize, bool)>, refitted: &[(usize, bool)]) -> Vec<[EndCut; 2]> {
+/// [`auto_ends`] give them; none listed: square; a coped end is the one not plane cut that the member doesn't keep the
+/// length of, [`add_corner`]), and `refitted` those Fit Ends cut to earlier tubes ([`fit_to_earlier`]).
+fn finished_ends(n: usize, ends: &[[Option<CutEnd>; 2]], refitted: &[(usize, bool)]) -> Vec<[EndCut; 2]> {
     let mut out: Vec<[EndCut; 2]> = (0..n)
         .map(|m| {
             let at = |k: usize| match ends.get(m).and_then(|e| e.get(k)).copied().flatten() {
                 None => EndCut::Square,
                 Some((Some(cut), ..)) => EndCut::Plane { origin: cut.origin, normal: cut.normal },
-                Some((None, ..)) if coped.contains(&(m, k == 0)) => EndCut::Coped,
+                Some((None, _, _, false)) => EndCut::Coped,
                 Some((None, ..)) => EndCut::Fitted,
             };
             [at(0), at(1)]
@@ -484,11 +483,6 @@ fn piece_ends([start, end]: [EndCut; 2], later: usize) -> Vec<[EndCut; 2]> {
         last[1] = end;
     }
     out
-}
-
-/// The ends that the copes in `copes` ([`CornerEnds`]: T, U, corner point, …) cope: each U's end nearer its corner.
-fn coped_ends(copes: &[(usize, usize, Vec3, Vec3, f64)], segments: &[(String, Vec3, Vec3)]) -> HashSet<(usize, bool)> {
-    copes.iter().filter_map(|&(_, u, point, _, _)| segments.get(u).map(|(_, a, b)| (u, a.dist(point) <= b.dist(point)))).collect()
 }
 
 /// Whether frame `kind` copes (#17854): Coped ticked, under every type but None. Its butts are cut as Coped Butt
@@ -1779,9 +1773,8 @@ fn auto_ends(
 /// keep names of their own whatever the laying or pick order, and where three tubes cross. `plan`: the frame's
 /// [`frame_layout::plan`], over `segments` [`pieced`] by it. A piece of a line cut where tubes cross keeps what lies
 /// past the tubes it is fitted to ([`frame_multi_trim::fit_piece_end`], ruling C4): with nothing left it is dropped, as
-/// the second list says (`true`: no body). The third: each member's cut ends, as it was built with them; the fourth, the
-/// coped ones. `coped`:
-/// the frame copes ([`copes`]); `kernel_order`: its faces keep the kernel's numbering
+/// the second list says (`true`: no body). The third: each member's cut ends, as it was built with them. `coped`: the
+/// frame copes ([`copes`]); `kernel_order`: its faces keep the kernel's numbering
 /// (no `Feature::section_face_order`); `gap`: its weld gap.
 pub(crate) fn auto_members(
     segments: &[(String, Vec3, Vec3)],
@@ -1795,15 +1788,13 @@ pub(crate) fn auto_members(
     let crossed = cut_pieces(&plan);
     let mut dropped = vec![false; segments.len()];
     let ((ends, copes), fits) = auto_ends(segments, regions, placed, plan, tie, coped, gap)?;
-    let coped_at = coped_ends(&copes, segments);
     let mut out = cut_members(segments, regions, (placed, unreversed), &ends, copes, kernel_order)?;
     fit_members(segments, regions, placed, &ends, &fits, (&mut out, &crossed, &mut dropped), (coped, gap))?;
-    Ok((out, dropped, ends, coped_at))
+    Ok((out, dropped, ends))
 }
 
-/// [`auto_members`]' members as built (`None`: no body), whether each was dropped, each one's cut ends, and the
-/// coped ends among them ([`coped_ends`]).
-type AutoBuilt = (Vec<Option<Traced>>, Vec<bool>, Vec<[Option<CutEnd>; 2]>, HashSet<(usize, bool)>);
+/// [`auto_members`]' members as built (`None`: no body), whether each was dropped, and each one's cut ends.
+type AutoBuilt = (Vec<Option<Traced>>, Vec<bool>, Vec<[Option<CutEnd>; 2]>);
 
 /// Each end of `fits` (in laying order) of `out` (each member as built) cut to fit the members it meets as their plane
 /// cuts (`ends`) build them (each member's cutting tool, [`member_tool`], made once). A fitted face is named for the
@@ -3278,12 +3269,12 @@ fn round_record(
     profile: &MemberProfile,
     at: Vec2,
     turn: f64,
-    path: &[solidcore_record::frame::PieceData],
+    path: &[solidcraft_feature_frames::frame_data::PieceData],
     straight_frame: Option<(Plane, f64)>,
 ) -> Result<Option<crate::frame_cope::RoundMember>> {
     use crate::frame_cope::{Bounds, RoundMember, Terminal};
-    use solidcore_record::frame::Segment;
-    use solidcraft_kernel::tube_cope;
+    use solidcraft_feature_frames::frame_data::Segment;
+    use solidcraft_feature_frames::tube_cope_route as tube_cope;
     let MemberProfile::Library { profile } = profile else { return Ok(None) };
     let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
     // An off-centre circular profile sweeps about a different centreline at a bend.
@@ -3309,15 +3300,15 @@ fn round_record(
         // Reuse the very plane extruded above: recomputing from the path and global turn
         // would lose both the Rotate step's seam direction and the profile-centre pivot.
         Some((plane, length)) => [plane, plane.offset(length)],
-        None => kernel::stock_terminal_planes(pieces, Vec2::ZERO, turn).map_err(|e| fail(&e))?,
+        None => solidcraft_feature_frames::frames_route::stock_terminal_planes(pieces, Vec2::ZERO, turn).map_err(|e| fail(&e))?,
     };
-    let start = match kernel::stock_line_length(first).map_err(|e| fail(&e))? {
+    let start = match solidcraft_feature_frames::frames_route::stock_line_length(first).map_err(|e| fail(&e))? {
         Some(length) => {
             Some(Terminal::new(tube_cope::terminal_at(&start_plane, length, false).map_err(|e| fail(&e))?, bounds.iter().skip(1).copied().collect()))
         }
         None => None,
     };
-    let end = match kernel::stock_line_length(last).map_err(|e| fail(&e))? {
+    let end = match solidcraft_feature_frames::frames_route::stock_line_length(last).map_err(|e| fail(&e))? {
         Some(length) => Some(Terminal::new(
             tube_cope::terminal_at(&end_plane, length, true).map_err(|e| fail(&e))?,
             bounds.iter().take(bounds.len().saturating_sub(1)).copied().collect(),
@@ -3405,7 +3396,7 @@ fn certify_stock(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
                     return path_records.get(&id).cloned();
                 }
                 let (plane, length, _, _) = member_section(doc, vals, f, st, &id).ok()?;
-                let piece = kernel::stock_line(plane.origin, plane.offset(length).origin).ok()?;
+                let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
                 round_record(vals, profile, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
             });
             (*index, record)

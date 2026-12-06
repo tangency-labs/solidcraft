@@ -2193,6 +2193,12 @@ pub struct Solution {
     pub pair_dof: BTreeMap<(u64, u64), usize>,
     /// Occurrences fixed in place (grounded, or the root's).
     pub fixed: Vec<u64>,
+    /// Occurrences the solve places only through a hold of a joined group nothing fixed reaches:
+    /// afloat, however their group's joints place them, so asking whether driving them moves
+    /// anything still answers as before (#26373). Solver ids; [`placed`'s fold] maps the copies
+    /// of linked subassemblies to their occurrence.
+    #[serde(skip)]
+    pub ungrounded: BTreeSet<u64>,
     /// New world transforms of the copies that flexible occurrences of linked subassemblies have
     /// of the occurrences inside them: the flexible occurrence, the inner occurrence, and where
     /// the joints place that copy ([`placed`]).
@@ -2209,6 +2215,24 @@ impl Solution {
             || self.world.contains_key(&occurrence)
             || self.fixed.binary_search(&occurrence).is_ok()
             || self.placed.iter().any(|copy| copy.occurrence == occurrence)
+    }
+
+    /// Whether the solve places `occurrence` from anything fixed — the root or a grounded part —
+    /// rather than through a hold of a joined group nothing fixed reaches ([#26373]): an afloat
+    /// part is placed, but driving it moves nothing but its own group.
+    pub fn reaches_ground(&self, occurrence: u64) -> bool {
+        occurrence == 0 || (self.reaches(occurrence) && !self.ungrounded.contains(&occurrence))
+    }
+
+    /// The same solve with the placements of the joined groups nothing fixed reaches left out: a
+    /// drive moves nothing there, though any other solve places the groups ([#26373]). What the
+    /// solve says of them stays (`ungrounded`, and their `dof`), so a reply reads the solve's
+    /// answer, not the drive's.
+    pub fn grounded_placements(&self) -> Solution {
+        let mut sol = self.clone();
+        sol.world.retain(|occ, _| !self.ungrounded.contains(occ));
+        sol.placed.retain(|copy| !self.ungrounded.contains(&copy.occurrence));
+        sol
     }
 }
 
@@ -3799,7 +3823,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     let mut vals = joint_values(asm);
     // The rigid groups' joints, after the design's own.
     let held_contents = doc.rigid_group_joints();
-    let Built { mut tree, mut placed, closing, mut dof, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
+    let Built { mut tree, mut placed, closing, mut dof, afloat, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
         (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
@@ -3923,6 +3947,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     }
     sol.world = placed;
     sol.dof = dof;
+    sol.ungrounded = afloat;
     sol
 }
 
@@ -3934,6 +3959,7 @@ struct Built<'a> {
     placed: BTreeMap<u64, Mat>,
     closing: Vec<u64>,
     dof: BTreeMap<u64, usize>,
+    afloat: BTreeSet<u64>,
     pattern_placed: Vec<(u64, u64)>,
 }
 
@@ -4095,16 +4121,62 @@ fn build<'a>(
         placed.insert(o.id, occurrence_world(doc, o.id));
         dof.insert(o.id, 0);
     }
-    let involved: BTreeSet<u64> = joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
-    // With nothing fixed among them, the first joint's A side is: the design's own occurrence
-    // there (`start`), not a copy a flexible subassembly has of an occurrence inside it, which
-    // would hold that copy still and swing its subassembly about it.
-    let first = start.anchor.or_else(|| joints.first().map(|j| j.a.occurrence));
-    if !involved.iter().any(|o| placed.contains_key(o))
-        && let Some(first) = first
-    {
-        placed.insert(first, occurrence_world(doc, first));
-        dof.insert(first, 0);
+    // The joints group the occurrences they join. A group no fixed occurrence (the root, a
+    // grounded or held part) reaches keeps one of its own where the design has it, as the whole
+    // design was kept when nothing joined was fixed: the first joint's A side, or, in a design
+    // of linked flexible subassemblies, the anchor, the design's own occurrence there (`start`)
+    // — never a copy, which would hold that copy still and swing its subassembly about it, and
+    // never a component-pattern copy, which its pattern places from its seed. The group the
+    // design kept this way before is kept the same way still; every other hold is `afloat`: its
+    // group's joints place its parts (they used to be left where they were, holding and saying
+    // nothing, #26373), but nothing fixed reaches it, so what asks whether driving it moves
+    // anything still answers as it did. A group left without a hold solves nothing: its joints
+    // say so instead.
+    let pattern_seeds = doc.pattern_occurrence_seeds();
+    let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
+    let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for j in &joints {
+        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        if j.a.occurrence != j.b.occurrence {
+            joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+        }
+    }
+    let mut afloat: BTreeSet<u64> = BTreeSet::new();
+    let mut grouped: BTreeSet<u64> = BTreeSet::new();
+    for (nth, from) in joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).enumerate() {
+        if grouped.contains(&from) {
+            continue;
+        }
+        let mut group: Vec<u64> = Vec::new();
+        let mut walk = std::collections::VecDeque::from([from]);
+        while let Some(occ) = walk.pop_front() {
+            if !grouped.insert(occ) {
+                continue;
+            }
+            group.push(occ);
+            walk.extend(joined.get(&occ).into_iter().flatten().copied());
+        }
+        if group.iter().any(|occ| placed.contains_key(occ)) {
+            continue;
+        }
+        // A group a component-pattern copy belongs to is placed from the copy, its pattern
+        // placing it from its seed; holding another of its own would cut it off from that.
+        if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
+            continue;
+        }
+        let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
+            joints
+                .iter()
+                .flat_map(|j| [j.a.occurrence, j.b.occurrence])
+                .find(|occ| group.contains(occ) && doc.occurrences.iter().any(|o| o.id == *occ))
+        });
+        if let Some(hold) = hold {
+            placed.insert(hold, occurrence_world(doc, hold));
+            dof.insert(hold, 0);
+            if !(keep_first && nth == 0) {
+                afloat.insert(hold);
+            }
+        }
     }
     sol.fixed = placed.keys().copied().collect();
     let mut tree =
@@ -4189,6 +4261,11 @@ fn build<'a>(
             depths.insert(other, depth);
             tree.parent.insert(other, (occ, j_id, from_a));
             tree.order.push(other);
+            // Afloat flows along the joint that places a part: what a hold afloat places is
+            // afloat with it, and so is everything the joints place from that (#26373).
+            if afloat.contains(&occ) {
+                afloat.insert(other);
+            }
             let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
             if let Some(j) = tree.joints.get(&j_id) {
                 for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4225,7 +4302,6 @@ fn build<'a>(
     // Active component-pattern copies inherit placement and DOF from their seed occurrence
     // when no explicit joint already places them. Any explicit joints attached downstream of
     // a placed copy then continue the spanning tree from it.
-    let pattern_seeds = doc.pattern_occurrence_seeds();
     let mut pattern_placed: Vec<(u64, u64)> = Vec::new();
     if !pattern_seeds.is_empty() {
         let occ_index = OccurrenceIndex::new(doc);
@@ -4246,6 +4322,10 @@ fn build<'a>(
                 depths.insert(copy, seed_depth);
                 if let Some(&seed_dof) = dof.get(&seed) {
                     dof.insert(copy, seed_dof);
+                }
+                // The seed carries its mark already: the traversal that placed it set it.
+                if afloat.contains(&seed) {
+                    afloat.insert(copy);
                 }
                 if let Some(seed_moved) = moved_by.get(&seed).cloned() {
                     moved_by.insert(copy, seed_moved);
@@ -4279,6 +4359,9 @@ fn build<'a>(
                 depths.insert(other, depth);
                 tree.parent.insert(other, (occ, j_id, from_a));
                 tree.order.push(other);
+                if afloat.contains(&occ) {
+                    afloat.insert(other);
+                }
                 let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
                 if let Some(j) = tree.joints.get(&j_id) {
                     for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4321,7 +4404,20 @@ fn build<'a>(
         .filter(|j| placed.contains_key(&j.a.occurrence) && placed.contains_key(&j.b.occurrence))
         .map(|j| j.id)
         .collect();
-    Built { tree, placed, closing, dof, pattern_placed }
+    // A joint with a frame that the tree places nothing of and no loop closes is not solved at
+    // all, though both its parts exist: say so, instead of leaving it to hold and report
+    // nothing (#26373).
+    for j in &joints {
+        if tree.frames.contains_key(&j.id)
+            && !used.contains(&j.id)
+            && !(placed.contains_key(&j.a.occurrence) && placed.contains_key(&j.b.occurrence))
+            && doc.occurrences.iter().any(|o| o.id == j.a.occurrence)
+            && doc.occurrences.iter().any(|o| o.id == j.b.occurrence)
+        {
+            sol.errors.push((j.id, j.name.clone(), "nothing fixed or held reaches its parts, so the joint places neither".into()));
+        }
+    }
+    Built { tree, placed, closing, dof, afloat, pattern_placed }
 }
 
 impl Document {
@@ -5162,6 +5258,10 @@ mod tests {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,

@@ -260,6 +260,7 @@ pub struct WorkCounters {
     coincident_curves_classified: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
+    loop_walk_edge_uses: Cell<u64>,
     target_record_seedings: Cell<u64>,
     classification_snapshots: Cell<u64>,
     orient_boxes: Cell<u64>,
@@ -290,6 +291,7 @@ pub struct WorkCounters {
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
+    fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
     fitted_trim_bisections: Cell<u64>,
@@ -301,6 +303,8 @@ pub struct WorkCounters {
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
+    trim_bisection_pieces: Cell<u64>,
+    moved_trims_proved: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
@@ -443,6 +447,12 @@ impl WorkCounters {
     #[must_use]
     pub fn loop_walks(&self) -> u64 {
         self.loop_walks.get()
+    }
+
+    /// Edge uses the loop walks ([`Self::loop_walks`]) step along. Not the fork's.
+    #[must_use]
+    pub fn loop_walk_edge_uses(&self) -> u64 {
+        self.loop_walk_edge_uses.get()
     }
 
     /// Seedings of a fillet session's notification records over every entity of its target
@@ -686,6 +696,15 @@ impl WorkCounters {
         self.split_face_classifications.get()
     }
 
+    /// Points a fillet's split-face update classifies on the two faces a target face was
+    /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
+    /// for each vertex or rail the update reaches that is not proved apart from the
+    /// split-off face (#2811). Not the fork's.
+    #[must_use]
+    pub fn fillet_split_face_classifications(&self) -> u64 {
+        self.fillet_split_face_classifications.get()
+    }
+
     /// Pairs of faces of the two B-reps a boolean intersected (`FaceIntersect`): the
     /// pairs of [`WorkCounters::face_pairs`] that neither the box test nor the exact tests
     /// of `intersect_topology` showed apart: a planar face's plane, the edges of two planar
@@ -780,6 +799,25 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.get()
     }
 
+    /// Bisection pieces evaluated by the bounds of a trim's distance from its edge
+    /// (`query::curve_surface_gap`'s `bound_trim_pair`: a boolean's carried trims, a moved
+    /// trim's cover, a raised tolerance), so a test can check that a trim along a join of
+    /// its surface's net closes in as many pieces as one beside it
+    /// (tangency-labs/solidcraft#25065). Not the fork's.
+    #[must_use]
+    pub fn trim_bisection_pieces(&self) -> u64 {
+        self.trim_bisection_pieces.get()
+    }
+
+    /// Trims a rigid move proved covered again (`topology::edgeuse::p3::cover_moved_trims`),
+    /// counted per trim whose proof ran, whether its bound settled at once or bisected, so a
+    /// far-origin boolean test can check that a cut proves only the trims it makes, not those
+    /// of every earlier cut (#22596). Not the fork's.
+    #[must_use]
+    pub fn moved_trims_proved(&self) -> u64 {
+        self.moved_trims_proved.get()
+    }
+
     /// Tight boxes of edge curves solved
     /// (`query::edge::calculate_tight_bounding_box`, for an edge whose curve's loose box
     /// is not already inside its vertices' box), so a test can check that a B-rep's tight
@@ -823,6 +861,7 @@ impl WorkCounters {
         self.coincident_curves_classified.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
+        self.loop_walk_edge_uses.set(0);
         self.target_record_seedings.set(0);
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
@@ -853,6 +892,7 @@ impl WorkCounters {
         self.uv_trim_builds.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
+        self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
         self.fitted_trim_bisections.set(0);
@@ -864,6 +904,8 @@ impl WorkCounters {
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
+        self.trim_bisection_pieces.set(0);
+        self.moved_trims_proved.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
@@ -875,10 +917,23 @@ impl WorkCounters {
             .set(self.edge_tight_box_solves.get().saturating_add(1));
     }
 
+    /// Counts one trim a rigid move proved covered again.
+    pub(crate) fn add_moved_trim_proved(&self) {
+        self.moved_trims_proved
+            .set(self.moved_trims_proved.get().saturating_add(1));
+    }
+
     /// Counts `pieces` bisection pieces evaluated while certifying a moved trim's gap.
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts `pieces` bisection pieces evaluated while bounding a trim's distance from its
+    /// edge.
+    pub(crate) fn add_trim_bisection_pieces(&self, pieces: u64) {
+        self.trim_bisection_pieces
+            .set(self.trim_bisection_pieces.get().saturating_add(pieces));
     }
 
     /// Counts one ball section solved square to a blended edge.
@@ -949,6 +1004,16 @@ impl WorkCounters {
     pub(crate) fn add_split_face_classification(&self) {
         self.split_face_classifications
             .set(self.split_face_classifications.get().saturating_add(1));
+    }
+
+    /// Counts one point a fillet's split-face update classifies on the two faces a
+    /// target face was split into.
+    pub fn add_fillet_split_face_classification(&self) {
+        self.fillet_split_face_classifications.set(
+            self.fillet_split_face_classifications
+                .get()
+                .saturating_add(1),
+        );
     }
 
     /// Counts one pair of faces intersected.
@@ -1078,6 +1143,12 @@ impl WorkCounters {
     /// Counts one walk of a loop around a point.
     pub(crate) fn add_loop_walk(&self) {
         self.loop_walks.set(self.loop_walks.get().saturating_add(1));
+    }
+
+    /// Counts one edge use a loop walk steps along.
+    pub(crate) fn add_loop_walk_edge_use(&self) {
+        self.loop_walk_edge_uses
+            .set(self.loop_walk_edge_uses.get().saturating_add(1));
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.

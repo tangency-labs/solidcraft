@@ -237,7 +237,8 @@ pub enum AppearanceTarget<'a> {
 }
 
 /// The four override steps, in descending precedence. Imported paint is a display
-/// fallback, not an override or physical material, and is not a fifth step.
+/// fallback, not an override or physical material, and is not a fifth step. A body's own
+/// file colour does hide its material's look, though: see [`Document::appearance_chain`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppearanceChain {
     pub face: Option<Look>,
@@ -289,17 +290,26 @@ pub fn material_look(material: &str) -> Option<Look> {
     Some(Look { name: material.to_string(), color, opacity, pbr: None })
 }
 
+/// Whether a model body has a colour of its own from the file it came from: its kernel paint
+/// (an imported or painted body colour), or the imported colour later features carry. Built
+/// bodies have neither. Face colours alone do not count: the faces show them anyway.
+fn has_file_colour(body: &crate::ModelBody) -> bool {
+    body.body.color().is_some() || body.imported.as_ref().is_some_and(|look| look.color.is_some())
+}
+
 impl Document {
     /// Read the same precedence used by body and face display resolution. Components
     /// have no material assignment of their own: the material step is present only
     /// when their directly owned bodies all have the same material look. Empty or
     /// mixed components have no material step. Root is not an assignable component.
+    /// A body (or face) target whose body has a colour of its own from its file has no
+    /// material step either, as [`Self::model_body_look`] shows it (#25169).
     pub fn appearance_chain(&self, state: &crate::ModelState, target: AppearanceTarget<'_>) -> crate::Result<AppearanceChain> {
         self.appearances.check_budget()?;
         match target {
             AppearanceTarget::Body(name) | AppearanceTarget::Face { body: name, .. } => {
                 let body = state.body(name).ok_or_else(|| crate::DocError::Invalid(format!("no body `{name}`")))?;
-                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body));
+                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body), has_file_colour(body));
                 if let AppearanceTarget::Face { face, .. } = target {
                     if face >= body.body.face_count() {
                         return Err(crate::DocError::Invalid("unknown face index".into()));
@@ -338,12 +348,18 @@ impl Document {
         }
     }
 
-    fn body_appearance_chain(&self, name: &str, component: u64) -> AppearanceChain {
+    /// A body's chain. `file_colour`: the body has a colour of its own from its file (see
+    /// [`has_file_colour`]). That colour is an appearance the file states, which a physical
+    /// material does not replace (as in other CAD tools: a material's look is only the default
+    /// for a body that has none), so the material step is left out and the body shows the file
+    /// colour through [`Self::display_look_with_look`]. Assigned face, body and component looks
+    /// still rank above it (#25169).
+    fn body_appearance_chain(&self, name: &str, component: u64, file_colour: bool) -> AppearanceChain {
         AppearanceChain {
             face: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: self.resolved_body_material(name).and_then(|material| self.material_look(material)),
+            material: if file_colour { None } else { self.resolved_body_material(name).and_then(|material| self.material_look(material)) },
         }
     }
 
@@ -388,7 +404,7 @@ impl Document {
 
     /// Shared definition appearance for a computed occurrence body whose owning component is already known.
     pub(crate) fn model_body_look_in(&self, body: &crate::ModelBody, component: u64) -> Option<Look> {
-        self.body_appearance_chain(body.definition_name(), component).resolved().cloned()
+        self.body_appearance_chain(body.definition_name(), component, has_file_colour(body)).resolved().cloned()
     }
 
     /// Shared definition appearance for a computed occurrence body.
@@ -409,9 +425,10 @@ impl Document {
         Self::body_opacity_with_look(body, self.model_body_look(body).as_ref())
     }
     /// A body's look (without face appearances): its own, else its component's, else its
-    /// material's.
+    /// material's. This reads the design alone, by name, so it cannot see a colour the body has
+    /// from its file; for a model body use [`Self::model_body_look`], which can.
     pub fn body_look(&self, name: &str, feature: u64) -> Option<Look> {
-        self.body_appearance_chain(name, self.body_component(name, feature)).resolved().cloned()
+        self.body_appearance_chain(name, self.body_component(name, feature), false).resolved().cloned()
     }
 
     /// Face appearances on a body: (point on the face, look).
@@ -509,13 +526,18 @@ impl Document {
                 }
                 continue;
             }
-            // By name (every piece of a split face; a Split Face piece by its own name, that piece
-            // alone), else by the point.
+            // By name: the named face, every piece a later feature cut it into and the same-named
+            // pieces joined to them (a Split Face piece by its own name, that piece alone). The cap of
+            // one profile of an extrude is named by its own sides, so the other profiles' caps are
+            // not it. Else by the point.
             if let Some(n) = &f.name {
-                let hits = if crate::history_names::names_split_piece(n) {
-                    (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect()
+                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect();
+                let hits = if crate::name_lookup::is_split_piece_match(b, n, &named) {
+                    named
+                } else if named.is_empty() {
+                    near_pieces(b, crate::naming::faces_with_stem(b, n), p)
                 } else {
-                    crate::naming::faces_with_stem(b, n)
+                    joined(b, &crate::naming::faces_with_stem(b, n), named)
                 };
                 if !hits.is_empty() {
                     for i in hits {
@@ -550,6 +572,31 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// Of faces sharing one name stem, those joined (by shared B-rep edges) to the one that holds `p`:
+/// when the stored name no longer names any face, the same-named caps of separate profiles of one
+/// extrude are still left out.
+fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
+    if hits.len() < 2 {
+        return hits;
+    }
+    // Tightest tolerance first: on a thin body the face behind the picked one is also within the pick tolerance.
+    let size = b.body.size();
+    let seed = [1e-6, 1e-4, 1e-2].iter().find_map(|k| faces_within(b, p, size * k + 1e-9).into_iter().find(|f| hits.contains(f)));
+    let Some(seed) = seed.or_else(|| faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f))) else { return hits };
+    joined(b, &hits, vec![seed])
+}
+
+/// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
+fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
+    let edges = &b.body.record().edges;
+    let touch = |x: usize, y: usize| edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == x) && e.uses.iter().any(|u| u.face as usize == y));
+    while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
+        group.push(h);
+    }
+    group.sort_unstable();
+    group
 }
 
 /// The B-rep face of a body nearest a point (within 5% of the body's size).
@@ -637,6 +684,36 @@ mod tests {
         let mut mixed = painted.clone();
         mixed.materials.insert("Body1".into(), "Steel".into());
         assert!(!mixed.differs_only_in_appearance(&before), "a material change is not appearance-only");
+    }
+
+    /// BUG-32 regression: on a thin body (a letter) the picked cap and the cap behind it are both
+    /// "on" the picked point within the pick tolerance; the picked one must be the one kept.
+    #[test]
+    fn near_pieces_keeps_the_picked_cap_of_a_thin_body() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 0.1)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at_z = |z: f64| faces.iter().find(|f| (f.centroid.z - z).abs() < 1e-6 && f.plane_normal.is_some_and(|n| n.z.abs() > 0.99)).unwrap().index;
+        let (bottom, top) = (at_z(0.), at_z(0.1));
+        let b = crate::ModelBody::new("Thin".into(), body, 1);
+        for (pick, other) in [(top, bottom), (bottom, top)] {
+            let z = if pick == top { 0.1 } else { 0. };
+            assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
+        }
+    }
+
+    /// A face found by its name brings the same-named pieces joined to it through edges (as the
+    /// stem lookup did), and not those it does not touch (the cap of another profile).
+    #[test]
+    fn joined_adds_the_touching_pieces_only() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at = |c: Vec3| faces.iter().find(|f| f.centroid.dist(c) < 1e-6).unwrap().index;
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        assert_eq!(joined(&b, &[top, bottom], vec![top]), vec![top], "the bottom does not touch the top");
+        let mut want = vec![top, bottom, side];
+        want.sort_unstable();
+        assert_eq!(joined(&b, &[top, bottom, side], vec![top]), want, "the side joins both");
     }
 
     fn imported_box() -> crate::ModelBody {
@@ -849,6 +926,48 @@ mod tests {
         assert_eq!(doc.appearance_chain(&state, AppearanceTarget::Component(1)).unwrap().material, None);
         assert!(doc.appearance_chain(&state, AppearanceTarget::Component(0)).is_err());
         assert!(doc.appearance_chain(&state, AppearanceTarget::Component(99)).is_err());
+    }
+
+    /// A colour the file gives a body shows over its physical material's look; assigned looks
+    /// still rank above both; a body with no colour of its own shows its material's look (#25169).
+    #[test]
+    fn a_bodys_file_colour_shows_over_its_materials_look() {
+        let (mut doc, mut state) = chain_fixture();
+        doc.materials.insert("B".into(), "Brass".into());
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        // No colour of its own: the material's look.
+        assert_eq!(doc.model_body_look(&state.bodies[0]), Some(brass.clone()));
+        assert_eq!(doc.model_display_look(&state.bodies[0]), Some(brass.clone()));
+        assert_eq!(doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap().active(), Some("material"));
+        // The colour an imported body carries through later features: 0.2, 0.4, 0.6 is 51, 102, 153.
+        state.bodies[0].imported = Some(std::sync::Arc::new(ImportedLook { color: Some([0.2, 0.4, 0.6]), ..Default::default() }));
+        let carried = Look::imported([51, 102, 153], 1.0, None);
+        let body = &state.bodies[0];
+        assert_eq!(doc.model_body_look(body), None);
+        assert_eq!(doc.model_display_look(body), Some(carried.clone()));
+        assert_eq!(doc.model_face_look(body, 0), Some(carried));
+        assert_eq!(doc.body_color(body), Some([0.2, 0.4, 0.6]));
+        assert_eq!(doc.painted(&state).bodies[0].body.color(), Some([0.2, 0.4, 0.6]));
+        let chain = doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap();
+        assert_eq!((chain.material.as_ref(), chain.active()), (None, None));
+        // The colour of the kernel body itself, as a STEP import reads it, with its name.
+        let painted = state.bodies[0].body.clone().with_color(Some([1.0, 0.0, 0.0])).with_paint(Some(solidcraft_kernel::Paint {
+            opacity: 1.,
+            faces: Vec::new(),
+            name: Some("Signal red".into()),
+            layer: None,
+        }));
+        state.bodies[0].body = painted;
+        state.bodies[0].imported = None;
+        assert_eq!(doc.model_display_look(&state.bodies[0]), Some(Look::imported([255, 0, 0], 1.0, Some("Signal red"))));
+        assert_eq!(doc.body_color(&state.bodies[0]), Some([1.0, 0.0, 0.0]));
+        // An assigned component look, then a body look, still beats both.
+        doc.appearances.components.insert(1, library("ABS - Blue").unwrap());
+        assert_eq!(doc.model_display_look(&state.bodies[0]).unwrap().name, "ABS - Blue");
+        doc.appearances.bodies.insert("B".into(), library("ABS - Red").unwrap());
+        assert_eq!(doc.model_display_look(&state.bodies[0]), library("ABS - Red"));
+        assert_eq!(doc.body_color(&state.bodies[0]), Some([196. / 255., 40. / 255., 40. / 255.]));
+        assert_eq!(doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap().active(), Some("body"));
     }
 
     #[test]
