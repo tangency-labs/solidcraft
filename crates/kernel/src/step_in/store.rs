@@ -1,20 +1,23 @@
-//! Converted STEP imports kept between runs, so a design that holds a STEP file opens without
-//! reading, healing and converting it again when nothing it is made from has changed.
+//! Converted STEP imports kept between runs, so a design, link or session that holds a STEP
+//! file opens without reading, healing, converting or re-measuring it again when nothing it is
+//! made from has changed.
 //!
 //! The application installs a store ([`set_import_store`]): the folder of its cached imports,
 //! and who computes what is kept there (the model cache's key: its format, the kernel and the
 //! source the model is evaluated from). An import is found by the SHA-256 of the STEP text, the
-//! body it selects, the tolerance heal preference, the check mode and rigor it is read under,
-//! and that identity: other bytes, settings, kernel or source are another entry, so the file is
-//! read again. An import is kept once SMLib's check of its parts has ended, unless a token
-//! stopped it: the import as read, with what the check found and the parts it healed. It comes
-//! back as the read did with that check run ended, so the design takes what the check found
-//! and healed as it does when a check ends after a read ([`crate::ImportChecks`]), without
-//! running it again. Bodies are kept in the native B-rep encoding the model cache uses, which
-//! gives back each body number for number, and the copies of a part placed more than once
-//! still share one display. An entry that cannot be read back whole is a miss, and the file is
-//! read.
+//! body it selects, the tolerance heal preference, the rigor it is read under, and that identity:
+//! other bytes, settings, kernel or source are another entry, so the file is read again. An
+//! import is kept once SMLib's check of its parts has ended, unless a token stopped it: the
+//! import as read, with what the check found, the parts it healed, and each body's exact mass
+//! properties and tight bounding box. It comes back as the read did with that check run ended,
+//! so the design takes what the check found and healed as it does when a check ends after a read
+//! ([`crate::ImportChecks`]), without running it again, and every subsequent bounds or mass
+//! query hits the body's populated caches without rebuilding an SMLib handle. Bodies are kept in
+//! the native B-rep encoding the model cache uses, which gives back each body number for number,
+//! and the copies of a part placed more than once still share one display. An entry that cannot
+//! be read back whole is a miss, and the file is read.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -63,20 +66,19 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
 }
 
 /// The installed store, with the key of `text` read selecting `body_index` and healing or not
-/// (`heal`) under this thread's check mode and rigor.
+/// (`heal`) under this thread's rigor.
 pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
-    let mode = crate::validation::current_mode().map_or("none", crate::Validation::id);
-    let key = key(store.identity(), text, body_index, heal, mode, &format!("{:?}", crate::rigor::rigor()));
+    let key = key(store.identity(), text, body_index, heal, &format!("{:?}", crate::rigor::rigor()));
     Some((store, key))
 }
 
 /// The bytes' format: a reader of another one finds nothing.
-const MAGIC: &[u8; 8] = b"SCSTEPI2";
+const MAGIC: &[u8; 8] = b"SCSTEPI3";
 
-fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: &str, rigor: &str) -> String {
+fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
-    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, mode, rigor]);
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 
@@ -123,9 +125,9 @@ pub fn wait_for_kept_imports() {
 /// the caller waits. What is kept is a copy of the import as read, without its check, held until
 /// the check ends: the design may let go of the read before then (it keeps the bodies, not the
 /// import), and the check still stops when nobody holds the import any more.
-pub(super) fn keep_when_checked(store: Arc<dyn ImportStore>, key: String, imp: &Arc<StepImport>) {
+pub(super) fn keep_when_checked(store: Arc<dyn ImportStore>, key: String, imp: &StepImport) {
     let checked = !imp.report.checks.is_empty();
-    let mut read = (**imp).clone();
+    let mut read = imp.clone();
     read.report.checks = ImportChecks::default();
     let pending = Pending::new();
     imp.report.checks.after_end(Box::new(move |ended| {
@@ -187,6 +189,35 @@ struct KeptCheck {
     healed: Vec<KeptHeal>,
 }
 
+/// Exact SMLib mass properties and tight bounding box of a kept B-rep body, stored as raw
+/// IEEE-754 bit patterns so a warm cache hit reproduces [`crate::measure_mass`] and
+/// [`crate::Body::exact_bounds`] bit-for-bit without rebuilding an SMLib handle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptMeasure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mass_bits: Option<[u64; 5]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounds_bits: Option<[u64; 6]>,
+}
+
+impl KeptMeasure {
+    fn of(body: &crate::Body) -> Self {
+        let (mass_bits, bounds_bits) = body.cached_measure_bits();
+        Self { mass_bits, bounds_bits }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.mass_bits.is_none() && self.bounds_bits.is_none()
+    }
+
+    fn seed(self, body: &crate::Body) -> Result<()> {
+        if !body.seed_cached_measure_bits(self.mass_bits, self.bounds_bits) {
+            return Err(invalid("body mass properties or bounds"));
+        }
+        Ok(())
+    }
+}
+
 /// A [`HealedBody`] but its B-rep.
 #[derive(Serialize, Deserialize)]
 struct KeptHeal {
@@ -195,6 +226,8 @@ struct KeptHeal {
     face_source: Vec<usize>,
     bytes: u64,
     share: Option<(usize, [[f64; 4]; 4])>,
+    #[serde(default, skip_serializing_if = "KeptMeasure::is_empty")]
+    measure: KeptMeasure,
 }
 
 /// An [`ImportedBody`] but its B-rep, which follows the record in the bytes.
@@ -217,6 +250,9 @@ struct KeptBody {
     /// The shared display it shows (an index into [`Kept::shares`]) and where it places it, when
     /// it is a placed copy of a part the import read once.
     share: Option<(usize, [[f64; 4]; 4])>,
+    /// Precomputed exact mass properties and tight bounding box of this body.
+    #[serde(default, skip_serializing_if = "KeptMeasure::is_empty")]
+    measure: KeptMeasure,
 }
 
 fn invalid(detail: impl std::fmt::Display) -> KernelError {
@@ -249,12 +285,39 @@ impl Shares {
     }
 }
 
+/// Precompute exact mass properties and tight bounding boxes for `bodies` not yet measured,
+/// deduplicated by underlying record identity, in parallel via [`crate::measure_mass_many`].
+/// Individual measurement failures are ignored so an unmeasurable body never blocks caching;
+/// a body that fails mass integration still tries [`crate::Body::exact_bounds`].
+fn warm_measures(bodies: &[&crate::Body]) {
+    let mut seen = HashSet::with_capacity(bodies.len());
+    let to_measure: Vec<&crate::Body> = bodies
+        .iter()
+        .copied()
+        .filter(|b| !b.is_mesh() && b.caches_smlib_mass() && (b.cached_mass().is_none() || b.cached_bounds().is_none()) && seen.insert(b.solid_id()))
+        .collect();
+    if to_measure.is_empty() {
+        return;
+    }
+    let results = crate::measure_mass_many(&to_measure);
+    for (body, res) in to_measure.into_iter().zip(results) {
+        if res.is_err() && body.cached_bounds().is_none() {
+            let _ = body.exact_bounds();
+        }
+    }
+}
+
 /// `read` (the import as read, without its check) and how its check ended (`check`: what it
 /// found and the parts it healed). The magic, the record's length and the record (JSON), then
 /// the native encoding of each body, of each healed part, and of each shared display's part (the
 /// model cache keeps placed copies the same way).
 fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("import", "step.keep");
+    let mut all_bodies: Vec<&crate::Body> = read.bodies.iter().map(|b| &b.body).collect();
+    if let Some((_, healed)) = check {
+        all_bodies.extend(healed.iter().map(|h| &h.body));
+    }
+    warm_measures(&all_bodies);
     let mut breps = Vec::new();
     let mut shares = Shares::default();
     let mut bodies = Vec::with_capacity(read.bodies.len());
@@ -275,6 +338,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             layer: b.layer.clone(),
             bytes: brep.len() as u64,
             share: shares.of(&b.body),
+            measure: KeptMeasure::of(&b.body),
         });
         breps.push(brep);
     }
@@ -289,6 +353,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
                     face_source: h.face_source.clone(),
                     bytes: brep.len() as u64,
                     share: shares.of(&h.body),
+                    measure: KeptMeasure::of(&h.body),
                 });
                 breps.push(brep);
             }
@@ -382,6 +447,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     let mut bodies = Vec::with_capacity(count);
     for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
         let body = shared(crate::decode_native_body(&brep)?, b.share)?;
+        b.measure.seed(&body)?;
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,
@@ -406,6 +472,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
                     return Err(invalid("healed body index"));
                 }
                 let body = shared(crate::decode_native_body(&brep)?, h.share)?;
+                h.measure.seed(&body)?;
                 healed.push(HealedBody { index: h.index, body, face_origin: h.face_origin, face_source: h.face_source });
             }
             ImportChecks::ended(check.issues, healed)
