@@ -1,37 +1,46 @@
 //! Flare grooves (T350, T50): the bead in the channel a round leaves beside another wall, filled
 //! flush with the line touching both (Q216 a), on the kernel's bridge ([`bridge_walls`]) and
 //! channel fill ([`fill_channel`]), swept along the joint ([`extrude_planar_regions`]). The parts
-//! are only read.
+//! are only read. A butt weld whose groove is `flare_bevel` or `flare_v` comes here
+//! (`weld_build`, Q277).
 //!
 //! - [`flare_bead`] builds one channel from its two walls in a section square to the joint and the
-//!   side it opens to. Any reader that has the walls calls it: a rod on a plate here, a tube's
-//!   rounded corner beside a flat face is the same call with its own walls.
-//! - [`rod_on_plate`] reads a round bar lying on a plate along a line (its side and the plate's
-//!   face share no edge, so a fillet finds no corner) and builds the flare-bevel on each side of
-//!   the line. Each bead is flush with the rod's side: its face square to the plate where the rod
-//!   is widest, its toe on the plate under that point, its root the line of contact.
+//!   side it opens to. Any reader that has the walls calls it: the two below, and a tube's rounded
+//!   corner beside a flat face is the same call with its own walls.
+//! - [`rod_on_plate`] (flare-bevel) reads a round bar lying on a plate along a line (its side and
+//!   the plate's face share no edge, so a fillet finds no corner). Of the two channels either side
+//!   of the line of contact it fills the one on the side of the point picked on the bar (Q275),
+//!   flush with the bar's side: its face square to the plate where the bar is widest, its toe on
+//!   the plate under that point, its root the line of contact.
+//! - [`rounds_side_by_side`] (flare-V) reads two round bars side by side, their axes parallel. Of
+//!   the two channels either side of the line between their axes it fills the one on the side of
+//!   the points picked (Q275), flush with the line touching both. Bars apart are filled down to
+//!   where they come nearest and closed flat across the gap (Q276); the gap is given back for the
+//!   butt weld's gap notice.
 //!
-//! | Rust              | What it is                                                  |
-//! |-------------------|-------------------------------------------------------------|
-//! | [`flare_bead`]    | One flare channel's bead, from its walls in a section        |
-//! | [`rod_on_plate`]  | The flare-bevels each side of a rod lying on a plate         |
-//! | [`FlareBead`]     | A bead's body and its toes in the section                    |
-//! | [`FlareRefusal`]  | Why a flare is refused                                       |
+//! | Rust                     | What it is                                              |
+//! |--------------------------|---------------------------------------------------------|
+//! | [`flare_bead`]           | One flare channel's bead, from its walls in a section    |
+//! | [`rod_on_plate`]         | The flare-bevel beside a rod lying on a plate            |
+//! | [`rounds_side_by_side`]  | The flare-V between two rods side by side                |
+//! | [`FlareBead`]            | A bead's body and its toes in the section                |
+//! | [`FlareV`]               | A flare-V's bead, the gap between the rods, their radii  |
+//! | [`FlareRefusal`]         | Why a flare is refused                                   |
 //!
 //! # Not covered
 //!
-//! The two sides of a rod are two bodies: they touch only along the line of contact. A rod running
-//! past its plate's end or edge, or a plate face with a hole under a toe, is refused (the toe is
-//! read at the rod's two ends and its middle). A rod tilted to the plate, or lying on a face that
-//! is not flat, is refused. A flare-V (two rounds side by side) is [`flare_bead`] with two arcs;
-//! no reader picks one yet. The weld record's builder (`weld_build`) does not call this yet.
+//! One channel per weld: the other side is a second weld. A rod running past its plate's end or
+//! edge, or a plate face with a hole under the toe, is refused (the toe is read at the rod's two
+//! ends and its middle). A rod tilted to the plate, rods not parallel, or a rod lying on a face
+//! that is not flat, is refused. Rounds that are not whole bars (a tube's rounded corner) need
+//! their own reader.
 
 use std::f64::consts::TAU;
 
 use solidcraft_kernel::api::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
-    Body, FaceSurface, FillFailure, FillOptions, KernelError, affine, bridge_walls, cylinder_between_rims, extrude_planar_regions, face_surface,
-    fill_channel, profiles,
+    Body, CylinderFace, FaceSurface, FillFailure, FillOptions, KernelError, affine, bridge_walls, cylinder_between_rims, extrude_planar_regions,
+    face_surface, fill_channel, profiles,
 };
 
 use crate::weld_groove::ALLOWANCE;
@@ -42,12 +51,12 @@ pub enum FlareRefusal {
     /// Input the flare cannot take.
     #[error("{0}")]
     Invalid(&'static str),
-    /// A point picked on the rod or the plate (named) lies on no face of it.
+    /// A point picked on a part (named) lies on no face of it.
     #[error("the point picked on the {0} lies on no face of it")]
     NoFace(&'static str),
-    /// The rod's face picked is not a round bar's side: not a cylinder between two rims, or a
+    /// A face picked as a round is not a round bar's side: not a cylinder between two rims, or a
     /// hole's wall.
-    #[error("the rod's face is not the side of a round bar")]
+    #[error("the face picked as a round is not the side of a round bar")]
     NotRound,
     /// The plate's face picked is not flat.
     #[error("the plate's face is not flat")]
@@ -57,10 +66,21 @@ pub enum FlareRefusal {
     /// allowance.
     #[error("the rod does not lie on the plate along a line: it is {off:.4} mm off")]
     NotLyingOn { off: f64 },
-    /// The plate's face is not under the toe on side `side` (0 or 1) all along the rod: the rod
-    /// runs past the plate's end or edge there, or the face has a hole under the toe.
-    #[error("the plate's face does not reach the bead's toe on side {side} all along the rod")]
-    PlateShort { side: usize },
+    /// The two rods are not side by side: their axes are not parallel (`off`, mm, how far the
+    /// second one's leans over the first one's length), or they share no length along it.
+    #[error("the two rods are not side by side: their axes are {off:.4} mm off parallel or share no length")]
+    NotSideBySide { off: f64 },
+    /// The two rods overlap by `by` (mm): no channel between them.
+    #[error("the two rods overlap by {by:.4} mm")]
+    Overlap { by: f64 },
+    /// The points picked do not say which of the two channels to fill: they lie on the line
+    /// between the channels (a rod's top, or across from each other).
+    #[error("the points picked do not say which side to weld: pick the rounds on the side of the groove")]
+    SideUnclear,
+    /// The plate's face is not under the toe all along the rod: the rod runs past the plate's end
+    /// or edge there, or the face has a hole under the toe.
+    #[error("the plate's face does not reach the bead's toe all along the rod")]
+    PlateShort,
     /// The channel cannot be filled as asked ([`FillFailure`]); `fit` is the nearest size that
     /// builds, where there is one.
     #[error("{}", fill_text(why, *fit))]
@@ -82,6 +102,16 @@ pub struct FlareBead {
     pub body: Body,
     /// Where the bead's face meets each wall (its toes), left then right, in the section.
     pub toes: [Vec2; 2],
+}
+
+/// A flare-V's bead and what its notice reads.
+#[derive(Debug)]
+pub struct FlareV {
+    pub bead: FlareBead,
+    /// How far apart the rods are where they come nearest (mm, 0 touching).
+    pub gap: f64,
+    /// The two rods' radii, in the order picked.
+    pub radii: [f64; 2],
 }
 
 /// The bead filling the channel between `walls` (left, then right, looking out along `up`: each
@@ -109,23 +139,22 @@ pub fn flare_bead(frame: &Plane, length: f64, walls: [&Seg2; 2], up: Vec2, optio
     Ok(FlareBead { body, toes: bridged.toes })
 }
 
-/// The flare-bevel on each side of a round bar lying on a plate: `rod_at` a point on the rod's
-/// side, `plate_at` one on the plate's face it lies on. Side 0 lies along `n × a` from the line of
-/// contact (`n` the plate face's outward normal, `a` the rod's axis as the kernel gives it), side
-/// 1 the other way. Each bead fills the channel between the plate and the rod up to the line
-/// square to the plate where the rod is widest, flush with the rod's side (Q216 a), its face as
-/// `options` asks, along the rod's whole length.
+/// The flare-bevel beside a round bar lying on a plate: `rod_at` a point on the rod's side,
+/// `plate_at` one on the plate's face it lies on. Of the channels either side of the line of
+/// contact, the one on `rod_at`'s side (Q275), filled up to the line square to the plate where
+/// the rod is widest, flush with the rod's side (Q216 a), its face as `options` asks, along the
+/// rod's whole length.
 ///
 /// # Errors
 /// [`FlareRefusal::NoFace`] for a point on no face; [`FlareRefusal::NotRound`],
 /// [`FlareRefusal::NotFlat`] for faces of another shape; [`FlareRefusal::NotLyingOn`] for a rod
-/// off the plate or tilted to it; [`FlareRefusal::PlateShort`] for a plate face that does not
-/// reach a toe all along; [`flare_bead`]'s refusals; the kernel's errors otherwise.
-pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 3], options: &FillOptions) -> Result<[FlareBead; 2]> {
-    let zone = profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
-    let rod_face = rod.face_within(Vec3::from(rod_at), zone)?.ok_or(FlareRefusal::NoFace("rod"))?;
+/// off the plate or tilted to it; [`FlareRefusal::SideUnclear`] for a rod point on its top or
+/// bottom; [`FlareRefusal::PlateShort`] for a plate face that does not reach the toe all along;
+/// [`flare_bead`]'s refusals; the kernel's errors otherwise.
+pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 3], options: &FillOptions) -> Result<FlareBead> {
+    let zone = zone()?;
+    let cylinder = round_at(rod, rod_at, zone, "rod")?;
     let plate_face = plate.face_within(Vec3::from(plate_at), zone)?.ok_or(FlareRefusal::NoFace("plate"))?;
-    let cylinder = cylinder_between_rims(rod, rod_face).filter(|c| !c.internal).ok_or(FlareRefusal::NotRound)?;
     let Some(FaceSurface::Plane { normal, point }) = face_surface(plate, plate_face) else {
         return Err(FlareRefusal::NotFlat);
     };
@@ -143,23 +172,96 @@ pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 
     let origin = affine::parallelogram_point(ends[0], n, o, -r, 0.0);
     let [x, y] = affine::frame_axes(a, n)?;
     let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(x), y: Vec3::from(y) };
-    // in the section the plate's face is y = 0 and the rod the circle about (0, r)
-    let round = Seg2::Arc { center: Vec2::new(0.0, r), radius: r, start: 0.0, sweep: TAU };
-    let bead_on = |side: usize, s: f64| -> Result<FlareBead> {
-        // the toe on the plate under the rod's widest point, read at the rod's ends and middle
-        for t in [0.0, 0.5, 1.0] {
-            let toe = affine::parallelogram_point(origin, x, a, s * r, t * length);
-            if plate.face_within(Vec3::from(toe), zone)? != Some(plate_face) {
-                return Err(FlareRefusal::PlateShort { side });
-            }
+    // the side picked: where the rod's point lies across the line of contact
+    let s = side_of(affine::distance_along(origin, x, rod_at), zone)?;
+    // the toe on the plate under the rod's widest point, read at the rod's ends and middle
+    for t in [0.0, 0.5, 1.0] {
+        let toe = affine::parallelogram_point(origin, x, a, s * r, t * length);
+        if plate.face_within(Vec3::from(toe), zone)? != Some(plate_face) {
+            return Err(FlareRefusal::PlateShort);
         }
-        // the plate's wall from the toe through the line of contact; looking out along `up` the
-        // rod is on the left on side 0, the plate on side 1
-        let plate_wall = Seg2::Line { a: Vec2::new(s * r, 0.0), b: Vec2::new(-s * r, 0.0) };
-        let walls = if s > 0.0 { [&round, &plate_wall] } else { [&plate_wall, &round] };
-        flare_bead(&frame, length, walls, Vec2::new(s, 0.0), options)
-    };
-    Ok([bead_on(0, 1.0)?, bead_on(1, -1.0)?])
+    }
+    // in the section the plate's face is y = 0 and the rod the circle about (0, r); the plate's
+    // wall from the toe through the line of contact; looking out along `up` the rod is on the
+    // left on the side x > 0, the plate on the other
+    let round = Seg2::Arc { center: Vec2::new(0.0, r), radius: r, start: 0.0, sweep: TAU };
+    let plate_wall = Seg2::Line { a: Vec2::new(s * r, 0.0), b: Vec2::new(-s * r, 0.0) };
+    let walls = if s > 0.0 { [&round, &plate_wall] } else { [&plate_wall, &round] };
+    flare_bead(&frame, length, walls, Vec2::new(s, 0.0), options)
+}
+
+/// The flare-V between two round bars side by side: `at` a point on each one's side, in the
+/// order picked. Of the channels either side of the line between their axes, the one on the
+/// side of the points (Q275), flush with the line touching both (Q216 a); bars apart filled down
+/// to where they come nearest and closed flat across the gap (Q276). Along the length they share.
+///
+/// # Errors
+/// [`FlareRefusal::NoFace`], [`FlareRefusal::NotRound`] for points on no face or not on a bar's
+/// side; [`FlareRefusal::NotSideBySide`] for axes not parallel or bars sharing no length;
+/// [`FlareRefusal::Overlap`] for bars that overlap; [`FlareRefusal::SideUnclear`] for points on
+/// the line between the channels; [`flare_bead`]'s refusals; the kernel's errors otherwise.
+pub fn rounds_side_by_side(rods: [&Body; 2], at: [[f64; 3]; 2], options: &FillOptions) -> Result<FlareV> {
+    let zone = zone()?;
+    let (first, second) = (round_at(rods[0], at[0], zone, "first rod")?, round_at(rods[1], at[1], zone, "second rod")?);
+    let (o, a, r) = (xyz(first.axis_point), xyz(first.axis.vec()), first.radius);
+    let (p, b, rb) = (xyz(second.axis_point), xyz(second.axis.vec()), second.radius);
+    // the second axis at its ends: how far along the first one, and its offset square to it
+    let reads = [second.start, second.end].map(|t| {
+        let end = affine::parallelogram_point(p, b, o, t, 0.0);
+        let along = affine::distance_along(o, a, end);
+        (along, affine::parallelogram_point(end, a, o, -along, 0.0))
+    });
+    let [(along0, end0), (along1, end1)] = reads;
+    let offsets = [end0, end1].map(|e| affine::parallelogram_point(e, o, o, -1.0, 0.0));
+    let lean = affine::parallelogram_point(offsets[1], offsets[0], o, -1.0, 0.0);
+    let off = affine::distance_along([0.0; 3], lean, lean).max(0.0).sqrt();
+    let from = first.start.max(along0.min(along1));
+    let to = first.end.min(along0.max(along1));
+    if off > zone * ALLOWANCE || to - from <= zone {
+        return Err(FlareRefusal::NotSideBySide { off });
+    }
+    let apart = affine::distance_along([0.0; 3], offsets[0], offsets[0]).max(0.0).sqrt();
+    let gap = apart - r - rb;
+    if gap < -zone * ALLOWANCE {
+        return Err(FlareRefusal::Overlap { by: -gap });
+    }
+    // the section at the shared length's start: the first axis at its origin, y towards the
+    // second one, x = y × a, its normal along the rods
+    let origin = affine::parallelogram_point(o, a, o, from, 0.0);
+    let [x, y] = affine::frame_axes(a, offsets[0])?;
+    let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(x), y: Vec3::from(y) };
+    // the side picked: where the two points lie across the line between the axes
+    let s = side_of(affine::distance_along(origin, x, at[0]) + affine::distance_along(origin, x, at[1]), zone)?;
+    // in the section the first rod is the circle about (0, 0), the second about (0, apart);
+    // looking out along `up` the second is on the left on the side x > 0, the first on the other
+    let near = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: r, start: 0.0, sweep: TAU };
+    let far = Seg2::Arc { center: Vec2::new(0.0, apart), radius: rb, start: 0.0, sweep: TAU };
+    let walls = if s > 0.0 { [&far, &near] } else { [&near, &far] };
+    let bead = flare_bead(&frame, to - from, walls, Vec2::new(s, 0.0), options)?;
+    Ok(FlareV { bead, gap: gap.max(0.0), radii: [r, rb] })
+}
+
+/// The kernel's zone tolerance.
+fn zone() -> Result<f64> {
+    profiles::zone_tolerance().map_err(|e| FlareRefusal::Kernel(KernelError::Failed(format!("zone tolerance: {e}"))))
+}
+
+/// The round bar whose side `at` lies on, `what` naming it in a refusal.
+fn round_at(body: &Body, at: [f64; 3], zone: f64, what: &'static str) -> Result<CylinderFace> {
+    let face = body.face_within(Vec3::from(at), zone)?.ok_or(FlareRefusal::NoFace(what))?;
+    cylinder_between_rims(body, face).filter(|c| !c.internal).ok_or(FlareRefusal::NotRound)
+}
+
+/// The side (+1 or −1) of a point `across` the line between the two channels; refused within
+/// `zone` of it.
+fn side_of(across: f64, zone: f64) -> Result<f64> {
+    if across > zone {
+        Ok(1.0)
+    } else if across < -zone {
+        Ok(-1.0)
+    } else {
+        Err(FlareRefusal::SideUnclear)
+    }
 }
 
 fn xyz(v: Vec3) -> [f64; 3] {
@@ -181,56 +283,102 @@ mod tests {
 
     const FLUSH: FillOptions = FillOptions { face: Contour::Flat, second_face: None, depth: None };
 
-    /// A plate 100 × 60 × 10 and a rod of radius 5, 80 long along x, lying on its top along
-    /// y = 30 (axis at z = 15), `lift` above it.
+    /// A plate 100 × `plate_width` × 10 and a rod of radius 5, 80 long along x, lying on its top
+    /// along y = 30 (axis at z = 15), `lift` above it.
     fn rod_and_plate(lift: f64, plate_width: f64) -> (Body, Body) {
         let rod = cylinder(Vec3::new(10.0, 30.0, 15.0 + lift), Vec3::new(1.0, 0.0, 0.0), 5.0, 80.0).unwrap();
         let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, plate_width, 10.0)).unwrap();
         (rod, plate)
     }
 
-    const ON_ROD: [f64; 3] = [50.0, 30.0, 20.0];
+    /// The rod's top, and its side towards +y and towards −y.
+    const TOP: [f64; 3] = [50.0, 30.0, 20.0];
+    const PLUS_Y: [f64; 3] = [50.0, 35.0, 15.0];
+    const MINUS_Y: [f64; 3] = [50.0, 25.0, 15.0];
     const ON_PLATE: [f64; 3] = [50.0, 10.0, 10.0];
 
-    /// T350: a rod lying on a plate gets a flare-bevel each side of its line of contact, flush
-    /// with its side: each the square r × r beside the line, less the rod's quarter disc
-    /// (r² (1 − π/4)), along the rod's 80, from the plate's top (z = 10) up to the rod's widest
-    /// point (z = 15), y 30 to 35 on one side and 25 to 30 on the other. Neither part changes.
+    fn close(got: f64, want: f64, what: &str) {
+        assert!((got - want).abs() <= 1e-6 * want, "{what}: {got} against {want}");
+    }
+
+    /// T350: a rod lying on a plate gets the flare-bevel on the side of the point picked on it,
+    /// flush with its side: the square r × r beside the line of contact less the rod's quarter
+    /// disc (r² (1 − π/4)), along the rod's 80, from the plate's top (z = 10) up to the rod's
+    /// widest point (z = 15), y 30 to 35 picked on +y and 25 to 30 on −y. Neither part changes.
     #[test]
-    fn a_rod_lying_on_a_plate_gets_a_flush_flare_bevel_each_side() {
+    fn a_rod_lying_on_a_plate_gets_a_flush_flare_bevel_on_the_side_picked() {
         let (rod, plate) = rod_and_plate(0.0, 60.0);
         let before = (rod.record().clone(), plate.record().clone());
-        let beads = rod_on_plate(&rod, ON_ROD, &plate, ON_PLATE, &FLUSH).unwrap();
         let want = 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 80.0;
-        let mut sides = Vec::new();
-        for bead in &beads {
-            let v = bead.body.volume_at(1e-9).unwrap();
-            assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+        for (at, ys) in [(PLUS_Y, [30.0, 35.0]), (MINUS_Y, [25.0, 30.0])] {
+            let bead = rod_on_plate(&rod, at, &plate, ON_PLATE, &FLUSH).unwrap();
+            close(bead.body.volume_at(1e-9).unwrap(), want, "volume");
             let b = bead.body.exact_bounds().unwrap();
             assert!((b.min.x - 10.0).abs() < 1e-6 && (b.max.x - 90.0).abs() < 1e-6, "{b:?}");
             assert!((b.min.z - 10.0).abs() < 1e-6 && (b.max.z - 15.0).abs() < 1e-6, "{b:?}");
-            assert!((b.max.y - b.min.y - 5.0).abs() < 1e-6, "{b:?}");
-            sides.push((b.min.y + b.max.y) / 2.0);
+            assert!((b.min.y - ys[0]).abs() < 1e-6 && (b.max.y - ys[1]).abs() < 1e-6, "{at:?}: {b:?}");
         }
-        sides.sort_by(f64::total_cmp);
-        assert!((sides[0] - 27.5).abs() < 1e-6 && (sides[1] - 32.5).abs() < 1e-6, "{sides:?}");
         assert!(rod.record() == &before.0 && plate.record() == &before.1, "a part changed");
     }
 
-    /// A rod lifted 1 mm off the plate, a plate too narrow for one toe (it ends at y = 33, the
-    /// toe on that side is at y = 35), a box's face picked as the rod and the rod's side picked
-    /// as the plate are refused, each by name.
+    /// A rod lifted 1 mm off the plate, a plate too narrow for the toe (it ends at y = 33, the
+    /// toe picked on +y is at y = 35), the rod picked on its top, a box's face picked as the rod,
+    /// the rod's side picked as the plate and a point on no face are refused, each by name.
     #[test]
-    fn a_rod_off_the_plate_a_plate_too_narrow_and_faces_of_another_shape_are_refused() {
+    fn a_rod_off_the_plate_a_plate_too_narrow_an_unclear_side_and_faces_of_another_shape_are_refused() {
         let (lifted, plate) = rod_and_plate(1.0, 60.0);
-        let got = rod_on_plate(&lifted, [50.0, 30.0, 21.0], &plate, ON_PLATE, &FLUSH).unwrap_err();
+        let got = rod_on_plate(&lifted, [50.0, 35.0, 16.0], &plate, ON_PLATE, &FLUSH).unwrap_err();
         assert!(matches!(got, FlareRefusal::NotLyingOn { off } if (off - 1.0).abs() < 1e-6), "{got:?}");
         let (rod, narrow) = rod_and_plate(0.0, 33.0);
-        let got = rod_on_plate(&rod, ON_ROD, &narrow, ON_PLATE, &FLUSH).unwrap_err();
-        assert!(matches!(got, FlareRefusal::PlateShort { .. }), "{got:?}");
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &narrow, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
         let (rod, plate) = rod_and_plate(0.0, 60.0);
+        assert_eq!(rod_on_plate(&rod, TOP, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::SideUnclear);
         assert_eq!(rod_on_plate(&plate, ON_PLATE, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NotRound);
-        assert_eq!(rod_on_plate(&rod, ON_ROD, &rod, ON_ROD, &FLUSH).unwrap_err(), FlareRefusal::NotFlat);
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &rod, PLUS_Y, &FLUSH).unwrap_err(), FlareRefusal::NotFlat);
         assert_eq!(rod_on_plate(&rod, [50.0, 30.0, 40.0], &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NoFace("rod"));
+    }
+
+    /// Two rods of radius 5, 80 long along x, axes at z = 0 and y = ∓(5 + gap / 2).
+    fn two_rods(gap: f64) -> [Body; 2] {
+        let c = 5.0 + gap / 2.0;
+        [-c, c].map(|y| cylinder(Vec3::new(10.0, y, 0.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 80.0).unwrap())
+    }
+
+    /// T350: two rods side by side get the flare-V on the side of the points picked, flush with
+    /// the line touching both: 1 mm apart, the rectangle 11 × 5 between their axes and their tops
+    /// less two quarter discs, closed flat across the gap (Q276), along 80; picked on their tops
+    /// it lies above z = 0, picked on their bottoms below. Touching, the gap reads 0.
+    #[test]
+    fn two_rods_side_by_side_get_a_flush_flare_v_on_the_side_picked() {
+        let rods = two_rods(1.0);
+        let want = (11.0 * 5.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 80.0;
+        for (z, below) in [(5.0, false), (-5.0, true)] {
+            let v = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -5.5, z], [50.0, 5.5, z]], &FLUSH).unwrap();
+            close(v.bead.body.volume_at(1e-9).unwrap(), want, "volume");
+            assert!((v.gap - 1.0).abs() < 1e-9 && v.radii == [5.0, 5.0], "{v:?}");
+            let b = v.bead.body.exact_bounds().unwrap();
+            let (lo, hi) = if below { (-5.0, 0.0) } else { (0.0, 5.0) };
+            assert!((b.min.z - lo).abs() < 1e-6 && (b.max.z - hi).abs() < 1e-6, "{z}: {b:?}");
+            assert!((b.min.y + 5.5).abs() < 1e-6 && (b.max.y - 5.5).abs() < 1e-6, "{z}: {b:?}");
+        }
+        let touching = two_rods(0.0);
+        let v = rounds_side_by_side([&touching[0], &touching[1]], [[50.0, -5.0, 5.0], [50.0, 5.0, 5.0]], &FLUSH).unwrap();
+        assert!(v.gap.abs() < 1e-9, "{}", v.gap);
+        close(v.bead.body.volume_at(1e-9).unwrap(), (50.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 80.0, "touching");
+    }
+
+    /// Rods across from each other picked level with their axes give no side; a rod crossing the
+    /// other is not side by side; rods overlapping 1 mm are refused.
+    #[test]
+    fn rods_with_no_side_not_side_by_side_or_overlapping_are_refused() {
+        let rods = two_rods(1.0);
+        let level = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -10.5, 0.0], [50.0, 10.5, 0.0]], &FLUSH).unwrap_err();
+        assert_eq!(level, FlareRefusal::SideUnclear);
+        let across = cylinder(Vec3::new(50.0, -40.0, 11.0), Vec3::new(0.0, 1.0, 0.0), 5.0, 80.0).unwrap();
+        let got = rounds_side_by_side([&rods[0], &across], [[50.0, -5.5, 5.0], [50.0, 0.0, 16.0]], &FLUSH).unwrap_err();
+        assert!(matches!(got, FlareRefusal::NotSideBySide { .. }), "{got:?}");
+        let overlapping = two_rods(-1.0);
+        let got = rounds_side_by_side([&overlapping[0], &overlapping[1]], [[50.0, -4.5, 5.0], [50.0, 4.5, 5.0]], &FLUSH).unwrap_err();
+        assert!(matches!(got, FlareRefusal::Overlap { by } if (by - 1.0).abs() < 1e-9), "{got:?}");
     }
 }

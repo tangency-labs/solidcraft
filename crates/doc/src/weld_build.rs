@@ -18,7 +18,7 @@
 //! | Type      | Picks                                                                                    |
 //! |-----------|------------------------------------------------------------------------------------------|
 //! | fillet    | `line`: edge picks, or face picks in pairs (the first leg's face first); the parts named   |
-//! | butt      | `groove`: faces or edges of the two plates, any order (a plate's top face alone: its groove face is found); `area`: a plate's arrow-side faces where they are not found (several on a bent part); `backing`: the strip's face |
+//! | butt      | `groove`: faces or edges of the two plates, any order (a plate's top face alone: its groove face is found); `area`: a plate's arrow-side faces where they are not found (several on a bent part); `backing`: the strip's face; a flare groove (`flare_bevel`, `flare_v`): `groove`, a face pick on the round and one on the plate or the other round, on the side welded |
 //! | spot      | `point`: a face pick per spot on the top sheet, or fixed points on it; `area`: the other sheets, else they are found under the place |
 //! | seam      | `line`: face picks on the picked sheet, the path's corners in order; `area`: the other sheets |
 //! | plug      | `hole`: the hole's wall in the top part; `area`: the part below, else it is found under the hole |
@@ -34,6 +34,7 @@ use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
+use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
@@ -48,7 +49,7 @@ use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, s
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
 use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_weld};
-use crate::weld_tolerance::{Family, Level};
+use crate::weld_tolerance::{Deviation, Family, Joint, Level, Sizes};
 
 /// A fusion weld's depth into the lower sheet when nothing else is given: half of it (Q134).
 const FUSION_DEPTH: f64 = 0.5;
@@ -110,6 +111,8 @@ pub enum WeldBuildRefusal {
     FilletApart(#[from] crate::weld_fillet_apart::FilletRefusal),
     #[error(transparent)]
     Groove(#[from] GrooveRefusal),
+    #[error(transparent)]
+    Flare(#[from] FlareRefusal),
     #[error(transparent)]
     Revolved(#[from] RevolvedRefusal),
     #[error(transparent)]
@@ -335,6 +338,50 @@ fn contour(s: &WeldSettings) -> Contour {
     }
 }
 
+/// A flare groove (T350, Q277): `flare_bevel` a round bar lying on a plate, `flare_v` two round
+/// bars side by side, one face pick on each in `groove`, on the side welded (Q275). Bars apart are
+/// filled to where they come nearest and closed flat across the gap, with a notice past the butt
+/// weld's gap band (Q276).
+fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let groove = picked(s, "groove", parts)?;
+    let [p, q] = groove[..] else {
+        return Err(WeldBuildRefusal::Picks("a flare groove needs one face pick on each part in `groove`"));
+    };
+    if p.edge || q.edge || p.part == q.part {
+        return Err(WeldBuildRefusal::Picks("a flare groove needs one face pick on each part in `groove`"));
+    }
+    let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
+    let options = FillOptions { face: contour(s), second_face: None, depth };
+    let (bp, bq) = (parts[p.part].1, parts[q.part].1);
+    let mut notices = Vec::new();
+    let body = if s.groove == "flare_v" {
+        let v = rounds_side_by_side([bp, bq], [at(&p)?, at(&q)?], &options)?;
+        let sizes = Sizes { t: 2.0 * v.radii[0].min(v.radii[1]), ..Sizes::default() };
+        let zone = solidcraft_kernel::profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
+        if let Some(band) = s.tolerance(Joint::Butt, Deviation::Gap, sizes, level(s))
+            && v.gap > band.silent.max(zone)
+        {
+            let past = if band.outside.is_some_and(|o| v.gap > o) { format!(", outside {}", band.source) } else { String::new() };
+            let text = format!(
+                "the rounds stand {:.2} mm apart, past {:.2} mm{past}: filled to where they come nearest and closed flat across the gap",
+                v.gap, band.silent
+            );
+            notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+        }
+        v.bead.body
+    } else {
+        // the round is either pick: the plate's face is not a bar's side
+        match rod_on_plate(bp, at(&p)?, bq, at(&q)?, &options) {
+            Err(FlareRefusal::NotRound) => rod_on_plate(bq, at(&q)?, bp, at(&p)?, &options)?.body,
+            got => got?.body,
+        }
+    };
+    if wants_passes(s) {
+        notices.push(WeldNotice::PassesNotShown);
+    }
+    Ok(BuiltWeld { bodies: vec![body], notices })
+}
+
 fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     if s.spans.is_some() {
         return Err(WeldBuildRefusal::NotBuiltYet("a fillet weld's spans from the saved weld"));
@@ -439,6 +486,9 @@ fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
 }
 
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    if crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
+        return flare(s, parts);
+    }
     let groove = picked(s, "groove", parts)?;
     let area = picked(s, "area", parts)?;
     let order = named(&[&groove]);
