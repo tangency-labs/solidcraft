@@ -61,11 +61,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          moves count; each body at its material's density (the default material's when none is assigned)",
     )];
 
-/// Unit-density mass properties of a closed body for its inertia: the kernel's, integrated on the
-/// exact surfaces with the volume ([`solidcraft_kernel::measure_inertia`]), so a round body's
-/// moments are as accurate as its mass (#27197); else, for a body the kernel does not integrate
-/// (a mesh body, another kernel's body), its welded display mesh's ([`solidcraft_io::mass_properties`]).
-/// `None` when neither has them: the mesh does not close.
+/// Unit-density mass properties of a closed body for its inertia, the source chosen by the body's
+/// kind: a body the kernel integrates gets the tensor integrated on its exact surfaces with the
+/// volume ([`solidcraft_kernel::measure_inertia`]), so a round body's moments are as accurate as
+/// its mass (#27197), and a body far from the origin keeps its digits; a mesh body, or another
+/// kernel's body, its welded display mesh's ([`solidcraft_io::mass_properties`]), `None` when that
+/// mesh does not close. A failed exact integration is an error, never a fall back to the mesh.
 pub(crate) fn inertia_properties(body: &solidcraft_kernel::Body) -> std::result::Result<Option<solidcraft_geom::MassProperties>, String> {
     if let Some(inertia) = solidcraft_kernel::measure_inertia(body).map_err(|e| e.to_string())? {
         // Kept from the same integration, so this measures nothing again.

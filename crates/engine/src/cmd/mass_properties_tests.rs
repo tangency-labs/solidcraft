@@ -117,14 +117,15 @@ fn a_cylinder_matches_its_closed_form_within_the_tessellation() {
 /// centre of mass to 1e-6, as their volume is: the inertia is integrated on the exact surfaces
 /// with the volume, not summed over a mesh inside them. From the mesh they came out 0.01% to
 /// 0.05% low (#27197): the ball's Ixx 0.2160542 kg·mm² where it has 0.2161416, the torus's Izz
-/// 46.325268 where it has 46.347789.
+/// 46.325268 where it has 46.347789. The cylinder again with its base at (100000, -200000,
+/// 50000) keeps the same moments: from the mesh they were -4021, -1183 and -4732 (#27196).
 #[test]
 fn round_bodies_have_moments_of_inertia_as_exact_as_their_volume() {
     // (what, command, its parameters, volume, centre of mass, [Ixx, Iyy, Izz] per unit mass)
     let (r, h) = (10.0f64, 30.0f64);
     let (rc, hc) = (15.0f64, 20.0f64);
     let (big, small) = (30.0f64, 8.0f64);
-    let cases: [(&str, &str, Value, f64, [f64; 3], [f64; 3]); 4] = [
+    let cases: [(&str, &str, Value, f64, [f64; 3], [f64; 3]); 5] = [
         ("ball", "solid.sphere", json!({"radius": r}), 4.0 / 3.0 * PI * r.powi(3), [0.0; 3], [0.4 * r * r; 3]),
         (
             "cylinder",
@@ -132,6 +133,14 @@ fn round_bodies_have_moments_of_inertia_as_exact_as_their_volume() {
             json!({"radius": r, "height": h, "base": [0, 0, 0], "axis": [0, 0, 1]}),
             PI * r * r * h,
             [0.0, 0.0, h / 2.0],
+            [(3.0 * r * r + h * h) / 12.0, (3.0 * r * r + h * h) / 12.0, r * r / 2.0],
+        ),
+        (
+            "cylinder far away",
+            "solid.cylinder",
+            json!({"radius": r, "height": h, "base": [100000, -200000, 50000], "axis": [0, 0, 1]}),
+            PI * r * r * h,
+            [100000.0, -200000.0, 50000.0 + h / 2.0],
             [(3.0 * r * r + h * h) / 12.0, (3.0 * r * r + h * h) / 12.0, r * r / 2.0],
         ),
         (

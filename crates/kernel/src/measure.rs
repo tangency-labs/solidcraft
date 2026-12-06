@@ -166,8 +166,9 @@ fn integrate(b: &Body) -> Result<(f64, f64, Vec3)> {
 /// box, so a body far from the origin keeps its digits. Kept per record with [`measure_mass`]'s
 /// values; a rigid move clears it, as it turns the tensor.
 ///
-/// `None` where [`measure_mass`] does not integrate with SMLib (a mesh body, a body another kernel
-/// holds) and for a body with no material (a sheet): those have no exact inertia here.
+/// `None` by the body's kind alone: where [`measure_mass`] does not integrate with SMLib (a mesh
+/// body, a body another kernel holds) there is no exact inertia here. A body SMLib integrates
+/// that has no material (a sheet), or whose tensor is not finite, is an error.
 pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
     let _span = solidcraft_profile::span("kernel", "measure_inertia");
     if !b.caches_smlib_mass() {
@@ -182,7 +183,8 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
     // Not integrated yet, or its values seeded from a saved cache that keeps no inertia.
     let computed = integrate(b)?;
     *slot = Some(computed);
-    Ok(*b.inertia.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    let kept = *b.inertia.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.map(Some).ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material, or its integration is not finite".into()))
 }
 
 /// Measure every body in `bodies` in parallel on desktop (serially in the browser build or for a
