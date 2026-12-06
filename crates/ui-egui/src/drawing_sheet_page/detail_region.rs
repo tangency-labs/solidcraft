@@ -7,6 +7,7 @@
 use egui::{CursorIcon, PointerButton, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     doc::{
         drawing::{
@@ -88,7 +89,7 @@ fn inside(shape: Shape, p: Vec2) -> bool {
 /// What a press at `screen` takes on `shape`: a handle first, else the inside.
 fn grip_at(shape: Shape, at: OnScreen, screen: Pos2) -> Option<Grip> {
     let on_screen = handles(shape).into_iter().map(|(grip, p)| (grip, at.screen(p)));
-    crate::sketch_tools::nearest_glyph(on_screen, screen, GRAB_PX)
+    crate::selection::nearest_glyph(on_screen, screen, GRAB_PX)
         .map(|(grip, _)| grip)
         .or_else(|| inside(shape, at.paper(screen)).then_some(Grip::Move))
 }

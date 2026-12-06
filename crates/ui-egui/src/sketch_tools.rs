@@ -15,6 +15,7 @@ use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::kernel::Continuity;
 
 use crate::SolveApp;
+use crate::selection::nearest_glyph;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::tools::{Kind, Tool};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
@@ -97,6 +98,10 @@ thread_local! {
     /// Glyphs drawn this frame (constraint id, screen centre) and the selected one.
     static GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
     /// The side of the glyphs drawn this frame (screen pixels), for [`glyph_at`] (#10794).
+    /// Fix glyphs drawn this frame for geometry fixed by its own flag (its id, screen centre).
+    /// They stand for no constraint, so they stay apart from `GLYPHS`, whose ids a click or a
+    /// box selection picks as constraints.
+    static FIXED_GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
     static GLYPH_PX: Cell<f32> = const { Cell::new(GLYPH) };
     static PICKED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Simulated break-off Coincident glyph shown when hovering a shared endpoint of a selected curve.
@@ -336,10 +341,21 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     let same = match (id, app.session.analysis) {
         ("inspect.zebra", Some(A::Zebra { .. })) => Some(true),
         ("inspect.draft", Some(A::Draft { .. })) => Some(true),
+        ("inspect.overhang", Some(A::Overhang { .. })) => Some(true),
         ("inspect.curvature_map", Some(A::Curvature { .. })) => Some(true),
         ("inspect.environment_map", Some(A::Environment)) => Some(true),
         ("inspect.accessibility", Some(A::Access { .. })) => Some(true),
-        ("inspect.zebra" | "inspect.draft" | "inspect.curvature_map" | "inspect.environment_map" | "inspect.accessibility", _) => Some(false),
+        ("inspect.thickness", Some(A::Thickness { .. })) => Some(true),
+        (
+            "inspect.zebra"
+            | "inspect.draft"
+            | "inspect.overhang"
+            | "inspect.curvature_map"
+            | "inspect.environment_map"
+            | "inspect.accessibility"
+            | "inspect.thickness",
+            _,
+        ) => Some(false),
         _ => None,
     };
     if let Some(on) = same {
@@ -806,10 +822,8 @@ pub fn refine_snap(
         }
         None => TOOL.with(|c| c.borrow().clone()),
     };
-    // With `sketch_align_points` off, a click takes the Line tool's inferences, as before.
     // The 3-Point Arc takes none of them, on hover or on click, when its tangent snap is on (#20719).
     let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;
-    let line_tool = if app.preferences.sketch_align_points { line_tool } else { app.tool.as_ref().is_none_or(|t| t.cmd == "sketch.line") };
     let line_tool = line_tool && !arc_snap;
     let prev = own.last().copied();
     let mid_only = crate::tool_modifiers::target_midpoint();
@@ -1279,7 +1293,11 @@ pub fn glyph_group(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<Stri
 /// midpoints together, so it would be left floating).
 pub fn glyph_deletion(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<solidcraft_engine::Sel> {
     use solidcraft_engine::{Sel, sketch::ConstraintKind::Midpoint};
-    let group = glyph_group(sk, id);
+    // A group's own constraints are not the user's to delete here.
+    let held = crate::sketch_group_canvas::held_set(sk);
+    let all = glyph_group(sk, id);
+    let free: Vec<String> = all.iter().filter(|g| !held.contains(g.as_str())).cloned().collect();
+    let group = if free.is_empty() { all } else { free };
     let shared = match sk.constraints.iter().find(|c| c.id == id).map(|c| &c.kind) {
         Some(Midpoint { p, .. }) if group.len() > 1 => Some(*p),
         _ => None,
@@ -1305,17 +1323,15 @@ pub fn active_glyph_deletion(app: &SolveApp, id: &str) -> Vec<solidcraft_engine:
     }
 }
 
+/// The side of the glyphs drawn this frame, in screen pixels.
+pub(crate) fn glyph_px_now() -> f32 {
+    GLYPH_PX.with(Cell::get)
+}
+
 /// The constraint glyph under a screen position (its constraint id).
 pub fn glyph_at(pos: Pos2) -> Option<String> {
     let reach = GLYPH_PX.with(Cell::get) * 0.6;
     GLYPHS.with(|g| nearest_glyph(g.borrow().iter().map(|(id, c)| (id.as_str(), *c)), pos, reach).map(|(id, _)| id.to_owned()))
-}
-
-/// The glyph within `reach` of `pos` whose centre is nearest (its id and centre). Large glyphs'
-/// hit regions overlap, so the first one in reach could be a neighbour of the one under the
-/// pointer (#10794); hover and click both pick with this rule, and so do the plane handles.
-pub(crate) fn nearest_glyph<K>(glyphs: impl IntoIterator<Item = (K, Pos2)>, pos: Pos2, reach: f32) -> Option<(K, Pos2)> {
-    glyphs.into_iter().filter(|(_, c)| c.distance(pos) <= reach).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos)))
 }
 
 /// Constraint glyphs drawn last frame: (constraint id, screen centre).
@@ -1359,14 +1375,16 @@ fn selected_detach_curve(app: &SolveApp, sid: u64, sk: &solidcraft_engine::sketc
     }
     app.session.selection.iter().rev().find_map(|sel| match sel {
         solidcraft_engine::Sel::SketchCurve { id, sketch } if sketch.is_none_or(|s| s == sid) => {
-            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci)).map(|ci| (id.clone(), ci))
+            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci) && sk.group_refusal(id).is_none()).map(|ci| (id.clone(), ci))
         }
-        solidcraft_engine::Sel::SketchMidpoint { id } => sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci)).map(|ci| (id.clone(), ci)),
+        solidcraft_engine::Sel::SketchMidpoint { id } => {
+            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci) && sk.group_refusal(id).is_none()).map(|ci| (id.clone(), ci))
+        }
         _ => None,
     })
 }
 
-fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
+pub(crate) fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
     if !sk.curves.get(ci).is_some_and(|c| c.kind.uses(pi)) {
         return false;
     }
@@ -1518,6 +1536,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_degree: 3,
         preselected: false,
         finished: false,
+        spline_handles: Vec::new(),
         brush: Default::default(),
     })
 }
@@ -1536,7 +1555,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.project" => "Project: click edges, faces, vertices, other sketches' curves, axes or planes",
             "sketch.repair_link" => "Repair Link: click the edge, face, vertex or sketch curve the projection should follow now",
             "sketch.intersect" => "Intersect: click faces, edges or other sketches' curves to cut with the sketch plane",
-            "sketch.include_3d" => "Include 3D Geometry: click edges or vertices",
+            "sketch.include_3d" => "Include 3D Geometry: click edges, faces, vertices, or other sketches' curves and points",
             "sketch.fit_curves_to_section" => "Fit Curves to Mesh Section: click a body",
             "sketch.isoparametric_curve" => "Isoparametric Curve: click a point on a face (Shift: along)",
             "inspect.curvature_comb" => "Curvature comb: click sketch curves or model edges",
@@ -1701,6 +1720,13 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
         Hit::Face { body, point, .. } => json!({"face": [point.x, point.y, point.z], "body": body}),
         Hit::SketchCurve { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "curve": id}),
         Hit::SketchPoint { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "point": id}),
+        Hit::SketchPoint3d { sketch, id, .. } if Some(*sketch) != active => {
+            let wire = id.strip_suffix(":0")?;
+            let st = crate::open_meshing::session_world(&app.session);
+            let ss = st.sketch(*sketch)?;
+            ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
+            json!({"sketch": sketch, "point": wire})
+        }
         Hit::Axis { name } => json!({"axis": name}),
         Hit::Plane { name, .. } => json!({"plane": name}),
         _ => return None,
@@ -1990,39 +2016,49 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
         Mode::CurveAt => {
             let curve = active_sketch(app).and_then(|active| {
                 hits.iter().find_map(|hit| match hit {
-                    Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some(id.clone()),
+                    Hit::SketchCurve { sketch, id, point, .. } if *sketch == active => Some((active, id.clone(), *point)),
                     _ => None,
                 })
             });
-            if let (Some(id), Some((p, _))) = (curve, at) {
-                if cmd == "sketch.extend" && EXTEND_PAIR.with(Cell::get) {
-                    // The pair chord picks the two curves to extend to where they meet: the first
-                    // click remembers its curve and point (in point_picks, which nothing draws for
-                    // Extend), the second runs the command with both, each growing from the end
-                    // nearest the point clicked on it.
-                    match tool.picks.first().cloned() {
-                        None => {
-                            tool.picks.push(id);
-                            tool.point_picks.push(xy(p));
-                            app.set_tool_hint("Extend: Shift-click the second curve");
-                        }
-                        Some(first) if first != id => {
-                            let first_pt = tool.point_picks.first().cloned();
-                            tool.picks.clear();
-                            tool.point_picks.clear();
-                            let mut params = json!({"curves": [first, id]});
-                            if let Some(first_pt) = first_pt {
-                                params["at"] = json!([first_pt, xy(p)]);
-                            }
-                            let _ = app.run(cmd, params);
-                        }
-                        Some(_) => {}
-                    }
+            if let Some((active, id, hit_point)) = curve {
+                let is_wire = solved_sketch(app, active).is_some_and(|ss| ss.sketch.wire_index(&id).is_some());
+                let at_val = if is_wire && matches!(cmd, "sketch.trim" | "sketch.extend") {
+                    Some(json!([hit_point.x, hit_point.y, hit_point.z]))
                 } else {
-                    tool.picks.clear();
-                    tool.point_picks.clear();
-                    let p = if cmd == "sketch.break" { picked_shared_end(app, &id, &hits).unwrap_or(p) } else { p };
-                    let _ = app.run(cmd, json!({"curve": id, "at": xy(p)}));
+                    at.map(|(p, _)| {
+                        let p = if cmd == "sketch.break" { picked_shared_end(app, &id, &hits).unwrap_or(p) } else { p };
+                        xy(p)
+                    })
+                };
+                if let Some(at_val) = at_val {
+                    if cmd == "sketch.extend" && EXTEND_PAIR.with(Cell::get) {
+                        // The pair chord picks the two curves to extend to where they meet: the first
+                        // click remembers its curve and point (in point_picks, which nothing draws for
+                        // Extend), the second runs the command with both, each growing from the end
+                        // nearest the point clicked on it.
+                        match tool.picks.first().cloned() {
+                            None => {
+                                tool.picks.push(id);
+                                tool.point_picks.push(at_val);
+                                app.set_tool_hint("Extend: Shift-click the second curve");
+                            }
+                            Some(first) if first != id => {
+                                let first_pt = tool.point_picks.first().cloned();
+                                tool.picks.clear();
+                                tool.point_picks.clear();
+                                let mut params = json!({"curves": [first, id]});
+                                if let Some(first_pt) = first_pt {
+                                    params["at"] = json!([first_pt, at_val]);
+                                }
+                                let _ = app.run(cmd, params);
+                            }
+                            Some(_) => {}
+                        }
+                    } else {
+                        tool.picks.clear();
+                        tool.point_picks.clear();
+                        let _ = app.run(cmd, json!({"curve": id, "at": at_val}));
+                    }
                 }
             }
         }
@@ -2189,6 +2225,14 @@ pub(crate) fn place_point(app: &mut SolveApp, tool: &mut Tool, p: (Vec2, Option<
         app.set_status(hint(tool.cmd).unwrap_or_default(), true);
         return;
     }
+    // A spline's neighbouring points must differ: a second click on the same spot (an accidental
+    // double click) is dropped, where it used to lose the whole spline on finishing (#26644).
+    if matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && !crate::sketch3d::drawing(app)
+        && tool.pts.last().is_some_and(|last| last.0.dist(p.0) < 1e-9)
+    {
+        return;
+    }
     tool.pts.push(p);
     if n > 0 && tool.pts.len() >= n {
         if run_points(app, tool) {
@@ -2277,6 +2321,7 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
+            || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
@@ -2530,6 +2575,24 @@ fn extend_preview_uncached(sk: &solidcraft_engine::sketch::Sketch, ci: usize, ho
     Some(vec![end, hit])
 }
 
+/// 3D world polyline of the piece Trim would remove from drawn 3D wire `id`, when Trim is active.
+pub(crate) fn trim_hover_piece_3d(app: &SolveApp, sketch: u64, id: &str, hit_point: Vec3) -> Option<Vec<Vec3>> {
+    app.tool.as_ref().filter(|t| t.cmd == "sketch.trim")?;
+    if active_sketch(app) != Some(sketch) {
+        return None;
+    }
+    solidcraft_engine::cmd::trim_wire_piece(&app.session, sketch, id, solidcraft_engine::sketch::WirePick::World(hit_point))
+}
+
+/// 3D world polyline Extend would add to drawn 3D wire `id`, when single-curve Extend is active.
+fn extend_preview_piece_3d(app: &SolveApp, sketch: u64, id: &str, hit_point: Vec3) -> Option<Vec<Vec3>> {
+    app.tool.as_ref().filter(|t| t.cmd == "sketch.extend" && t.picks.is_empty())?;
+    if active_sketch(app) != Some(sketch) {
+        return None;
+    }
+    solidcraft_engine::cmd::extend_wire_preview(&app.session, sketch, id, solidcraft_engine::sketch::WirePick::World(hit_point))
+}
+
 /// Rubber band for point tools and pick markers.
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     if solidcraft_engine::cmd::construction_line_mode(t.cmd).is_some() {
@@ -2541,20 +2604,22 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let Some(ss) = st.sketch(sid) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     let tk = solidcraft_theme::Tokens::get();
-    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) = &app.viewport.hover
-        && let Some(piece) = trim_hover_piece(app, *sketch, id)
-    {
-        let world: Vec<_> = piece.iter().map(|p| ss.plane.to_world(*p)).collect();
-        // In the error colour, thicker than a hover: it is what the click deletes.
-        crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
-    }
-    // Extend preview: the line or arc that would be added (or the end that would move).
-    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) = &app.viewport.hover
-        && let Some(preview_line) = extend_preview_piece(app, *sketch, id)
-    {
-        let world: Vec<_> = preview_line.iter().map(|p| ss.plane.to_world(*p)).collect();
-        // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
-        crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, point, .. }) = &app.viewport.hover {
+        let trim_world = trim_hover_piece(app, *sketch, id)
+            .map(|piece| piece.iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<_>>())
+            .or_else(|| trim_hover_piece_3d(app, *sketch, id, *point));
+        if let Some(world) = trim_world {
+            // In the error colour, thicker than a hover: it is what the click deletes.
+            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
+        }
+        // Extend preview: the line or arc that would be added (or the end that would move).
+        let extend_world = extend_preview_piece(app, *sketch, id)
+            .map(|preview_line| preview_line.iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<_>>())
+            .or_else(|| extend_preview_piece_3d(app, *sketch, id, *point));
+        if let Some(world) = extend_world {
+            // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
+            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+        }
     }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
     // A Trim drag: the pieces it will remove, then the path drawn so far.
@@ -2618,6 +2683,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     for id in t.picks.iter().filter(|x| *x != "|") {
         if let Some(ci) = ss.sketch.curve_index(id) {
             crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+        } else if let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) {
+            let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+            crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
         }
@@ -2646,7 +2714,7 @@ const CURSOR_REACH: f32 = 32.0;
 
 /// The widest the hovered glyph's label text may be in `bounds`: the view less the label's
 /// 3-pixel padding on each side (#10794).
-fn glyph_label_wrap_width(bounds: egui::Rect) -> f32 {
+pub(crate) fn glyph_label_wrap_width(bounds: egui::Rect) -> f32 {
     (bounds.width() - 6.0).max(1.0)
 }
 
@@ -2800,7 +2868,7 @@ fn glyph_group_visible_when_selected(
 }
 
 /// Pixels on screen for one millimetre along the sketch plane's U axis, near the plane origin.
-fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
+pub(crate) fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
     let a = proj.to_screen(plane.to_world(Vec2::ZERO))?;
     let b = proj.to_screen(plane.to_world(Vec2::new(1.0, 0.0)))?;
     Some(a.distance(b))
@@ -2808,12 +2876,14 @@ fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
 
 fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some(sid) = active_sketch(app) else {
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     };
     // While a dimension's value is typed, the glyphs sit where that value puts their geometry.
     let st = crate::dim_view::preview_world(app).unwrap_or_else(|| crate::open_meshing::session_world(&app.session));
     let Some(ss) = st.sketch(sid) else {
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     };
@@ -2822,7 +2892,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     let scale = glyph / GLYPH;
     GLYPH_PX.with(|g| g.set(glyph));
     if ss.sketch.view.hide_constraints {
-        GLYPHS.with(|g| g.borrow_mut().clear());
+        clear_glyphs();
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     }
@@ -2832,7 +2903,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     if let Some(scale) = px_per_mm
         && !constraint_glyphs_visible_at_scale(scale, app.preferences.hide_constraint_glyphs_zoomed_out, || sketch_span_px(ss, proj))
     {
-        GLYPHS.with(|g| g.borrow_mut().clear());
+        clear_glyphs();
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     }
@@ -2846,49 +2918,80 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         let r = egui::Rect::from_center_size(p, egui::vec2(glyph, glyph));
         dim_texts.iter().any(|d| d.intersects(r))
     };
-    let mut placed: Vec<(String, Pos2, Pos2)> = Vec::new();
-    for c in glyph_constraints(&ss.sketch) {
+    let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
+    // A glyph a group hides; only a MidPoint glyph stands for a group of constraints.
+    let hides = |c: &solidcraft_engine::sketch::Constraint| match c.kind {
+        _ if hidden.is_empty() => false,
+        solidcraft_engine::sketch::ConstraintKind::Midpoint { .. } => crate::sketch_group_canvas::held(&hidden, &glyph_group(&ss.sketch, &c.id)),
+        _ => hidden.contains(c.id.as_str()),
+    };
+    let mut anchors: Vec<(String, Option<Fixed>, Vec2, Option<Vec2>)> = Vec::new();
+    for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
         if app.ui.constraint_glyphs_selected_only
             && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
         {
             continue;
         }
-        for (at, dir) in glyph_anchors(&ss.sketch, &c.kind) {
-            let Some(base) = proj.to_screen(ss.plane.to_world(at)) else { continue };
-            // The entity's direction on screen, and its side.
-            let side = match dir.and_then(|d| proj.to_screen(ss.plane.to_world(at + d))) {
-                Some(q) => {
-                    let t = (q - base).normalized();
-                    if t.length() > 0.5 { egui::vec2(-t.y, t.x) } else { egui::vec2(0.7, -0.7) }
-                }
-                None => egui::vec2(0.7, -0.7),
-            };
-            let step = if dir.is_some() { egui::vec2(side.y, -side.x) } else { egui::vec2(1.0, 0.0) };
-            let free = |sp: Pos2| !placed.iter().any(|(_, q, _)| q.distance(sp) < glyph + 1.0);
-            let start = |s: egui::Vec2| base + s * (glyph * 0.9);
-            let side = if on_dim(start(side)) && !on_dim(start(-side)) { -side } else { side };
-            // Step along until clear of other glyphs, preferring a spot clear of dimension
-            // values too.
-            let settle = |avoid_dims: bool| {
-                let mut sp = start(side);
-                for _ in 0..12 {
-                    if free(sp) && !(avoid_dims && on_dim(sp)) {
-                        return Some(sp);
-                    }
-                    sp += step * (glyph + 2.0);
-                }
-                None
-            };
-            let sp = settle(true).or_else(|| settle(false)).unwrap_or_else(|| start(side) + step * (12.0 * (glyph + 2.0)));
-            placed.push((c.id.clone(), sp, base));
+        anchors.extend(glyph_anchors(&ss.sketch, &c.kind).into_iter().map(|(at, dir)| (c.id.clone(), None, at, dir)));
+    }
+    // Geometry fixed by its own flag rather than a Fix constraint shows the Fix glyph too.
+    for (id, fixed, at, dir) in fixed_anchors(&ss.sketch) {
+        if app.ui.constraint_glyphs_selected_only && !fixed_matches_selection(&ss.sketch, fixed, &app.session.selection) {
+            continue;
         }
+        anchors.push((id, Some(fixed), at, dir));
+    }
+    let mut placed: Vec<(String, Pos2, Pos2, Option<Fixed>)> = Vec::new();
+    for (id, fixed, at, dir) in anchors {
+        let Some(base) = proj.to_screen(ss.plane.to_world(at)) else { continue };
+        // The entity's direction on screen, and its side.
+        let side = match dir.and_then(|d| proj.to_screen(ss.plane.to_world(at + d))) {
+            Some(q) => {
+                let t = (q - base).normalized();
+                if t.length() > 0.5 { egui::vec2(-t.y, t.x) } else { egui::vec2(0.7, -0.7) }
+            }
+            None => egui::vec2(0.7, -0.7),
+        };
+        let step = if dir.is_some() { egui::vec2(side.y, -side.x) } else { egui::vec2(1.0, 0.0) };
+        let free = |sp: Pos2| !placed.iter().any(|(_, q, _, _)| q.distance(sp) < glyph + 1.0);
+        let start = |s: egui::Vec2| base + s * (glyph * 0.9);
+        let side = if on_dim(start(side)) && !on_dim(start(-side)) { -side } else { side };
+        // Step along until clear of other glyphs, preferring a spot clear of dimension
+        // values too.
+        let settle = |avoid_dims: bool| {
+            let mut sp = start(side);
+            for _ in 0..12 {
+                if free(sp) && !(avoid_dims && on_dim(sp)) {
+                    return Some(sp);
+                }
+                sp += step * (glyph + 2.0);
+            }
+            None
+        };
+        let sp = settle(true).or_else(|| settle(false)).unwrap_or_else(|| start(side) + step * (12.0 * (glyph + 2.0)));
+        placed.push((id, sp, base, fixed));
     }
     // The hovered glyph instance (a Parallel draws one per entity, all with the same id).
-    let hovered_at =
-        hover.and_then(|h| nearest_glyph(placed.iter().map(|(id, q, _)| (id.as_str(), *q)), h, glyph * 0.6)).map(|(id, q)| (id.to_owned(), q));
-    let hovered = hovered_at.as_ref().map(|(id, _)| id.clone());
+    let hovered_at = hover
+        .and_then(|h| nearest_glyph(placed.iter().map(|(id, q, _, fixed)| ((id.as_str(), *fixed), *q)), h, glyph * 0.6))
+        .map(|((id, fixed), q)| (id.to_owned(), fixed, q));
+    let hovered = hovered_at.as_ref().filter(|(_, fixed, _)| fixed.is_none()).map(|(id, _, _)| id.clone());
+    let hovered_fixed = hovered_at.as_ref().and_then(|(_, fixed, _)| *fixed);
+    let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
+    // A hovered Fix glyph of fixed geometry lights that geometry up.
+    match hovered_fixed {
+        Some(Fixed::Curve(ci)) => {
+            crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)), &mut display_budget);
+        }
+        Some(Fixed::Point(pi)) => {
+            if let Some(q) = ss.sketch.point(pi).and_then(|q| proj.to_screen(ss.plane.to_world(q))) {
+                painter.circle_filled(q, 4.5, tk.accent);
+            }
+        }
+        None => {}
+    }
     // The hovered (or selected) constraint's entities lit up.
-    if let Some(id) = hovered.as_ref().or(picked.as_ref()) {
+    if let Some(id) = hovered.as_ref().or(if hovered_fixed.is_some() { None } else { picked.as_ref() }) {
         let group = glyph_group(&ss.sketch, id);
         let (cs, ps) = ss.sketch.constraints.iter().filter(|c| group.contains(&c.id)).map(|c| constraint_entities(&c.kind)).fold(
             (Vec::new(), Vec::new()),
@@ -2898,7 +3001,6 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
                 (cs, ps)
             },
         );
-        let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
         for ci in cs {
             crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)), &mut display_budget);
         }
@@ -2908,8 +3010,23 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             }
         }
     }
+    let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let mut drawn: Vec<(String, Pos2)> = Vec::new();
-    for (id, sp, base) in &placed {
+    let mut drawn_fixed: Vec<(String, Pos2)> = Vec::new();
+    for (id, sp, base, fixed) in &placed {
+        if let Some(fixed) = fixed {
+            let lit = hovered_fixed == Some(*fixed);
+            let col = if lit { tk.accent } else { tk.glyph_text };
+            if sp.distance(*base) > glyph * 1.6 {
+                painter.line_segment([*base, *sp], Stroke::new(0.8, tk.text_dim.gamma_multiply(0.6)));
+            }
+            let r = egui::Rect::from_center_size(*sp, egui::vec2(glyph, glyph));
+            painter.rect_filled(r, tk.radius_sm.saturating_sub(1), if lit { tk.accent_soft } else { tk.glyph_bg });
+            painter.rect_stroke(r, tk.radius_sm.saturating_sub(1), Stroke::new(1.0, if lit { col } else { tk.glyph_edge }), egui::StrokeKind::Inside);
+            crate::icons::paint_icon(painter, r.shrink(2.0 * scale), "c_fix", f32::from(col.a()) / 255.0);
+            drawn_fixed.push((id.clone(), *sp));
+            continue;
+        }
         let Some(c) = ss.sketch.constraints.iter().find(|c| &c.id == id) else { continue };
         let group = glyph_group(&ss.sketch, id);
         let failing = group.iter().any(|g| ss.report.failing.contains(g));
@@ -2924,6 +3041,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             tk.accent
         } else if redundant {
             tk.glyph_text.gamma_multiply(0.45)
+        } else if crate::sketch_group_canvas::held(&held, &group) {
+            tk.glyph_text.gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
         } else {
             tk.glyph_text
         };
@@ -2951,6 +3070,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         }
         drawn.push((id.clone(), *sp));
     }
+    let taken: Vec<Pos2> = drawn.iter().chain(&drawn_fixed).map(|(_, p)| *p).collect();
+    let group_label = crate::sketch_group_canvas::paint(app, ss, painter, proj, glyph, hover, &taken);
     // Simulated coincident break-off glyph (selected curve + hovered shared endpoint).
     let mut detach_tooltip: Option<(egui::Rect, String)> = None;
     let next_detach = resolve_detach_target(app, sid, &ss.sketch, hover, scale).and_then(|(curve_id, pi, point_id)| {
@@ -2973,7 +3094,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
                 egui::vec2(0.0, -1.0),
                 egui::vec2(0.0, 1.0),
             ];
-            let free = |sp: Pos2| !placed.iter().any(|(_, q, _)| q.distance(sp) < glyph + 2.0) && !on_dim(sp);
+            let free = |sp: Pos2| !placed.iter().any(|(_, q, _, _)| q.distance(sp) < glyph + 2.0) && !on_dim(sp);
             let center = dirs.iter().map(|d| base + *d * (glyph * 1.15)).find(|&sp| free(sp)).unwrap_or(base + dirs[0] * (glyph * 1.15));
             egui::Rect::from_center_size(center, egui::vec2(glyph, glyph))
         });
@@ -2991,22 +3112,24 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     });
     DETACH_PREVIEW.with(|c| *c.borrow_mut() = next_detach);
 
-    if let (Some((anchor_rect, label)), Some(h)) = (detach_tooltip, hover) {
-        let g =
-            painter.layout(label, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small), tk.text, glyph_label_wrap_width(proj.rect));
-        let chip = glyph_label_rect(h, anchor_rect, g.size() + egui::vec2(6.0, 6.0), proj.rect);
-        crate::scenario::publish_rect("sketch:glyph_label", chip);
-        painter.rect_filled(chip, tk.radius_sm.saturating_sub(1), tk.panel);
-        painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + egui::vec2(3.0, 3.0), g, tk.text);
-    } else if let (Some((id, at_glyph)), Some(h)) = (hovered_at, hover)
-        && let Some(c) = ss.sketch.constraints.iter().find(|c| c.id == id)
-    {
-        let ids = glyph_group(&ss.sketch, &id).join(", ");
-        let label = if ss.report.redundant.contains(&id) {
-            format!("{} ({ids}), redundant: already implied by other constraints", c.kind.name())
-        } else {
-            format!("{} ({ids})", c.kind.name())
+    let constraint_label = hovered_at.and_then(|(id, fixed, at_glyph)| {
+        let label = match fixed {
+            // Fixed by its own flag: the glyph names the geometry it holds.
+            Some(_) => format!("Fix ({id})"),
+            None => {
+                let c = ss.sketch.constraints.iter().find(|c| c.id == id)?;
+                let ids = glyph_group(&ss.sketch, &id).join(", ");
+                if ss.report.redundant.contains(&id) {
+                    format!("{} ({ids}), redundant: already implied by other constraints", c.kind.name())
+                } else {
+                    format!("{} ({ids})", c.kind.name())
+                }
+            }
         };
+        Some((label, at_glyph))
+    });
+    let detach_label = detach_tooltip.map(|(rect, label)| (label, rect.center()));
+    if let (Some((label, at_glyph)), Some(h)) = (detach_label.or(constraint_label).or(group_label), hover) {
         // Wrapped to the view's width so a narrow view never clips it (#10794).
         let g =
             painter.layout(label, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small), tk.text, glyph_label_wrap_width(proj.rect));
@@ -3019,6 +3142,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + egui::vec2(3.0, 3.0), g, tk.text);
     }
     GLYPHS.with(|g| *g.borrow_mut() = drawn);
+    FIXED_GLYPHS.with(|g| *g.borrow_mut() = drawn_fixed);
 }
 
 /// The curves and points a constraint ties together.
@@ -3045,6 +3169,74 @@ fn constraint_entities(k: &solidcraft_engine::sketch::ConstraintKind) -> (Vec<us
         | Smooth { a, b } => (vec![a, b], vec![]),
         _ => (vec![], vec![]),
     }
+}
+
+/// Geometry fixed by its own flag rather than by a Fix constraint (a curve's index, or a
+/// point's), whose Fix glyph stands for no constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fixed {
+    Curve(usize),
+    Point(usize),
+}
+
+/// Where the Fix glyphs of geometry fixed by its own flag go: every fixed curve (a line, arc,
+/// circle, spline…) at its middle, and every fixed point (one placed by parameters, say) that no
+/// locked curve already shows as fixed. The origin and projected geometry are always fixed
+/// and draw none; neither do an equation curve's fit points, which its formulas place.
+fn fixed_anchors(sk: &solidcraft_engine::sketch::Sketch) -> Vec<(String, Fixed, Vec2, Option<Vec2>)> {
+    let mut out = Vec::new();
+    for (ci, cu) in sk.curves.iter().enumerate() {
+        if cu.fixed
+            && cu.link.is_none()
+            // At the middle of the curve, where a one-curve constraint's glyph goes.
+            && let Some(&(at, dir)) = glyph_anchors(sk, &solidcraft_engine::sketch::ConstraintKind::Horizontal { l: ci }).first()
+        {
+            out.push((cu.id.clone(), Fixed::Curve(ci), at, dir));
+        }
+    }
+    // The points of locked and equation curves, found in one pass over the curves.
+    let mut shown_by_curve = vec![false; sk.points.len()];
+    for (ci, cu) in sk.curves.iter().enumerate() {
+        if sk.curve_locked(ci) || sk.equations.iter().any(|e| e.curve == cu.id) {
+            for pi in cu.kind.point_ids() {
+                if let Some(shown) = shown_by_curve.get_mut(pi) {
+                    *shown = true;
+                }
+            }
+        }
+    }
+    for (pi, pt) in sk.points.iter().enumerate() {
+        if pi != 0 && pt.fixed && pt.link.is_none() && !shown_by_curve.get(pi).copied().unwrap_or(false) {
+            out.push((pt.id.clone(), Fixed::Point(pi), pt.pos, None));
+        }
+    }
+    out
+}
+
+/// Whether fixed geometry is selected (a fixed curve, or one of its points), so its Fix glyph
+/// shows with "selected constraints only".
+fn fixed_matches_selection(sk: &solidcraft_engine::sketch::Sketch, fixed: Fixed, selected: &[solidcraft_engine::Sel]) -> bool {
+    let point_id = |pi: usize| sk.points.get(pi).map(|p| p.id.as_str());
+    selected.iter().any(|item| match (item, fixed) {
+        (solidcraft_engine::Sel::SketchCurve { id, .. }, Fixed::Curve(ci)) => sk.curves.get(ci).is_some_and(|c| &c.id == id),
+        (solidcraft_engine::Sel::SketchPoint { id }, Fixed::Curve(ci)) => {
+            sk.curves.get(ci).is_some_and(|c| c.kind.point_ids().into_iter().any(|p| point_id(p) == Some(id.as_str())))
+        }
+        (solidcraft_engine::Sel::SketchPoint { id }, Fixed::Point(pi)) => point_id(pi) == Some(id.as_str()),
+        _ => false,
+    })
+}
+
+/// Forget the glyphs drawn, when none draw this frame.
+fn clear_glyphs() {
+    GLYPHS.with(|g| g.borrow_mut().clear());
+    FIXED_GLYPHS.with(|g| g.borrow_mut().clear());
+}
+
+/// Fix glyphs of geometry fixed by its own flag drawn last frame: (curve or point id, screen
+/// centre).
+pub fn fixed_glyph_positions() -> Vec<(String, Pos2)> {
+    FIXED_GLYPHS.with(|g| g.borrow().clone())
 }
 
 /// Where a constraint's glyphs go: one per entity (the middle of a curve, with its direction
@@ -3096,8 +3288,13 @@ pub(crate) fn current_snap_labels() -> Vec<&'static str> {
 /// or the tool-cursor badge.
 fn clear_snap_badge_rect(app: &SolveApp, painter: &egui::Painter, view_rect: egui::Rect, sp: egui::Pos2, size: egui::Vec2, glyph: f32) -> egui::Rect {
     let default_rect = crate::tool_cursor::clear_of_badge(app, painter, view_rect, egui::Rect::from_min_size(sp + egui::vec2(12.0, -24.0), size));
-    let glyph_rects: Vec<egui::Rect> =
-        GLYPHS.with(|g| g.borrow().iter().map(|(_, c)| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0)).collect());
+    let glyph_rects: Vec<egui::Rect> = GLYPHS.with(|g| {
+        g.borrow()
+            .iter()
+            .chain(FIXED_GLYPHS.with(|f| f.borrow().clone()).iter())
+            .map(|(_, c)| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0))
+            .collect()
+    });
     let clear_of_glyphs = |cand: egui::Rect| !glyph_rects.iter().any(|g| g.intersects(cand));
     if clear_of_glyphs(default_rect) {
         return default_rect;
@@ -3718,14 +3915,54 @@ mod glyph_zoom_tests {
         let default_center = sp + egui::vec2(12.0, -24.0) + egui::vec2(glyph * 0.5, glyph * 0.5);
         super::GLYPHS.with(|g| g.borrow_mut().push((placed[0].0.clone(), default_center)));
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             super::paint_snap_badges(&h.app, &painter, view_rect, sp, &["V", "Mid"], true);
-        });
+        })
+        .drop_without_applying_deltas();
         let preview_rect = crate::scenario::rect_of("viewport:snap_hint").expect("snap_hint rect");
         let obstacle = egui::Rect::from_center_size(default_center, egui::vec2(glyph, glyph));
         assert!(!preview_rect.intersects(obstacle), "preview {preview_rect:?} overlaps obstacle glyph {obstacle:?} (orig {glyph_center:?})");
         h.app.tool = None;
+    }
+
+    #[test]
+    fn fixed_geometry_shows_a_fix_glyph_until_it_is_released() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "Y", "expression": "30 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[20, 0], [40, 10]], "infer": false, "ids": ["l"]})).unwrap();
+        h.app.run("sketch.point", json!({"point": [30, "Y"], "id": "p", "connect": false})).unwrap();
+        // An equation curve's fit points are fixed, placed by its formula: they show no glyph.
+        h.app.run("sketch.equation_curve", json!({"x": "t", "y": "t * t - 30", "start": -2, "end": 2})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h.frames(2);
+        let shown = || super::fixed_glyph_positions().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        // Only the point placed by an expression is fixed so far.
+        assert_eq!(shown(), vec!["p".to_string()]);
+
+        // A fixed circle and a fixed line each show the Fix glyph, as their own geometry, not
+        // as a constraint a click would pick.
+        h.app.run("sketch.constraint.fix", json!({"entities": ["c", "l"], "fixed": true})).unwrap();
+        h.settle();
+        h.frames(2);
+        let mut got = shown();
+        got.sort();
+        assert_eq!(got, vec!["c".to_string(), "l".to_string(), "p".to_string()]);
+        assert!(super::glyph_positions().iter().all(|(id, _)| !["c", "l", "p"].contains(&id.as_str())));
+        let glyphs = super::fixed_glyph_positions();
+        for (i, (a, p)) in glyphs.iter().enumerate() {
+            assert!(glyphs.iter().skip(i + 1).all(|(_, q)| q.distance(*p) >= 14.0), "{a}'s Fix glyph overlaps another");
+        }
+
+        h.app.run("sketch.constraint.fix", json!({"entities": ["c", "l", "p"], "fixed": false})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(shown().is_empty(), "released geometry keeps a Fix glyph: {:?}", shown());
     }
 
     #[test]

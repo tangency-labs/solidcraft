@@ -27,22 +27,27 @@ use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
+use solidcore::offset::offset_executive::by_shell::offset_by_shell;
+use solidcore::offset::offset_executive::closed_thicken::{
+    orient_closed_sheet_outward, thicken_closed_symmetric,
+};
 use solidcore::offset::offset_executive::p1::certified_offset_surface;
 use solidcore::offset::offset_executive::p2::{
-    local_operation_simple, offset_brep_simple, OffsetOptions, ShellOptions,
+    local_operation_simple, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
+use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep;
-use solidcore::offset::wall_room::{shell_wall_room, WallRoom};
+use solidcore::offset::wall_room::{shell_wall_room, shell_wall_room_of_proved, WallRoom};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_closed, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
-use crate::session::{read_body, with_body};
+use crate::session::{read_body, with_body, with_body_proof};
 use crate::{Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
@@ -234,7 +239,10 @@ fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> O
 fn by_kind(kind: ErrorKind) -> Option<Error> {
     match kind {
         ErrorKind::OffsetWallsTouch => Some(Error::WallsTouch),
-        ErrorKind::OffsetFolds => Some(Error::WallFolds { largest: None }),
+        ErrorKind::OffsetFolds => Some(Error::WallFolds {
+            largest: None,
+            at: None,
+        }),
         ErrorKind::OffsetEdgeVanishes => Some(Error::OffsetRefused {
             face: None,
             why: OffsetRefusal::EdgeVanishes,
@@ -263,13 +271,14 @@ fn offset_refused(
         _ => None,
     };
     let why = match o {
-        OffsetFailure::Folds { largest, .. } => {
+        OffsetFailure::Folds { largest, at, .. } => {
             return Error::WallFolds {
                 largest: Some(largest),
+                at,
             };
         }
         // a rounded offset's tube that folds (#13685): the wall is the tube's radius
-        OffsetFailure::TubeFolds { largest, .. } => return Error::WallFolds { largest },
+        OffsetFailure::TubeFolds { largest, .. } => return Error::WallFolds { largest, at: None },
         OffsetFailure::WallsTouch { .. } => return Error::WallsTouch,
         OffsetFailure::EdgeVanishes { .. } => OffsetRefusal::EdgeVanishes,
         // (the kernel's fold kind also covers an offset not certified regular, which is no
@@ -316,6 +325,20 @@ fn offset_refused(
             clear,
         },
         OffsetFailure::ShellTangentCurveUncertified => OffsetRefusal::TangentGapUncertified,
+        OffsetFailure::ShellFeatureOverhangsRound { at } => {
+            OffsetRefusal::FeatureOverhangsOpening { at }
+        }
+        OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
+            face: face_index(index(EntityRef::Face(face))),
+            at,
+        },
+        OffsetFailure::PeriodicSeamIncidence {
+            face, ends, rims, ..
+        } => OffsetRefusal::SeamIncidence {
+            face: face_index(index(EntityRef::Face(face))),
+            ends,
+            rims,
+        },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),
@@ -460,23 +483,45 @@ fn shell_brep_full(
 /// a cavity shown (or nothing offset) goes on; none shown is [`Error::NoRoom`]; a face the
 /// test cannot measure is [`Error::Unsupported`].
 fn room(k: &mut Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> solidcore::Result<Result<()>> {
-    Ok(match shell_wall_room(k, b, open, wall)? {
+    Ok(room_answer(shell_wall_room(k, b, open, wall)?))
+}
+
+/// [`room`] for a body the caller has just proved a valid solid facing out (an [`Expect`]
+/// made under [`Contract::Proved`] that is a solid's, `b` unchanged since): the room test does
+/// not prove it again ([`shell_wall_room_of_proved`]).
+fn room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> solidcore::Result<Result<()>> {
+    Ok(room_answer(shell_wall_room_of_proved(k, b, open, wall)?))
+}
+
+/// The room test's answer as an operation's.
+fn room_answer(room: WallRoom) -> Result<()> {
+    match room {
         WallRoom::Room { .. } | WallRoom::NoWalls => Ok(()),
         WallRoom::NotShown => Err(Error::NoRoom),
         WallRoom::Unmeasurable { .. } => Err(Error::Unsupported(
             "a face whose surface the room test cannot measure",
         )),
-    })
+    }
 }
 
-/// Puts `made` in `b`'s place once it meets `expect`.
-fn replace(
+/// Puts `made` in `b`'s place once it meets `expect`, with the proof the result contract made
+/// on it put in `kept`, for the body to keep ([`with_body_proof`]).
+fn replace_keeping(
     k: &mut Kernel,
     b: &mut Brep,
     made: Brep,
     expect: Expect,
+    kept: &mut Proof,
 ) -> solidcore::Result<Result<()>> {
-    Ok(finish(k, made, expect)?.map(|r| *b = r))
+    Ok(finish_proved(k, made, expect)?.map(|(r, outward)| {
+        *b = r;
+        *kept = Proof::proved(outward);
+    }))
 }
 
 /// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
@@ -523,15 +568,13 @@ pub fn shell_with(
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    with_body("SmApiShellBrepFull", body, |k, b| {
+    with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         let open = match faces_of(b, order, open) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = match contract {
-            Contract::Proved => Expect::of(k, b)?,
-            Contract::Closed => Expect::under(k, b, Proof::default(), Contract::Closed)?,
-        };
+        // (the input's proof taken where the body holds one that stands)
+        let expect = Expect::under(k, b, proof, contract)?;
         // a closed manifold body that is no solid (facing in, or invalid) has no inside the
         // room test can read off its faces
         if is_manifold_solid(b)? && !expect.solid() {
@@ -543,13 +586,18 @@ pub fn shell_with(
         )]
         let inward = -thickness;
         if thickness < 0.0 && expect.solid() {
-            if let Err(e) = room(k, b, &open, inward)? {
+            // a solid's expect under the proved contract proved the input just now
+            let room = match contract {
+                Contract::Proved => room_of_proved(k, b, &open, inward)?,
+                Contract::Closed => room(k, b, &open, inward)?,
+            };
+            if let Err(e) = room {
                 return Ok(Err(e));
             }
         }
         match shell_brep_full(k, b, thickness, &open) {
             Ok(made) => match contract {
-                Contract::Proved => replace(k, b, made, expect),
+                Contract::Proved => replace_keeping(k, b, made, expect, kept),
                 Contract::Closed => replace_closed(k, b, made, expect),
             },
             Err(e) => Ok(Err(status(e, &in_order(order)))),
@@ -574,12 +622,12 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
-    with_body("OffsetFaces", body, |k, b| {
+    with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::of(k, b)?;
+        let expect = Expect::of_held(k, b, proof)?;
         // a solid facing out: a manifold body facing in has no inside to move faces into
         if !expect.solid() {
             return Ok(Err(Error::Argument));
@@ -608,7 +656,7 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
             ));
         }
         let moved = std::mem::take(b);
-        replace(k, b, moved, expect)
+        replace_keeping(k, b, moved, expect, kept)
     })?
 }
 
@@ -637,11 +685,11 @@ pub fn transform_face(
         angle,
     )
     .map_err(|_| Error::Argument)?;
-    with_body("TransformFace", body, |k, b| {
+    with_body_proof("TransformFace", body, |k, b, proof, kept| {
         if !b.face_list().contains(&picked) {
             return Ok(Err(Error::Argument));
         }
-        let expect = Expect::of(k, b)?;
+        let expect = Expect::of_held(k, b, proof)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
@@ -654,7 +702,7 @@ pub fn transform_face(
             return Ok(Err(status(e, &in_order(order))));
         }
         let moved = std::mem::take(b);
-        Ok(replace(k, b, moved, expect)?.map(|()| true))
+        Ok(replace_keeping(k, b, moved, expect, kept)?.map(|()| true))
     })?
 }
 
@@ -723,6 +771,66 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
     })?
 }
 
+/// The closed single-shell sheet `body` thickened into a hollow two-shell solid by `thickness`
+/// along its faces' normals (negative: against them), or (`symmetric`) half each way: the outer
+/// shell faces outward and the inner shell faces into the cavity.
+///
+/// # Errors
+/// [`Error::Argument`] for a thickness not finite, zero or past 1e6, or a body that is not a
+/// closed manifold single-shell sheet (an open sheet, a multi-lump body, or one that already has
+/// an inner void); [`Error::NoRoom`] when an inward offset leaves no cavity inside the sheet; the
+/// kernel's refusals (folds, collapses, unsound offsets); those of [`finish_closed`].
+pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    with_body("ThickenClosed", body, |k, b| {
+        let (mut work, flipped) = match orient_closed_sheet_outward(k, b) {
+            Ok(Some(oriented)) => oriented,
+            Ok(None) => return Ok(Err(Error::Argument)),
+            Err(e) => return Ok(Err(status(e, &in_list(b)))),
+        };
+        let expect = Expect::SOLID;
+        let made = if symmetric {
+            #[allow(
+                clippy::float_arithmetic,
+                reason = "half the asked thickness for each side of a symmetric closed thicken"
+            )]
+            let half = 0.5 * thickness.abs();
+            if let Err(e) = room(k, &mut work, &[], half)? {
+                return Ok(Err(e));
+            }
+            thicken_closed_symmetric(k, &work, half)
+        } else {
+            #[allow(
+                clippy::float_arithmetic,
+                reason = "sign flip when an inward-facing closed sheet is oriented outward"
+            )]
+            let effective = if flipped { -thickness } else { thickness };
+            if effective < 0.0 {
+                #[allow(
+                    clippy::float_arithmetic,
+                    reason = "inward wall thickness for the room test: a sign, not geometry"
+                )]
+                let inward = -effective;
+                if let Err(e) = room(k, &mut work, &[], inward)? {
+                    return Ok(Err(e));
+                }
+            }
+            let options = ShellOptions {
+                offset: offset_options(effective),
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
+            shell_brep_simple(k, &work, options, &[])
+        };
+        match made {
+            Ok(hollow) => replace_closed(k, b, hollow, expect),
+            Err(e) => Ok(Err(status(e, &in_list(b)))),
+        }
+    })?
+}
+
 /// Every face of the sheet `body` moved onto its surface's offset by `distance` along its
 /// normal; faces that close into a solid (a sphere's one face, a block's six) give the offset
 /// solid.
@@ -734,10 +842,10 @@ pub fn offset_sheet(body: &Body, distance: f64) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
     }
-    with_body("SmApiOffsetBrepFull", body, |k, b| {
-        let expect = Expect::of(k, b)?;
+    with_body_proof("SmApiOffsetBrepFull", body, |k, b, proof, kept| {
+        let expect = Expect::of_held(k, b, proof)?;
         match offset_brep_simple(k, b, offset_options(distance)) {
-            Ok(made) => replace(k, b, made, expect),
+            Ok(made) => replace_keeping(k, b, made, expect, kept),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
@@ -765,7 +873,16 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             extend_convex_edges: !round,
             ..offset_options(distance)
         };
-        match offset_brep_simple(k, b, options) {
+        let made = match torus_grown_past_its_hole(k, b, distance) {
+            Ok(Some(made)) => Ok(made),
+            Ok(None) => match offset_by_shell(k, b, options) {
+                Ok(Some(made)) => Ok(made),
+                Ok(None) => offset_brep_simple(k, b, options),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match made {
             Ok(made) => replace_closed(k, b, made, Expect::SOLID),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
@@ -946,12 +1063,12 @@ pub fn draft_with(
     {
         return Err(Error::Argument);
     }
-    with_body("Draft", body, |k, b| {
+    with_body_proof("Draft", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = Expect::under(k, b, proof, contract)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
@@ -992,6 +1109,15 @@ pub fn draft_with(
                     at: [t.at.x, t.at.y, t.at.z],
                     depth: t.depth,
                 },
+                // a bare status once blends were found to follow the faces: the kernel failed
+                // moving the faces with those blends off (#25310), which names the reason
+                (Error::Status(_), None) if exec.followed_blends() > 0 => {
+                    Error::BlendsNotFollowed {
+                        exact: false,
+                        why: "the drafted faces could not be moved with their blends taken off"
+                            .to_owned(),
+                    }
+                }
                 (refused, None) => refused,
             }));
         }
@@ -999,7 +1125,12 @@ pub fn draft_with(
             return Ok(Err(Error::NoEffect));
         }
         let drafted = std::mem::take(b);
-        Ok(finish_under(k, drafted, expect, contract)?.map(|(r, _)| *b = r))
+        Ok(
+            finish_under(k, drafted, expect, contract)?.map(|(r, outward)| {
+                *b = r;
+                *kept = Proof::proved(outward);
+            }),
+        )
     })?
 }
 

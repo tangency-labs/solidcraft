@@ -174,7 +174,7 @@ pub fn fillet_weld_between(
     let frame = Plane { origin: Vec3::from(c[0]), x: Vec3::from(x), y: Vec3::from(y) };
 
     // each leg on a whole face all along the joint: the base's from C, the rising face's from where
-    // it starts above the gap
+    // it starts above the gap (legs no longer than the gap never reach the rising face)
     let in_frame = |v: [f64; 3]| Vec2::new(affine::distance_along(o, x, v), affine::distance_along(o, y, v));
     let start = largest.max(0.0) / rise;
     let web_from = Vec2::new(on_web.x * start / size, on_web.y * start / size);
@@ -182,7 +182,7 @@ pub fn fillet_weld_between(
     for (part, body, from, toe, leg, inward) in
         [(0, base, Vec2::new(0.0, 0.0), on_base, size, into(n)), (1, web, web_from, on_web, size - start, into(m))]
     {
-        if !whole_under(body, &frame, length, [from, toe], leg, inward, zone)? {
+        if leg <= 0.0 || !whole_under(body, &frame, length, [from, toe], leg, inward, zone)? {
             return Err(FilletRefusal::LegPastFace { part, legs: size });
         }
     }

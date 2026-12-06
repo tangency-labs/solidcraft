@@ -182,6 +182,50 @@ fn inserted_design_carries_its_part_properties_into_the_bom() {
 }
 
 #[test]
+fn insert_design_copies_root_properties() {
+    let dir = scratch("insert-design-properties");
+    let source = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "component.create", json!({"name": "Plate"}));
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-77", "supplier": "ACME"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": source, "name": "Plate"}));
+    let component = inserted["component"].as_u64().unwrap();
+    let props = run(&mut s, "component.metadata", json!({"component": component}));
+    assert_eq!(props["properties"], json!({"drawing_number": "R-77", "supplier": "ACME"}), "{props}");
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(bom["rows"][0]["properties"]["drawing_number"], "R-77", "{bom}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_links_copies_root_properties() {
+    let dir = scratch("update-links-properties");
+    let source = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "component.create", json!({"name": "Plate"}));
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-77"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": source, "name": "Plate"}));
+    let component = inserted["component"].as_u64().unwrap();
+    assert_eq!(run(&mut s, "component.metadata", json!({"component": component}))["properties"]["drawing_number"], "R-77");
+
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-78", "supplier": "ACME"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["Plate"]), "{updated}");
+    let props = run(&mut s, "component.metadata", json!({"component": component}));
+    assert_eq!(props["properties"], json!({"drawing_number": "R-77", "supplier": "ACME"}), "{props}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn csv_quotes_every_field_and_json_writes_the_rows() {
     let dir = scratch("export");
     let mut s = assembly();
@@ -2350,4 +2394,34 @@ fn csv_writes_each_mass_as_the_json_file_writes_it() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #26038: a part number built from an expression follows the parameters it reads, in the change's
+/// own undo step; a bad one is refused, and a part number typed as text ends it.
+#[test]
+fn a_part_number_follows_the_count_it_is_built_from() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "code", "expression": "STRIP", "unit": "text"}));
+    run(&mut s, "component.create", json!({"name": "Strip"}));
+    let set = run(&mut s, "component.metadata.set", json!({"component": "Strip", "part_number_expression": "code + '-' + number(k, 0)"}));
+    assert_eq!(set["metadata"]["part_number"], "STRIP-4", "{set}");
+    run(&mut s, "document.metadata.set", json!({"key": "part_number_expression", "value": "'KIT-' + number(k * 2, 0)"}));
+    let part_number = |s: &mut Session| run(s, "component.metadata", json!({"component": "Strip"}))["part_number"].clone();
+    let design_number = |s: &mut Session| run(s, "document.metadata", json!({}))["properties"]["part_number"].clone();
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-4"), json!("KIT-8")));
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "12"}));
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-12"), json!("KIT-24")));
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    assert!(bom.to_string().contains("STRIP-12"), "{bom}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-4"), json!("KIT-8")), "one undo step");
+
+    let refused = s.execute("component.metadata.set", &json!({"component": "Strip", "part_number_expression": "'A' + nope"}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("nope")));
+    let typed = run(&mut s, "component.metadata.set", json!({"component": "Strip", "part_number": "MANUAL-1"}));
+    assert!(typed["metadata"].get("part_number_expression").is_none(), "{typed}");
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "5"}));
+    assert_eq!(part_number(&mut s), json!("MANUAL-1"));
 }

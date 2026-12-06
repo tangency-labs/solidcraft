@@ -126,7 +126,8 @@ pub struct PointCenterParams {
 #[schemars(deny_unknown_fields)]
 pub struct PointEdgePlaneParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular edge
-    /// or a cylinder, cone or torus face gives its axis), not parallel to the plane.
+    /// or a cylinder, cone or torus face gives its axis), not parallel to the plane. Or a curve (a
+    /// sketch arc, circle or spline, or another curved model edge) that meets the plane at one point.
     pub edge: GeoRefParam,
     /// The plane or planar face.
     pub plane: GeoRefParam,
