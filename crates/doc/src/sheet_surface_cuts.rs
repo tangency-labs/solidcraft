@@ -397,7 +397,9 @@ fn lean(b: &Body, f: usize, frame: &Rigid3, t: f64, tol: f64) -> Lean {
     let along = |v: Vec3, over: f64| v.cross(z).len() * over <= tol;
     let across = |v: Vec3, over: f64| v.dot(z).abs() * over <= tol;
     match face_surface(b, f) {
-        Some(FaceSurface::Plane { normal, point }) if along(normal.vec(), size) => Lean::Parallel((point - frame.shift).dot(z)),
+        Some(FaceSurface::Plane { normal, point }) if along(normal.vec(), size) => {
+            Lean::Parallel(Plane { origin: frame.shift, x: frame.x, y: frame.y }.height(point))
+        }
         Some(FaceSurface::Plane { normal, .. }) if across(normal.vec(), size) => Lean::Square,
         Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec(), size) => Lean::Square,
         Some(FaceSurface::Cylinder { origin, axis, radius }) if across(axis.vec(), size) => Lean::Lying(origin, axis.vec(), radius),
@@ -413,18 +415,11 @@ fn lean(b: &Body, f: usize, frame: &Rigid3, t: f64, tol: f64) -> Lean {
 /// outlines can reach the bend. The other faces must run square through the panel, meeting one
 /// of its broad faces or another square wall at each edge.
 fn through_flat_panel(body: &Body, q: &Query, walls: &[usize], frame: &Rigid3, t: f64, tol: f64) -> bool {
-    let (mut near_cap, mut far_cap, mut through) = (false, false, false);
+    let mut through = false;
     for &wall in walls {
         let Some(face) = q.record().faces.get(wall) else { return false };
         match lean(body, wall, frame, t, tol) {
-            Lean::Parallel(depth) if depth.abs() <= tol => {
-                near_cap = true;
-                continue;
-            }
-            Lean::Parallel(depth) if (depth - t).abs() <= tol => {
-                far_cap = true;
-                continue;
-            }
+            Lean::Parallel(depth) if depth.abs() <= tol || (depth - t).abs() <= tol => continue,
             Lean::Square => {}
             _ => return false,
         }
@@ -446,7 +441,7 @@ fn through_flat_panel(body: &Body, q: &Query, walls: &[usize], frame: &Rigid3, t
         }
         through = true;
     }
-    near_cap && far_cap && through
+    through
 }
 
 /// What the cut takes through flat panel `name` (its frame `frame`, `t` thick) with each bore
