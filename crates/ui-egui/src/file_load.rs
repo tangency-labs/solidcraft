@@ -2148,6 +2148,7 @@ fn shows_stale(app: &SolveApp, request: &Request, command: &str) -> bool {
         && request.reply.is_none()
         && request.chat_turn.is_none()
         && !app.preferences.file_operations_wait
+        && !app.edit_in_place.pending_configuration_for(&request.path)
 }
 
 /// The tab showing the provisional design `r` opened, while it is still open.
@@ -2491,6 +2492,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 app.open_meshing_next = true;
                 crate::frame_watch::step(app, "before the open");
                 let tabs = app.docs.count();
+                let pending_edit = !request.insert() && app.edit_in_place.pending_matches(&request.path);
                 if request.insert() {
                     let before = app.session.doc.clone();
                     let accepted = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
@@ -2541,6 +2543,15 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             reoffer(app, id, dir.as_deref());
                         }
                         request.answer(Err(app.status.as_ref().map_or_else(String::new, |s| s.0.clone())));
+                        break 'open;
+                    }
+                    // Edit in place rejected the newly opened design (missing/replaced or broken
+                    // configuration row) and closed its tab back to the assembly: keep that error status.
+                    if pending_edit && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path)) {
+                        app.open_meshing_next = false;
+                        let err = app.status.as_ref().map_or_else(String::new, |s| s.0.clone());
+                        outcome = Outcome::Failed(err.clone());
+                        request.answer(Err(err));
                         break 'open;
                     }
                     if request.kind == Kind::Open {
