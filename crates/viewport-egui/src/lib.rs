@@ -272,13 +272,14 @@ mod tests {
                     ctx.set_pixels_per_point(scale);
                     let card = Rect::from_min_size(origin, vec2(240.0, 160.0));
                     let radius = egui::CornerRadius { nw: if header { 0 } else { 8 }, ne: if header { 0 } else { 8 }, sw: 8, se: 8 };
-                    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                         let ctx = ui.ctx();
                         let painter = ctx.layer_painter(egui::LayerId::background());
                         let start = painter.add(egui::Shape::Noop);
                         painter.rect_filled(card, 0, egui::Color32::RED);
                         super::clip_card(&painter, start, card, radius);
                     });
+                    output.textures_delta.clear();
                     let clips: Vec<_> =
                         output.shapes.iter().filter(|entry| matches!(entry.shape, egui::Shape::Rect(_))).map(|entry| entry.clip_rect).collect();
                     assert!(!clips.is_empty());

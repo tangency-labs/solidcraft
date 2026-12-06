@@ -91,6 +91,7 @@ fn schemas_and_the_key_check_agree() {
             "silkscreen",
             "split_folder",
             "split_to_files",
+            "structure",
             "tab",
             "thickness",
             "units",

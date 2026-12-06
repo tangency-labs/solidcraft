@@ -1177,6 +1177,50 @@ fn editing_a_free_move_shows_the_values_it_was_made_with() {
     );
 }
 
+/// A move that only translates reopens in Translate with its expressions as typed, and saved
+/// unchanged it still follows the parameter they name. It used to reopen in Free Move.
+#[test]
+fn editing_a_translation_reopens_in_translate_and_keeps_its_parameter() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "10 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let id = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": ["gap", "0 mm", "0 mm"]})).unwrap()["feature"].as_u64().unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let Kind::Move { mode, x, .. } = &d.kind else { panic!("not a move") };
+    assert_eq!((TYPES[*mode], x.as_str()), (TYPES[TRANSLATE], "gap"));
+    for (command, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "25 mm"})).unwrap();
+    let min_x = crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().bounds().min.x;
+    assert!((min_x - 25.0).abs() < 1e-6, "the move follows gap: {min_x}");
+}
+
+/// Free Move without a turn switched to Translate keeps X, Y and Z as typed: a parameter in them
+/// still drives the move. They were folded into numbers, so the move stopped following it.
+#[test]
+fn free_move_to_translate_keeps_the_typed_expressions() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "10 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut d = move_dialog(FREE);
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    if let Kind::Move { x, y, .. } = &mut d.kind {
+        *x = "gap".into();
+        *y = "gap / 2".into();
+    }
+    switch_type(&h.app, &mut d, TRANSLATE);
+    let Kind::Move { mode, x, y, .. } = &d.kind else { panic!("not a move") };
+    assert_eq!((TYPES[*mode], x.as_str(), y.as_str()), (TYPES[TRANSLATE], "gap", "gap / 2"));
+    assert!(chain(&d).is_none(), "nothing folded into numbers");
+    for (command, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "30 mm"})).unwrap();
+    let min = crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().bounds().min;
+    assert!((min.x - 30.0).abs() < 1e-6 && (min.y - 15.0).abs() < 1e-6, "the move follows gap: {min:?}");
+}
+
 /// A move about a world axis keeps its angle expression in that axis's field.
 #[test]
 fn editing_a_move_about_a_world_axis_keeps_the_angle_expression() {

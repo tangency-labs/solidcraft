@@ -116,19 +116,26 @@ fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() 
 /// #22792's split sphere: a ball r 1200 cut to `-240 <= z <= 720`, with a notch r 115 from
 /// `z = -240` up through the top, its axis 960 from the ball's (at (953.12, 114.73)), so the
 /// notch crosses the sphere's seam (`y = 0`) and has its own seam on its outer side.
-/// `notch` gives the notch's base and height.
+/// `notch` gives the notch's base and height. `kept_above` cuts the ball at `z = -240` the way
+/// the app's Split Body does, keeping its intersection with a box above that plane, rather
+/// than subtracting a box below it.
 #[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
-fn split_sphere(notch: (f64, f64)) -> Body {
+fn split_sphere(notch: (f64, f64), kept_above: bool) -> Body {
     let (base, height) = notch;
     let ball = make_sphere([0.0; 3], 1200.0).unwrap();
     let top = make_box([-1300.0, -1300.0, 720.0], [2600.0, 2600.0, 600.0]).unwrap();
-    let below = make_box([-1300.0, -1300.0, -1300.0], [2600.0, 2600.0, 1060.0]).unwrap();
     let cut = crate::boolean::boolean(ball, top, crate::BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let cut = crate::boolean::boolean(cut, below, crate::BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
+    let cut = if kept_above {
+        let above = make_box([-1300.0, -1300.0, -240.0], [2600.0, 2600.0, 1600.0]).unwrap();
+        crate::boolean::boolean(cut, above, crate::BooleanOp::Intersect)
+    } else {
+        let below = make_box([-1300.0, -1300.0, -1300.0], [2600.0, 2600.0, 1060.0]).unwrap();
+        crate::boolean::boolean(cut, below, crate::BooleanOp::Subtract)
+    }
+    .unwrap()
+    .unwrap();
     let notch = make_cylinder(
         [953.120_200_226_940_8, 114.725_254_060_978_67, base],
         115.0,
@@ -159,7 +166,7 @@ fn split_sphere(notch: (f64, f64)) -> Body {
 #[test]
 fn a_split_sphere_notched_across_its_seam_shells_closed() {
     all_fixes();
-    let b = split_sphere((-240.0, 960.0));
+    let b = split_sphere((-240.0, 960.0), false);
     assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9);
     let o = order(&b);
     shell(&b, &o, &[], -120.0).unwrap();
@@ -172,6 +179,232 @@ fn a_split_sphere_notched_across_its_seam_shells_closed() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
     assert_eq!(b.solid_count().unwrap(), 1);
     assert_eq!(b.counts().unwrap(), [8, 17, 12]);
+}
+
+/// #22792's split sphere cut the way the app's Split Body cuts it: the part above `z = -240`
+/// is kept as its intersection with a box. The rim where the ball meets that plane comes out
+/// as two arcs, from the seam's foot (1175.76, 0, -240) to a joint and back: here the joint is
+/// at (0, 1175.76, -240), a quarter turn from the seam (in the app's body, cut by other boxes,
+/// it is opposite the seam). A closed chain of two edges, where the subtraction above leaves
+/// one closed edge.
+/// The shell was refused ("the offset of face 0 loses its surface's seam, which meets the
+/// face's boundary at 1 end on 2 rims"). The body and the shell are those of
+/// [`a_split_sphere_notched_across_its_seam_shells_closed`], with the hand values there. The
+/// joint stays a vertex on both floor rims, the body's and the cavity's: one edge and one
+/// vertex more on each side, so the counts are [4, 11, 8] and [8, 19, 14].
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs() {
+    all_fixes();
+    let b = split_sphere((-240.0, 960.0), true);
+    assert_eq!(b.counts().unwrap(), [4, 11, 8]);
+    assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9);
+    let o = order(&b);
+    shell(&b, &o, &[], -120.0).unwrap();
+    assert!(
+        rel(volume(&b), 1_571_977_505.580_737_1) < 1e-9,
+        "{}",
+        volume(&b)
+    );
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert_eq!(b.counts().unwrap(), [8, 19, 14]);
+}
+
+/// The edges of [`split_sphere`]'s body cut as Split Body cuts it that run along its floor rim:
+/// open edges with both ends on the circle of radius 1175.76 at `z = -240`.
+fn floor_rim(brep: &solidcore::Brep) -> Vec<solidcore::EdgeId> {
+    use solidcore::topology::vertex;
+    // the rim's radius squared, 1200^2 - 240^2; within 1e-2 mm^2 is within about 4e-6 mm
+    let radius_squared = 1_382_400.0;
+    brep.edge_list()
+        .iter()
+        .copied()
+        .filter(|&e| {
+            let v = brep.edge(e).unwrap().vertices;
+            v[0] != v[1]
+                && v.iter().all(|&x| {
+                    let p = vertex::point(brep, x).unwrap();
+                    (p.z + 240.0).abs() < 1e-6
+                        && (p.x * p.x + p.y * p.y - radius_squared).abs() < 1e-2
+                })
+        })
+        .collect()
+}
+
+/// Splits the floor rim of [`split_sphere`]'s body cut as Split Body cuts it where the
+/// direction `toward` (in the `xy` plane, from the axis; the seam's foot is at `+x`) meets it,
+/// wherever along the chain that lies: the point of the rim edges, sampled 4000 times each,
+/// farthest along that direction.
+fn split_floor_rim_at(b: &Body, toward: [f64; 2]) {
+    use solidcore::geom::object::ObjectRef;
+    use solidcore::topology::brep::{p3, p9};
+    use solidcore::topology::{edge, vertex};
+    use solidcore::EntityRef;
+    let [c, s] = toward;
+    session::with_body("MakeVertexSplitEdge", b, |k, brep| {
+        let mut best = None;
+        for e in floor_rim(brep) {
+            let interval = brep.edge(e)?.interval;
+            let curve = edge::evaluation_curve(brep, e)?.unwrap();
+            for i in 0..=4000_u32 {
+                let t = interval.min() + (interval.max() - interval.min()) * f64::from(i) / 4000.0;
+                let p = curve.evaluate_point(k, t)?;
+                let along = p.x * c + p.y * s;
+                if best.is_none_or(|(most, _, _)| along > most) {
+                    best = Some((along, e, t));
+                }
+            }
+        }
+        let (_, e, t) = best.unwrap();
+        let editing = brep.editing_enabled();
+        brep.set_editing_enabled(true);
+        let out = p3::with_kernel_callbacks(k, brep, |k, b, env| {
+            let serial = b.notify_serial().expect("serial");
+            p9::make_vertex_split_edge(k, b, e, t, env, &|edge, kind| ObjectRef {
+                key: p3::topology_ref(serial, EntityRef::Edge(edge)).key,
+                type_code: kind,
+            })
+        })?;
+        brep.set_editing_enabled(editing);
+        assert!(out.split, "{toward:?}");
+        // the new vertex lies within about a tenth of a degree of the direction asked for
+        // (cos(0.1 degree)^2 is 0.999997)
+        let near = brep.vertex_list().iter().any(|&v| {
+            let p = vertex::point(brep, v).unwrap();
+            let along = p.x * c + p.y * s;
+            (p.z + 240.0).abs() < 1e-6
+                && along > 0.0
+                && along * along > 0.999_996 * 1_382_400.0 * (c * c + s * s)
+        });
+        assert!(near, "{toward:?}");
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Splits the first `arcs` of the two floor-rim arcs of [`split_sphere`]'s body cut as Split
+/// Body cuts it (the edges with both ends on the rim, radius 1175.76 at `z = -240`) at the
+/// middle of their parameter intervals, so the rim becomes a closed chain of `2 + arcs` edges.
+fn split_floor_rim(b: &Body, arcs: usize) {
+    use solidcore::geom::object::ObjectRef;
+    use solidcore::topology::brep::{p3, p9};
+    use solidcore::EntityRef;
+    session::with_body("MakeVertexSplitEdge", b, |k, brep| {
+        let rim = floor_rim(brep);
+        assert_eq!(rim.len(), 2);
+        let editing = brep.editing_enabled();
+        brep.set_editing_enabled(true);
+        let mut at = Vec::new();
+        for &e in rim.iter().take(arcs) {
+            let interval = brep.edge(e)?.interval;
+            let middle = 0.5 * (interval.min() + interval.max());
+            let out = p3::with_kernel_callbacks(k, brep, |k, b, env| {
+                let serial = b.notify_serial().expect("serial");
+                p9::make_vertex_split_edge(k, b, e, middle, env, &|edge, kind| ObjectRef {
+                    key: p3::topology_ref(serial, EntityRef::Edge(edge)).key,
+                    type_code: kind,
+                })
+            })?;
+            assert!(out.split);
+            at.push(middle);
+        }
+        brep.set_editing_enabled(editing);
+        Ok(at)
+    })
+    .unwrap();
+}
+
+/// The split sphere of
+/// [`a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs`] with one
+/// or both floor-rim arcs split at the middle of their parameter intervals (the quarter arc
+/// from the seam's foot to the joint, then the three-quarter arc back): a rim of three or four
+/// edges. The extra vertices change no geometry, so the volumes are the same hand values;
+/// each lies on the kept arc of the cavity's rim, far from the notch, so each split adds one
+/// edge and one vertex to the body and one more of each to the cavity.
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_three_or_four_arcs() {
+    all_fixes();
+    for arcs in 1..=2 {
+        let b = split_sphere((-240.0, 960.0), true);
+        split_floor_rim(&b, arcs);
+        assert_eq!(b.counts().unwrap(), [4, 11 + arcs, 8 + arcs], "{arcs}");
+        assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9, "{arcs}");
+        let o = order(&b);
+        shell(&b, &o, &[], -120.0).unwrap();
+        assert!(
+            rel(volume(&b), 1_571_977_505.580_737_1) < 1e-9,
+            "{arcs}: {}",
+            volume(&b)
+        );
+        assert!(b.is_manifold_solid().unwrap(), "{arcs}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{arcs}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{arcs}");
+        assert_eq!(
+            b.counts().unwrap(),
+            [8, 19 + 2 * arcs, 14 + 2 * arcs],
+            "{arcs}"
+        );
+    }
+}
+
+/// The split sphere of
+/// [`a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs`] with a
+/// vertex on its floor rim about 2 degrees to either side of the seam's foot (at `+x`; the
+/// directions (1, 0.035) and (1, -0.035) are 2.004 degrees from it). The roots lie
+/// at about -4.8 and 18.5 degrees, so the vertex is inside the piece of the rim the cut leaves
+/// out, and the chain's edge between it and the foot lies wholly on that side: the cut keeps
+/// nothing of it. The volumes are the hand values again. The body gains an edge and a vertex
+/// ([4, 12, 9]); the cavity's rim does not, so the shell has the two-arc counts plus the body's
+/// one ([8, 20, 15]), and no vertex of the cavity's floor (`z = -120`, radius squared
+/// 1080^2 - 120^2) lies within a degree of the split.
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed_with_a_rim_edge_wholly_cut_away() {
+    use solidcore::topology::vertex;
+    all_fixes();
+    for toward in [[1.0, 0.035], [1.0, -0.035]] {
+        let side = toward[1];
+        let b = split_sphere((-240.0, 960.0), true);
+        split_floor_rim_at(&b, toward);
+        assert_eq!(b.counts().unwrap(), [4, 12, 9], "{side}");
+        assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9, "{side}");
+        let o = order(&b);
+        shell(&b, &o, &[], -120.0).unwrap();
+        assert!(
+            rel(volume(&b), 1_571_977_505.580_737_1) < 1e-9,
+            "{side}: {}",
+            volume(&b)
+        );
+        assert!(b.is_manifold_solid().unwrap(), "{side}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{side}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{side}");
+        assert_eq!(b.counts().unwrap(), [8, 20, 15], "{side}");
+        let [c, s] = toward;
+        let kept = session::with_body("VertexList", &b, |_, brep| {
+            Ok(brep
+                .vertex_list()
+                .iter()
+                .filter(|&&v| {
+                    let p = vertex::point(brep, v).unwrap();
+                    let along = p.x * c + p.y * s;
+                    // cos(1 degree)^2 is 0.999695
+                    (p.z + 120.0).abs() < 1e-6
+                        && along > 0.0
+                        && along * along > 0.999_695 * 1_152_000.0 * (c * c + s * s)
+                })
+                .count())
+        })
+        .unwrap();
+        assert_eq!(kept, 0, "{side}");
+    }
 }
 
 /// The same with the notch blind, from `z = 0`: the notch's seam now runs up from its own
@@ -188,7 +421,7 @@ fn a_split_sphere_notched_across_its_seam_shells_closed() {
 #[test]
 fn a_split_sphere_with_a_blind_notch_across_its_seam_shells_closed() {
     all_fixes();
-    let b = split_sphere((0.0, 720.0));
+    let b = split_sphere((0.0, 720.0), false);
     assert!(rel(volume(&b), 3_909_245_488.789_178) < 1e-9);
     let o = order(&b);
     shell(&b, &o, &[], -120.0).unwrap();
@@ -3611,6 +3844,285 @@ fn half_a_cylinders_side_moves_in_under_a_step() {
     moved_to(&b, &[[50.0, 0.0, 75.0]], -4.0, v, [5, 7, 4]);
 }
 
+/// A block 100 x 60 x 40 whose four top edges are rounded 28: the rounds' axes lie at
+/// z = 12, the top is left 44 x 4, and two rounds meet along a quarter ellipse from a corner
+/// of the top to a corner of the sides at z = 12.
+fn block_with_four_top_rounds() -> Body {
+    let b = make_box([-50.0, -30.0, 0.0], [100.0, 60.0, 40.0]).unwrap();
+    let edges = [
+        edge_at(&b, [-50.0, 0.0, 40.0]),
+        edge_at(&b, [0.0, -30.0, 40.0]),
+        edge_at(&b, [50.0, 0.0, 40.0]),
+        edge_at(&b, [0.0, 30.0, 40.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[28.0; 4], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume of [`block_with_four_top_rounds`] with the round along y = -30 of radius `r`
+/// in place of 28, tangent to the top and to the side: at height z the body is the
+/// rectangle |x| <= X, -Ym <= y <= Yp, with X = 50 and Yp = 30 up to z = 12 and
+/// 22 + s, 2 + s above it (s = sqrt(28² - (z - 12)²), the three rounds of 28), and Ym = 30
+/// up to z = 40 - r and 30 - r + sqrt(r² - (z - 40 + r)²) above it (the round of `r`). The
+/// integral of 2 X (Yp + Ym) over the three stretches of z the two heights 12 and 40 - r cut.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn four_rounds_volume(r: f64) -> f64 {
+    let section = |z: f64| {
+        let s = (784.0 - (z - 12.0) * (z - 12.0)).max(0.0).sqrt();
+        let (x, yp) = if z <= 12.0 {
+            (50.0, 30.0)
+        } else {
+            (22.0 + s, 2.0 + s)
+        };
+        let ym = if z <= 40.0 - r {
+            30.0
+        } else {
+            30.0 - r + (r * r - (z - 40.0 + r) * (z - 40.0 + r)).max(0.0).sqrt()
+        };
+        2.0 * x * (yp + ym)
+    };
+    let (low, high) = (12.0_f64.min(40.0 - r), 12.0_f64.max(40.0 - r));
+    integral(0.0, low, section) + integral(low, high, section) + integral(high, 40.0, section)
+}
+
+/// Offset Face on a round changes its radius and keeps it tangent (solidcraft#23043), the
+/// face moving the way it is dragged: a round on a convex edge goes back at r - d. The round
+/// along y = -30 of [`block_with_four_top_rounds`], radius 28, moved by -2 (into the body)
+/// becomes the round of radius 30 between the same top and side, and by +2 (out of it) the
+/// round of radius 26; its axis moves with the radius, and its middle (sqrt 2 - 1) d along
+/// its outward normal, with the move. Volumes: [`four_rounds_volume`].
+///
+/// The body keeps its 10 faces. With radius 26 the round leaves the side at z = 14, above
+/// the rounds beside it (z = 12), so on each end the side y = -30 meets the round beside
+/// it along a short arc from z = 12 to z = 14: 2 edges and 2 vertices more than the 20 and
+/// 12. With radius 30 it leaves the side at z = 10, below them, and it is the side x = +-50
+/// that meets the moved round along a short arc: 2 and 2 more again.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
+fn a_picked_round_changes_its_radius_with_the_move_and_stays_tangent() {
+    all_fixes();
+    let on_round = 28.0 * det::sin(PI / 4.0);
+    let at = [0.0, -2.0 - on_round, 12.0 + on_round];
+    let b = block_with_four_top_rounds();
+    assert!(rel(volume(&b), four_rounds_volume(28.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [10, 20, 12]);
+    moved_to(&b, &[at], -2.0, four_rounds_volume(30.0), [10, 22, 14]);
+    let b = block_with_four_top_rounds();
+    moved_to(&b, &[at], 2.0, four_rounds_volume(26.0), [10, 22, 14]);
+}
+
+/// [`a_picked_round_changes_its_radius_with_the_move_and_stays_tangent`] on the body read back
+/// from its record, as an application holds it (its straight edges lines by definition, its
+/// tolerance the record's): the same two bodies.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
+fn a_picked_round_on_a_body_read_from_its_record_changes_its_radius_the_same() {
+    all_fixes();
+    let on_round = 28.0 * det::sin(PI / 4.0);
+    let at = [0.0, -2.0 - on_round, 12.0 + on_round];
+    let (record, _) = block_with_four_top_rounds().to_record().unwrap();
+    for (d, r) in [(-2.0, 30.0), (2.0, 26.0)] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        moved_to(&b, &[at], d, four_rounds_volume(r), [10, 22, 14]);
+    }
+}
+
+/// An L-shaped prism along x, 100 long: the block 100 x 60 x 40 less the corner y > 30,
+/// z > 20, its concave edge (y = 30, z = 20) filleted 10. The fillet's axis is the line
+/// y = 40, z = 30; it ends square on the two L-shaped ends. Counts: the prism's 8 faces,
+/// 18 edges and 12 vertices, with the fillet face for the concave edge, its two rails and
+/// an arc on each end in place of that edge, and each end's corner vertex two: 9, 21, 14.
+fn l_prism_with_a_concave_fillet() -> Body {
+    let block = make_box([0.0; 3], [100.0, 60.0, 40.0]).unwrap();
+    let corner = make_box([-1.0, 30.0, 20.0], [102.0, 31.0, 21.0]).unwrap();
+    let b = crate::boolean::boolean(block, corner, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edge = edge_at(&b, [50.0, 30.0, 20.0]);
+    blend(&b, Blend::Round, &[edge], &[10.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume of [`l_prism_with_a_concave_fillet`] with length `length` and the fillet of
+/// radius `r`: the L's section, 60 x 40 less 30 x 20, plus the fillet's, the r x r square in
+/// the corner less its quarter disc.
+fn l_prism_volume(length: f64, r: f64) -> f64 {
+    length * (60.0 * 40.0 - 30.0 * 20.0 + (1.0 - PI / 4.0) * r * r)
+}
+
+/// A point in the middle of the fillet of [`l_prism_with_a_concave_fillet`], 10 from its
+/// axis towards the concave edge.
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn on_the_concave_fillet() -> [f64; 3] {
+    let s = 10.0 * det::sin(PI / 4.0);
+    [50.0, 40.0 - s, 30.0 - s]
+}
+
+/// A picked fillet in a concave edge changes its radius with the move too, `r + d`: its
+/// outward normals point at its axis, and its middle moves (sqrt 2 - 1) d along them.
+/// [`l_prism_with_a_concave_fillet`] (radius 10) by +2 (out of the body) becomes the fillet
+/// of radius 12 between the same two faces, by -2 the fillet of radius 8; the body keeps its
+/// 9 faces, 21 edges and 14 vertices. Volumes: [`l_prism_volume`].
+#[test]
+fn a_picked_concave_fillet_changes_its_radius_with_the_move_and_stays_tangent() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+    for (d, r) in [(2.0, 12.0), (-2.0, 8.0)] {
+        let b = l_prism_with_a_concave_fillet();
+        moved_to(
+            &b,
+            &[on_the_concave_fillet()],
+            d,
+            l_prism_volume(100.0, r),
+            [9, 21, 14],
+        );
+    }
+}
+
+/// A pick of a round and a plane: the plane moves and the round changes its radius. The
+/// fillet of [`l_prism_with_a_concave_fillet`] and the end x = 100 it ends on, by +2: the
+/// prism is 102 long and the fillet, which runs on along the moved end, has radius 12. The
+/// same 9 faces, 21 edges and 14 vertices.
+#[test]
+fn a_picked_fillet_and_the_end_it_ends_on_move_together() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let end = [100.0, 10.0, 10.0];
+    moved_to(
+        &b,
+        &[on_the_concave_fillet(), end],
+        2.0,
+        l_prism_volume(102.0, 12.0),
+        [9, 21, 14],
+    );
+}
+
+/// A round picked with both faces it rolls on moves as a face, as an outside Shell moves
+/// every wall: the three offsets are tangent again, the fillet's on its own axis. The fillet
+/// of [`l_prism_with_a_concave_fillet`] (radius 10, axis y = 40, z = 30), the step z = 20 and
+/// the wall y = 30, by +2: the step at z = 22, the wall at y = 32 and the fillet of radius
+/// 10 - 2 = 8 about the same axis. The section is 60 x 40 less 28 x 18, plus the fillet's
+/// (1 - pi/4) 8², along 100; the same 9 faces, 21 edges and 14 vertices.
+#[test]
+fn a_picked_fillet_moves_with_both_faces_it_rolls_on_about_its_own_axis() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let (step, wall) = ([50.0, 50.0, 20.0], [50.0, 30.0, 35.0]);
+    moved_to(
+        &b,
+        &[on_the_concave_fillet(), step, wall],
+        2.0,
+        100.0 * (60.0 * 40.0 - 28.0 * 18.0 + (1.0 - PI / 4.0) * 8.0 * 8.0),
+        [9, 21, 14],
+    );
+}
+
+/// A picked round whose new radius would be zero is refused as an offset that collapses,
+/// naming the face, the distance and the radius it reaches: the fillet of
+/// [`l_prism_with_a_concave_fillet`] (radius 10) by -10 (into the body) has the radius
+/// 10 + (-10) = 0, and the body is left as it was.
+#[test]
+fn a_picked_fillet_moved_by_its_radius_is_refused() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let o = order(&b);
+    let f = through(&b, &o, on_the_concave_fillet());
+    match offset_faces(&b, &o, &[f], -10.0) {
+        Err(Error::OffsetRefused {
+            face: Some(named),
+            why: crate::OffsetRefusal::Collapses { distance, radius },
+        }) => {
+            assert_eq!(named, f);
+            assert_eq!(distance, -10.0);
+            assert!((radius - 10.0).abs() < 1e-9, "{radius}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+}
+
+/// [`l_prism_with_a_concave_fillet`] with its top edge at y = 0 (between the top z = 40 and
+/// the side y = 0) rounded 4, and a pad 20 x 9, 5 high (x 40 to 60, y 1 to 10, z 40 to 45)
+/// standing on the top across the round's contact line y = 4, its underside overhanging the
+/// round from y = 1 to 4. Counts: the L-prism's 9, 21, 14 with the round (a face, two rails
+/// and an arc on each end for the edge, each end's corner vertex two: 10, 24, 16); the pad
+/// adds its top, its four walls and its underside, 6 faces, and 10 vertices (4 on its top, 2
+/// at the underside's outer corners, 2 where its walls x = 40, 60 meet the top at y = 10 and
+/// 2 where they cut the contact line), so 16 faces, 26 vertices and, by Euler's formula for
+/// faces that are discs, 26 + 16 - 2 = 40 edges.
+fn l_prism_with_a_pad_on_its_top_round() -> Body {
+    let b = l_prism_with_a_concave_fillet();
+    let edge = edge_at(&b, [50.0, 0.0, 40.0]);
+    blend(&b, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).unwrap();
+    let pad = make_box([40.0, 1.0, 40.0], [20.0, 9.0, 5.0]).unwrap();
+    crate::boolean::boolean(b, pad, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A pick of a round beside a moved face that a pad stands on: the pad comes off before the
+/// top's round follows the top and goes back on after, as without a picked round, and the
+/// picked fillet changes its radius. [`l_prism_with_a_pad_on_its_top_round`], its top and
+/// its fillet (radius 10) by +2: the top at z = 42 with the round of 4 along y = 0, the pad
+/// standing on z = 42 with its top where it was, 3 high, and the fillet of radius 12. Its
+/// section is 60 x 42 less 30 x 22, plus the fillet's (1 - pi/4) 12², less the round's
+/// (1 - pi/4) 4², along 100; the pad adds 20 x 9 x 3. The same 16 faces, 40 edges and 26
+/// vertices.
+#[test]
+fn a_picked_fillet_moves_with_a_top_a_pad_stands_on_over_its_round() {
+    all_fixes();
+    let top = [20.0, 20.0, 40.0];
+    let before =
+        100.0 * (60.0 * 40.0 - 30.0 * 20.0 + (1.0 - PI / 4.0) * (100.0 - 16.0)) + 20.0 * 9.0 * 5.0;
+    let b = l_prism_with_a_pad_on_its_top_round();
+    assert!(rel(volume(&b), before) < 1e-9, "{} vs {before}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [16, 40, 26]);
+    let after =
+        100.0 * (60.0 * 42.0 - 30.0 * 22.0 + (1.0 - PI / 4.0) * (144.0 - 16.0)) + 20.0 * 9.0 * 3.0;
+    moved_to(
+        &b,
+        &[top, on_the_concave_fillet()],
+        2.0,
+        after,
+        [16, 40, 26],
+    );
+}
+
+/// A picked blend that is no clean round moves as a face, as it did before rounds were
+/// recognised (solidcraft#23043): Offset Face refuses no face it moved before. The step
+/// z = 20 of [`l_prism_with_a_concave_fillet`] split by the plane x = 50 leaves the fillet's
+/// contact line on it in two pieces on two faces, so the fillet cannot be taken off and put
+/// back. Picked alone and moved +2, its face goes onto its offset surface, the cylinder of
+/// radius 8 about the same axis y = 40, z = 30, 2 short of the wall y = 30 and of the step,
+/// and walls on the planes z = 30 (y 30 to 32) and y = 40 (z 20 to 22) close the gaps. In
+/// the square y 30 to 40, z 20 to 30 the body then lacks the quarter disc of radius 8 about
+/// the axis, where it lacked the one of 10: the section is the L's 1 800 plus 100 - 16 pi,
+/// along 100. Counts: the split prism has 10 faces, 24 edges (the split's edge on the step
+/// and the two edges it cuts in two) and 16 vertices; the wall's gap is closed by one face,
+/// with an edge to the moved fillet and one on each end (2 vertices), and the step's by one
+/// face for each piece of the contact line, each with an edge to the moved fillet and one on
+/// its end of the prism, and an edge between the two at x = 50 (3 vertices): 13, 32, 21.
+#[test]
+fn a_picked_blend_that_cannot_be_put_back_moves_as_a_face() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let plane = ([50.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let b = split_by_plane(&b, [50.0, 50.0, 20.0], plane);
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [10, 24, 16]);
+    let section = 60.0 * 40.0 - 30.0 * 20.0 + 100.0 - 16.0 * PI;
+    moved_to(
+        &b,
+        &[on_the_concave_fillet()],
+        2.0,
+        100.0 * section,
+        [13, 32, 21],
+    );
+}
+
 /// A cylinder's side split along its rulings (a round stored as two halves, the half at
 /// x > 0 in two by the seam) moved out 4 whole: one cylinder r 54, V = 2916 pi 100, with
 /// the split's 5 faces, 9 edges (three arcs on each cap, three rulings), 6 vertices.
@@ -4631,6 +5143,49 @@ fn a_closed_loft_cut_along_its_sections_joints_thickens_as_the_uncut_one() {
     assert!(report.is_valid(), "the cut dome: {}", report.text);
     let (uncut, parts) = (volume(&whole), volume(&cut));
     assert!(rel(parts, uncut) < 2e-8, "{parts} vs {uncut}");
+}
+
+/// [`dome`] cut by the plane x = 0 into its three faces (the two cuts and the seam).
+fn cut_dome(whole: &Body) -> Body {
+    let o = order(whole);
+    let x0 = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-10.0, 250.0], [-120.0, 120.0]],
+    };
+    let (cut, made) = crate::split::split_faces(whole, &o, &[0], &[x0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(made, [2]);
+    cut
+}
+
+/// The largest edge tolerance of `body`.
+fn largest_edge_tolerance(body: &Body) -> f64 {
+    let record = body.to_record().unwrap().0;
+    record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max)
+}
+
+/// #23139: a sheet cut along a smooth line of its one surface thickens as exactly as the uncut
+/// sheet. The cut adds edges but no error: both sides of a cut edge move by the one distance
+/// along the one normal, so the cut's offset ends at the offset of its end vertex, also where
+/// that vertex lies on the sheet's free edge. Before, the cuts ended where their two curves met
+/// in the parameter plane, up to 2e-4 mm along from that point, and every edge there took a
+/// tolerance of up to 4e-4 mm (the uncut dome's edges: 2e-5 mm), each raise proved by thousands
+/// of bisection pieces.
+#[test]
+fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
+    all_fixes();
+    let whole = dome();
+    let cut = cut_dome(&whole);
+    thicken(&whole, -3.2, false).unwrap();
+    thicken(&cut, -3.2, false).unwrap();
+    assert!(cut.check(crate::CheckLevel::All).unwrap().is_valid());
+    let (uncut, split) = (largest_edge_tolerance(&whole), largest_edge_tolerance(&cut));
+    assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
 }
 
 /// The offset statuses as the operations' errors: walls that touch, a wall that folds (with

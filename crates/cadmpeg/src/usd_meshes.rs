@@ -438,6 +438,7 @@ impl<'a> Reader<'a> {
                 positions: positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
                 triangles: triangles.iter().flatten().copied().collect(),
                 corner_normals: corner_normals.into(),
+                fan_diagonals: Default::default(),
                 color: None,
             });
             self.body_looks.push(self.looks.get(body).cloned());

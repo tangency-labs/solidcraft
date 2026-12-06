@@ -717,13 +717,17 @@ fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     true
 }
 
-/// The bodies in a group (none for sketch and plane groups).
-pub fn group_bodies(app: &SolveApp, id: u64) -> Vec<String> {
-    let st = crate::open_meshing::session_world(&app.session);
-    find_group(app, id)
-        .filter(|g| g.folder == "bodies")
-        .map(|_| app.session.doc.group_item_keys(id).into_iter().filter(|b| st.body(b).is_some()).collect())
-        .unwrap_or_default()
+/// The bodies in a group (none for sketch and plane groups). In a placement (`scope` `o:<ids>`)
+/// they are the bodies that placement shows, under their placed names.
+pub fn group_bodies(app: &SolveApp, id: u64, scope: &str) -> Vec<String> {
+    if find_group(app, id).is_none_or(|g| g.folder != "bodies") {
+        return Vec::new();
+    }
+    // Only bodies the placed world holds: none when it cannot be placed, or the placement is gone.
+    let world = crate::open_meshing::session_world(&app.session);
+    let mut bodies = crate::browser_search::group_world_bodies(&app.session, id, &scope_path(scope));
+    bodies.retain(|b| world.body(b).is_some());
+    bodies
 }
 
 /// Whether a group, the groups inside it and every item in them all show. If they do, Alt-click
@@ -820,7 +824,7 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
-        v.push(isolate_bodies_item(app, &group_bodies(app, id)));
+        v.push(isolate_bodies_item(app, &group_bodies(app, id, scope)));
     }
     let path = scope_path(scope);
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };

@@ -285,6 +285,7 @@ mod imp {
             crate::FilletTurn::Mitre => Turn::Mitre,
             crate::FilletTurn::Swept => Turn::Swept,
             crate::FilletTurn::Auto => Turn::Auto,
+            crate::FilletTurn::MitreFirst => Turn::MitreFirst,
         }
     }
 
@@ -298,6 +299,13 @@ mod imp {
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
         let picked = resolve(body, edges)?;
+        let turns = in_turns(body, &picked, |b, group, at| {
+            let sizes: Vec<f64> = group.iter().filter_map(|&i| sizes.get(i).copied()).collect();
+            blend_dropping(b, what, kind, at, &sizes)
+        })?;
+        if let Some(done) = turns {
+            return Ok(done);
+        }
         let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         if matches!(kind, Kind::Round(_)) {
             crate::blend::rounds_too_small(body, edges, &picked.edges, sizes)?;
@@ -336,6 +344,63 @@ mod imp {
             }),
         };
         out.map_err(|e| crate::blend::with_continuation(e, next))
+    }
+
+    /// Where two picked edges end at a vertex where both their creases close up
+    /// ([`crate::blend::closing_groups`]: the halves of a mitre's ellipse where its tubes are
+    /// tangent), which SMLib builds no corner for: `op` on each group in turn, each on the body the
+    /// one before it made, its edges picked by their middles on `body` (`op` gets the group, each
+    /// pick by its place in `picked`, and those points), with the history composed over `body`,
+    /// and whether `op` said each pick's edge was removed whole. Each group's blends end where
+    /// their creases close, so a later group's edges are still there, unmoved. The result keeps no
+    /// [`crate::blend_corner::Rounds`]: no one blend made it. `None` where one blend takes every pick.
+    fn in_turns(
+        body: &Body,
+        picked: &Picked,
+        mut op: impl FnMut(&Body, &[usize], &[Vec3]) -> Result<(Body, Vec<bool>)>,
+    ) -> Result<Option<(Body, Vec<bool>)>> {
+        let Some(groups) = crate::blend::closing_groups(body, &picked.edges)? else { return Ok(None) };
+        let mut out = body.clone();
+        let mut history: Option<History> = None;
+        let mut dropped = vec![false; picked.edges.len()];
+        for (k, group) in groups.iter().enumerate() {
+            let mut group = group.clone();
+            let mut at: Vec<Vec3> = group.iter().filter_map(|&i| picked.points.get(i)).map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+            // an earlier blend may have joined pieces of a later group's edge (taking the seam
+            // that cut them off its chain): each edge is picked once
+            if k > 0
+                && let Ok(now) = resolve(&out, &at)
+            {
+                let mut seen = Vec::new();
+                let keep: Vec<usize> = now
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, e)| {
+                        let first = !seen.contains(e);
+                        seen.push(*e);
+                        first
+                    })
+                    .map(|(n, _)| n)
+                    .collect();
+                group = keep.iter().filter_map(|&n| group.get(n).copied()).collect();
+                at = keep.iter().filter_map(|&n| at.get(n).copied()).collect();
+            }
+            let group = group.as_slice();
+            let (next, gone) = op(&out, group, &at)?;
+            for (&i, d) in group.iter().zip(gone) {
+                if let Some(slot) = dropped.get_mut(i) {
+                    *slot = d;
+                }
+            }
+            history = match (k, next.history(), history) {
+                (0, Some(h), _) => Some(h.clone()),
+                (_, Some(outer), Some(inner)) => outer.clone().substituted(0, &inner).ok(),
+                _ => None,
+            };
+            out = next;
+        }
+        Ok(Some((out.with_checked_history(history, &record::counts(&[body])), dropped)))
     }
 
     /// The blend `later` makes of its base, every round from the earliest meeting the new edges'
@@ -468,6 +533,9 @@ mod imp {
         body.require_brep("chamfer")?;
         sizes_ok("chamfer", &vec![d1; edges.len()])?;
         let picked = resolve(body, edges)?;
+        if let Some((done, _)) = in_turns(body, &picked, |b, _, at| sides_along(b, at, d1, side, first).map(|b| (b, Vec::new())))? {
+            return Ok(done);
+        }
         let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         let second = match side {
             crate::ChamferSide::Distance(d) => ChamferSecond::Distance(d),
@@ -483,6 +551,9 @@ mod imp {
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
         let picked = resolve(body, edges)?;
+        if let Some((done, _)) = in_turns(body, &picked, |b, _, at| two_distances(b, at, distances, flip).map(|b| (b, Vec::new())))? {
+            return Ok(done);
+        }
         let tol = pick_tolerance(body);
         run(body, "two-distance fillet", &picked.edges, |b, _| b.fillet_two_distances(&picked.points, tol, distances, flip))
     }

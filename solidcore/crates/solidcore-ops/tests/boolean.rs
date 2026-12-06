@@ -6035,6 +6035,167 @@ fn curved_pockets_touching_along_a_vertical_spline_edge_cut_after_round_trip() {
     assert!(near(got, want), "volume {got} vs closed form {want}");
 }
 
+/// #10564's bracket, an L section extruded 69 along y (floor x in [0, 86], z in [0, 10]; wall
+/// x in [0, 10], z in [0, 45]; volume 1210 * 69), and a rib, the section through `corners`
+/// (x, z) extruded 10 from y = 45, with the section's area by the shoelace formula.
+fn bracket_and_rib(corners: &[[f64; 2]]) -> (Body, Body, f64) {
+    let section = |y: f64, corners: &[[f64; 2]]| -> Vec<Curve> {
+        (0..corners.len())
+            .map(|i| {
+                let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+                Curve::Line {
+                    start: [a[0], y, a[1]],
+                    end: [b[0], y, b[1]],
+                }
+            })
+            .collect()
+    };
+    let solid = |curves: &[Curve], length: f64| {
+        extrude(
+            curves,
+            [0.0, 1.0, 0.0],
+            length,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let bracket = solid(
+        &section(
+            0.0,
+            &[
+                [0.0, 0.0],
+                [86.0, 0.0],
+                [86.0, 10.0],
+                [10.0, 10.0],
+                [10.0, 45.0],
+                [0.0, 45.0],
+            ],
+        ),
+        69.0,
+    );
+    let rib = solid(&section(45.0, corners), 10.0);
+    let area = (0..corners.len())
+        .map(|i| {
+            let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        / 2.0;
+    assert!(
+        near(volume(&bracket), 1210.0 * 69.0),
+        "{}",
+        volume(&bracket)
+    );
+    assert!(near(volume(&rib), 10.0 * area.abs()), "{}", volume(&rib));
+    (bracket, rib, 10.0 * area.abs())
+}
+
+/// The sliver notch of #10564's rib sketches: how far apart its two edges are at their far ends.
+const NOTCH: f64 = 0.0007;
+
+/// `boolean` of #10564's bracket and a rib, checked: one valid solid of volume `want`.
+fn bracket_rib_boolean(corners: &[[f64; 2]], op: BooleanOp, want: impl Fn(f64) -> f64) -> Body {
+    let (bracket, rib, rib_volume) = bracket_and_rib(corners);
+    let r = boolean(bracket, rib, op).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(r.solid_count().unwrap(), 1);
+    let want = want(rib_volume);
+    assert!(near(volume(&r), want), "volume {} vs {want}", volume(&r));
+    r
+}
+
+/// #10564: a rib joined to a bracket, lying on its floor, filling x in [7.5, 10] inside its
+/// wall, with a sketch's sliver notch: the slab's top z = 20 - d and the gusset's underside from
+/// (10, 20 - d) to (35, 20), d = 0.0007, meet at a tip on the wall face x = 10. The line where
+/// the rib's sides y = 45 and y = 55 cross the wall face runs through the tip. There the two
+/// edges leave a hair apart, and the vertex sector, whose "too small to be inside" rule took the
+/// unsigned angle between them, read the turn round the tip, all of it the rib's, as the sliver:
+/// outside from both directions. The line was dropped, the wall face was not split, and the union
+/// deleted the bracket ("the union deleted face .. and the solid it bounded merged into the
+/// outside"). It is one valid solid of 1210 * 69 + 10 * (1160 - 63.5 d) - 875: the rib's section
+/// 87.5 + 76 (10 - d) + 12.5 (25 + d), less its part inside the wall, 2.5 * 35 * 10.
+#[test]
+fn a_rib_whose_sketch_notch_ends_on_the_bracket_wall_joins_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [10.0, 45.0],
+        [7.5, 45.0],
+    ];
+    let r = bracket_rib_boolean(&rib, BooleanOp::Union, |v| {
+        assert!(near(v, 10.0 * (1160.0 - 63.5 * d)), "{v}");
+        1210.0 * 69.0 + v - 875.0
+    });
+    // faces: the two ends, x = 0, z = 0, x = 86 (the plate's and the rib's ends one face), the
+    // floor and the wall's inner face each side of the rib (4), the wall's top, the rib's slab
+    // top, notch underside and gusset, and each rib side as two faces (slab and gusset), which
+    // meet only at the notch's tip: 17; V - E + F = 2
+    assert_eq!(r.counts().unwrap(), [17, 39, 24]);
+}
+
+/// #10564's rib with its gusset reaching z = 60, above the wall: the wall's top edge crosses the
+/// rib's sides above the notch's tip, so the line through the tip ends on that edge, not at a
+/// vertex of the rib. One valid solid of 1210 * 69 + 10 * (1385 - 63.5 d) - 875.
+#[test]
+fn a_tall_rib_whose_sketch_notch_ends_on_the_bracket_wall_joins_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [10.0, 60.0],
+        [7.5, 60.0],
+    ];
+    let r = bracket_rib_boolean(&rib, BooleanOp::Union, |v| {
+        assert!(near(v, 10.0 * (1385.0 - 63.5 * d)), "{v}");
+        1210.0 * 69.0 + v - 875.0
+    });
+    // V - E + F = 2
+    assert_eq!(r.counts().unwrap(), [19, 47, 30]);
+}
+
+/// #10564's rib with two sliver notches whose tips lie on the wall face, at z = 20 - d and
+/// 30 - d, so a stretch of the line through them runs between two tips. Its union, difference
+/// and intersection with the bracket are the solids they are: the rib's part inside the wall is
+/// 2.5 * 35 * 10 = 875 whatever the notches, so union 1210 * 69 + rib - 875, difference
+/// 1210 * 69 - 875 and intersection 875.
+#[test]
+fn a_rib_with_two_sketch_notches_on_the_bracket_wall_combines_with_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [35.0, 30.0 - d],
+        [10.0, 30.0 - d],
+        [35.0, 30.0],
+        [10.0, 45.0],
+        [7.5, 45.0],
+    ];
+    // each V - E + F = 2; the difference and the intersection hold no edge of the notches' tips
+    // on the wall: the intersection is the box [7.5, 10] x [45, 55] x [10, 45]
+    let union = bracket_rib_boolean(&rib, BooleanOp::Union, |v| 1210.0 * 69.0 + v - 875.0);
+    assert_eq!(union.counts().unwrap(), [22, 50, 30]);
+    let difference = bracket_rib_boolean(&rib, BooleanOp::Subtract, |_| 1210.0 * 69.0 - 875.0);
+    assert_eq!(difference.counts().unwrap(), [12, 30, 20]);
+    let intersection = bracket_rib_boolean(&rib, BooleanOp::Intersect, |_| 875.0);
+    assert_eq!(intersection.counts().unwrap(), [6, 12, 8]);
+}
+
 /// #15449: a wall [0, 1] x [0, 10] x [0, 10] and a floor plate [1, 11] x [0, 10] x [-1, 0],
 /// joined into one body that touches itself along the line x = 1, z = 0 only, in two shells. A
 /// record round trip (SolidCraft's body between features) gives each shell vertices of its own,

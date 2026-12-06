@@ -242,6 +242,7 @@ fn densify_curve(curve: &Curve, a: &Pieces, b: &Pieces, max_turn: f64) -> Curve 
     }
     Curve {
         closed: curve.closed,
+        kind: curve.kind,
         points: out,
     }
 }

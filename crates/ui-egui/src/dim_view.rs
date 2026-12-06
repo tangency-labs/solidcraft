@@ -34,6 +34,54 @@ use solidcraft_theme::Tokens;
 mod gap;
 pub(crate) mod window;
 
+/// Orientation mode chosen for the Sketch Dimension tool before placing (#26398).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DimensionOrientation {
+    /// Straight-line length or point-to-point distance regardless of text placement.
+    Aligned,
+    /// Horizontal (X) distance regardless of text placement.
+    Horizontal,
+    /// Vertical (Y) distance regardless of text placement.
+    Vertical,
+    /// Follow where the dimension text is placed (the default, as before).
+    #[default]
+    Auto,
+}
+
+impl DimensionOrientation {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Aligned, Self::Horizontal, Self::Vertical];
+
+    /// Cycle `Auto` → `Aligned` → `Horizontal` → `Vertical` → `Auto`.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Aligned,
+            Self::Aligned => Self::Horizontal,
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Auto,
+        }
+    }
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Auto => "sketch.dimension_orientation_auto",
+            Self::Aligned => "sketch.dimension_orientation_aligned",
+            Self::Horizontal => "sketch.dimension_orientation_horizontal",
+            Self::Vertical => "sketch.dimension_orientation_vertical",
+        }
+    }
+
+    /// The `orientation` value passed to `sketch.dimension`, or `None` for `Auto`.
+    pub fn api_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Aligned => Some("aligned"),
+            Self::Horizontal => Some("horizontal"),
+            Self::Vertical => Some("vertical"),
+        }
+    }
+}
+
 /// A dimension as drawn this frame (screen space), for hit testing.
 #[derive(Clone, Debug)]
 struct Drawn {
@@ -179,6 +227,8 @@ struct DimensionDraft {
     /// Explicit diameter (`Some(true)`) or radius (`Some(false)`) override while placing on a
     /// circle or arc; `None` keeps the command's default (`Circle` -> diameter, `Arc` -> radius).
     radial_diameter: Option<bool>,
+    /// Orientation forced before placing (`Auto` follows `text_at`, #26398).
+    orientation: DimensionOrientation,
 }
 
 impl DimensionDraft {
@@ -203,6 +253,9 @@ impl DimensionDraft {
         }
         if let Some(diameter) = self.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
+        }
+        if let Some(orientation) = self.orientation.api_value() {
+            params["orientation"] = json!(orientation);
         }
         previous_axis(self.sketch, &self.entities, &mut params);
         ellipse_as_before(self.half_axes, &mut params);
@@ -252,6 +305,8 @@ pub fn cancel() {
     RADIAL_MODE.with(|mode| mode.set(None));
     CONSUMED_OUTSIDE_PRESS.set(false);
     PAD_AT.set(None);
+    CHIP_RECT.with(|r| r.set(None));
+    PALETTE_ORIENTATION_RECT.with(|r| r.set(None));
     window::forget();
     AXIS.with(|axis| *axis.borrow_mut() = None);
 }
@@ -331,15 +386,18 @@ fn remember_axis(sketch: u64, entities: &[String], params: &serde_json::Value, r
 /// Infer the measured value through the same command as scripts, without creating a real
 /// parameter or an undo entry. Only accepting the editor executes the command on the design.
 /// A driven dimension has no value to accept, so it is added at once.
-pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> Result<(), String> {
+pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orientation: DimensionOrientation) -> Result<(), String> {
     let radial = RADIAL_MODE.with(std::cell::Cell::get);
-    let (param, expr, draft) = dimension_draft_with_mode(app, entities, Some(at), radial)?;
+    let (param, expr, draft) = dimension_draft(app, entities, Some(at), orientation, radial)?;
     if draft.driven {
         PLACEMENT.with(|preview| *preview.borrow_mut() = None);
         RADIAL_MODE.with(|mode| mode.set(None));
         let mut params = json!({"entities": entities_value(&draft.entities), "text_at": [at.x, at.y], "driven": true});
         if let Some(diameter) = draft.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
+        }
+        if let Some(orientation) = draft.orientation.api_value() {
+            params["orientation"] = json!(orientation);
         }
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
@@ -384,7 +442,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> R
 /// once (D, click a line, type). The text follows the pointer; a click pins it, Enter places
 /// it. Midpoint pairs and dimensions that would only be driven keep the place-first flow:
 /// the pointer chooses the orientation, and a click places the text before entering a value.
-pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos2>) -> Result<bool, String> {
+pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos2>, orientation: DimensionOrientation) -> Result<bool, String> {
     // The value window opens on placed text (`window`): a window following the pointer could
     // not be reached.
     if window::on(app) {
@@ -394,7 +452,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
     // This also permits switching freely between driving and reference spans.
     let midpoint_pair = entities.len() == 2 && entities.iter().all(|id| id.starts_with("mid:"));
     RADIAL_MODE.with(|mode| mode.set(None));
-    let (param, expr, draft) = dimension_draft_with_mode(app, entities, None, None)?;
+    let (param, expr, draft) = dimension_draft(app, entities, None, orientation, None)?;
     if draft.driven || midpoint_pair {
         return Ok(false);
     }
@@ -453,8 +511,9 @@ pub fn pin(app: &SolveApp, at: Vec2) {
 fn move_text(app: &SolveApp, e: &mut Edit, at: Vec2) {
     let typed = e.live.is_none_or(|l| l.typed);
     let Some(draft) = e.draft.as_mut() else { return };
+    let orientation = draft.orientation;
     if !typed
-        && let Ok((param, expr, redone)) = dimension_draft_with_mode(app, draft.entities.clone(), Some(at), draft.radial_diameter)
+        && let Ok((param, expr, redone)) = dimension_draft(app, draft.entities.clone(), Some(at), orientation, draft.radial_diameter)
         && !redone.driven
     {
         if expr != e.expr {
@@ -507,10 +566,11 @@ fn entities_value(entities: &[String]) -> serde_json::Value {
     )
 }
 
-fn dimension_draft_with_mode(
+fn dimension_draft(
     app: &SolveApp,
     entities: Vec<String>,
     at: Option<Vec2>,
+    orientation: DimensionOrientation,
     radial_diameter: Option<bool>,
 ) -> Result<(String, String, DimensionDraft), String> {
     let sketch = app.session.active_sketch.ok_or("Edit a sketch to add a dimension")?;
@@ -520,8 +580,8 @@ fn dimension_draft_with_mode(
     let radial_diameter = radial_curve_default(app, &entities).and(radial_diameter);
     // A dimension the sketch can't take (it would over-constrain it) becomes a driven one,
     // which only measures; when that fails too, the first refusal is the one to report.
-    draft_of(app, sketch, &entities, at, false, radial_diameter)
-        .or_else(|error| draft_of(app, sketch, &entities, at, true, radial_diameter).map_err(|_| error))
+    draft_of(app, sketch, &entities, at, orientation, false, radial_diameter)
+        .or_else(|error| draft_of(app, sketch, &entities, at, orientation, true, radial_diameter).map_err(|_| error))
 }
 
 /// Default radial representation when `entities` is a single circle (`Some(true)` = diameter)
@@ -582,7 +642,8 @@ pub(super) fn toggle_radial_in_edit(app: &SolveApp, e: &mut Edit) -> bool {
     RADIAL_MODE.with(|mode| mode.set(Some(next)));
     let entities = draft.entities.clone();
     let at = draft.at;
-    let Ok((param, expr, mut redone)) = dimension_draft_with_mode(app, entities, at, Some(next)) else {
+    let orientation = draft.orientation;
+    let Ok((param, expr, mut redone)) = dimension_draft(app, entities, at, orientation, Some(next)) else {
         return false;
     };
     e.param = param;
@@ -659,6 +720,7 @@ fn draft_of(
     sketch: u64,
     entities: &[String],
     at: Option<Vec2>,
+    orientation: DimensionOrientation,
     driven: bool,
     radial_diameter: Option<bool>,
 ) -> Result<(String, String, DimensionDraft), String> {
@@ -669,6 +731,9 @@ fn draft_of(
     }
     if let Some(diameter) = radial_diameter {
         params["type"] = json!(if diameter { "diameter" } else { "radius" });
+    }
+    if let Some(orientation) = orientation.api_value() {
+        params["orientation"] = json!(orientation);
     }
     previous_axis(sketch, entities, &mut params);
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
@@ -703,6 +768,7 @@ fn draft_of(
         scale_sketch: app.preferences.first_dimension_scales,
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
         radial_diameter,
+        orientation,
     };
     if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
         return Err("That dimension conflicts with the sketch constraints".into());
@@ -721,6 +787,7 @@ struct Placement {
     entities: Vec<String>,
     at: Vec2,
     radial_diameter: Option<bool>,
+    orientation: DimensionOrientation,
     draft: Option<(String, DimensionDraft)>,
 }
 
@@ -728,6 +795,7 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
     let tool = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension && !t.picks.is_empty())?;
     let at = tool.hover.as_ref()?.0;
     let radial_diameter = radial_curve_default(app, &tool.picks).and(RADIAL_MODE.with(std::cell::Cell::get));
+    let orientation = tool.dimension_orientation;
     PLACEMENT.with(|preview| {
         let mut preview = preview.borrow_mut();
         let current = preview.as_ref().is_some_and(|p| {
@@ -739,9 +807,10 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 && p.entities == tool.picks
                 && p.at == at
                 && p.radial_diameter == radial_diameter
+                && p.orientation == orientation
         });
         if !current {
-            let draft = dimension_draft_with_mode(app, tool.picks.clone(), Some(at), radial_diameter).ok().map(|(param, _, draft)| (param, draft));
+            let draft = dimension_draft(app, tool.picks.clone(), Some(at), orientation, radial_diameter).ok().map(|(param, _, draft)| (param, draft));
             *preview = Some(Placement {
                 baseline: app.session.doc.clone(),
                 sketch: app.session.active_sketch,
@@ -751,6 +820,7 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 entities: tool.picks.clone(),
                 at,
                 radial_diameter,
+                orientation,
                 draft,
             });
         }
@@ -780,6 +850,176 @@ thread_local! {
     /// Explicit radius (`Some(false)`) or diameter (`Some(true)`) choice while placing a radial
     /// dimension in the Dimension tool (`None` keeps circle=diameter / arc=radius default).
     static RADIAL_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Bounds of the Dimension orientation chip drawn below the sketch ribbon this frame (#26398).
+    static CHIP_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// Bounds of the Dimension orientation segmented control in the Sketch Palette (#26398).
+    static PALETTE_ORIENTATION_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record the Sketch Palette's orientation control rect so clicking it does not close an open
+/// dimension value box before the click is handled (#26398).
+pub(crate) fn set_palette_orientation_rect(rect: Option<Rect>) {
+    PALETTE_ORIENTATION_RECT.with(|r| r.set(rect));
+}
+
+/// Whether `pos` lies on the Dimension orientation chip or palette control (#26398).
+pub(crate) fn over_orientation_chip(pos: Pos2) -> bool {
+    CHIP_RECT.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
+        || PALETTE_ORIENTATION_RECT.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
+}
+
+/// Whether `tool` (the Dimension tool) is choosing or measuring a linear distance whose
+/// orientation (`Auto`, `Aligned`, `Horizontal`, `Vertical`) can be picked before placing
+/// (#26398). Returns `false` once a non-linear target (circle, arc, ellipse, spline, or two
+/// lines/curves) is picked.
+pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) -> bool {
+    if tool.kind != crate::tools::Kind::Dimension {
+        return false;
+    }
+    if tool.picks.is_empty() {
+        return true;
+    }
+    if tool.picks.len() > 2 {
+        return false;
+    }
+    let Some(sid) = app.session.active_sketch else {
+        return false;
+    };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = state.sketch(sid) else {
+        return false;
+    };
+    let sk = &ss.sketch;
+    let is_point = |pick: &str| {
+        pick.starts_with("mid:")
+            || sk.resolve_point(pick).is_some()
+            || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| v.get("vertex").is_some() || v.get("point").is_some())
+    };
+    let is_line = |pick: &str| {
+        sk.curve_index(pick).is_some_and(|ci| {
+            !sk.is_ellipse_axis(ci) && matches!(sk.curves.get(ci).map(|c| &c.kind), Some(solidcraft_engine::sketch::CurveKind::Line { .. }))
+        })
+    };
+    let is_axis_or_model_edge = |pick: &str| {
+        matches!(pick, "x" | "y")
+            || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| v.get("axis").is_some() || v.get("edge").is_some())
+    };
+    match tool.picks.as_slice() {
+        [one] => is_point(one) || is_line(one) || is_axis_or_model_edge(one),
+        [a, b] => is_point(a) && is_point(b),
+        _ => false,
+    }
+}
+
+/// Active Dimension tool orientation, or `Auto` when no Dimension tool is running.
+pub(crate) fn active_orientation(app: &SolveApp) -> DimensionOrientation {
+    app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension).map_or(DimensionOrientation::Auto, |t| t.dimension_orientation)
+}
+
+/// Cycle the active Dimension tool orientation: `Auto` → `Aligned` → `Horizontal` → `Vertical` → `Auto`.
+pub(crate) fn cycle_dimension_orientation(app: &mut SolveApp) {
+    let next = active_orientation(app).next();
+    set_dimension_orientation(app, next);
+}
+
+/// Set the Dimension tool orientation before placing, updating any live draft immediately (#26398).
+pub(crate) fn set_dimension_orientation(app: &mut SolveApp, orientation: DimensionOrientation) {
+    if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Dimension) {
+        tool.dimension_orientation = orientation;
+    }
+    PLACEMENT.with(|preview| *preview.borrow_mut() = None);
+    EDIT.with(|edit| {
+        let mut edit = edit.borrow_mut();
+        let Some(e) = edit.as_mut() else { return };
+        let Some(draft) = e.draft.as_mut() else { return };
+        if draft.orientation == orientation {
+            return;
+        }
+        if e.typed {
+            draft.orientation = orientation;
+            let expr = e.expr.clone();
+            reevaluate(app, draft, &expr);
+        } else if let Ok((param, expr, redone)) = dimension_draft(app, draft.entities.clone(), draft.at, orientation, draft.radial_diameter)
+            && !redone.driven
+        {
+            if expr != e.expr {
+                e.owned = false;
+            }
+            (e.param, e.expr, *draft) = (param, expr, redone);
+        } else {
+            draft.orientation = orientation;
+            let expr = e.expr.clone();
+            reevaluate(app, draft, &expr);
+        }
+        e.fresh = FRESH;
+    });
+}
+
+/// Keep the inline dimension editor focused after changing orientation from a panel or chip.
+pub(crate) fn restore_edit_focus(ctx: &egui::Context) {
+    if editing() {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_dim_edit")));
+    }
+}
+
+/// Compact orientation chip shown below the sketch ribbon while Sketch Dimension is active on a
+/// compatible linear target (#26398).
+fn orientation_chip(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
+    let Some(tool) = app.tool.as_ref().filter(|t| supports_orientation(app, t)) else {
+        return;
+    };
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let tokens = Tokens::get();
+    let content = crate::shell::content_rect(app, proj.rect);
+    let free = crate::shell::workspace_content(app, content);
+    let bounds = if free.is_finite() && free.is_positive() { free } else { proj.rect };
+    let ribbon_bottom = app
+        .shell
+        .cards
+        .iter()
+        .copied()
+        .chain(app.shell.ribbon_overlay)
+        .filter(|r| r.is_finite() && r.is_positive())
+        .map(|r| r.bottom() + crate::ui_kit::SHELL_GAP)
+        .fold(bounds.top() + crate::ui_kit::SHELL_GAP, f32::max);
+    let center_x = app
+        .shell
+        .cards
+        .get(1)
+        .filter(|r| r.is_finite() && r.is_positive())
+        .map_or(bounds.center().x, |ribbon| ribbon.center().x.clamp(bounds.left(), bounds.right()));
+    let anchor = egui::pos2(center_x, ribbon_bottom);
+    let options = DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
+    let mut selected = DimensionOrientation::ALL.iter().position(|choice| *choice == tool.dimension_orientation).unwrap_or(0);
+    let frame = Container::popup_frame(ui.style()).inner_margin(egui::Margin::same(1)).fill(tokens.panel);
+    let shown = Container::new(ui.ctx(), Surface::Canvas)
+        .area(egui::Id::unique("sc_dim_orientation_chip"))
+        .fixed_pos(anchor)
+        .pivot(egui::Align2::CENTER_TOP)
+        .order(egui::Order::Background)
+        .show(ui.ctx(), |ui| {
+            Container::show_backing(ui, frame, |ui| {
+                let segments = crate::ui_kit::Segments {
+                    targets: &["dim_orientation:auto", "dim_orientation:aligned", "dim_orientation:horizontal", "dim_orientation:vertical"],
+                    small: true,
+                    intrinsic: true,
+                    compact: true,
+                    ..Default::default()
+                };
+                if crate::ui_kit::segmented(ui, &mut selected, &options, segments)
+                    && let Some(&choice) = DimensionOrientation::ALL.get(selected)
+                {
+                    set_dimension_orientation(app, choice);
+                    restore_edit_focus(ui.ctx());
+                }
+            });
+        });
+    let rect = shown.response.rect;
+    if rect.is_finite() && rect.is_positive() {
+        CHIP_RECT.with(|r| r.set(Some(rect)));
+        crate::scenario::publish_rect("dim_orientation:chip", rect);
+        crate::scenario::publish_target("dim_orientation:chip", rect);
+    }
 }
 
 /// The tooltip of the sketch dimension under the pointer this frame: its parameter's name and
@@ -1371,6 +1611,10 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
     HOVER_TIP.with(|t| *t.borrow_mut() = None);
+    CHIP_RECT.with(|r| r.set(None));
+    if app.session.active_sketch.is_some() && !app.viewport.card && crate::workspace::tool_receives_input(app) {
+        orientation_chip(app, ui, proj);
+    }
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
         let mut edit = edit.borrow_mut();
@@ -1382,8 +1626,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let on_pad =
             PAD_AT.get().is_some_and(|(at, rect)| at == e.opened && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p))));
         if let Some(live) = e.live.as_mut() {
-            // The text follows the pointer once it leaves the pick.
-            let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| proj.rect.contains(*p));
+            // The text follows the pointer once it leaves the pick on the open canvas. Hovering
+            // the orientation chip or a covering panel (such as the Sketch Palette) keeps the
+            // text where it is rather than snapping it to the stale pick hover (#26398).
+            let pointer = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|p| proj.rect.contains(*p) && !over_orientation_chip(*p) && !crate::shell::covered(app, *p));
             if !live.moved && pointer.is_some_and(|p| live.origin.is_none_or(|o| o.distance(p) > 4.0)) {
                 live.moved = true;
             }
@@ -1391,6 +1639,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // Pad taps edit the value; hovering a pen outside it still places the text.
             if live.moved
                 && !on_pad
+                && pointer.is_some()
                 && let Some(at) = hover
                 && current != Some(at)
             {
@@ -1878,6 +2127,30 @@ fn edit_anchor(at: Pos2, drawable: Option<egui::Rect>, size: egui::Vec2) -> Pos2
     Pos2::new(clamp_x(right), clamp_y(below))
 }
 
+fn fits_usable(free: &crate::panel_runtime::HostUsableRegion, pos: Pos2, size: egui::Vec2) -> bool {
+    let rect = Rect::from_min_size(pos, size + vec2(EDIT_MARGIN, EDIT_MARGIN));
+    rect.is_finite() && rect.is_positive() && free.contains_rect(crate::panel_runtime::logical_rect(rect))
+}
+
+/// Like [`edit_anchor`], using the panel layout's whole free region when available: the largest
+/// single sweep slab (`drawable`) can stop at a docked panel's bottom edge, causing the box to
+/// flip above the pointer onto adjacent geometry even when the open canvas below is clear
+/// (#17992, #26398).
+fn edit_anchor_in(at: Pos2, drawable: Option<egui::Rect>, usable: Option<&crate::panel_runtime::HostUsableRegion>, size: egui::Vec2) -> Pos2 {
+    if let Some(free) = usable {
+        let (w, h) = (size.x, size.y);
+        let (right, left) = (at.x + EDIT_GAP, at.x - EDIT_GAP - w);
+        let (below, above) = (at.y + EDIT_GAP, at.y - EDIT_GAP - h);
+        for (x, y) in [(right, below), (left, below), (right, above), (left, above)] {
+            let pos = Pos2::new(x, y);
+            if fits_usable(free, pos, size) {
+                return pos;
+            }
+        }
+    }
+    edit_anchor(at, drawable, size)
+}
+
 /// How far the dimension value box or window was dragged. Kept only while it stays open, so the
 /// next opens beside its own dimension.
 fn moved_id() -> egui::Id {
@@ -1922,6 +2195,20 @@ pub(crate) fn kept_in(pos: Pos2, size: egui::Vec2, drawable: Option<egui::Rect>)
     let x = pos.x.clamp(rect.left(), (rect.right() - size.x - EDIT_MARGIN).max(rect.left()));
     let y = pos.y.clamp(rect.top(), (rect.bottom() - size.y - EDIT_MARGIN).max(rect.top()));
     if x.is_finite() && y.is_finite() { Pos2::new(x, y) } else { rect.min }
+}
+
+fn kept_in_usable(pos: Pos2, size: egui::Vec2, drawable: Option<egui::Rect>, usable: Option<&crate::panel_runtime::HostUsableRegion>) -> Pos2 {
+    if let Some(free) = usable {
+        if fits_usable(free, pos, size) {
+            return pos;
+        }
+        let need = solidcraft_engine::panels::Size { width: size.x + EDIT_MARGIN, height: size.y + EDIT_MARGIN };
+        let centre = solidcraft_engine::panels::Point { x: pos.x + need.width * 0.5, y: pos.y + need.height * 0.5 };
+        if let Some(placed) = free.place_footprint(need, centre, 0.0) {
+            return Pos2::new(placed.origin.x, placed.origin.y);
+        }
+    }
+    kept_in(pos, size, drawable)
 }
 
 /// Lets `band`, a dimension's name line, drag its box or window. Registered over the name, so a
@@ -1977,19 +2264,21 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     let mut escaped = false;
     // A type-first value sits beside its text, clear of the pointer and of the target a click
     // picks next, and it opens on the pointer's other side at the viewport's edge (#11057).
-    let drawable = app.viewport.layout.as_ref().map(|l| l.drawable).filter(|r| r.is_finite() && r.is_positive());
+    let layout = app.viewport.layout.as_ref();
+    let drawable = layout.map(|l| l.drawable).filter(|r| r.is_finite() && r.is_positive());
+    let usable = layout.and_then(|l| l.usable.as_ref());
     let popup_width = drawable.map_or(220.0, |rect| (rect.width() - 8.0).clamp(24.0, 220.0));
     // Placed by the size it was drawn at last frame (its frame's margins included), so a
     // taller box flipped above the pointer still ends short of it.
     let drawn = ctx.memory(|m| m.area_rect(egui::Id::unique("sc_dim_edit_area"))).map(|r| r.size()).filter(|s| s.is_finite());
     let size = drawn.map_or(vec2(popup_width, EDIT_HEIGHT), |s| s.max(vec2(popup_width, EDIT_HEIGHT)));
-    let opens = edit_anchor(at, drawable, size);
+    let opens = edit_anchor_in(at, drawable, usable, size);
     own_moved(ctx, e.opened);
     let anchor = if e.live.is_some() {
         set_moved(ctx, egui::Vec2::ZERO);
         opens
     } else {
-        kept_in(opens + moved(ctx), size, drawable)
+        kept_in_usable(opens + moved(ctx), size, drawable, usable)
     };
     note_shown(ctx);
     // Background: under Preferences and Report a bug (#9016), like canvas value boxes.
@@ -2084,8 +2373,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
                     let on_popup = r.hovered() || pointer_pos.is_some_and(|p| ui.min_rect().expand(4.0).contains(p));
-                    let in_viewport =
-                        pointer_pos.is_some_and(|p| app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p));
+                    let in_viewport = pointer_pos.is_some_and(|p| {
+                        app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !over_orientation_chip(p)
+                    });
                     let left_click_outside = !on_popup && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                     let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
                         && pointer_pos.is_some_and(|p| hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
@@ -2096,7 +2386,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     } else if crate::context_menu::dimension_placement_open(app) {
                         // Keep the live placement box open while its right-click radius/diameter
                         // menu is open, without stealing focus away from the menu.
-                    } else if e.fresh > 0 || on_pad || (lost_or_outside_press && press_on_reference) {
+                    } else if e.fresh > 0
+                        || on_pad
+                        || (lost_or_outside_press && press_on_reference)
+                        || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_chip))
+                    {
                         if !r.has_focus() {
                             r.request_focus();
                         }
@@ -2475,6 +2769,31 @@ mod tests {
         }
         // A view or pointer that is not a number does not panic.
         let _ = edit_anchor(pos2(f32::NAN, f32::INFINITY), Some(view), vec2(220.0, 80.0));
+    }
+
+    #[test]
+    fn edit_anchor_in_crosses_panel_strip_seams_into_open_canvas() {
+        use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+        use egui::pos2;
+        let domain = Rect::from_min_max(pos2(0.0, 100.0), pos2(1600.0, 900.0));
+        let browser = Rect::from_min_max(pos2(7.0, 107.0), pos2(257.0, 370.0));
+        let palette = Rect::from_min_max(pos2(1343.0, 107.0), pos2(1593.0, 670.0));
+        let usable = resolve_usable_region(logical_rect(domain), &[logical_rect(browser), logical_rect(palette)]).unwrap();
+        let drawable = usable
+            .free
+            .iter()
+            .max_by(|a, b| (a.size.width * a.size.height).total_cmp(&(b.size.width * b.size.height)))
+            .copied()
+            .map(egui_rect)
+            .unwrap();
+        // The single largest sweep slab ends at the right palette's bottom (y = 670), even though
+        // the middle of the canvas below y = 670 is completely clear down to y = 900.
+        assert!(drawable.bottom() <= 671.0, "largest sweep slab stops at palette bottom: {drawable:?}");
+        let size = vec2(220.0, EDIT_HEIGHT);
+        let at = pos2(760.0, 672.0);
+        let opens = edit_anchor_in(at, Some(drawable), Some(&usable), size);
+        assert_eq!(opens, pos2(790.0, 702.0), "opens below and right in the open canvas instead of flipping above");
+        assert_eq!(kept_in_usable(opens, size, Some(drawable), Some(&usable)), opens, "pinning keeps the open-canvas placement");
     }
 
     #[test]
