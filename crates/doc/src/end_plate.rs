@@ -22,6 +22,8 @@ const TOL: f64 = 1e-6;
 thread_local! {
     /// How many plates [`plate_solid`] has built (not given again) on this thread.
     static PLATE_SOLIDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many plates [`plate_solid`] was asked for (built or given again) on this thread.
+    static PLATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One fitted end: the member's planar end face, the member, and its number in the plate names
@@ -291,6 +293,8 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
 /// ([`PLATES_KEPT`]): an edit evaluates every connector after it again, and a hole tool or a
 /// symmetric plate's other hand often has a plate's numbers already.
 pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
+    #[cfg(test)]
+    PLATE_CALLS.set(PLATE_CALLS.get() + 1);
     let key = PlateKey::of(p, holes);
     let kept = PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| *k == key);
     if let Some(body) = kept {
@@ -309,24 +313,31 @@ const PLATES_KEPT: usize = 64;
 
 static PLATES: std::sync::Mutex<Recent<PlateKey, Body>> = std::sync::Mutex::new(Recent::new(PLATES_KEPT));
 
-/// What a plate solid is built from: every number of the plate and its holes, exactly. In tests
-/// also the thread, so tests running side by side never see each other's plates (they count the
-/// plates built).
+/// What a plate solid is built from: every number of the plate and its holes, exactly, and the
+/// kernel's rigor and healing, so a plate built fast is never given to certified work (nor the
+/// reverse), as the evaluation's own cache keeps them apart. In tests also the thread, so tests
+/// running side by side never see each other's plates (they count the plates built).
 #[derive(PartialEq)]
 struct PlateKey {
     bits: Vec<u64>,
+    rigor: kernel::rigor::Rigor,
+    heals: bool,
     #[cfg(test)]
     thread: std::thread::ThreadId,
 }
 
 impl PlateKey {
     fn of(p: &PlateNums, holes: &[HoleAt]) -> PlateKey {
-        let mut bits: Vec<u64> = [p.x0, p.x1, p.y0, p.y1, p.t, p.hole, p.slot, p.limit].iter().chain(&p.ch).map(|v| v.to_bits()).collect();
-        for h in holes {
-            bits.extend([h.x.to_bits(), h.y.to_bits(), u64::from(h.vertical)]);
+        // Every field by name: a field added to either is a compile error here until keyed.
+        let PlateNums { x0, x1, y0, y1, t, hole, slot, limit, ch } = *p;
+        let mut bits: Vec<u64> = [x0, x1, y0, y1, t, hole, slot, limit].iter().chain(&ch).map(|v| v.to_bits()).collect();
+        for &HoleAt { x, y, vertical } in holes {
+            bits.extend([x.to_bits(), y.to_bits(), u64::from(vertical)]);
         }
         PlateKey {
             bits,
+            rigor: kernel::rigor::rigor(),
+            heals: kernel::heals_tolerance_defects(),
             #[cfg(test)]
             thread: std::thread::current().id(),
         }
@@ -1354,6 +1365,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_plate_built_fast_is_never_given_to_certified_work() {
+        // Chamfered, so the fast build may leave faces unchecked.
+        let p = PlateNums { ch: [5.0, 1.0, 1.0, 0.5, 0.5], ..nums(0.0) };
+        let holes = [at(-30.0, 50.0, false)];
+        PLATE_SOLIDS.set(0);
+        let fast = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes)).unwrap();
+        let certified = kernel::with_rigor(kernel::rigor::Rigor::Certified, || plate_solid(&p, &holes)).unwrap();
+        assert_eq!(PLATE_SOLIDS.get(), 2, "each rigor builds its own");
+        assert!(!certified.same_shape(&fast));
+        assert!(certified.unchecked_faces().is_empty(), "{:?}", certified.unchecked_faces());
+        // Each is given again to work of its own rigor.
+        let again = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes)).unwrap();
+        assert!(again.same_shape(&fast));
+        assert!(plate_solid(&p, &holes).unwrap().same_shape(&certified));
+        assert_eq!(PLATE_SOLIDS.get(), 2);
+    }
+
+    #[test]
     fn chamfers_adding_past_the_thickness_are_refused() {
         let err = plate_solid(&square(6.0, 6.0), &[]).unwrap_err().to_string();
         assert!(err.contains("add up to the plate thickness or more"), "{err}");
@@ -1655,10 +1684,12 @@ pub(crate) mod tests {
         let kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Inward);
         let fid = doc.add_feature(kind, None).unwrap();
         PLATE_SOLIDS.set(0);
+        PLATE_CALLS.set(0);
         let (_, st) = run(&doc, fid);
-        // Two ends, one of each hand: an end plate and a face plate, never one per end. Neither
-        // plate has holes and each is symmetric, so its other hand has its very numbers and is
-        // given again ([`plate_solid`]), not built.
+        // Two ends, one of each hand: an end plate and a face plate asked for each way, never
+        // one per end. Neither plate has holes and each is symmetric, so its other hand has its
+        // very numbers and is given again ([`plate_solid`]), not built.
+        assert_eq!(PLATE_CALLS.get(), 4);
         assert_eq!(PLATE_SOLIDS.get(), 2);
         let t = bounds(&st, "T");
         assert!((t.min.x - 22.0).abs() < 1e-6 && (t.max.x - 578.0).abs() < 1e-6, "{t:?}");
