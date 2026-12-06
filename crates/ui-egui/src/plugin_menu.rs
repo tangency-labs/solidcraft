@@ -1006,7 +1006,8 @@ pub(crate) struct RibbonButton {
     /// Its accessible name and hover text: the plugin's name, and the command's when it differs.
     pub(crate) name: String,
     /// The group's package icon, or the command's icon ([`command_icon`]).
-    pub(crate) icon: String,    /// The command's description (its schema's `description`), under its name in the tooltip.
+    pub(crate) icon: String,
+    /// The command's description (its schema's `description`), under its name in the tooltip.
     /// None for a group's or a screen's button.
     pub(crate) description: Option<String>,
 }

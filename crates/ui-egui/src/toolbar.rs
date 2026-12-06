@@ -2823,8 +2823,7 @@ fn plugin_tooltip(app: &SolveApp, response: egui::Response, button: &crate::plug
     };
     response.backing_on_hover_ui(|ui| {
         let t = Tokens::get();
-        let name_width =
-            ui.painter().layout_no_wrap(button.name.clone(), crate::ui_kit::type_face::semibold(t.font_heading), t.text).size().x;
+        let name_width = ui.painter().layout_no_wrap(button.name.clone(), crate::ui_kit::type_face::semibold(t.font_heading), t.text).size().x;
         ui.set_width(280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + 12.0));
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(vec2(TOOLTIP_ICON, TOOLTIP_ICON), Sense::hover());
