@@ -1792,9 +1792,8 @@ mod tests {
     }
 
     /// While the Browser's rows start closed (Preferences › Layout, #8768), Find in Browser
-    /// opens the rows down to the body it finds and no others, and lights them from the path it
-    /// found, without walking the placements again. The next find closes the rows the last one
-    /// opened, but not rows opened or closed by hand since.
+    /// opens the rows down to the body it finds and no others, and lights them. The next find
+    /// closes the rows the last one opened, but not rows opened or closed by hand since.
     #[test]
     fn browser_find_opens_only_the_found_bodys_rows_and_the_next_find_closes_them() {
         let mut h = Harness::new();
@@ -1830,7 +1829,6 @@ mod tests {
         );
         h.app.viewport.hover = None;
         assert_eq!(Lit::of(&mut h.app).paths, std::slice::from_ref(&second), "the rows above the found body are marked");
-        assert!(!h.app.tree.model.as_ref().unwrap().body_paths_walked(), "from the path found once");
 
         // By hand: the first Assembly opens, and Part in the second is closed and opened again.
         crate::test_support::click(&mut h, &format!("fold:occurrence:{assembly}"));

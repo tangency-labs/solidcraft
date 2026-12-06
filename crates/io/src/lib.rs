@@ -529,6 +529,7 @@ pub fn flat_body_names(imp: &solidcraft_kernel::StepImport, chosen: &[String]) -
 }
 
 /// A STEP file read as an import feature.
+#[derive(Clone)]
 pub struct StepFeature {
     /// Timeline name: the root product's name, else the file name.
     pub name: String,
