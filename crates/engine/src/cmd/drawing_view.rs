@@ -1469,11 +1469,18 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let noted: Vec<u64> = record.notes.iter().filter(|n| n.anchor.view().is_some_and(|v| originals.contains(&v))).map(|n| n.id).collect();
     let sketched: Vec<u64> = record.sketches.iter().filter(|k| k.owner.view().is_some_and(|v| originals.contains(&v))).map(|k| k.id).collect();
     let placed: Vec<u64> = record.placed_symbols.iter().filter(|p| p.anchor.view().is_some_and(|v| originals.contains(&v))).map(|p| p.id).collect();
-    let mut copies =
-        (0..originals.len() + measured.len() + ballooned.len() + marked.len() + lined.len() + circled.len() + noted.len() + sketched.len() + placed.len())
-            .map(|_| record.allocate_id(&mut s.ids))
-            .collect::<solidcraft_doc::Result<Vec<u64>>>()
-            .map_err(|e| bad(COPY, e.to_string()))?;
+    let mut copies = (0..originals.len()
+        + measured.len()
+        + ballooned.len()
+        + marked.len()
+        + lined.len()
+        + circled.len()
+        + noted.len()
+        + sketched.len()
+        + placed.len())
+        .map(|_| record.allocate_id(&mut s.ids))
+        .collect::<solidcraft_doc::Result<Vec<u64>>>()
+        .map_err(|e| bad(COPY, e.to_string()))?;
     let mut dimension_copies = copies.split_off(originals.len());
     let mut balloon_copies = dimension_copies.split_off(measured.len());
     let mut mark_copies = balloon_copies.split_off(ballooned.len());

@@ -629,8 +629,8 @@ fn a_pitch_circle_needs_its_holes_face_on_and_sound_input() {
 
 #[test]
 fn a_pitch_circle_draws_one_chain_circle_and_a_radial_line_per_hole() {
-    use solidcraft_kernel::api::record::Seg2;
     use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::record::Seg2;
     let (mut s, view, rims) = plate(&bolt_circle(4, 45.0));
     let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
     let id = ids::decode(circle.as_str().unwrap()).unwrap();

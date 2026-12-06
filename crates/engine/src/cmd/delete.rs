@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, centre_circles, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -98,6 +98,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             centre_marks: None,
             centre_lines: None,
             centre_circles: None,
+            tags: None,
             placed_symbols: None,
             feature_frames: None,
             datum_features: None,
@@ -111,8 +112,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     }
     let with_projected = super::drawing_sheet::contents_delete(cmd, p, "a view goes with the views projected or cut from it")?;
     let open = s.drawing(cmd)?.clone();
-    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut centre_circles, mut placed) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut centre_circles, mut tags, mut placed) =
+        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut images, mut frames, mut datums) = (Vec::new(), Vec::new(), Vec::new());
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
@@ -133,6 +134,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             centre_lines.push(*object);
         } else if open.centre_circle(*object).is_some() {
             centre_circles.push(*object);
+        } else if open.revision_tag(*object).is_some() {
+            tags.push(*object);
         } else if open.placed_symbols.by_id(*object).is_some() {
             placed.push(*object);
         } else if open.sheet_images.by_id(*object).is_some() {
@@ -152,6 +155,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && centre_marks.is_empty()
         && centre_lines.is_empty()
         && centre_circles.is_empty()
+        && tags.is_empty()
         && placed.is_empty()
         && images.is_empty()
         && frames.is_empty()
@@ -198,6 +202,10 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     gone.centre_circles.extend(centre_circles);
     gone.centre_circles.sort_unstable();
     gone.centre_circles.dedup();
+    // A tag sits on its sheet, never in a view, so none goes with a view: only those asked for.
+    gone.tags.extend(tags);
+    gone.tags.sort_unstable();
+    gone.tags.dedup();
     gone.placed_symbols.extend(placed);
     gone.placed_symbols.sort_unstable();
     gone.placed_symbols.dedup();
@@ -236,6 +244,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         centre_marks: Some(listed(&gone.centre_marks)),
         centre_lines: Some(listed(&gone.centre_lines)),
         centre_circles: Some(listed(&gone.centre_circles)),
+        tags: Some(listed(&gone.tags)),
         placed_symbols: Some(listed(&gone.placed_symbols)),
         feature_frames: (!gone.feature_frames.is_empty()).then(|| listed(&gone.feature_frames)),
         datum_features: (!gone.datum_features.is_empty()).then(|| listed(&gone.datum_features)),
@@ -545,6 +554,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         centre_marks: None,
         centre_lines: None,
         centre_circles: None,
+        tags: None,
         placed_symbols: None,
         feature_frames: None,
         datum_features: None,
@@ -1012,6 +1022,31 @@ mod tests {
 
     fn listed(ids_of: &[u64]) -> Value {
         json!(ids_of.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>())
+    }
+
+    /// A revision tag is selected and deleted like a note: by its id, in one undo step that brings
+    /// it back; a dry run lists it and changes nothing. Its revision row stays.
+    #[test]
+    fn a_selected_revision_tag_is_deleted_in_one_undo_step() {
+        let (mut s, [front, ..], _, _, drawing) = sheet_objects();
+        let row = run(&mut s, "drawing.revision.add", json!({}))["row"].clone();
+        let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+        let tag = run(&mut s, "drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [200.0, 40.0]}))["tag"].clone();
+        let tag = ids::decode(tag.as_str().unwrap()).unwrap();
+        run(&mut s, "select.set", json!({"items": [item(drawing, tag)]}));
+        assert_eq!(s.selection, [Sel::Drawing { drawing, object: tag }]);
+        let record = s.drawing("test").unwrap().clone();
+        let (doc, steps) = (s.doc.clone(), s.undo.len());
+        let said = run(&mut s, "selection.delete", json!({"items": [item(drawing, tag)], "dry_run": true}));
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == steps, "a dry run changes nothing");
+        let reply = run(&mut s, "selection.delete", json!({"items": [item(drawing, tag)]}));
+        assert_eq!(said, reply);
+        assert_eq!((&reply["tags"], &reply["views"]), (&listed(&[tag]), &json!([])), "{reply}");
+        assert_eq!(s.undo.len(), steps + 1);
+        let d = s.drawing("test").unwrap();
+        assert!(d.revisions.tags().is_empty() && d.revisions.rows().len() == 1 && d.view(front).is_some());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.drawing("test").unwrap(), &record);
     }
 
     /// A view goes with its dimensions and balloons and the views made from it, its pictorial view

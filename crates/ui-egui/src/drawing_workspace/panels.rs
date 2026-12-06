@@ -32,13 +32,17 @@ pub(super) enum Tool {
     Projected,
     Edit(Option<u64>),
     Dimension(Option<u64>),
-    CentreMark,
     Note(Option<u64>),
     /// A feature control frame: the tool, or the editor of a placed one.
     Gdt(Option<u64>),
     /// A datum feature: the tool, or the editor of a placed one.
     Datum(Option<u64>),
     PartsList(Option<u64>),
+    Balloon(Option<u64>),
+    RevisionTag(Option<u64>),
+    CentreMark,
+    CentreLine,
+    Image,
     Export,
     Detail,
 }
@@ -47,24 +51,34 @@ impl Tool {
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::CentreMark | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::Gdt(object) | Self::Datum(object) | Self::PartsList(object) => {
-                object
-            }
+            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Detail => None,
+            Self::Edit(object)
+            | Self::Dimension(object)
+            | Self::Note(object)
+            | Self::Gdt(object)
+            | Self::Datum(object)
+            | Self::PartsList(object)
+            | Self::Balloon(object)
+            | Self::RevisionTag(object) => object,
         }
     }
 
     pub(super) fn for_command(id: &str) -> Option<Self> {
         match id {
-            "drawing.view.base" | "drawing.view.base.planned" => Some(Self::Base),
+            // Pictorial View is Base View's placement, looking isometric (#18995).
+            "drawing.view.base" | "drawing.view.base.planned" | "drawing.view.pictorial" => Some(Self::Base),
             "drawing.view.projected" | "drawing.view.projected.planned" => Some(Self::Projected),
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
-            "drawing.centre_mark" => Some(Self::CentreMark),
             "drawing.note" => Some(Self::Note(None)),
             "drawing.gdt" => Some(Self::Gdt(None)),
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
+            "drawing.balloon" => Some(Self::Balloon(None)),
+            "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
+            "drawing.centre_mark" => Some(Self::CentreMark),
+            "drawing.centre_line" => Some(Self::CentreLine),
+            "drawing.image" => Some(Self::Image),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
             _ => None,
@@ -77,11 +91,15 @@ impl Tool {
             Self::Projected => tr!("ui.drawing_panel.projected"),
             Self::Edit(_) => tr!("ui.drawing_panel.edit"),
             Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
-            Self::CentreMark => tr!("ui.drawing_panel.centre_mark"),
             Self::Note(_) => tr!("ui.drawing_panel.note"),
             Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
+            Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
+            Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
+            Self::CentreMark => tr!("ui.drawing_panel.center_mark"),
+            Self::CentreLine => tr!("ui.drawing_panel.center_line"),
+            Self::Image => tr!("ui.drawing_panel.image"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail => tr!("ui.drawing_detail.title"),
         }
@@ -112,6 +130,13 @@ pub(super) fn pending(ui: &mut egui::Ui, label: &str) {
 
 fn caption(ui: &mut egui::Ui, id: &'static str) {
     ui_kit::text(ui, tr(id), ui_kit::Text::Note(id));
+}
+
+/// A placing tool's panel ends as Dimension's and Detail View's do: a line, then Cancel, which
+/// leaves the tool.
+pub(super) fn cancel_placement(ui: &mut egui::Ui) -> bool {
+    ui.separator();
+    ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked()
 }
 
 pub(super) fn finish_placement(ui: &mut egui::Ui) -> bool {
@@ -153,7 +178,16 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::CentreMark | Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail => {}
+        Tool::Note(_)
+        | Tool::Gdt(_)
+        | Tool::Datum(_)
+        | Tool::Balloon(_)
+        | Tool::RevisionTag(_)
+        | Tool::CentreMark
+        | Tool::CentreLine
+        | Tool::Image
+        | Tool::Export
+        | Tool::Detail => {}
         Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
     None

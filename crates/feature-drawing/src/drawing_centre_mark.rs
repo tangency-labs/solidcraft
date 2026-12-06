@@ -68,7 +68,9 @@ pub fn pitch_circle(centre_mm: Vec2, radius_mm: f64, holes: &[(Vec2, f64)], over
     let radial = |at: Vec2| {
         let out = at - centre_mm;
         let len = out.len();
-        (at.is_finite() && len.is_finite() && len > 0.0).then(|| out * (1.0 / len)).ok_or(Invalid("a hole must be finite and away from the circle's centre"))
+        (at.is_finite() && len.is_finite() && len > 0.0)
+            .then(|| out * (1.0 / len))
+            .ok_or(Invalid("a hole must be finite and away from the circle's centre"))
     };
     let first = holes.first().ok_or(Invalid("a pitch circle needs at least one hole"))?.0;
     let toward = radial(first)?;
