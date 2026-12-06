@@ -54,7 +54,9 @@ and segments, or **CAD diagnostics** to run a CAD check.
    be refined. A mirrored face moves with its partner. If they share a seam,
    the drag follows the mirror plane to keep the seam joined.
    Enable **Soft selection** to influence nearby connected points with a radius
-   and falloff. Pinned source rims remain fixed. **Snap translations** quantises
+   and falloff. Pinned source rims remain fixed. On a Form with an extruded trim
+   wall, soft selection works while its influence stays clear of the wall's two
+   outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
@@ -67,6 +69,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    Desktop drags on refined forms process the latest transform target in the
    background. Release accepts the final target and Escape cancels the gesture.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
+   In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
    Delete faces and Dissolve edge act immediately and can be undone.

@@ -18,6 +18,7 @@ pub(crate) fn imported_box() -> Session {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: Some([0.2, 0.5, 0.8]),
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -215,11 +216,33 @@ fn edits_share_an_imported_meshs_triangles_with_undo() {
         triangles: vec![0, 0, 0].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     })
     .unwrap();
     assert_eq!(saved, json!({"name":"M","positions":[1.5,2.0,3.0],"triangles":[0,0,0]}));
     let back: MeshData = serde_json::from_value(saved).unwrap();
     assert_eq!(&back.positions[..], &[1.5, 2.0, 3.0]);
+}
+
+#[test]
+fn fan_diagonals_round_trip_and_an_older_design_has_none() {
+    // Marks save as plain pairs of vertex indices and come back as they went (#26924).
+    let saved = serde_json::to_value(MeshData {
+        name: "Quad".into(),
+        positions: vec![0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.].into(),
+        triangles: vec![0, 1, 2, 0, 2, 3].into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: vec![0, 2].into(),
+    })
+    .unwrap();
+    assert_eq!(saved["fan_diagonals"], json!([0, 2]));
+    let back: MeshData = serde_json::from_value(saved).unwrap();
+    assert_eq!(&back.fan_diagonals[..], &[0, 2]);
+    // What an older design holds: no key at all, and the mesh loads with no marks.
+    let old = json!({"name":"Box","positions":[0.,0.,0.,1.,0.,0.,0.,1.,0.],"triangles":[0,1,2]});
+    let back: MeshData = serde_json::from_value(old).unwrap();
+    assert!(back.fan_diagonals.is_empty());
 }
 
 #[test]
@@ -270,6 +293,7 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
                 triangles: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -309,6 +333,7 @@ fn damaged_box() -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -407,6 +432,7 @@ fn cube_mesh(damage: impl Fn(&mut Vec<f64>, &mut Vec<u32>)) -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -1185,6 +1211,7 @@ fn open_in_easyprint_reports_a_host_that_cannot_start_and_a_model_over_the_limit
                 triangles: [0u32, 1, 2].repeat(2_100_000).into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -1317,6 +1344,7 @@ fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported bracket"),
@@ -1640,4 +1668,89 @@ fn cut_naming_a_mesh_is_refused_naming_convert_mesh() {
         .to_string();
     assert!(error.contains("Convert Mesh"), "{error}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A 10 mm block whose top carries a needle: the facet A B M, with M 0.0003 µm off the middle
+/// of the 10 mm side A-B. Flat with the top, the needle joined the facet A M X1, which shares only
+/// half of A-B, and the face's outline ran A to B and back B to M along one line (#18259). Level,
+/// conversion refused the block ("Bad Loop Orient"); tilted, it converted and the first cut was
+/// refused ("Face has partially Coincident Edges"). The needle is now a sliver like a facet of no
+/// area: welding drops it and splits the front facet at M.
+fn needle_block(positions: Vec<f64>) -> Session {
+    let triangles =
+        vec![0, 1, 2, 0, 2, 3, 2, 1, 4, 2, 4, 3, 1, 0, 5, 1, 5, 6, 4, 1, 6, 4, 6, 8, 3, 4, 8, 3, 8, 7, 0, 3, 7, 0, 7, 5, 5, 7, 8, 5, 8, 6];
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "needle-block.obj".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+#[test]
+fn a_needle_flat_with_its_neighbour_converts_to_a_solid_that_takes_a_hole() {
+    // Corners A B M X1 X2 on top (X2 2 mm lower), then the four bottom corners under A B X1 X2.
+    let level = vec![0., 0., 10., 10., 0., 10., 5., 3e-7, 10., 0., 10., 10., 10., 10., 8., 0., 0., 0., 10., 0., 0., 0., 10., 0., 10., 10., 0.];
+    // The same block turned 17 degrees about (1, 2, 3) and moved, written out in full: the defect
+    // depends on the last bits of the coordinates.
+    let tilted = vec![
+        105.59993716387852,
+        127.40499208254448,
+        15.34394555701084,
+        115.19419561210671,
+        129.81160260686767,
+        13.874785724719311,
+        110.3970663195396,
+        128.6082976353428,
+        14.609365669924923,
+        103.31817019394664,
+        137.09288319656616,
+        16.312607137640345,
+        112.58114360939912,
+        139.61831990438046,
+        12.874658193946646,
+        103.943512,
+        127.999123,
+        5.5,
+        113.53777044822819,
+        130.4057335243232,
+        4.030840167708471,
+        101.66174503006812,
+        137.68701411402168,
+        6.468661580629504,
+        111.25600347829631,
+        140.0936246383449,
+        4.999501748337973,
+    ];
+    // A point on the top facet A M X1: (1.5, 3, 10) in the block's own frame.
+    for (name, positions, hole) in [("level", level, [1.5, 3., 10.]), ("tilted", tilted, [106.35454584, 130.672350995, 15.414170056])] {
+        let mut s = needle_block(positions);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": false}));
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh(), "{name}");
+            assert!(solid.validity().is_empty(), "{name}: {:?}", solid.validity());
+        }
+        // The top is 25 mm² at 10 mm and 75 mm² sloping from 10 to 8 mm with mean height 28/3:
+        // 250 + 700 = 950 mm³. The needle (1.5e-6 mm²) and splitting the front facet at M
+        // (at most the weld distance, 1.8e-6 mm, over 50 mm²) move it by less than 1e-4 mm³.
+        let before = volume(&mut s);
+        assert!((before - 950.).abs() < 1e-4, "{name}: {before}");
+        run(&mut s, "solid.hole", json!({"position": hole, "diameter": "1 mm", "depth": "2 mm", "targets": ["Mesh"]}));
+        let removed = before - volume(&mut s);
+        let drilled = std::f64::consts::PI * 0.25 * 2.;
+        assert!((removed - drilled).abs() < 1e-6, "{name}: removed {removed}, a 1 x 2 mm hole is {drilled}");
+    }
 }

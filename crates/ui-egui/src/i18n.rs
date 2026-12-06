@@ -160,9 +160,33 @@ fn split_numbered_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(number)
 }
 
+/// Split a numbered name followed by a split piece, for example `Body1 (1)`.
+fn split_piece_suffix(text: &str) -> Option<(&str, &str)> {
+    let (base, suffix) = if let Some(base) = text.strip_suffix(')') {
+        let (base, number) = base.rsplit_once(" (")?;
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (base, number)
+    } else {
+        let base = text.strip_suffix('）')?;
+        let (base, number) = base.rsplit_once('（')?;
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (base, number)
+    };
+    (!base.is_empty()).then_some((base, suffix))
+}
+
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
 /// `Component3`, `Extrude1`, `Chamfer1`, …), translated.
 fn default_name(locale: Locale, text: &str) -> Option<String> {
+    if let Some((base, number)) = split_piece_suffix(text)
+        && let Some(base) = default_name(locale, base)
+    {
+        return Some(locale.format("browser.split_piece", &[("name", &base), ("number", number)]));
+    }
     if text == "Untitled" {
         return Some(tr!(locale, "ui.untitled").to_string());
     }
@@ -869,6 +893,9 @@ mod tests {
         assert_eq!(tr_name("לוח"), "לוח", "one word is shown as it is");
         assert_eq!(tr_name("Top plate"), "Top plate", "Latin is shown as it is");
         assert_eq!(tr_name("Body2"), tr_by_id("browser.body_name").replace("{number}", "2"), "default names stay translated");
+        let body = tr_by_id("browser.body_name").replace("{number}", "1");
+        let expected = tr_by_id("browser.split_piece").replace("{name}", &body).replace("{number}", "1");
+        assert_eq!(tr_name("Body1 (1)"), expected, "split pieces of default names stay translated");
         let _arabic = scope("ar");
         assert_eq!(tr_name("لوحة علوية صغيرة"), "صغيرة علوية لوحة");
     }
@@ -1522,6 +1549,32 @@ mod tests {
         assert_eq!(japanese.text("ui.weld.type.fillet"), "すみ肉");
     }
 
+    /// Narrow panel-specific keys read by id must not override generic English-text labels
+    /// (Close, Web, Frame, Layout, Update), and sheet-metal flange bend direction keeps its
+    /// own message separate from fillet turns.
+    #[test]
+    fn narrow_panel_words_do_not_replace_generic_labels() {
+        install();
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.label("Close"), japanese.text("ui.close"));
+        assert_ne!(japanese.label("Close"), japanese.text("ui.fit_close"));
+        assert_eq!(japanese.label("Web"), japanese.text("cmd.solid_web"));
+        assert_ne!(japanese.label("Web"), japanese.text("ui.cell_grid.web"));
+        assert_eq!(japanese.label("Frame"), japanese.text("render.ribbon_frame"));
+        assert_ne!(japanese.label("Frame"), japanese.text("ui.properties.frame"));
+        assert_ne!(japanese.label("Frame"), japanese.text("render.stage_frame"));
+        assert_eq!(japanese.label("Layout"), japanese.text("app_bar.layout"));
+        assert_ne!(japanese.label("Layout"), japanese.text("ui.tab_slot.layout"));
+        assert_eq!(japanese.label("Update"), japanese.text("plugin_update.update"));
+        assert_ne!(japanese.label("Update"), japanese.text("update.button"));
+        // Each narrow key still translates when read by its own id.
+        assert_eq!(japanese.text("ui.fit_close"), "1級（小）");
+        assert_eq!(japanese.text("ui.cell_grid.web"), "壁の厚さ");
+        assert_eq!(japanese.text("ui.properties.frame"), "基準座標系");
+        assert_eq!(japanese.text("sheet.flange.turn_direction"), "曲げ方向");
+        assert_eq!(Locale::for_language("en").text("sheet.flange.turn_direction"), "Turns");
+    }
+
     /// "Quantity" is the number of instances in the pattern dialogs and the plotted value in the
     /// motion study (#6538): each meaning has its own entry, and the label is the count.
     #[test]
@@ -1890,6 +1943,9 @@ mod tests {
         assert_eq!(ja.dynamic("Sketch1"), "スケッチ1");
         assert_eq!(ja.dynamic("Body2"), "ボディ2");
         assert_eq!(ja.dynamic("Component12"), "コンポーネント12");
+        assert_eq!(ja.dynamic("Body1 (1)"), "ボディ1（1）");
+        assert_eq!(ja.dynamic("Sketch2 (3)"), "スケッチ2（3）");
+        assert_eq!(ja.given_name("My part (1)"), "My part (1)", "a custom name stays as it is");
         assert_eq!(ja.dynamic("Units: mm"), "単位: mm");
         assert_eq!(ja.dynamic("Precision: 3"), "精度: 3");
         assert_eq!(ja.dynamic("Parameters (5)"), "パラメータ (5)");
@@ -2389,6 +2445,7 @@ mod tests {
         KitCall { name: "toggle_icon", args: &[2], id: false, trim: &[] },
         // table.rs
         KitCall { name: "Column::new", args: &[0], id: false, trim: &[] },
+        KitCall { name: "plus_button", args: &[1], id: false, trim: &[] },
         KitCall { name: ".add_prompt", args: &[1, 2], id: false, trim: &[] },
         // every `Window`, `Confirm` and `Panel` action row ends in the kit footer
         KitCall { name: ".actions", args: &[0, 1, 2], id: false, trim: &[] },

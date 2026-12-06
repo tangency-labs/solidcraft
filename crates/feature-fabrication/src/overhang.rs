@@ -295,7 +295,7 @@ fn refine_panel(f: &mut impl FnMut(f64) -> Option<f64>, left: (f64, f64), middle
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_kernel::{box_solid, extrude, transform_matrix};
+    use solidcraft_kernel::{box_solid, extrude, fillet, transform_matrix};
     use solidcraft_math::{Loop2, Plane, Region2, Seg2, Vec2, Vec2Geom};
 
     use super::*;
@@ -326,6 +326,30 @@ mod tests {
         assert_eq!(row.steepest_angle_deg, 90.0);
         assert!((row.lowest_point_mm[2] - 3.0).abs() < 1e-8);
         assert!(report_body(&lip, DEFAULTS, 3.0)?.faces.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upward_top_fillet_is_checked_and_the_flipped_fillet_is_measured() -> Result<()> {
+        let width = 40.0;
+        let radius = 5.0;
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, width, 20.0))?;
+        let block = fillet(&block, &[Vec3::new(0.0, width / 2.0, 20.0)], radius)?;
+        let bounds = block.exact_bounds()?;
+
+        let down = report_body(&block, Settings { direction: -Vec3::Z, ..DEFAULTS }, -bounds.max.z)?;
+        assert!(down.unchecked_faces.is_empty(), "{down:?}");
+        let [row] = down.faces.as_slice() else { panic!("expected just the curved overhang in {down:?}") };
+        assert!(block.face_plane_normal(row.face)?.is_none(), "expected a curved face: {row:?}");
+        // Half the quarter-round is steeper than 45°. The plate band removes the arc
+        // within radius * (1 - cos(angle)) of the contact point.
+        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / radius).acos();
+        let expected = width * radius * (std::f64::consts::FRAC_PI_4 - plate_angle);
+        assert!((row.area_mm2 - expected).abs() < 0.1, "{row:?}, expected {expected}");
+
+        let up = report_body(&block, DEFAULTS, bounds.min.z)?;
+        assert!(up.faces.is_empty(), "{up:?}");
+        assert!(up.unchecked_faces.is_empty(), "{up:?}");
         Ok(())
     }
 

@@ -938,6 +938,10 @@ pub struct GpuScene {
     /// See-through bodies and faces (appearance opacity below 1), closed and outward-wound:
     /// their far sides are drawn first, then their near sides, so they read like glass.
     pub glass: Vec<u8>,
+    /// The triangles of `glass` that belong to closed bodies, again: drawn only in a section's
+    /// crossing count, fill and cap ([`Cut`]), so a see-through body's cut is material, opaque
+    /// and hatched like any closed body's (#20870), while `glass` draws its faces see-through.
+    pub cut_glass: Vec<u8>,
     /// Depth-tested lines.
     pub lines: Vec<u8>,
     /// Sketch ink capsules. Fully covered pixels write depth, and partial coverage blends over them.
@@ -1176,8 +1180,8 @@ pub struct BlockBytes {
     /// out of the draws ([`Batches::cull`]). Vertices outside every span are always drawn.
     pub bodies: Arc<Vec<BodySpan>>,
     pub opaque: Arc<Vec<std::ops::Range<u32>>>,
-    /// The opaque runs of closed bodies: what a section's crossing count draws (see
-    /// [`PlannedBody::closed`]).
+    /// The opaque and see-through runs of closed bodies: what a section's crossing count, fill
+    /// and cap draw (see [`PlannedBody::closed`]).
     pub closed: Arc<Vec<std::ops::Range<u32>>>,
     pub glass: Arc<Vec<std::ops::Range<u32>>>,
     pub faded: Arc<Vec<std::ops::Range<u32>>>,
@@ -1354,7 +1358,9 @@ impl BlockBuilder {
             TriClass::Pbr => &mut self.pbr,
         };
         extend_runs(runs, at);
-        if class == TriClass::Opaque && !self.open {
+        // A closed body's see-through faces count too: its cut is capped whatever its look
+        // (#20870), and its faces of both classes together are what close it.
+        if matches!(class, TriClass::Opaque | TriClass::Glass) && !self.open {
             extend_runs(&mut self.closed, at);
         }
     }
@@ -1478,6 +1484,13 @@ impl GpuScene {
         let _ = self.lines.try_reserve(lines.saturating_mul(LINE_SIZE));
         let _ = self.hidden.try_reserve(hidden.saturating_mul(LINE_SIZE));
     }
+    /// A vertex of a closed see-through body: into `glass`, and into `cut_glass` for a section's
+    /// cap ([`GpuScene::cut_glass`]); `value` as [`GpuScene::glass_tri_value`] takes it.
+    pub fn closed_glass_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: Option<f32>) {
+        let value = value.map_or(NO_VALUE, f32::to_bits);
+        push_tri(&mut self.glass, p, n, c, value);
+        push_tri(&mut self.cut_glass, p, n, c, value);
+    }
     pub fn glass_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex) {
         for v in p.iter().chain(&n) {
             self.glass.extend_from_slice(&v.to_le_bytes());
@@ -1578,6 +1591,11 @@ pub struct GpuImage {
     /// Bottom-left, bottom-right, top-right, top-left of the image.
     pub corners: [[f32; 3]; 4],
     pub opacity: f32,
+}
+
+/// Texture dimensions are adapter limits, independently of the source image's tracing grid.
+fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
+    w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
 }
 
 /// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
@@ -2267,7 +2285,8 @@ impl BlockGpu {
         self.draw_runs(pass, self.class(class), self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
     }
 
-    /// Draw the closed bodies' opaque triangles ([`BlockBytes::closed`]), as [`BlockGpu::draw`].
+    /// Draw the closed bodies' opaque and see-through triangles ([`BlockBytes::closed`]), as
+    /// [`BlockGpu::draw`].
     fn draw_closed(&self, pass: &mut wgpu::RenderPass<'_>, tally: &Tally) {
         self.draw_runs(pass, self.closed.as_ref(), None, tally);
     }
@@ -2586,6 +2605,8 @@ struct Batches {
     tris: Option<Batch>,
     /// [`GpuScene::open_tris`].
     open_tris: Option<Batch>,
+    /// [`GpuScene::cut_glass`].
+    cut_glass: Option<Batch>,
     /// [`GpuScene::hover_faces`].
     hover_faces: Option<Batch>,
     hover_face_instanced: Vec<InstancedDraw>,
@@ -2898,6 +2919,7 @@ impl Batches {
             self.ground_input = sc.ground_ao;
             self.tris = own("sc_tris", &sc.tris, TRI_SIZE);
             self.open_tris = own("sc_open_tris", &sc.open_tris, TRI_SIZE);
+            self.cut_glass = own("sc_cut_glass", &sc.cut_glass, TRI_SIZE);
             self.hover_faces = own("sc_hover_faces", &sc.hover_faces, TRI_SIZE);
             self.pbr = own("sc_pbr", &sc.pbr, PBR_SIZE);
             self.trans = own("sc_trans", &sc.trans, TRI_SIZE);
@@ -5582,7 +5604,7 @@ impl Renderer {
         res.quads.clear();
         for img in &cb.images {
             let [w, h] = img.size;
-            if w == 0 || h == 0 || img.rgba.len() != (w as usize) * (h as usize) * 4 {
+            if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
                 continue;
             }
             if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
@@ -5826,9 +5848,13 @@ impl Renderer {
         pass.set_bind_group(1, &res.access_bind, &[]);
         pass.set_bind_group(2, &res.ao.maps.bind, &[]);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
-        // `counting`: only closed bodies, for a section's crossing count, fill and cap ([`Cut`]).
+        // `counting`: only closed bodies, for a section's crossing count, fill and cap ([`Cut`]),
+        // the see-through ones too: their cut is material, capped and hatched (#20870).
         let planned = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
-            for d in b.planned.iter().filter(|d| d.class == TriClass::Opaque && (d.closed || !counting)) {
+            let drawn = |d: &&PlannedDraw| {
+                if counting { d.closed && matches!(d.class, TriClass::Opaque | TriClass::Glass) } else { d.class == TriClass::Opaque }
+            };
+            for d in b.planned.iter().filter(drawn) {
                 pass.set_pipeline(p);
                 pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
                 pass.set_vertex_buffer(1, d.colors.slice(..));
@@ -5841,6 +5867,9 @@ impl Renderer {
         let instanced =
             |pass: &mut wgpu::RenderPass<'static>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
                 b.draw_instanced(pass, InstanceLook::Opaque, counting, smooth, flat, tally);
+                if counting {
+                    b.draw_instanced(pass, InstanceLook::Glass, true, smooth, flat, tally);
+                }
             };
         // Whole highlighted bodies: the model's own evaluated plan triangles, drawn again in a
         // highlight colour (the pipeline adds or replaces the vertex colour).
@@ -5896,6 +5925,7 @@ impl Renderer {
                     pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
                     tris(pass, pick(cut), &m.tris);
                     if closed_only {
+                        tris(pass, pick(cut), &m.cut_glass);
                         for block in m.block_order.iter().filter_map(|k| m.blocks.get(k)).filter(|b| b.closed.is_some()) {
                             pass.set_pipeline(pick(cut));
                             block.draw_closed(pass, tally);
@@ -5909,6 +5939,7 @@ impl Renderer {
                     in_moving(pass, &|pass, mv| {
                         tris(pass, pick(cut), &mv.tris);
                         if closed_only {
+                            tris(pass, pick(cut), &mv.cut_glass);
                             for block in mv.block_order.iter().filter_map(|k| mv.blocks.get(k)).filter(|b| b.closed.is_some()) {
                                 pass.set_pipeline(pick(cut));
                                 block.draw_closed(pass, tally);
@@ -5922,7 +5953,9 @@ impl Renderer {
                     });
                     pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
                     tris(pass, pick(cut), &pv.tris);
-                    if !closed_only {
+                    if closed_only {
+                        tris(pass, pick(cut), &pv.cut_glass);
+                    } else {
                         tris(pass, pick(cut), &pv.open_tris);
                     }
                 };
@@ -7695,6 +7728,16 @@ mod tests {
         assert!(placed_box_in_view(&super::motions::after(&motions.of(3), &placement), &near, &vp), "the placement moved into the view");
     }
 
+    #[test]
+    fn canvas_images_obey_device_dimensions_and_checked_byte_counts() {
+        assert!(super::canvas_image_bytes_fit([4, 2], 32, 4));
+        assert!(!super::canvas_image_bytes_fit([5, 1], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([1, 5], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([0, 1], 0, 4));
+        assert!(!super::canvas_image_bytes_fit([4, 2], 31, 4));
+        assert!(!super::canvas_image_bytes_fit([u32::MAX, u32::MAX], usize::MAX, u32::MAX));
+    }
+
     fn image(version: u64) -> super::GpuImage {
         super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0 }
     }
@@ -8251,6 +8294,26 @@ mod glass_tests {
         let edited = take(&mut r, 2, scene(material(0.6)));
         assert_eq!(edited.geometry, 0, "a material edit uploads no geometry: {edited:?}");
         assert_eq!(edited.palette, u64::from(MATERIAL_TEXEL_ROWS * PALETTE_WIDTH * 16), "one row of materials (its texel rows): {edited:?}");
+    }
+
+    /// #20870: what a section's crossing count, fill and cap draw of a block
+    /// ([`BlockBytes::closed`]) is every opaque and see-through triangle of its closed bodies,
+    /// so a see-through body's cut is capped and a body with faces of both kinds still closes;
+    /// faded triangles and open bodies' triangles stay out.
+    #[test]
+    fn a_blocks_closed_runs_hold_its_closed_bodies_see_through_triangles_too() {
+        let tri = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut b = BlockBuilder::default();
+        for class in [TriClass::Opaque, TriClass::Glass, TriClass::Faded, TriClass::Glass] {
+            b.triangle(tri, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), class);
+        }
+        b.open_body(true);
+        for class in [TriClass::Opaque, TriClass::Glass] {
+            b.triangle(tri, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), class);
+        }
+        let bytes = b.freeze();
+        assert_eq!(*bytes.closed, vec![0..6, 9..12], "the closed body's opaque and see-through triangles");
+        assert_eq!(*bytes.glass, vec![3..6, 9..12, 15..18]);
     }
 
     /// Without order-independent transparency, the sorted glass stream is kept while the blocks'

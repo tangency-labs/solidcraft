@@ -65,13 +65,14 @@ use crate::geom::attribute::ObjectKey;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::expansion as exact;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::VolumeSign;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
-use crate::offset::offset_executive::p1::{OffsetExecutive, OffsetOperation};
+use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
 use crate::offset::offset_executive::p2::OffsetNotifications;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::{self, AnalyticSupport};
@@ -83,11 +84,12 @@ use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2;
 use crate::topology::brep::p5;
+use crate::topology::brep::p9;
 use crate::topology::brep::validation::{self, FailureClass};
 use crate::topology::edge::NotificationStores;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId};
 
 pub use crate::offset::offset_executive::p2::local_operation_simple;
 
@@ -247,9 +249,9 @@ fn rims_by_end(
     b: &Brep,
     face: FaceId,
     (frame, middle): (Axis2Placement, f64),
-    cuts: &[crate::topology::EdgeId],
-) -> Result<[Vec<crate::topology::EdgeId>; 2]> {
-    let mut rims: [Vec<crate::topology::EdgeId>; 2] = [Vec::new(), Vec::new()];
+    cuts: &[EdgeId],
+) -> Result<[Vec<EdgeId>; 2]> {
+    let mut rims: [Vec<EdgeId>; 2] = [Vec::new(), Vec::new()];
     for e in face4::edges(b, face, None, false, None)? {
         // (#18252) a cut across the wall is no rim
         if cuts.contains(&e) {
@@ -505,7 +507,7 @@ fn complete_cylinder_boundary(
 struct SideBoundary {
     /// (#18252) The edges of the wall's loop that run across it, off its box's sides: where
     /// recesses (a notch through a rim) cut into it.
-    cuts: Vec<crate::topology::EdgeId>,
+    cuts: Vec<EdgeId>,
     /// The planar faces across its rims.
     ends: Vec<FaceId>,
 }
@@ -734,7 +736,7 @@ impl OldWall {
         k: &Kernel,
         b: &Brep,
         g: FaceId,
-        wall_edges: &[crate::topology::EdgeId],
+        wall_edges: &[EdgeId],
         wall_vertices: &[crate::topology::VertexId],
     ) -> Result<bool> {
         let Some(surface) = face_ops::surface(b, g)? else {
@@ -806,7 +808,7 @@ impl OldWall {
         &self,
         k: &Kernel,
         b: &Brep,
-        e: crate::topology::EdgeId,
+        e: EdgeId,
         wall_vertices: &[crate::topology::VertexId],
     ) -> Result<bool> {
         use crate::curve::curve::CurveKind;
@@ -1405,16 +1407,36 @@ fn local_operation_on(
     // (not upstream, #19904) a band between two faces that the move closes is refused
     // by name before anything is built: its edges would pass over each other and turn it
     // inside out, which only the final check would find, without saying which face or how far
-    if let Some((face, beside, largest)) = closing_band(b, &all_faces, &new_list)? {
-        return Err(Failure::new(
-            OP,
-            OffsetFailure::FaceCloses {
-                face,
-                beside,
-                largest,
-            },
-        )
-        .into_error());
+    // (not upstream, #19904) a band that does not move itself, of one edge on each of its
+    // two neighbours, is closed by the move before it ends: past that its neighbours meet
+    // directly (the edge event of the meridian's wavefront), so it gets no offset face and
+    // they are mated across it. Any other band that closes, or a second event once one band
+    // is gone, is refused as before
+    let mut gone: Vec<(FaceId, [FaceId; 2])> = Vec::new();
+    let mut bands: Vec<EliminatedBand> = Vec::new();
+    while let Some((face, beside, largest)) = closing_band(b, &all_faces, &new_list, &gone)? {
+        let rails = if gone.is_empty() && !moving.contains(&face) {
+            band_pairs(k, b, face, beside, notifications)?
+        } else {
+            None
+        };
+        let Some(rails) = rails else {
+            return Err(Failure::new(
+                OP,
+                OffsetFailure::FaceCloses {
+                    face,
+                    beside,
+                    largest,
+                },
+            )
+            .into_error());
+        };
+        gone.push((face, beside));
+        bands.push(EliminatedBand {
+            face,
+            beside,
+            pairs: rails,
+        });
     }
 
     // the Brep's bounding sphere gives the executive an offset distance it does not use
@@ -1434,6 +1456,7 @@ fn local_operation_on(
     // vertices' faces all keep their surfaces are kept as they are, not intersected again
     // (`OffsetExecutive::keeps_edge`).
     executive.set_local_surfaces(&all_faces, new_list, &moved);
+    executive.set_eliminated_bands(&bands);
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
     // extend/intersect to fill new convex edge gaps rather than adding a fillet
@@ -1720,11 +1743,15 @@ fn closing_band(
     b: &Brep,
     faces: &[FaceId],
     surfaces: &[Surface],
+    gone: &[(FaceId, [FaceId; 2])],
 ) -> Result<Option<(FaceId, [FaceId; 2], f64)>> {
     let tolerance = b.tolerance();
     let index = |f: FaceId| faces.iter().position(|&g| g == f);
     let mut first: Option<(f64, FaceId, [FaceId; 2], f64)> = None;
     for &face in faces {
+        if gone.iter().any(|&(g, _)| g == face) {
+            continue;
+        }
         let mut beside = Vec::new();
         let mut band = true;
         for e in face4::edges(b, face, None, false, None)? {
@@ -1738,6 +1765,12 @@ fn closing_band(
             else {
                 band = false;
                 break;
+            };
+            // across a band already gone, the face beyond it
+            let other = match gone.iter().find(|&&(g, _)| g == other) {
+                Some(&(_, [x, y])) if x == face => y,
+                Some(&(_, [x, _])) => x,
+                None => other,
             };
             if !beside.contains(&other) {
                 beside.push(other);
@@ -1824,6 +1857,194 @@ fn closing_band(
         }
     }
     Ok(first.map(|(_, face, beside, largest)| (face, beside, largest)))
+}
+
+/// (not upstream, #19904) The rails of band `face` between `p` and `q` ([`closing_band`]), in
+/// opposite pairs: its edges but its seams, each shared with `p` or with `q`, are arcs of
+/// circles about the axis of the three coaxial surfaces (each side the meeting of the band's
+/// surface with a neighbour's), and an arc on one side is opposite the arc on the other side
+/// over the same angles. Each side is first split where the other has a vertex and it has
+/// none (each neighbour's seam meets its side at its own angle; a split adds a vertex on
+/// the edge's own curve and changes no surface), so the two sides are cut at the same angles;
+/// arcs are then paired by the angle of their middles. `None` (nothing split) where an edge of
+/// the band but a seam is on neither neighbour, a side has no edge, or the sides do not come
+/// out in matching arcs.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curve drops and evaluations and the edge split.
+fn band_pairs(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    [p, q]: [FaceId; 2],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<Option<Vec<(EdgeId, EdgeId)>>> {
+    let tolerance = b.tolerance();
+    let sides = |b: &Brep| -> Result<Option<[Vec<EdgeId>; 2]>> {
+        let (mut on_p, mut on_q) = (Vec::new(), Vec::new());
+        for e in face4::edges(b, face, None, false, None)? {
+            let across = crate::topology::edge::faces(b, e, None)?;
+            if across.contains(&p) {
+                on_p.push(e);
+            } else if across.contains(&q) {
+                on_q.push(e);
+            } else if !across.iter().all(|&f| f == face) {
+                return Ok(None);
+            }
+        }
+        Ok((!on_p.is_empty() && !on_q.is_empty()).then_some([on_p, on_q]))
+    };
+    let Some(mut both) = sides(b)? else {
+        return Ok(None);
+    };
+    // the axis: the first cylinder's or cone's of the three
+    let mut axis = None;
+    for f in [face, p, q] {
+        if let Some(s) = face_ops::surface(b, f)? {
+            if let Some(
+                AnalyticSupport::Cylinder { placement, .. }
+                | AnalyticSupport::Cone { placement, .. },
+            ) = AnalyticSupport::of(s)
+            {
+                axis = Some((placement.origin(), placement.z_axis()));
+                break;
+            }
+        }
+    }
+    let Some((origin, axis)) = axis else {
+        return Ok(None);
+    };
+    // a point's height along the axis, distance from it and unit direction away from it
+    let polar = |x: Vec3| {
+        let d = x - origin;
+        let h = d.dot(axis);
+        let radial = d - axis * h;
+        let r = radial.length();
+        (h, r, (r > 0.0).then(|| radial * (1.0 / r)))
+    };
+    let vertices_of = |b: &Brep, edges: &[EdgeId]| -> Result<Vec<Vec3>> {
+        let mut points = Vec::new();
+        for &e in edges {
+            let (s, t) = crate::topology::edge::start_end_vertices(b, e)?;
+            for v in [s, t].into_iter().flatten() {
+                points.push(crate::topology::vertex::point(b, v)?);
+            }
+        }
+        Ok(points)
+    };
+    // each side split at the angles of the other's vertices
+    for (this, other) in [(0usize, 1usize), (1, 0)] {
+        let (Some(here), Some(there)) = (both.get(this).cloned(), both.get(other).cloned()) else {
+            return Ok(None);
+        };
+        let own = vertices_of(b, &here)?;
+        let Some(&first) = own.first() else {
+            return Ok(None);
+        };
+        let (h, r, _) = polar(first);
+        for x in vertices_of(b, &there)? {
+            let Some(u) = polar(x).2 else {
+                return Ok(None);
+            };
+            let at = origin + axis * h + u * r;
+            if vertices_of(
+                b,
+                &sides(b)?
+                    .and_then(|s| s.get(this).cloned())
+                    .unwrap_or_default(),
+            )?
+            .iter()
+            .any(|v| v.distance(at) <= tolerance)
+            {
+                continue;
+            }
+            let mut split = None;
+            for e in sides(b)?
+                .and_then(|s| s.get(this).cloned())
+                .unwrap_or_default()
+            {
+                let Some(curve) = crate::topology::edge::curve(b, e)? else {
+                    continue;
+                };
+                let interval = crate::topology::edge::interval(b, e)?;
+                let dropped = curve.drop_point(
+                    k,
+                    &interval,
+                    at,
+                    None,
+                    tolerance,
+                    None,
+                    SolverOperation::Minimize,
+                )?;
+                if dropped.success && dropped.distance <= tolerance {
+                    split = Some((e, dropped.parameter));
+                    break;
+                }
+            }
+            let Some((e, parameter)) = split else {
+                return Ok(None);
+            };
+            let editing = b.editing_enabled();
+            b.set_editing_enabled(true);
+            let made = p9::make_vertex_split_edge_with_kernel_context(
+                k,
+                b,
+                e,
+                parameter,
+                &mut NotificationStores {
+                    records: &mut *notifications.records,
+                    attributes: &mut *notifications.attributes,
+                    key_of: notifications.original_key_of,
+                },
+                notifications.original_curve_ref,
+            );
+            b.set_editing_enabled(editing);
+            if !made?.split {
+                return Ok(None);
+            }
+        }
+        both = match sides(b)? {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+    }
+    // the direction of each arc's middle
+    let middle = |k: &Kernel, b: &Brep, e: EdgeId| -> Result<Option<Vec3>> {
+        let Some(curve) = crate::topology::edge::curve(b, e)? else {
+            return Ok(None);
+        };
+        let interval = crate::topology::edge::interval(b, e)?;
+        Ok(polar(curve.evaluate_point(k, interval.evaluate(0.5))?).2)
+    };
+    let [on_p, on_q] = both;
+    if on_p.len() != on_q.len() {
+        return Ok(None);
+    }
+    let mut pairs = Vec::new();
+    for &ep in &on_p {
+        let Some(up) = middle(k, b, ep)? else {
+            return Ok(None);
+        };
+        let mut best: Option<(f64, EdgeId)> = None;
+        for &eq in &on_q {
+            let Some(uq) = middle(k, b, eq)? else {
+                return Ok(None);
+            };
+            let near = up.dot(uq);
+            if best.is_none_or(|(n, _)| near > n) {
+                best = Some((near, eq));
+            }
+        }
+        let Some((_, eq)) = best else {
+            return Ok(None);
+        };
+        if pairs.iter().any(|&(_, taken)| taken == eq) {
+            return Ok(None);
+        }
+        pairs.push((ep, eq));
+    }
+    Ok(Some(pairs))
 }
 
 /// (not upstream, #22804) Moves the tube seam (`v` seam) of every kept closed-tube torus
@@ -2954,7 +3175,8 @@ fn cone_seam_gap(
 ///    swapped cylinder puts the lines across its seam);
 /// 2. the lines cover one interval across the seam ([`line_extent`]);
 /// 3. the surface's two boundary isos there are within the edge's tolerance, by a
-///    certified bound ([`seam_gap`]; no certificate refuses).
+///    certified bound ([`seam_gap`], or [`offset_seam_within`] for an offset of a bare
+///    B-spline net; no certificate refuses).
 ///
 /// A use without a UV trim curve has one made on a scratch copy of `b` (as
 /// `NormalizedEvaluate` makes it), so `b` is not changed. An edge whose uses all share one
@@ -3047,10 +3269,16 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
             {
                 return Ok(false);
             }
-            let Some(gap) = seam_gap(k, surface, in_u, &domain)? else {
-                return Ok(false);
+            let closed_within = match surface.kind_with_nurb(k)? {
+                SurfaceKind::OffsetSurface(offset) => {
+                    offset_seam_within(k, offset, in_u, &domain, tolerance)?
+                }
+                _ => match seam_gap(k, surface, in_u, &domain)? {
+                    Some(gap) => gap.at_most(tolerance).is_yes(),
+                    None => false,
+                },
             };
-            if !gap.at_most(tolerance).is_yes() {
+            if !closed_within {
                 return Ok(false);
             }
             kept = true;
@@ -3061,6 +3289,60 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
         }
     }
     Ok(true)
+}
+
+/// Whether an [`OffsetSurface`](crate::surface::offset_surface::OffsetSurface) of a bare
+/// B-spline net (a B-spline, surface of revolution or extrusion) keeps its seam in
+/// `in_u`'s direction over `domain` within `tolerance`, without samples: by the triangle
+/// inequality, `|O_lo - O_hi| <= |S_lo - S_hi| + |d| |N_lo - N_hi|`. When `d == 0` the
+/// base's position certificate ([`seam_gap`]) suffices; otherwise the base's position gap
+/// is certified within `tolerance / 2` and
+/// [`seam_normals_within`](crate::offset::construction::sheets::seam_normals_within)
+/// certifies `|d| |N_lo - N_hi| <= tolerance / 2` over every pair of patches meeting
+/// across the seam. Any other base kind (including a cone or nested offset) has no
+/// certificate here and is refused.
+///
+/// # Errors
+///
+/// Those of the base surface's NURB form, [`seam_gap`] and [`seam_normals_within`].
+fn offset_seam_within(
+    k: &Kernel,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+    in_u: bool,
+    domain: &crate::geom::extent2d::Extent2d,
+    tolerance: f64,
+) -> Result<bool> {
+    let d = offset.offset_distance();
+    if !(d.is_finite() && tolerance.is_finite() && tolerance >= 0.0) {
+        return Ok(false);
+    }
+    offset.with_extended_base_surface(|ext| {
+        let base = ext.unwrap_or_else(|| offset.base_surface());
+        if !matches!(
+            base.kind_with_nurb(k)?,
+            SurfaceKind::BSpline(_)
+                | SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+        ) {
+            return Ok(false);
+        }
+        let Some(gap) = seam_gap(k, base, in_u, domain)? else {
+            return Ok(false);
+        };
+        if d == 0.0 {
+            return Ok(gap.at_most(tolerance).is_yes());
+        }
+        if !gap.at_most(0.5 * tolerance).is_yes() {
+            return Ok(false);
+        }
+        let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, base)? else {
+            return Ok(false);
+        };
+        let Some(net) = form.gw_nurb() else {
+            return Ok(false);
+        };
+        crate::offset::construction::sheets::seam_normals_within(net, in_u, d, tolerance)
+    })
 }
 
 /// A checked rigid motion of a face. Keep the original axis and displacement for
@@ -4322,11 +4604,11 @@ mod tests {
         records.insert(result_brep.key, Topology::new());
         let original = |e| key(e, 1);
         let result = |e| key(e, 3);
-        let original_curve = |e: crate::topology::EdgeId, t: i64| ObjectRef {
+        let original_curve = |e: EdgeId, t: i64| ObjectRef {
             key: ObjectKey((5_u64 << 60) | ((t as u64) << 32) | u64::from(e.index())),
             type_code: t,
         };
-        let result_curve = |e: crate::topology::EdgeId, t: i64| ObjectRef {
+        let result_curve = |e: EdgeId, t: i64| ObjectRef {
             key: ObjectKey((4_u64 << 60) | ((t as u64) << 32) | u64::from(e.index())),
             type_code: t,
         };
@@ -4811,7 +5093,7 @@ mod tests {
         assert!(manifold && (v - 12.0).abs() <= 1e-6 * 12.0, "{v}");
         assert_eq!(b.tolerance(), input.tolerance());
         // the curve's points at its interval's ends and quarters, bit for bit
-        let points = |br: &Brep, e: crate::topology::EdgeId| {
+        let points = |br: &Brep, e: EdgeId| {
             let c = crate::topology::edge::curve(br, e).unwrap().unwrap();
             let i = crate::topology::edge::interval(br, e).unwrap();
             [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| {
@@ -5543,6 +5825,49 @@ mod tests {
         let s = Surface::from(OffsetSurface::new(&k, 0.25, base, true, 0).unwrap());
         assert!(!keeps_seams(&k, &mut b, face, &s).unwrap());
         let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
+        assert!(
+            matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
+            "{why:?}"
+        );
+    }
+
+    /// An `OffsetSurface` of a smooth closed B-spline net keeps its seam when both its base
+    /// position gap and normal gap across the seam are certified within tolerance, while an
+    /// `OffsetSurface` of a closed tube with a 90° crease at its seam opens its seam and is
+    /// refused as `SeamOpened`.
+    #[test]
+    fn offset_surface_of_smooth_bspline_keeps_seam_while_creased_tube_is_refused() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::primitive::api_primitives as ap;
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut k = Kernel::default();
+        let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let domain = face_ops::surface(&b, face)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        // Smooth closed B-spline over the cylinder's own natural domain (from the cylinder's NURB).
+        let base_nurb = crate::blend::fillet_section::station::as_b_spline(
+            &k,
+            face_ops::surface(&b, face).unwrap().unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        let smooth_bspline = Surface::from(BSplineSurface::from_nurb(base_nurb, false));
+        let smooth_off =
+            Surface::from(OffsetSurface::new(&k, 0.25, smooth_bspline, true, 0).unwrap());
+        assert!(keeps_seams(&k, &mut b, face, &smooth_off).unwrap());
+
+        // Creased square tube over the same domain: its offset opens a gap across the 90° seam.
+        let creased_off =
+            Surface::from(OffsetSurface::new(&k, 0.25, tube(&domain, 0.0, 1.0), true, 0).unwrap());
+        assert!(!keeps_seams(&k, &mut b, face, &creased_off).unwrap());
+        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![creased_off]);
         assert!(
             matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
             "{why:?}"
