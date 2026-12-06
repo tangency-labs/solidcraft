@@ -340,7 +340,7 @@ fn refine(
             return Some(());
         }
         let (mut new_params, mut new_values) = (Vec::new(), Vec::new());
-        let mut new_settled = Vec::with_capacity(settled.len() + split.len());
+        let mut new_settled = Vec::new();
         let mut pending = split.into_iter().peekable();
         for (i, (t, g)) in params.iter().zip(values.iter()).enumerate() {
             new_params.push(*t);
