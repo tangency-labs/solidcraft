@@ -33,11 +33,12 @@ pub struct End {
     pub number: u32,
 }
 
-/// A plate's chamfers, mm; 0 = none. A person reads the plate's Top as its member side, the face
-/// welded to the member (z = 0), and its Bottom as the face away from the member, towards the
-/// beam it bolts to (z = t). The field names are older and kept for files: `top` (the outline's
-/// edges at z = t) is the Bottom Chamfer, `bottom` (at z = 0) the Top Chamfer; `hole_top` is the
-/// Hole Bottom Chamfer and `hole_bottom` the Hole Top Chamfer.
+/// A plate's chamfers, mm; 0 = none. What a person reads as Top is each plate's z = 0 face: on the
+/// end plate, the tube side (the face welded to the member); on the face plate, the side against
+/// the end plate. Bottom is the opposite face of each plate (z = t). The field names are older
+/// and kept for files: `top` (the outline's edges at z = t) is the Bottom Chamfer, `bottom` (at
+/// z = 0) the Top Chamfer; `hole_top` is the Hole Bottom Chamfer and `hole_bottom` the Hole Top
+/// Chamfer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Chamfers {

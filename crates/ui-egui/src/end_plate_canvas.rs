@@ -526,7 +526,8 @@ fn paint(
     let p = plate(params, face, vals).unwrap_or_default();
     let fill = t.accent.gamma_multiply(if face { 0.1 } else { 0.2 });
     painter.add(Shape::convex_polygon(screen(outline(&p)), fill, Stroke::new(1.5, t.accent)));
-    // Edge chamfers where they end on the face: the top one thin, the bottom one dashed.
+    // Edge chamfers where they end on the face: the far face's (the stored `top`, z = t), seen
+    // from outside the end, thin; the member side's (the stored `bottom`, z = 0) dashed.
     let thin = Stroke::new(0.8, t.accent);
     if let Some(q) = inset(&p, p.top) {
         painter.add(Shape::closed_line(screen(q), thin));
@@ -550,7 +551,8 @@ fn paint(
     }
     for (i, h) in all.iter().enumerate() {
         let Some(h) = h else { continue };
-        // Hole chamfers: the top one thin, the bottom one dashed.
+        // Hole chamfers: the far face's (`hole_top`), seen from outside the end, thin; the member
+        // side's (`hole_bottom`) dashed.
         if p.hole_top > 0.0 {
             painter.add(Shape::closed_line(screen(slot_outline(h, r + p.hole_top, slot)), thin));
         }
