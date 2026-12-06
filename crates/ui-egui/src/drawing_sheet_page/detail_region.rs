@@ -59,7 +59,8 @@ pub(super) struct Drag {
 fn target(app: &SolveApp, drawing: &Drawing, objects: &[SheetObject]) -> Option<(u64, Shape)> {
     let [solidcraft_engine::Sel::Drawing { drawing: of, object }] = app.session.selection.as_slice() else { return None };
     let ViewKind::Detail { boundary, .. } = drawing.view(*object).filter(|_| *of == drawing.id)?.kind else { return None };
-    let outline = objects.iter().find(|o| o.object == *object && o.kind == ObjectKind::ViewLabel).and_then(|o| o.boundary_mm)?;
+    // The detail's own label is a ViewLabel object too, with no boundary, and the sheet lists it first.
+    let outline = objects.iter().filter(|o| o.object == *object && o.kind == ObjectKind::ViewLabel).find_map(|o| o.boundary_mm)?;
     let shape = match boundary {
         DetailBoundary::Circle { .. } => Shape::Circle { centre: outline.center(), radius: outline.size().x * 0.5 },
         DetailBoundary::Rectangle { .. } => Shape::Rectangle(outline),
