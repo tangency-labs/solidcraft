@@ -597,6 +597,33 @@ fn drawing_from_a_line_midpoint_keeps_it_there() {
     assert!(st.dist((a + b) * 0.5) < 1e-7, "{st:?}");
 }
 
+/// #26218: a slot whose length is dimensioned still has its position and turn free, so its
+/// centre (or centre line) goes to a fixed line's middle as a rigid move, keeping its shape.
+#[test]
+fn a_dimensioned_slot_moves_whole_onto_a_fixed_lines_midpoint() {
+    for a in ["p5", "l4"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 12]]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
+        run(&mut s, "sketch.slot.overall", json!({"p0": [20, 8], "p1": [20, 1], "width": 2.54}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "3.81"}));
+        run(&mut s, "sketch.constraint.midpoint", json!({"a": a, "b": "l1"}));
+        let sk = sketch(&s);
+        let at = |id: &str| sk.resolve_point(id).and_then(|i| sk.point(i)).unwrap();
+        assert!(at("p5").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}: {:?}", at("p5"));
+        assert!(line_midpoint(&sk, "l4").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}");
+        assert!((at("l4.start").dist(at("l4.end")) - 3.81).abs() < 1e-6, "{a}: the length holds");
+        // The fixed line stays, and the slot keeps its width (its sides 2.54 apart, as long as
+        // its centre line).
+        assert!(at("l1.start").dist(Vec2::new(0.0, 0.0)) < 1e-9 && at("l1.end").dist(Vec2::new(0.0, 12.0)) < 1e-9, "{a}");
+        for side in ["l2", "l3"] {
+            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - 3.81).abs() < 1e-6, "{a}: {side}");
+        }
+        let width = at("l2.start").dist(at("l3.end")).min(at("l2.start").dist(at("l3.start")));
+        assert!((width - 2.54).abs() < 1e-6, "{a}: width {width}");
+    }
+}
+
 #[test]
 fn drawing_onto_a_curve_keeps_the_point_on_it() {
     let mut s = new_sketch();

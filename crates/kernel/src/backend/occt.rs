@@ -128,11 +128,11 @@ fn encode_profile(curves: &[Curve]) -> Result<Vec<f64>, BackendError> {
     Ok(out)
 }
 
-/// Rounds turning as OCCT turns them, mitred: a mitre asked for, or the automatic turn where no
+/// Rounds turning as OCCT turns them, mitred: a mitre asked for (or first), or the automatic turn where no
 /// two picked edges meet (it only chooses a swept turn where two rounds meet at a side edge).
 fn mitred_turns(body: &Shape, points: &[[f64; 3]], turn: FilletTurn) -> Result<(), BackendError> {
     match turn {
-        FilletTurn::Mitre => Ok(()),
+        FilletTurn::Mitre | FilletTurn::MitreFirst => Ok(()),
         FilletTurn::Auto if !body.picked_edges_meet(points).map_err(failed)? => Ok(()),
         FilletTurn::Auto => unsupported("automatic turns where picked edges meet"),
         FilletTurn::Swept => unsupported("swept fillet turns"),

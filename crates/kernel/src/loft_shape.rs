@@ -234,6 +234,12 @@ pub(crate) fn refusal(r: &LoftPointRefusal, count: usize, reversed: bool) -> Ker
         LoftPointRefusal::RailsCross { first, second, section: s } => {
             format!("guide rails {} and {} come round section {} in another order than round the first section", first + 1, second + 1, section(s))
         }
+        LoftPointRefusal::WallsFold { section: s } => {
+            let (a, b) = (section(s).min(section(s + 1)), section(s).max(section(s + 1)));
+            format!(
+                "the loft's walls would fold through themselves between sections {a} and {b}: the outlines run opposite ways at points the loft pairs. Add connectors between points that should meet, a section between them, or make the outlines more alike"
+            )
+        }
         LoftPointRefusal::ConnectorsTooLarge { first, second, most } => format!(
             "loft connectors are not taken on sections this large ({first} and {second} segments, more than {most} pairings): remove the connectors or draw the sections with fewer segments"
         ),
