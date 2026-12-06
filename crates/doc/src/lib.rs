@@ -173,6 +173,7 @@ pub mod weld_build;
 pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;
+pub mod weld_flare;
 pub mod weld_float;
 pub mod weld_follow;
 pub mod weld_fusion;
