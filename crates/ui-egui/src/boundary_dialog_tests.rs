@@ -251,7 +251,7 @@ fn each_edge_curve_keeps_its_own_continuity_and_strength_through_an_edit() {
     click(&mut h, "dialog:list_toggle:Curves");
     assert!(shown("dialog:U1 tangent strength") && shown("dialog:U2 tangent strength"), "Tangent from the Continuity row");
     click(&mut h, "dialog:U1 continuity");
-    click(&mut h, "dialog:U1 continuity:ui.continuity_position");
+    click(&mut h, "dialog:U1 continuity:Position (G0)");
     assert!(!shown("dialog:U1 tangent strength"), "no strength at Position");
     click(&mut h, "dialog:U2 tangent strength");
     h.step(&json!({"text": "0.5"})).unwrap();
@@ -453,7 +453,7 @@ fn a_curvature_row_keeps_its_strength() {
     started(&mut h, vec![a.clone(), b.clone()], vec![]);
     click(&mut h, "dialog:list_toggle:Curves");
     click(&mut h, "dialog:U1 continuity");
-    click(&mut h, "dialog:U1 continuity:ui.continuity_curvature");
+    click(&mut h, "dialog:U1 continuity:Curvature (G2)");
     assert!(shown("dialog:U1 tangent strength"), "a strength at Curvature");
     click(&mut h, "dialog:U1 tangent strength");
     h.step(&json!({"text": "2"})).unwrap();
