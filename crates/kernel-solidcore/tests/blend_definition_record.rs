@@ -2,6 +2,9 @@
 //! square to a cylinder's axis, the exact circle class) is written as its definition with its net,
 //! read back and rebuilt as the same record, and a later operation on the body builds.
 
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Surface};
 use solidcraft_geom::prelude::*;
