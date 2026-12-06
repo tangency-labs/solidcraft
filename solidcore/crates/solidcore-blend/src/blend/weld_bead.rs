@@ -59,6 +59,7 @@ use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::NoRoomReason;
 pub use crate::blend::foot_blend::bead_end::BeadEnd;
 use crate::blend::foot_blend::bead_end::{bead_pair, dropped, face_holds, read_edge_use, OP};
+use crate::blend::foot_blend::bead_end::{continuing_faces, held_on_any, reach_box};
 use crate::boolean::api_brep::boolean_difference;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
@@ -114,8 +115,9 @@ fn resolution(k: &Kernel, target: &Brep) -> f64 {
 
 /// Checks that each toe lies on its face of `target`, its trims included, not only on the
 /// face's plane: per side `(face, surface, u, d)` the toe `d` from the edge along `u`, at the
-/// ends of [`TOE_PIECES`] equal pieces of the edge from `start` over `run`. `target` is only
-/// read.
+/// ends of [`TOE_PIECES`] equal pieces of the edge from `start` over `run`. A toe past its face
+/// but on a face that continues its plane across a split (an imprint, a seam, a plate of two
+/// faces: [`continuing_faces`]) holds there. `target` is only read.
 ///
 /// shortcut: checked at those stations, not between them (a notch in a face narrower than a
 /// piece is missed); upgrade to the toe line against the face's boundary when a part can be
@@ -139,16 +141,30 @@ fn toes_on_faces(
 ) -> Result<()> {
     for (face, surface, u, d) in sides {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
-        let holds = |target: &mut Brep, leg: f64| -> Result<bool> {
+        let holds = |target: &mut Brep, onward: &[FaceId], leg: f64| -> Result<bool> {
             for j in 0..=TOE_PIECES {
                 let p = start + run * (f64::from(j) / f64::from(TOE_PIECES)) + u * leg;
-                if !toe_on_face(k, target, face, surface, &domain, p)? {
+                if !toe_on_face(k, target, face, surface, &domain, p)?
+                    && !held_on_any(k, target, onward, p)?
+                {
                     return Ok(false);
                 }
             }
             Ok(true)
         };
-        if holds(target, d)? {
+        if holds(target, &[], d)? {
+            continue;
+        }
+        // a toe off its face: the faces it may run on onto past a split of the face (an
+        // imprint, a seam, a plate of two faces), compared over the reach of this side's toes
+        let tol = resolution(k, target).max(target.face(face)?.tolerance);
+        let reach = reach_box(
+            &[start, start + run, start + u * d, start + run + u * d],
+            tol,
+        );
+        let onward = continuing_faces(target, face, tol, &reach)?;
+        let holds = |target: &mut Brep, leg: f64| holds(target, &onward, leg);
+        if !onward.is_empty() && holds(target, d)? {
             continue;
         }
         // the largest leg that holds, halved down until the bracket is a ten-millionth of its

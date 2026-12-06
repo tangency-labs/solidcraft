@@ -7,6 +7,7 @@ use solidcore_ops::bead::{
     beads, between_angle, inside_corners, meet_angle, pair_angle, weld_among, weld_body, Between,
     End, Joint, Meet, Placed, Run, Size,
 };
+use solidcore_ops::boolean::imprint;
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::measure::PointClass;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
@@ -1077,4 +1078,199 @@ fn joints_found_from_both_faces_do_not_depend_on_which_is_named_first() {
         before,
         "a part changed"
     );
+}
+
+/// A turn of a test part: its name, the turn (rows the images of x, y and z) and the shift.
+type Turn = (&'static str, [[f64; 3]; 3], [f64; 3]);
+
+/// The turns of the split-face cases (T205), as numbers (rows the images of x, y and z), as
+/// `a_bead_on_a_turned_tee_is_the_bead_in_place`: none, 37 degrees about z, and 37 degrees about
+/// (1, 2, 3) with a shift.
+const SPLIT_TURNS: [Turn; 3] = [
+    (
+        "in place",
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [0.0; 3],
+    ),
+    (
+        "z",
+        [
+            [0.7986355100472928, 0.6018150231520483, 0.0],
+            [-0.6018150231520483, 0.7986355100472928, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        [0.0; 3],
+    ),
+    (
+        "(1, 2, 3)",
+        [
+            [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+            [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+            [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+        ],
+        [10.0, -20.0, 5.0],
+    ),
+];
+
+/// `body` with the edges of a block from x = -5 to 42 (z from 5 to 15, past the body along y)
+/// imprinted on it: a top at z = 10 from x = 0 is split in two along x = 42.
+fn split_at_42(body: Body) -> Body {
+    let block = make_box([-5.0, -1.0, 5.0], [47.0, LENGTH + 2.0, 10.0]).unwrap();
+    let (split, changed) = imprint(body, block).unwrap();
+    assert!(changed, "the imprint split no face");
+    split
+}
+
+/// `body` turned by `a` and shifted by `shift`, read back from its record as SolidCraft holds a
+/// moved part (T216).
+fn turned(body: &Body, a: [[f64; 3]; 3], shift: [f64; 3]) -> Body {
+    let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+    body.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+        .unwrap();
+    let (record, _) = body.to_record().unwrap();
+    Body::from_record(&record, false).unwrap().0
+}
+
+/// T205: a toe that crosses a split of its face runs on onto the next piece. The tee's base top
+/// beside the web is split 3 mm from the joint (an imprint along x = 42): a bead of legs 6 is
+/// the bead on the whole top, and a leg past the whole top is refused with the leg that fits on
+/// it, 45 as on the top of one face (`a_leg_past_its_face_is_refused_with_the_leg_that_fits_and_its_face`).
+/// The same on the tee turned by 37 degrees about z and about (1, 2, 3) and read back from its
+/// record, where the pieces' planes agree only to the turn's rounding.
+#[test]
+fn a_toe_across_a_split_face_runs_on_onto_the_next_piece() {
+    let t = split_at_42(tee(0.0));
+    let before = t.to_smb(false).unwrap();
+    let (e, base, web) = left_corner(&t);
+    let along = |legs| Joint::Edge {
+        body: 0,
+        edge: e,
+        legs,
+        faces: Some([base, web]),
+    };
+    let got = beads(&[&t], &[along([LEG, LEG])], 0.0).unwrap();
+    got[0].check_solid().unwrap();
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(close(v, LEG * LEG / 2.0 * LENGTH), "{v}");
+    let (lo, _) = got[0].bounds().unwrap();
+    assert!(close(lo[0], 45.0 - LEG), "{lo:?}");
+    let got = beads(&[&t], &[along([60.0, LEG])], 0.0);
+    let Err(Error::TooLarge { size, kind, .. }) = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(kind, FitKind::Leg);
+    assert!((45.0 - 4.7e-6..=45.0).contains(&size), "{size}");
+    assert_eq!(t.to_smb(false).unwrap(), before, "the tee changed");
+    for (name, a, shift) in SPLIT_TURNS {
+        let moved = turned(&split_at_42(tee(0.0)), a, shift);
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let (e, order) = record_edge_at(&moved, at([45.0, 50.0, 10.0]));
+        let run = |legs| Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs(legs),
+        };
+        let bead = weld_body(
+            &moved,
+            &order,
+            &[run([LEG, LEG])],
+            0.0,
+            &[],
+            [End::Square; 2],
+        )
+        .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        bead.check_solid().unwrap();
+        // as the turned tee's bead: within the feet's nanometre gaps at the joint's ends
+        let v = bead.volume(1e-12).unwrap();
+        assert!((v - LEG * LEG / 2.0 * LENGTH).abs() <= 1e-5, "{name}: {v}");
+        // past the whole top (45) and the web (50): the leg named fits one of them, not the
+        // 3 mm piece the joint lies on
+        match weld_body(
+            &moved,
+            &order,
+            &[run([60.0, 60.0])],
+            0.0,
+            &[],
+            [End::Square; 2],
+        ) {
+            Err(Error::TooLarge { size, .. }) => {
+                assert!((44.0..=50.0).contains(&size), "{name}: fits at {size}");
+            }
+            other => panic!("{name}: a leg of 60 gave {:?}", other.map(|_| "a bead")),
+        }
+    }
+}
+
+/// T205 between two separate parts ([`weld_among`]): a web standing on a base whose top is split
+/// 3 mm beside the web (an imprint along x = 42), the web's side and the base's top piece under
+/// the web welded along x = 45. The toe along the base crosses the split onto the other piece:
+/// the bead is the triangle along the joint, and a leg past the whole top is refused with the
+/// leg that fits on it (45). In place and with both parts turned by 37 degrees about z and about
+/// (1, 2, 3) and read back from their records; neither part changes.
+#[test]
+fn a_weld_between_two_parts_runs_on_across_a_split_face() {
+    for (name, a, shift) in SPLIT_TURNS {
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let web = turned(
+            &make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap(),
+            a,
+            shift,
+        );
+        let base = turned(
+            &split_at_42(make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap()),
+            a,
+            shift,
+        );
+        let (side, web_order) = record_face_at(&web, at([45.0, 50.0, 35.0]));
+        let (top, base_order) = record_face_at(&base, at([70.0, 50.0, 10.0]));
+        let before = [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()];
+        let parts = [(&web, &web_order), (&base, &base_order)];
+        let between = |size: Size| {
+            Placed::Between(Between {
+                parts: [0, 1],
+                faces: [side, top],
+                line: [at([45.0, 0.0, 10.0]), at([45.0, LENGTH, 10.0])],
+                size,
+            })
+        };
+        let bead = weld_among(
+            &parts,
+            &[between(Size::Legs([LEG, LEG]))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        assert!((v - LEG * LEG / 2.0 * LENGTH).abs() <= 1e-5, "{name}: {v}");
+        let [inside, past] = [at([40.0, 50.0, 10.5]), at([38.0, 50.0, 10.5])];
+        let got = bead.classify_points(&[inside, past]).unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [PointClass::Inside, PointClass::Outside],
+            "{name}"
+        );
+        let got = weld_among(
+            &parts,
+            &[between(Size::Legs([LEG, 60.0]))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        );
+        let Err(Error::TooLarge { size, kind, .. }) = got else {
+            panic!("{name}: {:?}", got.map(|_| "a bead"))
+        };
+        assert_eq!(kind, FitKind::Leg, "{name}");
+        assert!((44.0..=45.0).contains(&size), "{name}: fits at {size}");
+        assert_eq!(
+            [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
+            before,
+            "{name}: a part changed"
+        );
+    }
 }
