@@ -341,7 +341,8 @@ fn contour(s: &WeldSettings) -> Contour {
 /// A flare groove (T350, Q277): `flare_bevel` a round bar lying on a plate, `flare_v` two round
 /// bars side by side, one face pick on each in `groove`, on the side welded (Q275). Bars apart are
 /// filled to where they come nearest and closed flat across the gap, with a notice past the butt
-/// weld's gap band (Q276).
+/// weld's gap band (Q276). An added fillet and a backing strip are refused: not built for flare
+/// grooves yet.
 fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let groove = picked(s, "groove", parts)?;
     let [p, q] = groove[..] else {
@@ -349,6 +350,12 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     };
     if p.edge || q.edge || p.part == q.part {
         return Err(WeldBuildRefusal::Picks("a flare groove needs one face pick on each part in `groove`"));
+    }
+    if s.add_fillet {
+        return Err(WeldBuildRefusal::NotBuiltYet("a flare groove's added fillet"));
+    }
+    if crate::weld::BACKING_ROOTS.contains(&s.root.as_str()) || s.picks.get("backing").is_some_and(|b| !b.is_empty()) {
+        return Err(WeldBuildRefusal::NotBuiltYet("a flare groove on a backing strip"));
     }
     let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
     let options = FillOptions { face: contour(s), second_face: None, depth };
