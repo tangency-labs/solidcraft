@@ -1110,6 +1110,17 @@ impl AgentChat {
     pub(crate) fn set_state(&mut self, state: State) {
         self.state = Some(state);
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_turn_on_tab(&mut self, session: &solidcraft_engine::Session, tab: Option<u64>) {
+        start_turn_with_on(self, session, tab, "test".into(), false, None, Vec::new(), None, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_turn(&mut self) {
+        self.turn = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn start_test_turn(&mut self, session: &solidcraft_engine::Session, target_tab: Option<u64>) {
         start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None);

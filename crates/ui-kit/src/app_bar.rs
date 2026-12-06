@@ -1402,6 +1402,16 @@ pub struct TabHandles<'a> {
     pub file_drop: &'a str,
 }
 
+/// Assistant activity shown as a thin horizontal status bar directly under a tab's name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabAssistantState {
+    #[default]
+    None,
+    Ready,
+    Busy,
+    Waiting,
+}
+
 /// One document tab.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DocTab<'a> {
@@ -1426,6 +1436,8 @@ pub struct DocTab<'a> {
     pub agent: Option<TabAgentStatus>,
     /// The tooltip line that says it ("Assistant: Working…"); empty for none.
     pub agent_tip: &'a str,
+    /// Assistant status shown as a horizontal bar under the tab's name.
+    pub assistant: TabAssistantState,
 }
 
 /// What a design's Assistant shows on its tab: a dot before the name, coloured by the state.
@@ -2818,6 +2830,48 @@ fn group_backing(rect: Rect) -> Rect {
     rect.shrink2(vec2(0.0, (rect.height() - DESIGN_GROUP_BACKING_HEIGHT).max(0.0) * 0.5))
 }
 
+fn draw_tab_assistant_bar(ui: &egui::Ui, tr: Rect, plain: bool, text_x: f32, text_w: f32, shown_w: f32, state: TabAssistantState) {
+    if state == TabAssistantState::None || text_w <= 1.0 {
+        return;
+    }
+    let left = text_x.clamp(tr.left() + 4.0, tr.right() - 4.0);
+    let max_right = (text_x + text_w).min(tr.right() - 4.0);
+    let right = (text_x + shown_w.min(text_w).max(16.0)).min(max_right);
+    if right <= left + 1.0 {
+        return;
+    }
+    let bottom = if plain { tr.bottom() } else { group_backing(tr).bottom() }.min(tr.bottom());
+    let top = (bottom - 2.0).max(tr.top());
+    let bar = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+    let radius = egui::CornerRadius::same(1);
+    let t = Tokens::get();
+    match state {
+        TabAssistantState::None => {}
+        TabAssistantState::Ready => {
+            ui.painter().rect_filled(bar, radius, t.agent_ok);
+        }
+        TabAssistantState::Waiting => {
+            ui.painter().rect_filled(bar, radius, t.warning);
+        }
+        TabAssistantState::Busy => {
+            if ui.ctx().global_style().animation_time > 0.0 {
+                ui.ctx().request_repaint();
+                let time = ui.input(|i| i.time) as f32;
+                let width = bar.width();
+                let seg_w = (width * 0.45).clamp(8.0, width);
+                let travel = (width - seg_w).max(0.0);
+                let phase = 0.5 - 0.5 * (time * 3.2).cos();
+                let seg_left = bar.left() + travel * phase;
+                let seg = Rect::from_min_max(pos2(seg_left, bar.top()), pos2((seg_left + seg_w).min(bar.right()), bar.bottom()));
+                ui.painter().rect_filled(bar, radius, t.agent_busy.gamma_multiply(0.3));
+                ui.painter().rect_filled(seg, radius, t.agent_busy);
+            } else {
+                ui.painter().rect_filled(bar, radius, t.agent_busy);
+            }
+        }
+    }
+}
+
 /// The selected design's tab as a pill (option A) in `pr`: its frame and separator, the views that
 /// fit as sub-tabs (the rest under "N more"), the +, and the close button. The name block (the
 /// design's name, which the caller draws) is the left part; a view dragged along the sub-tabs
@@ -3606,6 +3660,7 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             let after_agent = if plain || tab.agent.is_none() { 0.0 } else { AGENT_SLOT };
             ui.painter().circle_filled(pos2(tr.left() + 13.0 + after_agent + 3.5, tr.center().y), 3.5, t.warning);
         }
+        draw_tab_assistant_bar(ui, tr, plain, text_x, text_w, shown_w, tab.assistant);
         let shield_x = if plain { tr.right() - 31.0 - plus - chevron } else { text_x + text_w + 11.0 };
         if let Some(badge) = tab.security {
             let br = Rect::from_center_size(pos2(shield_x, tr.center().y), vec2(14.0, 14.0));
