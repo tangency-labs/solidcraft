@@ -207,7 +207,7 @@ pub fn default_block() -> TitleBlock {
         ("language", [-86.0, 49.0, -68.0, 61.0], "Language", text(3.5, Centre, most(5), vec![field(Drawing, "language")])),
         ("revision", [-68.0, 49.0, -48.0, 61.0], "Revision", text(3.5, Centre, most(6), vec![field(Revision, "revision")])),
         ("units", [-48.0, 49.0, -22.0, 61.0], "Dimensions in", text(3.5, Centre, most(8), vec![field(Drawing, "units")])),
-        ("department", [-22.0, 49.0, 0.0, 61.0], "Department", text(3.5, Left, most(28), Vec::new())),
+        ("department", [-22.0, 49.0, 0.0, 61.0], "Department", text(3.5, Left, most(11), Vec::new())),
     ];
     let label = |text: &str| Some(Label { text: text.into(), cap_mm: 2.5 });
     let cells = cells.into_iter().map(|(name, rect_mm, text, kind)| Cell { name: name.into(), rect_mm, label: label(text), kind }).collect();
