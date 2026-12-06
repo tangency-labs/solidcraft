@@ -109,14 +109,13 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
 }
 
 /// How far the middle of edge `edge` of `body` lies from `other`: the exact distance to `other`'s
-/// nearest face, as solidcore-ops measures it ([`solidcore_ops::Body::edge_middle_distance`]),
-/// within the reach [`Body::nearest_face`] uses. `None` for an edge that is not there, or a mesh
-/// body on either side.
+/// nearest face however far it lies, as solidcore-ops measures it
+/// ([`solidcore_ops::Body::edge_middle_nearest_distance`]). `None` for an edge that is not there,
+/// or a mesh body on either side.
 pub fn edge_middle_offset(body: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
     let (Some(form), Some(other_form)) = (body.ops_body(), other.ops_body()) else { return Ok(None) };
     let ((ops, order), (other_ops, other_order)) = (&*form, &*other_form);
-    let reach = other.size().max(1.0) * 100.0;
-    match ops.edge_middle_distance(order, edge, other_ops, other_order, reach) {
+    match ops.edge_middle_nearest_distance(order, edge, other_ops, other_order) {
         Ok(d) => Ok(d),
         Err(solidcore_ops::Error::Argument) => Ok(None),
         Err(e) => Err(KernelError::Failed(format!("edge middle offset: {e}"))),

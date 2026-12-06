@@ -2676,13 +2676,49 @@ impl Body {
         reach: f64,
     ) -> Result<Option<f64>> {
         let middle = self.edge_middle(order, edge)?;
-        let rows = other.face_distances_within(other_order, &[middle], reach)?;
-        let nearest = rows
+        let nearest = other.least_face_distance(other_order, middle, reach)?;
+        Ok(nearest.filter(|d| *d <= reach))
+    }
+
+    /// [`Body::edge_middle_distance`] with no reach: the distance from the middle of record edge
+    /// `edge` to `other`'s nearest face, however far it lies: every face of `other` is solved on
+    /// ([`Body::face_distances`], one kernel call per face). `None` only where the kernel answers
+    /// no face. Both bodies are only read.
+    ///
+    /// # Errors
+    /// As [`Body::edge_middle`] on `self` and [`Body::face_distances`] on `other`.
+    pub fn edge_middle_nearest_distance(
+        &self,
+        order: &Order,
+        edge: usize,
+        other: &Body,
+        other_order: &Order,
+    ) -> Result<Option<f64>> {
+        let middle = self.edge_middle(order, edge)?;
+        let mut least: Option<f64> = None;
+        for face in 0..other_order.faces.len() {
+            let row = other.face_distances(other_order, face, &[middle])?;
+            let here = row.first().copied().flatten();
+            least = least.into_iter().chain(here).min_by(f64::total_cmp);
+        }
+        Ok(least)
+    }
+
+    /// The least distance from `point` to the record faces the kernel answers within `reach`
+    /// ([`Body::face_distances_within`]): a face whose box comes within `reach` may answer from
+    /// past it.
+    fn least_face_distance(
+        &self,
+        order: &Order,
+        point: [f64; 3],
+        reach: f64,
+    ) -> Result<Option<f64>> {
+        let rows = self.face_distances_within(order, &[point], reach)?;
+        let least = rows
             .iter()
             .filter_map(|row| row.first().copied().flatten())
-            .filter(|d| *d <= reach)
             .min_by(f64::total_cmp);
-        Ok(nearest)
+        Ok(least)
     }
 
     /// `count` points of record edge `edge`'s curve inside the edge, never at its ends: the
@@ -4831,6 +4867,32 @@ pub(crate) mod tests {
             );
         }
         let past = near.edge_middle_distance(&o, 12, &beside, &bo, 100.0);
+        assert_eq!(past, Err(Error::Argument));
+    }
+
+    /// With no reach, an edge far from a unit box still has its nearest face's distance: a box
+    /// 1000 mm along x is 999 to 1000 mm from it, where a reach of 100 times the box finds none.
+    #[test]
+    fn an_edge_middle_nearest_distance_answers_however_far_the_edge_lies() {
+        all_fixes();
+        let unit = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let far = make_box([1000.0, 0.0, 0.0], [1001.0, 1.0, 1.0]).unwrap();
+        let (uo, fo) = (kernel_order(&unit), kernel_order(&far));
+        // a unit box's reach as the kernel's nearest_face takes it: its diagonal times 100
+        let reach = 173.2;
+        for e in 0..12 {
+            let m = far.edge_middle(&fo, e).unwrap();
+            let d = far
+                .edge_middle_nearest_distance(&fo, e, &unit, &uo)
+                .unwrap()
+                .unwrap();
+            assert!((d - (m[0] - 1.0)).abs() < 1e-9, "edge {e}: {d} from {m:?}");
+            assert_eq!(
+                far.edge_middle_distance(&fo, e, &unit, &uo, reach),
+                Ok(None)
+            );
+        }
+        let past = far.edge_middle_nearest_distance(&fo, 12, &unit, &uo);
         assert_eq!(past, Err(Error::Argument));
     }
 
