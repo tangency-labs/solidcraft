@@ -1661,7 +1661,7 @@
   "cmd.file_copy": "Kopēt modeļa failu",
   "cmd.file_export": "Eksportēt",
   "cmd.file_gerber_files": "Iespiedplates faili",
-  "cmd.file_insert_gerber": "Ievietot iespiedplati (Gerber)",
+  "cmd.file_insert_gerber": "Ievietot iespiedplati",
   "cmd.file_insert_mesh": "Ievietot sietu",
   "cmd.file_insert_step": "Ievietot STEP",
   "cmd.file_move": "Pārvietot modeļa failu",

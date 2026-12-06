@@ -1709,6 +1709,41 @@ fn a_typed_line_length_keeps_its_value_when_the_pointer_lands_on_its_field() {
     assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "25", true));
 }
 
+#[test]
+fn newly_activated_dimension_preserves_focus_through_area_sizing() {
+    for command in ["sketch.line", "sketch.rectangle.two_point", "sketch.circle.center", "sketch.arc.center_point"] {
+        let mut h = drawing(command);
+        let mut tool = h.app.tool.take().unwrap();
+        tool.dims_focus = true;
+        // A fresh context forces the inline areas through their initial invisible layout.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let cam = h.app.cam;
+        let proj = crate::viewport::Proj { cam, vp: cam.view_proj(960.0 / 600.0, 100.0), rect, bounds: None };
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        let pending = ctx.data_mut(|data| data.get_temp::<Option<egui::Id>>(egui::Id::unique("sc_dim_refocus"))).flatten();
+        assert_eq!(pending, Some(crate::sketch_dims::box_id(0)), "{command}: initial focus must survive sizing");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(crate::sketch_dims::box_id(0)), "{command}");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![egui::Event::Text("25".to_owned())], ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(tool.dims[0].value, "25", "{command}: typing must reach the newly visible field");
+        assert!(tool.dims[0].locked, "{command}: typing must lock the dimension");
+    }
+}
+
 /// #26206: placing a line in a chain, finishing a chain and starting another line, or undoing a
 /// line must leave the next segment's Length box ready for typed input before its second click.
 #[test]
