@@ -834,6 +834,39 @@ fn penumbra_dirty_launch_keeps_authored_lights_until_native_preparation() {
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn penumbra_draft_respects_linear_exr_in_portable_and_runtime_requests() {
+    let mut h = render_lights_fixture();
+    select_image_method(&mut h.app, ImageMethod::GpuRaytrace);
+    h.app.render_workspace.view.dirty = true;
+    h.app.render_workspace.view.samples = 32;
+    h.app.render_workspace.view.max_depth = 6;
+    let document = h.app.session.doc.clone();
+
+    for runtime in [false, true] {
+        let view = &mut h.app.render_workspace.view;
+        view.studio.environment = if runtime { studio::Environment::Hdr } else { studio::Environment::None };
+        if runtime {
+            view.studio.hdr = captured_hdr_input("not-read-by-request.hdr");
+        }
+        assert_eq!(setups::requires_runtime_request(&h.app), runtime);
+        for exr in [false, true] {
+            h.app.render_workspace.view.studio.linear_exr = exr;
+            for manual in [false, true] {
+                let request = penumbra::request(&h.app, manual).unwrap();
+                let options = if runtime { &request } else { &request["settings"]["job"]["options"] };
+                let (samples, depth) = if manual { (32, 6) } else { (144, 8) };
+                assert_eq!(options["linear_exr"], json!(exr), "runtime={runtime}, manual={manual}");
+                assert_eq!(options["samples"], json!(samples));
+                assert_eq!(options["max_depth"], json!(depth));
+            }
+        }
+    }
+
+    assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+}
+
 #[test]
 fn render_lights_editor_opening_is_read_only_and_gpu_point_conversion_is_one_undoable_edit() {
     let mut h = render_lights_fixture();

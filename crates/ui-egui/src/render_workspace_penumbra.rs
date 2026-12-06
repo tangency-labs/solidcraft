@@ -49,15 +49,14 @@ pub(super) fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     // Keep this draft unfiltered here, just like clean named/typed launches,
     // so the check can preserve the original authored request separately.
     let mut request = super::raw_image_request(app)?;
+    // Both request schemas already carry the output controls from the editor.
     let (samples, depth) = if manual { (v.samples, v.max_depth) } else { (144, 8) };
     if let Some(options) = request.pointer_mut("/settings/job/options") {
         options["samples"] = json!(samples);
         options["max_depth"] = json!(depth);
-        options["linear_exr"] = json!(true);
     } else {
         request["samples"] = json!(samples);
         request["max_depth"] = json!(depth);
-        request["linear_exr"] = json!(true);
     }
     request["experimental_executor"] = json!(executor);
     request["replace"] = json!(false);

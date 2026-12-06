@@ -44,6 +44,12 @@ reason is the same transverse crossing (66 retained facets). Software
 Vulkan instead reaches its 128 MiB binding cap before the pair test.
 Neither run launches a frame or mutates the saved design.
 
+Raw EXR examples now preserve other runs' staging files and never
+overwrite an existing destination. The tiled Linux example syncs the
+parent directory on both sides of removing its own stage and reports
+a completed link separately from a later durability error. Five
+focused filesystem tests passed. This is not a desktop resume journal.
+
 Cross-track verification: the material/animation/workspace references
 pass the independent Node and Python checks; the prior OIDN rejection
 still stands. Desktop and native animation sign-off remain outstanding.
