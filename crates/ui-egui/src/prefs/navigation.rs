@@ -57,6 +57,13 @@ pub(crate) fn mapping_rows(app: &SolveApp) -> Vec<(Vec<String>, String)> {
             names.push(button_label(*other));
             (names, action)
         }));
+        // CATIA: tapping that second button with the middle one still down switches the drag
+        // (#14589).
+        if let Some(mode) = nav_chord_release(app) {
+            let (mut names, action) = row(NavButton::Middle, NavKeys::default(), mode);
+            names.extend([tr!("nav.chord.side").to_owned(), tr!("nav.chord.tap").to_owned()]);
+            gestures.push((names, action));
+        }
     }
     gestures.extend(NavButton::ALL.into_iter().chain(NavButton::mapped_numbered(&app.preferences)).filter_map(|button| {
         let choice = chosen(button)?;

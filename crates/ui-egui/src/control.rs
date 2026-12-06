@@ -88,6 +88,7 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
 fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
     let revision = app.session.design_revision();
     let id = &app.session.document_id;
+    let in_progress = app.session.live_drag_open();
     if watch.wants_features(id, revision) {
         let doc = &app.session.doc;
         let fingerprints = app.session.model.own_fingerprints(doc);
@@ -97,9 +98,9 @@ fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
             .zip(fingerprints)
             .map(|(f, (id, fingerprint))| solidcraft_control::KeptFeature { id, component: f.component, fingerprint })
             .collect();
-        watch.publish_features(id, revision, features);
+        watch.publish_features_live(id, revision, features, in_progress);
     } else {
-        watch.publish(id, revision);
+        watch.publish_live(id, revision, in_progress);
     }
     revision
 }
@@ -503,6 +504,28 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, app.session.param_check, &["view.pick"]) {
         return ok(refusal.reply(steps.len(), rollback));
     }
+    batch_steps(app, &q, defer_edit_runs())
+}
+
+/// Whether a batch's runs of `timeline.edit` steps evaluate the design once
+/// (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
+fn defer_edit_runs() -> bool {
+    std::env::var("SOLIDCRAFT_BATCH_DEFER_EDITS").map_or(true, |v| v.trim() != "0")
+}
+
+/// Whether step `i` is a `timeline.edit` the next step of which is one too: it leaves the design
+/// for the last edit of its run to evaluate.
+fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
+    let edit = |i: usize| steps.get(i).is_some_and(|step| is_command(command(step), "timeline.edit"));
+    edit(i) && edit(i + 1)
+}
+
+/// The steps of [`batch`], checked. With `defer`, each run of edits evaluates the design once; a
+/// run that fails puts the design back to its checkpoint and runs the batch again step by step,
+/// so its reply names the step that failed as it did before.
+fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
+    let steps = &q.commands;
+    let rollback = q.rollback;
     let profile = q.profile;
     let timed = profile || q.timings;
     let mut rows = Vec::new();
@@ -510,6 +533,8 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
+    // Whether the step before left the design for the next edit to evaluate.
+    let mut after_deferred = false;
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
     let coalesce = q.coalesce_parameters;
@@ -532,15 +557,29 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         };
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
+            // Only where a failure can be undone: the run is run again step by step then.
+            let deferring = defer && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            let in_run = deferring || after_deferred;
+            after_deferred = deferring;
+            app.session.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command(step) {
                 Some(id) => execute(app, id, step_params(step)),
                 None => Err("missing `command`".to_string()),
             });
+            app.session.set_defer_edit_refreshes(false);
             if timed {
                 rows.push(took.to_json(i, command(step).unwrap_or_default()));
             }
             match r {
                 Ok(v) => results.push(v),
+                Err(_) if in_run && checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok()) => {
+                    // Back at the checkpoint (`forget` alone drops it without restoring): run
+                    // again step by step from there, under a checkpoint of its own.
+                    if let Some(id) = checkpoint {
+                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+                    }
+                    return batch_steps(app, q, false);
+                }
                 Err(e) => {
                     let restored = checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
@@ -836,6 +875,14 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     // What a request does is an agent's action in usage statistics (`usage_stats`).
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
+    // Opted in (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`), an agent's request runs as the
+    // window's own commands do: it settles the checks that have ended and does not wait for the
+    // rest, so it can answer before the SMLib checks of its last features end (a check that then
+    // refuses a feature fails it as it does for a command from the window).
+    if agent_background_checks() {
+        app.session.settle_feature_checks(false);
+        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+    }
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs.
     let background = app.session.background_checks();
@@ -852,6 +899,18 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
     out
+}
+
+/// Whether agents' requests leave feature checks running as the window's commands do
+/// (`SOLIDCRAFT_AGENT_BACKGROUND_CHECKS=1`): off by default, so a reply has every feature checked.
+fn agent_background_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on(std::env::var("SOLIDCRAFT_AGENT_BACKGROUND_CHECKS").ok().as_deref()))
+}
+
+/// An environment switch is on when set to `1`, `true`, `yes` or `on` (in any case).
+fn env_switch_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// Save commands sent to a browser answer after the same host write as the toolbar.
@@ -911,7 +970,8 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         };
     }
     let in_chat_turn = req.chat_turn.is_some();
-    if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    if scope.is_none() && level.is_none() && !strip_document {
         return dispatch(app, ctx, &req.method, &req.params, in_chat_turn);
     }
     let mut p = req.params.clone();
@@ -920,6 +980,9 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         o.remove("design_folders");
         o.remove("allow_open_design");
         o.remove("param_check");
+        if strip_document {
+            o.remove("document");
+        }
     }
     let run = |app: &mut SolveApp| match level {
         Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, in_chat_turn),
@@ -1064,11 +1127,17 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "control.subscribe" => {
             let watch = app.design_watch;
             let revision = publish_revision(app, watch);
+            let in_progress = app.session.live_drag_open();
             // The open designs are taken here too, so a tab opened before the next frame is reported.
             if app.open_designs_seen.is_none() {
                 app.open_designs_seen = Some(open_designs(app));
             }
-            ok(json!({"document_id": app.session.document_id, "revision": revision}))
+            // Only while a sketch drag is open, as on `design.changed` (#25965).
+            let mut answer = json!({"document_id": app.session.document_id, "revision": revision});
+            if in_progress && let Some(fields) = answer.as_object_mut() {
+                fields.insert("in_progress".into(), Value::Bool(true));
+            }
+            ok(answer)
         }
         // The solved joint pose the preview shows: what a client follows a joint with (#19437).
         "control.joint_pose" => ok(crate::control_joint_pose::snapshot(app)),
@@ -1794,6 +1863,16 @@ fn ui_drag(app: &mut SolveApp, q: params::Drag) -> Outcome {
     app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     app.synthetic.push(egui::Event::PointerMoved(a));
     app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers });
+    // `chord`: a second button held down with the first for the whole drag (CATIA's middle
+    // plus a side button, which turns the view). `chord_tap`: the same button pressed and
+    // let go at once, which changes gear to zoom while the first button stays down.
+    let chord = q.chord_tap.or(q.chord).map(params::Button::egui);
+    if let Some(side) = chord {
+        app.synthetic.push(egui::Event::PointerButton { pos: a, button: side, pressed: true, modifiers });
+        if q.chord_tap.is_some() {
+            app.synthetic.push(egui::Event::PointerButton { pos: a, button: side, pressed: false, modifiers });
+        }
+    }
     // `hold`: frames to keep the button down before moving (press-and-hold).
     for _ in 0..q.hold.clamp(0.0, 600.0) as usize {
         app.synthetic.push(egui::Event::PointerMoved(a));
@@ -1817,6 +1896,10 @@ fn ui_drag(app: &mut SolveApp, q: params::Drag) -> Outcome {
     // `hold_end`: frames to keep the button down at the end (to look at a drag's snap).
     for _ in 0..q.hold_end.clamp(0.0, 600.0) as usize {
         app.synthetic.push(egui::Event::PointerMoved(z));
+    }
+    // A held side button is let go before the first one, as a hand would.
+    if let Some(side) = chord.filter(|_| q.chord_tap.is_none()) {
+        app.synthetic.push(egui::Event::PointerButton { pos: z, button: side, pressed: false, modifiers });
     }
     app.synthetic.push(egui::Event::PointerButton { pos: z, button, pressed: false, modifiers });
     ok(Value::Null)
@@ -1924,8 +2007,9 @@ fn ui_scroll(app: &mut SolveApp, ctx: &egui::Context, q: params::Scroll) -> Outc
     if !delta.is_finite() {
         return err("x, y and delta must fit finite screen coordinates");
     }
-    let modifiers = if ctrl { egui::Modifiers::CTRL } else { Default::default() };
-    let explicit = q.ctrl.is_some();
+    let mut modifiers = if ctrl { egui::Modifiers::CTRL } else { Default::default() };
+    modifiers.alt = q.alt.unwrap_or(false);
+    let explicit = q.ctrl.is_some() || q.alt.is_some();
     app.synthetic.push(egui::Event::PointerMoved(at));
     if explicit {
         app.synthetic.push(egui::Event::ModifiersChanged(modifiers));
@@ -1937,7 +2021,7 @@ fn ui_scroll(app: &mut SolveApp, ctx: &egui::Context, q: params::Scroll) -> Outc
         modifiers,
         phase: egui::TouchPhase::Move,
     });
-    if explicit {
+    if explicit && !q.hold_modifiers {
         app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     }
     ok(Value::Null)
@@ -2030,7 +2114,7 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if app.ready_to_quit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some()}))
+    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some() || app.docs.closing_busy.is_some()}))
 }
 
 /// `ui.camera`: the viewport's orbit camera (`target`, `yaw`, `pitch`, `roll` in radians,
@@ -2250,14 +2334,19 @@ pub(crate) fn handle_background_slot(
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
-    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = if req.chat_turn.is_some() {
+        let chat = shared_chat.unwrap_or(agent_chat);
+        let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+            handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
+        });
+        chat.clear_model_changes();
+        reply
+    } else {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
-    });
-    chat.clear_model_changes();
+    };
     session.set_background_checks(background);
     reply
 }
@@ -2279,7 +2368,8 @@ fn handle_background_request(
         Err(e) => return outcome_value(err(e)),
     };
     let p_owned;
-    let p = if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    let p = if scope.is_none() && level.is_none() && !strip_document {
         &req.params
     } else {
         let mut p = req.params.clone();
@@ -2288,6 +2378,9 @@ fn handle_background_request(
             o.remove("design_folders");
             o.remove("allow_open_design");
             o.remove("param_check");
+            if strip_document {
+                o.remove("document");
+            }
         }
         p_owned = p;
         &p_owned
@@ -3945,6 +4038,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn canvas_trace_control_scroll_can_hold_alt_for_a_continuous_gesture() {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        let ctx = crate::fonts::test_context();
+        for hold in [false, true] {
+            let (request, _) = ControlRequest::new("ui.scroll", json!({"x":200,"y":300,"delta":40,"alt":true,"hold_modifiers":hold}));
+            assert!(matches!(handle(&mut app, &ctx, &request), Outcome::Done(_)));
+            let mut events = Vec::new();
+            for _ in 0..4 {
+                let mut raw = egui::RawInput::default();
+                app.raw_input_hook(&mut raw);
+                events.extend(raw.events);
+            }
+            assert_eq!(
+                events.iter().filter(|e| matches!(e, egui::Event::MouseWheel { modifiers, .. } if modifiers.alt && !modifiers.ctrl)).count(),
+                1
+            );
+            let changes: Vec<_> = events.iter().filter_map(|e| if let egui::Event::ModifiersChanged(m) = e { Some(*m) } else { None }).collect();
+            assert_eq!(changes.last().copied(), Some(if hold { egui::Modifiers::ALT } else { egui::Modifiers::NONE }));
+            assert!(app.synthetic.is_empty());
+        }
+    }
+
+    #[test]
     fn scroll_rejects_invalid_input_without_queuing_events() {
         let mut app = SolveApp::new(Session::default(), Services::default());
         let ctx = crate::fonts::test_context();
@@ -3974,6 +4090,24 @@ pub(crate) mod tests {
             assert_eq!(h.app.cam, before, "positioning a selection drag must not inherit {modifier} motion");
             assert!(!h.ctx.input(|i| i.pointer.any_down()));
         }
+    }
+
+    /// A `ui.drag` keeps its keys until its last button comes up: a tapped chord button
+    /// (`chord_tap`) letting go first doesn't turn a Shift+middle orbit into a pan (#14589).
+    #[test]
+    fn a_drag_keeps_its_keys_after_its_tapped_chord_button_comes_up() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.settle();
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("fusion"));
+        h.app.preferences.nav_drag_keeps_mode = false;
+        let before = h.app.cam;
+        h.call("ui.drag", json!({"x0":640,"y0":400,"x1":760,"y1":400,"button":"middle","shift":true,"chord_tap":"right","steps":10}));
+        h.frames(5);
+        let after = h.app.cam;
+        assert!((after.yaw - before.yaw).abs() > 1e-4, "Shift+middle still orbits after the tap: {before:?} -> {after:?}");
+        assert!(!h.ctx.input(|i| i.pointer.any_down()));
     }
 
     #[test]
@@ -4215,6 +4349,53 @@ pub(crate) mod tests {
         assert!(now().is_some_and(|(other, _)| other != id), "{:?}", now());
         drop(counted);
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25965: a sketch drag run as the window runs its own (live frames, then `sketch.drag_end`)
+    /// is published in progress from its first frame, also after a read. Its end publishes the
+    /// same revision without it, which a subscribed connection is sent as a line of its own. A
+    /// `control.subscribe` answered during the drag says so too.
+    #[test]
+    fn subscribed_frames_publish_a_drag_in_progress_and_its_end() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let stop = AtomicBool::new(false);
+        let now = || {
+            let n = WATCH.next_live(&(String::new(), 0), false, u64::MAX, &stop, Duration::ZERO);
+            (n.design.map(|(_, revision)| revision), n.in_progress)
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.design_watch = &WATCH;
+        let counted = WATCH.join();
+        let exec = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            let r = h.call("engine.execute", json!({"command": command, "params": params}));
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            r
+        };
+        exec(&mut h, "sketch.create", json!({"plane": "XY"}));
+        exec(&mut h, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(before), false) = now() else { panic!("{:?}", now()) };
+
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [20, 0], "to": [22, 3], "live": true}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(first), true) = now() else { panic!("{:?}", now()) };
+        assert!(first > before, "{first} after {before}");
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [22, 3], "to": [24, 6], "live": true}));
+        h.call("document.revision", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(second), true) = now() else { panic!("{:?}", now()) };
+        assert!(second > first, "{second} after {first}");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert_eq!(subscribed["result"]["in_progress"], true, "{subscribed}");
+
+        exec(&mut h, "sketch.drag_end", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        assert_eq!(now(), (Some(second), false), "the end keeps the revision and ends the drag");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert!(subscribed["result"].get("in_progress").is_none(), "{subscribed}");
+        drop(counted);
     }
 
     /// #25222: while a connection asked for the features that changed, each published revision
@@ -4830,6 +5011,57 @@ pub(crate) mod tests {
         assert!(v["result"].get("failed").is_none(), "{v}");
         assert!(frames <= 2, "a batch of 80 steps took {frames} frames");
         assert_eq!(inspect(&mut h)["sketches"].as_array().map(Vec::len), Some(40));
+    }
+
+    /// A batch's run of `timeline.edit` steps evaluates the design once, at its last edit, and
+    /// leaves it as the same edits one by one do; a run with a failing edit is run again step by
+    /// step after the rollback, so the reply still names the edit that failed.
+    #[test]
+    fn a_batch_run_of_edits_evaluates_the_design_once() {
+        let mut h = crate::scenario::Harness::new();
+        let v = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+            ]}),
+        );
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+        let edits = |ha: &str, hb: &str| {
+            json!({"commands": [
+                {"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}},
+                {"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}},
+            ]})
+        };
+        let v = batch(&mut h, edits("20", "30"));
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let results = v["result"]["results"].as_array().cloned().unwrap_or_default();
+        assert_eq!(results.len(), 2, "{v}");
+        assert_eq!(results[0]["recomputed"], 0, "the first edit leaves the design to the second: {v}");
+        assert_eq!(results[1]["recomputed"], 2, "the second evaluates both boxes at once: {v}");
+        let volume = |h: &mut crate::scenario::Harness| {
+            h.call("engine.execute", json!({"command": "inspect.measure", "params": {}}))["result"]["total"]["volume_mm3"].as_f64()
+        };
+        assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "{:?}", volume(&mut h));
+        // A box of no height fails: the step that sent it is named, and the design is back.
+        let v = batch(&mut h, edits("25", "0"));
+        assert_eq!(v["result"]["failed"]["index"], 1, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "rolled back: {:?}", volume(&mut h));
+        assert!(!h.app.session.defers_edit_refresh());
+    }
+
+    /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.
+    #[test]
+    fn agent_background_checks_are_opt_in() {
+        for v in [None, Some(""), Some("0"), Some("no"), Some("off")] {
+            assert!(!super::env_switch_on(v), "{v:?}");
+        }
+        for v in ["1", "true", "YES", " on "] {
+            assert!(super::env_switch_on(Some(v)), "{v}");
+        }
     }
 
     /// #12629: each step of `engine.script` gets what the window does after the command, as the

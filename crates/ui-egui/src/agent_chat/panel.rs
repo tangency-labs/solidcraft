@@ -120,6 +120,8 @@ pub enum PanelAction {
     SwitchTab(usize),
     /// Select, reveal, and frame a model entity (or switch to an open tab) linked from a reply.
     NavigateEntity(super::entity_links::EntityRef),
+    /// Toggle whether Assistant-opened tabs automatically become the active tab.
+    SetFollowOpenedTabs(bool),
     /// Insert a quoted excerpt from an Assistant reply into the composer.
     QuoteSelection {
         text: String,
@@ -197,6 +199,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::AddAgent => super::settings::open_add(app),
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
         PanelAction::NavigateEntity(entity) => super::entity_links::navigate(app, ctx, &entity),
+        PanelAction::SetFollowOpenedTabs(follow) => app.preferences.agent_follow_opened_tabs = follow,
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
@@ -283,6 +286,8 @@ pub struct PanelView {
     pub busy_other_tab: Option<(usize, String)>,
     /// Linkable entities in the active design and background tabs.
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
+    /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
+    pub follow_opened_tabs: bool,
 }
 
 impl PanelView {
@@ -320,6 +325,7 @@ impl PanelView {
             mixed_picker: app.services.pick_files_or_folders.is_some(),
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
+            follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
         }
     }
 }
@@ -1133,7 +1139,7 @@ fn glyph_button(ui: &mut egui::Ui, kind: &str, tip: &str) -> egui::Response {
 
 /// The standalone Assistant window title and actions.
 #[cfg(not(target_arch = "wasm32"))]
-fn header(chat: &mut AgentChat, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) {
+fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) {
     let t = Tokens::get();
     let state = chat.state();
     ui_kit::assistant_header(ui, |ui| {
@@ -1195,6 +1201,16 @@ fn header(chat: &mut AgentChat, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) 
                 } else if !enabled {
                     button.backing_on_disabled_hover_text(tr!("ui.agent_chat_export_empty"));
                 }
+                let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
+                if view.follow_opened_tabs {
+                    ui.painter().rect_filled(rect.shrink(t.space_2), t.radius_sm, t.selected_bg);
+                }
+                let follow = ui_kit::icon_button_at(ui, rect, "eye", tr!("ui.agent_follow_opened_tabs_tip"));
+                solidcraft_ui_registry::publish_target("agent_chat:follow-opened-tabs", follow.rect);
+                solidcraft_ui_registry::publish_handle("agent_chat:follow-opened-tabs", follow.rect.center());
+                if follow.clicked() {
+                    chat.actions.push(PanelAction::SetFollowOpenedTabs(!view.follow_opened_tabs));
+                }
             });
         });
     });
@@ -1202,7 +1218,7 @@ fn header(chat: &mut AgentChat, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) {
-    header(chat, ui, prefs);
+    header(chat, view, ui, prefs);
     content(chat, view, ui, Flow::Tall, prefs);
     export_dialog(chat, ui.ctx());
 }
@@ -2100,13 +2116,13 @@ fn service_tier_picker(chat: &mut AgentChat, ui: &mut egui::Ui, entry: &agents::
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_service_tier_option(option: &acp::ConfigOption) -> bool {
+pub(super) fn is_service_tier_option(option: &acp::ConfigOption) -> bool {
     matches!(option.category.as_str(), "speed" | "service_tier" | "service-tier")
         || (option.category.is_empty() && matches!(option.id.as_str(), "service_tier" | "service-tier"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigChoice) -> &'a str {
+pub(super) fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigChoice) -> &'a str {
     // Codex ACP's fast-mode select advertises On and Off but expects those choices by ID.
     match (option.category.as_str(), option.id.as_str(), choice.value.as_str()) {
         ("speed", "fast-mode", "off") => tr!("ui.standard"),
@@ -2116,12 +2132,12 @@ fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigCho
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_value<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> &'a str {
+pub(super) fn config_value<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> &'a str {
     current.map_or(option.current_value.as_str(), |choice| config_choice_name(option, choice))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_name(option: &acp::ConfigOption) -> &str {
+pub(super) fn config_name(option: &acp::ConfigOption) -> &str {
     if option.name.is_empty() { &option.id } else { &option.name }
 }
 
@@ -2860,31 +2876,17 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     }
                 }
             }
-            Item::Tool { .. } | Item::Notice { error: false, auto_allowed: true, .. } => {
+            Item::Tool { .. } => {
                 if n > 0 && is_tool_run_item(&chat.items[n - 1]) {
                     continue;
                 }
                 let run_len = chat.items.iter().skip(n).take_while(|next| is_tool_run_item(next)).count();
                 let run = &chat.items[n..n + run_len];
-                let tool_count = run.iter().filter(|item| matches!(item, Item::Tool { .. })).count();
-                if tool_count == 0 {
-                    for next in run {
-                        if let Item::Notice { text, error, .. } = next {
-                            ui_kit::assistant_banner(ui, if *error { ui_kit::AssistantTone::Error } else { ui_kit::AssistantTone::Neutral }, |ui| {
-                                ui.add(egui::Label::new(RichText::new(text).color(if *error { t.error } else { t.text_dim })).wrap());
-                            });
-                        }
-                    }
-                    for k in n..n + run.len() {
-                        took_line(ui, &chat.stamp(k));
-                    }
-                    continue;
-                }
                 ui_kit::assistant_tool_frame(ui, false, |ui| {
                     ui.spacing_mut().item_spacing.y = Tokens::get().space_2;
                     let has_collapsible = run.iter().any(|item| !tool_pinned_visible(item));
                     let mut open = true;
-                    if (tool_count >= 2 || run.len() >= 2) && has_collapsible {
+                    if run.len() >= 2 && has_collapsible {
                         let id = Id::unique(("agent_chat_tools", n));
                         open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
                         if tool_group_header(ui, n, id, open, run, units) {
@@ -2896,26 +2898,20 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                         if !open && !tool_pinned_visible(next) {
                             continue;
                         }
-                        match next {
-                            Item::Tool { title, kind, status, input, output, .. } => {
-                                let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
-                                let call = ToolCall {
-                                    title,
-                                    summary: words.as_deref(),
-                                    kind,
-                                    status: *status,
-                                    input: input.as_ref(),
-                                    output: output.as_deref(),
-                                    stamp: chat.stamp(n + offset),
-                                    now,
-                                    live: busy,
-                                };
-                                tool_card(ui, n + offset, &call);
-                            }
-                            Item::Notice { text, .. } => {
-                                ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(t.font_small)).wrap());
-                            }
-                            _ => {}
+                        if let Item::Tool { title, kind, status, input, output, .. } = next {
+                            let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
+                            let call = ToolCall {
+                                title,
+                                summary: words.as_deref(),
+                                kind,
+                                status: *status,
+                                input: input.as_ref(),
+                                output: output.as_deref(),
+                                stamp: chat.stamp(n + offset),
+                                now,
+                                live: busy,
+                            };
+                            tool_card(ui, n + offset, &call);
                         }
                     }
                 });
@@ -3840,7 +3836,7 @@ fn header_click_label(ui: &mut egui::Ui, text: RichText, truncate: bool) -> egui
 /// Whether a transcript item belongs inside a collapsible tool-call run.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_tool_run_item(item: &Item) -> bool {
-    matches!(item, Item::Tool { .. } | Item::Notice { error: false, auto_allowed: true, .. })
+    matches!(item, Item::Tool { .. })
 }
 
 /// Failed tool calls and tool calls waiting for approval stay visible even when their run is collapsed.
@@ -4295,6 +4291,7 @@ mod tests {
             mixed_picker: false,
             busy_other_tab: None,
             entity_index: Default::default(),
+            follow_opened_tabs: true,
         }
     }
 
@@ -4402,7 +4399,7 @@ mod tests {
                         ui_kit::scope(ui, |ui| {
                             let mut prefs = AgentPanelPrefs::read(&app.preferences);
                             let view = PanelView::of(&mut app, ui.ctx());
-                            header(&mut app.agent_chat, ui, &mut prefs);
+                            header(&mut app.agent_chat, &view, ui, &mut prefs);
                             desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs);
                         });
                     });
@@ -4627,7 +4624,7 @@ mod tests {
             let mut output = ctx.run_ui(input.clone(), |ui| {
                 let mut prefs = AgentPanelPrefs::read(&app.preferences);
                 let view = PanelView::of(&mut app, ui.ctx());
-                header(&mut app.agent_chat, ui, &mut prefs);
+                header(&mut app.agent_chat, &view, ui, &mut prefs);
                 desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs);
             });
             texts = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_string()).collect();

@@ -224,11 +224,41 @@ pub fn drag_area(ui: &Ui, rect: Rect) {
         let bare = ctx.viewport(|v| v.hits.click.is_some_and(|w| w.id == resp.id));
         ctx.data_mut(|d| d.insert_temp(resp.id, bare));
     }
-    if resp.double_clicked() {
+    #[cfg(not(target_os = "macos"))]
+    let double_click = resp.double_clicked();
+    #[cfg(target_os = "macos")]
+    let double_click = mac_title_bar_double_click(&resp);
+    if double_click {
         toggle_maximize(ctx);
     } else if resp.drag_started_by(PointerButton::Primary) && ctx.data(|d| d.get_temp(resp.id).unwrap_or(false)) {
         hand_press_to_os(ctx, ViewportCommand::StartDrag);
     }
+}
+
+/// egui can count a click from before this window lost focus toward a double or triple click.
+#[cfg(target_os = "macos")]
+fn mac_title_bar_double_click(resp: &egui::Response) -> bool {
+    let ctx = &resp.ctx;
+    let (now, lost_focus, clicked) = ctx.input(|i| (i.time, i.raw.events.contains(&egui::Event::WindowFocused(false)), i.pointer.any_click()));
+    let key = bar_key(ctx).with("clicks-after-focus-loss");
+    if lost_focus {
+        ctx.data_mut(|d| d.insert_temp(key, (now, false)));
+    }
+    if !clicked {
+        return false;
+    }
+    let Some((since, saw_first_click)) = ctx.data_mut(|d| d.remove_temp::<(f64, bool)>(key)) else {
+        return resp.double_clicked();
+    };
+    if now - since >= ctx.options(|o| o.input_options.max_double_click_delay) {
+        return resp.double_clicked();
+    }
+    if !saw_first_click {
+        ctx.data_mut(|d| d.insert_temp(key, (now, true)));
+        return false;
+    }
+    // This is the second click since focus returned, even if egui also counted an older click.
+    resp.double_clicked() || resp.triple_clicked()
 }
 
 /// Where the press handed to the OS by a window move or resize was, until the next frame.

@@ -579,6 +579,57 @@ fn a_sliver_narrower_than_the_chord_is_not_split_without_end_on_the_mesh_path() 
     assert!(most < edges::MAX_EDGE_NODES / 10, "an edge has {most} nodes");
 }
 
+/// A face its edges stand off by more than the chord but within their tolerance, as a STEP
+/// import's often do (a thread's flank 0.012 mm off its helix, the edge's tolerance 0.034): a box
+/// 20 x 10 x 5 whose top face's plane is lifted 0.02 mm off its four edges, their tolerance 0.04.
+/// Each boundary node keeps its edge's point, so every triangle along the edge stood off the
+/// plane by about two thirds of the gap however small it got, more than the chord of 0.0015, and
+/// the shaping halved its sides round after round until its edges neared the node bound. Sag is
+/// measured from the corners' points on the surface, which a gap no split narrows leaves out: the
+/// lifted top is a plane like the flat one, so its edges get exactly the flat box's nodes.
+#[test]
+fn edges_off_their_face_within_tolerance_are_not_split_without_end_on_the_mesh_path() {
+    let gap = 0.02;
+    let flat = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
+    let mut lifted = flat.clone();
+    for e in &mut lifted.edges {
+        e.tolerance = e.tolerance.max(2.0 * gap);
+    }
+    for v in &mut lifted.vertices {
+        v.tolerance = v.tolerance.max(2.0 * gap);
+    }
+    let top = lifted
+        .faces
+        .iter()
+        .position(|f| match f.surface {
+            brep::Surface::Plane { origin, u_axis, v_axis } => (origin[2] - 5.0).abs() < 1e-9 && u_axis[2] == 0.0 && v_axis[2] == 0.0,
+            brep::Surface::PlaneThrough { origin, u_point, v_point } => [origin, u_point, v_point].iter().all(|p| (p[2] - 5.0).abs() < 1e-9),
+            _ => false,
+        })
+        .expect("the top face");
+    match &mut lifted.faces[top].surface {
+        brep::Surface::Plane { origin, .. } => origin[2] += gap,
+        brep::Surface::PlaneThrough { origin, u_point, v_point } => {
+            for p in [origin, u_point, v_point] {
+                p[2] += gap;
+            }
+        }
+        _ => unreachable!("the top face is a plane"),
+    }
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
+    // Under a tenth of the gap, so the edges' tolerance is what lets them stand off the face
+    // (the boundary takes ten chords on top of it).
+    let spec = MeshSpec { chord: 0.0015, size: Some(2.0), min_angle: 25.0 };
+    let (flat_plan, _) = meshed(&flat, &spec, size, None);
+    let (plan, stats) = meshed(&lifted, &spec, size, None);
+    assert!(stats.edges_capped.is_empty(), "{:?}", stats.edges_capped);
+    let nodes = |p: &TessPlan| p.edges.iter().map(Vec::len).collect::<Vec<_>>();
+    assert_eq!(nodes(&plan), nodes(&flat_plan), "nodes per edge, lifted top vs flat");
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&w, "box with a lifted top");
+}
+
 /// A size function that asks for half the side inside a ball on the box's top face: the sides
 /// there are shorter (none longer than 1.5 times the local side, its edge segments no longer
 /// than it) and the face has more triangles there than without it; it stays closed.
@@ -1120,4 +1171,40 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
     assert_eq!(ring_hits(&below, &[[-0.1, 0.2], [1.1, 0.2], [0.5, -0.1]], [0.5, 1.0]).len(), 2, "a hole reaching over the ring");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, f64::NAN]).is_empty(), "no pole side: no split");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, 0.0]).is_empty(), "the pole on the ring line: no split");
+}
+
+/// SolidCraft #26953: a rod Ø16 × 3000 meshed at a chord of its diameter or more. Its wall's
+/// strip in (u, v) is 50 mm wide, under the side asked (150 mm), so it takes no seeds, and its
+/// triangles joined the seam's two copies, one point in 3D, with the far side of the rod under
+/// them, 16 mm off: from a chord of 16 on, no sag split them and the wall was refused ("does
+/// not follow the boundary"), so the export left the rod out. A chord of 15 built, its sag
+/// splitting most of them, but left a triangle folded over. At every chord from 15 to the largest taken (1000 mm), the mesh is closed, every
+/// face drawn, nothing folded, and no larger than the rod.
+#[test]
+fn a_thin_rod_meshes_closed_at_a_chord_of_its_diameter_or_more() {
+    let (r, len) = (8.0, 3000.0);
+    let body = record(&make_cylinder([0.0; 3], r, len).expect("rod"));
+    let size = (4.0 * r * r * 2.0 + len * len).sqrt();
+    for chord in [15.0, 16.0, 50.0, 100.0, 1000.0] {
+        let (plan, _) = meshed(&body, &MeshSpec::chord(chord), size, None);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_nothing_folds(&m, &format!("rod at chord {chord}"));
+        let (w, refused) = plan.welded().expect("welded rod");
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_closed(&w, &format!("rod at chord {chord}"));
+        for f in 0..body.faces.len() as u32 {
+            assert!(w.tri_face.contains(&f), "chord {chord}: face {f} has no triangles");
+        }
+        let volume: f64 = w
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        let rod = std::f64::consts::PI * r * r * len;
+        assert!(volume > 0.0 && volume <= rod * (1.0 + 1e-9), "chord {chord}: volume {volume}, the rod's {rod}");
+    }
 }
