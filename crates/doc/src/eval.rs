@@ -5128,6 +5128,14 @@ fn hole_extra(st: &ModelState, f: &Feature, size: f64, reach: f64, read: &[usize
 
 /// A primitive or a coil of its own section: tools from numbers alone. A coil sweeping a
 /// sketch's profile reads that sketch.
+/// A Wedge feature's body: its corner, its size (length, width, height) and the x and z spans of
+/// its narrowed face (`[x min, x max, z min, z max]`), each evaluated.
+fn wedge_body(vals: &BTreeMap<String, Value>, corner: &crate::PointExpr, [l, w, h]: [&str; 3], [x0, x1, z0, z1]: [&str; 4]) -> Result<Body> {
+    let len = |e: &str| val(vals, e, Kind::Length);
+    let size = Vec3::new(len(l)?, len(w)?, len(h)?);
+    Ok(kernel::wedge(point(vals, corner)?, size, [len(x0)?, len(x1)?], [len(z0)?, len(z1)?])?)
+}
+
 fn numeric_tool(kind: &FeatureKind) -> bool {
     matches!(
         kind,
@@ -5135,6 +5143,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
     )
 }
@@ -11202,6 +11211,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -11338,6 +11348,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -18787,6 +18798,10 @@ fn feature_tools_with_constructor(
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, turn, .. } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            Ok(unnamed(vec![turned_box(b, point(vals, corner)?, turn.as_ref())?]))
+        }
         FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
             let axis = direction(vals, axis, "axis")?;
             Ok(vec![more::cone(
@@ -19737,7 +19752,8 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
-        | FeatureKind::Cone { operation, .. } => (*operation, Vec::new()),
+        | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
         FeatureKind::Pipe { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Loft { operation, targets, .. } | FeatureKind::Sweep { operation, targets, .. } => (*operation, crate::plain(targets)),
@@ -28078,6 +28094,11 @@ fn eval_feature_kind(
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
             apply_op(doc, st, f, vec![b], *operation, &[])
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
+            apply_op(doc, st, f, vec![b], *operation, &[])
+        }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
             let (radius, top_radius, height) =
                 (val(vals, radius, Kind::Length)?, val(vals, top_radius, Kind::Length)?, val(vals, height, Kind::Length)?);
@@ -29258,6 +29279,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Loft { operation, .. }
