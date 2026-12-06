@@ -205,3 +205,31 @@ fn an_edited_colour_carries_the_tokens_that_share_it() {
     assert_eq!(edited.control_height, shipped.control_height + 4.0, "sizes edited before stay");
     assert_eq!(edited.text, shipped.text, "other colours stay");
 }
+
+#[test]
+fn described_replace_clears_the_collapsed_sketch_selection() {
+    use solidcraft_ui_intent::{Act, Described, Intent, NodeKind, Phase, SelectMode};
+    let mut d: Described = serde_json::from_str(include_str!("pages/described.json")).unwrap();
+    let mut hidden = Vec::new();
+    fn tree(node: &mut solidcraft_ui_intent::Node) -> Option<&mut solidcraft_ui_intent::Node> {
+        if matches!(&node.kind, NodeKind::Collection(c) if c.shape == solidcraft_ui_intent::CollectionShape::Tree) {
+            return Some(node);
+        }
+        let NodeKind::Group { children, .. } = &mut node.kind else { return None };
+        children.iter_mut().find_map(tree)
+    }
+    let tree_node = tree(&mut d.root).unwrap();
+    let NodeKind::Collection(c) = &tree_node.kind else { unreachable!() };
+    let body = c.window.rows[0].id.clone();
+    let sketch = c.window.rows[1].id.clone();
+    for (target, act) in [
+        (&sketch, Act::Select { ids: vec![sketch.clone()], mode: SelectMode::Replace }),
+        (&body, Act::Expand(false)),
+        (&body, Act::Select { ids: vec![body.clone()], mode: SelectMode::Replace }),
+        (&body, Act::Expand(true)),
+    ] {
+        pages::described::apply(tree_node, &Intent { node: target.clone(), act, instance: d.instance.clone(), phase: Phase::Commit }, &mut hidden);
+    }
+    let NodeKind::Collection(c) = &tree_node.kind else { unreachable!() };
+    assert!(c.window.rows[0].selected && !c.window.rows[1].selected);
+}

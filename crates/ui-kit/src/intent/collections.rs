@@ -20,11 +20,13 @@ impl Presenter<'_> {
             .id_salt(widget_id(&node.id))
             .vertical_scroll_offset(if fits_parent { 0.0 } else { offset })
             .auto_shrink([false, true])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                let clip = viewport.translate(ui.min_rect().min.to_vec2()).intersect(ui.clip_rect());
                 ui.spacing_mut().item_spacing.y = 0.0;
-                match list.shape {
+                let (top, height) = match list.shape {
                     CollectionShape::Table => self.table(ui, node, list, start, list.total_rows - end),
                     CollectionShape::List | CollectionShape::Tree => {
+                        let top = ui.next_widget_position().y;
                         ui.add_space(start as f32 * crate::TREE_ROW_HEIGHT);
                         for row in &list.window.rows {
                             if row.availability != Availability::Hidden {
@@ -32,8 +34,27 @@ impl Presenter<'_> {
                             }
                         }
                         ui.add_space((list.total_rows - end) as f32 * crate::TREE_ROW_HEIGHT);
+                        (top, crate::TREE_ROW_HEIGHT)
+                    }
+                };
+
+                let mut first = ((clip.top() - top) / height).floor() as u32;
+                let mut last = ((clip.bottom() - top) / height).ceil() as u32;
+                // Hidden supplied rows occupy an index but no height.
+                for (i, row) in list.window.rows.iter().enumerate() {
+                    let index = start.saturating_add(i as u32);
+                    if row.availability == Availability::Hidden {
+                        if index <= first {
+                            first = first.saturating_add(1);
+                        }
+                        if index < last {
+                            last = last.saturating_add(1);
+                        }
                     }
                 }
+                let first = first.min(list.total_rows);
+                let last = if clip.is_positive() { last.clamp(first, list.total_rows) } else { first };
+                self.state.visible_rows.insert(node.id.clone(), first..last);
             });
         self.state.scroll.insert(node.id.clone(), scroll.state.clamped_offset().y);
         let role = match list.shape {
@@ -150,7 +171,7 @@ impl Presenter<'_> {
         }
     }
 
-    fn table(&mut self, ui: &mut Ui, node: &Node, list: &Collection, leading: u32, trailing: u32) {
+    fn table(&mut self, ui: &mut Ui, node: &Node, list: &Collection, leading: u32, trailing: u32) -> (f32, f32) {
         let mut labels: Vec<_> = list.columns.iter().map(|c| resolve(&c.label)).collect();
         if labels.is_empty() {
             labels.push(String::new());
@@ -158,6 +179,7 @@ impl Presenter<'_> {
         let columns: Vec<_> = labels.iter().map(|label| crate::Column::new(label, solidcraft_theme::Tokens::get().form_label_width).flex()).collect();
         crate::table_fitted(ui, node.id.as_str(), &columns, "", |ui, table| {
             table.headers(ui, |_ui, _| false);
+            let top = ui.next_widget_position().y;
             table.skip_rows(ui, leading as usize);
             for row in &list.window.rows {
                 if row.availability == Availability::Hidden {
@@ -197,6 +219,7 @@ impl Presenter<'_> {
                 }
             }
             table.skip_rows(ui, trailing as usize);
-        });
+            (top, table.row_height())
+        })
     }
 }

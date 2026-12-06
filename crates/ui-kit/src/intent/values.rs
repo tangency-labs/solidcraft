@@ -19,34 +19,23 @@ fn display(value: &ValueData) -> String {
     }
 }
 
-fn parse(ty: &ValueType, text: &str) -> Option<ValueData> {
+fn parse(v: &ValueNode, text: &str) -> Option<ValueData> {
     let real = || crate::parse_number(text);
-    match ty {
+    match &v.ty {
         ValueType::Number { min, max, .. } => real().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Number),
         ValueType::Integer { min, max } => {
             text.trim().parse().ok().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Integer)
         }
         ValueType::Length => real().map(ValueData::Length),
-        ValueType::Angle => real().map(|x| ValueData::Angle(x.to_radians())),
+        ValueType::Angle => real().map(|degrees| match v.value {
+            ValueData::Angle(radians) if degrees == radians.to_degrees() => ValueData::Angle(radians),
+            _ => ValueData::Angle(degrees.to_radians()),
+        }),
         ValueType::Expression => Some(ValueData::Expression(text.into())),
         ValueType::Text => Some(ValueData::Text(text.into())),
         ValueType::Search => Some(ValueData::Search(text.into())),
         _ => None,
     }
-}
-
-fn same_value(a: &ValueData, b: &ValueData) -> bool {
-    match (a, b) {
-        (ValueData::Number(a), ValueData::Number(b)) | (ValueData::Angle(a), ValueData::Angle(b)) | (ValueData::Length(a), ValueData::Length(b)) => {
-            a == b || (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs())
-        }
-        _ => a == b,
-    }
-}
-
-// A step or a degrees/radians conversion can return the snapshot's value a few ULPs away.
-fn preserve_exact_value(value: ValueData, described: &ValueData) -> ValueData {
-    if value != *described && same_value(&value, described) { described.clone() } else { value }
 }
 
 impl Presenter<'_> {
@@ -136,7 +125,7 @@ impl Presenter<'_> {
         });
         edit.editor = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
         edit.focused = r.has_focus();
-        let set = parse(&v.ty, &edit.buffer).map(|value| preserve_exact_value(value, &v.value));
+        let set = parse(v, &edit.buffer);
         let lost = r.lost_focus() || (was_focused && !edit.focused);
         let original = edit.original.clone().unwrap_or_else(|| v.value.clone());
         if escape {
@@ -147,6 +136,10 @@ impl Presenter<'_> {
         self.value_control(&node.id, v, &r, title, Role::TextInput);
         if let Some(edit) = self.state.edits.get_mut(&node.id) {
             edit.focused = r.has_focus();
+            edit.completion = (edit.focused && !escape && !lost && v.commit == CommitPolicy::OnSubmit).then(|| match &set {
+                Some(value) => (value.clone(), Phase::Commit),
+                None => (original.clone(), Phase::Cancel),
+            });
         }
         if escape {
             self.post(&node.id, Act::Set(original), Phase::Cancel);
@@ -197,16 +190,14 @@ impl Presenter<'_> {
             (ValueType::Angle, ValueData::Angle(x)) => {
                 let mut degrees = x.to_degrees();
                 let r = value_row(ui, &node.id, title, |ui| crate::angle_field(ui, &mut degrees));
-                (r, ValueData::Angle(degrees.to_radians()))
+                (r, ValueData::Angle(if degrees == x.to_degrees() { *x } else { degrees.to_radians() }))
             }
             _ => return false,
         };
-        let value = preserve_exact_value(value, &v.value);
-        let changed = r.changed()
-            && !same_value(current, &value)
-            && (r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
+        let changed =
+            r.changed() && *current != value && (r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
         self.value_control(&node.id, v, &r, title, Role::SpinButton);
-        self.number_change(ui, &node.id, &r, value, changed);
+        self.number_change(ui, &node.id, &r, value, changed, v.commit);
         if r.has_focus() {
             ui.memory_mut(|m| m.request_focus(id));
         }
@@ -216,59 +207,54 @@ impl Presenter<'_> {
     fn slider(&mut self, ui: &mut Ui, node: &Node, v: &ValueNode, title: &str) -> bool {
         let current = self.state.drags.get(&node.id).unwrap_or(&v.value);
         let (r, changed) = match (&v.ty, current) {
-            (ValueType::Integer { min, max }, ValueData::Integer(x)) => {
+            (ValueType::Integer { min: Some(lo), max: Some(hi) }, ValueData::Integer(x)) => {
                 let mut value = *x;
-                let lo = min.unwrap_or(value.min(0));
-                let hi = max.unwrap_or(value.max(100));
                 let r = value_row(ui, &node.id, title, |ui| {
                     crate::fields::slider_with_clamping(
                         ui,
                         &mut value,
-                        lo..=hi.max(lo),
+                        *lo..=*hi,
                         crate::Slider { integer: true, show_value: false, ..Default::default() },
                         true,
                     )
                 });
                 (r, ValueData::Integer(value))
             }
-            (_, ValueData::Number(x) | ValueData::Length(x) | ValueData::Angle(x)) => {
+            (ValueType::Number { min: Some(lo), max: Some(hi), step, .. }, ValueData::Number(x)) => {
                 let mut value = *x;
-                let (min, max, step) = match &v.ty {
-                    ValueType::Number { min, max, step, .. } => (*min, *max, *step),
-                    _ => (None, None, None),
-                };
-                let lo = min.unwrap_or(value.min(0.0));
-                let hi = max.unwrap_or(value.max(100.0));
                 let r = value_row(ui, &node.id, title, |ui| {
                     crate::fields::slider_with_clamping(
                         ui,
                         &mut value,
-                        lo..=hi.max(lo),
-                        crate::Slider { step, show_value: false, ..Default::default() },
+                        *lo..=*hi,
+                        crate::Slider { step: *step, show_value: false, ..Default::default() },
                         true,
                     )
                 });
-                let data = match v.ty {
-                    ValueType::Length => ValueData::Length(value),
-                    ValueType::Angle => ValueData::Angle(value),
-                    _ => ValueData::Number(value),
-                };
-                (r, data)
+                // The same tick can round differently when egui reconstructs it from the step.
+                if let (Some(step), ValueData::Number(snapshot)) = (step, &v.value)
+                    && value == lo + ((snapshot - lo) / step).round() * step
+                    && (value - snapshot).abs() <= 4.0 * f64::EPSILON
+                {
+                    value = *snapshot;
+                }
+                (r, ValueData::Number(value))
             }
             _ => return false,
         };
-        let changed = preserve_exact_value(changed, &v.value);
-        let edited = r.changed() && !same_value(current, &changed);
+        let edited = r.changed() && *current != changed;
         self.value_control(&node.id, v, &r, title, Role::Slider);
-        self.number_change(ui, &node.id, &r, changed, edited);
+        self.number_change(ui, &node.id, &r, changed, edited, v.commit);
         true
     }
 
-    fn number_change(&mut self, ui: &Ui, id: &NodeId, r: &Response, changed: ValueData, edited: bool) {
+    fn number_change(&mut self, ui: &Ui, id: &NodeId, r: &Response, changed: ValueData, edited: bool, commit: CommitPolicy) {
         if edited {
             if r.dragged() || r.is_pointer_button_down_on() {
                 self.state.drags.insert(id.clone(), changed.clone());
-                self.post(id, Act::Set(changed), Phase::Live);
+                if commit != CommitPolicy::OnSubmit {
+                    self.post(id, Act::Set(changed), Phase::Live);
+                }
             } else {
                 self.state.drags.remove(id);
                 self.post(id, Act::Set(changed), Phase::Commit);

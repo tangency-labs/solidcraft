@@ -58,6 +58,15 @@ impl Test {
     fn draft(&self) -> &str {
         &self.state.modules[&self.d.module].edits[&self.d.root.id].buffer
     }
+    fn replace_text(&mut self, text: &str) {
+        let mut events = key(egui::Key::A);
+        if let egui::Event::Key { modifiers, .. } = &mut events[0] {
+            modifiers.command = true;
+            modifiers.ctrl = true;
+        }
+        events.push(egui::Event::Text(text.into()));
+        self.frame(events);
+    }
     fn text(&mut self, text: &str) {
         self.frame(vec![egui::Event::Text(text.into())]);
     }
@@ -117,6 +126,11 @@ fn sections_keep_their_left_edge_after_exit_actions_and_modal_contents_are_inset
     let title = heading("Preview");
     let content = frame.shrink(solidcraft_theme::Tokens::get().space_12);
     assert!(content.contains_rect(title) && content.contains_rect(body), "{frame:?}, {title:?}, {body:?}");
+    test.frame(vec![]);
+    let behind = solidcraft_ui_registry::rect_of("intent:test/a").unwrap().center();
+    test.frame(pointer(behind, true));
+    test.frame(pointer(behind, false));
+    assert!(!test.intents().iter().any(|i| i.act == Act::Activate));
 }
 
 #[test]
@@ -442,6 +456,8 @@ fn collection_measures_only_supplied_rows_and_reserves_the_full_height() {
     test.state.module(&test.d.module, 17).0.scroll.insert(test.d.root.id.clone(), offset);
     test.frame(vec![]);
     let output = test.frame(vec![]);
+    let visible = test.state.visible_rows(&test.d.module, &test.d.root.id).unwrap();
+    assert!(visible.contains(&250) && !visible.contains(&200) && !visible.contains(&500), "{visible:?}");
     let access = output.platform_output.accesskit_update.unwrap();
     assert_eq!(access.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::ListItem).count(), 30);
     let state = &test.state.modules[&test.d.module];
@@ -452,4 +468,165 @@ fn collection_measures_only_supplied_rows_and_reserves_the_full_height() {
     test.frame(vec![]);
     let end = test.state.modules[&test.d.module].scroll[&test.d.root.id];
     assert!((10_000.0 * crate::TREE_ROW_HEIGHT - 1200.0..=10_000.0 * crate::TREE_ROW_HEIGHT).contains(&end), "{end}");
+}
+
+#[test]
+fn legacy_plain_text_fields_keep_their_monospace_font() {
+    let output = raw_frame(&context(), Default::default(), |ui| {
+        crate::text_field(ui, &mut "regular".to_owned(), "");
+        crate::scrollable_text_field(ui, &mut "scrollable".to_owned(), "");
+        crate::text_field_reserving(ui, &mut "reserved".to_owned(), "", 4.0);
+    });
+    for label in ["regular", "scrollable", "reserved"] {
+        let drawn = text_shapes(&output).find(|s| s.galley.text() == label).unwrap();
+        assert_eq!(drawn.galley.job.sections[0].format.font_id.family, egui::FontFamily::Monospace);
+    }
+}
+
+#[test]
+fn large_explicit_numeric_edit_survives_submission() {
+    let mut kind = number("on_submit");
+    kind["value"]["ty"] = json!({"number":{"step":1.0}});
+    kind["value"]["value"] = json!({"number":2000000000000000.0});
+    let mut test = Test::new(kind);
+    test.focus();
+    test.replace_text("2000000000000001");
+    assert_eq!(test.draft(), "2000000000000001");
+    test.frame(key(egui::Key::Enter));
+    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(2000000000000001.0))));
+}
+
+#[test]
+fn continuous_fields_with_one_bound_use_the_numeric_editor() {
+    for ty in ["number", "integer"] {
+        let mut kind = number("on_submit");
+        kind["value"]["ty"] = json!({(ty):{"min":200}});
+        kind["value"]["value"] = json!({(ty):200});
+        let mut test = Test::new(kind);
+        test.d.root.hints.continuous = Some(Continuous(true));
+        let output = test.frame(vec![]);
+        assert!(output.platform_output.accesskit_update.unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::SpinButton));
+    }
+}
+
+#[test]
+fn on_submit_slider_only_sends_the_released_value() {
+    let mut test = Test::new(number("on_submit"));
+    test.d.root.hints.continuous = Some(Continuous(true));
+    test.frame(vec![]);
+    let rect = solidcraft_ui_registry::rect_of("intent:test").unwrap();
+    let from = rect.center();
+    let to = egui::pos2(rect.right() - 10.0, from.y);
+    test.frame(pointer(from, true));
+    test.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(!test.intents().iter().any(|i| matches!(i.act, Act::Set(_))));
+    test.frame(pointer(to, false));
+    assert_eq!(test.intents().iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(ValueData::Number(x)) if x > 1.0)).count(), 1);
+}
+
+#[test]
+fn tabs_and_steps_skip_hidden_children() {
+    for purpose in ["tabs", "steps"] {
+        let mut hidden = action();
+        hidden["action"]["availability"] = json!("hidden");
+        let mut test = Test::new(json!({"group":{"purpose":purpose,"children":[
+            {"id":"test/hidden","kind":hidden},{"id":"test/visible","kind":number("on_submit")}
+        ]}}));
+        let output = test.frame(vec![]);
+        assert!(!text_shapes(&output).any(|s| s.galley.text().contains("Apply this change")));
+        assert_eq!(test.state.modules[&test.d.module].pages[&test.d.root.id].as_str(), "test/visible");
+    }
+}
+
+#[test]
+fn leaving_a_tab_finalizes_its_draft_once() {
+    for (input, phase, value) in [("5", Phase::Commit, 5.0), ("bad", Phase::Cancel, 1.0)] {
+        let mut test = Test::new(json!({"group":{"purpose":"tabs","children":[
+            {"id":"test/depth","kind":number("on_submit")},{"id":"test/action","kind":action()}
+        ]}}));
+        let depth = NodeId::new("test/depth").unwrap();
+        test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
+        test.frame(vec![]);
+        test.frame(vec![]);
+        test.replace_text(input);
+        test.state.modules.get_mut(&test.d.module).unwrap().pages.insert(test.d.root.id.clone(), NodeId::new("test/action").unwrap());
+        test.frame(vec![]);
+        test.frame(vec![]);
+        let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+        assert_eq!(sets.len(), 1);
+        assert_eq!((sets[0].phase, &sets[0].act), (phase, &Act::Set(ValueData::Number(value))));
+    }
+}
+
+#[test]
+fn gallery_choice_popup_accepts_an_option_outside_the_parent_menu() {
+    let options: Vec<_> = (0..6).map(|id| json!({"id":id.to_string(),"label":{"user":format!("Option {id}")},"availability":"enabled"})).collect();
+    let mut choice = number("on_submit");
+    choice["value"]["ty"] = json!({"choice":{"options":options,"cardinality":"one"}});
+    choice["value"]["value"] = json!({"choice":["0"]});
+    let mut test = Test::new(json!({"action_set":{"purpose":"gallery","children":[{"id":"test/choice","kind":choice}]}}));
+    test.frame(vec![]);
+    let trigger = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
+    test.frame(pointer(trigger, true));
+    test.frame(pointer(trigger, false));
+    for _ in 0..3 {
+        test.frame(vec![]);
+    }
+    let id = NodeId::new("test/choice").unwrap();
+    let combo = test.state.modules[&test.d.module].widgets[&id];
+    let pos = test.ctx.read_response(combo).unwrap().rect.center();
+    test.frame(pointer(pos, true));
+    test.frame(pointer(pos, false));
+    for _ in 0..3 {
+        test.frame(vec![]);
+    }
+    let option = solidcraft_ui_registry::rect_of("dialog:list:5").unwrap().center();
+    test.frame(pointer(option, true));
+    assert!(test.state.modules[&test.d.module].open_menus.contains(&test.d.root.id));
+    test.frame(pointer(option, false));
+    assert!(test.intents().iter().any(|i| i.node == id && i.phase == Phase::Commit && i.act == Act::Set(ValueData::Choice(vec!["5".into()]))));
+    let outside = egui::pos2(710.0, 1190.0);
+    test.frame(pointer(outside, true));
+    assert!(!test.state.modules[&test.d.module].open_menus.contains(&test.d.root.id));
+}
+
+#[test]
+fn arrow_navigation_reaches_the_menu_numeric_editor() {
+    let mut test = Test::new(json!({"menu":{"label":{"user":"Options"},"children":[
+        {"id":"test/action","kind":action()},{"id":"test/depth","kind":number("on_submit")}
+    ]}}));
+    test.frame(vec![]);
+    let trigger = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
+    test.frame(pointer(trigger, true));
+    test.frame(pointer(trigger, false));
+    for _ in 0..3 {
+        test.frame(vec![]);
+    }
+    test.frame(key(egui::Key::Home));
+    test.frame(key(egui::Key::ArrowDown));
+    test.frame(vec![]);
+    test.frame(vec![]);
+    test.text("7");
+    test.frame(key(egui::Key::Enter));
+    assert!(test.state.modules[&test.d.module].open_menus.contains(&test.d.root.id));
+    let depth = NodeId::new("test/depth").unwrap();
+    assert!(test.intents().iter().any(|i| i.node == depth && i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(7.0))));
+}
+
+#[test]
+fn the_host_can_supply_the_visible_table_window_after_scrolling() {
+    let mut test =
+        Test::new(json!({"collection":{"shape":"table","columns":[],"selection_actions":[],"total_rows":10000,"window":{"start":0,"rows":[]}}}));
+    test.state.module(&test.d.module, 17).0.scroll.insert(test.d.root.id.clone(), 500.0 * crate::table_row_height());
+    test.frame(vec![]);
+    let wanted = test.state.visible_rows(&test.d.module, &test.d.root.id).unwrap();
+    assert!(wanted.contains(&500) && wanted.start > 400, "{wanted:?}");
+    let NodeKind::Collection(c) = &mut test.d.root.kind else { unreachable!() };
+    c.window.start = wanted.start;
+    c.window.rows = wanted.clone().map(|i| serde_json::from_value(json!({"id":format!("test/row:{i}"),"depth":0,"label":{"user":i.to_string()},"selected":false,"availability":"enabled","badges":[],"cells":[]})).unwrap()).collect();
+    test.frame(vec![]);
+    let measured = &test.state.modules[&test.d.module].measured;
+    assert_eq!(measured.len(), 1 + wanted.len());
+    let row = measured[&NodeId::new("test/row:500").unwrap()];
+    assert!((0.0..1200.0).contains(&row.center().y));
 }
