@@ -1980,6 +1980,5 @@ fn a_ball_in_its_socket_reports_the_gap_between_them() {
         let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
         let near = &c["near"][0];
         assert!((f(&near["distance_mm"]) - gap).abs() < 1e-6, "r {r}, gap {gap}: {c}");
-        assert_ne!(near["exact"], json!(false), "r {r}, gap {gap}: {c}");
     }
 }

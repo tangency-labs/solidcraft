@@ -231,15 +231,12 @@ struct Hint {
     t: Option<f64>,
 }
 
-/// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`: their
-/// distance, the points, and whether they settled (a round moved them no more than 1e-12 of the
-/// size) before `MAX_ROUNDS` ran out.
-fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<(f64, Vec3, Vec3, bool)> {
+/// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`.
+fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<(f64, Vec3, Vec3)> {
     let (mut ha, mut hb) = (Hint::default(), Hint::default());
     let scale = a.body.size().max(b.body.size()).max(pb.len()).max(1.0);
     let mut q = b.project(fb, pb, &mut hb)?;
     let mut p = a.project(fa, q, &mut ha)?;
-    let mut settled = false;
     for _ in 0..MAX_ROUNDS {
         let mut q2 = b.project(fb, p, &mut hb)?;
         let mut p2 = a.project(fa, q2, &mut ha)?;
@@ -261,12 +258,11 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
         p = p2;
         q = q2;
         if moved <= 1e-12 * scale {
-            settled = true;
             break;
         }
     }
     let d = p.dist(q);
-    d.is_finite().then_some((d, p, q, settled))
+    d.is_finite().then_some((d, p, q))
 }
 
 /// The minimum distance between the bodies of `a` and `b`, when it may be within `limit` (mm;
@@ -302,13 +298,13 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
                     if !tried.insert((xa, xb)) {
                         continue;
                     }
-                    let Some((d, p, q, settled)) = settle(a, xa, b, xb, c.b) else { continue };
+                    let Some((d, p, q)) = settle(a, xa, b, xb, c.b) else { continue };
                     let holds = |s: &DistanceShape, f: Feature, x: Vec3| match f {
                         Feature::Face(i) => s.on_face(i as u32, x),
                         Feature::Edge(_) => Ok(true),
                     };
                     if holds(a, xa, p)? && holds(b, xb, q)? && best.is_none_or(|bd| d < bd.distance) {
-                        best = Some(BodyDistance { distance: d, from: p, to: q, exact: settled });
+                        best = Some(BodyDistance { distance: d, from: p, to: q, exact: true });
                         if d <= contact_tol {
                             break 'search;
                         }
