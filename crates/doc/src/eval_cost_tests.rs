@@ -159,6 +159,29 @@ fn written(f: impl FnOnce()) -> usize {
     WRITTEN.with(Cell::get)
 }
 
+thread_local! {
+    static BODY_CLONES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Zero-sized marker carried on [`ModelBody`] under tests so every `ModelBody::clone` increments
+/// `BODY_CLONES` without altering [`Counts`] assertions in unrelated cost tests.
+#[derive(Debug, Default)]
+pub(super) struct CountedBodyClone;
+
+impl Clone for CountedBodyClone {
+    fn clone(&self) -> Self {
+        BODY_CLONES.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+/// Run `f` and return its result alongside the number of [`ModelBody`] clones made on this thread.
+fn body_clones<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    BODY_CLONES.with(|c| c.set(0));
+    let result = f();
+    (result, BODY_CLONES.with(Cell::get))
+}
+
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
@@ -12786,6 +12809,62 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
         assert_eq!(notes(&fast), notes(&certified));
         assert!(fast.results.last().unwrap().error.is_some());
     });
+}
+
+#[test]
+fn cached_feature_replay_clones_carried_bodies_once() {
+    use super::{Change, Changed, ImportChange, ModelChange, Relative};
+
+    const CARRIED: usize = 8;
+    let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mut base = ModelState::default();
+    for k in 0..CARRIED {
+        base.bodies.push(ModelBody::new(format!("Body{}", k + 1), solid.clone(), k as u64 + 1));
+    }
+    base.body_counter = CARRIED;
+
+    let made = ModelBody::new("Made1".into(), solid.clone(), 100);
+    let kept: Vec<Changed> = (0..CARRIED).map(Changed::Kept).chain(std::iter::once(Changed::Made(Box::new(made.clone())))).collect();
+    let model_change = Change::Model(Box::new(ModelChange {
+        bodies: Arc::from(kept),
+        sketch: None,
+        body_counter: CARRIED + 1,
+        blend: None,
+        fitted: None,
+        tapered: None,
+        kept_separate: None,
+        grown: None,
+        tab_slot: None,
+        pattern_left_out: None,
+        pattern_body_layout: None,
+        member_ends: None,
+        named_faces: None,
+        added_threads: Arc::from([]),
+        modelled_threads: None,
+        clear_of: Arc::from([]),
+        clear_read_indices: Arc::from([]),
+        relative: Some(Arc::new(Relative { read: Vec::new(), made: vec![made], counter: CARRIED + 1 })),
+    }));
+
+    let (next_model, c_model) = body_clones(|| base.with_change(&model_change, 100).unwrap());
+    assert_eq!(next_model.bodies.len(), CARRIED + 1);
+    assert_eq!(next_model.body_counter, CARRIED + 1);
+    assert_eq!(c_model, CARRIED + 1, "with_change(Change::Model) should clone each carried body once (got {c_model} for {CARRIED} carried + 1 made)",);
+
+    let (next_rel, c_rel) = body_clones(|| base.with_relative(&model_change, 100).unwrap());
+    assert_eq!(next_rel.bodies.len(), CARRIED + 1);
+    assert_eq!(next_rel.body_counter, CARRIED + 1);
+    assert_eq!(c_rel, CARRIED + 1, "with_relative should clone each carried body once (got {c_rel} for {CARRIED} carried + 1 made)",);
+
+    let imp_bodies = vec![ModelBody::new("ImportedA".into(), solid.clone(), 200), ModelBody::new("ImportedB".into(), solid, 200)];
+    let import_change = Change::Import(ImportChange { bodies: Arc::from(imp_bodies), threads: Arc::from([]), blocked: Arc::from([]) });
+    let (next_imp, c_imp) = body_clones(|| base.with_change(&import_change, 200).unwrap());
+    assert_eq!(next_imp.bodies.len(), CARRIED + 2);
+    assert_eq!(
+        c_imp,
+        CARRIED + 2,
+        "with_change(Change::Import) should clone each carried body once (got {c_imp} for {CARRIED} carried + 2 imported)",
+    );
 }
 
 /// Stress benchmark for A+B measurement of multi-body cut/join evaluation and notice-helper
