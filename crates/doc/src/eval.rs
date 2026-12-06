@@ -177,6 +177,9 @@ pub struct ModelBody {
     /// What a section view's cut left of it (see [`ModelBody::section`]), the latest first;
     /// shared like the mesh.
     sections: Arc<std::sync::Mutex<Vec<(u64, Option<ModelBody>)>>>,
+    /// Counts `ModelBody::clone` calls in evaluation-cost tests.
+    #[cfg(test)]
+    _clone_counter: cost_tests::CountedBodyClone,
 }
 
 /// A cut remembered by a body: the recipe of the tools and the body's name (its faces are
@@ -387,6 +390,8 @@ impl ModelBody {
             iso: Default::default(),
             cuts: Default::default(),
             sections: Default::default(),
+            #[cfg(test)]
+            _clone_counter: Default::default(),
         }
     }
 
@@ -5881,9 +5886,10 @@ impl ModelState {
                 let mut bodies = Vec::with_capacity(self.bodies.len() + imp.bodies.len());
                 bodies.extend(self.bodies.iter().map(|b| ModelBody { made: crate::lineage::Made::Before, ..b.clone() }));
                 bodies.extend(imp.bodies.iter().cloned());
-                let mut threads = self.threads.clone();
-                threads.extend(imp.threads.iter().cloned());
-                return Some(ModelState { bodies, threads, ..self.clone() });
+                // Copy the rest of the state once instead of cloning every body a second time only to drop them.
+                let mut next = self.with_bodies(bodies);
+                next.threads.extend(imp.threads.iter().cloned());
+                return Some(next);
             }
             Change::Model(c) => c,
         };
@@ -5958,12 +5964,13 @@ impl ModelState {
 
     /// This state with `bodies` and the rest of `change` (feature `feature`'s) made to it.
     fn with_changed_bodies(&self, change: &ModelChange, feature: u64, bodies: Vec<ModelBody>, body_counter: usize) -> ModelState {
-        let mut sketches = self.sketches.clone();
+        // Copy the rest of the state once via `with_bodies` so carried bodies and sketches are not cloned twice.
+        let mut next = self.with_bodies(bodies);
         if let Some(s) = &change.sketch {
-            sketches.retain(|s| s.feature != feature);
-            sketches.push(s.clone());
+            next.sketches.retain(|s| s.feature != feature);
+            next.sketches.push(s.clone());
         }
-        let mut next = ModelState { bodies, sketches, body_counter, ..self.clone() };
+        next.body_counter = body_counter;
         if !change.added_threads.is_empty() {
             next.threads.extend(change.added_threads.iter().cloned());
         }
