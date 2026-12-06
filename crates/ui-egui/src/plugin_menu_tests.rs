@@ -2357,6 +2357,10 @@ fn schema_titles_and_descriptions_reach_grouped_menus_and_dialogs() {
     let menu = ribbon_group_rows(&app, "plugin_group:gears:0");
     let items: Vec<_> = menu.iter().filter(|i| !i.is_sep() && i.children.is_empty()).map(|i| (i.id.as_str(), i.label.as_str())).collect();
     assert_eq!(items, [("entry:0:1", "Bevel Tool"), ("entry:0:0", "Engrenage droit")]);
+    // the command's description is its row's tooltip, as on its ribbon button
+    let tip = |id: &str| menu.iter().find(|i| i.id == id).and_then(|i| i.tip.clone());
+    assert_eq!((tip("entry:0:0").as_deref(), tip("entry:0:1")), (Some("Entry-specific help"), None));
+    assert_eq!(standalone.description, None);
     open_entry(&mut app, 0, 0);
     assert_eq!(app.plugin_menu.dialog().unwrap().label, "Engrenage droit");
     assert_eq!(app.plugin_menu.dialog().unwrap().entry, "spur");
