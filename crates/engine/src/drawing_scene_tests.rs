@@ -946,7 +946,7 @@ fn a_moved_group_leaves_out_a_piece_the_shift_makes_one_point() {
 fn a_moved_group_leaves_out_a_curve_of_any_kind_the_shift_makes_one_point() {
     let by = Vec2::new(150.0, 150.0);
     let (a, b) = (Vec2::new(10.0, -7.5), Vec2::new(10.0 + 1e-14, -7.5));
-    let mut controls = [a; solidcore_record::MAX_BEZIER_CTRL];
+    let mut controls = [a; cad_values::MAX_BEZIER_CTRL];
     controls[1] = b;
     let gone = [Seg2::Cubic { p0: a, p1: b, p2: a, p3: b }, Seg2::Conic { a, apex: b, b: a, w: 1.0 }, Seg2::Bezier { n: 4, p: controls }];
     let far = Seg2::Line { a, b: Vec2::new(99_990.0, -7.5) };
@@ -1638,7 +1638,7 @@ fn an_exploded_views_moves_draw_it_again_and_only_it() {
         run(s, "drawing.close", json!({}));
         let doc = s.doc_mut();
         let view = doc.assembly.exploded.first_mut().unwrap();
-        view.moves[0].1 = solidcore_record::Vec3::new(x, 0.0, 0.0);
+        view.moves[0].1 = cad_values::Vec3::new(x, 0.0, 0.0);
     };
     moves(&mut s, 60.0);
     run(&mut s, "drawing.open", drawing.clone());
@@ -3630,7 +3630,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
-        frame: Some(ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
         owners: None,
         why: None,
         chord_mm: None,
@@ -3784,7 +3784,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         border: sheet_of(&d, sheet).unwrap().border.map(|b| DrawingBorderProfile { zone_labels: false, ..b }),
         ..sheet_of(&d, sheet).unwrap().clone()
     };
-    let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let view = Drawn {
         hatches: Vec::new(),
         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
@@ -4198,7 +4198,7 @@ fn a_press_names_what_drew_the_line_on_each_placement() {
     let side = |s: &Session, x: f64| {
         let state = s.model.state();
         let body = state.body("Round").unwrap();
-        solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::new(x, 0.0, 10.0)).unwrap()
+        solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::new(x, 0.0, 10.0)).unwrap()
     };
     let (left, right) = (side(&s, -10.0), side(&s, 10.0));
     for (x, occurrence, face) in [(135.1, first, left), (164.9, second, right)] {
@@ -5242,7 +5242,7 @@ fn manual_centre_mark_is_shared_by_one_shot_and_cached_scenes() {
     );
     let state = s.model.state();
     let mesh = state.body("Block").unwrap().mesh();
-    let centre = solidcore_record::Vec3::new(40.0, 0.0, 10.0);
+    let centre = cad_values::Vec3::new(40.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
     let (mut s, sheet, [front, _]) = front_and_top_of(s);
     let added =
@@ -5634,7 +5634,7 @@ fn deferred_reopen_keeps_centre_annotations_with_their_view_until_update() {
     let (mut s, sheet, front, _, drawing) = holed();
     let state = s.model.state();
     let mesh = state.body("Block").unwrap().mesh();
-    let centre = solidcore_record::Vec3::new(50.0, 0.0, 10.0);
+    let centre = cad_values::Vec3::new(50.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
     let mark =
         run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
@@ -5677,7 +5677,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let (mut s, sheet, front, _, _) = holed();
         let state = s.model.state();
         let mesh = state.body("Block").unwrap().mesh();
-        let centre = solidcore_record::Vec3::new(50.0, 0.0, 10.0);
+        let centre = cad_values::Vec3::new(50.0, 0.0, 10.0);
         let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
         let mark = run(
             &mut s,
@@ -6301,8 +6301,7 @@ fn automatic_marks_skip_mesh_bodies_and_export_sheet_successfully() {
         "solid.cylinder",
         json!({"radius": 6, "height": 52, "base": [50, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
     );
-    let mesh_solid =
-        solidcraft_kernel::box_solid(solidcore_record::Vec3::new(120.0, 0.0, 0.0), solidcore_record::Vec3::new(140.0, 20.0, 20.0)).unwrap();
+    let mesh_solid = solidcraft_kernel::box_solid(cad_values::Vec3::new(120.0, 0.0, 0.0), cad_values::Vec3::new(140.0, 20.0, 20.0)).unwrap();
     let mesh = mesh_solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
     let mut doc = (*s.doc).clone();
     doc.add_feature(
@@ -6365,12 +6364,7 @@ fn automatic_marks_omit_affected_view_on_excessive_edge_limits_while_drawing_una
         doc.add_occurrence(
             comp,
             0,
-            solidcraft_doc::rigid(
-                solidcore_record::Vec3::new(i as f64 * 20.0, 0.0, 0.0),
-                solidcore_record::Vec3::ZERO,
-                solidcore_record::Vec3::Z,
-                0.0,
-            ),
+            solidcraft_doc::rigid(cad_values::Vec3::new(i as f64 * 20.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0),
         )
         .unwrap();
     }
@@ -6464,8 +6458,8 @@ fn automatic_mark_inspect_reads_the_model_now_while_a_held_sheet_keeps_its_accep
     // marks with no failure, though inspect already says why the model now has none.
     reopened_with(&mut s, &|s| {
         for i in 1..1025 {
-            let at = solidcore_record::Vec3::new(f64::from(i) * 20.0, 0.0, 0.0);
-            s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)).unwrap();
+            let at = cad_values::Vec3::new(f64::from(i) * 20.0, 0.0, 0.0);
+            s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)).unwrap();
         }
     });
     let held = settled(&mut s, sheet);
@@ -6735,8 +6729,8 @@ fn a_held_view_keeps_its_accepted_marks_when_a_saved_rule_lands_on_an_exploded_v
     // The model moves on while the drawing is closed, and the file's view now draws Apart.
     let drawing = ids::encode(s.open_drawing.unwrap());
     run(&mut s, "drawing.close", json!({}));
-    let at = solidcore_record::Vec3::new(500.0, 0.0, 0.0);
-    s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)).unwrap();
+    let at = cad_values::Vec3::new(500.0, 0.0, 0.0);
+    s.doc_mut().add_occurrence(comp, 0, solidcraft_doc::rigid(at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)).unwrap();
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let mut d = (**s.drawing("test").unwrap()).clone();
     let record = d.views.iter_mut().find(|v| v.id == front).unwrap();
@@ -7318,7 +7312,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
     let (s, sheet, [front, _]) = front_and_top();
     let d = s.drawing("test").unwrap();
     let record = d.sheets.iter().find(|record| record.id == sheet).unwrap();
-    let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
     let view = Drawn {
         group,
@@ -8850,7 +8844,7 @@ fn an_uncut_section_view_draws_no_picture() {
     let (mut s, sheet, front) = shaded_front([200.0, 150.0]);
     let mut d = (**s.drawing("test").unwrap()).clone();
     let cut = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13046)).unwrap();
-    let ends = vec![solidcore_record::Vec2::new(-60.0, 0.0), solidcore_record::Vec2::new(60.0, 0.0)];
+    let ends = vec![cad_values::Vec2::new(-60.0, 0.0), cad_values::Vec2::new(60.0, 0.0)];
     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
     let view = View {
