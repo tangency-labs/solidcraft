@@ -169,6 +169,14 @@ after finishing the EXR. The qualification example opens a new staging
 file, syncs the complete output and links it without overwriting an
 existing destination. An unrelated staging file survives a failed
 exclusive open. This path is not a desktop executor or a resumable job.
+The example syncs the completed file before linking it but does not sync
+the destination directory; its no-overwrite publication is not a
+power-loss durability guarantee. Before production delivery, make the
+directory entry durable on supported filesystems, propagate cancellation
+from the actual job, and validate recovery after interrupted writes,
+device loss, and failure between publication and staging cleanup. A
+resume receipt must bind checkpoints to the immutable shot, film plan,
+integrator/build and sample ordinals; never promote an incomplete master.
 
 The 287 × 151 fixture at true 2x traced arbitrary 37 × 31 tiles and
 wrote an EXR bit-identical to the ordinary hosted tiled frame on Radeon
@@ -190,8 +198,12 @@ uses the fixed 1,250,000-triangle policy. Before packing, it computes
 independent bounds from the negotiated triangle and BVH-node binding
 sizes and the host working-memory budget. The combined scene, per-tile,
 film, HDRI, textures, material/optical validation, and encoding checks
-are still applied. The legacy path, existing regular and fixed-origin hosts, and the raw
-scanline entry point keep their existing behavior.
+are still applied. The legacy path and existing regular and fixed-origin
+hosts keep their existing behavior. Raw Tiled Final scanlines retain the
+fixed policy by default and can independently opt in via
+`FilmPlan::with_tiled_device_geometry_budget`. The ordinary scanline API
+rejects this option. This is a geometry admission policy only; raw
+scanlines still apply optical, tile, host-memory and per-binding checks.
 
 The RX 9070 XT negotiated a binding envelope permitting an early
 triangle bound of 1,864,135; a 1.32 million-triangle synthetic scene

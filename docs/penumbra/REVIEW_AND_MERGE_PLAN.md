@@ -2,6 +2,8 @@
 
 The original draft [#26356](https://github.com/tangency-labs/solidcraft/pull/26356) stays open as the integration record. The review branches isolate the changes without rewriting that history. Each review branch targets the previous one; this is a review order, not an instruction to merge. No PR is in the merge queue.
 
+> This table is the historical first split. Use [the current ordered map](PR_MERGE_QUEUE.md) for all review drafts and their live bases.
+
 | Order | Draft | Review focus |
 | --- | --- | --- |
 | 1 | [#26449](https://github.com/tangency-labs/solidcraft/pull/26449) | Native renderer, explicit opt-in route and stable image APIs |

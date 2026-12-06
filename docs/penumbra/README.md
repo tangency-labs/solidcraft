@@ -19,6 +19,8 @@ The [tiled final film](TILED_FINAL_FILM.md) is a separate native path for UHD EX
 The [ordered aging path](ORDERED_AGING.md) carries the existing seven layer types into Penumbra.
 The [HDRI workflow](HDRI.md) documents native studio lighting, rotation and the source previews.
 
+The [December 6 delivery audit](DELIVERY_AUDIT_2026_12_06.md) records the current ten priorities and release blockers.
+
 ### Preview gallery
 
 | Captured case | Source and scope |

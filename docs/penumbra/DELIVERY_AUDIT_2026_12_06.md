@@ -1,0 +1,26 @@
+# Penumbra delivery audit — 2026-12-06
+
+Baseline: integrated draft `711b219e75`, compared against the requested
+delivery intent and [research queue](IMPLEMENTATION_RESEARCH_QUEUE.md).
+GitHub main observed at `fa04abdc12f4`. This is not a merge approval.
+**Verified** means the particular control passed; **in progress** means
+there is an implementation or witness but not a product sign-off.
+
+| Rank | Track | Verified at baseline | In progress / next acceptance gate |
+| --- | --- | --- | --- |
+| 1 | Optical contacts | Retained exact predicates, camera-frame packing retry, and two-order Radeon crop with the real pair and two receivers (identical EXRs). | Ordinary Final rejects the toroid/support crossing. Route general event ownership into normal transport with exact same-boundary handling; qualify crossing, genuinely shared, nested, near-hit and invalid controls on both adapters. |
+| 2 | Optical material closure | Explicit sampled conductor n/k and authored GGX roughness are accepted by the narrow witness. | The saved RGB metallic finish does not identify an alloy. Validate reference Fresnel/Beer and energy first; a labeled opt-in approximation is not an exact master. |
+| 3 | Lighting and caustics | Original 11 light descriptors and the saved constant environment evaluated in a small retained witness; multiple matte receivers and body-order checks pass. | No full light/material/geometry parity or general all-root estimator. Keep finite rect NEE separate and test independent branch coverage, energy and visibility. |
+| 4 | Authentic full Opus V | Frozen 981-body scene, 1,204,191 triangles; full compatibility variants and retained subsets are useful controls. | No full frozen Final frame. Radeon passes the geometry packing gate and stops at the real contact; this software Vulkan adapter cannot fit the full triangle binding. Use an intact reduced-resolution native shot first, then 4K and 8K. Do not remove bodies, lights or appearance to report a pass. |
+| 5 | Capacity and export | Raw tiled stream and adapter-derived admission opt-in; verified synthetic 8K with 2x supersampling. | Standard Tiled still fixed by default; no app-integrated job resume or dense authored 8K. Prove cancellation, device loss, durability, tile equivalence and peak budgets. |
+| 6 | Denoising and comparisons | Raw EXR is authoritative; five archived OIDN holdouts rejected by CAD edge protection (p05 0.517–0.550, target 0.90). | Test independent seeds and equal-cost additional samples, plus protected edges, alpha, and temporal flicker before enabling anything. No Cycles parity claim. |
+| 7 | Desktop workflow | Opt-in desktop host and named-settings immutability; sidecar preview/preset tests. | Desktop does not use tiled Final; unsaved launches use hard-coded quality. Unify the typed quality plan before wiring Quick/Final and exercise actual UI, cold reopen, cancel/export and fallback. |
+| 8 | Animation | Native read-only pose, camera and finite-light samplers; isolated two-pose CPU exploded-view proof. | Native Penumbra moving camera/light/joint EXRs and workspace timeline/export remain pending. A two-frame native smoke followed by a short Opus sequence precedes the one-minute 4K master. |
+| 9 | Materials, HDRI and aging | Scoped native scanned oak, HDRI lighting and seven ordered aging layers; edge/cavity reference tests. | Keep lighting and visible background independent; validate real cold reopens, native edge/recess masks, matched wood end grain and preview/final consistency. |
+| 10 | PRs and migration | [Ordered split map](PR_MERGE_QUEUE.md) checked on GitHub (12 mapped drafts, plus optional archive). | Integrated optical changes postdate the split. #26451 unstable (metadata failures; build/native/GPU skipped). Requalify exact ordered heads versus main. Do not enqueue, change the default or retire legacy. |
+
+Fresh checks for this audit: 56 CPU capacity/export/denoise checks; 154
+workspace/animation/material checks (one private fixture skipped); 21
+PR and delivery checks. Suites overlap; do not sum them as unique tests.
+No UI was launched for the audit. Retained, synthetic and application
+verification are separate evidence classes.
