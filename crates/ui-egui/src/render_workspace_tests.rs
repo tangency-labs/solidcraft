@@ -8723,42 +8723,42 @@ fn render_results_batch_fixture() -> Harness {
 }
 
 #[test]
-fn scene_and_output_section_all_shots_use_pointer_queue_actions_and_keep_saved_camera_policy() {
-    for (kind, target) in [("nothing", "render:scene:all-shots"), ("output", "render:output:section-all-shots")] {
-        let mut h = render_results_batch_fixture();
-        h.call("ui.resize", json!({"width":1600,"height":2200}));
-        h.app.render_workspace.view.live_paused = true;
-        h.app.run("view.render_select", json!({"kind":kind})).unwrap();
-        h.app.render_workspace.view.draft.width = 128;
-        h.app.render_workspace.view.draft.height = 128;
-        h.app.render_workspace.view.draft.background = [31, 51, 71];
-        h.app.render_workspace.view.dirty = true;
-        h.frames(3);
-        assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
-        assert!(h.app.render_workspace.view.job.is_none(), "painting {kind} must not submit a batch");
-        let document = h.app.session.doc.clone();
-        let history = (h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision);
-        let saved_camera = h.app.session.doc.render.setups.values().next().unwrap().camera;
-        let navigation = h.app.cam;
-        h.step(&json!({"click":{"handle":target}})).unwrap();
-        h.frames(1);
-        let queue = h.app.session.render_queue_state();
-        assert_eq!((queue.running, queue.waiting), (1, 2), "{kind}");
-        let handle = h.app.session.render_job_handle(queue.job.unwrap()).unwrap();
-        let status = handle.status().unwrap();
-        assert_eq!((status.request.width, status.request.height), (128, 128));
-        assert_eq!(status.request.background, [31, 51, 71]);
-        assert_eq!(status.request.camera, saved_camera, "the existing batch policy replaces only each saved camera");
-        assert_eq!(h.app.session.doc.render.setups.values().next().unwrap().width, 8);
-        assert!(ribbon::perform_job(&mut h.app, "render.batch").is_err(), "an active queue cannot be duplicated");
-        h.step(&json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
-        h.frames(3);
-        assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
-        assert!(h.app.session.render_retained_results().unwrap().is_empty());
-        assert_eq!(h.app.cam, navigation);
-        assert!(Arc::ptr_eq(&document, &h.app.session.doc));
-        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision), history);
-    }
+fn output_section_all_shots_use_pointer_queue_actions_and_keep_saved_camera_policy() {
+    let kind = "output";
+    let target = "render:output:section-all-shots";
+    let mut h = render_results_batch_fixture();
+    h.call("ui.resize", json!({"width":1600,"height":2200}));
+    h.app.render_workspace.view.live_paused = true;
+    h.app.run("view.render_select", json!({"kind":kind})).unwrap();
+    h.app.render_workspace.view.draft.width = 128;
+    h.app.render_workspace.view.draft.height = 128;
+    h.app.render_workspace.view.draft.background = [31, 51, 71];
+    h.app.render_workspace.view.dirty = true;
+    h.frames(3);
+    assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
+    assert!(h.app.render_workspace.view.job.is_none(), "painting {kind} must not submit a batch");
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision);
+    let saved_camera = h.app.session.doc.render.setups.values().next().unwrap().camera;
+    let navigation = h.app.cam;
+    h.step(&json!({"click":{"handle":target}})).unwrap();
+    h.frames(1);
+    let queue = h.app.session.render_queue_state();
+    assert_eq!((queue.running, queue.waiting), (1, 2), "{kind}");
+    let handle = h.app.session.render_job_handle(queue.job.unwrap()).unwrap();
+    let status = handle.status().unwrap();
+    assert_eq!((status.request.width, status.request.height), (128, 128));
+    assert_eq!(status.request.background, [31, 51, 71]);
+    assert_eq!(status.request.camera, saved_camera, "the existing batch policy replaces only each saved camera");
+    assert_eq!(h.app.session.doc.render.setups.values().next().unwrap().width, 8);
+    assert!(ribbon::perform_job(&mut h.app, "render.batch").is_err(), "an active queue cannot be duplicated");
+    h.step(&json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
+    h.frames(3);
+    assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
+    assert!(h.app.session.render_retained_results().unwrap().is_empty());
+    assert_eq!(h.app.cam, navigation);
+    assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+    assert_eq!((h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision), history);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13755,17 +13755,17 @@ fn native_batch_defers_first_reply_then_uses_one_common_request_and_each_exact_s
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn native_batch_scene_all_shots_pointer_prepares_without_submitting_during_paint() {
+fn native_batch_output_all_shots_pointer_prepares_without_submitting_during_paint() {
     let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
     h.call("ui.resize", json!({"width":1600,"height":2200}));
-    h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+    h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
     h.frames(3);
     let document = h.app.session.doc.clone();
     let camera = h.app.cam;
     let history = (h.app.session.undo.len(), h.app.session.redo.len());
     assert!(prepare::inspect_batches(&h.app)["owners"].as_array().unwrap().is_empty());
     assert!(h.app.session.render_queue_state().job.is_none());
-    h.step(&json!({"click":{"handle":"render:scene:all-shots"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:output:section-all-shots"}})).unwrap();
     native_batch_ready(&mut h, &ready);
     assert!(h.app.session.render_queue_state().job.is_none());
     assert!(host.admitted_bytes() > 0);

@@ -53,7 +53,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         }
         let response = ui_kit::completion_text(ui, &queue_label, false);
         crate::scenario::publish_rect("render:shots:queue", response.rect);
-        let response = ui_kit::icon_label_action(ui, tr!(app, "cmd.render_start"), Some("play"), ready.is_ok(), true);
+        let response = ui_kit::icon_label_action(ui, tr!(app, "render.image_start"), Some("play"), ready.is_ok(), true);
         let response = if let Err(reason) = &ready { response.backing_on_disabled_hover_text(reason) } else { response };
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         crate::scenario::publish_target("render:shots:render", response.rect);
