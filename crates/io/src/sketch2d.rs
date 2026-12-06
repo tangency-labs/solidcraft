@@ -1,8 +1,8 @@
 //! 2D drawing exchange for sketches: DXF (ASCII, read and write) and SVG (read). Readers produce
 //! plain 2D geometry in millimetres; the engine turns it into sketch curves.
 
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 /// One imported 2D entity (millimetres, y up).
 #[derive(Clone, Debug, PartialEq)]
@@ -51,8 +51,12 @@ pub enum Geom2 {
     },
 }
 
-/// Most entities one file may produce.
-pub const MAX_ENTITIES: usize = 200_000;
+/// The most drawn entities a file may have: lines, arcs, circles, splines and texts. A dense
+/// exported drawing (an auto-traced logo) can hold hundreds of thousands of short lines, which
+/// the insert's `simplify` follows with a few thousand curves, so this is well above the largest
+/// sketch: reading one such file peaks at about 80 MB of geometry, on top of the file's own
+/// [`MAX_DRAWING_BYTES`].
+pub const MAX_ENTITIES: usize = 1_000_000;
 /// Largest drawing file we read.
 pub const MAX_DRAWING_BYTES: usize = 64 << 20;
 

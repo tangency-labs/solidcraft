@@ -5,6 +5,7 @@
 use super::*;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{Document, FeatureKind, Model, ModelState, Operation, point_expr};
+use solidcraft_kernel::api::record::Vec3;
 
 /// A 10 × 20 × 30 mm box with its corner at `at`, as a new body in component `component`.
 fn add_box(doc: &mut Document, at: Vec3, component: u64) {
@@ -17,6 +18,7 @@ fn add_box(doc: &mut Document, at: Vec3, component: u64) {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -33,9 +35,41 @@ fn one_box() -> (Document, Model) {
     (doc, model)
 }
 
-/// The bodies of `state` as STEP, as `file.export` writes them.
-fn step_of(doc: &Document, state: &ModelState) -> Vec<u8> {
-    crate::export(&doc.painted(state), &[], crate::Format::Step, "Box").unwrap()
+/// The design as the model `crates/cadmpeg` writes OpenUSD from.
+fn export_model_of(
+    doc: &Document,
+    st: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    options: &crate::CadmpegOptions,
+) -> solidcraft_cadmpeg::ExportModel {
+    let needs = solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::Usd, &solidcraft_cadmpeg::ExportOptions::default());
+    super::super::cadir_out::export_model(doc, st, world, bodies, options, crate::MeshQuality::Standard, needs)
+}
+
+/// The design as an OpenUSD file called `file`, as `file.export` writes it: `bodies` chosen (all
+/// when empty), at `quality`.
+fn usd_at(doc: &Document, model: &Model, bodies: &[String], file: &str, quality: crate::MeshQuality) -> (Vec<u8>, Vec<String>) {
+    let world = solidcraft_doc::world_state(doc, &model.state()).unwrap();
+    crate::usd_from_design(doc, &model.state(), &world, bodies, &crate::CadmpegOptions::default(), file, quality).unwrap()
+}
+
+/// The whole design as an OpenUSD file called `file`, at standard quality.
+fn usd_of(doc: &Document, model: &Model, file: &str) -> (Vec<u8>, Vec<String>) {
+    usd_at(doc, model, &[], file, crate::MeshQuality::Standard)
+}
+
+/// [`usd_of`] as text.
+fn usda(doc: &Document, model: &Model) -> String {
+    String::from_utf8(usd_of(doc, model, "design.usda").0).unwrap()
+}
+
+/// The values of input `input` of every shader in `text`.
+fn inputs(text: &str, input: &str) -> Vec<f64> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix(&format!("float inputs:{input} = ")))
+        .map(|v| v.trim().parse().unwrap_or_else(|_| panic!("{input} = {v}")))
+        .collect()
 }
 
 /// A frame part holding a needle part placed twice: the first needle turned a quarter about Z and
@@ -91,7 +125,6 @@ fn extensions() {
         assert_eq!(crate::Format::from_name(p).unwrap(), crate::Format::Usd, "{p}");
     }
     assert!(!is_usd_path("e.us") && !is_usd_path("usd") && !is_usd_path("f.step"));
-    assert_eq!([target("x.usda"), target("x.usdc"), target("x.usd"), target("x.usdz")], [Some("usda"), Some("usdc"), Some("usdc"), Some("usdz")]);
 }
 
 /// Each extension writes its encoding, with the header OpenUSD gives it: `#usda 1.0` for text,
@@ -100,9 +133,8 @@ fn extensions() {
 #[test]
 fn a_box_exports_as_each_encoding_and_reads_back() {
     let (doc, model) = one_box();
-    let step = step_of(&doc, &model.state());
     for (file, magic) in [("box.usda", &b"#usda 1.0"[..]), ("box.usdc", b"PXR-USDC"), ("box.usd", b"PXR-USDC"), ("box.usdz", b"PK\x03\x04")] {
-        let (bytes, warnings) = crate::usd_from_step(&step, file).unwrap();
+        let (bytes, warnings) = usd_of(&doc, &model, file);
         assert!(bytes.starts_with(magic), "{file}: {:?}", bytes.get(..16));
         assert!(warnings.is_empty(), "{file}: {warnings:?}");
         let (g, y_up) = crate::read_usd(&bytes, file).unwrap();
@@ -111,12 +143,11 @@ fn a_box_exports_as_each_encoding_and_reads_back() {
         assert_eq!(got.len(), 1, "{file}");
         assert_box(&got[0], [[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]]);
     }
-    let (text, _) = crate::usd_from_step(&step, "box.usda").unwrap();
-    let text = String::from_utf8(text).unwrap();
+    let text = usda(&doc, &model);
     assert!(text.contains("metersPerUnit = 1\n") && text.contains("upAxis = \"Z\""), "{text}");
     // The exact B-rep goes with the mesh.
     assert!(text.contains("def BrepArray") && text.contains("def Mesh"), "{text}");
-    // The root prim is named after the part, not `Occurrence`.
+    // The root prim is named after the design, not `Occurrence`.
     assert!(text.contains("defaultPrim = \"Box\""), "{}", &text[..200.min(text.len())]);
 }
 
@@ -125,8 +156,8 @@ fn a_box_exports_as_each_encoding_and_reads_back() {
 #[test]
 fn an_assembly_keeps_its_components_and_placements() {
     let (doc, model) = galvanometer();
-    let step = crate::step_assembly(&doc, &doc.painted(&model.state()), "Galvanometer").unwrap();
-    let (bytes, _) = crate::usd_from_step(&step, "galvanometer.usda").unwrap();
+    let (bytes, warnings) = usd_of(&doc, &model, "galvanometer.usda");
+    assert!(warnings.is_empty(), "{warnings:?}");
     let text = String::from_utf8(bytes.clone()).unwrap();
     assert_eq!(text.matches("def Mesh").count(), 2, "the frame's mesh and the needle's, once:\n{text}");
     assert_eq!(text.matches("prepend references = </Prototypes/").count(), 2, "{text}");
@@ -150,8 +181,7 @@ fn an_assembly_keeps_its_components_and_placements() {
 fn colours_are_linear_in_the_file_and_srgb_when_read() {
     let (mut doc, model) = one_box();
     doc.appearances.bodies.insert(model.state().bodies[0].name.clone(), Look::custom([255, 128, 0], 1.0));
-    let step = step_of(&doc, &model.state());
-    let (bytes, _) = crate::usd_from_step(&step, "orange.usda").unwrap();
+    let (bytes, _) = usd_of(&doc, &model, "orange.usda");
     let text = String::from_utf8(bytes.clone()).unwrap();
     // sRGB 128/255 is linear ((128/255 + 0.055) / 1.055)^2.4 = 0.21586.
     let line = text.lines().find(|l| l.contains("inputs:diffuseColor")).unwrap_or_else(|| panic!("no diffuseColor:\n{text}"));
@@ -310,9 +340,18 @@ fn other_contents_and_empty_layers_are_refused() {
         let e = crate::read_usd(bytes, file).err().unwrap_or_else(|| panic!("{file} was read"));
         assert!(e.to_string().contains(file), "{file}: {e}");
     }
-    assert!(crate::usd_from_step(b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n", "x.usda").is_err());
     let (doc, model) = one_box();
-    assert!(crate::usd_from_step(&step_of(&doc, &model.state()), "x.step").is_err());
+    let st = model.state();
+    let e = crate::usd_from_design(&doc, &st, &st, &[], &crate::CadmpegOptions::default(), "x.step", crate::MeshQuality::Standard).unwrap_err();
+    assert!(e.contains("not an OpenUSD file name"), "{e}");
+    // Nothing to write: an empty design, or a body it does not have.
+    let empty = Document::new("Empty");
+    let none = ModelState::default();
+    assert!(crate::usd_from_design(&empty, &none, &none, &[], &crate::CadmpegOptions::default(), "x.usda", crate::MeshQuality::Standard).is_err());
+    assert!(
+        crate::usd_from_design(&doc, &st, &st, &["Nothing".into()], &crate::CadmpegOptions::default(), "x.usda", crate::MeshQuality::Standard)
+            .is_err()
+    );
 }
 
 /// Mutations of a valid text layer, binary layer and package each give a result or an error,
@@ -323,9 +362,8 @@ fn hostile_usd_never_panics() {
     let read = |file: &'static str| move |b: &[u8]| crate::read_usd(b, file).ok().map(|(g, _)| g.feature.body_names.len());
     survives("OpenUSD (.usda)", &mutations(HAND_WRITTEN.as_bytes(), true, 0x05da), usize::MAX, read("fuzz.usda"));
     let (doc, model) = galvanometer();
-    let step = crate::step_assembly(&doc, &doc.painted(&model.state()), "Galvanometer").unwrap();
     for (file, seed) in [("fuzz.usdc", 0x05dc), ("fuzz.usdz", 0x05d2)] {
-        let (bytes, _) = crate::usd_from_step(&step, file).unwrap();
+        let (bytes, _) = usd_of(&doc, &model, file);
         assert!(crate::read_usd(&bytes, file).is_ok(), "{file}");
         survives(&format!("OpenUSD ({file})"), &mutations(&bytes, false, seed), usize::MAX, read(file));
     }
@@ -337,7 +375,7 @@ fn one_cylinder() -> (Document, Model) {
     doc.add_feature(
         FeatureKind::Cylinder {
             base: point_expr(Vec3::ZERO),
-            axis: solidcraft_doc::Dir(Vec3::Z),
+            axis: solidcraft_doc::dir_expr(Vec3::Z),
             radius: "5".into(),
             height: "20".into(),
             operation: Operation::NewBody,
@@ -384,9 +422,8 @@ fn assert_close(got: &[[f64; 3]; 2], want: [f64; 6], tol: f64) {
 #[test]
 fn exact_reads_a_box_as_its_brep_once() {
     let (doc, model) = one_box();
-    let step = step_of(&doc, &model.state());
     for file in ["box.usda", "box.usdc", "box.usd", "box.usdz"] {
-        let (bytes, _) = crate::usd_from_step(&step, file).unwrap();
+        let (bytes, _) = usd_of(&doc, &model, file);
         let (sf, y_up) = exact(&bytes, file);
         assert!(!y_up, "{file}: the layer says Z is up");
         let FeatureKind::Import { records: Some(records), .. } = &sf.kind else { panic!("{file}: not an Import feature with records") };
@@ -411,8 +448,7 @@ fn exact_reads_a_box_as_its_brep_once() {
 #[test]
 fn exact_reads_a_brep_it_cannot_build_as_its_mesh() {
     let (doc, model) = one_cylinder();
-    let step = step_of(&doc, &model.state());
-    let (bytes, _) = crate::usd_from_step(&step, "cylinder.usda").unwrap();
+    let (bytes, _) = usd_of(&doc, &model, "cylinder.usda");
     let (sf, _) = exact(&bytes, "cylinder.usda");
     let got = exact_bodies(&sf);
     assert_eq!(got.len(), 1, "{got:?} {:?}", sf.warnings);
@@ -435,8 +471,7 @@ fn exact_reads_a_brep_it_cannot_build_as_its_mesh() {
 #[test]
 fn exact_reads_an_assembly_with_its_placements() {
     let (doc, model) = galvanometer();
-    let step = crate::step_assembly(&doc, &doc.painted(&model.state()), "Galvanometer").unwrap();
-    let (bytes, _) = crate::usd_from_step(&step, "galvanometer.usda").unwrap();
+    let (bytes, _) = usd_of(&doc, &model, "galvanometer.usda");
     let (sf, _) = exact(&bytes, "galvanometer.usda");
     let FeatureKind::Import { records: Some(records), .. } = &sf.kind else { panic!("not an Import feature with records") };
     assert_eq!(records.bodies.iter().filter(|b| b.copy_of.is_some()).count(), 1, "the needle's second placement is a copy");
@@ -471,7 +506,7 @@ const TET_PRIM: &str = "def Mesh \"Tet\"\n{\n    int[] faceVertexCounts = [3, 3,
 #[test]
 fn exact_reads_a_mesh_with_no_brep_as_a_mesh_body() {
     let (doc, model) = one_box();
-    let (bytes, _) = crate::usd_from_step(&step_of(&doc, &model.state()), "box.usda").unwrap();
+    let (bytes, _) = usd_of(&doc, &model, "box.usda");
     // The box layer is in metres: the tetrahedron's points are too.
     let tet = TET_PRIM.replace("(100, 0, 0), (102, 0, 0), (100, 2, 0), (100, 0, 2)", "(0.1, 0, 0), (0.102, 0, 0), (0.1, 0.002, 0), (0.1, 0, 0.002)");
     let text = format!("{}\n{tet}", String::from_utf8(bytes).unwrap());
@@ -499,7 +534,7 @@ const PATCH_PRIM: &str = "def NurbsPatch \"Sheet\"\n{\n    int uVertexCount = 2\
 #[test]
 fn exact_leaves_out_a_nurbs_patch_saying_why() {
     let (doc, model) = one_box();
-    let (bytes, _) = crate::usd_from_step(&step_of(&doc, &model.state()), "box.usda").unwrap();
+    let (bytes, _) = usd_of(&doc, &model, "box.usda");
     let text = format!("{}\n{PATCH_PRIM}", String::from_utf8(bytes).unwrap());
     let (sf, _) = exact(text.as_bytes(), "patched.usda");
     let got = exact_bodies(&sf);
@@ -517,7 +552,7 @@ fn exact_leaves_out_a_nurbs_patch_saying_why() {
 fn exact_reads_colours_as_srgb() {
     let (mut doc, model) = one_box();
     doc.appearances.bodies.insert(model.state().bodies[0].name.clone(), Look::custom([255, 128, 0], 1.0));
-    let (bytes, _) = crate::usd_from_step(&step_of(&doc, &model.state()), "orange.usda").unwrap();
+    let (bytes, _) = usd_of(&doc, &model, "orange.usda");
     let (sf, _) = exact(&bytes, "orange.usda");
     let c = sf.import.bodies[0].color.unwrap_or_else(|| panic!("no colour: {:?}", sf.warnings));
     assert!((c[0] - 1.0).abs() < 1e-3 && (c[1] - 128.0 / 255.0).abs() < 1e-3 && c[2].abs() < 1e-3, "{c:?}");
@@ -531,9 +566,8 @@ fn hostile_usd_through_exact_never_panics() {
     let read =
         |file: &'static str| move |b: &[u8]| crate::usd_import_feature(b, file, crate::StepNames::default()).ok().map(|(f, _)| f.body_names.len());
     let (doc, model) = galvanometer();
-    let step = crate::step_assembly(&doc, &doc.painted(&model.state()), "Galvanometer").unwrap();
     for (file, seed) in [("fuzz.usda", 0x05e1), ("fuzz.usdc", 0x05e2), ("fuzz.usdz", 0x05e3)] {
-        let (bytes, _) = crate::usd_from_step(&step, file).unwrap();
+        let (bytes, _) = usd_of(&doc, &model, file);
         assert!(crate::usd_import_feature(&bytes, file, crate::StepNames::default()).is_ok(), "{file}");
         survives(&format!("OpenUSD exact ({file})"), &mutations(&bytes, file.ends_with(".usda"), seed), usize::MAX, read(file));
     }
@@ -541,4 +575,504 @@ fn hostile_usd_through_exact_never_panics() {
         let e = crate::usd_import_feature(bytes, file, crate::StepNames::default()).err().unwrap_or_else(|| panic!("{file} was read"));
         assert!(e.to_string().contains(file), "{file}: {e}");
     }
+}
+
+/// The names the design gives reach the prims: each occurrence's prim is named after the
+/// occurrence (`:` is not allowed in a prim name, so `_` stands for it), the part placed twice is
+/// written under `Prototypes` named after its component, and the frame's body prim is named after
+/// the body. (A part of one body placed twice is written as that body's prim, which cadmpeg names
+/// after the component.)
+#[test]
+fn component_occurrence_and_body_names_reach_the_prims() {
+    let (doc, model) = galvanometer();
+    let text = usda(&doc, &model);
+    for o in &doc.occurrences {
+        let prim = format!("def \"{}\"", o.name.replace(':', "_"));
+        let xform = format!("def Xform \"{}\"", o.name.replace(':', "_"));
+        assert!(text.contains(&prim) || text.contains(&xform), "no prim named {:?}:\n{text}", o.name);
+    }
+    let prototypes = text.find("class \"Prototypes\"").unwrap_or_else(|| panic!("no Prototypes:\n{text}"));
+    assert!(text[prototypes..].contains("def Xform \"Needle\""), "{text}");
+    let frame = doc.components.iter().find(|c| c.name == "Frame").unwrap().id;
+    let frame_body = model.state().bodies.iter().find(|b| doc.model_body_component(b) == frame).unwrap().name.clone();
+    assert!(text[..prototypes].contains(&format!("def Xform \"{frame_body}\"")), "no prim named after body {frame_body}:\n{text}");
+    // Read back, the components keep their names.
+    let (g, _) = crate::read_usd(text.as_bytes(), "galvanometer.usda").unwrap();
+    assert!(g.plan.slots.iter().any(|s| s.starts_with("Frame")), "{:?}", g.plan.slots);
+}
+
+/// Chosen bodies are written where the design shows them, each a prim named after it, under one
+/// root named after the design.
+#[test]
+fn chosen_bodies_are_named_after_themselves() {
+    let mut doc = Document::new("Pair");
+    add_box(&mut doc, Vec3::ZERO, 0);
+    add_box(&mut doc, Vec3::new(40.0, 0.0, 0.0), 0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let (bytes, warnings) = usd_at(&doc, &model, &names, "pair.usda", crate::MeshQuality::Standard);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("defaultPrim = \"Pair\""), "{text}");
+    for n in &names {
+        assert!(text.contains(&format!("def Xform \"{n}\"")), "no prim named {n}:\n{text}");
+    }
+    let (g, _) = crate::read_usd(text.as_bytes(), "pair.usda").unwrap();
+    let got = boxes(g);
+    assert_eq!(got.len(), 2);
+    assert_box(&got[0], [[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]]);
+    assert_box(&got[1], [[40.0, 0.0, 0.0], [50.0, 20.0, 30.0]]);
+}
+
+/// A look's physical parameters are written as the `UsdPreviewSurface` inputs of the same names,
+/// and a transparent look's opacity as `opacity`, with the values the looks were given.
+#[test]
+fn pbr_and_transparent_looks_write_their_values() {
+    let mut doc = Document::new("Looks");
+    add_box(&mut doc, Vec3::ZERO, 0);
+    add_box(&mut doc, Vec3::new(40.0, 0.0, 0.0), 0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let mut steel = Look::custom([128, 128, 128], 1.0);
+    steel.name = "Steel".into();
+    steel.pbr = Some(solidcraft_doc::pbr_appearance::PbrParameters::new(0.75, 0.25, 1.5).unwrap());
+    let mut glass = Look::custom([0, 128, 255], 0.375);
+    glass.name = "Glass".into();
+    doc.appearances.bodies.insert(names[0].clone(), steel);
+    doc.appearances.bodies.insert(names[1].clone(), glass);
+    let (bytes, warnings) = usd_of(&doc, &model, "looks.usda");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("def Material \"Steel\"") && text.contains("def Material \"Glass\""), "{text}");
+    assert_eq!(inputs(&text, "metallic"), vec![0.75], "{text}");
+    assert_eq!(inputs(&text, "roughness"), vec![0.25], "{text}");
+    assert_eq!(inputs(&text, "ior"), vec![1.5], "{text}");
+    assert_eq!(inputs(&text, "opacity"), vec![0.375], "{text}");
+    // Each body is bound to its own material.
+    assert!(text.contains("rel material:binding = </Looks/Steel>") || text.contains("/Looks/Steel>"), "{text}");
+    assert!(text.contains("/Looks/Glass>"), "{text}");
+}
+
+/// A face with a look of its own: the export model holds it with the body's look, against the
+/// index of the face at z = 30 (the top of the 10 × 20 × 30 mm box), and the file binds a subset
+/// of the mesh to that look's material.
+#[test]
+fn a_face_with_its_own_look_gets_its_own_material() {
+    let (mut doc, model) = one_box();
+    let body = model.state().bodies[0].name.clone();
+    doc.appearances.bodies.insert(body.clone(), Look::custom([200, 200, 200], 1.0));
+    let mut red = Look::custom([255, 0, 0], 1.0);
+    red.name = "Red".into();
+    doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+        body,
+        point: Vec3::new(5.0, 10.0, 30.0),
+        look: red.clone(),
+        name: None,
+        strict_name: false,
+        certificate: None,
+    });
+    let (st, world) = (model.state(), solidcraft_doc::world_state(&doc, &model.state()).unwrap());
+    let exported = export_model_of(&doc, &st, &world, &[], &crate::CadmpegOptions::default());
+    let [shown] = exported.shown.as_ref().unwrap().as_slice() else { panic!("one body") };
+    assert_eq!(shown.body.look, Some(Look::custom([200, 200, 200], 1.0)));
+    let mesh = st.bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let top = mesh
+        .triangles
+        .iter()
+        .zip(&mesh.tri_face)
+        .find(|(t, _)| t.iter().all(|&v| (mesh.positions[v as usize].z - 30.0).abs() < 1e-9))
+        .map(|(_, f)| *f as usize)
+        .unwrap();
+    assert_eq!(shown.body.face_looks, vec![(top, red)]);
+    let text = usda(&doc, &model);
+    let red_bindings = text.lines().filter(|l| l.contains("rel material:binding") && l.contains("/Looks/Red>")).count();
+    assert_eq!(red_bindings, 1, "{text}");
+}
+
+/// The model holds the placements the design's own walk reaches, however deep: a chain nested two
+/// levels past [`solidcraft_doc::MAX_PLACEMENT_DEPTH`] is walked to one level past it, and the
+/// walk says it did not reach every placement.
+#[test]
+fn the_model_holds_the_placements_the_design_walks() {
+    let mut doc = Document::new("Chain");
+    add_box(&mut doc, Vec3::ZERO, 0);
+    let mut parent = 0;
+    for k in 0..solidcraft_doc::MAX_PLACEMENT_DEPTH + 2 {
+        parent = doc.add_component(Some(&format!("Level {k}")), parent).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let (st, world) = (model.state(), solidcraft_doc::world_state(&doc, &model.state()).unwrap());
+    let exported = export_model_of(&doc, &st, &world, &[], &crate::CadmpegOptions::default());
+    let structure = exported.structure.as_ref().unwrap();
+    let walked: std::collections::HashSet<Vec<u64>> = doc.placements().into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(structure.walked, walked);
+    assert_eq!(structure.walked.iter().map(Vec::len).max(), Some(solidcraft_doc::MAX_PLACEMENT_DEPTH + 1));
+    assert!(!structure.complete);
+    assert_eq!(structure.placements.len(), doc.occurrences.len());
+    assert_eq!(structure.components.len(), doc.components.len());
+}
+
+/// The model holds each component's shown placements, the hidden placements, and in how many
+/// shown placements the view hides the needle's body; a chosen body the view hides is flagged.
+#[test]
+fn the_model_holds_what_the_view_hides() {
+    let (doc, model) = galvanometer();
+    let (paths, body) = needles(&doc, &model);
+    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
+    let st = model.state();
+    let world = solidcraft_doc::world_state(&doc, &st).unwrap();
+    let of = |hidden: crate::Hidden| {
+        let options = crate::CadmpegOptions { hidden, ..Default::default() };
+        let exported = export_model_of(&doc, &st, &world, &[], &options);
+        let structure = exported.structure.unwrap();
+        let part = structure.parts.iter().find(|p| p.component == needle).unwrap().hidden_in;
+        (structure.shown.get(&needle).cloned().unwrap_or_default(), structure.hidden_placements, part)
+    };
+    // A hidden placement is not a shown one, and what it places is not counted.
+    let (shown, hidden, _) = of(crate::Hidden { bodies: Default::default(), placements: vec![paths[0].clone()] });
+    assert_eq!((shown, hidden), (vec![paths[1].clone()], [paths[0].clone()].into_iter().collect()));
+    // The body is hidden in one placement, or in both.
+    let names = solidcraft_doc::WorldNames::new(&doc, &st);
+    let placed: Vec<String> = paths.iter().map(|p| names.name(&body, needle, p)).collect();
+    let (shown, _, hidden_in) = of(crate::Hidden { bodies: [placed[0].clone()].into(), placements: Vec::new() });
+    assert_eq!((shown.len(), hidden_in), (2, 1));
+    let (_, _, hidden_in) = of(crate::Hidden { bodies: placed.iter().cloned().collect(), placements: Vec::new() });
+    assert_eq!(hidden_in, 2);
+    // A chosen body the view hides is flagged, and the other is not.
+    let names: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+    let options = crate::CadmpegOptions { hidden: crate::Hidden { bodies: [names[0].clone()].into(), placements: Vec::new() }, ..Default::default() };
+    let exported = export_model_of(&doc, &st, &world, &names, &options);
+    assert!(exported.structure.is_none() && !exported.whole);
+    let flags: Vec<(String, bool)> = exported.shown.unwrap().into_iter().map(|s| (s.body.name, s.hidden)).collect();
+    assert_eq!(flags[0], (names[0].clone(), true));
+    assert!(flags[1..].iter().all(|f| !f.1), "{flags:?}");
+}
+
+/// With physics asked for and the design's placements rigid, the model holds the joints and each
+/// body's mass; a placement that is not rigid, or no request, leaves both out, and the first
+/// placement that is not rigid is named.
+#[test]
+fn the_model_holds_the_physics_only_where_it_fits() {
+    let (doc, model) = galvanometer();
+    let st = model.state();
+    let world = solidcraft_doc::world_state(&doc, &st).unwrap();
+    let asked = crate::CadmpegOptions { physics: true, ..Default::default() };
+    let exported = export_model_of(&doc, &st, &world, &[], &asked);
+    assert!(exported.physics.is_some());
+    let structure = exported.structure.as_ref().unwrap();
+    assert!(structure.unplaced.is_none());
+    for part in &structure.parts {
+        let Some(Ok(Some(mass))) = &part.mass else { panic!("{:?}", part.mass) };
+        assert!(mass.mass > 0.0 && mass.mass.is_finite(), "{mass:?}");
+    }
+    let exported = export_model_of(&doc, &st, &world, &[], &crate::CadmpegOptions::default());
+    assert!(exported.physics.is_none() && exported.structure.unwrap().parts.iter().all(|p| p.mass.is_none()));
+    let mut mirrored = doc.clone();
+    let o = mirrored.occurrences.iter_mut().find(|o| o.name.starts_with("Needle")).unwrap();
+    o.transform[0][0] = -1.0;
+    let name = o.name.clone();
+    let exported = export_model_of(&mirrored, &st, &world, &[], &asked);
+    assert!(exported.physics.is_none());
+    assert_eq!(exported.structure.unwrap().unplaced, Some(name));
+}
+
+/// A placement that is not a rigid one is never written as one: the bodies are written where the
+/// world has them, with a warning naming the occurrence.
+#[test]
+fn a_placement_that_is_not_rigid_is_written_where_the_world_has_it() {
+    let (doc, model) = galvanometer();
+    let st = model.state();
+    let mut doc = doc.clone();
+    let o = doc.occurrences.iter_mut().find(|o| o.name.starts_with("Needle")).unwrap();
+    o.transform[0][0] = -1.0;
+    let name = o.name.clone();
+    let world = solidcraft_doc::world_state(&doc, &st).unwrap();
+    let (bytes, warnings) =
+        crate::usd_from_design(&doc, &st, &world, &[], &crate::CadmpegOptions::default(), "mirror.usda", crate::MeshQuality::Standard).unwrap();
+    assert!(warnings.iter().any(|w| w.contains(&name)), "{warnings:?}");
+    let mut want: Vec<[[f64; 3]; 2]> = world
+        .bodies
+        .iter()
+        .map(|b| {
+            let bb = solidcraft_kernel::measure(&b.body).unwrap().bbox;
+            [[bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.max.y, bb.max.z]]
+        })
+        .collect();
+    want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let (g, _) = crate::read_usd(&bytes, "mirror.usda").unwrap();
+    let got = boxes(g);
+    assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+    for (got, want) in got.iter().zip(&want) {
+        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+            // USD mesh points are single precision.
+            assert!((g - w).abs() < 1e-3, "{got:?} is not {want:?}");
+        }
+    }
+}
+
+/// A placement that is not a finite number is never written as one and never panics: the bodies
+/// are written where the world has them, with a warning naming the occurrence.
+#[test]
+fn nonfinite_placements_never_panic() {
+    let (doc, model) = galvanometer();
+    let st = model.state();
+    for bad in [f64::NAN, f64::INFINITY] {
+        let mut doc = doc.clone();
+        let o = doc.occurrences.iter_mut().find(|o| o.name.starts_with("Needle")).unwrap();
+        o.transform[0][0] = bad;
+        let name = o.name.clone();
+        let (bytes, warnings) =
+            crate::usd_from_design(&doc, &st, &st, &[], &crate::CadmpegOptions::default(), "bad.usda", crate::MeshQuality::Standard).unwrap();
+        assert!(warnings.iter().any(|w| w.contains(&name)), "{bad}: {warnings:?}");
+        assert!(crate::read_usd(&bytes, "bad.usda").is_ok(), "{bad}");
+    }
+}
+
+/// The design as an OpenUSD text file, `bodies` chosen (all when empty), with what `hidden`
+/// hides written hidden.
+fn usda_hidden(doc: &Document, model: &Model, bodies: &[String], hidden: &crate::Hidden) -> (String, Vec<String>) {
+    let world = solidcraft_doc::world_state(doc, &model.state()).unwrap();
+    let options = crate::CadmpegOptions { hidden: hidden.clone(), ..Default::default() };
+    let (bytes, warnings) =
+        crate::usd_from_design(doc, &model.state(), &world, bodies, &options, "design.usda", crate::MeshQuality::Standard).unwrap();
+    (String::from_utf8(bytes).unwrap(), warnings)
+}
+
+const INVISIBLE: &str = "token visibility = \"invisible\"";
+
+/// The galvanometer's two needle placements, by path, and the needle body's name.
+fn needles(doc: &Document, model: &Model) -> (Vec<Vec<u64>>, String) {
+    let frame = doc.components.iter().find(|c| c.name == "Frame").unwrap().id;
+    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
+    let frame_at = doc.occurrences.iter().find(|o| o.component == frame).unwrap().id;
+    let paths = doc.occurrences.iter().filter(|o| o.component == needle).map(|o| vec![frame_at, o.id]).collect();
+    let body = model.state().bodies.iter().find(|b| doc.model_body_component(b) == needle).unwrap().name.clone();
+    (paths, body)
+}
+
+/// A chosen body the view hides is written invisible; the other is not.
+#[test]
+fn a_hidden_body_is_written_invisible() {
+    let mut doc = Document::new("Pair");
+    add_box(&mut doc, Vec3::ZERO, 0);
+    add_box(&mut doc, Vec3::new(40.0, 0.0, 0.0), 0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let hidden = crate::Hidden { bodies: [names[0].clone()].into(), placements: Vec::new() };
+    let (text, warnings) = usda_hidden(&doc, &model, &names, &hidden);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(text.matches(INVISIBLE).count(), 1, "{text}");
+    let first = text.find(&format!("def Xform \"{}\"", names[0])).unwrap();
+    let second = text.find(&format!("def Xform \"{}\"", names[1])).unwrap();
+    let invisible = text.find(INVISIBLE).unwrap();
+    assert!(first < invisible && invisible < second, "the first body's prim holds it:\n{text}");
+}
+
+/// A placement the view hides is written as an invisible placement, once.
+#[test]
+fn a_hidden_placement_is_written_invisible() {
+    let (doc, model) = galvanometer();
+    let (paths, _) = needles(&doc, &model);
+    let hidden = crate::Hidden { bodies: Default::default(), placements: vec![paths[0].clone()] };
+    let (text, warnings) = usda_hidden(&doc, &model, &[], &hidden);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(text.matches(INVISIBLE).count(), 1, "{text}");
+}
+
+/// A component's body hidden in every placement is written hidden once, in the component; hidden
+/// in one placement of two, it is written shown, with a warning.
+#[test]
+fn a_body_hidden_in_its_placements_is_written_hidden_and_in_some_warns() {
+    let (doc, model) = galvanometer();
+    let (paths, body) = needles(&doc, &model);
+    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
+    let state = model.state();
+    let names = solidcraft_doc::WorldNames::new(&doc, &state);
+    let placed: Vec<String> = paths.iter().map(|p| names.name(&body, needle, p)).collect();
+    let all = crate::Hidden { bodies: placed.iter().cloned().collect(), placements: Vec::new() };
+    let (text, warnings) = usda_hidden(&doc, &model, &[], &all);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(text.matches(INVISIBLE).count(), 1, "{text}");
+    let one = crate::Hidden { bodies: [placed[0].clone()].into(), placements: Vec::new() };
+    let (text, warnings) = usda_hidden(&doc, &model, &[], &one);
+    assert_eq!(text.matches(INVISIBLE).count(), 0, "{text}");
+    assert!(warnings.iter().any(|w| w.contains(&body) && w.contains("hidden in 1 of the 2 shown placements")), "{warnings:?}");
+}
+
+/// A component's only body keeps its name when the component is placed once, and the design's
+/// only body when it is exported alone: a prim named after the body inside the placement's or
+/// the design's.
+#[test]
+fn an_only_body_keeps_its_name_when_placed_once() {
+    let mut doc = Document::new("Holder");
+    let bracket = doc.add_component(Some("Bracket"), 0).unwrap();
+    add_box(&mut doc, Vec3::ZERO, bracket);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let body = model.state().bodies[0].name.clone();
+    let placement = doc.occurrences.iter().find(|o| o.component == bracket).unwrap().name.replace(':', "_");
+    let text = usda(&doc, &model);
+    let at = text.find(&format!("\"{placement}\"")).unwrap_or_else(|| panic!("no prim {placement}:\n{text}"));
+    assert!(text[at..].contains(&format!("def Xform \"{body}\"")), "{text}");
+
+    let (doc, model) = one_box();
+    let body = model.state().bodies[0].name.clone();
+    let text = usda(&doc, &model);
+    assert!(text.contains("defaultPrim = \"Box\""), "{text}");
+    let at = text.find("def Xform \"Box\"").unwrap_or_else(|| panic!("no prim Box:\n{text}"));
+    assert!(text[at..].contains(&format!("def Xform \"{body}\"")), "{text}");
+}
+
+/// A 2 × 2 RGBA PNG.
+fn tiny_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255u8; 16]).unwrap();
+    }
+    out
+}
+
+/// One box's surface plan: a base-colour image projected along x and y, 10 mm a repeat along x
+/// and 20 mm along y, the image's v as stored.
+fn box_surface(body: &str) -> crate::SurfacePlan {
+    let bytes = tiny_png();
+    crate::SurfacePlan {
+        setup: "Studio".into(),
+        definition: body.into(),
+        component: 0,
+        path: Vec::new(),
+        world: body.into(),
+        origin: [0.0; 3],
+        u: [10.0, 0.0, 0.0],
+        v: [0.0, 20.0, 0.0],
+        flip_v: false,
+        normal_strength: 1.0,
+        base_color: Some(crate::SurfaceMap { sha256: "f00d".into(), bytes: std::sync::Arc::from(bytes) }),
+        normal: None,
+        roughness: None,
+        metallic: None,
+    }
+}
+
+/// The member names of the package `bytes`.
+fn members(bytes: &[u8]) -> Vec<String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().to_string()).collect()
+}
+
+/// The text of `name` inside the package `bytes`.
+fn member(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut file = zip.by_name(name).ok()?;
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut out).unwrap();
+    Some(out)
+}
+
+/// The values of the array attribute `head` (such as `point3f[] points`) in `text`, flat.
+fn array(text: &str, head: &str) -> Vec<f64> {
+    let at = text.find(head).unwrap_or_else(|| panic!("no {head}:\n{text}"));
+    let rest = &text[at + head.len()..];
+    let body = &rest[rest.find('[').unwrap() + 1..rest.find(']').unwrap()];
+    body.split(['(', ')', ',']).filter_map(|v| v.trim().parse().ok()).collect()
+}
+
+/// A render setup's image is written into a package with the mesh's coordinates in it: each
+/// point's (s, t) is its x over 10 mm and minus its y over 20 mm (the image read from its
+/// bottom-left in the file, from its top-left by the renderer), and the image is a member.
+#[test]
+fn a_render_setup_image_is_packaged_with_the_projections_coordinates() {
+    let (doc, model) = one_box();
+    let body = model.state().bodies[0].name.clone();
+    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
+    let options = crate::CadmpegOptions { surfaces: vec![box_surface(&body)], ..Default::default() };
+    let (bytes, warnings) = crate::usd_from_design(&doc, &model.state(), &world, &[], &options, "box.usdz", crate::MeshQuality::Standard).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let root = members(&bytes).into_iter().find(|n| n.ends_with(".usda") || n.ends_with(".usdc")).unwrap();
+    let text = String::from_utf8(member(&bytes, &root).unwrap()).unwrap();
+    assert!(text.contains("UsdUVTexture"), "{text}");
+    assert_eq!(member(&bytes, "textures/f00d.png"), Some(tiny_png()));
+    let points = array(&text, "point3f[] points");
+    let st = array(&text, "texCoord2f[] primvars:st");
+    assert_eq!(points.len() / 3, st.len() / 2, "{text}");
+    for (p, c) in points.chunks(3).zip(st.chunks(2)) {
+        // The layer is in metres.
+        let (x, y) = (p[0] * 1000.0, p[1] * 1000.0);
+        assert!((c[0] - x / 10.0).abs() < 1e-4 && (c[1] + y / 20.0).abs() < 1e-4, "{p:?} gives {c:?}");
+    }
+}
+
+/// A render setup's images are written only in a package: a text layer warns and keeps the look.
+#[test]
+fn a_render_setup_image_outside_a_package_warns() {
+    let (doc, model) = one_box();
+    let body = model.state().bodies[0].name.clone();
+    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
+    let options = crate::CadmpegOptions { surfaces: vec![box_surface(&body)], ..Default::default() };
+    let (bytes, warnings) = crate::usd_from_design(&doc, &model.state(), &world, &[], &options, "box.usda", crate::MeshQuality::Standard).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("written only in a .usdz package")), "{warnings:?}");
+    assert!(!String::from_utf8(bytes).unwrap().contains("UsdUVTexture"));
+}
+
+/// A component placed twice with an image on one placement only is written with its look, with a
+/// warning: the file gives a component's body one mesh.
+#[test]
+fn an_image_on_one_placement_of_two_warns() {
+    let (doc, model) = galvanometer();
+    let (paths, body) = needles(&doc, &model);
+    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
+    let mut plan = box_surface(&body);
+    plan.component = needle;
+    plan.path = paths[0].clone();
+    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
+    let options = crate::CadmpegOptions { surfaces: vec![plan], ..Default::default() };
+    let (bytes, warnings) = crate::usd_from_design(&doc, &model.state(), &world, &[], &options, "g.usdz", crate::MeshQuality::Standard).unwrap();
+    assert!(warnings.iter().any(|w| w.contains(&body) && w.contains("different images")), "{warnings:?}");
+    assert!(!members(&bytes).iter().any(|n| n.starts_with("textures/")));
+}
+
+/// `plan`'s optics for body `body`: glass of index `ior`, without absorption.
+fn glass(body: &str, ior: f64) -> crate::OpticsPlan {
+    crate::OpticsPlan {
+        setup: "Glass".into(),
+        definition: body.into(),
+        component: 0,
+        path: Vec::new(),
+        world: body.into(),
+        ior,
+        absorption_per_mm: [0.0; 3],
+        thin_sheet: false,
+    }
+}
+
+/// A metallic look on a glass body is written with OpenPBR's metalness 0 beside its transmission
+/// in the glass material, so the file's glass transmits; that material's preview surface keeps
+/// the look's metallic 1.
+#[test]
+fn a_metallic_look_on_glass_is_written_transmitting() {
+    let (mut doc, model) = one_box();
+    let body = model.state().bodies[0].name.clone();
+    let mut steel = Look::custom([128, 128, 128], 1.0);
+    steel.name = "Steel".into();
+    steel.pbr = Some(solidcraft_doc::pbr_appearance::PbrParameters::new(1.0, 0.25, 1.5).unwrap());
+    doc.appearances.bodies.insert(body.clone(), steel);
+    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
+    let options = crate::CadmpegOptions { optics: vec![glass(&body, 1.52)], ..Default::default() };
+    let (bytes, _) = crate::usd_from_design(&doc, &model.state(), &world, &[], &options, "glass.usda", crate::MeshQuality::Standard).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    // The glass material: from the `def Material` before its transmission to the next one.
+    let at = text.find("float inputs:transmission_weight = 1").unwrap_or_else(|| panic!("no transmission:\n{text}"));
+    let start = text[..at].rfind("def Material").unwrap();
+    let end = text[at..].find("def Material").map_or(text.len(), |n| at + n);
+    let glass = &text[start..end];
+    assert!(glass.contains("float inputs:base_metalness = 0") && !glass.contains("float inputs:base_metalness = 1"), "{glass}");
+    assert!(glass.contains("float inputs:metallic = 1"), "{glass}");
 }

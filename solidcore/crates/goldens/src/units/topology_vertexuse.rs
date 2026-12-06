@@ -283,8 +283,7 @@ fn target(ty: i64, index: i64) -> Option<EntityRef> {
 // ---- generation -------------------------------------------------------------------------
 
 /// The upstream `.smb` files used (all B-spline geometry).
-/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`; see
-/// `plan/findings.md`.)
+/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`.)
 const FILES: [&str; 15] = [
     "Mouse.smb",
     "Endcap.smb",
@@ -622,17 +621,6 @@ fn rust_brep(
         }
         Built::Failed(e) => Ok(Err(failed_output(&e))),
     }
-}
-
-/// The replayed model of a case: the Rust B-rep as the op receives it (#18325's
-/// certificates, `tests/issue_18325_moved_rows.rs`); `None` when it does not build.
-///
-/// # Errors
-///
-/// A [`HarnessError`] for inputs that do not parse or a source the harness cannot read.
-pub fn scene(case: &Case) -> Result<Option<Brep>, HarnessError> {
-    let i = case.parse::<Inputs>()?;
-    Ok(rust_brep(&i)?.ok().map(|(b, _)| b))
 }
 
 fn run_rust(i: &Inputs) -> Result<Output, HarnessError> {

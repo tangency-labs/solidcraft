@@ -1,7 +1,8 @@
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -167,6 +168,38 @@ fn holes_main_saved_on_a_sheets_numbered_faces_open_on_those_faces() {
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
+/// A fillet main saved on edges between faces of a sheet feature, each by its number among the
+/// faces the feature made (#6974's `F3:face:7|F3:face:8`), rounds the edges its saved points lie
+/// on: a sheet feature names its faces after what made each now, and numbers none. `saved_by_main`
+/// without its hems: the edge flange's two top corners, through its thickness at x = 0 and 100, z
+/// = 20, rounded 8: the base 5800, the bend 75π and the leg 1800, less 2 · 8² · (1 − π/4) · 1. A
+/// name whose point lies on no edge between the flange's faces (the base's back corner) asks for
+/// it again.
+#[test]
+fn a_fillet_main_saved_on_a_flanges_numbered_faces_rounds_those_edges() {
+    let mut design = saved_by_main();
+    let fillet = |id: u64, name: &str, edges: &[(&str, [f64; 3])]| {
+        json!({
+            "id": id, "name": name, "suppressed": false, "type": "fillet", "param_names": [format!("d{id}")], "radius": "8 mm",
+            "edge_names": edges.iter().map(|(n, _)| *n).collect::<Vec<_>>(), "edges": edges.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+        })
+    };
+    if let Some(features) = design["features"].as_array_mut() {
+        features.retain(|f| f["type"] != "sheet_hem");
+        features.extend([
+            fillet(6, "Fillet1", &[("F3:face:7|F3:face:8", [0.0, 0.5, 20.0]), ("F3:face:8|F3:face:9", [100.0, 0.5, 20.0])]),
+            fillet(7, "Fillet2", &[("F3:face:1|F3:face:2", [100.0, 60.0, 0.5])]),
+        ]);
+    }
+    design["next_id"] = json!(8);
+    let doc = solidcraft_doc::Document::from_json(&design.to_string()).unwrap();
+    let mut s = Session::new(doc);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+    assert!(errors.len() == 1 && errors[0].0 == "Fillet2" && errors[0].1.contains("`F3:face:1|F3:face:2`"), "{errors:?}");
+    let want = 5800.0 + 1800.0 + 75.0 * PI - 2.0 * 64.0 * (1.0 - PI / 4.0);
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+}
+
 /// A part main mirrored once its flange and hem were on (`kc/3353-mirrored-sheet-body-keeps-its-
 /// flat-pattern`) rebuilds both copies whole: the flange's and the hem's edges were picked on the
 /// one sheet there was before the mirror (format pending sheet-edge-names). Mirrored in YZ, the
@@ -204,4 +237,101 @@ fn a_flange_main_saved_without_the_upgrade_asks_for_its_edge() {
     let s = Session::new(doc);
     let error = s.model.result(3).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("`base:l1:top`"), "{error}");
+}
+
+/// #25583: a v57 design with sheet-metal parts in multiple components migrates legacy `base:lN:top`
+/// edge-flange names for every component's sheet (and any later hem on an earlier component), so
+/// both components rebuild without errors regardless of component order.
+#[test]
+fn multi_component_sheet_flanges_rebuild_for_every_component() {
+    let rect_sketch = |id: u64, name: &str, comp: u64, x0: f64| {
+        let points = json!([
+            {"id": "origin", "pos": [0.0, 0.0], "fixed": true},
+            {"id": "p1", "pos": [x0, 0.0], "fixed": false},
+            {"id": "p2", "pos": [x0 + 100.0, 0.0], "fixed": false},
+            {"id": "p3", "pos": [x0 + 100.0, 60.0], "fixed": false},
+            {"id": "p4", "pos": [x0, 60.0], "fixed": false},
+        ]);
+        let curves = json!([
+            {"id": "l1", "type": "line", "a": 1, "b": 2, "construction": false},
+            {"id": "l2", "type": "line", "a": 2, "b": 3, "construction": false},
+            {"id": "l3", "type": "line", "a": 3, "b": 4, "construction": false},
+            {"id": "l4", "type": "line", "a": 4, "b": 1, "construction": false},
+        ]);
+        json!({
+            "id": id, "name": name, "suppressed": false, "type": "sketch", "component": comp,
+            "plane": {"type": "origin", "name": "XY"},
+            "sketch": {"points": points, "curves": curves, "constraints": [], "counters": {"l": 4, "p": 4}}
+        })
+    };
+    let part = |comp: u64, x0: f64, ids: [u64; 4], body: &str| {
+        [
+            rect_sketch(ids[0], &format!("Sketch{comp}"), comp, x0),
+            json!({
+                "id": ids[1], "name": format!("BaseFlange{comp}"), "suppressed": false, "type": "sheet_base",
+                "component": comp, "sketch": ids[0], "profiles": {"type": "all"}, "rule": "R1", "body_names": [body]
+            }),
+            json!({
+                "id": ids[2], "name": format!("EdgeFlange{}_1", comp), "suppressed": false, "type": "sheet_flange",
+                "component": comp, "edges": [[x0 + 50.0, 0.0, 1.0]], "edge_names": ["base:l1:top"],
+                "height": "20", "angle": "90 deg", "position": "inside"
+            }),
+            json!({
+                "id": ids[3], "name": format!("EdgeFlange{}_2", comp), "suppressed": false, "type": "sheet_flange",
+                "component": comp, "edges": [[x0 + 50.0, 60.0, 1.0]], "edge_names": ["base:l3:top"],
+                "height": "20", "angle": "90 deg", "position": "inside"
+            }),
+        ]
+    };
+    let rule = json!({
+        "name": "R1", "thickness": "1 mm", "k_factor": "0.44", "bend_radius": "1 mm", "relief_width": "Thickness", "relief_depth": "Thickness * 0.5",
+        "corner_relief": "Thickness * 4.0", "corner_relief_shape": "notch", "hem_gap": "0.01 mm", "gap": "Thickness",
+    });
+
+    // Both A-then-B and B-then-A orders rebuild all flanges cleanly.
+    for reversed in [false, true] {
+        let mut features: Vec<Value> = Vec::new();
+        let a = part(1, 0.0, [3, 4, 5, 6], "Body1");
+        let b = part(7, 200.0, [9, 10, 11, 12], "Body2");
+        if reversed {
+            features.extend(b);
+            features.extend(a);
+        } else {
+            features.extend(a);
+            features.extend(b);
+        }
+        // A hem on Component A's first flange added after both base flanges exist.
+        features.push(json!({
+            "id": 13, "name": "HemA", "suppressed": false, "type": "sheet_hem", "component": 1,
+            "edges": [[50.0, 1.0, 20.0]], "edge_names": ["F5.0:far:top"], "length": "8", "gap": "1 mm"
+        }));
+        let design = json!({
+            "format": "solidcraft/57",
+            "name": "TwoParts",
+            "units": "mm",
+            "params": [],
+            "components": [
+                {"id": 1, "name": "A", "parent": 0},
+                {"id": 7, "name": "B", "parent": 0}
+            ],
+            "features": features,
+            "next_id": 14,
+            "sheet": {"rules": [rule], "active": "R1"},
+        });
+        let doc = solidcraft_doc::Document::from_json(&design.to_string()).unwrap();
+        let names = |id: u64| doc.feature(id).map(|f| f.edge_names.clone()).unwrap_or_default();
+        assert_eq!(names(5), ["F4:side:l1|F4:top"], "reversed={reversed}");
+        assert_eq!(names(6), ["F4:side:l3|F4:top"], "reversed={reversed}");
+        assert_eq!(names(11), ["F10:side:l1|F10:top"], "reversed={reversed}");
+        assert_eq!(names(12), ["F10:side:l3|F10:top"], "reversed={reversed}");
+        assert_eq!(names(13), ["F5:far:F4:side:l1|F5:top:F4:side:l1"], "reversed={reversed}");
+        let mut s = Session::new(doc);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+        assert!(errors.is_empty(), "reversed={reversed}: {errors:?}");
+        assert_eq!(s.model.state().bodies.len(), 2);
+        // Each 100 x 60 base with two 20 mm flanges (R = 1, T = 1): flat base 56x100 = 5600,
+        // two legs 2x18x100 = 3600, two quarter bends 2x75π = 150π; plus HemA on part A (600 + 150π).
+        let want = 2.0 * (5600.0 + 3600.0 + 150.0 * PI) + 600.0 + 150.0 * PI;
+        assert!(rel(volume(&mut s), want) < 1e-6, "reversed={reversed}: {} vs {want}", volume(&mut s));
+    }
 }

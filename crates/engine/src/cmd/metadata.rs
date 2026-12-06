@@ -38,8 +38,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MetadataSetResult>)
         .params(
             "key and value, or values: {key: value, …} (all or nothing, one undo step). SolidCraft's keys, the ones document.metadata's \
-             properties lists, take text (\"\" or null removes); another tool's data goes under its reverse-DNS key such as \
-             com.example.tool (an object; null removes) → metadata, changed: [keys]",
+             properties lists, take text (\"\" or null removes); cache_level takes 1..9, how hard every save of this design \
+             compresses its saved model (1 fastest, 9 smallest; null: the default); part_number_expression takes a text \
+             expression the part number follows as parameters change (\"'STRIP-' + number(k, 0)\", or a text parameter's name; \
+             a part_number set as text ends it); another tool's data goes under its reverse-DNS \
+             key such as com.example.tool (an object; null removes) → metadata, changed: [keys]",
         ),
     CommandSpec::new("document.metadata.remove", "Remove Design Property", crate::checked!("document.metadata.remove", remove))
         .icon("delete")
@@ -91,6 +94,35 @@ pub(super) fn setting(cmd: &str, m: &Metadata, p: &Value) -> Result<(Metadata, V
     Ok((next, changed))
 }
 
+/// A part number built from an expression (#26038): when a call changed `part_number_expression`,
+/// the part number in `next` is worked out from it now (refused when it can't be, with the design's
+/// parameters as they are); a part number set as text without one ends the expression. Later
+/// parameter changes keep it up to date ([`solidcraft_doc::Document::refreshed_part_numbers`]).
+pub(super) fn built_part_number(
+    cmd: &str,
+    doc: &solidcraft_doc::Document,
+    owner: Owner,
+    next: &mut Metadata,
+    changed: &mut Vec<String>,
+) -> Result<()> {
+    use metadata::{PART_NUMBER, PART_NUMBER_EXPRESSION};
+    let set = |k: &str| changed.iter().any(|c| c == k);
+    if set(PART_NUMBER) && !set(PART_NUMBER_EXPRESSION) && next.remove(PART_NUMBER_EXPRESSION) {
+        changed.push(PART_NUMBER_EXPRESSION.to_string());
+        return Ok(());
+    }
+    if !set(PART_NUMBER_EXPRESSION) {
+        return Ok(());
+    }
+    let Some(e) = next.text(PART_NUMBER_EXPRESSION) else { return Ok(()) };
+    let (vals, _) = doc.param_values();
+    let text = doc.eval_words(e, &vals).map_err(|e| bad(cmd, format!("`{PART_NUMBER_EXPRESSION}`: {e}")))?;
+    if next.set(owner, PART_NUMBER, text.into()).map_err(|e| bad(cmd, e.to_string()))? && !set(PART_NUMBER) {
+        changed.push(PART_NUMBER.to_string());
+    }
+    Ok(())
+}
+
 /// `m` with a call's `key`, or its `keys`, removed, and the keys that were there.
 pub(super) fn removing(cmd: &str, m: &Metadata, p: &Value) -> Result<(Metadata, Vec<String>)> {
     let keys: Vec<&str> = match (p.get("keys"), p.get("key")) {
@@ -120,7 +152,8 @@ fn read(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "document.metadata.set";
-    let (next, changed) = setting(cmd, &s.doc.metadata, p)?;
+    let (mut next, mut changed) = setting(cmd, &s.doc.metadata, p)?;
+    built_part_number(cmd, &s.doc, Owner::Design, &mut next, &mut changed)?;
     // Only a real change touches the design (an undo step, unsaved changes).
     if next != s.doc.metadata {
         s.doc_mut().metadata = next;
@@ -190,6 +223,87 @@ mod tests {
         assert!(!s.is_dirty(), "undone back to the saved design");
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(s.doc.metadata.part_number(), Some("ACME-1042"));
+    }
+
+    /// A single-part design has no component to hold a material and a finish: the design carries
+    /// them, set and read by the commands that already take its properties, saved with it.
+    #[test]
+    fn a_design_carries_its_own_material_and_finish() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let undo = s.undo.len();
+        let r = run(&mut s, "document.metadata.set", json!({"values": {"material": "CRS, 16 ga", "finish": "Zinc plate, clear"}}));
+        assert_eq!(r["changed"], json!(["finish", "material"]));
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        let r = run(&mut s, "document.metadata", json!({}));
+        assert_eq!((&r["properties"]["material"], &r["properties"]["finish"]), (&json!("CRS, 16 ga"), &json!("Zinc plate, clear")));
+        let root = run(&mut s, "component.metadata", json!({"component": "root"}));
+        assert_eq!((&root["material"], &root["finish"]), (&json!("CRS, 16 ga"), &json!("Zinc plate, clear")), "{root}");
+        let refusal = s.execute("component.metadata.set", &json!({"component": "root", "finish": "x"})).unwrap_err().to_string();
+        assert!(refusal.contains("document.metadata.set"), "the root's own are document.metadata.set's: {refusal}");
+        let dir = scratch("material-finish");
+        let path = dir.join("part.solidcraft");
+        run(&mut s, "file.save_as", json!({"path": path, "format": "container"}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": path}));
+        assert_eq!((back.doc.metadata.text("material"), back.doc.metadata.text("finish")), (Some("CRS, 16 ga"), Some("Zinc plate, clear")));
+        for hostile in [json!("a\u{7}b"), json!("x".repeat(solidcraft_doc::metadata::MAX_TEXT_BYTES + 1)), json!(5), json!({"a": 1})] {
+            let before = s.doc.metadata.clone();
+            assert!(s.execute("document.metadata.set", &json!({"key": "finish", "value": hostile})).is_err(), "{hostile}");
+            assert_eq!(s.doc.metadata, before);
+        }
+        run(&mut s, "document.metadata.set", json!({"values": {"finish": "\u{7814}\u{78e8} #4 \u{1f527}", "material": null}}));
+        assert_eq!((s.doc.metadata.text("finish"), s.doc.metadata.text("material")), (Some("\u{7814}\u{78e8} #4 \u{1f527}"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #19988: the design's saved model level is a property of the design: set, undone, refused
+    /// and removed like the others, and every save uses it unless the save names its own.
+    #[test]
+    fn a_design_keeps_its_saved_model_level_and_its_saves_use_it() {
+        let mut s = Session::default();
+        for i in 0..12 {
+            run(&mut s, "solid.box", json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"}));
+        }
+        let dir = scratch("cache-level");
+        let saved = |s: &mut Session, name: &str, extra: Value| {
+            let path = dir.join(name);
+            let mut p = json!({"path": path, "format": "container"});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            let reply = run(s, "file.save_as", p);
+            assert!(!reply.to_string().to_lowercase().contains("compress"), "a save says nothing about it: {reply}");
+            let file = std::fs::File::open(&path).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            archive.by_name("cache/bodies.bin").unwrap().compressed_size()
+        };
+        let default = saved(&mut s, "default.sc", json!({}));
+        assert_eq!(saved(&mut s, "six.sc", json!({"cache_level": 6})), default, "the default is level 6");
+        let fastest = saved(&mut s, "one.sc", json!({"cache_level": 1}));
+        assert!(fastest > default, "{fastest} against {default}");
+
+        let undo = s.undo.len();
+        let r = run(&mut s, "document.metadata.set", json!({"key": "cache_level", "value": 1}));
+        assert_eq!((&r["changed"], &r["metadata"]["cache_level"]), (&json!(["cache_level"]), &json!(1)), "{r}");
+        assert_eq!((s.undo.len(), s.doc.metadata.cache_level()), (undo + 1, Some(1)), "one undo step");
+        assert_eq!(saved(&mut s, "own.sc", json!({})), fastest, "every save uses the design's level");
+        assert_eq!(saved(&mut s, "asked.sc", json!({"cache_level": 6})), default, "a level given to the save wins");
+        assert_eq!(s.doc.metadata.cache_level(), Some(1), "and is that save's alone");
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": dir.join("own.sc")}));
+        assert_eq!(back.doc.metadata.cache_level(), Some(1), "the file carries it");
+        assert_eq!(saved(&mut back, "again.sc", json!({})), fastest, "and its later saves use it");
+
+        for hostile in [json!(0), json!(10), json!(-3), json!(1.5), json!("9"), json!("smallest"), json!(true), json!([1]), json!({})] {
+            let refusal = s.execute("document.metadata.set", &json!({"key": "cache_level", "value": hostile})).unwrap_err().to_string();
+            assert!(refusal.contains("`cache_level` is a whole number from 1 to 9"), "{hostile}: {refusal}");
+        }
+        assert_eq!(s.doc.metadata.cache_level(), Some(1), "a refused level leaves the old one");
+        run(&mut s, "document.metadata.set", json!({"key": "cache_level", "value": null}));
+        assert_eq!(s.doc.metadata.cache_level(), None);
+        assert_eq!(saved(&mut s, "cleared.sc", json!({})), default, "without a level the design saves at the default");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -375,7 +489,10 @@ mod tests {
         for k in keys {
             assert_eq!(properties[k], format!("{k} text"), "{k}");
         }
-        assert_eq!(properties.as_object().map(Map::len), Some(keys.len()), "{properties}");
+        // The design also takes material and finish now (#20114): they read as absent until set, so the
+        // seven keys it took before are all that hold text, and each still reads back.
+        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 2), "{properties}");
+        assert_eq!((&properties["material"], &properties["finish"]), (&Value::Null, &Value::Null));
         let refused = s.execute("document.metadata.set", &json!({"key": "colour", "value": "red"})).unwrap_err().to_string();
         assert!(refused.contains("`colour` is not a design property: SolidCraft's are project, part_number,"), "{refused}");
     }

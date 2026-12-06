@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, DrawResult, LineParams, PointParams,
@@ -35,14 +36,62 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ArcCenterPointParams>(),
         &["center", "clockwise", "connect", "construction", "end", "id", "sketch", "start", "sweep"],
     );
-    assert_keys(input_schema_for::<RectTwoPointParams>(), &["connect", "construction", "p0", "p1", "sketch"]);
-    assert_keys(input_schema_for::<RectThreePointParams>(), &["connect", "construction", "p0", "p1", "p2", "sketch"]);
-    assert_keys(input_schema_for::<RectCenterParams>(), &["center", "connect", "construction", "corner", "sketch"]);
-    assert_keys(input_schema_for::<RectRoundedParams>(), &["connect", "construction", "p0", "p1", "radius", "sketch"]);
+    assert_keys(input_schema_for::<RectTwoPointParams>(), &["connect", "construction", "equal", "p0", "p1", "rotatable", "sketch"]);
+    assert_keys(input_schema_for::<RectThreePointParams>(), &["connect", "construction", "equal", "p0", "p1", "p2", "sketch"]);
+    assert_keys(input_schema_for::<RectCenterParams>(), &["center", "connect", "construction", "corner", "equal", "rotatable", "sketch"]);
+    assert_keys(input_schema_for::<RectRoundedParams>(), &["connect", "construction", "equal", "p0", "p1", "radius", "sketch"]);
     // The polygons draw no construction geometry: their handlers never read `construction`.
     assert_keys(input_schema_for::<PolygonInscribedParams>(), &["angle", "center", "connect", "diameter", "radius", "sides", "sketch"]);
     assert_keys(input_schema_for::<PolygonCircumscribedParams>(), &["angle", "center", "connect", "diameter", "radius", "sides", "sketch"]);
     assert_keys(input_schema_for::<PolygonEdgeParams>(), &["connect", "p0", "p1", "sides", "sketch"]);
+}
+
+#[test]
+fn equal_rectangle_options_are_typed_and_false_preserves_the_default() {
+    for (id, p) in [
+        ("sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [21, 15], "connect": false})),
+        ("sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9], "connect": false})),
+        ("sketch.rectangle.three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6], "connect": false})),
+        ("sketch.rectangle.rounded", json!({"p0": [1, 2], "p1": [41, 22], "radius": 3, "connect": false})),
+    ] {
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let mut baseline = session(level);
+            let expected = run(&mut baseline, id, p.clone());
+            let mut explicit = session(level);
+            let mut q = p.clone();
+            q["equal"] = json!(false);
+            assert!(issues(id, &q).is_empty(), "{id}: {q}");
+            assert_eq!(run(&mut explicit, id, q.clone()), expected, "{id}: false changed the reply");
+            assert_eq!(explicit.doc, baseline.doc, "{id}: false changed the design");
+            let mut null = session(level);
+            q["equal"] = Value::Null;
+            assert!(issues(id, &q).is_empty(), "{id}: {q}");
+            assert_eq!(run(&mut null, id, q.clone()), expected, "{id}: null changed the reply");
+            assert_eq!(null.doc, baseline.doc, "{id}: null changed the design");
+            q["equal"] = json!(true);
+            assert!(issues(id, &q).is_empty(), "{id}: {q}");
+            let mut square = session(level);
+            let reply = run(&mut square, id, q.clone());
+            assert!(reply["param_warnings"].as_array().is_none_or(Vec::is_empty), "{id}: {reply}");
+            if matches!(id, "sketch.rectangle.two_point" | "sketch.rectangle.center") {
+                q["rotatable"] = json!(true);
+                assert!(issues(id, &q).is_empty(), "{id}: equal and rotatable can be combined: {q}");
+                let mut rotatable_square = session(level);
+                let reply = run(&mut rotatable_square, id, q.clone());
+                assert!(reply["param_warnings"].as_array().is_none_or(Vec::is_empty), "{id}: {reply}");
+            }
+            for invalid in [json!("yes"), json!(1), json!([]), json!({})] {
+                q["equal"] = invalid;
+                let mut refused = session(level);
+                let before = refused.doc.clone();
+                let undo = refused.undo.len();
+                assert!(issues(id, &q).iter().any(|e| e.path == "equal"), "{id}: {q}");
+                assert!(refused.execute(id, &q).is_err(), "{id}: {q}");
+                assert_eq!(refused.doc, before, "{id}: a refused option changed the design");
+                assert_eq!(refused.undo.len(), undo, "{id}: a refused option added undo");
+            }
+        }
+    }
 }
 
 /// Calls the handler refuses fail in strict with the same message. (The shared helper finishes
@@ -52,6 +101,7 @@ fn strict_keeps_todays_errors() {
     let cases = [
         ("sketch.line", json!({"points": 5})),
         ("sketch.line", json!({"points": [[0, 0]]})),
+        ("sketch.line", json!({"points": vec![[0, 0]; 10_001]})),
         ("sketch.line", json!({"points": [[0, 0], "zz"]})),
         ("sketch.line", json!({"points": [[0, 0], [1]]})),
         ("sketch.line", json!({"points": [[0, 0], [true, "a"]]})),
@@ -389,6 +439,17 @@ fn slot_replies_include_their_construction_middle() {
 
 fn sorted_keys(v: &Value) -> Option<Vec<&str>> {
     v.as_object().map(|m| m.keys().map(String::as_str).collect())
+}
+
+/// A polyline of more points than one line takes is refused saying so and how many were given,
+/// not as one of too few (10 000 points read "a line needs 2 or more points").
+#[test]
+fn a_line_of_too_many_points_says_how_many() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    let points: Vec<[f64; 2]> = (0..10_001).map(|i| [f64::from(i), 0.0]).collect();
+    let e = s.execute("sketch.line", &json!({"points": points})).unwrap_err().to_string();
+    assert!(e.contains("a line takes at most 10000 points, 10001 were given"), "{e}");
 }
 
 /// #18756: the corners of the 2-Point Rectangle and the centre and corner of the Center Rectangle

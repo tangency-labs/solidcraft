@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_doc::naming;
 use solidcraft_geom::cell::{Content, Format, Part, Source};
 use solidcraft_geom::title_block::{CellKind, default_block};
 
 use super::*;
+use crate::drawing_scene::tests::{reopened, with_the_model};
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -104,14 +105,6 @@ fn length(s: &mut Session, view: u64, point: [f64; 3]) -> Value {
     run(s, "drawing.dimension.add", json!({"view": ids::encode(view), "kind": {"length": {"edge": point}}}))["dimension"].clone()
 }
 
-/// `change` run on the model with the drawing closed, then the drawing opened again.
-fn with_model_changed(s: &mut Session, change: impl FnOnce(&mut Session)) {
-    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
-    run(s, "drawing.close", json!({}));
-    change(s);
-    run(s, "drawing.open", drawing);
-}
-
 /// The issue's case: a drawing with one lost dimension and an empty part number field lists both,
 /// and nothing else. Before the chamfer is deleted only the field is listed: a part drawing with
 /// no parts list lists no row without a balloon.
@@ -128,7 +121,7 @@ fn a_lost_dimension_and_an_empty_part_number_are_listed_and_nothing_else() {
     let [_, part_number] = field_cells(&s);
     let expected = (json!(part_number), json!("component.part_number"), json!(ids::encode(sheet)));
     assert_eq!((field["cell"].clone(), field["field"].clone(), field["sheet"].clone()), expected, "{reply}");
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.delete", json!({"feature": chamfer}));
     });
     let reply = checked(&mut s, json!({}));
@@ -186,7 +179,7 @@ fn overrides_and_suppressed_references_are_listed() {
     let typed = json!({name.clone(): "Typed name", part_number: "PN-7"});
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block_overrides": typed}));
     run(&mut s, "drawing.dimension.edit", json!({"dimension": width, "set": {"override_text": "SEE NOTE"}}));
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.suppress", json!({"feature": chamfer, "suppressed": true}));
     });
     let reply = checked(&mut s, json!({}));
@@ -206,7 +199,7 @@ fn a_held_view_and_its_dimension_are_out_of_date() {
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
     assert!(of_kind(&checked(&mut s, json!({})), "out_of_date").is_empty());
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new"}));
     });
     let reply = checked(&mut s, json!({}));
@@ -231,7 +224,7 @@ fn a_held_sheets_sketch_and_fill_are_out_of_date_by_their_kinds() {
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
     assert!(of_kind(&checked(&mut s, json!({})), "out_of_date").is_empty());
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new"}));
     });
     let reply = checked(&mut s, json!({}));
@@ -253,7 +246,7 @@ fn a_held_views_note_is_out_of_date_as_a_note() {
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
     assert!(of_kind(&checked(&mut s, json!({})), "out_of_date").is_empty());
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new"}));
     });
     let reply = checked(&mut s, json!({}));
@@ -270,7 +263,7 @@ fn a_held_sheet_is_checked_as_it_shows_the_model() {
     let (_, view) = drawn(&mut s);
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 900, "width": 10, "height": 10, "corner": [0, 80, 0], "body_name": "Bar", "operation": "new"}));
     });
     let bar = s.doc.features.last().unwrap().id;
@@ -285,6 +278,156 @@ fn a_held_sheet_is_checked_as_it_shows_the_model() {
     assert_eq!(coverage_of(&now, bar)["state"], json!("not_covered"), "{now}");
 }
 
+/// A 100 x 60 x 10 mm plate, with length L, and front and left views separated by the default
+/// 20 mm gap. Both views fit on A3 even after their scale doubles.
+fn plate_views() -> (Session, Value, Value) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "100 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 60, "height": 10, "body_name": "Plate"}));
+    let sheet = run(&mut s, "drawing.create", json!({"projection": "first", "omit_first_sheet_title_block": true}))["sheets"][0]["id"].clone();
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "position_mm": [250, 180], "scale": "1:1"}))["view"].clone();
+    let left = run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "left"}))["view"].clone();
+    (s, front, left)
+}
+
+/// Change the plate's length in the model, then reopen its drawing.
+fn change_plate_length(s: &mut Session, expression: &str) {
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(s, "drawing.close", json!({}));
+    run(s, "parameters.change", json!({"name": "L", "expression": expression}));
+    run(s, "drawing.open", json!({"drawing": drawing}));
+}
+
+/// A scale change can use up the default gap without leaving the sheet (#19881). Check lists
+/// both views, without changing the drawing or its manually placed centres.
+#[test]
+fn overlapping_views_after_a_scale_change_are_listed_without_moving_them() {
+    let (mut s, front, left) = plate_views();
+    assert!(of_kind(&checked(&mut s, json!({})), "overlapping_views").is_empty());
+    let edit = run(&mut s, "drawing.view.edit", json!({"view": front, "set": {"scale": "2:1"}}));
+    assert!(edit["outside"].as_array().is_none_or(Vec::is_empty), "{edit}");
+    let boundary = |s: &mut Session, view: &Value| run(s, "drawing.view.inspect", json!({"view": view}))["boundary_mm"].clone();
+    assert_eq!(boundary(&mut s, &front), json!({"min": [150.0, 170.0], "max": [350.0, 190.0]}));
+    assert_eq!(boundary(&mut s, &left), json!({"min": [90.0, 170.0], "max": [210.0, 190.0]}));
+    let drawing = s.drawing("test").unwrap().clone();
+    let reply = checked(&mut s, json!({}));
+    let mut expected = vec![named("view", &front), named("view", &left)];
+    expected.sort();
+    assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
+    assert_eq!(reply["counts"], json!([{"kind": "overlapping_views", "count": 2}]), "{reply}");
+    assert_eq!(checked(&mut s, json!({})), reply);
+    assert_eq!(s.drawing("test").unwrap().as_ref(), drawing.as_ref());
+}
+
+#[test]
+fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
+    let (mut s, front, left) = plate_views();
+    run(&mut s, "drawing.view.edit", json!({"view": front, "set": {"scale": "2:1"}}));
+    let sheet = ids::encode(s.drawing(CHECK).unwrap().sheets[0].id);
+    let mut expected = vec![named("view", &front), named("view", &left)];
+    expected.sort();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
+    assert!(of_kind(&reply, "outside_sheet").is_empty(), "{reply}");
+
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    assert!(export["svg"].as_str().is_some_and(|svg| svg.contains("<svg")), "{export}");
+    assert!(export.get("outside_sheet").is_none(), "{export}");
+    let printed = crate::cmd::drawing_export::print_pdf(&mut s).unwrap();
+    assert!(printed.bytes.starts_with(b"%PDF-"));
+    assert!(printed.outside_sheet.is_empty(), "{:?}", printed.outside_sheet);
+
+    // A real paper-edge warning must survive; only the overlap diagnostic is Check-only.
+    let note = run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [1000, 20], "content": "Margin"}))["note"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
+    assert_eq!(of_kind(&reply, "outside_sheet"), [named("note", &note)], "{reply}");
+    let outside = Value::Array(reply["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "outside_sheet").cloned().collect());
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    assert!(export["svg"].as_str().is_some_and(|svg| svg.contains("<svg")), "{export}");
+    assert_eq!(export["outside_sheet"], outside, "{export}");
+    let printed = crate::cmd::drawing_export::print_pdf(&mut s).unwrap();
+    assert!(printed.bytes.starts_with(b"%PDF-"));
+    assert_eq!(serde_json::to_value(&printed.outside_sheet).unwrap(), outside);
+}
+
+/// Moving the views apart restores a 10 mm gap at 2:1. Growing L by 20 mm then grows the front
+/// view by 40 paper mm, closing that gap and overlapping the left view by 10 mm (#19881).
+#[test]
+fn overlapping_views_after_a_model_edit_are_listed() {
+    let (mut s, front, left) = plate_views();
+    run(&mut s, "drawing.view.edit", json!({"view": front, "set": {"scale": "2:1"}}));
+    run(&mut s, "drawing.view.move", json!({"view": left, "to_mm": [80, 180]}));
+    assert!(of_kind(&checked(&mut s, json!({})), "overlapping_views").is_empty());
+    change_plate_length(&mut s, "120 mm");
+    let boundary = |s: &mut Session, view: &Value| run(s, "drawing.view.inspect", json!({"view": view}))["boundary_mm"].clone();
+    assert_eq!(boundary(&mut s, &front), json!({"min": [130.0, 170.0], "max": [370.0, 190.0]}));
+    assert_eq!(boundary(&mut s, &left), json!({"min": [20.0, 170.0], "max": [140.0, 190.0]}));
+    let reply = checked(&mut s, json!({}));
+    let mut expected = vec![named("view", &front), named("view", &left)];
+    expected.sort();
+    assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
+    assert!(of_kind(&reply, "outside_sheet").is_empty(), "{reply}");
+}
+
+/// The front boundary is [200, 300] x [175, 185]; the left view is 60 x 10 mm. A gap, an
+/// edge contact, and a corner contact are clear. An area shared with two peers lists each view
+/// once, with its peers in numeric id order, regardless of the scene objects' order.
+#[test]
+fn overlapping_views_exclude_contact_and_report_each_view_once_in_order() {
+    let (mut s, front, left) = plate_views();
+    for at in [[150, 180], [170, 180], [170, 190], [250, 190], [250, 200]] {
+        run(&mut s, "drawing.view.move", json!({"view": left, "to_mm": at, "break_alignment": true}));
+        let reply = checked(&mut s, json!({}));
+        assert!(of_kind(&reply, "overlapping_views").is_empty(), "{at:?}: {reply}");
+    }
+    run(&mut s, "drawing.view.move", json!({"view": left, "to_mm": [230, 180]}));
+    let third = run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "right", "place": {"at": [250, 180]}}))["view"].clone();
+    let drawing = s.drawing("test").unwrap().clone();
+    let sheet_id = drawing.sheets[0].id;
+    let sheet = ids::encode(sheet_id);
+    let mut views = [front, left, third];
+    views.sort_by_key(id);
+    let reply = checked(&mut s, json!({}));
+    let expected: Vec<_> = views
+        .iter()
+        .map(|view| {
+            let peers: Vec<_> = views.iter().filter(|peer| *peer != view).map(|peer| peer.as_str().unwrap()).collect();
+            json!({"kind": "overlapping_views", "sheet": sheet, "object": {"kind": "view", "id": view},
+               "why": format!("its boundary overlaps views: {}", peers.join(", "))})
+        })
+        .collect();
+    assert_eq!(reply["findings"], json!(expected), "{reply}");
+    assert_eq!(reply["counts"], json!([{"kind": "overlapping_views", "count": 3}]), "{reply}");
+    assert_eq!(checked(&mut s, json!({"sheet": sheet}))["findings"], reply["findings"]);
+    assert_eq!(s.drawing("test").unwrap().as_ref(), drawing.as_ref());
+    let mut shown = crate::drawing_scene::as_shown(&mut s, &drawing, sheet_id).unwrap();
+    shown.objects.reverse();
+    assert_eq!(serde_json::to_value(on_sheet(&drawing, sheet_id, shown).unwrap()).unwrap(), reply["findings"]);
+    assert_eq!(checked(&mut s, json!({})), reply);
+    run(&mut s, "drawing.sheet.add", json!({"name": "Other"}));
+    run(&mut s, "drawing.view.base", json!({"sheet": "Other", "position_mm": [250, 180], "scale": "1:1"}));
+    assert!(of_kind(&checked(&mut s, json!({"sheet": "Other"})), "overlapping_views").is_empty());
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "overlapping_views").len(), 3);
+}
+
+/// A held drawing still shows the separated views until Update draws the larger plate.
+#[test]
+fn overlapping_views_are_checked_as_the_deferred_sheet_shows_them() {
+    let (mut s, front, left) = plate_views();
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    change_plate_length(&mut s, "160 mm");
+    let held = checked(&mut s, json!({}));
+    assert!(of_kind(&held, "overlapping_views").is_empty(), "{held}");
+    assert_eq!(of_kind(&held, "out_of_date").len(), 2, "{held}");
+    run(&mut s, "drawing.update", json!({}));
+    let reply = checked(&mut s, json!({}));
+    let mut expected = vec![named("view", &front), named("view", &left)];
+    expected.sort();
+    assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
+}
+
 /// A view of a design with nothing to draw shows nothing: its one box, drawn, then suppressed (a
 /// drawing of an empty design isn't made at all).
 #[test]
@@ -293,7 +436,7 @@ fn a_view_with_nothing_to_measure_is_listed() {
     let block = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}))["feature"].clone();
     let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
     let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:1"}))["view"].clone();
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.suppress", json!({"feature": block, "suppressed": true}));
     });
     let reply = checked(&mut s, json!({}));
@@ -306,7 +449,7 @@ fn a_view_with_nothing_to_measure_is_listed() {
 fn a_view_of_a_deleted_configuration_row_is_listed() {
     let (mut s, _, [front, top], _) = crate::drawing_scene::tests::configured_front_and_top();
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"configuration": "Long"}}));
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "config.row", json!({"name": "Long", "delete": true}));
     });
     let reply = checked(&mut s, json!({}));
@@ -355,10 +498,47 @@ fn a_lost_note_is_listed() {
     let note = run(&mut s, "drawing.note.add", json!({"anchor": edge, "at": [60, 40], "content": "Break"}))["note"].clone();
     run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "content": "General"}));
     assert!(of_kind(&checked(&mut s, json!({})), "lost").is_empty());
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.delete", json!({"feature": chamfer}));
     });
     assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("note", &note)]);
+}
+
+/// A finish mark: a line, and two texts that prompt for the roughness, one of them also reading the
+/// sheet's number.
+fn finish_mark(s: &mut Session) -> Value {
+    let field = |source: &str, key: &str| json!({"field": {"source": source, "key": key}});
+    let pieces = json!([
+        {"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}},
+        {"text": {"at": [0, 1], "content": [{"text": "Ra "}, field("prompt", "ra")]}},
+        {"text": {"at": [0, 5], "content": [field("prompt", "ra"), {"text": " on "}, field("sheet", "number")]}}
+    ]);
+    run(s, "drawing.symbol.define", json!({"name": "Finish", "pieces": pieces}))["symbol"].clone()
+}
+
+/// A placed symbol on the chamfer's edge is lost with it, as a note is (#13063); one on the sheet
+/// reads no model. A prompt a placement doesn't answer is one empty field, however many of its
+/// texts read it; an answered one, and the sheet's own fields, are none.
+#[test]
+fn a_lost_placement_and_its_unanswered_prompt_are_listed() {
+    let (mut s, chamfer) = plate();
+    let (sheet, view) = drawn(&mut s);
+    let mark = finish_mark(&mut s);
+    let edge = json!({"edge": {"view": ids::encode(view), "edge": [50, 0, 8]}});
+    let on_edge = run(&mut s, "drawing.symbol.place", json!({"symbol": mark, "anchor": edge, "at": [60, 40]}))["placement"].clone();
+    let answered = json!({"symbol": mark, "anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "answers": {"ra": "1.6"}});
+    run(&mut s, "drawing.symbol.place", answered);
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "lost").is_empty(), "{reply}");
+    let block = ("title_block".to_string(), ids::encode(sheet));
+    assert_eq!(of_kind(&reply, "empty_field"), [named("symbol", &on_edge), block], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["object"]["kind"] == "symbol").unwrap();
+    assert_eq!((&finding["field"], &finding["why"]), (&json!("prompt.ra"), &json!("prompt.ra has no value")), "{finding}");
+    assert!(finding.get("cell").is_none(), "{finding}");
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.delete", json!({"feature": chamfer}));
+    });
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("symbol", &on_edge)]);
 }
 
 /// A component, Bolt, of a 10 x 10 x 40 mm box called Shank, placed once; a drawing of the design,
@@ -424,7 +604,7 @@ fn a_held_views_balloon_is_out_of_date_as_a_balloon() {
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
     assert!(of_kind(&checked(&mut s, json!({})), "out_of_date").is_empty());
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new"}));
     });
     let reply = checked(&mut s, json!({}));
@@ -451,7 +631,7 @@ fn a_held_views_balloon_and_note_are_out_of_date_not_lost() {
     run(&mut s, "drawing.update", json!({}));
     let before = checked(&mut s, json!({}));
     assert_eq!((of_kind(&before, "out_of_date"), of_kind(&before, "lost")), (vec![], vec![]), "{before}");
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "component.activate", json!({"component": "Bolt"}));
         run(s, "solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 2, "body": "Shank"}));
         run(s, "component.activate", json!({"component": "root"}));
@@ -483,7 +663,7 @@ fn what_leaves_the_sheet_is_listed_one_sheet_at_a_time() {
     let file = folder("outside").join("logo.png");
     std::fs::write(&file, crate::drawing_pictures::tests::png(4, 2)).unwrap();
     let image = run(&mut s, "drawing.image.add", json!({"sheet": other, "file": file, "rect_mm": [-60, -40, -20, -10]}))["image"].clone();
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.delete", json!({"feature": chamfer}));
     });
     let all = checked(&mut s, json!({}));
@@ -531,7 +711,7 @@ fn the_check_changes_nothing_and_answers_the_same() {
     length(&mut s, view, [50.0, 0.0, 8.0]);
     let [name, _] = field_cells(&s);
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block_overrides": {name: "\u{0f40}\u{0f41}"}}));
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.delete", json!({"feature": chamfer}));
     });
     let (doc, undo) = (s.doc.clone(), s.undo.len());
@@ -540,11 +720,8 @@ fn the_check_changes_nothing_and_answers_the_same() {
     assert_eq!(found(&first).len(), 3, "lost, overridden, empty: {first}");
     assert_eq!(checked(&mut s, json!({})), first);
     // Saved under the design's own name: Save As names an untitled design after its file.
-    let path = folder("cold").join(format!("{}.solidcraft", s.doc.name));
-    run(&mut s, "file.save_as", json!({"path": path}));
-    let mut cold = Session::default();
-    run(&mut cold, "doc.open", json!({"path": path}));
-    run(&mut cold, "drawing.open", json!({"drawing": ids::encode(s.open_drawing.unwrap())}));
+    let (drawing, file) = (s.open_drawing.unwrap(), format!("{}.solidcraft", s.doc.name));
+    let mut cold = reopened(&mut s, drawing, &file);
     assert_eq!(checked(&mut cold, json!({})), first, "a cold session answers the same");
 }
 
@@ -629,7 +806,7 @@ fn each_feature_is_covered_by_what_points_at_a_face_it_made() {
     let counts = json!([{"state": "covered", "count": 3}, {"state": "not_covered", "count": 1}, {"state": "not_applicable", "count": 1}]);
     assert_eq!(reply["coverage_counts"], counts, "{reply}");
     assert!(reply.get("sheet").is_none(), "{reply}");
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "solid.chamfer", json!({"edges": [[50, 0, 0]], "distance": 1, "body": "Plate"}));
     });
     let reply = checked(&mut s, json!({}));
@@ -673,7 +850,7 @@ fn a_hidden_part_and_a_reference_part_are_not_applicable() {
     let (mut s, view, _, at) = assembly();
     let shank = s.doc.features.last().unwrap().id;
     // A plate at the root stays in the view: a view that would draw nothing can't be made.
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [40, 0, 0], "body_name": "Base", "operation": "new"}));
     });
     let entry = |s: &mut Session| {
@@ -684,7 +861,7 @@ fn a_hidden_part_and_a_reference_part_are_not_applicable() {
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"hide": [[at]]}}));
     assert_eq!(entry(&mut s), (json!("not_applicable"), json!("no view draws a face it made")));
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"hide": null}}));
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "component.metadata.set", json!({"component": "Bolt", "bom_type": "reference"}));
     });
     assert_eq!(entry(&mut s), (json!("not_applicable"), json!("only reference parts draw it")));
@@ -699,11 +876,11 @@ fn suppressed_and_rolled_back_features_are_not_applicable() {
         let entry = coverage_of(reply, feature);
         (entry["state"].clone(), entry["why"].clone())
     };
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.suppress", json!({"feature": holes, "suppressed": true}));
     });
     assert_eq!(why(&checked(&mut s, json!({})), holes), (json!("not_applicable"), json!("it is suppressed")));
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.suppress", json!({"feature": holes, "suppressed": false}));
         run(s, "timeline.rollback", json!({"position": 3}));
     });
@@ -759,6 +936,33 @@ fn a_feature_drawn_by_a_split_and_aligned_plate_is_not_covered() {
     drawn(&mut s);
     let reply = checked(&mut s, json!({}));
     assert_eq!(coverage_of(&reply, block)["state"], json!("not_covered"), "{reply}");
+}
+
+/// A flat strip extended by Surface Extend is rebuilt without face history (the feature that made
+/// it stays its face's maker, but its name is found by geometry): the strip's coverage is unknown,
+/// with why, and no feature is not covered. A 10 x 20 mm sheet whose top edge is extended 5 mm.
+#[test]
+fn faces_named_from_geometry_give_unknown() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let strip = run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    let block = strip["feature"].as_u64().unwrap();
+    run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[5, 0, 20]], "distance": "5 mm"}));
+    let state = s.model.state();
+    let from_geometry = state
+        .bodies
+        .iter()
+        .any(|b| naming::face_names(b).iter().enumerate().any(|(i, name)| coverage::made_by(name) == Some(block) && !naming::face_name_exact(b, i)));
+    assert!(from_geometry, "the extended strip's faces are named from geometry");
+    drawn(&mut s);
+    let reply = checked(&mut s, json!({}));
+    let entry = coverage_of(&reply, block);
+    assert_eq!(entry["state"], json!("unknown"), "{reply}");
+    assert!(!entry["why"].as_str().unwrap().is_empty(), "{reply}");
+    assert!(coverage(&reply).iter().all(|(_, state, _)| state != "not_covered"), "{reply}");
 }
 
 /// A saved dimension whose edge name is hostile covers nothing and never panics; the note on the
@@ -909,7 +1113,7 @@ fn a_notes_lost_branch_is_listed_by_its_number() {
         json!({"anchor": {"view": ids::encode(view)}, "at": [60, 40], "content": "Break", "branches": [{"edge": [50, 0, 0]}, {"edge": [50, 0, 8]}]});
     let note = run(&mut s, "drawing.note.add", add)["note"].clone();
     assert!(of_kind(&checked(&mut s, json!({})), "lost").is_empty());
-    with_model_changed(&mut s, |s| {
+    with_the_model(&mut s, |s| {
         run(s, "timeline.delete", json!({"feature": chamfer}));
     });
     let reply = checked(&mut s, json!({}));
@@ -940,6 +1144,49 @@ fn a_note_on_an_exploded_view_is_checked_as_any_views_and_covers_its_feature() {
     let reply = checked(&mut s, json!({}));
     assert!(whys(&reply, "out_of_date").is_empty(), "{reply}");
     assert_eq!(coverage_of(&reply, plate)["by"], json!([{"kind": "note", "id": note}]), "{reply}");
+}
+
+/// Automatic groups belong to a view, but are absent from selectable objects; check their accepted
+/// paper geometry once per view and preserve the identities of manual annotations.
+#[test]
+fn automatic_mark_findings_name_the_view_and_check_accepted_geometry() {
+    use crate::drawing_scene::{AnnotationFailure, SheetObject};
+    use solidcore_record::Seg2;
+    use solidcraft_geom::paper::Group;
+
+    let (mut s, _) = plate();
+    let (sheet, view) = drawn(&mut s);
+    let d = s.drawing("test").unwrap().clone();
+    let mut shown = crate::drawing_scene::build(&s, &d, sheet).unwrap();
+    let manual = view + 100_000;
+    let line = |id| Group {
+        object: id,
+        kind: ObjectKind::CentreMark,
+        items: vec![Item::Stroke {
+            path: vec![Seg2::Line { a: Vec2::new(-2.0, 10.0), b: Vec2::new(2.0, 10.0) }],
+            closed: false,
+            width_mm: 0.18,
+            pattern: None,
+        }],
+    };
+    shown.scene.groups.extend([line(view), line(view), line(manual)]);
+    shown.objects.push(SheetObject {
+        object: manual,
+        kind: ObjectKind::CentreMark,
+        bounds_mm: Aabb2 { min: Vec2::new(-2.0, 10.0), max: Vec2::new(2.0, 10.0) },
+        boundary_mm: None,
+    });
+    shown.annotation_failures.extend([
+        AnnotationFailure { object: view, view, kind: ObjectKind::CentreMark, reason: "automatic failure".into() },
+        AnnotationFailure { object: manual, view, kind: ObjectKind::CentreMark, reason: "manual failure".into() },
+    ]);
+    let findings = on_sheet(&d, sheet, shown).unwrap();
+    let count = |kind, what, id| findings.iter().filter(|f| f.kind == kind && f.object.kind == what && f.object.id == ids::encode(id)).count();
+    assert_eq!(count(FindingKind::OutsideSheet, CheckedKind::View, view), 1);
+    assert_eq!(count(FindingKind::OutsideSheet, CheckedKind::CentreMark, manual), 1);
+    assert_eq!(count(FindingKind::Failed, CheckedKind::View, view), 1);
+    assert_eq!(count(FindingKind::Failed, CheckedKind::CentreMark, manual), 1);
+    assert_eq!(count(FindingKind::Failed, CheckedKind::CentreMark, view), 0);
 }
 
 /// A note is held to the paper by the extent its alignment gives it: one at 15 mm from the sheet's

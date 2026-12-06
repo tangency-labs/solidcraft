@@ -4,7 +4,7 @@
   "format": "solidcraft-theme/1",
   "name": "Gruvbox Light",
   "base": "light",
-  "colors": {
+    "colors": {
     "app_bar": "#3c3836",
     "toolbar": "#fbf1c7",
     "panel": "#fbf1c7",
@@ -83,6 +83,7 @@
     "sketch_projected": "#8f3f71",
     "sketch_lost": "#9d0006",
     "sketch_construction": "#af3a03",
+    "sketch_group": "#427b58",
     "sketch_centerline": "#d65d0e",
     "bend_up": "#79740e",
     "bend_down": "#af3a03",

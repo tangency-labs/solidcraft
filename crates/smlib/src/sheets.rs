@@ -18,6 +18,14 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch`] without raising the body's tolerance to cover the widest sewn item: the
+    /// result keeps the tolerances SMLib's own stitch gives it.
+    pub fn stitch_uncovered(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_uncovered(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_uncovered", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
     /// This sheet with every face moved onto its surface's offset by `distance` along its normal
     /// (negative: against it). A closed solid is [`crate::Error::Argument`].
     pub fn offset_sheet(&self, distance: f64) -> Result<Brep> {

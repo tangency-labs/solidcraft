@@ -128,6 +128,36 @@ fn a_picked_section_and_the_placement() {
     assert!(m.all && m.mirror && m.name == "Rail" && m.angle == "15 deg" && ANCHORS[m.anchor].0 == "bottom", "{m:?}");
 }
 
+/// The Up Axis row: a part drawn with Y up picks Y, the command gets `up: "Y"`, and Edit Feature
+/// shows the member's own axis and keeps it; Z, the default, is left out of the command.
+#[test]
+fn the_up_axis_row_sets_and_keeps_the_members_up_axis() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines);
+    assert_eq!(UP_AXES[member(&mut d).up].0, "Z");
+    let c = apply_commands(&app, &d).unwrap();
+    assert!(c[0].1.get("up").is_none(), "{}", c[0].1);
+    member(&mut d).up = UP_AXES.iter().position(|a| a.0 == "Y").unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["up"], json!("Y"), "{}", c[0].1);
+    run_all(&mut app, c);
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(UP_AXES[member(&mut e).up].0, "Y");
+    member(&mut e).angle = "90 deg".into();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["up"], json!("Y"), "{}", c[0].1);
+    run_all(&mut app, c);
+    let FeatureKind::FrameMember { up, angle, .. } = &app.session.doc.feature(f).unwrap().kind else { panic!() };
+    assert_eq!((up, angle.as_deref()), (&frame::UpAxis::Y, Some("90 deg")));
+    // Back to Z: the axis is dropped, not kept from the feature.
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    member(&mut e).up = 0;
+    let c = apply_commands(&app, &e).unwrap();
+    assert!(c[0].1["params"].get("up").is_none(), "{}", c[0].1);
+}
+
 /// A member whose section is a whole profile sketch keeps it when edited: the dialog shows the
 /// sketch rather than picking every region of it, which would fill the tube's hole.
 #[test]
@@ -170,6 +200,83 @@ fn an_edit_keeps_a_located_point() {
     run_all(&mut app, c);
     let FeatureKind::FrameMember { locate, .. } = &app.session.doc.feature(f).unwrap().kind else { panic!() };
     assert_eq!(*locate, Some([10.0, 5.0]));
+}
+
+/// Each group keeps its own located point through an edit, while another group is shown and
+/// after the edit runs.
+#[test]
+fn an_edit_keeps_each_groups_located_point() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let profile = json!({"kind": "angle", "width": 60, "height": 40, "thickness": 5});
+    let groups = json!([{"lines": [&lines[0]], "locate": [10, 5]}, {"lines": [&lines[1]], "angle": "90 deg"}]);
+    app.run("frame.member", json!({"sketch": "Frame", "profile": profile, "groups": groups})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    if let Kind::Frame(m) = &mut e.kind {
+        m.show(1, &mut e.inputs);
+        m.name = "Post".into();
+        m.show(0, &mut e.inputs);
+        assert_eq!(m.locate, Some([10.0, 5.0]));
+    }
+    let c = apply_commands(&app, &e).unwrap();
+    let sent = &c[0].1["params"];
+    assert!(sent.get("locate").is_none(), "{sent}");
+    assert_eq!(sent["groups"][0]["locate"], json!([10.0, 5.0]), "{sent}");
+    assert!(sent["groups"][1].get("locate").is_none(), "{sent}");
+    run_all(&mut app, c);
+    let groups = frame::member_groups(&app.session.doc.feature(f).unwrap().kind);
+    assert_eq!(groups.iter().map(|g| g.locate).collect::<Vec<_>>(), [Some([10.0, 5.0]), None]);
+    assert_eq!(groups[1].body_name.as_deref(), Some("Post"));
+}
+
+/// Edit Feature shows a located member's Offset A and B, worked out once from its `locate` and
+/// its anchor; OK keeps the located point as it was.
+#[test]
+fn an_edit_shows_the_offsets_of_a_located_member() {
+    let mut app = frame_app();
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, -70]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "50 mm".to_string()], "the tube's bottom is 50 mm from its line");
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["locate"], json!([0.0, -70.0]), "{}", c[0].1);
+}
+
+/// A parameter a profile dimension names, changed while the dialog is open, moves the anchors: the
+/// offsets stay as they were and `locate` is worked out again from them, as OK would.
+#[test]
+fn a_parameter_change_while_open_works_locate_out_again() {
+    let mut app = frame_app();
+    app.run("parameters.add", json!({"name": "H", "expression": "40 mm"})).unwrap();
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": "H", "wall": 3});
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, -70]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "50 mm".to_string()]);
+    app.run("parameters.change", json!({"name": "H", "expression": "60 mm"})).unwrap();
+    let (inputs, extra, mut m) = (e.inputs.clone(), e.extra.clone(), member(&mut e).clone());
+    super::sync_offset(&app, &mut m, &inputs, &extra);
+    // The bottom is 30 mm below the centre now; 50 mm from the line is 80 mm.
+    assert_eq!(m.locate, Some([0.0, -80.0]));
+    assert_eq!(m.offset, ["0 mm".to_string(), "50 mm".to_string()], "the offsets are kept");
+}
+
+/// A `locate` the engine takes can be farther from the anchor than any one coordinate may be: an
+/// unchanged edit keeps it, and only a `locate` past the largest profile is refused.
+#[test]
+fn an_edit_keeps_a_located_point_far_from_its_anchor() {
+    let mut app = frame_app();
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, 10000]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "-10020 mm".to_string()]);
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["locate"], json!([0.0, 10000.0]), "{}", c[0].1);
+    member(&mut e).offset[1] = "-20000 mm".into();
+    assert!(apply_commands(&app, &e).is_err());
 }
 
 /// Without lines there is nothing to place; lines and the section in one sketch are refused.
@@ -907,6 +1014,8 @@ fn railed_box() -> SolveApp {
         distance: 1000.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
     app
 }
@@ -1167,6 +1276,8 @@ fn from_above(app: &mut SolveApp) {
         distance: 1000.0,
         fov: 0.0,
         up: Default::default(),
+        // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+        frame: None,
     };
 }
 
@@ -1999,11 +2110,7 @@ fn override_rows_offer_auto_and_flip_it() {
     assert_eq!(names(override_choices(corner_type("mitre"))), ["none", "mitre", "butt"]);
     let (mut h, _) = overrides_dialog("auto");
     assert!(h.widget_near("Auto", "Corner 1").is_some());
-    let [_, y] = h.widget("Corner 1").unwrap();
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let on_row = |n: &egui::accesskit::Node| n.bounds().is_some_and(|b| (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0);
-    let flip = tree.nodes.iter().find(|(_, n)| n.label() == Some("Flip") && on_row(n));
-    assert!(flip.is_some_and(|(_, n)| !n.is_disabled()), "Corner 1's Flip is enabled under Auto");
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip") && !node.is_disabled()));
     member(h.app.dialog.as_mut().unwrap()).overrides[0].flip = true;
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!((&c[0].1["corners"][0]["kind"], &c[0].1["corners"][0]["flip"]), (&json!("auto"), &json!(true)), "{}", c[0].1);
@@ -2181,8 +2288,9 @@ fn the_gap_field_is_sent() {
 fn an_override_row_sends_its_gap_and_kind() {
     let (mut h, _) = overrides_dialog("butt");
     for n in [1, 2] {
-        let [_, y] = h.widget(&format!("Corner {n}")).unwrap();
-        assert_eq!(gaps_under(&h, y), [false], "Corner {n} has a Gap");
+        assert!(
+            corner_nodes(&h, n).any(|node| node.label() == Some("Gap") && node.role() == egui::accesskit::Role::TextInput && !node.is_disabled())
+        );
     }
     let m = member(h.app.dialog.as_mut().unwrap());
     m.overrides[0].corner = corner_type("mitre");
@@ -2469,55 +2577,61 @@ fn a_corner_picked_again_starts_as_the_features_type() {
     assert_eq!((CORNER_TYPES[o.corner].0, o.flip), ("mitre", false), "{:?}", m.overrides);
 }
 
-/// Each override is one row: "Corner n" (in pick order), its type, its Flip (greyed for None and
-/// Mitre so the rows line up) and its bin, which removes that corner alone.
+/// The accessibility subtree of an individual selected corner, independent of the card's position.
+fn corner_nodes(h: &crate::scenario::Harness, n: usize) -> impl Iterator<Item = &egui::accesskit::Node> {
+    let rect = crate::scenario::rect_of(&format!("dialog:card:Corner {n}")).unwrap();
+    h.output.accesskit_update.as_ref().unwrap().nodes.iter().filter_map(move |(_, node)| {
+        let bounds = node.bounds()?;
+        let center = egui::pos2(f64::midpoint(bounds.x0, bounds.x1) as f32, f64::midpoint(bounds.y0, bounds.y1) as f32);
+        rect.contains(center).then_some(node)
+    })
+}
+
 #[test]
-fn each_corner_override_is_one_row() {
+fn each_corner_override_has_its_own_type_flip_gap_and_remove() {
     let (mut h, picks) = overrides_dialog("butt");
-    let d = h.app.dialog.as_mut().unwrap();
-    member(d).overrides[0].corner = corner_type("mitre");
+    h.call("ui.resize", json!({"width":1600,"height":3600}));
+    h.frames(5);
+    member(h.app.dialog.as_mut().unwrap()).overrides[0].corner = corner_type("mitre");
     h.frames(2);
-    let flips = h.widgets("Flip");
-    for n in [1, 2] {
-        let bin = crate::scenario::rect_of(&format!("dialog:button:Corner {n}:×")).unwrap_or_else(|| panic!("Corner {n} has a bin"));
-        let [_, y] = h.widget(&format!("Corner {n}")).unwrap_or_else(|| panic!("a row labelled Corner {n}"));
-        assert!((y - f64::from(bin.center().y)).abs() < 2.0, "Corner {n}: label at {y}, bin at {bin:?}");
-        assert!(flips.iter().any(|f| (f[1] - y).abs() < 2.0), "Corner {n}: a Flip on its row: {flips:?} vs {y}");
+    for (n, kind) in [(1, "Mitre"), (2, "Butt")] {
+        let header = crate::scenario::rect_of(&format!("dialog:card_header:Corner {n}")).unwrap();
+        let delete = crate::scenario::rect_of(&format!("dialog:button:Corner {n}:×")).unwrap();
+        assert_eq!(header.center().y, delete.center().y);
+        assert!(header.right() <= delete.left(), "delete is independent of the disclosure hit area");
+        assert!(corner_nodes(&h, n).any(|node| node.value() == Some(kind) || node.label() == Some(kind)));
+        assert!(corner_nodes(&h, n).any(|node| node.label() == Some("Flip") && node.is_disabled() == (n == 1)));
+        assert!(corner_nodes(&h, n).any(|node| node.label() == Some("Gap") && node.role() == egui::accesskit::Role::TextInput));
     }
-    assert!(h.widgets("Type").is_empty(), "no separate Type row");
-    // Corner 2's type reads as its own: the feature's Butt.
-    assert!(h.widget_near("Butt", "Corner 2").is_some());
-    let bin = "dialog:button:Corner 2:×";
-    h.step(&json!({"click": {"handle": bin}})).unwrap();
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_FRAME_CORNER_CARDS_EVIDENCE") {
+        let m = member(h.app.dialog.as_mut().unwrap());
+        m.overrides[0].gap = "1.5 mm".into();
+        m.overrides[1].gap = "2 mm".into();
+        m.overrides[1].flip = true;
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+        h.frames(2);
+    }
+    h.step(&json!({"click": {"handle": "dialog:button:Corner 2:×"}})).unwrap();
     h.frames(1);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, std::slice::from_ref(&picks[0]));
 }
 
-/// Flip shows in full on every override row (never "Fl…"), and the bin sits at the row's right edge.
+/// A collapsed card belongs to its corner when removing an earlier pick changes the display numbering.
 #[test]
-fn a_corner_override_row_shows_flip_in_full_with_the_bin_at_the_right() {
-    let (mut h, _) = overrides_dialog("butt");
+fn removing_an_earlier_corner_preserves_the_surviving_cards_disclosure() {
+    let (mut h, picks) = overrides_dialog("butt");
+    h.call("ui.resize", json!({"width":1600,"height":3600}));
+    h.frames(5);
+    h.step(&json!({"click":{"handle":"dialog:card_header:Corner 2"}})).unwrap();
+    h.frames(1);
+    assert!(!corner_nodes(&h, 2).any(|node| node.label() == Some("Flip")));
+    h.step(&json!({"click":{"handle":"dialog:button:Corner 1:×"}})).unwrap();
     h.frames(2);
-    let drawn: Vec<String> =
-        h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
-    assert!(!drawn.iter().any(|t| t.starts_with("Fl") && t != "Flip"), "an elided Flip: {drawn:?}");
-    assert_eq!(drawn.iter().filter(|t| *t == "Flip").count(), 3, "{drawn:?}");
-    let t = solidcraft_theme::Tokens::get();
-    let need = t.space_14
-        + t.space_6
-        + h.ctx.fonts_mut(|f| f.layout_no_wrap("Flip".to_owned(), egui::FontId::proportional(t.font_label), egui::Color32::WHITE).size().x);
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let flips: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.label() == Some("Flip")).filter_map(|(_, n)| n.bounds()).collect();
-    for n in [1, 2] {
-        let [_, y] = h.widget(&format!("Corner {n}")).unwrap();
-        let f = flips.iter().find(|b| (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0).unwrap_or_else(|| panic!("Corner {n}: a Flip on its row"));
-        assert!(f.x1 - f.x0 + 0.5 >= f64::from(need), "Corner {n}: Flip is {} wide, its text needs {need}", f.x1 - f.x0);
-    }
-    for n in [1, 2] {
-        let row = crate::scenario::rect_of(&format!("dialog:row:Corner {n}")).unwrap();
-        let bin = crate::scenario::rect_of(&format!("dialog:button:Corner {n}:×")).unwrap();
-        assert!((0.0..2.0).contains(&(row.right() - bin.right())), "Corner {n}: bin {bin:?} at the right of {row:?}");
-    }
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, std::slice::from_ref(&picks[1]));
+    assert!(!corner_nodes(&h, 1).any(|node| node.label() == Some("Flip")));
+    h.step(&json!({"click":{"handle":"dialog:card_header:Corner 1"}})).unwrap();
+    h.frames(1);
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip")));
 }
 
 /// Corner Type offers Auto, None, Mitre and Butt, and an override row None, Mitre and Butt: Coped (#17854) is a tick
@@ -2647,16 +2761,8 @@ fn a_crossing_point_override_is_a_crossing_row_with_flip() {
     h.app.dialog = Some(d);
     h.frames(2);
     assert!(h.widget_near("Crossing", "Corner 1").is_some(), "the row reads Crossing");
-    let [_, y] = h.widget("Corner 1").unwrap();
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let on_row: Vec<_> = tree
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0))
-        .map(|(_, n)| n.clone())
-        .collect();
-    assert!(on_row.iter().any(|n| n.label() == Some("Flip") && !n.is_disabled()), "an enabled Flip on the row");
-    assert!(!on_row.iter().any(|n| n.label() == Some("Auto") || n.value() == Some("Auto")), "no Type list on the row");
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip") && !node.is_disabled()));
+    assert!(!corner_nodes(&h, 1).any(|node| node.role() == egui::accesskit::Role::ComboBox));
     member(h.app.dialog.as_mut().unwrap()).overrides[0].flip = true;
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["corners"], json!([{"members": ["d1", "d2"], "kind": "auto", "flip": true}]), "{}", c[0].1);
@@ -2703,15 +2809,8 @@ fn a_crossing_point_on_a_mitre_frame_is_a_crossing_override() {
     h.app.dialog = Some(d);
     h.frames(2);
     assert!(h.widget_near("Crossing", "Corner 1").is_some(), "the row reads Crossing");
-    let [_, y] = h.widget("Corner 1").unwrap();
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let on_row: Vec<_> = tree
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0))
-        .map(|(_, n)| n.clone())
-        .collect();
-    assert!(on_row.iter().any(|n| n.label() == Some("Flip") && !n.is_disabled()), "an enabled Flip on the row");
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip") && !node.is_disabled()));
+    assert!(!corner_nodes(&h, 1).any(|node| node.role() == egui::accesskit::Role::ComboBox));
     member(h.app.dialog.as_mut().unwrap()).overrides[0].flip = true;
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["corners"], json!([{"members": ["d1", "d2"], "kind": "mitre", "flip": true}]), "{}", c[0].1);
@@ -2773,4 +2872,592 @@ fn a_crossing_where_a_tube_also_ends_is_a_crossing_override() {
     let other = cut(&h.app);
     assert_eq!(other.len(), 1, "{other:?}");
     assert_ne!(plain, other, "Flip keeps the other diagonal whole");
+}
+
+#[test]
+fn switching_groups_keeps_picks_and_placement_through_an_edit() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let m = member(&mut d);
+    m.all = true;
+    m.name = "Rail".into();
+    m.angle = "15 deg".into();
+    if let Kind::Frame(m) = &mut d.kind {
+        m.add_group(&mut d.inputs);
+        assert!(!m.all);
+        assert!(d.inputs[0].items.is_empty());
+        m.name = "Post".into();
+        m.angle = "90 deg".into();
+        m.mirror = true;
+        d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: sketch_id(&app, "Frame"), id: lines[1].clone() }];
+        m.show(0, &mut d.inputs);
+        assert_eq!((m.name.as_str(), m.angle.as_str(), m.mirror), ("Rail", "15 deg", false));
+        assert_eq!(d.inputs[0].items.len(), 1);
+        m.show(1, &mut d.inputs);
+        assert_eq!((m.name.as_str(), m.angle.as_str(), m.mirror), ("Post", "90 deg", true));
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    let original = c[0].1.clone();
+    assert_eq!(original["groups"][0]["lines"], json!([lines[0]]));
+    assert_eq!(original["groups"][1]["lines"], json!([lines[1]]));
+    run_all(&mut app, c);
+    assert_eq!(body_names(&app), ["Rail", "Post"]);
+    let feature = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, feature, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["groups"], original["groups"]);
+    run_all(&mut app, c);
+    assert_eq!(body_names(&app), ["Rail", "Post"]);
+}
+
+#[test]
+fn path_group_picker_precedes_path_and_adds_or_switches_groups() {
+    use crate::scenario::Harness;
+    use solidcraft_ui_registry::rect_of;
+
+    for (width, height) in [(1280, 720), (800, 600)] {
+        for count in [1, 3] {
+            let mut h = Harness::new();
+            *h.app = frame_app();
+            h.call("ui.resize", json!({"width": width, "height": height}));
+            let lines = frame_lines(&h.app);
+            let mut d = dialog_on(&mut h.app, &lines[..1]);
+            if let Kind::Frame(m) = &mut d.kind {
+                for _ in 1..count {
+                    m.add_group(&mut d.inputs);
+                }
+                m.show(0, &mut d.inputs);
+            }
+            h.app.dialog = Some(d);
+            h.frames(3);
+
+            let visible = rect_of("dialog:card").unwrap().intersect(h.ctx.content_rect());
+            let picker = rect_of("dialog:frame_group:select").unwrap();
+            let add = rect_of("dialog:frame_group:add").unwrap();
+            let path = rect_of("dialog:row:Path").unwrap();
+            assert!(visible.contains_rect(picker) && visible.contains_rect(add));
+            assert!(picker.bottom() <= add.top() && add.bottom() <= path.top());
+            assert_eq!(rect_of("dialog:frame_group:remove").is_some(), count > 1);
+            if (width, count) == (1280, 3)
+                && let Some(path) = std::env::var_os("SOLIDCRAFT_FRAME_GROUPS_EVIDENCE")
+            {
+                crate::test_support::capture_tool_panel(&mut h.app, path);
+                h.frames(3);
+            }
+            for k in 1..=count {
+                crate::test_support::click(&mut h, "dialog:frame_group:select");
+                crate::test_support::click(&mut h, &format!("dialog:ui.frame_member.path_group:Group {k}"));
+                assert_eq!(member(h.app.dialog.as_mut().unwrap()).current, k - 1);
+            }
+            crate::test_support::click(&mut h, "dialog:frame_group:add");
+            let d = h.app.dialog.as_mut().unwrap();
+            assert_eq!(member(d).groups.len(), count + 1, "{width}x{height}, {count} groups: New Group must respond to a click");
+            assert_eq!(member(d).current, count);
+            assert!(d.inputs[0].items.is_empty());
+        }
+    }
+}
+
+#[test]
+fn removing_the_shown_group_keeps_its_neighbours_values() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    member(&mut d).name = "Removed".into();
+    if let Kind::Frame(m) = &mut d.kind {
+        m.add_group(&mut d.inputs);
+        m.name = "Kept".into();
+        m.angle = "45 deg".into();
+        d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: sketch_id(&app, "Frame"), id: lines[1].clone() }];
+        m.show(0, &mut d.inputs);
+        m.remove_group(&mut d.inputs);
+        assert_eq!(m.groups.len(), 1);
+        assert_eq!((m.name.as_str(), m.angle.as_str()), ("Kept", "45 deg"));
+        m.remove_group(&mut d.inputs);
+        assert_eq!(m.groups.len(), 1, "the last group cannot be removed");
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert!(c[0].1.get("groups").is_none());
+    assert_eq!(c[0].1["lines"], json!([lines[1]]));
+    assert_eq!(c[0].1["body_name"], "Kept");
+    run_all(&mut app, c);
+    assert_eq!(body_names(&app), ["Kept"]);
+}
+
+#[test]
+fn groups_send_the_frames_corners_and_finishing_once() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let Kind::Frame(m) = &mut d.kind else { panic!("not a frame member") };
+    m.corner = corner_type("auto");
+    m.coped = true;
+    m.gap = "2 mm".into();
+    m.add_group(&mut d.inputs);
+    m.angle = "90 deg".into();
+    d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: sketch_id(&app, "Frame"), id: lines[1].clone() }];
+    let commands = apply_commands(&app, &d).unwrap();
+    let p = &commands[0].1;
+    assert_eq!(p["groups"].as_array().map(Vec::len), Some(2), "{p}");
+    assert!(p["groups"].as_array().unwrap().iter().all(|g| g.get("corner").is_none() && g.get("gap").is_none()), "{p}");
+    assert_eq!(p["corner"], "auto");
+    assert_eq!(p["coped"], true);
+    assert_eq!(p["gap"], "2 mm");
+    assert_eq!(p["fit_ends"], true);
+    run_all(&mut app, commands);
+    assert_eq!(body_names(&app).len(), 2);
+}
+
+fn trim(d: &mut Dialog) -> &mut Trim {
+    match &mut d.kind {
+        Kind::FrameTrim(t) => t,
+        k => panic!("{k:?}"),
+    }
+}
+
+/// A post along Y at x = 0 and a rail along X from x = 100, 45 × 45 bar, each its own member
+/// feature: `Post` and `Rail`.
+fn post_and_rail() -> SolveApp {
+    let bar = json!({"kind": "bar", "width": 45, "height": 45});
+    app_with(&[
+        ("sketch.create", json!({"plane": "XY", "name": "Posts"})),
+        ("sketch.line", json!({"points": [[0, -100], [0, 100]]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"plane": "XY", "name": "Rails"})),
+        ("sketch.line", json!({"points": [[100, 0], [300, 0]]})),
+        ("sketch.finish", json!({})),
+        ("frame.member", json!({"sketch": "Posts", "profile": bar, "body_name": "Post"})),
+        ("frame.member", json!({"sketch": "Rails", "profile": bar, "body_name": "Rail"})),
+    ])
+}
+
+/// Members and a target picked in the view make `frame.trim`; End and Gap follow the rows; a face
+/// of a member is that member, a plane its name. Edit Feature refills the picks and rows, and a
+/// target a pick can't show (a member's chosen side) is kept unless unticked.
+#[test]
+fn trim_from_picked_members_and_targets() {
+    let mut app = post_and_rail();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    assert_eq!(d.inputs[0].items, [Sel::Body { name: "Rail".into() }], "the selected member is picked");
+    assert!(apply_commands(&app, &d).is_err(), "nothing to trim to yet");
+    d.inputs[1].items =
+        vec![Sel::Face { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(22.5, 0.0, 0.0) }, Sel::Plane { name: "YZ".into() }];
+    let t = trim(&mut d);
+    t.end = 1;
+    t.gap = "2 mm".into();
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].0, "frame.trim");
+    assert_eq!(c[0].1, json!({"members": ["Rail"], "to": ["Post", {"plane": "YZ"}], "end": "start", "gap": "2 mm"}));
+    // Only the post: the rail's start butts its side, 2 short of it.
+    d.inputs[1].items.truncate(1);
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(e.inputs[0].items, [Sel::Body { name: "Rail".into() }]);
+    assert_eq!(e.inputs[1].items, [Sel::Body { name: "Post".into() }]);
+    let t = trim(&mut e);
+    assert_eq!((t.end, t.gap.as_str(), t.kept.len()), (1, "2 mm", 0));
+    t.gap.clear();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    run_all(&mut app, c);
+
+    // A side chosen through the command is kept by Edit Feature as it is.
+    app.run(
+        "timeline.redefine",
+        json!({"feature": f, "command": "frame.trim", "params": {"members": ["Rail"], "to": [{"member": "Post", "side": "left"}]}}),
+    )
+    .unwrap();
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert!(e.inputs[1].items.is_empty());
+    let t = trim(&mut e);
+    assert!(t.keep && t.kept.len() == 1, "{:?}", t.kept);
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["to"][0]["side"], json!("left"), "{}", c[0].1);
+    // Unticked, it goes, and with nothing else picked there is nothing to trim to.
+    trim(&mut e).keep = false;
+    assert!(apply_commands(&app, &e).unwrap_err().contains("trim them to"));
+    run_all(&mut app, c);
+}
+
+/// A face of a body that isn't a member is a plane target, sent as the exact face picked (its
+/// body, index and path), as Start Sketch sends one.
+#[test]
+fn a_face_target_is_the_exact_face_picked() {
+    let mut app = post_and_rail();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [400, 0, 0], "body_name": "Block"})).unwrap();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[1].items = vec![Sel::Face { body: "Block".into(), index: 2, point: solidcore_record::Vec3::new(400.0, 5.0, 5.0) }];
+    let c = apply_commands(&app, &d).unwrap();
+    let plane = &c[0].1["to"][0]["plane"];
+    assert_eq!((&plane["face"], &plane["body"], &plane["index"]), (&json!([400.0, 5.0, 5.0]), &json!("Block"), &json!(2)), "{}", c[0].1);
+    assert!(plane["path"].is_array(), "{}", c[0].1);
+}
+
+/// A point picked as a target is `{point}`, a sketch line `{line}`; Edit Feature shows the point
+/// again and keeps the line as saved.
+#[test]
+fn a_point_or_line_target_extends_the_member_to_it() {
+    let mut app = post_and_rail();
+    app.run("construct.point.vertex", json!({"point": {"point": [400, 30, 0]}, "name": "Stop"})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Stops"})).unwrap();
+    app.run("sketch.line", json!({"points": [[450, -50], [450, 50]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.find_feature("Stops").unwrap().id;
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[1].items = vec![Sel::ConstructionPoint { name: "Stop".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"point": {"construct_point": "Stop"}}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"line": {"sketch": sketch, "curve": "l1"}}]), "{}", c[0].1);
+    run_all(&mut app, c);
+    let b = app.session.world_state().unwrap().body("Rail").unwrap().body.exact_bounds().unwrap();
+    assert!((b.max.x - 450.0).abs() < 1e-6, "{b:?}");
+
+    // Edit Feature keeps the line as saved; a point shows as its pick.
+    let f = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, f, None).unwrap();
+    let Kind::FrameTrim(t) = &e.kind else { panic!("not a trim") };
+    assert!(e.inputs[1].items.is_empty() && t.keep && t.kept.len() == 1, "{:?}", t.kept);
+    let c = apply_commands(&app, &e).unwrap();
+    run_all(&mut app, c);
+    app.run(
+        "timeline.redefine",
+        json!({"feature": f, "command": "frame.trim", "params": {"members": ["Rail"], "to": {"point": {"construct_point": "Stop"}}}}),
+    )
+    .unwrap();
+    let e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into() }]);
+
+    // A saved point goes back as the feature saved it, not as the pick that shows it: the
+    // origin of the design here, a fixed point a snap leaves behind.
+    let snap = json!({"type": "snap", "of": {"type": "edge", "at": [0, 0, 0]}, "kind": "middle", "at": [400, 30, 0]});
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let Kind::FrameTrim(t) = &mut e.kind else { panic!("not a trim") };
+    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into() }, snap.clone())];
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
+}
+
+/// An edge or corner of a member, clicked near or caught in a window, butts the member as its
+/// body or a face does; an edge of any other body is a line.
+#[test]
+fn an_edge_of_a_member_is_the_member() {
+    let mut app = post_and_rail();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let at = solidcore_record::Vec3::new(22.5, 0.0, 22.5);
+    d.inputs[1].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: at }, Sel::Vertex { body: "Post".into(), point: at }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
+}
+
+/// A curved face picked as a target is `{surface}`, a body that isn't a member `{body}`; a flat
+/// face is still a plane.
+#[test]
+fn a_curved_face_or_a_body_target_copes_the_member() {
+    let mut app = post_and_rail();
+    app.run("solid.cylinder", json!({"radius": 50, "height": 200, "base": [450, 0, -100], "body_name": "Pin"})).unwrap();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let st = app.session.world_state().unwrap();
+    let pin = st.body("Pin").unwrap();
+    let faces = pin.body.faces(0.01).unwrap();
+    let side = faces.iter().find(|f| f.plane_normal.is_none()).unwrap();
+    let top = faces.iter().find(|f| f.plane_normal.is_some()).unwrap();
+    let at = solidcore_record::Vec3::new(400.0, 0.0, 0.0);
+    d.inputs[1].items = vec![Sel::Face { body: "Pin".into(), index: side.index, point: at }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"surface": {"face": [400.0, 0.0, 0.0]}}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::Body { name: "Pin".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!([{"body": "Pin"}]), "{}", c[0].1);
+    d.inputs[1].items = vec![Sel::Face { body: "Pin".into(), index: top.index, point: top.centroid }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert!(c[0].1["to"][0]["plane"].is_object(), "{}", c[0].1);
+    // Coped to the pin's side, the rail ends on it; Edit Feature shows the body pick again.
+    d.inputs[1].items = vec![Sel::Body { name: "Pin".into() }];
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let f = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, f, None).unwrap();
+    assert_eq!(e.inputs[1].items, [Sel::Body { name: "Pin".into() }]);
+}
+
+#[test]
+fn a_changed_member_face_target_follows_its_actual_face() {
+    let mut app = post_and_rail();
+    app.run("solid.move", json!({"bodies": ["Post"], "translate": [10, 0, 0]})).unwrap();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let st = app.session.world_state().unwrap();
+    let b = st.body("Post").unwrap();
+    let face = b.body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.x > 0.99)).unwrap();
+    d.inputs[1].items = vec![Sel::Face { body: "Post".into(), index: face.index, point: face.centroid }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"][0]["plane"]["body"], "Post");
+    run_all(&mut app, c);
+}
+
+#[test]
+fn editing_a_trim_resolves_a_renamed_construction_plane_by_id() {
+    let mut app = post_and_rail();
+    app.run("construct.plane.offset", json!({"base": "YZ", "offset": 150, "name": "Cut"})).unwrap();
+    let trim = app.run("frame.trim", json!({"members": ["Rail"], "to": {"plane": "Cut"}})).unwrap()["feature"].clone();
+    app.run("timeline.rename", json!({"feature": "Cut", "name": "Renamed cut"})).unwrap();
+    let d = edit_dialog(&app, trim.as_u64().unwrap(), None).unwrap();
+    assert_eq!(d.inputs[1].items, [Sel::Plane { name: "Renamed cut".into() }]);
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+
+    // A placed construction plane cannot be reduced to its name: keep its saved placement.
+    let cut = app.session.doc.find_feature("Renamed cut").unwrap().id;
+    let mut placement = solidcraft_engine::doc::IDENTITY;
+    placement[3][0] = 10.0;
+    let plane = json!({"type": "construction", "feature": cut, "placement": placement});
+    app.run("timeline.redefine", json!({"feature": trim, "command": "frame.trim", "params": {"members": ["Rail"], "to": {"plane_ref": plane}}}))
+        .unwrap();
+    let d = edit_dialog(&app, trim.as_u64().unwrap(), None).unwrap();
+    assert!(d.inputs[1].items.is_empty(), "the placement is kept as an exact reference");
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["params"]["to"][0]["plane_ref"], plane);
+    run_all(&mut app, c);
+}
+
+#[test]
+fn a_transferred_member_face_is_an_exact_plane_target() {
+    let mut app = post_and_rail();
+    let c = app.run("component.create", json!({"name": "Child"})).unwrap()["component"].clone();
+    app.run("component.move_bodies", json!({"component": c, "bodies": ["Post"]})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let st = app.session.world_state().unwrap();
+    let face = st.body("Post").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.x > 0.99)).unwrap();
+    d.inputs[1].items = vec![Sel::Face { body: "Post".into(), index: face.index, point: face.centroid }];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"][0]["plane"]["body"], "Post");
+    run_all(&mut app, c);
+}
+
+#[test]
+fn continuous_member_dialog_preserves_path_order_and_edit_intent() {
+    let d = 100.0 / 2f64.sqrt();
+    let mut app = app_with(&[
+        ("sketch.create", json!({"plane": "XY", "name": "Chassis"})),
+        ("sketch.line", json!({"points": [[100, -200], [100, 0]]})),
+        ("sketch.arc.three_point", json!({"start": [100, 0], "through": [d, d], "end": [0, 100]})),
+        ("sketch.line", json!({"points": [[0, 100], [-300, 100]]})),
+        ("sketch.finish", json!({})),
+    ]);
+    let id = sketch_id(&app, "Chassis");
+    let ids: Vec<_> = app.session.doc.sketch(id).unwrap().curves.iter().map(|c| c.id.clone()).collect();
+    let mut d = dialog_on(&mut app, &ids);
+    member(&mut d).continuous = true;
+    let commands = apply_commands(&app, &d).unwrap();
+    assert_eq!(commands[0].1["continuous"], true);
+    assert_eq!(commands[0].1["lines"], json!(ids));
+    run_all(&mut app, commands);
+    assert_eq!(body_names(&app).len(), 1);
+    let fid = app.session.doc.features.last().unwrap().id;
+    let mut edit = edit_dialog(&app, fid, None).unwrap();
+    assert!(member(&mut edit).continuous);
+    let commands = apply_commands(&app, &edit).unwrap();
+    assert_eq!(commands[0].1["params"]["continuous"], true);
+    run_all(&mut app, commands);
+    assert_eq!(body_names(&app).len(), 1);
+    member(&mut edit).all = true;
+    assert!(apply_commands(&app, &edit).unwrap_err().contains("path order"));
+}
+
+/// Preselect two exact support faces as a user would before starting the dialog.
+fn gusset_with_picked_supports() -> SolveApp {
+    let mut app = app_with(&[
+        ("solid.box", json!({"corner":[-20,-20,0],"length":40,"width":40,"height":300,"body_name":"Post"})),
+        ("solid.box", json!({"corner":[20,-20,0],"length":300,"width":40,"height":40,"body_name":"Rail"})),
+    ]);
+    for (name, point, normal) in [("Post", [20., 0., 100.], [1., 0., 0.]), ("Rail", [100., 0., 40.], [0., 0., 1.])] {
+        let st = app.session.model.state();
+        let body = st.body(name).unwrap();
+        let point = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        let normal = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+        let index = (0..body.body.face_count())
+            .find(|i| body.body.planar_face(*i).is_some_and(|p| p.normal().dot(normal) > 0.999 && (p.origin - point).dot(normal).abs() < 1e-6))
+            .unwrap();
+        app.session.selection.push(Sel::Face { body: name.into(), index, point });
+    }
+    app
+}
+
+#[test]
+/// Preselection, preview and Edit Feature preserve the picks and rebuild the changed plate.
+fn gusset_preselection_preview_and_edit_keep_exact_supports() {
+    let mut app = gusset_with_picked_supports();
+    app.start("frame.gusset");
+    let mut d = app.dialog.clone().unwrap();
+    assert!(d.previews());
+    assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 1]);
+    let Kind::Gusset(g) = &mut d.kind else { panic!("wrong dialog") };
+    g.leg1 = "80 mm".into();
+    g.leg2 = "100 mm".into();
+    let preview = crate::dialogs::preview_commands(&app, &d).unwrap();
+    assert_eq!(preview[0].0, "frame.gusset");
+    assert!(preview[0].1["supports"][0]["index"].is_number());
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let fid = app.session.doc.features.last().unwrap().id;
+    let mut edit = edit_dialog(&app, fid, None).unwrap();
+    assert!(edit.inputs.iter().all(|i| i.items.len() == 1));
+    let Kind::Gusset(g) = &mut edit.kind else { panic!("wrong edit dialog") };
+    assert_eq!(g.leg2, "100 mm");
+    g.thickness = "8 mm".into();
+    let c = apply_commands(&app, &edit).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    run_all(&mut app, c);
+    let state = app.session.model.state();
+    let body = state.bodies.iter().find(|b| b.feature == fid).unwrap();
+    assert!((body.mesh().measure().volume - 32000.).abs() < 1e-5);
+}
+
+/// The outline follows the evaluated clip, and editing thickness preserves its expression.
+#[test]
+fn gusset_edit_restores_the_outline_from_the_clip_expression() {
+    let mut app = gusset_with_picked_supports();
+    app.session.execute("parameters.add", &json!({"name":"tip","expression":"0.0 mm"})).unwrap();
+    app.start("frame.gusset");
+    let mut d = app.dialog.clone().unwrap();
+    let Kind::Gusset(g) = &mut d.kind else { panic!("wrong dialog") };
+    g.clip = "tip".into();
+    g.profile = 1;
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let fid = app.session.doc.features.last().unwrap().id;
+
+    let mut edit = edit_dialog(&app, fid, None).unwrap();
+    let Kind::Gusset(g) = &mut edit.kind else { panic!("wrong edit dialog") };
+    assert_eq!(g.profile, 0);
+    g.thickness = "8 mm".into();
+    let c = apply_commands(&app, &edit).unwrap();
+    assert_eq!(c[0].1["params"]["clip"], "tip");
+    run_all(&mut app, c);
+    app.session.execute("parameters.change", &json!({"name":"tip","expression":"10 mm"})).unwrap();
+    let edit = edit_dialog(&app, fid, None).unwrap();
+    let Kind::Gusset(g) = &edit.kind else { panic!("wrong edit dialog") };
+    assert_eq!(g.profile, 1);
+}
+
+#[test]
+/// Click each icon and verify both the resulting plate bounds and translated accessible names.
+fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = gusset_with_picked_supports();
+    h.app.home.open = false;
+    h.app.start("frame.gusset");
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:segments:Thickness Placement").is_some(), "placement is a visible icon strip");
+    let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+    for label in ["Negative Side", "Centered", "Positive Side"] {
+        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(label)), "accessible icon: {label}");
+    }
+    for (label, placement, min, max) in
+        [("Negative Side", "negative", 0., 6.), ("Centered", "center", -3., 3.), ("Positive Side", "positive", -6., 0.)]
+    {
+        crate::test_support::click(&mut h, &format!("dialog:Thickness Placement:{label}"));
+        let d = h.app.dialog.as_ref().unwrap();
+        let commands = crate::dialogs::preview_commands(&h.app, d).unwrap();
+        assert_eq!(commands[0].1["placement"], placement);
+        let mut preview = Session::new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
+        let result = preview.execute(&commands[0].0, &commands[0].1).unwrap();
+        let state = preview.model.state();
+        let body = state.bodies.iter().find(|b| b.feature == result["feature"].as_u64().unwrap()).unwrap();
+        let bounds = body.mesh().bounds();
+        assert!((bounds.min.y - min).abs() < 1e-6 && (bounds.max.y - max).abs() < 1e-6, "{label}: {bounds:?}");
+    }
+    // Icon-only controls still have translated names for keyboard/screen-reader users.
+    h.app.preferences.language = "de".into();
+    h.frames(3);
+    let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+    for id in ["ui.gusset.negative", "ui.gusset.center", "ui.gusset.positive"] {
+        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(h.app.tr_by_id(id))), "{id}");
+    }
+}
+
+fn plate_app() -> (SolveApp, Sel) {
+    let app = app_with(&[
+        ("sketch.create", json!({"plane":"XY","name":"Post"})),
+        ("sketch.options", json!({"sketch_3d":true})),
+        ("sketch.line3d", json!({"points":[[0,0,0],[0,0,300]]})),
+        ("sketch.finish", json!({})),
+        ("frame.member", json!({"sketch":"Post","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3,"outer_radius":0},"body_name":"Post"})),
+    ]);
+    let state = app.session.world_state().unwrap();
+    let body = state.body("Post").unwrap();
+    let face = body.body.faces(0.001).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.999)).unwrap();
+    let mesh = body.mesh();
+    let (tri, _) = mesh.triangles.iter().zip(&mesh.tri_face).find(|(_, i)| **i as usize == face.index).unwrap();
+    let [a, b, c] = mesh.tri(tri).unwrap();
+    let pick = Sel::Face { body: body.name.clone(), index: face.index, point: (a + b + c) / 3. };
+    (app, pick)
+}
+
+#[test]
+fn mounting_plate_dialog_preselects_previews_and_edits_a_bolt_circle() {
+    let (mut app, pick) = plate_app();
+    app.session.selection = vec![pick.clone()];
+    app.start("frame.plate");
+    let mut dialog = app.dialog.clone().unwrap();
+    assert_eq!(dialog.inputs[0].items, [pick]);
+    let Kind::FramePlate(plate) = &mut dialog.kind else { panic!("plate dialog") };
+    plate.shape = 1;
+    plate.diameter = "120 mm".into();
+    plate.pattern = 2;
+    plate.count = "6".into();
+    plate.pitch_diameter = "90 mm".into();
+    plate.pattern_angle = "15 deg".into();
+    let commands = apply_commands(&app, &dialog).unwrap();
+    let before = app.session.doc.to_json();
+    let preview = app.session.preview_visible_world(&commands).unwrap();
+    assert_eq!(app.session.doc.to_json(), before, "preview leaves the document alone");
+    assert_eq!(preview.after.bodies.len(), 2);
+    run_all(&mut app, commands);
+    let feature = app.session.doc.features.last().unwrap().id;
+    let mut edited = edit_dialog(&app, feature, None).unwrap();
+    assert_eq!(edited.inputs[0].items.len(), 1, "support face restored on material, not in the tube's bore");
+    let Kind::FramePlate(plate) = &mut edited.kind else { panic!("plate dialog") };
+    assert_eq!((plate.shape, plate.pattern, plate.count.as_str()), (1, 2, "6"));
+    assert_eq!(plate.pattern_angle, "15 deg");
+    plate.thickness = "10 mm".into();
+    let commands = apply_commands(&app, &edited).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    run_all(&mut app, commands);
+    assert_eq!(app.session.world_state().unwrap().bodies.len(), 2, "editing replaces the plate");
+    let FeatureKind::FramePlate { thickness, .. } = &app.session.doc.feature(feature).unwrap().kind else { panic!("plate feature") };
+    assert_eq!(thickness.as_str(), "10 mm");
+}
+
+#[test]
+fn mounting_plate_dialog_requires_a_face_and_whole_hole_count() {
+    let (mut app, pick) = plate_app();
+    app.start("frame.plate");
+    let mut dialog = app.dialog.clone().unwrap();
+    assert!(apply_commands(&app, &dialog).is_err());
+    dialog.inputs[0].items = vec![pick];
+    let Kind::FramePlate(plate) = &mut dialog.kind else { panic!("plate dialog") };
+    plate.pattern = 2;
+    plate.count = "4.5".into();
+    assert!(apply_commands(&app, &dialog).unwrap_err().contains("whole number"));
 }

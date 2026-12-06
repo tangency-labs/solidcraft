@@ -1,6 +1,6 @@
 //! The XR preferences page (docs/vr.md), for now VR only: whether the app starts in VR, and
 //! what this run is doing about it. Few people have a headset, so XR keeps its settings on this
-//! page of its own, in the Input group after the 3D mouse; the settings VR gains, and AR or other
+//! page of its own, in the Input group after Pen & Touch; the settings VR gains, and AR or other
 //! XR later, go here too.
 use super::*;
 

@@ -12,18 +12,56 @@ use solidcraft_doc::{ModelState, PrintFace};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, str_};
-use crate::schema::print_face::PrintFaceResult;
+use crate::params::{bad, str_, string_list};
+use crate::schema::print_face::{BodyPrintFace, PrintFaceResult, PrintFaceStatus, PrintFacesResult};
 use crate::{EngineError, Result, Session};
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.print_face", "Print Face", crate::checked!("body.print_face", print_face))
-    .icon("print_face")
-    .key("Ctrl+B")
-    .contract(&PRINT_FACE_CONTRACT)
-    .output(crate::schema::output_schema_for::<PrintFaceResult>)
-    .params("body: its name; point?: [x, y, z] on a flat face of it, in mm (omit to clear) → {body, face?}: marks the face a slicer export (file.send_to_slicer, file.save_mesh with slicer, file.open_in_easyprint), or an STL or 3MF export with lay_on_print_faces (file.export, file.export_stl, file.export_3mf, file.save_mesh), lays the body on: turned so the face points down at Z = 0, the centre of mass over the origin. One per body, replacing the last; flat faces of solid bodies only. A print face that is gone or no longer flat is reported in the export's warnings, and the body exported as it lies")];
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("body.print_face", "Print Face", crate::checked!("body.print_face", print_face))
+        .icon("print_face")
+        .key("Ctrl+B")
+        .contract(&PRINT_FACE_CONTRACT)
+        .output(crate::schema::output_schema_for::<PrintFaceResult>)
+        .params("body: its name; point?: [x, y, z] on a flat face of it, in mm (omit to clear) → {body, face?}: marks the face a slicer export (file.send_to_slicer, file.save_mesh with slicer, file.open_in_easyprint), or an STL or 3MF export with lay_on_print_faces (file.export, file.export_stl, file.export_3mf, file.save_mesh), lays the body on: turned so the face points down at Z = 0, the centre of mass over the origin. One per body, replacing the last; flat faces of solid bodies only. A print face that is gone or no longer flat is reported in the export's warnings, and the body exported as it lies"),
+    CommandSpec::new("body.print_faces", "Check Print Faces", crate::checked!("body.print_faces", print_faces))
+        .icon("print_face")
+        .noundo()
+        .read_only()
+        .contract(&PRINT_FACES_CONTRACT)
+        .output(crate::schema::output_schema_for::<PrintFacesResult>)
+        .params("bodies?: name | [names] (default every body) → {bodies: [{body, status: set | none | lost, face?, problem?}], all_set}: whether each body has a print face (body.print_face) that an export would lay it on; lost: one was marked but the face is gone or no longer flat (problem says why). all_set is true when at least one body was checked and every one is set. Read-only"),
+];
 
 const PRINT_FACE_CONTRACT: crate::schema::TypedContract<crate::schema::print_face::PrintFaceParams> = crate::schema::TypedContract::new();
+const PRINT_FACES_CONTRACT: crate::schema::TypedContract<crate::schema::print_face::PrintFacesParams> = crate::schema::TypedContract::new();
+
+/// Say whether each body has a print face, and whether an export can still find it. Changes
+/// nothing.
+fn print_faces(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "body.print_faces";
+    let names = string_list(cmd, p, "bodies")?;
+    let world = s.world_state()?;
+    let bodies: Vec<&solidcraft_doc::ModelBody> = if names.is_empty() {
+        world.bodies.iter().collect()
+    } else {
+        names.iter().map(|n| world.body(n).ok_or_else(|| bad(cmd, format!("no body `{n}`")))).collect::<Result<_>>()?
+    };
+    let checked: Vec<BodyPrintFace> = bodies
+        .into_iter()
+        .map(|b| {
+            let face = s.doc.print_faces.get(b.definition_name()).map(|t| t.name.clone());
+            let (status, problem) = match s.doc.print_face(&world, b) {
+                None => (PrintFaceStatus::None, None),
+                Some(Ok(_)) => (PrintFaceStatus::Set, None),
+                Some(Err(e)) => (PrintFaceStatus::Lost, Some(e.to_string())),
+            };
+            BodyPrintFace { body: b.name.clone(), status, face, problem }
+        })
+        .collect();
+    let all_set = !checked.is_empty() && checked.iter().all(|b| b.status == PrintFaceStatus::Set);
+    let reply = PrintFacesResult { bodies: checked, all_set, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
 
 /// Mark or clear a body's print face.
 fn print_face(s: &mut Session, p: &Value) -> Result<Value> {
@@ -284,6 +322,80 @@ mod tests {
     }
 
     #[test]
+    fn print_faces_says_which_bodies_have_one_and_changes_nothing() {
+        let mut s = block();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "Spacer"}));
+        let undo = s.undo.len();
+        let r = run(&mut s, "body.print_faces", json!({}));
+        assert_eq!(r["all_set"], false, "{r}");
+        assert_eq!(r["bodies"], json!([{"body": "Block", "status": "none"}, {"body": "Spacer", "status": "none"}]), "{r}");
+
+        let marked = run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        let undo_after_mark = s.undo.len();
+        let r = run(&mut s, "body.print_faces", json!({}));
+        assert_eq!(r["bodies"][0]["status"], "set", "{r}");
+        assert_eq!(r["bodies"][0]["face"], marked["face"], "{r}");
+        assert_eq!(r["bodies"][1]["status"], "none", "{r}");
+        assert_eq!(r["all_set"], false, "{r}");
+
+        // Only the bodies asked for, in the order asked for.
+        let r = run(&mut s, "body.print_faces", json!({"bodies": ["Block"]}));
+        assert_eq!(r["all_set"], true, "{r}");
+        assert_eq!(r["bodies"].as_array().map(Vec::len), Some(1), "{r}");
+        run(&mut s, "body.print_face", json!({"body": "Spacer", "point": [42.5, 2.5, 0]}));
+        let r = run(&mut s, "body.print_faces", json!({"bodies": ["Spacer", "Block"]}));
+        assert_eq!(r["bodies"][0]["body"], "Spacer", "{r}");
+        assert_eq!(r["all_set"], true, "{r}");
+
+        // Checking is not an undo step and changes no print face.
+        assert!(undo < undo_after_mark);
+        let before = s.doc.print_faces.clone();
+        let steps = s.undo.len();
+        run(&mut s, "body.print_faces", json!({}));
+        assert_eq!(s.undo.len(), steps);
+        assert_eq!(s.doc.print_faces, before);
+    }
+
+    #[test]
+    fn print_faces_reports_a_face_that_was_cut_away_as_lost() {
+        let mut s = block();
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 5, "corner": [-5, -5, 3], "operation": "cut"}));
+        let r = run(&mut s, "body.print_faces", json!({"bodies": ["Block"]}));
+        let b = &r["bodies"][0];
+        assert_eq!(b["status"], "lost", "{r}");
+        assert!(b["face"].is_string() && b["problem"].as_str().is_some_and(|p| !p.is_empty()), "{r}");
+        assert_eq!(r["all_set"], false, "{r}");
+    }
+
+    #[test]
+    fn print_faces_refuses_an_unknown_body_or_a_bad_list_and_is_false_with_no_bodies() {
+        let mut s = block();
+        let e = s.execute("body.print_faces", &json!({"bodies": ["Bracket"]})).unwrap_err().to_string();
+        assert!(e.contains("Bracket"), "{e}");
+        let e = s.execute("body.print_faces", &json!({"bodies": 3})).unwrap_err().to_string();
+        assert!(e.contains("bodies"), "{e}");
+        let e = s.execute("body.print_faces", &json!({"bodies": [1]})).unwrap_err().to_string();
+        assert!(e.contains("bodies"), "{e}");
+        let r = run(&mut Session::default(), "body.print_faces", json!({}));
+        assert_eq!(r, json!({"bodies": [], "all_set": false}));
+    }
+
+    #[test]
+    fn print_faces_takes_one_name_as_a_list_of_one_with_strict_checks_too() {
+        // A plain name is the repository's shorthand for a list of one (`params::string_list`);
+        // the contract accepts it as well, so strict parameter checks don't refuse it.
+        for check in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Strict] {
+            let mut s = block();
+            s.param_check = check;
+            let r = run(&mut s, "body.print_faces", json!({"bodies": "Block"}));
+            assert_eq!(r["bodies"], json!([{"body": "Block", "status": "none"}]), "{check:?}: {r}");
+            let e = s.execute("body.print_faces", &json!({"bodies": 3})).unwrap_err().to_string();
+            assert!(e.contains("bodies"), "{check:?}: {e}");
+        }
+    }
+
+    #[test]
     fn a_print_face_is_saved_with_the_design_and_an_older_design_has_none() {
         let mut s = block();
         run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
@@ -439,6 +551,77 @@ mod tests {
         }
     }
 
+    /// How many sides of `triangles` are not shared by exactly two triangles running opposite
+    /// ways, corners compared as the file stores them: an open or non-manifold mesh has some.
+    fn unmatched_sides(triangles: &[[[f32; 3]; 3]]) -> usize {
+        // Adding 0 turns -0 into 0, so a corner on Z = 0 has one key.
+        let key = |p: [f32; 3]| p.map(|v| (v + 0.).to_bits());
+        let mut sides: std::collections::HashMap<([u32; 3], [u32; 3]), (usize, i64)> = std::collections::HashMap::new();
+        for t in triangles {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (a, b) = (key(a), key(b));
+                let side = sides.entry((a.min(b), a.max(b))).or_default();
+                side.0 += 1;
+                side.1 += if a < b { 1 } else { -1 };
+            }
+        }
+        sides.values().filter(|&&(uses, turn)| uses != 2 || turn != 0).count()
+    }
+
+    /// Every triangle of the STL or 3MF file at `path`, its corners as the file stores them.
+    fn mesh_triangles(path: &str) -> Vec<[[f32; 3]; 3]> {
+        let bytes = std::fs::read(path).expect("the mesh file");
+        if path.ends_with(".stl") {
+            return solidcraft_io::read_stl(&bytes).expect("an STL file");
+        }
+        let (objects, _) = solidcraft_io::read_3mf(&bytes).expect("a 3MF file");
+        objects
+            .iter()
+            .flat_map(|o| {
+                o.triangles.iter().map(|t| {
+                    t.map(|i| {
+                        let p = o.positions[i as usize];
+                        [p.x as f32, p.y as f32, p.z as f32]
+                    })
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_body_laid_on_its_print_face_is_written_as_a_closed_mesh() {
+        // A 3MF laid on its print face for a slicer had open and non-manifold sides where the
+        // same body written as it lies had none (#13151). Laying turns the exact body before it
+        // is meshed, so the file holds the same closed surface, turned: every side of a triangle
+        // is shared with exactly one other triangle, running the other way. A 40 x 30 x 10 block
+        // with its four upright edges rounded (curved faces), laid on its long side (a quarter
+        // turn), and one with its top back edge chamfered 3 mm, laid on the 45° face (a turn about
+        // a slanted axis). Both formats a slicer is sent.
+        let cases = [
+            ("solid.fillet", json!({"edges": [[40, 30, 5], [0, 30, 5], [40, 0, 5], [0, 0, 5]], "radius": 4}), [20., 0., 5.]),
+            ("solid.chamfer", json!({"edges": [[20, 30, 10]], "distance": 3}), [20., 28.5, 8.5]),
+        ];
+        for (edit, params, point) in cases {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+            run(&mut s, edit, params);
+            run(&mut s, "body.print_face", json!({"body": "Block", "point": point}));
+            for (id, name) in [("file.export_3mf", "laid.3mf"), ("file.export_stl", "laid.stl")] {
+                let path = temp_path("closed", name);
+                let reply = run(&mut s, id, json!({"path": path, "lay_on_print_faces": true}));
+                assert_eq!(reply["print_faces"], json!(["Block"]), "{edit} {id}: {reply}");
+                assert!(reply.get("warnings").is_none(), "{edit} {id}: {reply}");
+                let triangles = mesh_triangles(&path);
+                assert!(!triangles.is_empty(), "{edit} {id}: no triangles");
+                assert_eq!(unmatched_sides(&triangles), 0, "{edit} {id}: {} triangles", triangles.len());
+                // The count sees a hole: one triangle fewer leaves its three sides open.
+                assert_eq!(unmatched_sides(&triangles[1..]), 3, "{edit} {id}");
+                let lowest = triangles.iter().flatten().map(|p| f64::from(p[2])).fold(f64::INFINITY, f64::min);
+                assert!(near_f32(lowest, 0.), "{edit} {id}: the print face is at Z = {lowest}");
+            }
+        }
+    }
+
     #[test]
     fn an_export_with_lay_on_print_faces_writes_a_body_without_one_as_it_lies() {
         // A second body with no print face lies where it is; a print face cut away is reported.
@@ -468,6 +651,8 @@ mod tests {
             ("file.export", "a.obj", json!(true)),
             ("file.export", "a.glb", json!(true)),
             ("file.export", "a.json", json!(true)),
+            ("file.export", "a.urdf", json!(true)),
+            ("file.export", "a.sdf", json!(true)),
             ("file.export", "b.stl", json!("yes")),
             ("file.export_stl", "c.stl", json!(1)),
             ("file.export_3mf", "d.3mf", json!([true])),
@@ -478,6 +663,11 @@ mod tests {
             assert!(e.contains("lay_on_print_faces"), "{id} {name}: {e}");
             assert!(std::fs::metadata(&path).is_err(), "{id} {name}: a refused export writes nothing");
         }
+        // MJCF is named by its format: it was written unlaid, the flag ignored.
+        let path = temp_path("refused", "robot.xml");
+        let e = s.execute("file.export", &json!({"path": path, "format": "mjcf", "lay_on_print_faces": true})).expect_err("mjcf").to_string();
+        assert!(e.contains("lay_on_print_faces"), "mjcf: {e}");
+        assert!(std::fs::metadata(&path).is_err(), "mjcf: a refused export writes nothing");
         // False is accepted for any format: the file is written as the design has it.
         let path = temp_path("false", "a.step");
         run(&mut s, "file.export", json!({"path": path, "lay_on_print_faces": false}));

@@ -13,13 +13,13 @@ tests miss is a missing test whatever the golden says.
 
 ```sh
 # One module, one representative shard, both tiers:
-scripts/mutants.sh --module crates/solidcore/src/geom/vector2d.rs --unit geom.vector2d --shard 1/20
+scripts/mutants.sh --module crates/solidcore-kernel/src/geom/vector2d.rs --unit geom.vector2d --shard 1/20
 
 # Only the lines a PR changes, tier 1 (unit tests) only — cheap:
 scripts/mutants.sh --in-diff-base origin/main --no-goldens
 
 # Which mutants exist for a module (no build, no tests):
-scripts/mutants.sh --module crates/solidcore/src/geom/vector2d.rs --list-only
+scripts/mutants.sh --module crates/solidcore-kernel/src/geom/vector2d.rs --list-only
 ```
 
 Tier 1 is `cargo-mutants` with the package's unit tests as the oracle. Tier 2 patches

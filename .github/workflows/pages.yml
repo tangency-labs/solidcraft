@@ -34,6 +34,8 @@ env:
 jobs:
   build:
     if: ${{ !github.event.repository.private }}
+    outputs:
+      web-size: ${{ steps.web-size.outcome }}
     # Blacksmith, as CI: the web app's release build outgrew 60 minutes on GitHub's 4-core runner.
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 120
@@ -46,8 +48,10 @@ jobs:
       - name: Install mdbook and trunk
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -sSL "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOME/.local/bin"
-          curl -sSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOME/.local/bin"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/mdbook.tar.gz" "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/mdbook.tar.gz" -C "$HOME/.local/bin"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/trunk.tar.gz" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install a software Vulkan driver (lavapipe)
         # The book's pictures are `solidcraft-cli snapshot`s, drawn on the GPU; the runner has none.
@@ -61,9 +65,17 @@ jobs:
       - name: Build the web app
         working-directory: apps/solidcraft-web
         run: trunk build --release --public-url ./
+      - name: Check the web app's wasm sizes (xtask/web-size-budget.toml)
+        id: web-size
+        # The release build above, as it ships; seconds, no build of its own. Over budget, the run
+        # goes red in the web-size job below, while the site still deploys.
+        continue-on-error: true
+        run: cargo xtask web-size --site dist/web
       - name: Build the UI kit's component gallery
         working-directory: apps/ui-kit-gallery
         run: trunk build --release --public-url ./
+      - name: Test the browser command API (headless Chrome)
+        run: cargo xtask web-api-test --site dist/web
       - name: Test the web app offline and across an update (headless Chrome)
         run: cargo xtask web-offline-test --site dist/web
       - name: Assemble the site
@@ -92,6 +104,19 @@ jobs:
         with:
           path: site
 
+  # Red when a shipped wasm grew past its budget (the build job's "Check the web app's wasm sizes"
+  # step names the file, the sizes and the table to put in xtask/web-size-budget.toml). It only
+  # reports after the merge; it never blocks a pull request or the deploy.
+  web-size:
+    needs: build
+    if: ${{ needs.build.outputs.web-size == 'failure' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: A shipped wasm is over its size budget
+        run: |
+          echo "::error title=Web app over its size budget::A shipped wasm grew past xtask/web-size-budget.toml. The build job's \"Check the web app's wasm sizes\" step names the file, its sizes and the budget lines to commit."
+          exit 1
+
   deploy:
     needs: build
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -101,3 +126,40 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  # https://app.solidcraft.io/ is tangency-labs/solidcraft-app's Pages site, which publishes the
+  # same web zip as /app/ above. Tell it when the stable release changes, so both addresses move
+  # together: its own hourly check runs hours late. It deploys on every push to its main.
+  app-site:
+    needs: deploy
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APP_DEPLOY_KEY: ${{ secrets.SOLIDCRAFT_APP_DEPLOY_KEY }}
+    steps:
+      - name: Record the stable release in solidcraft-app
+        run: |
+          set -euo pipefail
+          if [ -z "$APP_DEPLOY_KEY" ]; then
+            echo "::warning::SOLIDCRAFT_APP_DEPLOY_KEY is not set, so app.solidcraft.io waits for its own hourly check."
+            exit 0
+          fi
+          # The same choice as packaging/web-channels.sh: the latest release that is not a pre-release.
+          stable="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // empty')"
+          test -n "$stable"
+          install -d -m 700 "$RUNNER_TEMP/ssh"
+          (umask 077 && printf '%s\n' "$APP_DEPLOY_KEY" > "$RUNNER_TEMP/ssh/app")
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/ssh/app -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+          git clone -q --depth 1 git@github.com:tangency-labs/solidcraft-app.git "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          if [ "$(cat release.txt 2>/dev/null || true)" = "$stable" ]; then
+            echo "solidcraft-app already has $stable"
+            exit 0
+          fi
+          printf '%s\n' "$stable" > release.txt
+          git add release.txt
+          git -c user.name="github-actions[bot]" -c user.email="41898183+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Release $stable"
+          git push -q origin HEAD:main
+          echo "solidcraft-app now deploys $stable"

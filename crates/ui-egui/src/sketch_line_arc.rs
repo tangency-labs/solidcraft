@@ -5,9 +5,9 @@
 
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::Sketch;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::SolveApp;
 use crate::tools::Tool;
@@ -42,6 +42,11 @@ pub struct LineChain {
 }
 
 impl LineChain {
+    /// The chain has drawn a segment since it started.
+    pub fn drawn(&self) -> bool {
+        self.curve.is_some()
+    }
+
     /// Curve `id`, drawn from `start`, now ends the chain, with the pointer still on its end.
     pub fn placed(&mut self, id: &str, start: (Vec2, Option<String>)) {
         let mut back = std::mem::take(&mut self.back);
@@ -178,8 +183,8 @@ fn switch(app: &mut SolveApp) {
     next.hover = old.hover.clone();
     next.chain = LineChain { curve: old.chain.curve.clone(), back_to_lines: !to_arc, back: old.chain.back.clone(), ..LineChain::default() };
     app.tool = Some(next);
-    let hint = if to_arc { app.tr("ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
-    app.set_status(hint, false);
+    let hint = if to_arc { tr!(app, "ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
+    app.set_tool_hint(hint);
 }
 
 /// Right-click or Esc while drawing tangent arcs: the chain ends as a line chain does, and the Line
@@ -189,7 +194,7 @@ pub fn finish(app: &mut SolveApp) -> bool {
         return false;
     }
     app.tool = Tool::for_command(LINE);
-    app.set_status(crate::tools::hint(LINE), false);
+    app.set_tool_hint(crate::tools::hint(LINE));
     true
 }
 

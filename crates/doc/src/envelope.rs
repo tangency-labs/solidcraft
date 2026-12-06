@@ -57,7 +57,7 @@ fn placed_bounds(body: &kernel::Body, m: &Mat) -> Result<Aabb3> {
     if b.is_empty() {
         return Ok(b);
     }
-    let t = solidcore_record::Vec3::new(m[3][0], m[3][1], m[3][2]);
+    let t = solidcraft_kernel::api::record::Vec3::new(m[3][0], m[3][1], m[3][2]);
     Ok(Aabb3 { min: b.min + t, max: b.max + t })
 }
 

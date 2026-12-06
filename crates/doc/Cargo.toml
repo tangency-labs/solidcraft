@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-doc"
 description = "SolidCraft document model: parameters and expressions, sketches and features on a parametric timeline, incremental evaluation"
 version.workspace = true
@@ -9,13 +11,21 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-feature-cam = { workspace = true }
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-fabrication = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-mesh-fit = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
+solidcraft-feature-plastic = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
-solidcore-tess = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
-solidcraft-develop = { workspace = true }
+solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }

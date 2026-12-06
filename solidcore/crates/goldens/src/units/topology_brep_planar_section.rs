@@ -26,6 +26,7 @@ use solidcore::topology::Brep;
 use solidcore::{Result as SolidResult, SolidError};
 
 use crate::{Case, CaseContext, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The runner of `CreatePlanarSectionCurves` and `SmApiIntersectBrepWithPlane`.
 pub struct Runner;
@@ -472,7 +473,7 @@ impl UnitDiff for Runner {
 
     fn run_rust(&self, case: &Case) -> Result<Output, HarnessError> {
         let i: Inputs = case.parse()?;
-        let mut k = Kernel::default();
+        let mut k = crate::runner_kernel();
         let mut b = match build(&mut k, &i)? {
             Ok(b) => b,
             Err(e) => {
@@ -567,7 +568,7 @@ impl UnitDiff for Runner {
 
     fn generate(&self, rng: &mut Rng) -> Option<Value> {
         let mut i = Inputs::default();
-        let scale = 10f64.powi(rng.range_i64(-2, 2) as i32);
+        let scale = det::powi(10f64, rng.range_i64(-2, 2) as i32);
         if rng.below(3) == 0 {
             let file = FILES.get(rng.below(FILES.len() as u64) as usize)?;
             i.body = Body::File {
@@ -623,7 +624,7 @@ impl UnitDiff for Runner {
             i.tol = Some(if rng.chance(0.1) {
                 0.0
             } else {
-                10f64.powi(rng.range_i64(-8, -3) as i32)
+                det::powi(10f64, rng.range_i64(-8, -3) as i32)
             });
         }
         if rng.chance(0.2) {
@@ -885,7 +886,7 @@ mod section_certificate {
         for (name, count) in MOVED {
             let case = cases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("case {name}"));
             let i: Inputs = case.parse().unwrap();
-            let mut k = Kernel::default();
+            let mut k = crate::runner_kernel();
             let mut b = build(&mut k, &i).unwrap().unwrap();
             assert!(i.translate.is_none() && i.plane_walk.is_none(), "{name}: not covered");
             println!(
