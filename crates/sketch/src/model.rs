@@ -591,6 +591,14 @@ pub enum ConstraintKind {
         #[serde(default)]
         reverse: bool,
     },
+    /// The spacing of rectangular pattern `pattern`'s first direction, or with `second` its
+    /// second. Driving, it sets the pattern's spacing; driven, the solve finds it.
+    PatternSpacing {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        second: bool,
+        value: f64,
+    },
 }
 
 impl ConstraintKind {
@@ -616,6 +624,7 @@ impl ConstraintKind {
             | ArcLength { value, .. }
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
+            | PatternSpacing { value, .. }
             | Angle { value, .. } => Some(value),
             _ => None,
         }
@@ -639,6 +648,7 @@ impl ConstraintKind {
             | ArcLength { value, .. }
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
+            | PatternSpacing { value, .. }
             | Angle { value, .. } => *value = v,
             _ => {}
         }
@@ -672,7 +682,8 @@ impl ConstraintKind {
             | LineCircleDistance { .. }
             | PointCircleDistance { .. }
             | CircleCircleDistance { .. }
-            | Length { .. } => "LinearDimension",
+            | Length { .. }
+            | PatternSpacing { .. } => "LinearDimension",
             Radius { .. } => "RadialDimension",
             Diameter { .. } => "DiameterDimension",
             Angle { .. } | LineAngle { .. } | ArcSweep { .. } => "AngularDimension",
@@ -716,7 +727,7 @@ impl ConstraintKind {
             Smooth { a, b } => (vec![], vec![a, b]),
             ArcLength { c, .. } => (vec![], vec![c]),
             LinearDiameter { p, l, .. } => (vec![p], vec![l]),
-            OffsetDistance { .. } => (vec![], vec![]),
+            OffsetDistance { .. } | PatternSpacing { .. } => (vec![], vec![]),
         }
     }
     /// Renumber the points and curves the constraint refers to; false when one has no new
@@ -809,7 +820,7 @@ impl ConstraintKind {
                 fp(p);
                 fc(l);
             }
-            OffsetDistance { .. } => {}
+            OffsetDistance { .. } | PatternSpacing { .. } => {}
         }
         ok && ok2
     }
@@ -1540,7 +1551,7 @@ impl Sketch {
             _ => {}
         }
         if let Some(v) = k.value()
-            && (!v.is_finite() || v.abs() > MAX_COORD || (v < 0.0 && !k.is_angle() && !matches!(k, OffsetDistance { .. })))
+            && (!v.is_finite() || v.abs() > MAX_COORD || (v < 0.0 && !k.is_angle() && !matches!(k, OffsetDistance { .. } | PatternSpacing { .. })))
         {
             return Err(SketchError::Invalid(format!("dimension value {v}")));
         }
@@ -1548,6 +1559,11 @@ impl Sketch {
             && (value.abs() <= 1e-9 || output.len() > 512 || self.offset_distance(output).is_none())
         {
             return Err(SketchError::Invalid("offset dimension needs a nonzero distance and an existing association".into()));
+        }
+        if let PatternSpacing { pattern, .. } = k
+            && !self.patterns.iter().any(|p| p.id == *pattern && matches!(p.kind, crate::SketchPatternKind::Rectangular { .. }))
+        {
+            return Err(SketchError::Invalid("a pattern spacing dimension needs its rectangular pattern".into()));
         }
         if let ArcSweep { value, .. } = *k
             && !(value.abs() > 1e-9 && value.abs() < std::f64::consts::TAU - 1e-9)
