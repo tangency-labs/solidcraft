@@ -404,6 +404,61 @@ fn a_weld_on_a_suppressed_or_rolled_back_part_is_suppressed_and_comes_back_with_
 }
 
 #[test]
+fn a_weld_lost_on_a_gone_part_before_its_suppressed_one_is_lost() {
+    let st = evaluated(tee(-4.0, 60.0)).state();
+    let (named, _) = built(&fillet(&st, -4.0), &st);
+    // the plate pick first, on a part no feature makes; the web's feature suppressed
+    let mut s = named;
+    if let Some(line) = s.picks.get_mut("line") {
+        line.swap(0, 1);
+        line[0].body = Some("Gone".into());
+    }
+    let s = saved(s);
+    let mut features = tee(-4.0, 60.0);
+    features[1]["suppressed"] = json!(true);
+    let (mut doc, st) = design(features, None, vec![s.clone()]);
+    let followed = follow_document(&mut doc, &st);
+    // the pick that failed is the gone part's: lost, not suppressed by the web's feature
+    assert!(matches!(&followed[0].status, WeldStatus::Lost(why) if why.contains("Gone")), "{:?}", followed[0].status);
+    assert!(followed[0].built.is_none() && !followed[0].saved);
+    assert_eq!(doc.welds[0].settings, s);
+}
+
+#[test]
+fn a_spot_on_a_curved_face_keeps_no_edges() {
+    // a quarter of a 20 mm cylinder: its side is curved, with two straight edges whose inward
+    // directions cross, at (20, 0) and (0, 20)
+    let cylinder = json!({"id": 1, "name": "Cylinder1", "type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": "20", "height": "10"});
+    let whole = evaluated(vec![cylinder.clone()]).state();
+    let name = part(&whole, 1).name.clone();
+    let mut features = vec![cylinder];
+    for (id, corner, size) in [(2, [-21.0, -21.0, -1.0], [21.0, 42.0, 12.0]), (3, [-1.0, -21.0, -1.0], [22.0, 21.0, 12.0])] {
+        let mut cut = boxed(id, corner, size);
+        cut["operation"] = json!("cut");
+        cut["participants"] = json!([name]);
+        features.push(cut);
+    }
+    let st = evaluated(features).state();
+    let quarter = part(&st, 1);
+    let r = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let p = [r, r, 5.0];
+    let side = (0..quarter.body.face_count())
+        .find(|&f| quarter.body.planar_face(f).is_none() && quarter.body.point_lies_on_face(f, p.into(), 1e-6).ok().flatten().is_some())
+        .unwrap();
+    let s = WeldSettings {
+        weld_type: "spot".into(),
+        size: [("d".to_owned(), 5.0)].into_iter().collect(),
+        picks: [("point".to_owned(), vec![face(quarter, side, p)])].into_iter().collect(),
+        ..WeldSettings::default()
+    };
+    // the spot is named and stays where it is, but is not kept by the side's straight edges
+    let followed = follow_picks(&s, &parts(&st)).unwrap();
+    let spot = &followed.picks["point"][0];
+    assert!(spot.name.is_some() && near(spot.face.unwrap(), p), "{spot:?}");
+    assert_eq!(spot.from_edges, None);
+}
+
+#[test]
 fn every_weld_of_a_design_is_followed_and_its_picks_saved_back() {
     // the tee and, 200 mm beside it, two sheets (features 3 and 4) with a 5 mm spot 5 mm in from
     // the upper sheet's end and 19 mm in from its front
