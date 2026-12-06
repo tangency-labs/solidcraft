@@ -959,4 +959,34 @@ mod tests {
         let mesh = crate::mesh_body(&positions, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
         assert_eq!(measure_inertia(&mesh).unwrap(), None);
     }
+
+    /// A map that is not a rigid move makes a body of its own record, with its own empty mass and
+    /// inertia, so the source's kept tensor never rides along. The cylinder of radius 2 and
+    /// height 10, measured first, then scaled by 2 about the origin: every moment grows by
+    /// 2⁵ = 32 (the volume by 2³, every squared distance by 2²). Mirrored in the plane x = z, its
+    /// axis lies along X: V r²/2 about X and V (3r² + h²)/12 about Y and Z, where the source kept
+    /// the axial moment about Z (#27197).
+    #[test]
+    fn a_scaled_or_mirrored_body_integrates_its_own_inertia() {
+        let (r, h) = (2.0f64, 10.0f64);
+        let v = std::f64::consts::PI * r * r * h;
+        let (side, axial) = (v * (3.0 * r * r + h * h) / 12.0, v * r * r / 2.0);
+        let near = |t: [[f64; 3]; 3], want: [f64; 3]| {
+            let scale = want.iter().fold(0.0f64, |a, b| a.max(*b));
+            for i in 0..3 {
+                for j in 0..3 {
+                    let w = if i == j { want[i] } else { 0.0 };
+                    assert!((t[i][j] - w).abs() <= 1e-7 * scale, "[{i}][{j}] {} vs {w} in {t:?}", t[i][j]);
+                }
+            }
+        };
+        let post = cylinder(Vec3::ZERO, Vec3::Z, r, h).unwrap();
+        near(measure_inertia(&post).unwrap().unwrap(), [side, side, axial]);
+        let scaled =
+            crate::transform_matrix(&post, [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        near(measure_inertia(&scaled).unwrap().unwrap(), [32.0 * side, 32.0 * side, 32.0 * axial]);
+        let mirrored =
+            crate::transform_matrix(&post, [[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        near(measure_inertia(&mirrored).unwrap().unwrap(), [axial, side, side]);
+    }
 }
