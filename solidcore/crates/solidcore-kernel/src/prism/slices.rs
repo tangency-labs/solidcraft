@@ -1209,7 +1209,9 @@ mod tests {
         let c = narrow_stretches(&comb, Side::Material, 0.8, 0.05, 1e-9).unwrap();
         let (left, right): (Vec<&Narrow>, Vec<&Narrow>) = c.iter().partition(|s| s.at.x < 1.0);
         assert!(!left.is_empty() && !right.is_empty(), "{c:?}");
-        assert!(left.iter().all(|a| right.iter().all(|b| !a.same_place(b, 0.4))));
+        assert!(left
+            .iter()
+            .all(|a| right.iter().all(|b| !a.same_place(b, 0.4))));
     }
 
     /// A triangle with a 10° tip has one sharp corner under 20°; a rectangle has none.
