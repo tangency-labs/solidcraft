@@ -250,6 +250,20 @@ pub fn revolve_whole_sides(
     revolved(plane, regions, axis_origin, axis_dir, angle, false, RevolveSides::JoinFreeForm(one_curve))
 }
 
+/// [`revolve_joining_arcs`] and [`revolve_whole_sides`] at once: contiguous pieces of one circle
+/// joined, and each run of free-form segments that `one_curve` says are pieces of one curve turned
+/// as that curve into one face ([`RevolveSides::JoinArcsAndFreeForm`]). For the Revolve feature.
+pub fn revolve_joining_arcs_and_curves(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Vec<Body>> {
+    revolved(plane, regions, axis_origin, axis_dir, angle, false, RevolveSides::JoinArcsAndFreeForm(one_curve))
+}
+
 fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: f64, whole: bool, sides: RevolveSides<'_>) -> Result<Vec<Body>> {
     if let Some(made) = held_make_each(OpKind::Revolve, |k| k.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides)) {
         return made;
@@ -261,7 +275,7 @@ fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: 
         |k| k.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides),
         |bodies| {
             let one_curve = match sides {
-                RevolveSides::JoinFreeForm(f) => Some(f),
+                RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => Some(f),
                 _ => None,
             };
             let plans = crate::build::revolution_plans_of(plane, regions, origin, dir, angle, one_curve)?;

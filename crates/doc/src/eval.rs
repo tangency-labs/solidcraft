@@ -18097,12 +18097,22 @@ fn feature_tools_with_constructor(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let (operation, _) = feature_op(f);
-            let revolve = if *join_profile_arcs {
-                kernel::revolve_joining_arcs
-            } else if operation == Operation::NewBody {
-                kernel::revolve_whole
-            } else {
-                kernel::revolve
+            // A side along one ellipse or spline is one face, whatever pieces the profile holds it
+            // in, as Extrude makes it one wall (#11687): a fit spline through 96 points turned into
+            // 95 faces, each ring between two of them an edge (#27291). A Revolve saved before
+            // `join_profile_arcs` keeps a face per piece, as it keeps its arcs' pieces.
+            let curves = crate::config::ExactSketchCurves::new(&ss);
+            let one_curve = |s: &solidcore_record::Seg2, t: &solidcore_record::Seg2| {
+                curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
+            };
+            let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
+                if *join_profile_arcs {
+                    kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
+                } else if operation == Operation::NewBody {
+                    kernel::revolve_whole(plane, regions, o, d, angle)
+                } else {
+                    kernel::revolve(plane, regions, o, d, angle)
+                }
             };
             let axis_w = ss.plane.dir_to_world(d);
             let origin_w = ss.plane.to_world(o);
