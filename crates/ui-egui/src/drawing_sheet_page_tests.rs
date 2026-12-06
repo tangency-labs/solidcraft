@@ -1609,6 +1609,42 @@ fn the_overall_size_option_makes_the_dimension_the_parts_width() {
     assert!((read["value"].as_f64().unwrap() - 100.0).abs() < 1e-6, "{read}");
 }
 
+/// On a view turned on its sheet, clicks dimension the part as they do on the unturned view (#27445):
+/// the plate's bottom and top edges read its 20 mm height, and its bottom edge with the overall size
+/// option its 100 mm width.
+#[test]
+fn dimension_tool_measures_a_view_turned_on_its_sheet() {
+    use crate::drawing_workspace::dimension::{picked_shapes, set_overall};
+    for turn in [30.0_f64, 90.0] {
+        let (mut h, front) = plate_sheet();
+        h.app.run("drawing.view.edit", json!({"view": front, "set": {"rotation": turn}})).unwrap();
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        // A click at paper millimetres (x, y) from the view's centre on its own axes: the plate is 50 × 10 there.
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let click = |h: &mut Harness, x: f64, y: f64| click_paper(h, (140.0 + cos * x - sin * y) as f32, (180.0 + sin * x + cos * y) as f32);
+        let known = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+
+        let before = known(&h);
+        click(&mut h, -15.0, -5.0);
+        click(&mut h, -15.0, 5.0);
+        assert_eq!(picked_shapes(&h.app).len(), 2, "turned {turn}: both edges are picked");
+        click(&mut h, -40.0, 0.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "turned {turn}: {read}");
+
+        settle(&mut h);
+        let before = known(&h);
+        click(&mut h, 5.0, -5.0);
+        assert_eq!(picked_shapes(&h.app).len(), 1, "turned {turn}: the bottom edge is picked");
+        assert!(set_overall(&mut h.app, true), "turned {turn}: the overall size is offered");
+        click_paper(&mut h, 300.0, 60.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 100.0).abs() < 1e-6, "turned {turn}: {read}");
+    }
+}
+
 /// The overall size is offered only for an edge that runs across or up the sheet (#20123): along it, as
 /// the view shows it, a slanted edge has no overall width or height, so the option isn't offered rather
 /// than placing the edge's own length with the option ticked.

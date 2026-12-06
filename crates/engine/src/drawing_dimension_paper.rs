@@ -610,8 +610,8 @@ fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
 
 /// A view's turn on paper about its centre, as its picture is turned
 /// ([`solidcraft_doc::drawing::view::turn_sin_cos`]).
-#[derive(Clone, Copy)]
-struct Turn {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
     sin: f64,
     cos: f64,
 }
@@ -624,7 +624,8 @@ impl Default for Turn {
 }
 
 impl Turn {
-    fn of(degrees: f64) -> Turn {
+    /// The turn of a view turned by `degrees` anticlockwise.
+    pub fn of(degrees: f64) -> Turn {
         let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(degrees);
         Turn { sin, cos }
     }
@@ -638,7 +639,7 @@ impl Turn {
     }
 
     /// A point on paper, on the view's own axes.
-    fn back(self, p: Vec2) -> Vec2 {
+    pub fn back(self, p: Vec2) -> Vec2 {
         Turn { sin: -self.sin, ..self }.on(p)
     }
 
