@@ -10543,6 +10543,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (canv_pressed, canv_down) =
         if app.viewport.primary_nav.is_none() && mode.is_none() { (primary_pressed, primary_down) } else { (false, false) };
     let canvas_dragging = crate::browser_canvas::drag(app, &proj, hover.filter(|_| inside), canv_pressed, canv_down);
+    if let Some(icon) = hover.filter(|_| inside && !navigating).and_then(|p| crate::browser_canvas::cursor(app, &proj, p)) {
+        ui.ctx().set_cursor_icon(icon);
+    }
     list_hover(app);
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.

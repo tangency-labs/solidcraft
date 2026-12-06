@@ -310,6 +310,10 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         ("", tr!("ui.close"))
     };
     let trace_height = crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())).height();
+    if app.esc_handled {
+        // This frame's Esc already cancelled a drag of the image (`cancel_drag`): the card stays.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_canvas_panel"), "canvas", &title)
         .placed(pivot, at)
         .fields()
@@ -514,10 +518,83 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, screen: Pos2) -> bool {
             .into_iter()
             .any(|point| proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))).is_some_and(|p| (p - screen).length_sq() <= 144.0))
     } else if !panel.trace {
-        edit_handles(c, &plane, proj).into_iter().any(|(_, p)| (p - screen).length_sq() <= 144.0)
+        grip_at(c, &plane, proj, screen).is_some()
     } else {
         false
     }
+}
+
+/// A ray this close to the canvas plane (|cos| of its angle to the normal, about 3°) meets it
+/// far from where the pointer seems to be, so a drag ignores that move rather than jump.
+const GRAZING: f64 = 0.05;
+
+/// Where the pointer's ray meets the canvas plane, in the plane's coordinates; none when the
+/// plane is seen (nearly) edge-on.
+fn plane_point(plane: &Plane, proj: &Proj, screen: Pos2) -> Option<Vec2> {
+    let (origin, direction) = proj.ray(screen);
+    let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let cosine = solidcraft_kernel::direction_cosine(arr(direction), arr(plane.normal()))?;
+    if cosine.abs() < GRAZING {
+        return None;
+    }
+    plane.intersect_ray(origin, direction).map(|world| plane.to_local(world))
+}
+
+/// The Edit Canvas grip under the pointer: the nearest grip within 12 px, else the move grip
+/// (0) anywhere on the image itself, so the image is grabbed where it is pressed.
+fn grip_at(c: &Canvas, plane: &Plane, proj: &Proj, screen: Pos2) -> Option<u8> {
+    edit_handles(c, plane, proj)
+        .into_iter()
+        .filter_map(|(kind, marker)| {
+            let d2 = (marker - screen).length_sq();
+            (d2 <= 144.0).then_some((d2, kind))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, kind)| kind)
+        .or_else(|| plane_point(plane, proj, screen).filter(|p| on_image(c.corners(), *p)).map(|_| 0))
+}
+
+/// A locked canvas, or one whose corners follow a sketch, refuses a new `center`.
+fn refuses_move(c: &Canvas) -> bool {
+    c.locked || c.anchor.is_some()
+}
+
+/// The cursor over the canvas while Edit Canvas is open: a move cursor over the image and its
+/// move grip, and not-allowed there when the canvas refuses to move.
+pub(crate) fn cursor(app: &SolveApp, proj: &Proj, screen: Pos2) -> Option<egui::CursorIcon> {
+    let panel = app.tree.canvas_panel.as_ref().filter(|p| app.tool.is_none() && !p.picks_points() && !p.trace)?;
+    if let Some(drag) = &panel.edit_drag {
+        return (drag.kind == 0).then_some(egui::CursorIcon::Move);
+    }
+    let doc = &app.session.doc;
+    let c = doc.canvases.iter().find(|c| c.id == panel.canvas)?;
+    let (vals, _) = doc.param_values();
+    let plane = doc.canvas_plane(&vals, c, &app.session.model.state()).ok()?;
+    match grip_at(c, &plane, proj, screen)? {
+        0 if refuses_move(c) => Some(egui::CursorIcon::NotAllowed),
+        0 => Some(egui::CursorIcon::Move),
+        _ => None,
+    }
+}
+
+/// Esc while an Edit Canvas grip is held puts the canvas back as it was before the press and
+/// leaves no undo or redo step behind. Returns whether a drag was cancelled.
+pub(crate) fn cancel_drag(app: &mut SolveApp) -> bool {
+    let Some(mut panel) = app.tree.canvas_panel.clone() else { return false };
+    let Some(drag) = panel.edit_drag.take() else { return false };
+    // The drag folds its edits into one step on top of `depth`: undoing it restores the
+    // design from before the press.
+    if app.session.undo.len() > drag.depth {
+        let redo = app.session.redo.len();
+        if app.run("edit.undo", json!({})).is_ok() && app.session.redo.len() > redo {
+            app.session.redo.pop();
+        }
+    }
+    panel.depth = app.session.undo.len();
+    app.tree.canvas_panel = Some(panel);
+    // This Esc has cancelled something: the Edit Canvas card stays open (`panel`).
+    app.esc_handled = true;
+    true
 }
 
 /// Start or continue dragging a calibration marker or direct-edit grip.
@@ -574,18 +651,17 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
         return true;
     }
 
-    let (origin, direction) = proj.ray(screen);
-    let Some(world) = plane.intersect_ray(origin, direction) else { return panel.edit_drag.is_some() };
-    let local = plane.to_local(world);
+    // A plane seen (nearly) edge-on ignores this move instead of jumping far away.
+    let Some(local) = plane_point(&plane, proj, screen) else { return panel.edit_drag.is_some() };
     if pressed && panel.edit_drag.is_none() {
-        let kind = edit_handles(&c, &plane, proj)
-            .into_iter()
-            .filter_map(|(kind, marker)| {
-                let d2 = (marker - screen).length_sq();
-                (d2 <= 144.0).then_some((d2, kind))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, kind)| kind);
+        let kind = grip_at(&c, &plane, proj, screen);
+        if kind == Some(0) && refuses_move(&c) {
+            // Say why, in the words a typed Center gets from `canvas.edit`.
+            if let Err(e) = app.run("canvas.edit", json!({"canvas": c.id, "center": [c.center.x, c.center.y]})) {
+                app.set_status(e, true);
+            }
+            return true;
+        }
         if let Some(kind) = kind {
             if kind == 4 || kind == 5 {
                 let mut params = json!({"canvas": c.id, "flip": !c.flip});
@@ -1649,5 +1725,157 @@ mod tests {
         assert!(super::owns_pointer(&h.app, &proj, flip_v_screen), "pointer owned while flip drag active");
         assert!(super::drag(&mut h.app, &proj, Some(flip_v_screen), false, false), "release must be owned");
         assert!(h.app.tree.canvas_panel.as_ref().unwrap().edit_drag.is_none(), "drag cleared on release");
+    }
+
+    fn button(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn escape() -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+            .to_vec()
+    }
+
+    /// A canvas on an angled face: a 45° chamfer across the top front edge of a block.
+    fn angled_canvas(h: &mut crate::scenario::Harness) -> u64 {
+        h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 40, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[50, 0, 40]], "distance": 30})).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(400u32.to_be_bytes());
+        png.extend(200u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let data = crate::scenario::image_file(&png);
+        h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [50, 15, 25]}, "width": 30})).unwrap()["canvas"].as_u64().unwrap()
+    }
+
+    /// Opens Edit Canvas on `id` and returns the view, the canvas plane and a press point on the
+    /// image away from every grip, with the point a drag from it ends at.
+    fn open_edit(h: &mut crate::scenario::Harness, id: u64) -> (crate::viewport::Proj, solidcraft_kernel::api::Plane, egui::Pos2, egui::Pos2) {
+        h.app.home.open = false;
+        // Look at the canvas from close by, so its image is large on screen.
+        let c = h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        h.app.cam.target = plane.to_world(c.center);
+        h.app.cam.distance = c.width * 1.5;
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(6);
+        let rect = h.app.viewport.rect.expect("viewport");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let c = h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        // The point of the image farthest from every grip.
+        let grips = super::edit_handles(&c, &plane, &proj);
+        let clear = |p: egui::Pos2| grips.iter().map(|(_, g)| (*g - p).length()).fold(f32::INFINITY, f32::min);
+        let a = (1..10)
+            .flat_map(|i| (1..10).map(move |j| (f64::from(i) / 10.0 - 0.5, f64::from(j) / 10.0 - 0.5)))
+            .filter_map(|(u, v)| proj.to_screen(plane.to_world(c.center + super::Vec2::new(c.width * u, c.height() * v))))
+            .max_by(|p, q| clear(*p).total_cmp(&clear(*q)))
+            .unwrap();
+        assert!(clear(a) > 20.0, "the image is big enough on screen to press away from its grips: {} px", clear(a));
+        assert_eq!(super::grip_at(&c, &plane, &proj, a), Some(0), "the press point is on the image, not on another grip");
+        (proj, plane, a, a + egui::vec2(40.0, -25.0))
+    }
+
+    fn center(h: &crate::scenario::Harness, id: u64) -> super::Vec2 {
+        h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().center
+    }
+
+    /// Press on the image (not the centre grip), move, release: the canvas moves by the
+    /// pointer's travel on its own plane, so the grabbed point stays under the pointer, and the
+    /// whole drag is one undo step. On the XY plane and on an angled face.
+    #[test]
+    fn dragging_the_image_moves_the_canvas_along_its_plane_in_one_undo_step() {
+        for angled in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let id = if angled { angled_canvas(&mut h) } else { canvas(&mut h) };
+            let (proj, plane, a, b) = open_edit(&mut h, id);
+            let before = center(&h, id);
+            let depth = h.app.session.undo.len();
+            assert!(super::owns_pointer(&h.app, &proj, a), "the image owns the press, not orbit or selection");
+            assert_eq!(super::cursor(&h.app, &proj, a), Some(egui::CursorIcon::Move));
+
+            h.frame_with(vec![egui::Event::PointerMoved(a)]);
+            h.frame_with(vec![button(a, true)]);
+            h.frame_with(vec![egui::Event::PointerMoved(a.lerp(b, 0.5))]);
+            h.frame_with(vec![egui::Event::PointerMoved(b)]);
+            h.frame_with(vec![button(b, false)]);
+            h.frames(2);
+
+            let travel = super::plane_point(&plane, &proj, b).unwrap() - super::plane_point(&plane, &proj, a).unwrap();
+            let after = center(&h, id);
+            assert!((after - (before + travel)).length() < 1e-6, "angled {angled}: {after:?} != {before:?} + {travel:?}");
+            assert!(travel.length() > 1.0, "the drag went somewhere");
+            assert_eq!(h.app.session.undo.len(), depth + 1, "angled {angled}: one undo step for the whole drag");
+            assert!(h.app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_none()), "released, card still open");
+
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!((center(&h, id) - before).length() < 1e-9, "angled {angled}: one undo restores the centre");
+        }
+    }
+
+    /// Esc while the image is held puts it back, leaves no undo or redo step, keeps the card open.
+    #[test]
+    fn escape_during_a_canvas_drag_puts_it_back() {
+        let mut h = crate::scenario::Harness::new();
+        let id = canvas(&mut h);
+        let (_, _, a, b) = open_edit(&mut h, id);
+        let before = center(&h, id);
+        let (undo, redo) = (h.app.session.undo.len(), h.app.session.redo.len());
+
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        assert!((center(&h, id) - before).length() > 1.0, "the canvas follows the pointer while held");
+        h.frame_with(escape());
+        assert!((center(&h, id) - before).length() < 1e-9, "Esc restores the centre");
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, false)]);
+        h.frames(2);
+
+        assert!((center(&h, id) - before).length() < 1e-9, "moving and releasing after Esc changes nothing");
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (undo, redo), "no undo or redo step left behind");
+        assert!(h.app.tree.canvas_panel.is_some(), "Esc cancels the drag, not the Edit Canvas card");
+    }
+
+    /// A locked canvas does not move: a not-allowed cursor, and a press says why.
+    #[test]
+    fn a_locked_canvas_refuses_the_drag() {
+        let mut h = crate::scenario::Harness::new();
+        let id = canvas(&mut h);
+        h.app.run("canvas.edit", json!({"canvas": id, "locked": true})).unwrap();
+        let (proj, _, a, b) = open_edit(&mut h, id);
+        let before = center(&h, id);
+        let depth = h.app.session.undo.len();
+        assert_eq!(super::cursor(&h.app, &proj, a), Some(egui::CursorIcon::NotAllowed));
+
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![button(a, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(b)]);
+        h.frame_with(vec![button(b, false)]);
+        h.frames(2);
+
+        assert!((center(&h, id) - before).length() < 1e-9, "a locked canvas stays put");
+        assert_eq!(h.app.session.undo.len(), depth);
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the press reports the refusal");
+    }
+
+    /// A plane seen edge-on gives no point under the pointer, so a drag ignores that move
+    /// instead of jumping; a plane a little off edge-on still does.
+    #[test]
+    fn an_edge_on_canvas_plane_ignores_the_pointer() {
+        use solidcraft_kernel::api::Plane;
+        let mut h = crate::scenario::Harness::new();
+        let id = canvas(&mut h);
+        let (proj, _, a, _) = open_edit(&mut h, id);
+        let (origin, direction) = proj.ray(a);
+        let side = direction.cross(solidcore_record::Vec3::Z);
+        let side = if side.length() > 1e-6 { side } else { direction.cross(solidcore_record::Vec3::X) };
+        let edge_on = Plane::from_normal(origin + direction * 100.0, side).unwrap();
+        assert!(super::plane_point(&edge_on, &proj, a).is_none());
+        let tilted = Plane::from_normal(origin + direction * 100.0, side.normalized().unwrap() + direction.normalized().unwrap() * 0.2).unwrap();
+        assert!(super::plane_point(&tilted, &proj, a).is_some());
     }
 }
