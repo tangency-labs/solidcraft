@@ -2515,11 +2515,14 @@ pub fn pair_angle(
 /// parts, curved or straight, found from the parts rather than passed in.)
 ///
 /// An edge of one face that overlaps an edge of the other only in part (an end of one on the other
-/// off its ends) is refused rather than welded twice over the shared stretch.
+/// off its ends) is refused rather than welded twice over the shared stretch. An edge that lies on
+/// the other face over part of its length only (the other part ends before it does) gives a joint
+/// over each stretch it lies on the face ([`joints_found_between`], which says which were cut
+/// short).
 ///
 /// # Errors
 ///
-/// Those of reading the faces' edges, their intervals and their points; any error trimming an
+/// Those of [`joints_found_between`]'s stretches; those of reading the faces' edges, their intervals and their points; any error trimming an
 /// edge's curve to the edge's interval (as the kernel's own trimmed edge curves take it: a curve
 /// that does not trim to its edge's interval is a fault of the part, not a missing joint); any
 /// error of [`FootBlend::of_faces`] but its native invalid input (the statement that the edge is
@@ -2528,11 +2531,72 @@ pub fn pair_angle(
 ///
 /// [`FootBlend::of_faces`]: crate::blend::foot_blend::FootBlend::of_faces
 pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> Result<Vec<Curve>> {
+    Ok(joints_found_between(k, a, f, b, g)?
+        .into_iter()
+        .map(|found| found.curve)
+        .collect())
+}
+
+/// A joint [`joints_found_between`] found: its curve, and where the other face's part ends
+/// before the edge it lies along does, how much shorter it is than that edge.
+#[derive(Clone, Debug)]
+pub struct FoundJoint {
+    /// The joint, over its own natural interval.
+    pub curve: Curve,
+    /// `None` for a joint along a whole edge; else the joint's length and its edge's.
+    pub cut_short: Option<CutShort>,
+}
+
+/// A joint cut short where a part ends ([`FoundJoint::cut_short`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CutShort {
+    /// The joint's length: the stretches of the edge on both faces.
+    pub length: f64,
+    /// The length of the whole edge the joint lies along.
+    pub edge_length: f64,
+    /// Whether the joint's start and its end are where the other face's part ends (an end that
+    /// is the edge's own end is not).
+    pub ends: [bool; 2],
+}
+
+/// [`joints_between`], each joint with whether it was cut short. An edge of one face that lies on
+/// the other face only over part of its length (a web longer than the plate it stands on: its
+/// foot runs past the plate's end) gives a joint over each stretch it lies on the other face
+/// (read at 65 stations, each stretch's ends placed between a station on the face and the next
+/// off it), each a joint only where [`FootBlend::of_faces`] takes it, and says so
+/// ([`FoundJoint::cut_short`]). Such stretches are sought only for an edge that is not a joint
+/// over its whole length, and not on a closed edge (a foot's circle partly off a plate is refused,
+/// as before). The joints along whole edges of both faces come first; a cut stretch that lies along
+/// one of them (to twice its margin, [`stretches_on`]) is that joint, found once: a web standing on
+/// a plate's whole edge and running past both its ends gives the plate's edge, not cut short.
+///
+/// # Errors
+///
+/// Those of [`joints_between`]; those of the stretches' points and classifications, of trimming
+/// an edge's curve to a stretch and of the lengths.
+///
+/// [`FootBlend::of_faces`]: crate::blend::foot_blend::FootBlend::of_faces
+pub fn joints_found_between(
+    k: &Kernel,
+    a: &Brep,
+    f: FaceId,
+    b: &Brep,
+    g: FaceId,
+) -> Result<Vec<FoundJoint>> {
     use crate::blend::foot_blend::FootBlend;
     use crate::nurbs::b_spline_curve_n_lib::TrimMode;
     let tol = a.tolerance().max(b.tolerance()).max(1e-9);
-    let mut found: Vec<(Curve, [Point3; 3])> = Vec::new();
-    for (on, face) in [(a, f), (b, g)] {
+    // whether `curve` is a joint: the blend's invalid input is its statement that it is not
+    let joint = |curve: &Curve| match FootBlend::of_faces(k, a, f, b, g, curve) {
+        Ok(_) => Ok(true),
+        Err(SolidError::InvalidInput { .. }) => Ok(false),
+        Err(err) => Err(err),
+    };
+    // the joints along whole edges of both faces first, then the stretches cut short: a cut
+    // stretch along a joint found whole (a web past both ends of a plate's edge) is that joint
+    let mut wholes = Vec::new();
+    let mut cuts = Vec::new();
+    for (on, face, (other, other_face)) in [(a, f, (b, g)), (b, g, (a, f))] {
         for e in crate::topology::face::p4::edges(on, face, None, false, None)? {
             k.check_cancelled(OP)?;
             let Some(mut curve) = on.edge(e)?.curve.clone() else {
@@ -2542,38 +2606,207 @@ pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> R
             if curve.natural_interval() != interval {
                 curve.trim(k, &mut interval, TrimMode::Silent)?;
             }
-            match FootBlend::of_faces(k, a, f, b, g, &curve) {
-                Ok(_) => {}
-                // the blend's statement that the edge is not a joint of the two faces
-                Err(SolidError::InvalidInput { .. }) => continue,
-                Err(err) => return Err(err),
-            }
-            let ends = [
-                curve.evaluate_point(k, interval.min())?,
-                curve.evaluate_point(k, interval.evaluate(0.5))?,
-                curve.evaluate_point(k, interval.max())?,
-            ];
-            let [p, m, q] = ends;
-            let again = found.iter().any(|(_, [p2, m2, q2])| {
-                m.distance(*m2) <= tol
-                    && ((p.distance(*p2) <= tol && q.distance(*q2) <= tol)
-                        || (p.distance(*q2) <= tol && q.distance(*p2) <= tol))
-            });
-            if again {
+            if joint(&curve)? {
+                wholes.push((curve, interval, None, 0.0));
                 continue;
             }
-            for (other, at) in &found {
-                if overlap_in_part(k, (&curve, ends), (other, *at), tol)? {
-                    return Err(SolidError::invalid_input(
-                        OP,
-                        "joints of the two faces that overlap only in part",
-                    ));
+            let start = curve.evaluate_point(k, interval.min())?;
+            let end = curve.evaluate_point(k, interval.max())?;
+            if start.distance(end) <= tol {
+                continue;
+            }
+            let (stretches, margin) = stretches_on(k, other, other_face, &curve, interval)?;
+            // a stretch's end may lie up to a margin inside the joint it repeats, and that
+            // joint's own end up to a margin inside its edge
+            let slack = tol + 2.0 * margin;
+            let whole = || curve.length(k, &interval, LENGTH_ACCURACY);
+            for (mut stretch, ends) in stretches {
+                if stretch == interval {
+                    continue;
+                }
+                let mut piece = curve.clone();
+                piece.trim(k, &mut stretch, TrimMode::Silent)?;
+                if joint(&piece)? {
+                    let cut = CutShort {
+                        length: piece.length(k, &stretch, LENGTH_ACCURACY)?,
+                        edge_length: whole()?,
+                        ends,
+                    };
+                    cuts.push((piece, stretch, Some(cut), slack));
                 }
             }
-            found.push((curve, ends));
         }
     }
-    Ok(found.into_iter().map(|(curve, _)| curve).collect())
+    let mut found: Vec<(FoundJoint, [Point3; 3])> = Vec::new();
+    for (curve, interval, cut_short, slack) in wholes.into_iter().chain(cuts) {
+        let ends = [
+            curve.evaluate_point(k, interval.min())?,
+            curve.evaluate_point(k, interval.evaluate(0.5))?,
+            curve.evaluate_point(k, interval.max())?,
+        ];
+        let [p, m, q] = ends;
+        let again = found.iter().any(|(_, [p2, m2, q2])| {
+            m.distance(*m2) <= tol
+                && ((p.distance(*p2) <= tol && q.distance(*q2) <= tol)
+                    || (p.distance(*q2) <= tol && q.distance(*p2) <= tol))
+        });
+        if again {
+            continue;
+        }
+        if cut_short.is_some() {
+            let mut along = false;
+            for (seen, _) in &found {
+                let mut on_seen = true;
+                for point in ends {
+                    let off =
+                        crate::query::api_queries::curve_closest_point(k, &seen.curve, point)?
+                            .closest
+                            .distance;
+                    on_seen &= off <= slack;
+                }
+                along |= on_seen;
+            }
+            if along {
+                continue;
+            }
+        }
+        for (seen, at) in &found {
+            if overlap_in_part(k, (&curve, ends), (&seen.curve, *at), tol)? {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "joints of the two faces that overlap only in part",
+                ));
+            }
+        }
+        found.push((FoundJoint { curve, cut_short }, ends));
+    }
+    Ok(found.into_iter().map(|(joint, _)| joint).collect())
+}
+
+/// Stations an edge is read at for the stretches where it lies on another face
+/// ([`stretches_on`]).
+const STRETCH_STATIONS: u32 = 64;
+
+/// Halvings that place a stretch's end between a station on the face and one off it
+/// ([`stretches_on`]): the end to `2^-48` of a station's step.
+const STRETCH_HALVINGS: u32 = 48;
+
+/// A stretch of an edge on another face ([`stretches_on`]): its parameter interval, and whether
+/// its start and its end are where that face ends.
+type Stretch = (Extent1d, [bool; 2]);
+
+/// The stretches of `curve` over `interval` (an edge's) that lie on face `face` of `body`, in
+/// order, as parameter intervals of the curve, each with whether its start and its end are where
+/// the face ends (not the interval's): the runs of [`STRETCH_STATIONS`]` + 1` evenly spaced
+/// stations whose points lie on the face's surface (to the face's tolerance) and on the face
+/// ([`face_holds`], its boundary included), a run of one station among them (a part that ends
+/// within a station's step of the edge's end), each end placed between its run's last station and
+/// the next one off the face by [`STRETCH_HALVINGS`] halvings, then pulled back towards the run by
+/// the margin (twice the face's tolerance, the zone tolerance where that is larger), so it lies on
+/// the face's surface and not on its boundary's tolerance past a surface that ends there (at the
+/// interval's end where the run reaches it). A stretch no longer than four margins (an edge that
+/// only touches the face, or crosses it) is none. Also gives the margin. A gap between two
+/// stations is not seen here: [`crate::blend::foot_blend::FootBlend::of_faces`] and the strip's
+/// proof read the joint after. `body` is only read (classified on a standing copy).
+///
+/// # Errors
+///
+/// Native invalid input for a face with no surface; those of the copy, the points, their drops
+/// and their classifications.
+fn stretches_on(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+    curve: &Curve,
+    interval: Extent1d,
+) -> Result<(Vec<Stretch>, f64)> {
+    let mut copy = body.clone_standing_for_self()?;
+    let surface = copy
+        .face(face)?
+        .surface
+        .clone()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let tol = copy.face(face)?.tolerance.max(copy.tolerance());
+    let mut on = |t: f64| -> Result<bool> {
+        let p = curve.evaluate_point(k, t)?;
+        let Some(uv) = dropped(k, &surface, &domain, p, None)? else {
+            return Ok(false);
+        };
+        if surface.evaluate_point(k, uv)?.distance(p) > tol {
+            return Ok(false);
+        }
+        face_holds(k, &mut copy, face, uv)
+    };
+    // each station's parameter, and whether its point lies on the face
+    let mut stations = Vec::new();
+    for i in 0..=STRETCH_STATIONS {
+        k.check_cancelled(OP)?;
+        let t = interval.evaluate(f64::from(i) / f64::from(STRETCH_STATIONS));
+        stations.push((t, on(t)?));
+    }
+    // the end between `off` (a parameter off the face) and `inside` (one on it), on the face
+    let mut end = |mut off: f64, mut inside: f64| -> Result<f64> {
+        for _ in 0..STRETCH_HALVINGS {
+            let mid = 0.5 * (off + inside);
+            if on(mid)? {
+                inside = mid;
+            } else {
+                off = mid;
+            }
+        }
+        Ok(inside)
+    };
+    // a point within the face's tolerance past its boundary counts as on it, and a face's surface
+    // may end at the face (a plane's domain): an end found by the halvings is pulled back by twice
+    // that tolerance towards its run, so the joint's end and its feet lie on the face's surface
+    let margin = 2.0
+        * tol.max(crate::geom::tol::zone_tol3d(
+            k,
+            crate::geom::tol::USE_DEFAULT,
+        ));
+    let inward = |at: f64, toward: f64| -> Result<f64> {
+        let gap = curve
+            .evaluate_point(k, at)?
+            .distance(curve.evaluate_point(k, toward)?);
+        Ok(if gap > 2.0 * margin {
+            at + (toward - at) * (margin / gap)
+        } else {
+            at
+        })
+    };
+    let mut stretches = Vec::new();
+    // the runs of stations on the face: (the station before, the first, the last)
+    let mut run: Option<(Option<f64>, f64, f64)> = None;
+    let mut before = None;
+    for &(t, inside) in stations.iter().chain([&(f64::NAN, false)]) {
+        match (inside, run) {
+            (true, None) => run = Some((before, t, t)),
+            (true, Some((b, first, _))) => run = Some((b, first, t)),
+            (false, Some((b, first, last))) => {
+                run = None;
+                let lo = match b {
+                    Some(off) => inward(end(off, first)?, last)?,
+                    None => interval.min(),
+                };
+                let hi = if t.is_nan() {
+                    interval.max()
+                } else {
+                    inward(end(t, last)?, first)?
+                };
+                let long = curve
+                    .evaluate_point(k, lo)?
+                    .distance(curve.evaluate_point(k, hi)?)
+                    > 4.0 * margin;
+                if hi > lo && long {
+                    stretches.push((Extent1d::from_min_max(lo, hi), [b.is_some(), !t.is_nan()]));
+                }
+            }
+            (false, None) => {}
+        }
+        before = Some(t);
+    }
+    Ok((stretches, margin))
 }
 
 /// Whether two joints, each its curve over its natural interval with its start, middle and end,
