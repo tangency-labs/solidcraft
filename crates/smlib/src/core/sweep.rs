@@ -38,8 +38,7 @@ use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, Canonical
 use solidcore::sweep::api_brep::{
     CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_with_corner,
 };
-use solidcore::sweep::api_surfaces::{SkinSources, create_skin_primitive, create_skin_primitive_with_sources};
-use solidcore::sweep::skin_round_walls::{RoundWall, walls_as_cylinders};
+use solidcore::sweep::api_surfaces::create_skin_primitive;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
 use solidcore::topology::brep::p3::new_brep;
@@ -49,6 +48,7 @@ use solidcore::topology::brep::p8::{FaceBuildEnv, create_planar_face_with_3d_cur
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{Brep, FaceId};
 use solidcore::{EntityRef, SolidError};
+use solidcore_ops::sweep::{RoundWall, skin_with_round_walls};
 
 use super::blend::status;
 use super::{Body, run};
@@ -973,23 +973,6 @@ fn round_arcs(profile: &[Profile], stations: &[Affine]) -> Vec<Option<RoundWall>
         .collect()
 }
 
-/// The side faces of a traced skin swept from curves of one cylinder only (`round`, per profile
-/// curve; a face's curves are indices into every section's curves, `round.len()` a section), each
-/// with that cylinder.
-fn round_walls(faces: &[(FaceId, Vec<usize>)], round: &[Option<RoundWall>]) -> Vec<(FaceId, RoundWall)> {
-    let n = round.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    faces
-        .iter()
-        .filter_map(|(f, curves)| {
-            let wall = (*round.get(curves.first()? % n)?)?;
-            curves.iter().all(|&i| round.get(i % n).copied().flatten() == Some(wall)).then_some((*f, wall))
-        })
-        .collect()
-}
-
 /// `smlib_sweep_stations`: the profile placed by each station, its sections skinned through
 /// (`SmApiCreateSkinPrimitive`, cubic across them or as high as their number allows), the ends
 /// capped, or joined by `SmApiStitchIntoSolid`.
@@ -1025,27 +1008,12 @@ pub(crate) fn sweep_stations(profile: &[Profile], stations: &[Affine], end: Ends
         let degree = (stations.len() - 1).min(3);
         let refs: Vec<Option<&Curve>> = sections.iter().map(Some).collect();
         // A profile arc every station carries onto one cylinder (a twisted straight sweep's rim):
-        // its wall is made that exact cylinder, once the skin is built.
+        // its wall is made that exact cylinder, once the skin is built
+        // ([`solidcore_ops::sweep::skin_with_round_walls`]).
         let round = round_arcs(profile, stations);
-        let mut r = if round.iter().any(Option::is_some) {
-            match create_skin_primitive_with_sources(k, &counts, &refs, degree, end == Ends::Capped) {
-                Ok((skin, sources)) => {
-                    let mut brep = skin.brep;
-                    if let SkinSources::Traced(faces) = sources {
-                        let walls = round_walls(&faces, &round);
-                        if !walls.is_empty() {
-                            walls_as_cylinders(k, &mut brep, &walls)?;
-                        }
-                    }
-                    brep
-                }
-                Err(e) => return Ok(Err(status(e))),
-            }
-        } else {
-            match create_skin_primitive(k, &counts, &refs, degree, end == Ends::Capped) {
-                Ok(r) => r.brep,
-                Err(e) => return Ok(Err(status(e))),
-            }
+        let mut r = match skin_with_round_walls(k, &counts, &refs, degree, end == Ends::Capped, &round) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(status(e))),
         };
         if end == Ends::Joined {
             // The last section lies on the first: the walls' ends are glued to their starts.
