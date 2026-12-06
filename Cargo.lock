@@ -9239,8 +9239,10 @@ version = "0.56.0"
 dependencies = [
  "flate2",
  "object 0.40.0",
+ "png",
  "proc-macro2",
  "quick-xml",
+ "resvg",
  "serde",
  "serde_json",
  "sha2 0.10.9",

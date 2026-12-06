@@ -26,6 +26,10 @@ macro_rules! layout_preferences {
             /// The Browser draws no Construction folder (except while searching): the History lists the
             /// construction planes, axes and points, so they are not shown twice. Off by default.
             browser_hide_construction_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser draws no Features folder (except while searching): the History panel lists the
+            /// features, so they are not shown twice. No effect with the History in the Browser, which
+            /// has no Features folder. Off by default.
+            browser_hide_features_folder: bool = false, PAGE_LAYOUT;
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
@@ -35,10 +39,9 @@ macro_rules! layout_preferences {
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find
-            /// opened. A body picked in the 3D view leaves the Browser as it is, and only the body Find in
-            /// Browser found has the rows above it marked, so a large assembly's placements are not named
-            /// again after each edit. Off by default: folders start open, placements as "Components start
-            /// open" says, and a pick in the 3D view opens the Browser down to its body (#3005), as before.
+            /// opened. A pick in the 3D view still opens the Browser down to what it picked (#3005, #25420):
+            /// this only decides how rows are first drawn. Off by default: folders start open and
+            /// placements as "Components start open" says.
             browser_rows_start_closed: bool = false, PAGE_LAYOUT;
             /// Use distinct tab treatments for the focused view, cards, hidden views, and pop-outs.
             clear_view_tabs: bool = true, PAGE_LAYOUT;

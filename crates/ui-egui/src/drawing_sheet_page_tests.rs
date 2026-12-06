@@ -1141,9 +1141,9 @@ fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
 }
 
 /// #22308's edge, picked with the tool: where a countersink meets its bore, the kernel holds the
-/// edge as a spline too, in two halves, drawn from above as short lines on the bore's circle. The
-/// tool picks the half under the click as round, about the hole's centre, and places the radius
-/// the engine measures for that arc. The edge is a circle in the model too, so its centre also
+/// edge as a spline too, one closed edge (#14424), drawn from above as short lines on the bore's
+/// circle. The tool picks it as round, about the hole's centre, and places the diameter the engine
+/// measures for a whole circle. The edge is a circle in the model too, so its centre also
 /// measures to another edge: 15 to the box's left edge. A 60×40×10 box with a Ø4.5 hole
 /// countersunk Ø9 at (15, 20), in a 1:1 top view centred at (140, 180): the hole's centre is on
 /// paper at (125, 180), the points 45° and 225° round its Ø4.5 circle at (126.591, 181.591) and
@@ -1170,7 +1170,7 @@ fn dimension_tool_dimensions_where_a_countersink_meets_its_bore() {
     click_paper(&mut h, 135.0, 190.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
-    assert_eq!(read["text"], "R2.25", "{read}");
+    assert_eq!(read["text"], "Ø4.50", "{read}");
 
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 123.409, 178.409);
@@ -1900,6 +1900,21 @@ fn a_note_previews_exactly_as_it_is_placed() {
     let params = json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR ALL EDGES"});
     let preview = solidcraft_engine::drawing_scene::note_preview_scene(&h.app.session, &params).unwrap();
     let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
+    let added = h.app.run("drawing.note.add", params).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
+    assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
+}
+
+/// A note on an edge of a view previews as it will be placed (#4896): its leader, its arrowhead on the
+/// plate's bottom front edge's middle and its text, item for item the group the window's sheet draws
+/// once it is, its place from the view's centre.
+#[test]
+fn an_edge_note_previews_exactly_as_it_is_placed() {
+    let (mut h, front) = plate_sheet();
+    let params = json!({"anchor": {"edge": {"view": front, "edge": [50, 0, 0]}}, "at": [40, 30], "content": "DEBURR", "align": "centre"});
+    let preview = solidcraft_engine::drawing_scene::note_preview_scene(&h.app.session, &params).unwrap();
+    let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
+    assert!(shown.items.iter().any(|item| matches!(item, Item::Fill { .. })), "it has its arrowhead: {}", drawn_items(shown));
     let added = h.app.run("drawing.note.add", params).unwrap();
     let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
     assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
