@@ -276,6 +276,7 @@ const RECORD_FIELDS: &[&str] = &[
     "sources",
     "properties",
     "units",
+    "drafting_profile",
     "length_format",
     "projection",
     "updates",
@@ -1439,3 +1440,21 @@ impl crate::Document {
 #[cfg(test)]
 #[path = "drawing_tests.rs"]
 mod tests;
+
+#[test]
+fn a_drawing_keeps_its_saved_drafting_profile() {
+    let mut drawing = tests::plate();
+    let saved = drawing.to_json().unwrap();
+    let value: Value = serde_json::from_str(&saved).unwrap();
+    assert!(value.get("drafting_profile").is_none());
+    assert_eq!(Drawing::from_json(&saved).unwrap().drafting_profile().id, "iso_decimal_point");
+
+    let profile = DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    drawing.drafting_profile = Some(profile.clone());
+    let saved = drawing.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap().drafting_profile(), &profile);
+    let mut value: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(Drawing::from_value(value.clone()).unwrap().drafting_profile(), &profile);
+    value["drafting_profile"]["version"] = serde_json::json!(0);
+    assert!(Drawing::from_json(&value.to_string()).unwrap_err().to_string().contains("version starts at 1"));
+}
