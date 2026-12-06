@@ -7610,19 +7610,24 @@ fn now() -> web_time::Instant {
 ///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
-///   the fast run's cause, the corner, is the more useful refusal.
+///   the fast run's cause, the corner, is the more useful refusal;
+/// - an external geometry import ([`FeatureKind::Import`]): STEP and native-record imports decode
+///   stored geometry without kernel proof rigor, so retrying a failed import under
+///   [`kernel::rigor::Rigor::Certified`] repeats the whole parse and conversion for the exact
+///   same failure.
 ///
 /// Every other failure keeps its certified run: a step that failed (a check of the result, a
 /// blend whose session failed, a trim that leaked) may be one the proofs refine away. The kinds
 /// that skip it gave the same failure every time, run fast and then certified, across the kernel
 /// rig's recipes, the designs from reports and the fillet audit's ticket designs, where a shell
 /// refused by the check of its result came back with other numbers.
-fn proofs_cannot_change(error: &DocError) -> bool {
+fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     use kernel::KernelError as K;
-    matches!(
-        error,
-        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
-    )
+    matches!(kind, FeatureKind::Import { .. })
+        || matches!(
+            error,
+            DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
+        )
 }
 
 /// A feature may recover from a kernel call before failing for a different reason. Only
@@ -9212,7 +9217,7 @@ impl Model {
                                         crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                                         e => {
                                             kernel_error_code = feature_failure_code(&e);
-                                            settled = proofs_cannot_change(&e)
+                                            settled = proofs_cannot_change(&f.kind, &e)
                                                 || kernel_error_code.as_ref().is_some_and(kernel::ErrorCode::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
