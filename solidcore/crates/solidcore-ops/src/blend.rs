@@ -37,8 +37,8 @@
 //! under either contract, once its passes have built: there the proof chooses between two
 //! constructions. Proved, a blend also refuses rounds that leave a face whose boundary crosses
 //! itself ([`Error::RoundsCross`]); closed, it tests the result as topology only. Under either,
-//! a result must pass the validity check at level 2 where the body it was given does
-//! (`Expect::with_valid`).
+//! a result must pass the validity check at level 2 where the body it was given is a solid that
+//! does (`Expect::with_valid`); a corner opened into holes is a sheet and is not held to it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -4781,7 +4781,8 @@ fn done(
 
 /// What a Roll-over's result must be to be taken: proved a solid as the untouched `input` is,
 /// under either contract. `expect` is that already where the call runs proved; else the input
-/// is proved now, on a copy.
+/// is proved now, on a copy, and the result is held to the input's validity as `expect` holds
+/// it ([`Expect::valid_as`]).
 fn proved_as_given(
     k: &mut Kernel,
     input: &Brep,
@@ -4792,7 +4793,7 @@ fn proved_as_given(
         return Ok(expect);
     }
     let mut as_given = brep_copy(k, input)?;
-    Expect::of(k, &mut as_given)
+    Ok(Expect::of(k, &mut as_given)?.valid_as(expect))
 }
 
 /// One edge round an opened corner's hole, by the kernel's ids.
