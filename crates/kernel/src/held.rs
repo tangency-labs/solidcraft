@@ -79,8 +79,13 @@ impl HeldCell {
                 let backend = self.body.backend();
                 log::trace!("the record of a body {backend} holds is made, read at {}:{}", at.file(), at.line());
                 let made = crate::guard("held body export", || {
-                    let out = self.body.export().map_err(crate::KernelError::from)?;
-                    crate::body::solid_record(out.record)
+                    let record = match self.body.export_exact() {
+                        // A kernel that gives an exact body has it assembled here, as solidcore
+                        // assembles every body read from a file (`crate::exact::assemble`).
+                        Some(exact) => crate::exact::assemble(&exact.map_err(crate::KernelError::from)?.body)?.0,
+                        None => self.body.export().map_err(crate::KernelError::from)?.record,
+                    };
+                    crate::body::solid_record(record)
                 });
                 match made {
                     Ok(record) => (Arc::new(record), None),
@@ -485,6 +490,35 @@ mod tests {
         assert!(crate::measure_mass(&held).is_err());
         let refused = crate::boolean(&held, &held_box().0, crate::BoolOp::Union);
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
+    }
+
+    /// A kernel that cannot write the record's order gives its body as an exact body, and the
+    /// router assembles the record from it: the body measures as the solid it was taken from, and
+    /// `export` is never asked.
+    #[test]
+    fn a_held_body_given_as_an_exact_body_is_assembled_into_its_record() {
+        #[derive(Debug)]
+        struct Exact(solidcraft_kernel_api::ExactBody);
+        impl HeldBody for Exact {
+            fn backend(&self) -> BackendId {
+                BackendId("exact")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Exchange("asked for a record: the exact body should have been read".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn export_exact(&self) -> Option<Result<solidcraft_kernel_api::ExactExported, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::ExactExported { body: self.0.clone(), history: None }))
+            }
+        }
+        let (solid, _) = held_box();
+        let held = Body::held(Arc::new(Exact(crate::exact::exact_body(&solid).unwrap())));
+        assert_eq!(held.record().faces.len(), 6);
+        let (a, b) = (crate::measure_mass(&solid).unwrap(), crate::measure_mass(&held).unwrap());
+        assert!((a.volume - b.volume).abs() <= 1e-9 * a.volume, "{} vs {}", a.volume, b.volume);
+        assert!(held.held_record_reads().is_some_and(|(made, _)| made));
     }
 
     /// A body another kernel holds is shown and picked from that kernel's own answers: its

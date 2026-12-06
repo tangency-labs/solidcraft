@@ -1,0 +1,6 @@
+# scx's own toolchain at the pinned commit (its rust-version is 1.100); the main workspace stays
+# on its own (the root rust-toolchain.toml).
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
