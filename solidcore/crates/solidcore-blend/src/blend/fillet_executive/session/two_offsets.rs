@@ -3728,6 +3728,61 @@ mod tests {
             );
         }
 
+        /// A chain whose exact section's offsets (#25592) take it is not routed (#13710): a ball of
+        /// radius 10 cut at z = 5, the part below kept, its rim (a plane and a sphere, one turn
+        /// about the axis) chamfered by distances 1 and 1. The exact section's offsets put the
+        /// feet a chord 1 from the rim on both faces, as the chamfer of setbacks would, so the
+        /// chain is routed nowhere and makes no chamfer of setbacks, and the body is the whole
+        /// turn's Pappus volume, 3510.1200237, as `ball_rim_chamfered_by_setbacks_1_and_1`
+        /// derives it.
+        #[test]
+        fn a_rim_the_exact_section_takes_is_not_routed() {
+            let mut k = fixed_kernel();
+            let ball = crate::primitive::api_primitives::create_partial_sphere(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                0.0,
+                360.0,
+            )
+            .unwrap();
+            let below = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(-20.0, -20.0, -20.0),
+                40.0,
+                40.0,
+                25.0,
+            )
+            .unwrap();
+            let mut b =
+                crate::boolean::api_brep::boolean_intersection(&mut k, ball, below).unwrap();
+            let rim: Vec<EdgeId> = crate::topology::brep::p1::edges(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&e| {
+                    along_edge(&k, &b, e)
+                        .iter()
+                        .all(|q| (q.z - 5.0).abs() < 1e-9)
+                })
+                .collect();
+            assert_eq!(rim.len(), 1);
+            let top = face_holding(&k, &b, |x| {
+                (x.min().z - 5.0).abs() < 1e-9 && (x.max().z - 5.0).abs() < 1e-9
+            });
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            s.prepare_chamfers_along(&k, &rim, &[ChamferSize::Distances([1.0, 1.0])], &[top[0]])
+                .unwrap();
+            assert!(s.setbacks_routed().is_empty());
+            assert!(s.setbacks_kept().is_empty());
+            s.create_corners(&k, None).unwrap();
+            s.do_filleting(&mut k, None).unwrap();
+            drop(s);
+            assert!(closed(&b));
+            assert!(setback_faces(&k, &b).is_empty());
+            let v = volume(&k, &mut b);
+            assert!((v - 3_510.120_023_7).abs() < 1e-6, "{v}");
+        }
+
         /// A chain all in setbacks' exact class stays today's offsets, which are its setbacks
         /// exactly (#13710): the plate's two top edges, each between two planes at 90 degrees,
         /// chamfered by distances 0.45 and 0.3 are routed nowhere, make no chamfer of setbacks,
