@@ -585,7 +585,11 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+    // Following the pointer, a view out of date has no lines until it is drawn beside the window.
+    // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
+    // picked are those the view shows, of the model as it was.
+    let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
+    if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
