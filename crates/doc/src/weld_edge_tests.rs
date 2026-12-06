@@ -368,7 +368,7 @@ fn a_concave_cap_dips_its_depth_in_the_middle() {
 fn tapered_and_rounded_ends_shape_the_cap_within_its_path() {
     let shaped = |face: EdgeFace, ends: [EdgeEnd; 2]| {
         let weld = straight([-3.0, 3.0], face);
-        let e = shaped_ends(&weld, edge_weld(&weld).unwrap(), ends).unwrap();
+        let e = edge_weld_shaped(&weld, ends).unwrap();
         check(&e.body, "shaped");
         let bb = e.body.exact_bounds().unwrap();
         assert!(bb.min.y > -1e-9 && bb.max.y < 30.0 + 1e-9, "within the path: {bb:?}");
@@ -388,8 +388,7 @@ fn tapered_and_rounded_ends_shape_the_cap_within_its_path() {
     close(shaped(EdgeFace::Convex { height: h }, [EdgeEnd::Round; 2]), segment(6.0, h) * 24.0 + dome, 1e-9, "two rounded convex ends");
 
     let short = EdgeWeld { path: vec![SeamPiece::Line { to: [3.0, 5.0, 0.0] }], ..straight([-3.0, 3.0], EdgeFace::Flush) };
-    let e = edge_weld(&short).unwrap();
-    assert!(matches!(shaped_ends(&short, e, [EdgeEnd::Round; 2]), Err(EdgeRefusal::EndTooShort { .. })));
+    assert!(matches!(edge_weld_shaped(&short, [EdgeEnd::Round; 2]), Err(EdgeRefusal::EndTooShort { .. })));
     let arc = EdgeWeld {
         start: [0.0; 3],
         path: vec![SeamPiece::Arc { center: [-10.0, 0.0, 0.0], to: [-10.0, 10.0, 0.0], turn: Turn::Left }],
@@ -397,8 +396,44 @@ fn tapered_and_rounded_ends_shape_the_cap_within_its_path() {
         across: vec![[-3.0, 3.0]],
         face: EdgeFace::Flush,
     };
-    let e = edge_weld(&arc).unwrap();
-    assert!(matches!(shaped_ends(&arc, e, [EdgeEnd::Taper, EdgeEnd::Square]), Err(EdgeRefusal::Invalid(_))));
+    assert!(matches!(edge_weld_shaped(&arc, [EdgeEnd::Taper, EdgeEnd::Square]), Err(EdgeRefusal::Invalid(_))));
+
+    // a rounded end with no straight rest (a 6 wide cap on a line 3 long): the half round alone,
+    // half the segment's solid of revolution
+    let stub = EdgeWeld { path: vec![SeamPiece::Line { to: [3.0, 3.0, 0.0] }], ..straight([-3.0, 3.0], EdgeFace::Convex { height: h }) };
+    let e = edge_weld_shaped(&stub, [EdgeEnd::Round, EdgeEnd::Square]).unwrap();
+    check(&e.body, "half round alone");
+    close(volume(&e.body), dome / 2.0, 1e-9, "half round alone");
+}
+
+/// #27530 review: a shaped end is cut from the piece at its end only. Along (0, 0) → (0, 30) →
+/// (1, 30) → (1, 0), a flush mark 0.4 wide, the rounded start's cutter reaches the return leg's
+/// end; that leg keeps its whole length: the weld loses the start's last 0.2 and gains a half disc.
+#[test]
+fn a_shaped_end_never_cuts_another_piece_of_the_path() {
+    let weld = EdgeWeld {
+        start: [0.0; 3],
+        path: vec![SeamPiece::Line { to: [0.0, 30.0, 0.0] }, SeamPiece::Line { to: [1.0, 30.0, 0.0] }, SeamPiece::Line { to: [1.0, 0.0, 0.0] }],
+        normal: [0.0, 0.0, 1.0],
+        across: vec![[-0.2, 0.2]],
+        face: EdgeFace::Flush,
+    };
+    let square = volume(&edge_weld(&weld).unwrap().body);
+    let e = edge_weld_shaped(&weld, [EdgeEnd::Round, EdgeEnd::Square]).unwrap();
+    check(&e.body, "rounded start");
+    let half_disc = std::f64::consts::PI * 0.2 * 0.2 / 2.0 * FLUSH_MARK;
+    close(volume(&e.body), square - 0.4 * 0.2 * FLUSH_MARK + half_disc, 1e-9, "only the start shaped");
+}
+
+/// #27530 review: a concave face deeper than half the cap's width would cross the cap's sides:
+/// refused with the depth that fits; a half circle (depth half the width) builds.
+#[test]
+fn a_concave_face_deeper_than_half_the_width_is_refused() {
+    let got = edge_weld(&straight([-0.5, 0.5], EdgeFace::Concave { depth: 1.0 }));
+    assert!(matches!(got, Err(EdgeRefusal::ConcaveTooDeep { depth, fits }) if (depth - 1.0).abs() < 1e-12 && (fits - 0.5).abs() < 1e-12), "{got:?}");
+    let e = edge_weld(&straight([-1.0, 1.0], EdgeFace::Concave { depth: 1.0 })).unwrap();
+    check(&e.body, "half circle");
+    close(volume(&e.body), (2.0 * (1.0 + FLUSH_MARK) - std::f64::consts::PI / 2.0) * 30.0, 1e-9, "half circle");
 }
 
 /// T344: on a flush joint found between two plates, the other side is the plates' far ends (z -15):

@@ -23,7 +23,7 @@
 //!
 //! # Ends and sides
 //!
-//! Each end of the path is square, tapered or rounded ([`EdgeEnd`], [`shaped_ends`]), as a
+//! Each end of the path is square, tapered or rounded ([`EdgeEnd`], [`edge_weld_shaped`]), as a
 //! fillet's span ends: a taper is a 45° ramp down to the end, as long as the cap is high; a rounded
 //! end is the section turned half round about the cap's middle, half the cap's width before the
 //! end, so the cap ends in a half round within the path. A shaped end needs a straight piece at that
@@ -93,6 +93,10 @@ pub enum EdgeRefusal {
     /// end at the joint.
     #[error("plate {plate} has no flat far end behind the joint: this edge weld has no other side")]
     NoOtherSide { plate: usize },
+    /// A concave face `depth` deep on a cap whose half width is `fits`: its arc would cross the
+    /// cap's sides.
+    #[error("a concave edge weld {depth} deep is more than half its width: make it at most {fits} deep")]
+    ConcaveTooDeep { depth: f64, fits: f64 },
     /// A tapered or rounded end needs `needs` of straight path at that end; the path has `has`.
     #[error("a tapered or rounded end needs {needs} of straight path at that end, and has {has}: square that end or lengthen the weld")]
     EndTooShort { needs: f64, has: f64 },
@@ -131,7 +135,7 @@ pub enum EdgeFace {
     Concave { depth: f64 },
 }
 
-/// How one end of an edge weld is shaped ([`shaped_ends`]).
+/// How one end of an edge weld is shaped ([`edge_weld_shaped`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EdgeEnd {
     /// Cut off square to the path.
@@ -210,13 +214,28 @@ pub struct Edge {
     pub notices: Vec<EdgeNotice>,
 }
 
-/// The body of `weld`.
+/// The body of `weld`, its ends square.
 ///
 /// # Errors
-/// [`EdgeRefusal::Invalid`] for a normal, offset or height that is not usable, and sizes the model
-/// cannot hold; [`EdgeRefusal::Path`] for the path; [`EdgeRefusal::ArcTighterThanCap`] for an arc the
-/// cap would cross the centre of. The errors of the kernel calls otherwise.
+/// As [`edge_weld_shaped`].
 pub fn edge_weld(weld: &EdgeWeld) -> Result<Edge> {
+    edge_weld_shaped(weld, [EdgeEnd::Square; 2])
+}
+
+/// The body of `weld` with its path's start and end shaped as `ends` say. Each shape is cut from
+/// the piece of the path at its end before the pieces are joined, so it never reaches another
+/// piece: a taper is cut by a 45° ramp from the cap's full height down to the end; a rounded end
+/// is cut square half the cap's width before the end and closed by the section turned half round
+/// about the cap's middle there (on a piece no longer than that, the half round alone).
+///
+/// # Errors
+/// [`EdgeRefusal::Invalid`] for a normal, offset or height that is not usable, sizes the model
+/// cannot hold and a shaped end on an arc; [`EdgeRefusal::ConcaveTooDeep`] for a concave face
+/// deeper than half the cap's width; [`EdgeRefusal::EndTooShort`] where the straight piece at a
+/// shaped end is shorter than its shape (both shapes, on a one-piece path); [`EdgeRefusal::Path`]
+/// for the path; [`EdgeRefusal::ArcTighterThanCap`] for an arc the cap would cross the centre of.
+/// The errors of the kernel calls otherwise.
+pub fn edge_weld_shaped(weld: &EdgeWeld, ends: [EdgeEnd; 2]) -> Result<Edge> {
     let n_pieces = weld.path.len();
     if !(weld.across.len() == 1 || weld.across.len() == n_pieces) {
         return bad("an edge weld needs one pair of toes, or one per piece of its path");
@@ -225,6 +244,14 @@ pub fn edge_weld(weld: &EdgeWeld) -> Result<Edge> {
         return bad("an edge weld whose toes are not finite or not apart");
     }
     let (height, shape) = cap_shape(weld.face)?;
+    let narrowest = weld.across.iter().fold(f64::INFINITY, |m, &[lo, hi]| m.min(hi - lo));
+    // deeper than half its width, the face's arc would be more than a half circle and cross the
+    // cap's sides
+    if let Shape::Concave { dip } = shape
+        && dip > narrowest / 2.0
+    {
+        return Err(EdgeRefusal::ConcaveTooDeep { depth: dip, fits: narrowest / 2.0 });
+    }
     if weld.normal == [0.0; 3] || !weld.normal.iter().all(|v| v.is_finite()) {
         return bad("an edge weld normal that is zero or not finite");
     }
@@ -241,8 +268,10 @@ pub fn edge_weld(weld: &EdgeWeld) -> Result<Edge> {
         let [lo, hi] = weld.across[if weld.across.len() == 1 { 0 } else { i }];
         Section { n, lo, hi, height, shape, tol }
     };
+    let sites = end_sites(&laid, &weld.across, ends, height, &quarter, tol)?;
 
     let mut bodies = Vec::new();
+    let last = laid.len().saturating_sub(1);
     for (i, piece) in laid.iter().enumerate() {
         let (a, _) = piece.ends();
         let (t0, _) = piece.tangents();
@@ -250,7 +279,7 @@ pub fn edge_weld(weld: &EdgeWeld) -> Result<Edge> {
         let Some(profile) = sec.part_at(a, affine::apply_point(&quarter, t0), Part::Whole)? else {
             return bad("an edge weld cap thinner than the zone tolerance");
         };
-        bodies.push(match *piece {
+        let mut body = Some(match *piece {
             Laid::Line { t, length, .. } => profiles::extrude_curves(&profile, t, length, true)?,
             Laid::Arc { c, axis, radius, sweep, .. } => {
                 // the centre lies to the left when turning left: the cap must not reach it
@@ -261,9 +290,19 @@ pub fn edge_weld(weld: &EdgeWeld) -> Result<Edge> {
                 profiles::revolve_curves(&profile, c, axis, sweep, true, None)?
             }
         });
+        // the path's start is shaped on its first piece, its end on its last, before any joining
+        for (k, site) in sites.iter().enumerate() {
+            if let Some(site) = site
+                && ((k == 0 && i == 0) || (k == 1 && i == last))
+            {
+                let (rest, round) = site.shape(body, sec)?;
+                body = rest;
+                bodies.extend(round);
+            }
+        }
+        bodies.extend(body);
     }
     // at each corner, the section before it turned about the corner on its outer side
-    let narrowest = weld.across.iter().fold(f64::INFINITY, |m, &[lo, hi]| m.min(hi - lo));
     let turns = corners(&laid, n, tol / narrowest)?;
     for notice in &turns {
         let SeamNotice::Corner { joint, angle } = *notice;
@@ -275,7 +314,11 @@ pub fn edge_weld(weld: &EdgeWeld) -> Result<Edge> {
             bodies.push(profiles::revolve_curves(&profile, b, axis, angle.abs(), true, None)?);
         }
     }
-    let body = if bodies.len() == 1 { bodies.remove(0) } else { solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())? };
+    let body = match bodies.len() {
+        0 => return bad("an edge weld cut away whole by its ends"),
+        1 => bodies.remove(0),
+        _ => solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?,
+    };
     Ok(Edge { body, notices: turns.into_iter().map(EdgeNotice::Path).collect() })
 }
 
@@ -385,34 +428,44 @@ impl Section {
     }
 }
 
-/// `edge`, the body of `weld`, with its path's start and end shaped as `ends` say (a square end is
-/// left as it is): a taper cut by a 45° ramp from the cap's full height down to the end, a rounded
-/// end cut square half the cap's width before the end and closed by the section turned half round
-/// about the cap's middle there.
-///
-/// # Errors
-/// [`EdgeRefusal::EndTooShort`] where the straight piece at a shaped end is shorter than its shape
-/// (both shapes, on a one-piece path), and [`EdgeRefusal::Invalid`] for a shaped end on an arc;
-/// those of [`edge_weld`]'s checks and the kernel calls otherwise.
-pub fn shaped_ends(weld: &EdgeWeld, edge: Edge, ends: [EdgeEnd; 2]) -> Result<Edge> {
+/// One shaped end of an edge weld: its shape, how far back from the end it reaches, the end, the
+/// unit way out of the weld there, the unit left of that way about n, and the toes as offsets to
+/// that left.
+struct EndSite {
+    end: EdgeEnd,
+    need: f64,
+    at: [f64; 3],
+    out: [f64; 3],
+    s: [f64; 3],
+    toes: [f64; 2],
+}
+
+/// The shaped ends of a path `laid` with toes `across` (one pair, or one per piece), the start's
+/// then the end's; `None` for a square end. Each shape needs a straight piece at its end at least
+/// as long as it reaches back (a taper the cap's `height`, a round half its width), both on a
+/// one-piece path.
+fn end_sites(
+    laid: &[Laid],
+    across: &[[f64; 2]],
+    ends: [EdgeEnd; 2],
+    height: f64,
+    quarter: &affine::Matrix,
+    tol: f64,
+) -> Result<[Option<EndSite>; 2]> {
     if ends == [EdgeEnd::Square; 2] {
-        return Ok(edge);
+        return Ok([None, None]);
     }
-    let (height, shape) = cap_shape(weld.face)?;
-    let tol = profiles::zone_tolerance()?;
-    let [n, _] = affine::orthonormal_axes(weld.normal, [1.0, 0.0, 0.0])?;
-    let laid = lay(weld.start, &weld.path, n, tol)?;
-    let quarter = affine::rotation([0.0; 3], n, FRAC_PI_2)?;
     let (Some(first), Some(last)) = (laid.first(), laid.last()) else {
         return bad("an edge weld with no path");
     };
-    if !(weld.across.len() == 1 || weld.across.len() == laid.len()) {
-        return bad("an edge weld needs one pair of toes, or one per piece of its path");
-    }
-    let toes = |i: usize| weld.across[if weld.across.len() == 1 { 0 } else { i }];
-    // how far back from its end each shape reaches
-    let [lo0, hi0] = toes(0);
-    let [lo1, hi1] = toes(laid.len() - 1);
+    let toes = |i: usize| {
+        across
+            .get(if across.len() == 1 { 0 } else { i })
+            .copied()
+            .ok_or(EdgeRefusal::Invalid("an edge weld needs one pair of toes, or one per piece of its path"))
+    };
+    let [lo0, hi0] = toes(0)?;
+    let [lo1, hi1] = toes(laid.len() - 1)?;
     let long = |end: EdgeEnd, [lo, hi]: [f64; 2]| match end {
         EdgeEnd::Square => 0.0,
         EdgeEnd::Taper => height,
@@ -433,60 +486,56 @@ pub fn shaped_ends(weld: &EdgeWeld, edge: Edge, ends: [EdgeEnd; 2]) -> Result<Ed
     if laid.len() == 1 && needs[0] + needs[1] > has0 + tol {
         return Err(EdgeRefusal::EndTooShort { needs: needs[0] + needs[1], has: has0 });
     }
-    // each end: its point, the unit way out of the weld there, and the toes to the left of that way
-    // (at the start the way out runs back, so its left is the path's right)
+    // at the start the way out runs back, so its left is the path's right
     let (a, _) = first.ends();
     let (t0, _) = first.tangents();
     let (_, b) = last.ends();
     let (_, t1) = last.tangents();
-    let sites = [(ends[0], needs[0], a, scale(t0, -1.0), [-hi0, -lo0]), (ends[1], needs[1], b, t1, [lo1, hi1])];
-    let mut body = edge.body;
-    for (end, need, at, out, [lo, hi]) in sites {
-        if end == EdgeEnd::Square {
-            continue;
-        }
-        let s = affine::apply_point(&quarter, out);
+    let site = |end: EdgeEnd, need: f64, at: [f64; 3], out: [f64; 3], toes: [f64; 2]| {
+        (end != EdgeEnd::Square).then(|| EndSite { end, need, at, out, s: affine::apply_point(quarter, out), toes })
+    };
+    Ok([site(ends[0], needs[0], a, scale(t0, -1.0), [-hi0, -lo0]), site(ends[1], needs[1], b, t1, [lo1, hi1])])
+}
+
+impl EndSite {
+    /// `body`, the piece of the cap at this end (`None`: already cut away), with this end's shape
+    /// cut from it, and the half round a rounded end adds; `sec` is the piece's section (its `n`,
+    /// height, top and tolerance are taken). The rest of the piece is `None` where the shape takes
+    /// all of it.
+    fn shape(&self, body: Option<Body>, sec: Section) -> Result<(Option<Body>, Option<Body>)> {
+        let Section { n, height, shape, tol, .. } = sec;
+        let (need, out, s, [lo, hi]) = (self.need, self.out, self.s, self.toes);
         // in the plane of `out` and n at offset o: u along `out` from the end, z along n
-        let q = |o: f64, u: f64, z: f64| add(add(add(at, scale(s, o)), scale(out, u)), scale(n, z));
+        let q = |o: f64, u: f64, z: f64| add(add(add(self.at, scale(s, o)), scale(out, u)), scale(n, z));
         let margin = height + 1.0;
         let (from, wide) = (lo - margin, hi - lo + 2.0 * margin);
-        let tool = match end {
-            EdgeEnd::Taper => {
-                // above the ramp from the full height `need` back to the base at the end
-                let corners = [
-                    q(from, -need, height),
-                    q(from, 0.0, 0.0),
-                    q(from, margin, 0.0),
-                    q(from, margin, height + margin),
-                    q(from, -need, height + margin),
-                ];
-                profiles::extrude_curves(&closed(&corners), s, wide, true)?
-            }
-            _ => {
-                let corners = [
-                    q(from, -need, -margin),
-                    q(from + wide, -need, -margin),
-                    q(from + wide, -need, height + margin),
-                    q(from, -need, height + margin),
-                ];
-                profiles::extrude_curves(&closed(&corners), out, need + margin, true)?
-            }
+        let tool = if self.end == EdgeEnd::Taper {
+            // above the ramp from the full height `need` back to the base at the end
+            let corners =
+                [q(from, -need, height), q(from, 0.0, 0.0), q(from, margin, 0.0), q(from, margin, height + margin), q(from, -need, height + margin)];
+            profiles::extrude_curves(&closed(&corners), s, wide, true)?
+        } else {
+            let corners =
+                [q(from, -need, -margin), q(from + wide, -need, -margin), q(from + wide, -need, height + margin), q(from, -need, height + margin)];
+            profiles::extrude_curves(&closed(&corners), out, need + margin, true)?
         };
-        body = solidcraft_kernel::boolean(&body, &tool, BoolOp::Cut)?.ok_or(EdgeRefusal::Invalid("an edge weld cut away whole by its end"))?;
-        if end == EdgeEnd::Round {
-            // the section about the cap's middle, its half on the path's right turned half round
-            // (right, out, left) about n
-            let middle = (lo + hi) / 2.0;
-            let sec = Section { n, lo: lo - middle, hi: hi - middle, height, shape, tol };
-            let centre = q(middle, -need, 0.0);
-            let Some(half) = sec.part_at(centre, s, Part::Right)? else {
-                return bad("an edge weld cap thinner than the zone tolerance");
-            };
-            let dome = profiles::revolve_curves(&half, centre, n, PI, true, None)?;
-            body = solidcraft_kernel::union_all(&[&body, &dome])?;
+        let rest = match body {
+            Some(b) => solidcraft_kernel::boolean(&b, &tool, BoolOp::Cut)?,
+            None => None,
+        };
+        if self.end != EdgeEnd::Round {
+            return Ok((rest, None));
         }
+        // the section about the cap's middle, its half on the path's right turned half round
+        // (right, out, left) about n
+        let middle = (lo + hi) / 2.0;
+        let half_sec = Section { n, lo: lo - middle, hi: hi - middle, height, shape, tol };
+        let centre = q(middle, -need, 0.0);
+        let Some(half) = half_sec.part_at(centre, s, Part::Right)? else {
+            return bad("an edge weld cap thinner than the zone tolerance");
+        };
+        Ok((rest, Some(profiles::revolve_curves(&half, centre, n, PI, true, None)?)))
     }
-    Ok(Edge { body, notices: edge.notices })
 }
 
 /// The closed polygon through `corners`.
@@ -528,11 +577,11 @@ pub fn edge_weld_on(
     edge_weld_on_shaped(plates, start, path, face, [EdgeEnd::Square; 2], settings, level)
 }
 
-/// [`edge_weld_on`] with the path's start and end shaped as `ends` say ([`shaped_ends`]), before
+/// [`edge_weld_on`] with the path's start and end shaped as `ends` say ([`edge_weld_shaped`]), before
 /// the cap is cut where it runs into a plate.
 ///
 /// # Errors
-/// Those of [`edge_weld_on`] and [`shaped_ends`].
+/// Those of [`edge_weld_on`] and [`edge_weld_shaped`].
 pub fn edge_weld_on_shaped(
     plates: &[EdgePlate],
     start: [f64; 3],
@@ -679,7 +728,7 @@ pub fn edge_weld_on_shaped(
 
     let lift = scale(n, base);
     let weld = EdgeWeld { start: add(start, lift), path: path.iter().map(|p| moved(p, lift)).collect(), normal: n, across, face };
-    let mut edge = shaped_ends(&weld, edge_weld(&weld)?, ends)?;
+    let mut edge = edge_weld_shaped(&weld, ends)?;
     // the cap stands on the lowest end: cut away where it runs into a plate's end above it
     if top - base > tol {
         for p in plates {
