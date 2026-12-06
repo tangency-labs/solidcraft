@@ -2101,7 +2101,10 @@ fn a_cone_face_ending_within_tolerance_of_its_apex_has_its_form_end_on_the_apex_
         else {
             panic!("not a NURBS: {nurbs:?}")
         };
-        assert_eq!(v_knots, vec![domain[1][0], domain[1][0], domain[1][1], domain[1][1]]);
+        assert_eq!(
+            v_knots,
+            vec![domain[1][0], domain[1][0], domain[1][1], domain[1][1]]
+        );
         (domain[1], homogeneous)
     };
     // (radius at the origin, half angle): opening up the axis (apex below, the low end) and down
@@ -2110,7 +2113,7 @@ fn a_cone_face_ending_within_tolerance_of_its_apex_has_its_form_end_on_the_apex_
     for (r0, half_angle) in [
         (0.61475, 1.0297442575),
         (15.189, 0.8684),
-        (3.3, 0.7853981634),
+        (3.3, std::f64::consts::FRAC_PI_4),
         (7.25, 0.2),
         (2.0, 1.45),
         (5.0, -0.5),
@@ -2128,23 +2131,46 @@ fn a_cone_face_ending_within_tolerance_of_its_apex_has_its_form_end_on_the_apex_
         };
         let apex = -r0 / det::tan(half_angle);
         let low = half_angle > 0.0;
-        let range = |end: f64| if low { [end, apex + 4.0] } else { [apex - 4.0, end] };
+        let range = |end: f64| {
+            if low {
+                [end, apex + 4.0]
+            } else {
+                [apex - 4.0, end]
+            }
+        };
         let row = |net: &[Vec<[f64; 4]>]| -> Vec<[f64; 4]> {
-            net.iter().map(|ring| if low { ring[0] } else { ring[1] }).collect()
+            net.iter()
+                .map(|ring| if low { ring[0] } else { ring[1] })
+                .collect()
         };
         for off in [-1e-9, 1e-9] {
             let (v, net) = form_of(&cone, range(apex + off), tolerance);
             assert_eq!(v, range(apex), "{r0}, {half_angle}, {off}");
             for [x, y, z, w] in row(&net) {
-                assert_eq!([x, y], [0.0, 0.0], "{r0}, {half_angle}, {off}: the row is the apex");
-                assert!((z / w - apex).abs() <= 1e-12 * apex.abs().max(1.0), "{r0}, {half_angle}");
+                assert_eq!(
+                    [x, y],
+                    [0.0, 0.0],
+                    "{r0}, {half_angle}, {off}: the row is the apex"
+                );
+                assert!(
+                    (z / w - apex).abs() <= 1e-12 * apex.abs().max(1.0),
+                    "{r0}, {half_angle}"
+                );
             }
         }
         for v in [range(apex + 2e-6), range(apex - 2e-6), range(apex + 1.0)] {
-            assert_eq!(form_of(&cone, v, tolerance).0, v, "{r0}, {half_angle}: {v:?} as given");
+            assert_eq!(
+                form_of(&cone, v, tolerance).0,
+                v,
+                "{r0}, {half_angle}: {v:?} as given"
+            );
         }
         let near = range(apex + 1e-9);
-        assert_eq!(form_of(&cone, near, 0.0).0, near, "{r0}, {half_angle}: no tolerance");
+        assert_eq!(
+            form_of(&cone, near, 0.0).0,
+            near,
+            "{r0}, {half_angle}: no tolerance"
+        );
         assert_eq!(
             form::surface_within(&cone, [[0.3, 2.1], near], 0.0),
             form::surface(&cone, [[0.3, 2.1], near]),

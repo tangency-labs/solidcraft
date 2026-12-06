@@ -753,8 +753,13 @@ fn surface_on(
             let slope = det::tan(*half_angle);
             // An end on the apex ([`on_apex`]) has its row the apex point itself: its radial
             // exactly zero, not the rounding `radius_at_origin + apex * slope` leaves.
-            let [lo, hi] = [(v[0], apex_end[0]), (v[1], apex_end[1])]
-                .map(|(h, on)| if on { 0.0 } else { radius_at_origin + h * slope });
+            let [lo, hi] = [(v[0], apex_end[0]), (v[1], apex_end[1])].map(|(h, on)| {
+                if on {
+                    0.0
+                } else {
+                    radius_at_origin + h * slope
+                }
+            });
             let ends = [([v[0], lo], 1.0), ([v[1], hi], 1.0)];
             let homogeneous = net(frame, &ends, &|[h, radial]| (radial, h))?;
             Some((
