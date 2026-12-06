@@ -90,6 +90,7 @@ pub mod dialogs_intent;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+mod dialogs_new_component;
 pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
@@ -2365,6 +2366,13 @@ impl SolveApp {
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
             Some("edit.undo" | "edit.redo") if r.is_ok() => {
                 self.agent_chat.clear_model_changes();
+                if let Some(mut tool) = self.tool.take() {
+                    crate::sketch_line_arc::rejoin(self, &mut tool);
+                    if !tool.pts.is_empty() && !tool.dims.is_empty() {
+                        tool.dims_focus = true;
+                    }
+                    self.tool = Some(tool);
+                }
                 r
             }
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
@@ -3259,7 +3267,7 @@ impl SolveApp {
         // context menu (#17189). With none selected they say what to pick, where they used to
         // answer "`constraint` must be a dimension id".
         if matches!(id, "sketch.toggle_driven" | "sketch.toggle_diameter") {
-            let dimensions: Vec<String> = self
+            let mut dimensions: Vec<String> = self
                 .session
                 .selection
                 .iter()
@@ -3268,6 +3276,19 @@ impl SolveApp {
                     _ => None,
                 })
                 .collect();
+            if id == "sketch.toggle_diameter" && dimensions.is_empty() {
+                if let [solidcraft_engine::Sel::SketchCurve { id: curve_id, sketch }] = self.session.selection.as_slice()
+                    && sketch.is_none_or(|s| Some(s) == self.session.active_sketch)
+                    && let Some(sid) = self.session.active_sketch
+                {
+                    let state = crate::open_meshing::session_world(&self.session);
+                    if let Some(cid) = state.sketch(sid).and_then(|ss| crate::dim_view::single_radial_dimension(&ss.sketch, curve_id)) {
+                        dimensions.push(cid);
+                    }
+                } else if crate::dim_view::toggle_radial_placement(self) {
+                    return;
+                }
+            }
             if dimensions.is_empty() {
                 self.set_status(tr!(self, "ui.toggle_dimension_select_first"), false);
                 return;
@@ -5635,11 +5656,19 @@ impl SolveApp {
             self.pen_release = self.pen_release.or(self.held_pen_release.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
-        if let Some(i) = button
-            && raw.events[..i].iter().any(issue_report::typing)
-        {
-            self.held_click = raw.events.split_off(i);
-            self.held_pen_release = self.pen_release.take();
+        if let Some(i) = button {
+            let tool_tap = self.pointers.tool_tap(true).is_some() || self.pointers.has_held_tool_tap();
+            let trailing = tool_tap && raw.events[i..].iter().any(issue_report::typing);
+            if raw.events[..i].iter().any(issue_report::typing) || trailing {
+                self.held_click = raw.events.split_off(i);
+                if trailing {
+                    // A pen or finger tap waits for typing after its button too.
+                    let (typing, clicks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_click).into_iter().partition(issue_report::typing);
+                    raw.events.extend(typing);
+                    self.held_click = clicks;
+                }
+                self.held_pen_release = self.pen_release.take();
+            }
         }
     }
 

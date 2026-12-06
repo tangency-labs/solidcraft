@@ -126,6 +126,7 @@ pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_records;
+pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
 pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
@@ -529,6 +530,7 @@ pub fn flat_body_names(imp: &solidcraft_kernel::StepImport, chosen: &[String]) -
 }
 
 /// A STEP file read as an import feature.
+#[derive(Clone)]
 pub struct StepFeature {
     /// Timeline name: the root product's name, else the file name.
     pub name: String,
