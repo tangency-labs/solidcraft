@@ -43,6 +43,7 @@ mod lines;
 #[path = "drawing_view_threads.rs"]
 mod threads;
 
+pub(crate) use exact::KeptKind;
 pub use exact::{Fallback, PreparedBodies};
 pub use hatch::{BodyHatch, CutFaces, FLATTEN_MM, Hatching, hatches};
 pub(crate) use lines::chain_line;

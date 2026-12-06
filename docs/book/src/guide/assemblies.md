@@ -141,9 +141,28 @@ go to the new `.sc` file at its origin, with the parameters they use, and the co
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
-A component can leave when nothing outside uses its sketches or changes its bodies, no bodies
-were moved into or out of it, and none of its subcomponents is joined to the rest of the design.
+A component can leave when nothing outside uses its sketches or changes its bodies, none of its
+sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
+no bodies were moved into or out of it, and none of its subcomponents is joined to the rest of the
+design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.
+
+### Unified and Linked designs
+
+A **Unified design** keeps everything in one `.sc` file: parts, assemblies and drawings. That is
+the default, and nothing needs to change. A **Linked design** keeps them in files of their own
+that link each other: parts in `.scprt` files, assemblies in `.scasm` files and drawings in
+`.scdwg` files. `.scprt` and `.scasm` files are design files like `.sc`, and the extension
+restricts nothing: a design can mix its own components with links to `.sc`, `.scprt` and `.scasm`
+files.
+
+- **Save as Part File…** (`component.save_part`, a component's right-click menu) does what Extract
+  to File does, to a `.scprt` file named after the component beside the design.
+- **Split into Part Files** (`component.split_all`, the design's right-click menu) saves every
+  component at the top of the design that isn't linked yet as a part file, in one undo step, then
+  offers to save the design itself as a `.scasm` (the reply's `assembly`). Joints and references
+  to the parts' faces and edges keep working through the links.
+**File → Package…** turns a Linked design back into one Unified design (below).
 
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,
 circles and vertices: rigid, revolute, slider, cylindrical, pin-slot, planar and ball, with

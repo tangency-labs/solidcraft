@@ -2192,6 +2192,16 @@ pub struct KeptResults(std::sync::Mutex<Kept>);
 struct Kept {
     map: std::collections::HashMap<u64, (CachedEval<Arc<ModelState>>, usize)>,
     bytes: usize,
+    attached: AttachedCaches,
+}
+
+#[derive(Default)]
+struct AttachedCaches(Vec<Box<dyn std::any::Any + Send>>);
+
+impl std::fmt::Debug for AttachedCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AttachedCaches").field(&self.0.len()).finish()
+    }
 }
 
 impl KeptResults {
@@ -2207,6 +2217,18 @@ impl KeptResults {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Access a per-command side cache of type `T` attached to this [`KeptResults`] scope,
+    /// creating it on first use. Lives for one ahead-evaluation plus its window-thread repeat
+    /// and is dropped automatically when the command finishes or is cancelled.
+    pub fn with_attached<T: Default + Send + 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut m = self.0.lock().ok()?;
+        if let Some(idx) = m.attached.0.iter().position(|b| b.is::<T>()) {
+            return m.attached.0.get_mut(idx)?.downcast_mut::<T>().map(f);
+        }
+        m.attached.0.push(Box::new(T::default()));
+        m.attached.0.last_mut()?.downcast_mut::<T>().map(f)
     }
 
     fn get(&self, key: u64) -> Option<CachedEval<Arc<ModelState>>> {
@@ -7751,6 +7773,26 @@ impl Model {
     /// ([`Self::settle_import_checks`]): a window says so for each, once.
     pub fn take_import_notices(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.import_notices)
+    }
+
+    /// Take the parts `from`'s imports' checks healed ([`Self::settle_import_checks`]), before
+    /// this model first evaluates a design made from `from`'s, whose features keep their ids
+    /// (Extract to File's new design): an import of the same text is then evaluated healed from
+    /// the start, as `from` has it, rather than as read until a check of its own ends. A heal
+    /// `from` holds only as its digest (restored from a saved model cache) has no parts to take.
+    pub fn take_import_heals(&mut self, from: &Model) {
+        for (id, (text, heal)) in &from.import_digests.heals {
+            if heal.bodies().is_some() {
+                self.import_digests.heals.insert(*id, (*text, heal.clone()));
+            }
+        }
+    }
+
+    /// The digest of the heals import `id` is evaluated with ([`Self::settle_import_checks`]),
+    /// whether its healed parts are in memory or were restored as a digest from a saved model
+    /// cache; `None` for an import as read.
+    pub fn import_heal_digest(&self, id: u64) -> Option<u64> {
+        self.import_digests.heal_digest(id)
     }
 
     /// The final model state.
@@ -15413,6 +15455,71 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
         return FarExit::At(t);
     }
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
+}
+
+/// For a through-all counterbore or countersink with head clearance, check that the recess stops
+/// strictly before the far exit face of the material the hole cuts (#9088). Called only on new
+/// input (`solid.hole` and hole edits), never during document evaluation, so older saved designs
+/// keep building as before.
+pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -> Result<()> {
+    let FeatureKind::Hole { depth, hole, to, from_position, .. } = &f.kind else {
+        return Ok(());
+    };
+    if depth.is_some() || to.is_some() {
+        return Ok(());
+    }
+    if !matches!(hole, HoleKind::Counterbore { .. } | HoleKind::Countersink { head_clearance: Some(_), .. }) {
+        return Ok(());
+    }
+    let mut vals = doc.evaluation_values();
+    for (k, v) in st.driven_params() {
+        vals.entry(k).or_insert(v);
+    }
+    let shown = targets_as_shown(st, f, &[])?;
+    let st: &ModelState = &shown;
+    let (spots, dir, _) = hole_spots(doc, &vals, st, f)?;
+    if spots.is_empty() || spots.len() > 10_000 {
+        return Ok(());
+    }
+    let shifts = hole_measure_shifts(doc, &vals, st, f, &spots, dir)?;
+    let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+    if cut.is_empty() {
+        return Ok(());
+    }
+    for (i, spot) in spots.iter().enumerate() {
+        let shift = shifts.get(i).copied().unwrap_or(0.0);
+        let hole = hole_kind_shifted(&vals, hole, shift)?;
+        let (recess, msg) = match &hole {
+            HoleKind::Counterbore { cb_depth, .. } => {
+                let dc = val(&vals, cb_depth, Kind::Length)?;
+                if !(dc > 0.0) {
+                    continue;
+                }
+                (dc, "the counterbore must be wider than the hole and shallower than it")
+            }
+            HoleKind::Countersink { head_clearance: Some(hc), .. } => {
+                let hc = val(&vals, hc, Kind::Length)?;
+                if !(hc > 0.0) {
+                    continue;
+                }
+                (hc, "the countersink head clearance must be shallower than the hole")
+            }
+            _ => continue,
+        };
+        let reach = if *from_position {
+            let Some(plane) = Plane::from_normal(spot.at, -dir) else { continue };
+            let (ahead, _) = through_all_side_reaches(st, &plane, 0.0, &cut)?;
+            ahead * 1.02 + 1.0
+        } else {
+            hole_axis_size(st, &spot.at, dir) * 2.0 + 1.0
+        };
+        if let FarExit::At(exit) = hole_last_exit(st, &spot.at, dir, reach, &cut)
+            && !(recess < exit)
+        {
+            return Err(DocError::Invalid(msg.into()));
+        }
+    }
+    Ok(())
 }
 
 /// How far a planar or curved face the hole enters by at `position` rises above `plane` (the
