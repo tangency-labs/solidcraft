@@ -1904,7 +1904,17 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        b.names = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        if f.id == b.feature
+                            && matches!(
+                                &f.kind,
+                                FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                            )
+                            && olds.is_empty()
+                        {
+                            cell.cached_construction = Some(f.id);
+                        }
+                        b.names = cell;
                     }
                     // Faces split on purpose stay split through later features (for export).
                     if b.body.split_lines().is_none()
@@ -2192,6 +2202,16 @@ pub struct KeptResults(std::sync::Mutex<Kept>);
 struct Kept {
     map: std::collections::HashMap<u64, (CachedEval<Arc<ModelState>>, usize)>,
     bytes: usize,
+    attached: AttachedCaches,
+}
+
+#[derive(Default)]
+struct AttachedCaches(Vec<Box<dyn std::any::Any + Send>>);
+
+impl std::fmt::Debug for AttachedCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AttachedCaches").field(&self.0.len()).finish()
+    }
 }
 
 impl KeptResults {
@@ -2207,6 +2227,18 @@ impl KeptResults {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Access a per-command side cache of type `T` attached to this [`KeptResults`] scope,
+    /// creating it on first use. Lives for one ahead-evaluation plus its window-thread repeat
+    /// and is dropped automatically when the command finishes or is cancelled.
+    pub fn with_attached<T: Default + Send + 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut m = self.0.lock().ok()?;
+        if let Some(idx) = m.attached.0.iter().position(|b| b.is::<T>()) {
+            return m.attached.0.get_mut(idx)?.downcast_mut::<T>().map(f);
+        }
+        m.attached.0.push(Box::new(T::default()));
+        m.attached.0.last_mut()?.downcast_mut::<T>().map(f)
     }
 
     fn get(&self, key: u64) -> Option<CachedEval<Arc<ModelState>>> {
@@ -2628,6 +2660,15 @@ impl ModelState {
         self.bodies.iter().find(|b| b.name == name)
     }
 
+    /// Index `self.bodies` by name, preserving the first-match semantics of [`Self::body`].
+    fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
+        let mut by_name = std::collections::HashMap::with_capacity(self.bodies.len());
+        for body in &self.bodies {
+            by_name.entry(body.name.as_str()).or_insert(body);
+        }
+        by_name
+    }
+
     /// Update the names of an already placed body's copies after a name-only edit. The caller
     /// has checked that the placement and geometry still agree with the renamed definition.
     pub fn follow_body_rename(&mut self, names: &BTreeMap<String, String>, definition: &ModelBody) {
@@ -2990,6 +3031,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
                     v.mass.hash(&mut h);
                 }
             }
+            // A text built from parameters (#26038) hashes what it comes to, so a feature that
+            // reads it rebuilds when a parameter it is built from changes.
+            (None, Some(p)) if p.built => doc.text_value(n, vals).map_err(|e| e.to_string()).hash(&mut h),
             (None, Some(p)) => p.text.hash(&mut h),
             (None, None) => 0u8.hash(&mut h),
         }
@@ -4976,7 +5020,8 @@ impl Feature {
     /// numbers or a construction plane (its projections reading the bodies and sketches they
     /// name), an extrude or revolve from a sketch of its component on the bodies it names or its
     /// component's bodies (no To / From Object or taper; Through All only when it names its
-    /// target bodies), a fillet or chamfer of
+    /// target bodies), a pipe along curves of a sketch of its component on the same bodies, a
+    /// fillet or chamfer of
     /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
     /// model), a boundary surface through curves of a sketch of its component. Construction geometry it names is in its key already
     /// ([`construct_digest`]). Never with a face picked by name, or an edge picked by name outside
@@ -5265,6 +5310,13 @@ impl Feature {
                     read_bodies.dedup();
                 }
                 Some(Reads { bodies: read_bodies, ..sketch(s)? })
+            }
+            // A pipe along curves of a sketch of its component reads that sketch and the bodies it
+            // cuts or joins (a new body: none), as an extrude of such a sketch does: its path is
+            // mapped into its frame as the extrude's profile is, and how it is placed is in its key
+            // ([`placement_digest`]). A pipe along a body's edges (`path_body`) may read anything.
+            FeatureKind::Pipe { path_sketch, path_body: None, .. } => {
+                Some(Reads { bodies: operated(self, feature_op(self))?, ..sketch(path_sketch)? })
             }
             // About an edge or round face of the model: that geometry is read too.
             FeatureKind::Revolve { axis: crate::AxisRef::Model { .. }, .. } => None,
@@ -5877,9 +5929,18 @@ impl ModelState {
         {
             return None;
         }
+        let single_made = match relative.made.as_slice() {
+            [only] => Some(only.name.as_str()),
+            _ => None,
+        };
+        let made_names: Option<std::collections::HashSet<&str>> =
+            (relative.made.len() > 1).then(|| relative.made.iter().map(|m| m.name.as_str()).collect());
         let mut seen = std::collections::HashSet::with_capacity(relative.read.len());
         let mut bodies = Vec::with_capacity(self.bodies.len() + relative.made.len());
         for b in &self.bodies {
+            if single_made.is_some_and(|n| b.name == n) || made_names.as_ref().is_some_and(|m| m.contains(b.name.as_str())) {
+                return None;
+            }
             let before = || ModelBody { made: crate::lineage::Made::Before, ..b.clone() };
             match fates.get(b.name.as_str()) {
                 None => bodies.push(before()),
@@ -5896,7 +5957,7 @@ impl ModelState {
             }
         }
         // Each body it read once, and no body under a name it made.
-        if seen.len() != relative.read.len() || relative.made.iter().any(|m| self.body(&m.name).is_some()) {
+        if seen.len() != relative.read.len() {
             return None;
         }
         bodies.extend(relative.made.iter().cloned());
@@ -7751,6 +7812,26 @@ impl Model {
     /// ([`Self::settle_import_checks`]): a window says so for each, once.
     pub fn take_import_notices(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.import_notices)
+    }
+
+    /// Take the parts `from`'s imports' checks healed ([`Self::settle_import_checks`]), before
+    /// this model first evaluates a design made from `from`'s, whose features keep their ids
+    /// (Extract to File's new design): an import of the same text is then evaluated healed from
+    /// the start, as `from` has it, rather than as read until a check of its own ends. A heal
+    /// `from` holds only as its digest (restored from a saved model cache) has no parts to take.
+    pub fn take_import_heals(&mut self, from: &Model) {
+        for (id, (text, heal)) in &from.import_digests.heals {
+            if heal.bodies().is_some() {
+                self.import_digests.heals.insert(*id, (*text, heal.clone()));
+            }
+        }
+    }
+
+    /// The digest of the heals import `id` is evaluated with ([`Self::settle_import_checks`]),
+    /// whether its healed parts are in memory or were restored as a digest from a saved model
+    /// cache; `None` for an import as read.
+    pub fn import_heal_digest(&self, id: u64) -> Option<u64> {
+        self.import_digests.heal_digest(id)
     }
 
     /// The final model state.
@@ -10726,11 +10807,12 @@ fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &
 /// Says so, with the volume the cut took, when a feature's Cut leaves a body with more closed
 /// voids than it had.
 fn note_cut_cavity(before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    if feature_operation(f) != Some(Operation::Cut) {
+    if feature_operation(f) != Some(Operation::Cut) || before.bodies.is_empty() || after.bodies.is_empty() {
         return;
     }
+    let after_by_name = after.bodies_by_name();
     for was in &before.bodies {
-        let Some(now) = after.body(&was.name) else { continue };
+        let Some(now) = after_by_name.get(was.name.as_str()).copied() else { continue };
         // Only a body with more shells can have gained a void, and it is the cheap test.
         if now.body.shell_count() <= was.body.shell_count() || now.body.same_shape(&was.body) || voids(&now.body) <= voids(&was.body) {
             continue;
@@ -10782,12 +10864,16 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
 /// their piece counts now: empty when the joined material made one body with what it touched
 /// (or bridged pieces). A lid closing a cavity adds a void, not a piece.
 pub fn join_pieces_added(before: &ModelState, after: &ModelState) -> Vec<(String, usize)> {
+    if before.bodies.is_empty() || after.bodies.is_empty() {
+        return Vec::new();
+    }
+    let after_by_name = after.bodies_by_name();
     let pieces = |b: &Body| b.lumps().map_or(1, |l| l.len());
     // Pieces of the bodies the join changed or absorbed before it, and of those it kept after.
     let (mut had, mut have) = (0usize, 0usize);
     let mut grown: Vec<(String, usize)> = Vec::new();
     for was in &before.bodies {
-        match after.body(&was.name) {
+        match after_by_name.get(was.name.as_str()).copied() {
             Some(now) if now.body.same_shape(&was.body) => {}
             Some(now) => {
                 let (old, new) = (pieces(&was.body), pieces(&now.body));
@@ -11729,13 +11815,16 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let mut met: Vec<String> = Vec::new();
         let mut tool_box: Option<Option<solidcraft_geom::Aabb3>> = None;
         let mut world_tool: Option<Body> = None;
+        let by_name = state.bodies_by_name();
+        let sheet_names: Option<std::collections::HashSet<&str>> =
+            (!state.surface_sheets.is_empty()).then(|| state.surface_sheets.iter().map(|s| s.body.as_str()).collect());
         // Which bodies the tool meets picks the one it joins and those joined with it. A single
         // body takes the tool whether it meets it or not, so it is not asked: the test meshes
         // the body finely, and that took longer than the join itself on a part of a few hundred
         // faces.
         for name in &live {
-            let Some(mb) = state.body(name) else { continue };
-            let sheet = state.surface_sheets.iter().any(|s| &s.body == name);
+            let Some(mb) = by_name.get(name.as_str()).copied() else { continue };
+            let sheet = sheet_names.as_ref().is_some_and(|s| s.contains(name.as_str()));
             if mb.body.is_mesh() || (!met.is_empty() && sheet) {
                 continue;
             }
@@ -11780,7 +11869,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let Some(keep) = met.first().or(live.first()).cloned() else {
             return Ok(Joined { names: joined, all_apart: false });
         };
-        if state.body(&keep).is_none() {
+        if !by_name.contains_key(keep.as_str()) {
             continue;
         }
         if !joined.contains(&keep) {
@@ -11799,7 +11888,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         // This tool bridges two or more targets: union `keep`, its queued tools, this tool, and
         // every absorbed target (with its queued tools) in one batched call.
-        let Some(base) = state.body(&keep).map(ModelBody::traced) else { continue };
+        let Some(base) = by_name.get(keep.as_str()).copied().map(ModelBody::traced) else { continue };
         let into_keep = tool_frame(&keep);
         let mut operands = Vec::new();
         if let Some(pos) = pending.iter().position(|p| p.keep == keep) {
@@ -11809,7 +11898,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         operands.push(tool_in(&tool, into_keep)?);
         for name in met.iter().skip(1) {
-            if let Some(b) = state.body(name) {
+            if let Some(b) = by_name.get(name.as_str()).copied() {
                 // A body placed differently from the one kept joins it where it is shown.
                 let from = match tool_frame(name) {
                     Some(m) => crate::mat_inverse(&m),
@@ -15413,6 +15502,71 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
         return FarExit::At(t);
     }
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
+}
+
+/// For a through-all counterbore or countersink with head clearance, check that the recess stops
+/// strictly before the far exit face of the material the hole cuts (#9088). Called only on new
+/// input (`solid.hole` and hole edits), never during document evaluation, so older saved designs
+/// keep building as before.
+pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -> Result<()> {
+    let FeatureKind::Hole { depth, hole, to, from_position, .. } = &f.kind else {
+        return Ok(());
+    };
+    if depth.is_some() || to.is_some() {
+        return Ok(());
+    }
+    if !matches!(hole, HoleKind::Counterbore { .. } | HoleKind::Countersink { head_clearance: Some(_), .. }) {
+        return Ok(());
+    }
+    let mut vals = doc.evaluation_values();
+    for (k, v) in st.driven_params() {
+        vals.entry(k).or_insert(v);
+    }
+    let shown = targets_as_shown(st, f, &[])?;
+    let st: &ModelState = &shown;
+    let (spots, dir, _) = hole_spots(doc, &vals, st, f)?;
+    if spots.is_empty() || spots.len() > 10_000 {
+        return Ok(());
+    }
+    let shifts = hole_measure_shifts(doc, &vals, st, f, &spots, dir)?;
+    let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+    if cut.is_empty() {
+        return Ok(());
+    }
+    for (i, spot) in spots.iter().enumerate() {
+        let shift = shifts.get(i).copied().unwrap_or(0.0);
+        let hole = hole_kind_shifted(&vals, hole, shift)?;
+        let (recess, msg) = match &hole {
+            HoleKind::Counterbore { cb_depth, .. } => {
+                let dc = val(&vals, cb_depth, Kind::Length)?;
+                if !(dc > 0.0) {
+                    continue;
+                }
+                (dc, "the counterbore must be wider than the hole and shallower than it")
+            }
+            HoleKind::Countersink { head_clearance: Some(hc), .. } => {
+                let hc = val(&vals, hc, Kind::Length)?;
+                if !(hc > 0.0) {
+                    continue;
+                }
+                (hc, "the countersink head clearance must be shallower than the hole")
+            }
+            _ => continue,
+        };
+        let reach = if *from_position {
+            let Some(plane) = Plane::from_normal(spot.at, -dir) else { continue };
+            let (ahead, _) = through_all_side_reaches(st, &plane, 0.0, &cut)?;
+            ahead * 1.02 + 1.0
+        } else {
+            hole_axis_size(st, &spot.at, dir) * 2.0 + 1.0
+        };
+        if let FarExit::At(exit) = hole_last_exit(st, &spot.at, dir, reach, &cut)
+            && !(recess < exit)
+        {
+            return Err(DocError::Invalid(msg.into()));
+        }
+    }
+    Ok(())
 }
 
 /// How far a planar or curved face the hole enters by at `position` rises above `plane` (the
@@ -25591,8 +25745,11 @@ fn eval_feature_kind(
             }
             let mut candidate = st.clone();
             let result = apply_traced(doc, &mut candidate, f, tools.clone(), *operation, &targets).and_then(|()| {
-                let made: Vec<_> = candidate.bodies.iter().filter(|b| st.body(&b.name).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
-                let removed = st.bodies.iter().any(|b| candidate.body(&b.name).is_none());
+                let st_by_name = st.bodies_by_name();
+                let made: Vec<_> =
+                    candidate.bodies.iter().filter(|b| st_by_name.get(b.name.as_str()).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
+                let candidate_by_name = candidate.bodies_by_name();
+                let removed = st.bodies.iter().any(|b| !candidate_by_name.contains_key(b.name.as_str()));
                 if made.is_empty() {
                     return if removed && *operation == Operation::Cut {
                         Ok(())

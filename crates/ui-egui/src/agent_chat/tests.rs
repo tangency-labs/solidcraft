@@ -10826,3 +10826,220 @@ fn shutdown_stops_all_tab_agents_in_parallel() {
     assert_eq!(app.agent_chat.state(), State::Off);
     assert_eq!(app.docs.slot(0).unwrap().agent_chat.state(), State::Off);
 }
+
+#[test]
+fn startup_probe_targets_skips_primary_and_already_cached_harnesses() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-primary".into(),
+        name: "Primary".into(),
+        kind: agents::Kind::Acp,
+        command: "primary-acp".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-cached".into(),
+        name: "Cached ACP".into(),
+        kind: agents::Kind::Acp,
+        command: "cached-acp".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-needs-configs".into(),
+        name: "Antigravity".into(),
+        kind: agents::Kind::Acp,
+        command: "antigravity-acp".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "api-needs-models".into(),
+        name: "OpenAI".into(),
+        kind: agents::Kind::Api,
+        base_url: "https://api.openai.com/v1".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "api-empty-url".into(),
+        name: "Blank API".into(),
+        kind: agents::Kind::Api,
+        base_url: "   ".into(),
+        ..Default::default()
+    });
+    app.preferences
+        .agent_model_cache
+        .insert("acp-cached".into(), vec![agents::CachedAgentModel { id: "m1".into(), name: "M1".into(), description: String::new() }]);
+    app.preferences.agent_config_cache.insert(
+        "acp-cached".into(),
+        vec![acp::ConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            description: String::new(),
+            category: "mode".into(),
+            current_value: "default".into(),
+            options: vec![acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None }],
+        }],
+    );
+    app.preferences.agent_model_cache.insert(
+        "acp-needs-configs".into(),
+        vec![agents::CachedAgentModel { id: "gemini".into(), name: "Gemini".into(), description: String::new() }],
+    );
+
+    let entries = agents::entries(&app);
+    assert!(startup_probe_targets(&entries, "acp-primary", &app.preferences).is_empty(), "disabled when connect_at_start is off");
+
+    app.preferences.agent_connect_at_start = true;
+    let ids: Vec<String> = startup_probe_targets(&entries, "acp-primary", &app.preferences).into_iter().map(|e| e.id).collect();
+    assert_eq!(ids, vec!["acp-needs-configs", "api-needs-models"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn probe_missing_agents_queues_uncached_entries_and_respects_active_probe() {
+    let mut app = app_with_endpoints();
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-antigravity".into(),
+        name: "Google Antigravity".into(),
+        kind: agents::Kind::Acp,
+        command: "antigravity-acp".into(),
+        ..Default::default()
+    });
+    app.preferences
+        .agent_model_cache
+        .insert("api-1".into(), vec![agents::CachedAgentModel { id: "m1".into(), name: "m1".into(), description: String::new() }]);
+    app.agent_chat.running_id = "api-2".into();
+    app.agent_chat.state = Some(State::Ready);
+    app.agent_chat.models = vec![acp::ModelInfo { id: "m".into(), name: "m".into(), description: String::new() }];
+
+    probe_missing_agents(&mut app);
+    let queued: Vec<String> = app.agent_chat.pending_model_probes.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(queued, vec!["acp-antigravity"], "skips cached api-1 and running api-2 with models");
+
+    // Calling again while pending probes are queued does not overwrite/duplicate them.
+    app.preferences.agent_model_cache.clear();
+    probe_missing_agents(&mut app);
+    assert_eq!(app.agent_chat.pending_model_probes.len(), 1);
+}
+
+#[test]
+fn config_option_with_id_model_extracts_models_and_excludes_from_config_cache() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "antigravity".into();
+    script.report(Event::ConfigOptions(vec![
+        acp::ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: String::new(),
+            category: String::new(),
+            current_value: "gemini-2.5-pro".into(),
+            options: vec![
+                acp::ConfigChoice { value: "gemini-2.5-pro".into(), name: "Gemini 2.5 Pro".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "claude-sonnet-4".into(), name: "Claude Sonnet 4".into(), description: String::new(), group: None },
+            ],
+        },
+        acp::ConfigOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            description: String::new(),
+            category: "thought_level".into(),
+            current_value: "medium".into(),
+            options: vec![
+                acp::ConfigChoice { value: "medium".into(), name: "Medium".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "max".into(), name: "Max".into(), description: String::new(), group: None },
+            ],
+        },
+    ]));
+    poll(&mut app, &ctx);
+
+    assert_eq!(app.agent_chat.model, "gemini-2.5-pro");
+    assert_eq!(app.agent_chat.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gemini-2.5-pro", "claude-sonnet-4"]);
+    assert!(custom_models_accepted(&app));
+    assert_eq!(
+        app.preferences.agent_model_cache.get("antigravity").map(|ms| ms.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()),
+        Some(vec!["gemini-2.5-pro", "claude-sonnet-4"])
+    );
+    assert_eq!(
+        app.preferences.agent_config_cache.get("antigravity").map(|os| os.iter().map(|o| o.id.as_str()).collect::<Vec<_>>()),
+        Some(vec!["effort"]),
+        "id == model must not be duplicated into non-model config cache"
+    );
+
+    set_model(&mut app, "claude-sonnet-4");
+    assert!(script.calls().iter().any(|c| c == "set_config_option: model=claude-sonnet-4"), "{:?}", script.calls());
+}
+
+#[test]
+fn saved_agent_config_values_persist_and_restore_on_connect() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "claude-custom".into();
+    app.preferences.agent_config_cache.insert(
+        "claude-custom".into(),
+        vec![
+            acp::ConfigOption {
+                id: "mode".into(),
+                name: "Session mode".into(),
+                description: String::new(),
+                category: "mode".into(),
+                current_value: "default".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "bypassPermissions".into(), name: "YOLO".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "effort".into(),
+                name: "Effort".into(),
+                description: String::new(),
+                category: "thought_level".into(),
+                current_value: "medium".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "medium".into(), name: "Medium".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "max".into(), name: "Max".into(), description: String::new(), group: None },
+                ],
+            },
+        ],
+    );
+
+    // Persisting while disconnected stores both overrides and updates cached current_value.
+    app.agent_chat.state = Some(State::Off);
+    set_agent_config_option(&mut app, "claude-custom", "mode", "bypassPermissions");
+    set_agent_config_option(&mut app, "claude-custom", "effort", "max");
+    let effective = effective_config_options(&app, "claude-custom");
+    assert_eq!(effective[0].current_value, "bypassPermissions");
+    assert_eq!(effective[1].current_value, "max");
+
+    // Reconnecting and receiving the backend's default snapshot restores each saved option in turn.
+    app.agent_chat.state = Some(State::Ready);
+    let snapshot = vec![
+        acp::ConfigOption {
+            id: "mode".into(),
+            name: "Session mode".into(),
+            description: String::new(),
+            category: "mode".into(),
+            current_value: "default".into(),
+            options: vec![
+                acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "bypassPermissions".into(), name: "YOLO".into(), description: String::new(), group: None },
+            ],
+        },
+        acp::ConfigOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            description: String::new(),
+            category: "thought_level".into(),
+            current_value: "medium".into(),
+            options: vec![
+                acp::ConfigChoice { value: "medium".into(), name: "Medium".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "max".into(), name: "Max".into(), description: String::new(), group: None },
+            ],
+        },
+    ];
+    script.report(Event::ConfigOptions(snapshot.clone()));
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c == "set_config_option: mode=bypassPermissions"), "{:?}", script.calls());
+
+    let mut second_snap = snapshot;
+    second_snap[0].current_value = "bypassPermissions".into();
+    script.report(Event::ConfigOptionFinished { id: "mode".into(), result: Ok(second_snap) });
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c == "set_config_option: effort=max"), "{:?}", script.calls());
+}

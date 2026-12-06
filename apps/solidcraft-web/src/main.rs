@@ -1705,18 +1705,24 @@ mod web {
                             // browser's files window. A command that reads another kind of file
                             // (Insert DXF or SVG, an image, a mesh, settings) gets a file dialog
                             // offering that kind, and runs on the picked file.
-                            pick_open: Some(Box::new(move |exts: &[&str]| match disk::open_route(disk::supported(), exts) {
-                                disk::OpenRoute::Disk => Box::pin(disk::pick_open(&opener)),
-                                disk::OpenRoute::Upload => Box::pin(files::pick_upload(&opener, exts)),
-                                disk::OpenRoute::Panel => {
-                                    panel.panel.set(true);
-                                    Box::pin(std::future::ready(None))
+                            pick_open: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+                                // The browser offers the files of every group the command names: its
+                                // dialog has one list of types, not a filter per kind of file.
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
+                                let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
+                                match disk::open_route(disk::supported(), &exts) {
+                                    disk::OpenRoute::Disk => Box::pin(disk::pick_open(&opener)),
+                                    disk::OpenRoute::Upload => Box::pin(files::pick_upload(&opener, &exts)),
+                                    disk::OpenRoute::Panel => {
+                                        panel.panel.set(true);
+                                        Box::pin(std::future::ready(None))
+                                    }
                                 }
                             })),
                             // A design is saved to a file the user picks, or kept in the browser
                             // where the browser can't pick one; everything else is downloaded.
                             pick_save: Some(Box::new(move |name: &str, exts: &[&str]| {
-                                let design = exts.contains(&solidcraft_engine::io::DESIGN_EXT);
+                                let design = exts.contains(&solidcraft_engine::io::DESIGN_EXT) || exts.contains(&solidcraft_engine::io::DRAWING_EXT);
                                 match disk::save_target(disk::supported(), design) {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {

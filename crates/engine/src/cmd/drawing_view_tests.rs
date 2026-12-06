@@ -8,8 +8,8 @@ use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::view::{Diagonal, QuarterTurn};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_view::ProjectedSide;
-use solidcraft_geom::paper::NoPictures;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::{NoPictures, ObjectKind};
 
 use super::*;
 use crate::drawing_scene::tests::{
@@ -3428,6 +3428,68 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
 }
 
+/// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is
+/// 20 mm tall on its sheet, 40 with an overlay of the design's placement. Inspect says what each
+/// overlay draws; a projected view follows its parent's overlays until it sets its own, `[]` too.
+#[test]
+fn an_overlay_grows_its_views_boundary_and_projected_views_follow_it() {
+    let (mut s, view, hinge) = hinge_pair();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    assert!((height(&mut s, view) - 20.0).abs() < 1e-6);
+    let steps = s.undo.len();
+    let reply = edit_view(&mut s, view, json!({"overlays": ["designed", [{"joint": "Hinge", "values": [45]}]]}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["overlays"]), steps + 1));
+    assert!((height(&mut s, view) - 40.0).abs() < 1e-6);
+    let overlays = inspect_view(&mut s, view)["settings"]["overlays"].clone();
+    let saved = json!(["designed", {"joints": [{"joint": hinge, "values": [std::f64::consts::FRAC_PI_4]}]}]);
+    assert_eq!((&overlays["value"], &overlays["from"], &overlays["set"]), (&saved, &json!("this"), &saved), "{overlays}");
+    assert_eq!(overlays["drawn"][0], json!({}), "{overlays}");
+    assert_eq!(overlays["drawn"][1]["drawn"], json!([{"joint": hinge, "name": "Hinge", "values": [45.0]}]), "{overlays}");
+    let (_, below) = create(&mut s, PROJECTED, json!({"parent": ids::encode(view), "side": "below", "place": {"at": [150, 60]}}));
+    let followed = inspect_view(&mut s, below)["settings"]["overlays"].clone();
+    assert_eq!((&followed["value"], &followed["from"]), (&saved, &json!("parent")), "{followed}");
+    edit_view(&mut s, below, json!({"overlays": []}));
+    let own = inspect_view(&mut s, below)["settings"]["overlays"].clone();
+    assert_eq!((&own["value"], &own["from"]), (&json!([]), &json!("this")), "{own}");
+}
+
+/// A base view with no scale is fitted to what it draws, its overlays included, as its boundary
+/// holds them: the hinge posed with its leaf up (40 x 20 mm from the top) with an overlay of the
+/// design's placement (the leaf flat beyond it, off the model's middle) takes a smaller preset than
+/// the posed hinge alone, and its boundary stays inside the sheet's drawing space.
+#[test]
+fn a_base_view_fits_its_overlays_as_well_as_its_own_parts() {
+    let (mut s, ..) = hinge_pair();
+    let up = json!([{"joint": "Hinge", "values": [90]}]);
+    let posed = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up})).0;
+    let overlaid = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up, "overlays": ["designed"]})).0;
+    let factor = |made: &Value| made["scale"]["factor"].as_f64().unwrap();
+    assert!(factor(&overlaid) < factor(&posed), "{overlaid} {posed}");
+    assert_eq!(overlaid["scale"]["fitted"], true, "{overlaid}");
+    assert!(overlaid.get("outside").is_none(), "{overlaid}");
+}
+
+/// Overlays keep their limits when asked for, as on reading: a 9th is refused before any joint is
+/// looked up, and each is a position `pose` takes. A shaded view doesn't draw overlays yet: an edit
+/// that would give one to it, or make an overlaid view shaded, is refused, and the view is unchanged.
+#[test]
+fn overlays_keep_their_limits_and_shaded_views_refuse_them() {
+    let (mut s, view, _) = hinge_pair();
+    let posed = json!([{"joint": "Hinge", "values": [90]}]);
+    let e = edit_refused(&mut s, view, json!({"overlays": vec![posed.clone(); 9]}));
+    assert!(e.contains("at most 8 overlays"), "{e}");
+    edit_view(&mut s, view, json!({"overlays": vec![posed.clone(); 8]}));
+    let e = edit_refused(&mut s, view, json!({"overlays": [[{"joint": "No such joint", "values": [1]}]]}));
+    assert!(e.contains("No such joint"), "{e}");
+    let e = edit_refused(&mut s, view, json!({"visual_style": "shaded"}));
+    assert!(e.contains("not supported yet: a shaded view with overlays"), "{e}");
+    edit_view(&mut s, view, json!({"overlays": null}));
+    edit_view(&mut s, view, json!({"visual_style": "shaded"}));
+    let e = edit_refused(&mut s, view, json!({"overlays": [posed]}));
+    assert!(e.contains("not supported yet: a shaded view with overlays"), "{e}");
+    assert_eq!(saved(&s, view).settings.overlays, None);
+}
+
 /// Drawing a view in a position of its own changes nothing in the design: the joint keeps its value,
 /// the occurrences their placements, and nothing is left moved. The edit is one undo step.
 #[test]
@@ -5624,17 +5686,65 @@ fn a_default_section_view_moves_on_past_a_view_on_its_place() {
     assert_clear_and_on_the_sheet(&mut s, section, "moved on up");
 }
 
-/// With no clear place along its side, a default section view keeps the place beside its parent and
-/// `drawing.check` lists it, as before (B24, plan A). A 40 x 30 x 60 mm block drilled 10 mm through
+fn view_boundary_in_scene(s: &Session, id: u64) -> Aabb2 {
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(s, drawing, saved(s, id).sheet).unwrap();
+    scene.objects.iter().find(|object| object.object == id && object.kind == ObjectKind::View).unwrap().boundary_mm.unwrap()
+}
+
+#[test]
+fn a_default_section_view_moves_back_inside_the_drawing_space() {
+    // At 1:2 the parent is 50 x 10 and the section is 50 x 25. The 20 mm gap puts the section
+    // 13 mm past the top border or 13 mm into the compact title block. At y=265 the section
+    // would need to come back 28 mm to fit, more than the gap to its parent permits.
+    for (at, projection, min, max, outside) in [
+        ([210.0, 250.0], "third", [185.0, 262.0], [235.0, 287.0], false),
+        ([350.0, 96.0], "first", [325.0, 59.0], [375.0, 84.0], false),
+        ([210.0, 265.0], "third", [185.0, 290.0], [235.0, 315.0], true),
+    ] {
+        let mut s = block();
+        run(&mut s, "drawing.create", json!({"projection": projection}));
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "compact"}));
+        let (_, parent) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": at}));
+        let line = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+        let (_, section) = create(&mut s, SECTION, json!({"parent": ids::encode(parent), "line": line}));
+        let actual = view_boundary_in_scene(&s, section);
+        assert!((actual.min - Vec2::from(min)).len() < EPS && (actual.max - Vec2::from(max)).len() < EPS, "from {at:?}: {actual:?}");
+        let check = run(&mut s, "drawing.check", json!({"sheet": "Sheet 1"}));
+        let findings = check["findings"].as_array().unwrap().iter().filter(|f| f["object"] == json!({"kind": "view", "id": ids::encode(section)}));
+        let kinds: Vec<&str> =
+            findings.filter_map(|f| f["kind"].as_str()).filter(|kind| matches!(*kind, "outside_sheet" | "overlapping_views")).collect();
+        assert_eq!(kinds, if outside { &["outside_sheet"][..] } else { &[] }, "from {at:?}: {check}");
+    }
+}
+
+#[test]
+fn a_default_auxiliary_view_moves_back_inside_the_drawing_space_along_its_projectors() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 40, "body_name": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[60, 15, 40]], "distance": 15, "body": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (_, parent) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [210, 181]}));
+    let (_, aux) = create(&mut s, AUXILIARY, json!({"parent": ids::encode(parent), "face": {"point": [52.5, 15.0, 32.5]}}));
+    // The unfolded lower left is [250, 221]. The 45-degree projectors keep x - y = 29
+    // there as the view slides down and left until its top touches the border.
+    let actual = view_boundary_in_scene(&s, aux);
+    assert!((actual.max.y - 287.0).abs() < EPS && (actual.min.x - actual.min.y - 29.0).abs() < EPS, "{actual:?}");
+    assert_clear_and_on_the_sheet(&mut s, aux, "moved down and left along the projectors");
+}
+
+/// A default section view seeks a clear place along its side and `drawing.check` lists it if none
+/// fits. A 40 x 30 x 60 mm block drilled 10 mm through
 /// along z, its standard views at their fitted scale (third angle on ANSI B, first angle on A3), and
 /// a full section of the top view across the hole. Every section keeps the top view's x range, so it
 /// is never moved sideways off its projectors. Looking toward the front view its place shares paper
 /// with the front view, and the way on past it leaves the drawing space: in third angle 20 mm below
 /// the front view puts the section's 60 mm under the 10 mm border, and in first angle 20 mm above it
 /// puts the section's bottom past the 287 mm top of A3's drawing space. Looking the other way the
-/// place is already off the paper. So all four keep their place and are listed.
+/// default place is outside the border. Closing the gap brings the third-angle section inside,
+/// while the first-angle section still cannot fit on its side.
 #[test]
-fn a_default_section_view_without_room_keeps_its_place_and_is_listed() {
+fn a_default_section_view_only_moves_when_there_is_room_on_its_side() {
     for projection in ["third", "first"] {
         for arrows in ["left", "right"] {
             let mut part = Session::default();
@@ -5658,6 +5768,10 @@ fn a_default_section_view_without_room_keeps_its_place_and_is_listed() {
             let theirs = inspect_view(&mut s, top);
             let (their_lo, their_hi) = (point(&theirs["boundary_mm"]["min"]), point(&theirs["boundary_mm"]["max"]));
             assert!((lo.x - their_lo.x).abs() < EPS && (hi.x - their_hi.x).abs() < EPS, "{case}: lined up with the top view: {made} {theirs}");
+            if projection == "third" && arrows == "right" {
+                assert_clear_and_on_the_sheet(&mut s, section, &case);
+                continue;
+            }
             // beside the top view, 20 mm past it, on the side the projection gives
             let gap = if lo.y > their_hi.y { lo.y - their_hi.y } else { their_lo.y - hi.y };
             assert!((gap - 20.0).abs() < EPS, "{case}: kept 20 mm past the top view: {made} {theirs}");

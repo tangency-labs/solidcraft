@@ -101,9 +101,10 @@ pub struct Request {
     /// Insert the file as a mesh whatever its extension says: a PLY goes to `pointcloud.insert`
     /// unless the person chose Insert Mesh for it (then it needs its faces).
     pub mesh: bool,
-    /// Insert the board this file (a zip, or any file in its folder) belongs to: its Gerber and
-    /// Excellon files as one (`file.insert_gerber` with the file as its `set`).
-    pub gerber: bool,
+    /// Insert it as a printed circuit board: a board's fabrication files as one (a zip, a folder,
+    /// or any file in the folder: `file.insert_gerber` with the file as its `set`), or a KiCad
+    /// board, which that command inserts and links to its file.
+    pub pcb: bool,
     /// The level the caller's own `param_check` named and the warnings it found before the run:
     /// the reply says both (#9184).
     pub(crate) param_check: Option<(solidcraft_engine::schema::ParamCheck, Vec<String>)>,
@@ -162,7 +163,7 @@ impl Request {
             chat_turn: None,
             app_only: false,
             mesh: false,
-            gerber: false,
+            pcb: false,
             param_check: None,
             note: None,
             serial: crate::operations::serial(),
@@ -219,7 +220,7 @@ impl Request {
         match &self.kind {
             Kind::Open if self.plugin_import => ("file.import", self.params()),
             Kind::Open => ("doc.open", self.open_params()),
-            Kind::Insert if self.gerber => {
+            Kind::Insert if self.pcb => {
                 let mut params = self.options.clone();
                 params.insert("set".into(), json!(self.path));
                 ("file.insert_gerber", Value::Object(params))
@@ -390,6 +391,15 @@ const STAGED_THUMBNAIL_TRIANGLES: usize = 1_000_000;
 
 /// How long a frame spends on a staged STEP import.
 const STAGED_FRAME_MS: f64 = 30.0;
+
+/// Whether the design a board was picked for is no longer the one being worked in. The browser has
+/// no queue for an insert that waits, so a board picked in another design is refused there, and
+/// the window says so, instead of the board landing somewhere the person did not pick (#26309).
+/// The desktop queues the insert and lands it in its own tab, so it asks this nowhere.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code, reason = "the browser's rule, used there and tested here"))]
+fn board_tab_gone(asked: Option<u64>, active: u64) -> bool {
+    asked.is_some_and(|tab| tab != active)
+}
 
 /// Files read in stages: STEP to insert or open (not IGES, FreeCAD or Rhino, which are first
 /// restated as STEP), by the reader the request names, and designs to open (#10198).
@@ -774,16 +784,28 @@ pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     let _ = begin_request(app, request);
 }
 
-/// Insert PCB: insert the board the picked `path` belongs to, beside the window. On the `web`
-/// only a zip is taken: some browsers (iPhone, iPad) don't filter the picker, and one uploaded
-/// file would be read with whatever else was uploaded before.
+/// Insert PCB: insert the board the picked `path` is, or belongs to, beside the window. A KiCad
+/// board is asked about first, with the rows File → Open shows for it, and then goes in as the
+/// board component linked to its file; a board's fabrication files go in as the one set they are.
+/// On the `web` only a zip or a board is taken: some browsers (iPhone, iPad) don't filter the
+/// picker, and an uploaded fabrication file would be read with whatever else was uploaded before.
 pub(crate) fn insert_board(app: &mut SolveApp, path: &str, web: bool) {
-    if web && !solidcraft_engine::io::is_zip_path(path) {
-        app.set_status(tr!("ui.insert_pcb.web_zip"), true);
+    let board = solidcraft_engine::io::is_kicad_path(path);
+    // A project file stands for the board beside it, which the browser does not have.
+    let project = std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("kicad_pro"));
+    if web && (project || (!board && !solidcraft_engine::io::is_zip_path(path))) {
+        let refused = if project { "ui.insert_pcb.web_project" } else { "ui.insert_pcb.web_zip" };
+        let text = solidcraft_ui_text::tr_by_id(refused).to_string();
+        app.set_status(text, true);
+        return;
+    }
+    // The board's own options (its copper, silkscreen, models...), and the dialog starts the
+    // insert itself.
+    if board && crate::import_options::ask_board_insert(app, path) {
         return;
     }
     let mut request = Request::new(path, Kind::Insert);
-    request.gerber = true;
+    request.pcb = true;
     if let Err(e) = begin_request(app, request) {
         app.set_status(e, true);
     }
@@ -866,9 +888,16 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             return Ok(());
         }
         let r = match &request.kind {
-            Kind::Insert if request.gerber => {
-                let (command, params) = request.command();
-                app.run(command, params)
+            Kind::Insert if request.pcb => {
+                // The board goes into the design whose tab asked for it, as the native queue sees to
+                // it: the browser has no queue for one that waits, so it says so instead of putting
+                // the board into a design the person did not pick (#26309).
+                if board_tab_gone(request.tab, app.docs.active_tab()) {
+                    Err(tr!("ui.insert_pcb.design_gone").to_string())
+                } else {
+                    let (command, params) = request.command();
+                    app.run(command, params)
+                }
             }
             // A failed import is the request's answer, as a staged one's is.
             Kind::Insert => app.insert_path_with(&request.path, &request.options, request.mesh).map(|()| Value::Null),
@@ -969,7 +998,16 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
         if !request.options.is_empty() && !only_auto_verify {
             return Ok(false);
         }
-        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &request.path))
+        // A drawing file whose design is open already opens on that design's tab.
+        let design = if solidcraft_engine::io::is_drawing_path(&request.path) {
+            match solidcraft_engine::cmd::drawing_file::design_of(&request.path) {
+                Some(design) => design,
+                None => return Ok(false),
+            }
+        } else {
+            request.path.clone()
+        };
+        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))
     });
     match reused {
         Ok(false) => false,
@@ -979,9 +1017,31 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
             if request.auto_verify {
                 crate::verify_job::start_after_reuse(app);
             }
+            let drawing_file = if solidcraft_engine::io::is_drawing_path(&request.path) {
+                match app.run("drawing.open_file", json!({"path": request.path})) {
+                    Ok(joined) => {
+                        if let Some(id) = joined["drawing"].as_str().and_then(solidcraft_engine::doc::ids::decode) {
+                            crate::drawing_workspace::show_drawing_file(app, id);
+                        }
+                        app.home.add_recent(&request.path);
+                        Some(joined)
+                    }
+                    Err(e) => {
+                        app.set_status(e.clone(), true);
+                        request.answer(Err(e));
+                        return true;
+                    }
+                }
+            } else {
+                None
+            };
             let s = &app.session;
-            request.answer(Ok(json!({"path": request.path, "features": s.doc.features.len(),
-                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name})));
+            let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
+                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+            if let Some(joined) = drawing_file {
+                reply["drawing_file"] = joined;
+            }
+            request.answer(Ok(reply));
             true
         }
         Err(e) => {
@@ -1081,7 +1141,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         chat_turn: req.chat_turn,
         app_only: req.app_only,
         mesh: false,
-        gerber: false,
+        pcb: false,
         param_check,
         note: None,
         serial: crate::operations::serial(),
@@ -2489,6 +2549,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                    // A drawing file opens the design it draws on the drawing.
+                    if let Some(id) =
+                        made.result.pointer("/drawing_file/drawing").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
+                    {
+                        crate::drawing_workspace::show_drawing_file(app, id);
+                    }
                 }
                 if !request.insert() {
                     app.say_link_open_warning(&made.result);
@@ -2785,6 +2851,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A board picked in a design that is no longer the one being worked in is refused, and a
+    /// board picked in the design being worked in goes in: the browser's rule, which the window
+    /// reports with `ui.insert_pcb.design_gone` (#26309).
+    #[test]
+    fn a_board_asked_for_in_another_design_is_refused() {
+        assert!(board_tab_gone(Some(2), 3));
+        assert!(!board_tab_gone(Some(3), 3), "the design that asked for it takes the board");
+        assert!(!board_tab_gone(None, 3), "an insert with no tab is the shown design's");
+    }
 
     /// A plugin answering `invalid_input` for the file is refusing it, as an importer built
     /// against the first plugin API had to: its reason reaches the window like an `unsupported`
@@ -3126,6 +3202,45 @@ M30
         let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
     }
 
+    /// Insert PCB takes a KiCad board as it takes its fabrication files: the same button, the same
+    /// command, and the board goes into the design being worked in, linked to its file, with no
+    /// design of its own to hold it (#26309).
+    #[test]
+    fn insert_pcb_inserts_a_picked_kicad_board_into_the_design() {
+        const BOARD: &str = r#"(kicad_pcb (general (thickness 2))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (segment (start 1 2) (end 10 2) (width 0.3) (layer "F.Cu") (net 1)))"#;
+        let dir = std::env::temp_dir().join(format!("solidcraft-insert-pcb-board-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = dir.join("amp.kicad_pcb");
+        std::fs::write(&board, BOARD).unwrap();
+        let picked = board.to_string_lossy().into_owned();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let boxes = h.app.session.doc.components.len();
+        h.app.services.pick_open = Some(Box::new(move |_| Box::pin(std::future::ready(Some(picked.clone())))));
+        h.app.start("file.insert_gerber");
+        h.frames(3);
+        // The board's own options are asked first, exactly as File → Open asks them for it.
+        let ask = h.app.import_options.clone().unwrap_or_else(|| panic!("the board was inserted without its options"));
+        assert_eq!((ask.values.format, ask.insert), ("kicad", true), "Insert PCB inserts it, beside the window");
+        assert_eq!(h.app.import_options.as_ref().and_then(|ask| ask.tab), Some(h.app.docs.active_tab()));
+        assert!(h.app.file_load.idle(), "nothing is read before the options are chosen");
+        h.step(&json!({"click": {"handle": "import_options:ok"}})).unwrap();
+        h.settle();
+        let c = h.app.session.doc.components.iter().find(|c| c.name == "amp").unwrap_or_else(|| panic!("no board: {:?}", h.app.status));
+        let link = h.app.session.doc.links.get(&c.id).unwrap_or_else(|| panic!("the board is not linked to its file: {:?}", h.app.session.doc.links));
+        assert!(link.path.ends_with("amp.kicad_pcb"), "{link:?}");
+        // In the design that was open, in one undo step of its own.
+        assert_eq!(h.app.session.doc.components.len(), boxes + 1);
+        assert!(h.app.session.path.is_none(), "the design it went into is the one that was open");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.components.len(), boxes, "one undo takes the board out again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_ply_is_a_point_cloud_unless_inserted_as_a_mesh() {
         let mut request = Request::new("scan.ply", Kind::Insert);
@@ -3133,10 +3248,15 @@ M30
         assert_eq!(Request::new("scan.ply", Kind::Open).command().0, "doc.open");
         request.mesh = true;
         assert_eq!(request.command().0, "file.insert_mesh");
-        // Insert PCB: the picked file is the board's set.
+        // Insert PCB: the picked file is the board's set, and a picked board is what that command
+        // inserts and links to its file.
         let mut request = Request::new("board.zip", Kind::Insert);
-        request.gerber = true;
+        request.pcb = true;
         assert_eq!(request.command(), ("file.insert_gerber", json!({"set": "board.zip"})));
+        let mut request = Request::new("amp.kicad_pcb", Kind::Insert);
+        request.pcb = true;
+        request.options.insert("copper".into(), json!("none"));
+        assert_eq!(request.command(), ("file.insert_gerber", json!({"set": "amp.kicad_pcb", "copper": "none"})));
     }
 
     /// A FreeCAD file comes in as its rebuilt features; with the preference off, as its solids in
