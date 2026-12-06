@@ -495,6 +495,8 @@ fn pieces(
                     _ => true,
                 };
                 if !(one_size && one_side) {
+                    // a turn scheduled elsewhere must not join these pieces either
+                    apart.extend(seam_faces_at(k, b, at, e, n)?);
                     continue;
                 }
                 let Some(end) = chain_end(b, edges, e, n, at)? else {
@@ -622,8 +624,8 @@ fn pieces(
 /// The chain edge `e` continued across its end `at` where the seams of both its faces end
 /// together (a mitre between two tubes, both tubes' seams on the mitre's plane): `at`'s other
 /// edges are N, between the same two faces as `e` and G1 with it at `at` (within
-/// `ang_tol_deg`), and two or more seams of those faces (each with both its sides on one of
-/// them). N; `None` otherwise, for a closed `e` or N, and where one seam alone ends there
+/// `ang_tol_deg`), and a seam of each of those faces (each with both its sides on it). N;
+/// `None` otherwise, for a closed `e` or N, and where one seam alone ends there
 /// ([`side_edgeuse_across_seam_vertex`] reads that).
 ///
 /// # Errors
@@ -644,7 +646,8 @@ fn across_seams(
         return Ok(None);
     };
     let mut next = None;
-    let mut seams = 0_usize;
+    // the seams on `f` and on `g`
+    let mut seams = [0_usize; 2];
     for x in vertex::edges(b, at, None)? {
         if x == e {
             continue;
@@ -652,7 +655,9 @@ fn across_seams(
         let on = edge::faces(b, x, None)?;
         if let [h] = on.as_slice() {
             if (*h == f || *h == g) && edge::is_seam(k, b, x)? {
-                seams += 1;
+                if let Some(s) = seams.get_mut(usize::from(*h == g)) {
+                    *s += 1;
+                }
                 continue;
             }
         }
@@ -664,7 +669,9 @@ fn across_seams(
     let Some(n) = next else {
         return Ok(None);
     };
-    if seams < 2 || edge::is_closed(b, n)? {
+    // one seam of each face: two seams of one face are that face's seam running through the
+    // vertex, a touch ([`seam_touch`] reads it)
+    if seams.contains(&0) || edge::is_closed(b, n)? {
         return Ok(None);
     }
     let mut on_n = edge::faces(b, n, None)?;

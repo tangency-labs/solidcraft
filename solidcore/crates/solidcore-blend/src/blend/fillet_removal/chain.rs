@@ -161,12 +161,7 @@ const CROSSING_SINE: f64 = 0.034_899_496_702_500_97;
 /// `None` for another kind, or for a point on a sphere's centre or a cylinder's axis.
 fn onto(q: &BlendQuadric, x: Point3) -> Option<Point3> {
     match q.kind {
-        QuadricKind::Plane => Some(x - q.dir * (x - q.point).dot(q.dir)),
-        QuadricKind::Sphere => Some(q.point + (x - q.point).unitize().ok()? * q.radius),
-        QuadricKind::Cylinder => {
-            let foot = q.point + q.dir * (x - q.point).dot(q.dir);
-            Some(foot + (x - foot).unitize().ok()? * q.radius)
-        }
+        QuadricKind::Plane | QuadricKind::Sphere | QuadricKind::Cylinder => q.foot(x),
         _ => None,
     }
 }
@@ -412,8 +407,11 @@ fn lens_plan(
     let quadric = |s: &crate::surface::surface::Surface| {
         BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
     };
-    let (Ok(q0), Ok(q1)) = (quadric(surfaces[0]), quadric(surfaces[1])) else {
-        return Ok(None);
+    // a support off its quadric is no lens's; a stop asked for is passed on
+    let (q0, q1) = match (quadric(surfaces[0]), quadric(surfaces[1])) {
+        (Ok(q0), Ok(q1)) => (q0, q1),
+        (Err(e), _) | (_, Err(e)) if e.is_cancelled() => return Err(e),
+        _ => return Ok(None),
     };
     let Some(cyl) = [q0, q1]
         .into_iter()

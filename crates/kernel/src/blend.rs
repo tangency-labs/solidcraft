@@ -1636,8 +1636,8 @@ fn closes_at(rec: &Faces, e: usize, v: u32) -> bool {
 /// on the other, the tubes tangent where it turns over; there it is two edges, each a blend
 /// takes on its own (a round cannot pass from one side of the faces to the other), as a part
 /// another CAD made has them. The history is over `body`'s own operands (`body`'s composed with
-/// the cut's), the operation that made it having taken `operands`, and nothing else of `body`
-/// is kept: the caller carries what its operands' faces stood for over afterwards. `None` where
+/// the cut's), the operation that made it having taken `operands`; its unchecked faces
+/// ([`Body::unchecked_faces`]) stay unchecked, and nothing else of `body` is kept: the caller carries what its operands' faces stood for over afterwards. `None` where
 /// no edge turns over (or the body is none the kernel holds, or the cut does not apply); `body`
 /// stands then.
 pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Option<Body>> {
@@ -1668,7 +1668,16 @@ pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Opti
     };
     let (record, _) = split.to_record().map_err(|e| crate::body::ops_failure("cutting edges where their crease turns over", e))?;
     let history = crate::record::from_ops_edit(&record, history, &BTreeSet::new());
-    let cut = Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?;
+    // each face is one of `body`'s, unchecked as it was: a cut proves nothing
+    let fast = body.unchecked_faces();
+    let unchecked: Vec<usize> = history
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { operand: 0, face } if fast.contains(face))))
+        .map(|(i, _)| i)
+        .collect();
+    let cut = Body::from_record(record)?.with_unchecked_faces(unchecked).with_history_counts(history, &crate::record::counts(&[body]))?;
     let Some(over) = body.history() else { return Ok(Some(cut.without_history())) };
     let composed = cut.history().and_then(|h| h.clone().substituted(0, over).ok());
     Ok(Some(cut.with_checked_history(composed, &crate::record::counts(operands))))

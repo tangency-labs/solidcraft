@@ -466,15 +466,16 @@ fn open_supports(
 /// the domain's size: rounding, far below any tolerance.
 const TRIM_ROUNDING: f64 = 1e-9;
 
-/// The UV trim `uv` (over `span`) on `surface` moved off the edge of the surface's domain
-/// where its certified box reaches that edge, or past it by no more than rounding
+/// The UV trim `uv` (over `span`) on `surface` moved back inside the surface's domain where
+/// its certified box runs past the edge of a closed direction by no more than rounding
 /// ([`TRIM_ROUNDING`]), and the other side leaves room: moved so that it stays that margin
 /// inside. A trim projected onto a closed surface from a point on its seam ends on the
 /// seam's side of the domain, and the lift of a trim is certified only on a part that keeps
 /// inside the domain (past it, a closed surface wraps round); the outward rounding of the
-/// part at the trim's end reaches past the edge. Moving it by the margin moves the trim by
-/// far less than any edge's tolerance. `None` where the trim keeps that far inside already,
-/// has no certified box, runs past by more, or reaches both edges.
+/// part at the trim's end reaches past the edge. The move is at most twice the margin, far
+/// less than any edge's tolerance, and the removal's check of the result still refuses a
+/// trim it takes off its edge. `None` where the trim's box keeps inside (or the direction is
+/// open), it has no certified box, runs past by more, or reaches both edges.
 ///
 /// # Errors
 /// Those of the box, the domain and moving the curve.
@@ -489,9 +490,16 @@ fn trim_inside_domain(
     };
     let dom = surface.natural_uv_domain_with_nurb(k)?;
     let margin = TRIM_ROUNDING * (1.0 + dom.max_dimension());
-    // the step along one direction that keeps [lo, hi] `margin` inside [dlo, dhi]
-    let step = |lo: f64, hi: f64, dlo: f64, dhi: f64| -> Option<f64> {
-        let (low, high) = (lo < dlo + margin, hi > dhi - margin);
+    // only a closed direction wraps round past its domain's edge
+    let (closed_u, _) = surface.is_closed(k, &dom, SurfParamType::U, None, false)?;
+    let (closed_v, _) = surface.is_closed(k, &dom, SurfParamType::V, None, false)?;
+    // the step along one direction that keeps [lo, hi] `margin` inside [dlo, dhi], where the
+    // trim's box reaches past one edge (a trim inside stays as it is)
+    let step = |closed: bool, lo: f64, hi: f64, dlo: f64, dhi: f64| -> Option<f64> {
+        if !closed {
+            return Some(0.0);
+        }
+        let (low, high) = (lo < dlo, hi > dhi);
         match (low, high) {
             (false, false) => Some(0.0),
             (true, false) => {
@@ -507,8 +515,8 @@ fn trim_inside_domain(
     };
     let (lo, hi) = (bounds.min(), bounds.max());
     let (Some(du), Some(dv)) = (
-        step(lo.x, hi.x, dom.min().x, dom.max().x),
-        step(lo.y, hi.y, dom.min().y, dom.max().y),
+        step(closed_u, lo.x, hi.x, dom.min().x, dom.max().x),
+        step(closed_v, lo.y, hi.y, dom.min().y, dom.max().y),
     ) else {
         return Ok(None);
     };

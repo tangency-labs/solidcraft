@@ -4055,6 +4055,93 @@ fn a_mitred_elbows_halves_are_blended_and_deleted_as_one_face_each() {
     }
 }
 
+/// A blend of a half of a mitred elbow's edge, split across at y = 0 into two sections joined by
+/// a cross edge (as Split Face, or a blend another CAD made, leaves it), is deleted by picking
+/// both: the half comes back as an exact ellipse on the mitre's plane x + z = 80, cut where the
+/// cross edge ended, and the elbow's volume.
+#[test]
+fn a_mitred_elbows_half_blend_split_in_two_is_deleted_whole() {
+    let elbow =
+        mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap());
+    let volume = measure(&elbow).unwrap().volume;
+    let r = elbow.record();
+    let inner: Vec<Vec3> = (0..r.edges.len())
+        .map(|e| crate::heal::edge_points(r, e as u32))
+        .filter(|pts| pts.iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6) && pts.iter().all(|p| p.x > -1e-6))
+        .filter_map(|pts| pts.get(2).copied())
+        .collect();
+    assert!(!inner.is_empty(), "the inner half of the mitre");
+    for (kind, blended) in [("fillet", fillet(&elbow, &inner, 5.0)), ("chamfer", chamfer(&elbow, &inner, 2.5))] {
+        let b = blended.unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let made: Vec<usize> = b
+            .history()
+            .unwrap_or_else(|| panic!("{kind}: no history"))
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.change == crate::history::Change::Generated)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(made.len(), 1, "{kind}: {made:?}");
+        let across = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let (split, from) = split_faces_with_map(&b, &made, &SplitTool::Plane(across)).unwrap_or_else(|e| panic!("{kind}, split at y = 0: {e}"));
+        let sections: Vec<usize> = (0..from.len()).filter(|f| made.contains(&from[*f])).collect();
+        assert_eq!(sections.len(), 2, "{kind}: the blend's sections {sections:?}");
+        let healed = delete_faces(&split, &sections).unwrap_or_else(|e| panic!("{kind}, deleting both sections: {e}"));
+        assert!(healed.validity().is_empty(), "{kind}: {:?}", healed.validity());
+        let got = measure(&healed).unwrap().volume;
+        assert!(rel(got, volume) < 1e-6, "{kind}: volume {got}, the elbow's {volume}");
+        // the inner half back on the mitre's plane, cut where the cross edge ended (y = 0)
+        let h = healed.record();
+        let back: Vec<Vec<Vec3>> = (0..h.edges.len())
+            .map(|e| crate::heal::edge_points(h, e as u32))
+            .filter(|pts| pts.iter().all(|p| p.x > -1e-6) && pts.iter().any(|p| p.x > 1.0) && pts.iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-3))
+            .collect();
+        assert!(back.len() >= 2, "{kind}: the inner half's edges {back:?}");
+        for pts in &back {
+            let off = pts.iter().map(|p| (p.x + p.z - 80.0).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-6, "{kind}: an edge of the inner half {off} off the mitre's plane");
+            let tube = pts.iter().map(|p| ((p.x * p.x + p.y * p.y).sqrt() - 40.0).abs()).fold(0.0, f64::max);
+            assert!(tube < 1e-6, "{kind}: an edge of the inner half {tube} off the upright tube");
+        }
+        assert!(
+            h.vertices.iter().any(|v| {
+                let p = Vec3::from(v.point);
+                p.y.abs() < 1e-6 && p.x > 1.0 && (p.x + p.z - 80.0).abs() < 1e-6
+            }),
+            "{kind}: no vertex where the cross edge ended"
+        );
+    }
+}
+
+/// A round built fast and not proved stays unchecked through a boolean whose result has its
+/// edges cut where their crease turns over (a mitre between two tubes): the cut rebuilds the
+/// body, and the faces' certainty goes with them.
+#[test]
+fn a_crease_cut_keeps_an_operands_unchecked_round_unchecked() {
+    use crate::rigor::{Rigor, with_rigor};
+    // a tee low down on the upright tube, its quartic edge rounded fast
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap();
+    let arm = cylinder(Vec3::new(0.0, 0.0, 20.0), Vec3::Y, 15.0, 70.0).unwrap();
+    let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+    let level = cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap();
+    let (upright, elbow) = with_rigor(Rigor::Fast, || {
+        let upright = fillet(&tee, &[Vec3::new(0.0, 40.0, 35.0)], 2.0).unwrap();
+        let elbow = mitred_elbow(&upright, &level);
+        (upright, elbow)
+    });
+    assert!(!upright.unchecked_faces().is_empty(), "the round comes back unchecked");
+    let r = elbow.record();
+    for y in [40.0, -40.0] {
+        let tip = Vec3::new(0.0, y, 80.0);
+        assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "the mitre's edge is cut at {tip:?}");
+    }
+    let unchecked = elbow.unchecked_faces();
+    assert_eq!(unchecked.len(), upright.unchecked_faces().len(), "the round's faces stay unchecked: {unchecked:?}");
+    let blends = crate::rigor::blend_face_indices(r);
+    assert!(unchecked.iter().all(|f| blends.contains(f)), "unchecked {unchecked:?}, blend faces {blends:?}");
+}
+
 /// A round larger than a narrow concave round on its tangent chain is refused at once, naming
 /// that round's radius. A stem whose outline has three slight inward kinks (3, 5 and 9 degrees
 /// where its arcs meet) is joined into a bulged bar and its six corners are rounded at 2: at the
