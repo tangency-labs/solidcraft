@@ -75,7 +75,6 @@ tiny-skia = { workspace = true }
 crc32fast = { workspace = true }
 png = { workspace = true }
 solidcraft-views = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
