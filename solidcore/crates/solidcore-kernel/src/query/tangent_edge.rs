@@ -12,6 +12,7 @@
 //! | `bernstein_roots` (private) | (none) |
 //! | [`tube_regularity`], [`TubeRegularity`] | (none) |
 //! | [`side_along`], [`SideAlong`] | (none; SMLib's `EvaluateBinormal` gives one point's) |
+//! | [`crease_turns`] | (none) |
 //!
 //! **The polynomials.** Each use of the edge carries its pcurve `(u(t), v(t)) = (X, Y) / W`
 //! on the edge's own parameter `t`, and its face's surface is its NURBS form `A / w` in the
@@ -2758,7 +2759,7 @@ pub enum TubeRegularity {
         largest: Option<f64>,
     },
     /// It is neither proved regular nor proved to fold: a piece is undecided past the budget,
-    /// or the edge has no two face uses, or its curve no NURBS form, to decide it on.
+    /// or its curve has no NURBS form to decide it on.
     NotCertified,
 }
 
@@ -2769,7 +2770,7 @@ pub enum TubeRegularity {
 /// non-zero, or a blend's arc too wide for its margin). Module docs.
 fn tube_bounds(
     cn: &NurbsCurve,
-    pair: &Pair,
+    pair: Option<&Pair>,
     sigma: Ivl,
     s: Ivl,
     margin: Option<f64>,
@@ -2791,7 +2792,7 @@ fn tube_bounds(
     // upper bound needs neither the normals nor the margin, so a piece without them keeps it,
     // with no lower bound (module docs)
     let unbounded_below = Some((f64::NEG_INFINITY, kmag.hi));
-    let Some(margin) = margin else {
+    let (Some(pair), Some(margin)) = (pair, margin) else {
         return unbounded_below;
     };
     let (Ok(fa), Ok(fc)) = (pair.a.f(s), pair.c.f(s)) else {
@@ -2867,26 +2868,33 @@ enum TubeRun {
 fn tube_run(
     k: &Kernel,
     cn: &NurbsCurve,
-    pair: &Pair,
+    pair: Option<&Pair>,
     sigma: Ivl,
     d: f64,
     regular_only: bool,
+    breaks: &[f64],
 ) -> Result<TubeRun> {
     let di = Ivl::from(d);
     let (mut folds, mut undecided, mut count) = (false, false, 0usize);
     let mut least = f64::NEG_INFINITY;
-    let mut stack: Vec<(f64, f64, u32)> = pieces(&pair.breaks)
-        .into_iter()
-        .map(|(a, z)| (a, z, 0))
-        .collect();
+    let mut stack: Vec<(f64, f64, u32)> =
+        pieces(breaks).into_iter().map(|(a, z)| (a, z, 0)).collect();
     while let Some((a, z, depth)) = stack.pop() {
+        // Initial knot spans spend the same budget as pieces introduced by halving.
+        // Any unvisited span prevents a certificate of regularity for the whole edge.
+        if count == MAX_TUBE_PIECES {
+            undecided = true;
+            break;
+        }
         if count % POLL_POINTS == 0 {
             k.check_cancelled(OP)?;
         }
         count += 1;
         // a blend's margin over the piece (module docs): none for other faces; where it is not
         // bounded only |k| bounds the piece, and where it is not enclosed no halving helps
-        let (margin, enclosed) = if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        let (margin, enclosed) = if let Some(pair) =
+            pair.filter(|p| p.a.definition.is_some() || p.c.definition.is_some())
+        {
             match pair.margin(k, a, z)? {
                 Margin::Bounded(m) => (Some(m), true),
                 Margin::Loose => (None, true),
@@ -2944,9 +2952,9 @@ fn tube_run(
 ///
 /// # Errors
 ///
-/// A cancellation; those of reading the edge and its uses. An edge not between two face uses,
-/// one whose curve has no NURBS form, or whose uses' normals cannot be read, is
-/// [`TubeRegularity::NotCertified`], not an error.
+/// A cancellation; those of reading the edge and its uses. An edge whose curve has no NURBS
+/// form is [`TubeRegularity::NotCertified`]. Without two readable face normals, only the
+/// all-directions bound `d |k| < 1` can prove regularity; otherwise it is not certified.
 pub fn tube_regularity(
     k: &Kernel,
     b: &mut Brep,
@@ -2958,25 +2966,43 @@ pub fn tube_regularity(
         return Ok(TubeRegularity::NotCertified);
     };
     let pair = match Pair::of(k, b, e) {
-        Ok(Some(p)) => p,
+        Ok(p) => p,
         Err(err) if err.is_unported_or_cancelled() => return Err(err),
-        Ok(None) | Err(_) => return Ok(TubeRegularity::NotCertified),
+        Err(_) => None,
     };
     // the pair's uses are the edge's first use and its radial, on one side of the faces: the
     // normals are turned round where `eu` is on the other side (its mate is one of them)
-    let side = if eu == pair.a.eu || eu == pair.c.eu {
-        1.0
-    } else {
-        match eu1::mate(b, eu)? {
-            Some(m) if m == pair.a.eu || m == pair.c.eu => -1.0,
-            _ => return Ok(TubeRegularity::NotCertified),
+    let side = if let Some(pair) = &pair {
+        if eu == pair.a.eu || eu == pair.c.eu {
+            1.0
+        } else {
+            match eu1::mate(b, eu)? {
+                Some(m) if m == pair.a.eu || m == pair.c.eu => -1.0,
+                _ => return Ok(TubeRegularity::NotCertified),
+            }
         }
+    } else {
+        // No arc can be read. The all-directions curvature bound is independent of sense.
+        1.0
     };
     let Some(cn) = edge_nurbs(b, e)? else {
         return Ok(TubeRegularity::NotCertified);
     };
+    let ivl = edge::interval(b, e)?;
+    let mut breaks = pair
+        .as_ref()
+        .map_or_else(|| vec![ivl.min(), ivl.max()], |p| p.breaks.clone());
+    // Curvature is piecewise rational on the edge curve's knots, independently of the
+    // pcurves' knots. Include both so the work budget is spent tightening each piece.
+    breaks.extend(
+        cn.u.iter()
+            .copied()
+            .filter(|&t| t > ivl.min() && t < ivl.max()),
+    );
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
-    let least = match tube_run(k, &cn, &pair, sigma, d, false)? {
+    let least = match tube_run(k, &cn, pair.as_ref(), sigma, d, false, &breaks)? {
         TubeRun::Regular => return Ok(TubeRegularity::Regular),
         TubeRun::Undecided => return Ok(TubeRegularity::NotCertified),
         TubeRun::Folds { least } => least,
@@ -2989,7 +3015,12 @@ pub fn tube_regularity(
     if upper.is_finite() && upper > 0.0 {
         for j in (1..=8).rev() {
             let r = upper * (1.0 - det::exp2(-f64::from(j)));
-            if r < d && matches!(tube_run(k, &cn, &pair, sigma, r, true)?, TubeRun::Regular) {
+            if r < d
+                && matches!(
+                    tube_run(k, &cn, pair.as_ref(), sigma, r, true, &breaks)?,
+                    TubeRun::Regular
+                )
+            {
                 largest = Some(r);
                 break;
             }
@@ -3004,7 +3035,7 @@ pub fn tube_regularity(
 /// # Errors
 ///
 /// A cancellation or an unported routine while reading it; those of reading the edge.
-fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
+pub(crate) fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
     use crate::curve::curve::CurveKind;
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
@@ -3301,9 +3332,166 @@ pub fn side_along(
     Ok(SideAlong::Within)
 }
 
+/// Points [`crease_turns`] samples on each piece of an edge between its uses' and its curve's
+/// knots, looking for a change of the crease's side.
+const TURN_SAMPLES: usize = 16;
+
+/// Halvings that place a turn of the crease to rounding ([`crease_turns`]).
+const TURN_HALVINGS: usize = 64;
+
+/// The places strictly inside edge `e` where its crease turns over, from convex to concave: its
+/// parameter there and its point. Two tubes meeting at a mitre are tangent where the mitre's
+/// ellipse crosses the plane of their axes, and the ellipse is convex on one side of that point
+/// and concave on the other.
+///
+/// The crease's side at `t` is the sign of `(F_a x F_c) . H`: `F_a` and `F_c` the face use normals
+/// of the edge's two uses ([`Pair`]) and `H` the edge curve's derivative times `W^2`. Both normals
+/// are square to the edge, so their cross product runs along it, and it changes direction only
+/// where the normals are parallel. A sample counts only where the faces part by more than
+/// `smooth` radians, `|F_a x F_c| > sin(smooth) |F_a| |F_c|`: along a smooth edge, such as a
+/// round's side, the sign is rounding. Each piece between the uses' and the curve's knots is
+/// sampled at [`TURN_SAMPLES`] points, and each change of sign between two counted samples is
+/// halved down to rounding ([`TURN_HALVINGS`] halvings at most). The values are the middles of
+/// their enclosures: a turn is placed, not proved. A turn within a millionth of the interval
+/// of an end is a crease closing at a vertex, not a turn inside the edge.
+///
+/// Empty for an edge that is not between two face uses, or that lies between two planes.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `smooth` not in `(0, pi / 2)`;
+/// [`SolidError::Unsupported`] for an edge whose curve has no NURBS form or with more pieces than
+/// the work bound allows; [`SolidError::Cancelled`] when the kernel's cancel token is cancelled;
+/// those of [`Pair::of`] and of the evaluations.
+pub fn crease_turns(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
+    if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
+        return Err(invalid("a smooth angle in (0, pi / 2)"));
+    }
+    // two planes meet along a line at one angle
+    let mut planes = true;
+    for f in edge::faces(b, e, None)? {
+        planes &= b
+            .face(f)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    }
+    if planes {
+        return Ok(Vec::new());
+    }
+    let Some(pair) = Pair::of(k, b, e)? else {
+        return Ok(Vec::new());
+    };
+    let cn =
+        edge_nurbs(b, e)?.ok_or_else(|| unsupported("an edge whose curve has no NURBS form"))?;
+    let ivl = edge::interval(b, e)?;
+    let (t0, t1) = (ivl.min(), ivl.max());
+    let mut breaks = pair.breaks.clone();
+    breaks.extend(cn.u.iter().copied().filter(|&t| t > t0 && t < t1));
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    if breaks.len().saturating_mul(TURN_SAMPLES) > MAX_POINTS {
+        return Err(unsupported(
+            "an edge in too many pieces to look for its crease's turns",
+        ));
+    }
+    let open = det::sin(smooth);
+    let mut since_poll = POLL_POINTS;
+    // the crease's side at `t`, and whether the faces part by more than `smooth` there; `None`
+    // where a normal or the derivative is not enclosed
+    let mut side = |t: f64| -> Result<Option<(f64, bool)>> {
+        poll(k, &mut since_poll)?;
+        let s = Ivl::from(t);
+        let (fa, fc) = (pair.a.f(s)?, pair.c.f(s)?);
+        let Some(h) = curve_h(&cn, s) else {
+            return Ok(None);
+        };
+        let p = cross(fa, fc);
+        let along = dot(p, h).mid();
+        let parted = norm(p).mid() > open * norm(fa).mid() * norm(fc).mid();
+        Ok(along.is_finite().then_some((along, parted)))
+    };
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    for (s0, s1) in pieces(&breaks) {
+        for j in 0..=TURN_SAMPLES {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a sample's place on a piece: j <= TURN_SAMPLES = 16"
+            )]
+            let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
+            if let Some((along, true)) = side(t)? {
+                samples.push((t, along));
+            }
+        }
+    }
+    let margin = (t1 - t0).abs() * 1e-6;
+    let curve = edge::curve(b, e)?.ok_or_else(|| invalid("an edge without curve"))?;
+    let mut out: Vec<(f64, crate::math::Point3)> = Vec::new();
+    for w in samples.windows(2) {
+        let &[(a, sa), (z, sz)] = w else {
+            continue;
+        };
+        if sa * sz >= 0.0 {
+            continue;
+        }
+        let (mut lo, mut hi, mut s_lo) = (a, z, sa);
+        for _ in 0..TURN_HALVINGS {
+            let m = 0.5 * (lo + hi);
+            if !(m > lo && m < hi) {
+                break;
+            }
+            match side(m)? {
+                Some((s, _)) if (s > 0.0) == (s_lo > 0.0) => {
+                    lo = m;
+                    s_lo = s;
+                }
+                Some(_) => hi = m,
+                None => break,
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        if t > t0 + margin && t < t1 - margin && out.last().is_none_or(|(p, _)| t - p > margin) {
+            out.push((t, curve.evaluate_point(k, t)?));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A straight line has zero curvature, so every visited span certifies at radius 1.
+    /// Exactly the budget can certify the whole line; an extra initial span must remain
+    /// undecided, including in the sizing runs that ask only for regularity.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn tube_initial_spans_spend_the_piece_budget() {
+        let k = Kernel::default();
+        let cn = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        };
+        for spans in [MAX_TUBE_PIECES, MAX_TUBE_PIECES + 1] {
+            let breaks: Vec<f64> = (0..=spans).map(|i| i as f64 / spans as f64).collect();
+            for regular_only in [false, true] {
+                let result =
+                    tube_run(&k, &cn, None, Ivl::from(1.0), 1.0, regular_only, &breaks).unwrap();
+                if spans == MAX_TUBE_PIECES {
+                    assert!(matches!(result, TubeRun::Regular));
+                } else {
+                    assert!(matches!(result, TubeRun::Undecided));
+                }
+            }
+        }
+    }
 
     /// A box's edge, as a test's plain body.
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3842,7 +4030,9 @@ mod tests {
                 acute += 1;
             }
         }
-        eprintln!("{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter");
+        eprintln!(
+            "{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter"
+        );
         // not vacuous
         assert!(
             obtuse > 1000 && between > 500 && acute > 1000 && tighter > 1000,

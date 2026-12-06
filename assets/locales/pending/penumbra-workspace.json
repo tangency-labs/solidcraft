@@ -1,0 +1,18 @@
+{
+  "en": {
+    "render.penumbra.title": "Penumbra Render (experimental)",
+    "render.penumbra.help": "Renders a scene-linear EXR. Unsupported settings are reported rather than silently removed.",
+    "render.penumbra.method": "Choose GPU Raytrace to use the shot’s lighting and materials.",
+    "render.penumbra.start_device": "Initialize Penumbra",
+    "render.penumbra.manual": "Use the current advanced sampling settings",
+    "render.penumbra.render": "Render with Penumbra"
+  },
+  "es": {
+    "render.penumbra.title": "Penumbra Render (experimental)",
+    "render.penumbra.help": "Genera un EXR lineal. Si un ajuste no es compatible, Penumbra lo indica en vez de eliminarlo sin avisar.",
+    "render.penumbra.method": "Elige trazado de rayos por GPU para usar las luces y materiales de la toma.",
+    "render.penumbra.start_device": "Inicializar Penumbra",
+    "render.penumbra.manual": "Usar los ajustes avanzados de muestreo actuales",
+    "render.penumbra.render": "Renderizar con Penumbra"
+  }
+}

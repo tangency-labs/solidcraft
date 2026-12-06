@@ -25,6 +25,7 @@ use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
+use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
 use crate::{KernelError, Result, record};
 
 impl Body {
@@ -1008,7 +1009,8 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, exempt: &[u32]) -> Res
 
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
 /// (negative: against them), or by half each way when `symmetric`, by SMLib's thicken
-/// ([`crate::offset_backend::thicken`]).
+/// ([`crate::offset_backend::thicken`]). A closed single-shell sheet becomes a hollow two-shell
+/// solid.
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
@@ -1017,6 +1019,12 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         return Err(invalid(format!(
             "not supported yet: thickening a sheet whose faces face different ways (faces {a} and {b}): turn them to one side with Reverse Normal first"
         )));
+    }
+    if !body.is_surface() {
+        let r = body.kernel_record();
+        if r.shells.len() != 1 || r.regions.iter().skip(1).any(|g| g.void) {
+            return Err(invalid("thicken: cannot thicken a closed body that has multiple shells or an inner cavity"));
+        }
     }
     imp::thicken(body, thickness, symmetric)
 }
@@ -1579,7 +1587,7 @@ pub fn loft_sheet(sections: &[(Plane, Vec<Seg2>)]) -> Result<Body> {
 /// The k-th segments of every section make a column: one skin runs through every column, so the
 /// walls share their seams (#14048), each wall named by its column's segments.
 pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet(sections, None, rails, fit, true)
+    lofted_sheet(sections, None, rails, fit, true, &LoftShape::default())
 }
 
 /// [`loft_sheet_with_rails`] where the pieces of one drawn curve are one curve for the loft
@@ -1591,7 +1599,7 @@ pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>
 /// joints between separately drawn curves give edges. [`loft_sheet_with_rails`] takes every
 /// piece as a curve of its own, as designs saved before this did.
 pub fn loft_sheet_with_rails_joined(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet(sections, Some(joins), rails, fit, true)
+    lofted_sheet(sections, Some(joins), rails, fit, true, &LoftShape::default())
 }
 
 /// [`loft_sheet_with_rails_joined`] as designs saved before it faced its faces built it: each wall
@@ -1602,7 +1610,23 @@ pub fn loft_sheet_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
 ) -> Result<Body> {
-    lofted_sheet(sections, Some(joins), rails, fit, false)
+    lofted_sheet(sections, Some(joins), rails, fit, false, &LoftShape::default())
+}
+
+/// [`loft_sheet_with_rails_joined`] (or, with `faced` false, [`loft_sheet_with_rails_legacy_sides`])
+/// with its shape control (#16528): `shape`'s connectors pair across the sections (on closed
+/// sections in the matching, on open ones as boundaries of strips that pair), and its ends leave
+/// as it says (refused with rails). With one or two rails on closed sections, each rail's point
+/// on a section pairs with its point on the next. A plain [`LoftShape`] is the loft without it.
+pub fn loft_sheet_shaped(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    faced: bool,
+    shape: &LoftShape,
+) -> Result<Body> {
+    lofted_sheet(sections, Some(joins), rails, fit, faced, shape)
 }
 
 /// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
@@ -1663,7 +1687,9 @@ pub fn loft_sheet_planar_g1(sections: &[(Plane, Vec<Seg2>); 2], tangent_at: usiz
     sheet_of(vec![(r, h)], false, &[])
 }
 
-fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, rails: &[Vec<Vec3>], fit: crate::RailFit, faced: bool) -> Result<Body> {
+/// Whether a sheet loft's `sections` are all closed (`true`) or all open, checked as a loft takes
+/// them: 2 to 50 sections, each with curves, on a frame, its chain valid.
+fn sheet_sections_closed(sections: &[(Plane, Vec<Seg2>)]) -> Result<bool> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
     }
@@ -1684,9 +1710,81 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, ra
         }
         check_chains(std::slice::from_ref(chain), "loft")?;
     }
+    Ok(all_closed)
+}
+
+/// A sheet loft's sections, checked, as its skin pairs them ([`closed_sections`],
+/// [`open_sections`]) with `shape`'s connectors: whether they are closed, the matched sections,
+/// and whether they run from the section given last.
+fn sheet_matched(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    rails: &[Vec<Vec3>],
+    shape: &LoftShape,
+) -> Result<(bool, Vec<crate::loft_rails::Section>, bool)> {
+    let all_closed = sheet_sections_closed(sections)?;
     // No joins given: every piece a curve of its own.
     let joins = joins.filter(|j| !j.is_empty());
-    let matched = if all_closed { closed_sections(sections, joins)? } else { open_sections(sections, joins)? };
+    if joins.is_none() && !shape.is_plain() {
+        return Err(invalid("a loft's connectors and end angles need its sections' runs of one curve"));
+    }
+    shape.refuse_leave_with_rails(rails.len())?;
+    if rails.len() > 2 && !shape.connectors.is_empty() {
+        return Err(loft_shape::refuse_many_rails());
+    }
+    let (matched, reversed) = if all_closed {
+        closed_sections(sections, joins, rails, &shape.connectors)?
+    } else {
+        (open_sections(sections, joins, &shape.connectors)?, false)
+    };
+    Ok((all_closed, matched, reversed))
+}
+
+/// The rows a sheet loft along one or two `rails` (or none) skins: the matched sections and the
+/// stations between them.
+fn sheet_rows(
+    matched: &[crate::loft_rails::Section],
+    all_closed: bool,
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+) -> Result<Vec<Vec<solidcraft_geom::bspline::CurveN<4>>>> {
+    let lofted = crate::loft_rails::railed(matched, all_closed, rails, fit)?;
+    let curves: usize = lofted.iter().map(Vec::len).sum();
+    if curves > solidcore_ops::sweep::MAX_CURVES {
+        return Err(invalid(format!(
+            "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
+            solidcore_ops::sweep::MAX_CURVES
+        )));
+    }
+    Ok(lofted)
+}
+
+/// The end frames of the sheet [`loft_sheet_shaped`] builds ([`crate::loft_sheet_end_frames`]):
+/// matched and skinned through the same rows, the frames in the order the sections are given.
+pub(crate) fn loft_sheet_end_frames(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    shape: &LoftShape,
+) -> Result<[crate::LoftEndFrame; 2]> {
+    let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), rails, shape)?;
+    if rails.len() > 2 {
+        return Err(invalid("a surface loft along three or more guide rails has no end frames"));
+    }
+    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    Ok(crate::LoftEndFrame::given(imp::lofted_end_frames(&lofted)?, reversed))
+}
+
+fn lofted_sheet(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    faced: bool,
+    shape: &LoftShape,
+) -> Result<Body> {
+    let (all_closed, matched, reversed) = sheet_matched(sections, joins, rails, shape)?;
     if rails.len() > 2 {
         // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
         if all_closed {
@@ -1695,15 +1793,9 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, ra
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false)?)?, &[]);
     }
-    let lofted = crate::loft_rails::railed(&matched, all_closed, rails, fit)?;
-    let curves: usize = lofted.iter().map(Vec::len).sum();
-    if curves > solidcore_ops::sweep::MAX_CURVES {
-        return Err(invalid(format!(
-            "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
-            solidcore_ops::sweep::MAX_CURVES
-        )));
-    }
-    let (r, sources) = imp::lofted(&lofted)?;
+    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    // The rows run as the sections were matched: last section first when `reversed`.
+    let (r, sources) = imp::lofted(&lofted, shape.leaves(reversed)?, reversed)?;
     let h = match sources {
         // each face named by the curves of every section in the columns of its curves (curve k
         // of a section of n is any s n + k)
@@ -1752,7 +1844,7 @@ fn lofted_sheet_space(
             solidcore_ops::sweep::MAX_CURVES
         )));
     }
-    let (r, sources) = imp::lofted(&lofted)?;
+    let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], false)?;
     let h = match sources {
         Some(faces) => {
             let n = matched.first().map_or(0, |s| s.curves.len());
@@ -1815,28 +1907,35 @@ fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: boo
 }
 
 /// Closed sections matched as the solid loft matches them ([`crate::build::loft_numbered_loops`]),
-/// in loft order.
+/// in loft order, and whether that order is the sections' given last first.
 ///
 /// With `joins`, the sections are matched as runs of one drawn curve
 /// ([`crate::build::loft_numbered_runs`]) and each section's curves are its runs, each joined at
-/// the speed its pieces meet with and every column on one knot vector (solidcore's `loft_runs`).
-fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -> Result<Vec<crate::loft_rails::Section>> {
+/// the speed its pieces meet with and every column on one knot vector (solidcore's `loft_runs`);
+/// the matching then takes `connectors` and the points where one or two `rails` meet the sections
+/// (#16528).
+fn closed_sections(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    rails: &[Vec<Vec3>],
+    connectors: &[Vec<LoftPoint>],
+) -> Result<(Vec<crate::loft_rails::Section>, bool)> {
     let loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
     let reversed = crate::build::loft_reversed(&loops)?;
     let numbered = loops.iter().map(|(p, _)| *p).zip(crate::numbered::number_loops(loops.iter().map(|(_, l)| l))).collect::<Vec<_>>();
     let Some(joins) = joins else {
-        return crate::build::loft_numbered_loops(&numbered, reversed)?
+        if !connectors.is_empty() {
+            return Err(invalid("a loft's connectors need its sections' runs of one curve"));
+        }
+        let plain = crate::build::loft_numbered_loops(&numbered, reversed)?
             .iter()
             .map(|(plane, l)| crate::loft_rails::Section::of(plane, &l.lp.segs, (0..l.lp.segs.len()).map(|i| l.numbers(i).to_vec()).collect()))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((plain, reversed));
     };
-    // One flag per segment, in the numbering's order: section after section as given.
-    let flat: Vec<bool> = sections
-        .iter()
-        .enumerate()
-        .flat_map(|(k, (_, c))| (0..c.len()).map(move |i| joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false)))
-        .collect();
-    let matched = crate::build::loft_numbered_runs(&numbered, reversed, false, Some(&flat))?;
+    let flat = flat_joins(sections, joins);
+    let guides = crate::build::rail_guides(&loops, rails);
+    let matched = crate::build::loft_numbered_runs(&numbered, reversed, false, Some(&flat), Pins { connectors, guides: &guides })?;
     let given = matched
         .iter()
         .map(|(plane, l, j)| {
@@ -1849,7 +1948,7 @@ fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>)
         })
         .collect::<Result<Vec<_>>>()?;
     let runs = solidcore_ops::sweep::loft_runs(&given, true, true).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))?;
-    Ok(matched
+    let out = matched
         .into_iter()
         .zip(runs)
         .map(|((plane, l, _), runs)| {
@@ -1857,10 +1956,36 @@ fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>)
                 .iter()
                 .map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect())
                 .collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs }
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs, pieces }
         })
-        .collect())
+        .collect();
+    Ok((out, reversed))
+}
+
+/// One join flag per segment, in the numbering's order: section after section as given.
+fn flat_joins(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>]) -> Vec<bool> {
+    sections
+        .iter()
+        .enumerate()
+        .flat_map(|(k, (_, c))| (0..c.len()).map(move |i| joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false)))
+        .collect()
+}
+
+/// The connectors a loft through `sections` (closed or open, in the order given) shows
+/// ([`crate::loft_shown`]).
+pub(crate) fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], shape: &LoftShape) -> Result<Vec<LoftShown>> {
+    if !sheet_sections_closed(sections)? {
+        return open_shown(sections, joins, &shape.connectors);
+    }
+    let loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
+    let reversed = crate::build::loft_reversed(&loops)?;
+    let numbered = loops.iter().map(|(p, _)| *p).zip(crate::numbered::number_loops(loops.iter().map(|(_, l)| l))).collect::<Vec<_>>();
+    let flat = flat_joins(sections, joins);
+    let guides = crate::build::rail_guides(&loops, rails);
+    let pins = Pins { connectors: &shape.connectors, guides: &guides };
+    Ok(crate::build::loft_numbered_runs_shown(&numbered, reversed, false, Some(&flat), pins)?.1)
 }
 
 /// Open sections as runs, each turned to run the way the one before it does: with `joins` (which
@@ -1868,9 +1993,66 @@ fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>)
 /// into runs of one curve where they do not and at corners; without, every piece a run of its
 /// own. Sections with fewer runs have their longest cut in half until the counts match
 /// (solidcore's `loft_runs`, [`loft_runs`]). Each section's curves are its runs, each standing for
-/// the segments it covers.
-fn open_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -> Result<Vec<crate::loft_rails::Section>> {
-    let mut given: Vec<(Plane, Vec<(Seg2, usize)>, Vec<bool>)> = Vec::with_capacity(sections.len());
+/// the segments it covers. With `connectors` (#16528), each connector's point is a joint between
+/// runs on every section, as solidcore matches them ([`open_given_matched`]).
+fn open_sections(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    connectors: &[Vec<LoftPoint>],
+) -> Result<Vec<crate::loft_rails::Section>> {
+    let (given, runs) = open_runs(sections, joins, connectors)?;
+    Ok(given
+        .into_iter()
+        .zip(runs)
+        .map(|((plane, segs, _), runs)| {
+            let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| segs.get(*i).map(|(_, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
+            let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect(), pieces }
+        })
+        .collect())
+}
+
+/// An open section as its loft pairs it: its plane, its pieces in the order the loft runs them
+/// (each with the number of the segment it is, section after section as given), and which pieces
+/// go on the drawn curve of the piece before them.
+type OpenGiven = (Plane, Vec<(Seg2, usize)>, Vec<bool>);
+
+/// The open sections' pieces and their runs ([`open_sections`]).
+#[allow(clippy::type_complexity)]
+fn open_runs(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    connectors: &[Vec<LoftPoint>],
+) -> Result<(Vec<OpenGiven>, Vec<Vec<solidcore_ops::sweep::LoftRun>>)> {
+    // Without connectors, the sections as open lofts have always been paired (existing designs
+    // keep their walls); with them, as solidcore matches them.
+    let given = if connectors.is_empty() { open_given(sections, joins) } else { open_given_matched(sections, joins, connectors)? };
+    let pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> = given
+        .iter()
+        .map(|(plane, segs, joined)| {
+            let curves = segs.iter().map(|(s, _)| crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)).collect::<Result<_>>()?;
+            Ok((curves, joined.clone()))
+        })
+        .collect::<Result<_>>()?;
+    let runs = loft_runs(&pieces, joins.is_some())?;
+    Ok((given, runs))
+}
+
+/// The ends of an open section's pieces in space: where it starts and where it ends.
+fn open_ends(plane: &Plane, c: &[(Seg2, usize)]) -> Option<(Vec3, Vec3)> {
+    c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.0.start()), plane.to_world(l.0.end())))
+}
+
+/// Whether an open section running from `s` to `e` runs against the one before it, from `ps` to
+/// `pe`: its ends are nearer the other way round.
+fn runs_against(before: Option<(Vec3, Vec3)>, now: Option<(Vec3, Vec3)>) -> bool {
+    matches!((before, now), (Some((ps, pe)), Some((s, e))) if s.dist(ps) + e.dist(pe) > s.dist(pe) + e.dist(ps))
+}
+
+/// [`open_runs`]' pieces without connectors.
+fn open_given(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -> Vec<OpenGiven> {
+    let mut given: Vec<OpenGiven> = Vec::with_capacity(sections.len());
     let mut prev: Option<(Vec3, Vec3)> = None;
     let mut offset = 0;
     let most = sections.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
@@ -1892,33 +2074,79 @@ fn open_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -
         }
         let mut joined: Vec<bool> =
             (0..segs.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
-        let ends = |c: &[(Seg2, usize)]| c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.0.start()), plane.to_world(l.0.end())));
-        if let (Some((ps, pe)), Some((s, e))) = (prev, ends(&segs))
-            && s.dist(ps) + e.dist(pe) > s.dist(pe) + e.dist(ps)
-        {
+        if runs_against(prev, open_ends(plane, &segs)) {
             segs = segs.iter().rev().map(|(s, k)| (s.reversed(), *k)).collect();
             joined = reversed_joins(&joined);
         }
-        prev = ends(&segs);
+        prev = open_ends(plane, &segs);
         given.push((*plane, segs, joined));
     }
-    let pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> = given
+    given
+}
+
+/// Open sections as solidcore matches them with `connectors` (#16528,
+/// `solidcore_ops::sweep::match_open_loft_sections`): each turned to run the way the one before it
+/// does, cut at the connectors, and given as many runs in every strip between them (the
+/// connectors and the sections' ends bound the strips; runs break where `joins` says and at
+/// corners). Refusals are sentences naming the connectors and sections.
+fn open_matched(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    connectors: &[Vec<LoftPoint>],
+) -> Result<solidcore_ops::sweep::LoftMatch> {
+    let given: Vec<solidcore_ops::sweep::LoftSection> =
+        sections.iter().map(|(plane, chain)| solidcore_ops::sweep::LoftSection { plane: *plane, segs: chain.clone() }).collect();
+    // Which pieces go on the drawn curve of the piece before them; an open chain's first piece
+    // follows none.
+    let flags: Vec<Vec<bool>> = sections
         .iter()
-        .map(|(plane, segs, joined)| {
-            let curves = segs.iter().map(|(s, _)| crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)).collect::<Result<_>>()?;
-            Ok((curves, joined.clone()))
+        .enumerate()
+        .map(|(k, (_, chain))| {
+            (0..chain.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect()
         })
-        .collect::<Result<_>>()?;
-    let runs = loft_runs(&pieces, joins.is_some())?;
-    Ok(given
-        .into_iter()
-        .zip(runs)
-        .map(|((plane, segs, _), runs)| {
-            let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| segs.get(*i).map(|(_, k)| *k)).collect()).collect();
-            let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect() }
-        })
-        .collect())
+        .collect();
+    let (points, _) = Pins { connectors, guides: &[] }.ops(false);
+    let matched = solidcore_ops::sweep::match_open_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS).map_err(|e| match e {
+        solidcore_ops::Error::Argument => {
+            invalid("these loft sections cannot be matched (no pieces, a point that is not finite, or plane axes that are not a frame)")
+        }
+        e => failed(format!("loft sections could not be paired: {e}")),
+    })?;
+    match matched {
+        solidcore_ops::sweep::LoftMatched::Matched(m) => Ok(m),
+        solidcore_ops::sweep::LoftMatched::Refused(r) => Err(loft_shape::refusal(&r, sections.len(), false)),
+        solidcore_ops::sweep::LoftMatched::TooLarge => Err(loft_shape::refuse_resplit()),
+    }
+}
+
+/// [`open_runs`]' pieces with `connectors`: the sections as solidcore matches them
+/// ([`open_matched`]), each matched piece with the number of the segment it is part of
+/// (section after section as given) and whether it goes on the drawn curve of the piece before
+/// it, as solidcore says for that section. The sections may have different numbers of pieces;
+/// their runs, strip by strip, are as many.
+fn open_given_matched(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, connectors: &[Vec<LoftPoint>]) -> Result<Vec<OpenGiven>> {
+    let matched = open_matched(sections, joins, connectors)?;
+    let mut offset = 0;
+    let mut out = Vec::with_capacity(sections.len());
+    for ((plane, chain), m) in sections.iter().zip(matched.sections) {
+        let segs: Vec<(Seg2, usize)> = m.segs.iter().zip(&m.from).map(|(seg, from)| (*seg, offset + from.first().copied().unwrap_or(0))).collect();
+        let joined: Vec<bool> = (0..segs.len()).map(|i| i > 0 && m.joins.get(i).copied().unwrap_or(false)).collect();
+        offset += chain.len();
+        out.push((*plane, segs, joined));
+    }
+    Ok(out)
+}
+
+/// The connectors an open loft shows ([`crate::loft_shown`]), as solidcore's matching shows them
+/// (built or not with connectors, the loft's pairing is the same): every connector given, and
+/// each joint between runs the loft pairs by itself. The sections' starts and ends pair as
+/// always and are left out.
+fn open_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], connectors: &[Vec<LoftPoint>]) -> Result<Vec<LoftShown>> {
+    let joins = Some(joins).filter(|j| !j.is_empty());
+    let matched = open_matched(sections, joins, connectors)?;
+    let ends = matched.shown.iter().map(|c| c.vertex).max().unwrap_or(0);
+    let shown = matched.shown.into_iter().filter(|c| c.connector.is_some() || (c.vertex != 0 && c.vertex != ends)).collect();
+    Ok(loft_shape::shown(shown, false))
 }
 
 /// Which pieces join the one before them, `joined` (of an open section's pieces), once the
@@ -2068,8 +2296,9 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 Vec::new()
             };
             let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| sec.items.get(*i).map(|(_, _, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs }
+            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs, pieces }
         })
         .collect())
 }
@@ -2417,6 +2646,36 @@ mod imp {
         Ok((pts, tangents))
     }
 
+    /// The curves [`lofted`] skins its rows `sections` through, and the degree across them: ruled
+    /// between two, cubic through four or more.
+    fn sheet_skin(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> (Vec<Vec<solidcore_ops::sweep::Curve>>, u32) {
+        let curves: Vec<Vec<solidcore_ops::sweep::Curve>> = sections
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .map(|c| {
+                        let points = c.ctrl.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]]).collect();
+                        solidcore_ops::sweep::Curve::Nurbs { degree: c.degree, points, knots: c.knots.clone() }
+                    })
+                    .collect()
+            })
+            .collect();
+        let degree = u32::try_from(sections.len().saturating_sub(1).clamp(1, 3)).unwrap_or(3);
+        (curves, degree)
+    }
+
+    /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
+    /// row and arrives at its last, with no end condition (#16528): solidcore's frames
+    /// (`solidcore_ops::sweep::loft_sheet_end_frames`) at the middle of each end row's first curve,
+    /// in the order of the rows.
+    pub(super) fn lofted_end_frames(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<[crate::LoftEndFrame; 2]> {
+        let (curves, degree) = sheet_skin(sections);
+        let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
+        let frames =
+            solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2]).map_err(|e| failed(format!("surface loft end frames: {e}")))?;
+        Ok(frames.map(crate::LoftEndFrame::of))
+    }
+
     /// A path segment's length (an arc's exactly; a free-form one's by its spans' own lengths).
     fn length(s: &crate::PathSeg) -> f64 {
         match s {
@@ -2445,23 +2704,18 @@ mod imp {
     /// making column k, in one skin with no caps (`solidcore_ops::sweep::loft_sheet`), ruled
     /// between two, cubic through four or more; with the curves each record face is skinned
     /// from (curve k of section s as s n + k), when the kernel traced them. SMLib's own check
-    /// accepts it.
-    pub(super) fn lofted(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
-        use solidcore_ops::sweep::Curve as OpsCurve;
-        let curves: Vec<Vec<OpsCurve>> = sections
-            .iter()
-            .map(|s| {
-                s.iter()
-                    .map(|c| {
-                        let points = c.ctrl.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]]).collect();
-                        OpsCurve::Nurbs { degree: c.degree, points, knots: c.knots.clone() }
-                    })
-                    .collect()
-            })
-            .collect();
-        let degree = u32::try_from(sections.len().saturating_sub(1).clamp(1, 3)).unwrap_or(3);
+    /// accepts it. `leaves` say how it leaves its first row and arrives at its last (#16528; both
+    /// at their default, the sheet without them); `reversed` says the rows run from the section
+    /// given last, so a refusal names the end as given.
+    pub(super) fn lofted(
+        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        reversed: bool,
+    ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
+        let (curves, degree) = sheet_skin(sections);
         let ops = |e: solidcore_ops::Error| failed(format!("surface loft: {e}"));
-        let (body, sources) = solidcore_ops::sweep::loft_sheet(&curves, degree).map_err(ops)?;
+        let (body, sources) = solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves)
+            .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
         let (r, _) = body.to_record().map_err(ops)?;
         let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
         if !check.is_valid() {
@@ -3573,6 +3827,119 @@ mod tests {
     #[test]
     fn thicken_a_sphere_patch_across_the_seam_of_the_face_below() {
         thicken_a_sphere_patch_across_its_seam(50.0);
+    }
+
+    /// #2693: thickening a closed sheet (sphere, box, or hexagonal torus) builds a hollow two-shell
+    /// solid with exact analytic volume, while open sheets keep their existing single-shell behaviour
+    /// and a thickness past curvature / room is refused clearly.
+    #[test]
+    fn thicken_closed_sheets_build_hollow_two_shell_solids() {
+        use std::f64::consts::PI;
+
+        let check_hollow = |body: &Body, want_v: f64, want_faces: usize, label: &str| {
+            assert!(!body.is_surface(), "{label}: must be a closed solid");
+            assert_eq!(body.shell_count(), 2, "{label}: expected 2 shells");
+            assert_eq!(body.material_region_count(), 1, "{label}: expected 1 material region");
+            assert_eq!(body.face_count(), want_faces, "{label}: face count");
+            let r = body.record();
+            assert_eq!(r.regions.len(), 3, "{label}: expected infinite + solid + void");
+            assert!(!r.regions[1].void && r.regions[2].void, "{label}: {:?}", r.regions);
+            assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
+            let v = measure(body).unwrap().volume;
+            assert!(rel(v, want_v) < 1e-7, "{label}: V {v} vs {want_v}");
+        };
+
+        // 1. Sphere sheet (R = 10, revolved semicircle full turn): +2, -2, symmetric 2 (±1).
+        let semi = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: PI }];
+        let sphere_sheet = revolve_sheet(&Plane::XZ, &[semi], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, 2.0 * PI).unwrap();
+        assert_eq!(sphere_sheet.open_edge_count().unwrap(), 0);
+        let sphere_v = |r: f64| (4.0 / 3.0) * PI * r * r * r;
+        let s_pos = thicken(&sphere_sheet, 2.0, false).unwrap();
+        let s_neg = thicken(&sphere_sheet, -2.0, false).unwrap();
+        let s_sym = thicken(&sphere_sheet, 2.0, true).unwrap();
+        let v_out = sphere_v(12.0) - sphere_v(10.0);
+        let v_in = sphere_v(10.0) - sphere_v(8.0);
+        let v_sym = sphere_v(11.0) - sphere_v(9.0);
+        // Depending on the revolve's normal sense, +2 is either outward or inward and -2 the other.
+        let (v_pos, v_neg) = (measure(&s_pos).unwrap().volume, measure(&s_neg).unwrap().volume);
+        let sphere_outward = (v_pos - v_out).abs() < (v_pos - v_in).abs();
+        check_hollow(&s_pos, if sphere_outward { v_out } else { v_in }, 2, "sphere +2");
+        check_hollow(&s_neg, if sphere_outward { v_in } else { v_out }, 2, "sphere -2");
+        check_hollow(&s_sym, v_sym, 2, "sphere sym 2");
+        assert!((v_pos - v_neg).abs() > 500.0, "one-sided signs must differ: {v_pos} vs {v_neg}");
+        // Curvature / room refusal on R = 10 sphere.
+        let inward_too_thick = if sphere_outward { -12.0 } else { 12.0 };
+        let err = thicken(&sphere_sheet, inward_too_thick, false).unwrap_err().to_string();
+        assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+        assert!(thicken(&sphere_sheet, 24.0, true).is_err(), "symmetric 24 mm past R=10 must fail");
+
+        // 2. Box sheet (20 x 20 x 20, all 6 faces stitched): +2, -2, symmetric 2 (±1).
+        let box_b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let box_pts = [
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(10.0, 10.0, 20.0),
+            Vec3::new(0.0, 10.0, 10.0),
+            Vec3::new(20.0, 10.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(10.0, 20.0, 10.0),
+        ];
+        let box_faces: Vec<Body> = box_pts.iter().map(|p| copy_faces(&box_b, &[*p]).unwrap()).collect();
+        let box_refs: Vec<&Body> = box_faces.iter().collect();
+        let box_sheet = stitch(&box_refs, 0.0).unwrap();
+        assert_eq!(box_sheet.open_edge_count().unwrap(), 0);
+        let b_out = thicken(&box_sheet, 2.0, false).unwrap();
+        let b_in = thicken(&box_sheet, -2.0, false).unwrap();
+        let b_sym = thicken(&box_sheet, 2.0, true).unwrap();
+        check_hollow(&b_out, 24.0_f64.powi(3) - 20.0_f64.powi(3), 12, "box +2");
+        check_hollow(&b_in, 20.0_f64.powi(3) - 16.0_f64.powi(3), 12, "box -2");
+        check_hollow(&b_sym, 22.0_f64.powi(3) - 18.0_f64.powi(3), 12, "box sym 2");
+        // History on symmetric closed box: 6 Face origins (inner) + 6 Offset origins (outer).
+        let bh = b_sym.history().expect("box sym history");
+        let n_face = bh.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 0, .. }])).count();
+        let n_off = bh.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Offset { operand: 0, .. }])).count();
+        assert_eq!((n_face, n_off), (6, 6), "symmetric closed box history");
+        let err = thicken(&box_sheet, -12.0, false).unwrap_err().to_string();
+        assert!(err.contains("no room"), "expected clear no-room refusal, got: {err}");
+        // Thickening an already-hollow solid is refused clearly.
+        assert!(thicken(&b_out, 1.0, false).is_err());
+
+        // 3. Hexagonal torus from #2693: regular hexagon circumradius 10 at x = 40 on XZ,
+        //    swept round a circle of radius 40 on XY.
+        //    Exact inradius r0 = 5 * sqrt(3). By Pappus, V(r) = 2*pi*40 * 2*sqrt(3)*r^2 = 160*sqrt(3)*pi*r^2.
+        let r0 = 5.0 * 3.0_f64.sqrt();
+        let hex_pts =
+            [Vec2::new(50.0, 0.0), Vec2::new(45.0, r0), Vec2::new(35.0, r0), Vec2::new(30.0, 0.0), Vec2::new(35.0, -r0), Vec2::new(45.0, -r0)];
+        let hex_segs: Vec<Seg2> = (0..6).map(|i| Seg2::Line { a: hex_pts[i], b: hex_pts[(i + 1) % 6] }).collect();
+        let hex_plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let path = [crate::PathSeg::Arc { a: Vec3::new(40.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::Z, angle: 2.0 * PI }];
+        let hex_torus = sweep_sheet(&hex_plane, std::slice::from_ref(&hex_segs), &path).unwrap();
+        assert_eq!(hex_torus.face_count(), 6);
+        assert_eq!(hex_torus.open_edge_count().unwrap(), 0);
+        let hex_vol = |r: f64| 160.0 * 3.0_f64.sqrt() * PI * r * r;
+        let h_v_out = hex_vol(r0 + 2.0) - hex_vol(r0);
+        let h_v_in = hex_vol(r0) - hex_vol(r0 - 2.0);
+        let h_v_sym = hex_vol(r0 + 1.0) - hex_vol(r0 - 1.0);
+        let h_pos = thicken(&hex_torus, 2.0, false).unwrap();
+        let h_neg = thicken(&hex_torus, -2.0, false).unwrap();
+        let h_sym = thicken(&hex_torus, 2.0, true).unwrap();
+        let h_pos_v = measure(&h_pos).unwrap().volume;
+        let hex_outward = (h_pos_v - h_v_out).abs() < (h_pos_v - h_v_in).abs();
+        check_hollow(&h_pos, if hex_outward { h_v_out } else { h_v_in }, 12, "hex torus +2");
+        check_hollow(&h_neg, if hex_outward { h_v_in } else { h_v_out }, 12, "hex torus -2");
+        check_hollow(&h_sym, h_v_sym, 12, "hex torus sym 2");
+        // Inward past hexagon inradius (r0 ≈ 8.660) is refused clearly.
+        let hex_too_thick = if hex_outward { -9.0 } else { 9.0 };
+        let err = thicken(&hex_torus, hex_too_thick, false).unwrap_err().to_string();
+        assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+
+        // 4. Existing open-sheet behaviour unchanged: 5-sided open hexagon thickens into a single-shell solid.
+        let open_hex = sweep_sheet(&hex_plane, &[hex_segs[..5].to_vec()], &path).unwrap();
+        assert!(open_hex.is_surface());
+        let open_solid = thicken(&open_hex, 2.0, false).unwrap();
+        assert!(!open_solid.is_surface());
+        assert_eq!(open_solid.shell_count(), 1);
+        assert_eq!(open_solid.face_count(), 12);
+        assert!(open_solid.validity().is_empty());
     }
 
     #[test]

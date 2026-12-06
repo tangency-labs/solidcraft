@@ -157,6 +157,21 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
     }
 }
 
+/// A handle's own action that changed the dialog's parameters at once (Reset or Add Connector
+/// in a loft handle's menu, #16528): it goes back with Undo as a drag does. `before` is the
+/// dialog's `extra` as it was. The press or click that chose it is not also a plain click, so it
+/// does not forget the drags before it.
+pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json::Value>) {
+    let mut values = Values::of(d);
+    values.extra = before;
+    let track = &mut d.drag_undo;
+    track.pressed = None;
+    track.dragged = false;
+    track.clicked = None;
+    track.picked = false;
+    track.keep(values);
+}
+
 /// Undo's or Redo's key, pressed while a dialog is open and the keyboard is free or in that
 /// dialog's value box: the last handle drag or pick goes back (or again), and the key is used up,
 /// so the design's history and the value box's own text undo are left alone. False when nothing
@@ -184,9 +199,16 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
 }
 
 /// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
-/// the last one taken back. False when there is none, or while the primary button is held.
+/// the last one taken back; the Endplate Connector's last sketch edit first. False when there is
+/// none, or while the primary button is held.
 fn step(app: &mut SolveApp, back: bool) -> bool {
     let Some(d) = app.dialog.as_mut() else { return false };
+    // The Endplate Connector's sketch keeps its own edits (`end_plate_canvas`), taken back first.
+    if let Kind::EndPlate(k) = &mut d.kind
+        && crate::end_plate_canvas::step(k, back)
+    {
+        return true;
+    }
     settle(d);
     let track = &mut d.drag_undo;
     if track.pressed.is_some() {
