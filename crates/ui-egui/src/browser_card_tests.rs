@@ -797,6 +797,7 @@ fn mesh_and_solid_body_rows_have_different_icons_and_tooltips() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -1103,6 +1104,34 @@ fn group_contents_in_a_placed_copy_go_by_that_copys_bodies() {
     assert!(h.app.body_visible(&copy) && h.app.body_visible("KB"), "{:?}", h.app.session.visibility.hidden_bodies);
     crate::browser::toggle_group_contents(&mut h.app, group, &copy_scope);
     assert!(!h.app.body_visible(&copy) && h.app.body_visible("KB"), "{:?}", h.app.session.visibility.hidden_bodies);
+}
+
+/// Isolate in a group's menu under a placed copy isolates that copy's bodies, not the first
+/// placement's: the copy shows its body under its placed name.
+#[test]
+fn isolate_in_a_placed_copys_group_menu_goes_by_that_copys_bodies() {
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name":"K"})).unwrap();
+    let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first})).unwrap()["occurrence"].as_u64().unwrap();
+    let group = h.app.run("browser.group", json!({"component":k,"folder":"bodies","items":["KB"]})).unwrap()["group"].as_u64().unwrap();
+    h.settle();
+    let copy = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KB", k, &[second]);
+    let isolated = |scope: &str| {
+        let items = crate::browser::group_items(&h.app, group, scope);
+        let isolate = items.iter().find(|i| i.id == "ui.isolate").map(|i| i.params.clone());
+        isolate.flatten().map(|p| p["bodies"].clone())
+    };
+    assert_eq!(isolated(&format!("o:{first}")), Some(json!(["KB"])), "the first placement isolates its own body");
+    assert_eq!(isolated(&format!("o:{second}")), Some(json!([copy])), "the copy isolates the copy's body");
+
+    // A menu kept for a copy that is gone isolates nothing: the world holds none of its bodies.
+    h.app.run("selection.delete", json!({"occurrences":[second]})).unwrap();
+    h.settle();
+    let gone = crate::browser::group_items(&h.app, group, &format!("o:{second}"));
+    let isolate = gone.iter().find(|i| i.id == "ui.isolate");
+    assert!(isolate.is_some_and(|i| !i.enabled), "Isolate is off for a deleted copy: {:?}", isolate.map(|i| &i.params));
 }
 
 /// #9680: a press on an eye that drags over other eyes sets each eye it passes to the first eye's
