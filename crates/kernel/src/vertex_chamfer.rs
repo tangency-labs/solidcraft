@@ -30,10 +30,20 @@ const REACH: f64 = 1e-3;
 /// corner's tetrahedron), or the result fails the check.
 pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer_vertices");
-    body.require_brep("vertex chamfer")?;
-    if vertices.is_empty() {
-        return Err(KernelError::Invalid("Vertex Chamfer: pick a vertex".into()));
+    let checked = || -> Result<()> {
+        if vertices.is_empty() {
+            return Err(KernelError::Invalid("Vertex Chamfer: pick a vertex".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Chamfer, |k, h| k.chamfer_vertices(h, vertices, distances)) {
+            return made;
+        }
     }
+    body.require_brep("vertex chamfer")?;
+    checked()?;
     let rec = body.record();
     let mut corners = Vec::with_capacity(vertices.len());
     for p in vertices {

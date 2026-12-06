@@ -255,6 +255,49 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::fillet_chord(Self::own(body)?, edges, chord))
     }
 
+    fn fillet_g2(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_g2(Self::own(body)?, edges, radius))
+    }
+
+    fn fillet_g2_corners(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        setbacks: &[(solidcore_record::Vec3, f64)],
+        curvature: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(if curvature {
+            crate::fillet_g2_with_g2_corners(own, edges, radius, setbacks)
+        } else {
+            crate::fillet_g2_corners(own, edges, radius, setbacks)
+        })
+    }
+
+    fn fillet_two_distances(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        distances: [f64; 2],
+        flip: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_two_distances(Self::own(body)?, edges, distances, flip))
+    }
+
+    fn fillet_radii(&self, body: &dyn HeldBody, edges: &[(solidcore_record::Vec3, f64)]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_radii(Self::own(body)?, edges))
+    }
+
+    fn chamfer_vertices(
+        &self,
+        body: &dyn HeldBody,
+        vertices: &[solidcore_record::Vec3],
+        distances: [f64; 3],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_vertices(Self::own(body)?, vertices, distances))
+    }
+
     fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer(Self::own(body)?, edges, distance))
     }
@@ -969,6 +1012,25 @@ mod tests {
             )
         });
         assert_eq!(tapered.1, want_tapered.1, "fillet_tapered: the tapers solidcore gives");
+        // G2 rounds (alone, and meeting at a corner as G2 patches), two distances, a radius per
+        // edge, a corner cut off.
+        let want_g2 = crate::fillet_g2(&solid, &edge, 2.0).unwrap();
+        let want_g2_corners = crate::fillet_g2_corners(&solid, &corner_edges, 2.0, &corner).unwrap();
+        let want_g2_g2 = crate::fillet_g2_with_g2_corners(&solid, &corner_edges, 2.0, &corner).unwrap();
+        let want_two = crate::fillet_two_distances(&solid, &edge, [1.0, 2.0], false).unwrap();
+        let radii = [(corner_edges[0], 1.0), (corner_edges[1], 1.5)];
+        let want_radii = crate::fillet_radii(&solid, &radii).unwrap();
+        let want_vertex = crate::chamfer_vertices(&solid, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap();
+        let (g2, g2_corners, g2_g2, two, per_edge, vertex) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::fillet_g2(&held, &edge, 2.0).unwrap(),
+                crate::fillet_g2_corners(&held, &corner_edges, 2.0, &corner).unwrap(),
+                crate::fillet_g2_with_g2_corners(&held, &corner_edges, 2.0, &corner).unwrap(),
+                crate::fillet_two_distances(&held, &edge, [1.0, 2.0], false).unwrap(),
+                crate::fillet_radii(&held, &radii).unwrap(),
+                crate::chamfer_vertices(&held, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap(),
+            )
+        });
                 let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
         let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
         for (what, got, want) in [
@@ -985,6 +1047,12 @@ mod tests {
             ("fillet_variable_chain", &chain, &want_chain),
             ("fillet_tapered", &tapered.0, &want_tapered.0),
             ("fillet_chord", &chord, &want_chord),
+            ("fillet_g2", &g2, &want_g2),
+            ("fillet_g2_corners", &g2_corners, &want_g2_corners),
+            ("fillet_g2_with_g2_corners", &g2_g2, &want_g2_g2),
+            ("fillet_two_distances", &two, &want_two),
+            ("fillet_radii", &per_edge, &want_radii),
+            ("chamfer_vertices", &vertex, &want_vertex),
         ] {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");

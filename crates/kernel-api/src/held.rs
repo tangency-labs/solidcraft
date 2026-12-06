@@ -646,6 +646,60 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Curvature-continuous (G2) rounds of the edges of `body` nearest `edges` at `radius`, held
+    /// by this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
+    fn fillet_g2(&self, _body: &dyn HeldBody, _edges: &[crate::Vec3], _radius: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Rounds of the edges of `body` nearest `edges` at `radius` whose corners, where three or
+    /// more rounded edges meet, are curvature-continuous patches set back from the vertices
+    /// nearest each point of `setbacks` by its distance; the rounds' own sections circular, or
+    /// curvature-continuous too with `curvature`. Held by this kernel, with its history over
+    /// `[body]`. `None`: the router runs solidcore's.
+    fn fillet_g2_corners(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _radius: f64,
+        _setbacks: &[(crate::Vec3, f64)],
+        _curvature: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Rounds of the edges of `body` nearest `edges` that leave the two faces at the two
+    /// `distances` from the edge (`flip` swaps which face takes which), held by this kernel, with
+    /// its history over `[body]`. `None`: the router runs solidcore's.
+    fn fillet_two_distances(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _distances: [f64; 2],
+        _flip: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Rounds of the edges of `body` nearest each point of `edges`, each at its own radius, in
+    /// one blend with mitred corners; held by this kernel, with its history over `[body]`. `None`:
+    /// the router runs solidcore's.
+    fn fillet_radii(&self, _body: &dyn HeldBody, _edges: &[(crate::Vec3, f64)]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The corners of `body` at the vertices nearest `vertices` cut off, the cut meeting the
+    /// vertex's three edges at `distances` along them; held by this kernel, with its history over
+    /// `[body]`. `None`: the router runs solidcore's.
+    fn chamfer_vertices(
+        &self,
+        _body: &dyn HeldBody,
+        _vertices: &[crate::Vec3],
+        _distances: [f64; 3],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// Constant-radius rounds of the edges of `body` nearest `edges`, set back from the corners at
     /// the vertices nearest each point of `setbacks` by its distance, with a patch between the
     /// rounds there; held by this kernel. `None`: the router runs solidcore's.
