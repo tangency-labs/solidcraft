@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "MODIFY")
         .icon("sketch_fillet")
         .enabled(in_sketch)
-        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece); radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", created_doc!())),
+        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", created_doc!())),
     CommandSpec::new("sketch.chamfer.equal_distance", "Equal Distance Chamfer", crate::checked!("sketch.chamfer.equal_distance", chamfer_equal))
         .in_sketch_part()
         .contract(&CHAMFER_EQUAL_CONTRACT)
@@ -3019,6 +3019,64 @@ fn twin_sides(sk: &Sketch, corner: usize, twin: usize, la: usize, lb: usize, axi
     Some((sk.curves.get(first)?.id.clone(), sk.curves.get(second)?.id.clone()))
 }
 
+/// Two whole circles given as a corner's `a` and `b` (#2379) are cut where they cross, as two
+/// lines that run past each other are: each loses its shorter piece between the two crossings
+/// (the one inside the other circle when both pieces are as long). Both crossings are then
+/// corners of the two arcs left, rounded alike. For circles of about one size that is their
+/// joint outline with both waists rounded; a small circle that lies mostly inside a large one
+/// keeps its inner piece instead, so the large circle comes out notched by the small one. Circles that don't cross or only touch have no
+/// corner; another curve crossing a piece that would go is refused, as the cut would leave
+/// pieces of it.
+fn cut_crossing_circles(sk: &mut Sketch, corners: Vec<Value>, cmd: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(corners.len());
+    for q in corners {
+        let circle = |k: &str| {
+            str_(&q, k).and_then(|i| sk.curve_index(i)).filter(|c| sk.curves.get(*c).is_some_and(|c| matches!(c.kind, CurveKind::Circle { .. })))
+        };
+        let (None, Some(a), Some(b)) = (str_(&q, "point"), circle("a"), circle("b")) else {
+            out.push(q);
+            continue;
+        };
+        let (Some(sa), Some(sb)) = (sk.shape(a), sk.shape(b)) else {
+            out.push(q);
+            continue;
+        };
+        let (Shape::Round { c: ca, r: ra, .. }, Shape::Round { c: cb, r: rb, .. }) = (sa, sb) else {
+            out.push(q);
+            continue;
+        };
+        if a == b {
+            out.push(q);
+            continue;
+        }
+        let tol = TOL * 10.0 * (1.0 + ra.max(rb));
+        let [x0, x1] = intersections(&sa, &sb)[..] else {
+            return Err(bad(cmd, "the circles don't cross: there is no corner to round"));
+        };
+        if x0.dist(x1) <= tol {
+            return Err(bad(cmd, "the circles only touch: there is no corner to round"));
+        }
+        for (c, centre, r, other) in [(a, ca, ra, cb), (b, cb, rb, ca)] {
+            let Some(toward) = (other - centre).normalized() else { return Err(bad(cmd, "the circles don't cross: there is no corner to round")) };
+            // The piece inside the other circle is centred on the point nearest that circle's
+            // centre: it is the shorter one when the crossings lie within a right angle of it.
+            let inside = (x0 - centre).dot(toward) >= 0.0;
+            let pick = centre + toward * if inside { r } else { -r };
+            let shape = sk.shape(c).ok_or_else(|| bad(cmd, "curve"))?;
+            let (cuts, _) = trim_cuts(sk, c, cmd)?.around(shape.param(shape.project(pick)));
+            if cuts.len() != 2 || !cuts.iter().all(|k| k.position.dist(x0) <= tol || k.position.dist(x1) <= tol) {
+                let id = sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
+                return Err(bad(cmd, format!("another curve crosses the piece of `{id}` the fillet would cut off: trim the circles first")));
+            }
+            remove_piece(sk, c, pick, cmd)?;
+        }
+        // One corner at each crossing.
+        out.push(q.clone());
+        out.push(q);
+    }
+    Ok(out)
+}
+
 /// The corners a fillet or chamfer works on, and the corners symmetric to them: a corner tied to
 /// another by a Symmetry constraint is cut with its counterpart, so the mirrored part of a sketch
 /// keeps the shape the other side has (#18075). The Mirror tool ties every copied point to its
@@ -3083,6 +3141,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             refuse_group_corner(sk, q, cmd)?;
         }
         let released = release_corner_offsets(sk, doc, &corners, cmd)?;
+        let corners = cut_crossing_circles(sk, corners, cmd)?;
         let pname = if on_sheet { r_expr.to_string() } else { doc.new_model_param(&r_expr, "mm")? };
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
         let (mut arcs, mut cons, mut kept): (Vec<String>, _, _) = (Vec::new(), Vec::new(), Vec::new());
