@@ -1203,6 +1203,17 @@ pub const MAX_APPROACH_POINTS: usize = 16;
 /// the curve, or a surface is poorly defined.
 pub const MAX_TRACE_POINTS: usize = 5000;
 
+/// Not upstream (#26784): the points in a row that may lie within [`STALL_BOX_TOLERANCES`]
+/// times the trace's 3D tolerance of the last point that moved on before the trace stops as
+/// stalled ([`IntersectFailure::TraceStalled`]). A trace that advances moves on by its step, at least
+/// about the tolerance, at nearly every point; one whose points stay in so small a box for
+/// this many points would reach [`MAX_TRACE_POINTS`] the same way, only much later.
+pub const MAX_STALLED_POINTS: usize = 200;
+
+/// Not upstream (#26784): the box a stalled trace's points stay in, as a multiple of its 3D
+/// tolerance (`this_approx_tol_3d`): the trace's own first step size.
+pub const STALL_BOX_TOLERANCES: f64 = 100.0;
+
 /// Not upstream (#16669): makes the span from the curve's last point `tsp` to `next` one
 /// whose UV images are certified ([`SurfaceIntersector::span_images_certified`]), by
 /// tracing points toward `next` and adding them to the curve. `TestPoint` snaps an
@@ -1437,6 +1448,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         clipped: false,
         hit_boundary: false,
     };
+
+    // (not upstream, #26784) the last point that moved on, and the points since that stayed
+    // within the stall box of it
+    let mut stall_anchor: Option<Point3> = None;
+    let mut stalled_points = 0usize;
 
     // 4. iterate the trace, adding points to the curve
     let mut iterations = 0usize;
@@ -1695,6 +1711,28 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
+
+            // (not upstream, #26784) a trace whose points stay within a small box no
+            // longer advances: stop it as the point count below would, only sooner
+            let pos = v.intersector().point(next)?.crv_pos();
+            let reach = STALL_BOX_TOLERANCES * v.intersector().this_approx_tol_3d;
+            match stall_anchor {
+                Some(anchor) if pos.distance(anchor) <= reach => {
+                    stalled_points += 1;
+                    if stalled_points >= MAX_STALLED_POINTS {
+                        return Err(SolidError::intersect(
+                            OP_TRACE,
+                            IntersectFailure::TraceStalled {
+                                points: stalled_points,
+                            },
+                        ));
+                    }
+                }
+                _ => {
+                    stall_anchor = Some(pos);
+                    stalled_points = 0;
+                }
+            }
         }
 
         // 4i. count the points
