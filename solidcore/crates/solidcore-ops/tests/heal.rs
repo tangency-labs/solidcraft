@@ -825,14 +825,19 @@ fn a_trim_ending_short_of_its_edge_inside_its_tolerance_keeps_a_cover_through_th
         let at_corner = ends.contains(&corner);
         let on_top = ends.iter().all(|p| p[2] == 10.0);
         if at_corner && on_top {
-            // the two edges whose trims meet at the corner on the top
+            // the two edges whose trims meet at the corner on the top, to the part-scale rounding
+            // floor (no gate below about 1e-10 at tens of millimetres:
+            // definitions-and-certificates.md §5); without the trims' gap the heal leaves them at
+            // the gapless edges' tolerance, 4.2e-4 under the cover
             assert!(
-                (e.tolerance - cover).abs() <= 1e-12 * cover,
+                (e.tolerance - cover).abs() <= 1e-10,
                 "{ends:?}: {} against {cover}",
                 e.tolerance
             );
             covering += 1;
         } else if !at_corner {
+            // every other edge shrinks as a gapless one: the same floor of the same formula, so
+            // the same value, not a measured one
             assert_eq!(e.tolerance, gapless, "{ends:?}");
         }
     }
