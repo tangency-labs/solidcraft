@@ -169,7 +169,7 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             .map(|face| {
                 let (part, name) = if face.part == 0 { first } else { second };
                 let point = point_beside(part, face.face, &picked.joint, tol)?;
-                Some(WeldPick { point: None, edge: None, face: Some(point), body: Some((*name).to_owned()), index: Some(face.face), name: None })
+                Some(WeldPick { point: None, edge: None, face: Some(point), body: Some((*name).to_owned()), index: Some(face.face), name: None, from_edges: None })
             })
             .collect();
         let Some(picks) = picks else {

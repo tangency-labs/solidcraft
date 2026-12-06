@@ -17,12 +17,13 @@
 
 use std::collections::BTreeMap;
 
+use solidcraft_feature_weld::edge_place::{self, FaceEdge};
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
-use crate::weld::{WeldPick, WeldSettings};
+use crate::weld::{FromEdges, WeldPick, WeldSettings};
 use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_weld};
 use crate::weld_fusion::FusionRefusal;
 use crate::weld_seam::SeamRefusal;
@@ -188,8 +189,9 @@ pub fn follow_picks(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<Wel
     Ok(now)
 }
 
-/// One pick found again (see [`follow_picks`]). A face pick's point is kept where the builder
-/// takes it as on its face (within [`TOUCH`]); else a place (`place`: a spot's, a seam corner's)
+/// One pick found again (see [`follow_picks`]). A place (`place`: a spot's, a seam corner's) kept
+/// by two edges of its face ([`WeldPick::from_edges`]) goes where they put it. Else a face pick's
+/// point is kept where the builder takes it as on its face (within [`TOUCH`]); else a place
 /// moves to the nearest point of the face, so the places keep their layout, and a pick that only
 /// says which face moves to the middle of the face's roomiest part, clear of its edges, so it
 /// cannot read as the face beside it.
@@ -244,17 +246,82 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         });
     };
     pick.index = Some(hit.face);
-    if let Some(at) = pick.face {
-        // kept only where the builder takes it as on the face: the lookup's own tolerance grows
-        // with the part (1e-3 of its size), the builder's does not
-        let on_face = part.body.point_lies_on_face(hit.face, Vec3::from(at), TOUCH).ok().flatten().is_some();
-        if !on_face {
-            let moved = if place { nearest_on(part, hit.face, Vec3::from(at)) } else { inside(part, hit.face) };
-            let moved = moved.unwrap_or(hit.point);
-            pick.face = Some([moved.x, moved.y, moved.z]);
-        }
+    let Some(saved) = pick.face else {
+        return Ok(());
+    };
+    let at = Vec3::from(saved);
+    // a place kept by its two edges goes where they put it now, so a face that slides in its own
+    // plane takes it along
+    let by_edges = if place { pick.from_edges.as_ref().and_then(|from| placed_from(part, hit.face, from, at)) } else { None };
+    let now = match by_edges {
+        Some(p) if edge_place::same_place([p.x, p.y, p.z], saved) => at,
+        Some(p) => p,
+        // else kept only where the builder takes it as on the face: the lookup's own tolerance
+        // grows with the part (1e-3 of its size), the builder's does not
+        None if on_face(part, hit.face, at) => at,
+        None if place => nearest_on(part, hit.face, at).unwrap_or(hit.point),
+        None => inside(part, hit.face).unwrap_or(hit.point),
+    };
+    pick.face = Some([now.x, now.y, now.z]);
+    // a place not kept by its edges yet (the first time, or one of them is gone) is kept by the
+    // two nearest straight edges of its face from now on; a curved face has none
+    if place && by_edges.is_none() {
+        pick.from_edges = from_edges_at(part, hit.face, now);
     }
     Ok(())
+}
+
+/// Whether `p` lies on face `face` of `part` as the builder takes it ([`TOUCH`]).
+fn on_face(part: &ModelBody, face: usize, p: Vec3) -> bool {
+    part.body.point_lies_on_face(face, p, TOUCH).ok().flatten().is_some()
+}
+
+/// Edge `edge` of `part` as a straight edge of its face `face`: a point on it and the direction
+/// into the face; `None` for a curved edge or one that does not bound the face.
+fn face_edge(part: &ModelBody, edge: usize, face: usize) -> Option<FaceEdge> {
+    let (origin, _) = solidcraft_kernel::datum::edge_line(&part.body, edge).ok()?;
+    let inward = part.body.edge_inward(edge, face).ok()?;
+    Some(FaceEdge { origin: [origin.x, origin.y, origin.z], inward })
+}
+
+/// Where `from` puts a place on face `face` of `part` now: its two edges found by name near `at`,
+/// the place their distances give, if it lies on the face (a flat one).
+fn placed_from(part: &ModelBody, face: usize, from: &FromEdges, at: Vec3) -> Option<Vec3> {
+    let [a, b] = &from.edges;
+    let a = face_edge(part, locate_edge(part, a, at).ok()?.edge, face)?;
+    let b = face_edge(part, locate_edge(part, b, at).ok()?.edge, face)?;
+    let p = Vec3::from(edge_place::place(a, b, from.inward)?);
+    on_face(part, face, p).then_some(p)
+}
+
+/// The two nearest straight edges of face `face` of `part` to `p` that are not parallel, and
+/// `p`'s distances in from them; `None` when the face has no two such edges with names, or `p`
+/// is not on the face their distances give back (a curved face).
+fn from_edges_at(part: &ModelBody, face: usize, p: Vec3) -> Option<FromEdges> {
+    let names = edge_names(part);
+    let on = u32::try_from(face).ok()?;
+    let mut edges: Vec<(f64, usize, FaceEdge)> = part
+        .body
+        .edge_faces_and_points()
+        .iter()
+        .enumerate()
+        .filter(|(e, (faces, _))| faces.contains(&on) && names.get(*e).is_some_and(|n| !n.is_empty()))
+        .filter_map(|(e, _)| {
+            let edge = face_edge(part, e, face)?;
+            let far = solidcraft_kernel::point_closest(p, &part.body, solidcraft_kernel::Members::Edges(&[e])).ok()??;
+            Some((far.distance, e, edge))
+        })
+        .collect();
+    edges.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (_, ea, a) = *edges.first()?;
+    let (_, eb, b) = *edges.iter().skip(1).find(|(_, _, b)| edge_place::crossing(a, *b))?;
+    let at = [p.x, p.y, p.z];
+    let inward = [edge_place::distance_in(a, at), edge_place::distance_in(b, at)];
+    let back = edge_place::place(a, b, inward)?;
+    if !edge_place::same_place(back, at) {
+        return None;
+    }
+    Some(FromEdges { edges: [names.get(ea)?.clone(), names.get(eb)?.clone()], inward })
 }
 
 /// Whether `pick`'s saved point lies on edge or face `index` of `part`, within what the builder

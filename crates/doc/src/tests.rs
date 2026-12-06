@@ -88,7 +88,7 @@ mod weld_tests {
         }
         // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
         let face =
-            crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3), name: None };
+            crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3), name: None, from_edges: None };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();
             (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
