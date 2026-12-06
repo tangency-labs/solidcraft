@@ -1057,10 +1057,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// with the continuity `orders` gives (the number of derivatives shared with the face the
     /// chain bounds: 0 position, 1 tangent, 2 curvature, up to 4), each side as full as `crown`
     /// says. `align` (a point each side leaves towards) and `seam` (where two closed chains
-    /// start) are optional; `samples` stations along the chains (5 to 401). With `stitch`, the
-    /// blend comes back sewn to `a` and `b` where their boundaries meet. Gives the blend, held by
-    /// this kernel with its history over `[a, b]` (the blend's face new), and the largest
-    /// sampled distance from its boundaries to the chains. `None`: the router runs solidcore's.
+    /// start) are optional; `samples` stations along the chains (5 to 401). Gives the blend, a
+    /// surface body held by this kernel with its history over `[a, b]` (the blend's face new),
+    /// and the largest sampled distance from its boundaries to the chains. Sewing it to `a` and
+    /// `b` is the router's ([`HeldKernel::stitch`]). `None`: the router runs solidcore's.
     #[allow(clippy::too_many_arguments)]
     fn blend_between(
         &self,
@@ -1073,7 +1073,6 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _align: Option<[crate::Vec3; 2]>,
         _seam: Option<[crate::Vec3; 2]>,
         _samples: usize,
-        _stitch: bool,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, f64), BackendError>> {
         None
     }

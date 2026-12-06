@@ -455,14 +455,13 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         align: Option<[solidcore_record::Vec3; 2]>,
         seam: Option<[solidcore_record::Vec3; 2]>,
         samples: usize,
-        stitch: bool,
     ) -> Option<Result<(Arc<dyn HeldBody>, f64), BackendError>> {
         let order = |o: u8| crate::Continuity::from_order(usize::from(o)).ok_or_else(|| BackendError::Invalid(format!("no continuity of order {o}")));
         let orders = match (order(orders[0]), order(orders[1])) {
             (Ok(x), Ok(y)) => [x, y],
             (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
         };
-        let made = crate::bridge::blend_between(Self::own(a)?, picks_a, Self::own(b)?, picks_b, orders, crown, align, seam, samples, stitch);
+        let made = crate::bridge::blend_between(Self::own(a)?, picks_a, Self::own(b)?, picks_b, orders, crown, align, seam, samples, false);
         Some(made.map(|(blend, gap)| (Self::hold_made(blend), gap)).map_err(BackendError::from))
     }
 

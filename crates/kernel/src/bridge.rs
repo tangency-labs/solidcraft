@@ -958,11 +958,16 @@ pub fn blend_between(
         checked()?;
         let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
         let made = crate::route::held_of_many_with(&[a, b], "blend", |k, held| match held {
-            [ha, hb] => k.blend_between(*ha, picks_a, *hb, picks_b, orders_held, crown, align, seam, samples, stitch),
+            [ha, hb] => k.blend_between(*ha, picks_a, *hb, picks_b, orders_held, crown, align, seam, samples),
             _ => None,
         });
         if let Some(made) = made {
-            return made;
+            let (blend, gap) = made?;
+            if !stitch {
+                return Ok((blend, gap));
+            }
+            // Sewn as solidcore's blend is (below): the stitch asks the same kernel.
+            return Ok((crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?, gap));
         }
     }
     a.require_brep("blend")?;
