@@ -8258,7 +8258,8 @@ mod corner_tests {
     /// (T-4834); swept sweeps every turn the swept turn builds: these four concave rounds turn
     /// round convex upright edges, so it is the swept body. The turn is saved (a mitred one
     /// writes none); an unknown turn is refused as a parameter. Swept takes every option the
-    /// mitre takes (a chord round builds), and along a pocket's floor, its upright edges concave,
+    /// mitre takes (a chord round, built mitred, does as the mitre does), and along a pocket's
+    /// floor, its upright edges concave,
     /// where no ball turns, it mitres: the mitre's closed form 11000 + 60 A - 8 M of
     /// [`the_default_turn_mitres_where_no_ball_turns_and_at_per_edge_radii`].
     #[test]
@@ -8321,7 +8322,12 @@ mod corner_tests {
         let mut s = boss();
         let e = s.execute("solid.fillet", &json!({"edges": BASE, "radius": 1, "turn": "round"})).unwrap_err().to_string();
         assert!(e.contains("unknown turn `round` (auto, mitre or swept)"), "{e}");
-        run(&mut s, "solid.fillet", &json!({"edges": BASE, "radius": 1, "turn": "swept", "type": "chord"}));
+        // A chord round is built mitred whatever its turn: swept is no longer refused for it,
+        // and gives what the mitre gives.
+        let chord = |turn: &str| {
+            boss().execute("solid.fillet", &json!({"edges": BASE, "radius": 1, "turn": turn, "type": "chord"})).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(chord("swept"), chord("mitre"));
         // A pocket 5 deep in the plate, its floor's edges rounded: the rounds meet at its concave
         // upright edges.
         let mut s = Session::default();

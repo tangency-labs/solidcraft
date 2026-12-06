@@ -3285,11 +3285,7 @@ mod tests {
     /// the design). Unavailable choices remain in the draft.
     #[test]
     fn no_reachable_fillet_option_state_is_refused_for_its_options() {
-        let refused_for_options = |e: &str| {
-            e.contains("take a constant radius")
-                || e.contains("is built for")
-                || e.contains("are built for")
-        };
+        let refused_for_options = |e: &str| e.contains("take a constant radius") || e.contains("is built for") || e.contains("are built for");
         // Each distinct command is run once.
         let ran = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let check = |h: &Harness, what: &str| {
