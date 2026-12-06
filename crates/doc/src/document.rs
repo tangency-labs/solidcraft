@@ -7256,7 +7256,8 @@ impl Document {
     }
 
     /// The colour a body is shown and exported in (sRGB as 0–1 fractions): its appearance,
-    /// else its component's, else its material's look, else the colour it was imported with.
+    /// else its component's, else the colour it has from its file, else its material's look
+    /// (#25169: `model_body_look` leaves the material out when the body has a file colour).
     /// (Faces may have their own: `face_looks`.)
     pub fn body_color(&self, b: &crate::ModelBody) -> Option<[f32; 3]> {
         self.model_body_look(b).map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color))
