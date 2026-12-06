@@ -1669,6 +1669,24 @@ mod tests {
         assert_eq!(angle(flat, Vec3::new(1., 0., 0.)), None);
         assert_eq!(angle(flat, Vec3::new(0., 0., 0.)), None);
         assert_eq!(angle(flat, Vec3::new(3., 3., 0.)), Some(0.));
+        // A slanted triangle's edge midpoint is on it, though the rounded angle formula's
+        // denominator comes out 1.1e-13 there, not 0 (#27143 review).
+        let slanted = [
+            Vec3::new(5., 7., -2.),
+            Vec3::new(4., -8., 4.),
+            Vec3::new(1., -6., 5.),
+        ];
+        assert_eq!(angle(slanted, Vec3::new(4.5, -0.5, 1.)), None);
+        assert_eq!(angle(slanted, Vec3::new(6., 22., -8.)), Some(0.));
+        // A triangle with no area is a segment: on it, beside it on its line, beside it in a plane.
+        let needle = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(2., 2., 2.),
+            Vec3::new(1., 1., 1.),
+        ];
+        assert_eq!(angle(needle, Vec3::new(0.5, 0.5, 0.5)), None);
+        assert_eq!(angle(needle, Vec3::new(3., 3., 3.)), Some(0.));
+        assert_eq!(angle(needle, Vec3::new(0., 1., 0.)), Some(0.));
         // Just off the triangle's middle, nearly a half sphere, by side.
         let above = angle(flat, Vec3::new(0.5, 0.5, 1e-9)).unwrap_or(f64::NAN);
         let below = angle(flat, Vec3::new(0.5, 0.5, -1e-9)).unwrap_or(f64::NAN);

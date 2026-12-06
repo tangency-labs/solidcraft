@@ -89,15 +89,70 @@ pub fn winding_number(triangles: impl IntoIterator<Item = [Vec3; 3]>, q: Vec3) -
 ///
 /// `None` when `q` lies on the closed triangle (in its plane, inside it, on its rim or at a
 /// corner): the angle jumps there, and the caller decides what such contact means. A point in
-/// the triangle's plane beside it sees it edge-on, and gets 0.
+/// the triangle's plane beside it sees it edge-on, and gets 0. Both are decided with exact
+/// predicates on the coordinates as given, not from the rounded angle; past their range (a
+/// coordinate that is not finite, or too large) the rounded angle is returned.
 #[must_use]
 pub fn triangle_solid_angle([a, b, c]: [Vec3; 3], q: Vec3) -> Option<f64> {
+    match contact([a, b, c].map(Vec3::to_array), q.to_array()) {
+        Some(Contact::On) => return None,
+        Some(Contact::Beside) => return Some(0.),
+        Some(Contact::Off) | None => {}
+    }
     let (a, b, c) = (a - q, b - q, c - q);
     let (la, lb, lc) = (a.length(), b.length(), c.length());
     let over = a.dot(b.cross(c));
     let under = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-    if over == 0. && under <= 0. {
-        return None;
-    }
     Some(2. * crate::math::det::atan2(over, under))
+}
+
+/// Where a point lies against a triangle's plane.
+enum Contact {
+    /// On the closed triangle.
+    On,
+    /// In the triangle's plane, beside it.
+    Beside,
+    /// Off the plane.
+    Off,
+}
+
+/// Where `q` lies against the closed triangle `a b c`, decided exactly (`None` past the exact
+/// predicates' range).
+fn contact([a, b, c]: [[f64; 3]; 3], q: [f64; 3]) -> Option<Contact> {
+    use super::collision::{orient2, orient3};
+    if orient3(a, b, c, q)? != 0 {
+        return Some(Contact::Off);
+    }
+    let on = |yes: bool| if yes { Contact::On } else { Contact::Beside };
+    // In a view along an axis where the triangle keeps its area, its plane maps one to one, so
+    // `q` is on the triangle when no edge has it strictly on its outer side.
+    for axis in 0..3 {
+        if orient2(a, b, c, axis)? != 0 {
+            let sides = [
+                orient2(a, b, q, axis)?,
+                orient2(b, c, q, axis)?,
+                orient2(c, a, q, axis)?,
+            ];
+            return Some(on(
+                sides.iter().all(|s| *s >= 0) || sides.iter().all(|s| *s <= 0)
+            ));
+        }
+    }
+    // The triangle has no area: its corners lie on one line, or are one point. `q` is on it when
+    // it lies on that line (no turn in any view) and within the corners' box.
+    let Some(far) = [b, c].into_iter().find(|p| *p != a) else {
+        return Some(on(q == a));
+    };
+    for axis in 0..3 {
+        if orient2(a, far, q, axis)? != 0 {
+            return Some(Contact::Beside);
+        }
+    }
+    let boxed = q
+        .iter()
+        .zip(a)
+        .zip(b)
+        .zip(c)
+        .all(|(((x, a), b), c)| a.min(b).min(c) <= *x && *x <= a.max(b).max(c));
+    Some(on(boxed))
 }
