@@ -174,6 +174,14 @@ fn link_parameters_edits_an_existing_link_and_a_refusal_keeps_the_dialog() {
     assert!(passed.iter().any(|l| l == "Block: w keeps its own value"), "{passed:?}");
     let tip = tooltip(&app.session.doc, component).unwrap();
     assert!(tip.contains("h = 8 mm") && tip.contains("w: its own value"), "{tip}");
+
+    // A plain value given to the link is not one this design passes: neither list shows it so.
+    app.run("component.set_link_parameters", json!({"component": "Block", "parameters": {"w": "25 mm"}})).unwrap();
+    assert!((volume(&app) - 10.0 * 25.0 * 8.0).abs() < 1e-6);
+    let listed = super::passed(&app);
+    assert!(listed.iter().any(|l| l == "h → Block: h = 8 mm") && !listed.iter().any(|l| l.contains("25 mm")), "{listed:?}");
+    let tip = tooltip(&app.session.doc, component).unwrap();
+    assert!(tip.contains("h = 8 mm") && !tip.contains("25 mm"), "{tip}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
