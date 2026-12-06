@@ -307,6 +307,10 @@ pub(super) fn load(app: &mut SolveApp) {
     let persisted = app.session.doc.render.setups.contains_key(&app.render_workspace.view.name);
     if app.render_workspace.view.clean_name != app.render_workspace.view.name {
         app.render_workspace.view.explicit_image_method = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.render_workspace.view.explicit_penumbra = false;
+        }
     }
     let setup = saved_or_initial(app);
     load_values(&mut app.render_workspace.view, setup);

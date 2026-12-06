@@ -8842,6 +8842,7 @@ fn live_cpu_fixture() -> Option<Harness> {
     }
     h.app.run("solid.box", json!({"length":10,"width":20,"height":5,"body_name":"Subject"})).unwrap();
     enter(&mut h.app, true).unwrap();
+    live::set_paused(&mut h.app, false);
     h.app.render_workspace.view.raytrace.progressive = Some(CpuProgressiveOptions { samples_per_pixel: 3, seed: 81 });
     h.app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(8.0, 8.0)));
     Some(h)
