@@ -150,7 +150,7 @@ fn row_height(item: &Item) -> f32 {
     let t = Tokens::get();
     item.detail.as_ref().map_or(t.control_height + t.space_2, |detail| super::ItemDetail::row_height(detail.lines.len()))
 }
-fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
+fn width(ctx: &Context, items: &[Item], screen: Rect, minimum: f32) -> f32 {
     let t = Tokens::get();
     let compact = ctx.fonts_mut(|fonts| {
         items
@@ -185,7 +185,7 @@ fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
         None => (compact, super::LIST_W * 1.5),
     };
     let room = (screen.width() - Menu::frame().total_margin().sum().x * 2.0).max(1.0);
-    width.min(room.min(cap))
+    width.max(minimum).min(room.min(cap))
 }
 pub fn place(at: Pos2, gap: Vec2, size: Vec2, screen: Rect) -> Pos2 {
     let axis = |value: f32, size: f32, lo: f32, hi: f32| {
@@ -208,6 +208,8 @@ pub fn place(at: Pos2, gap: Vec2, size: Vec2, screen: Rect) -> Pos2 {
     };
     pos2(with_gap(at.x, gap.x, size.x, screen.left(), screen.right()), with_gap(at.y, gap.y, size.y, screen.top(), screen.bottom()))
 }
+type RowControl<'a> = dyn FnMut(&mut egui::Ui, &Item) -> Option<Response> + 'a;
+
 fn draw_level(
     ui: &mut egui::Ui,
     items: &[Item],
@@ -220,6 +222,7 @@ fn draw_level(
     scroll_cursor: bool,
     keyboard: bool,
     deepest: bool,
+    control: &mut RowControl<'_>,
 ) -> Seen {
     let t = Tokens::get();
     let mut seen = Seen { sizing: ui.is_sizing_pass(), ..Default::default() };
@@ -232,6 +235,22 @@ fn draw_level(
         }
         if item.is_heading() {
             Menu::heading(ui, &item.label);
+            continue;
+        }
+        if let Some(response) = control(ui, item) {
+            if scroll_cursor && cursor == Some(index) && response.enabled() {
+                Menu::focus_row(&response);
+                response.scroll_to_me(None);
+            }
+            let popup = response.id.with("popup");
+            if egui::Popup::is_id_open(ui.ctx(), popup)
+                && let Some(child) = ui.ctx().read_response(popup)
+            {
+                output.inside |= ui.input(|input| input.pointer.interact_pos().is_some_and(|p| child.rect.contains(p)));
+            }
+            seen.ids.push((response.id, index));
+            seen.auxiliary.push(response.id);
+            *editing |= response.has_focus() || response.is_pointer_button_down_on();
             continue;
         }
         let mut row = MenuItem::from_item(item, (keyboard && cursor == Some(index)) || (open == Some(index) && !leaving));
@@ -818,11 +837,41 @@ impl Menu {
         anchor: MenuAnchor,
         items: &[Item],
         just_opened: bool,
+        inline: Option<&mut egui::Ui>,
+        interactive: bool,
+        order: egui::Order,
+        extra_inside: Option<Rect>,
+        bounds: Option<Rect>,
+    ) -> MenuOutput {
+        Self::render_controls(ctx, id, anchor, items, just_opened, inline, interactive, order, extra_inside, bounds, 0.0, &mut |_, _| None)
+    }
+
+    /// Menu items with embedded kit controls. Navigation yields to a focused editor.
+    pub(crate) fn popup_controls(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
+        minimum_width: f32,
+        control: &mut RowControl<'_>,
+    ) -> MenuOutput {
+        Self::render_controls(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, None, minimum_width, control)
+    }
+
+    fn render_controls(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
         mut inline: Option<&mut egui::Ui>,
         interactive: bool,
         order: egui::Order,
         extra_inside: Option<Rect>,
         bounds: Option<Rect>,
+        minimum_width: f32,
+        control: &mut RowControl<'_>,
     ) -> MenuOutput {
         let embedded = inline.is_some();
         let viewport = ctx.content_rect();
@@ -976,7 +1025,7 @@ impl Menu {
         let path = state.path.clone();
         let lists = levels(items, &path);
         let margin = Self::frame().total_margin().sum();
-        let root_width = width(ctx, items, screen);
+        let root_width = width(ctx, items, screen, minimum_width);
         let root_height = height(items).min((screen.height() - Tokens::get().space_8).max(1.0));
         let (at, root_bottom) = match anchor {
             MenuAnchor::Point(point) => {
@@ -1022,7 +1071,7 @@ impl Menu {
         let mut editing = false;
         for (depth, rows) in lists.iter().enumerate() {
             let picked_before = output.picked.clone();
-            let content_width = width(ctx, rows, screen);
+            let content_width = width(ctx, rows, screen, minimum_width);
             let estimated = vec2(content_width + margin.x, height(rows).min(screen.height()));
             let position = if depth == 0 {
                 at
@@ -1058,6 +1107,7 @@ impl Menu {
                         state.scroll_cursor && keyboard_owner,
                         state.keyboard,
                         depth + 1 == lists.len(),
+                        control,
                     )
                 })
             };

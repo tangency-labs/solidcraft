@@ -6960,6 +6960,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
@@ -6979,6 +6980,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-ui-intent"
+version = "0.56.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-ui-kit"
 version = "0.56.0"
 dependencies = [
@@ -6995,6 +7006,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
  "solidcraft-viewport-egui",
@@ -7654,6 +7666,7 @@ dependencies = [
  "serde_json",
  "solidcraft-look",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-kit",
  "solidcraft-ui-text",
  "wasm-bindgen",

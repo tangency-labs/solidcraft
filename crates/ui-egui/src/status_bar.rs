@@ -11,16 +11,21 @@
 //! bottom (History, the navigation bar, toasts) sit above it, and it is one of the shell's
 //! covered rects.
 
-use crate::ui_kit::BackingTooltipExt as _;
-use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
-
 use crate::SolveApp;
 use crate::context_menu::Target;
-use crate::ui_kit::{Container, Edge, Surface};
+use crate::ui_intent::{Arg, MessageId, Text};
+#[cfg(test)]
+use egui::Color32;
+#[cfg(test)]
 use solidcraft_theme::Tokens;
 
+pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    app.present_modules(ui);
+}
+
 /// The bar's height (logical pixels).
-pub(crate) const HEIGHT: f32 = 24.0;
+#[cfg(test)]
+pub(crate) const HEIGHT: f32 = crate::ui_kit::present::status_line::HEIGHT;
 
 /// The bar is drawn: the preference is on, outside the compact browser embed (which has no
 /// application chrome).
@@ -53,45 +58,57 @@ impl SketchState {
         }
     }
 
-    pub(crate) fn text(self) -> String {
+    pub(crate) fn message(self) -> crate::ui_intent::Text {
+        let key = match self {
+            Self::Conflict => "ui.constraints_conflict",
+            Self::Empty => "ui.no_geometry_yet",
+            Self::Full => "ui.fully_constrained",
+            Self::Under(1) => "status.under_constrained_one",
+            Self::Under(_) => "status.under_constrained",
+        };
+        let mut args = std::collections::BTreeMap::new();
+        if let Self::Under(count) = self {
+            args.insert("count".into(), Arg::Text(count.to_string()));
+        }
+        Text::Msg { id: MessageId(key.into()), args }
+    }
+
+    pub(crate) fn tint(self) -> &'static str {
         match self {
-            SketchState::Conflict => tr!("ui.constraints_conflict").to_string(),
-            SketchState::Empty => tr!("ui.no_geometry_yet").to_string(),
-            SketchState::Full => tr!("ui.fully_constrained").to_string(),
-            SketchState::Under(dof) => solidcraft_ui_text::format(
-                if dof == 1 { "status.under_constrained_one" } else { "status.under_constrained" },
-                &[("count", &dof.to_string())],
-            ),
+            Self::Conflict => "error",
+            Self::Empty => "text_dim",
+            Self::Full => "sketch_fixed",
+            Self::Under(_) => "sketch",
         }
     }
 
-    /// The colour the sketch's curves take in this state, in the window's theme: the bar is
-    /// window chrome, not part of the view.
-    pub(crate) fn colour(self, t: &Tokens) -> Color32 {
-        match self {
-            SketchState::Conflict => t.error,
-            SketchState::Empty => t.text_dim,
-            SketchState::Full => t.sketch_fixed,
-            SketchState::Under(_) => t.sketch,
-        }
+    #[cfg(test)]
+    fn text(self) -> String {
+        crate::ui_kit::present::resolve(&self.message())
+    }
+
+    #[cfg(test)]
+    fn colour(self, t: &Tokens) -> Color32 {
+        crate::ui_kit::present::status_line::colour(t, self.tint())
     }
 }
 
 /// What the bar shows now.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Contents {
+pub(crate) struct Contents<T> {
     /// "Editing Sketch1": the feature whose dialog edits it, else the sketch whose plane is being
     /// redefined, else the open sketch; nothing while idle or while a new feature is set up.
-    pub editing: Option<String>,
+    pub editing: Option<T>,
     /// The open sketch's state.
     pub sketch: Option<SketchState>,
     /// The design's units (`mm`, `cm`, `m`, `in`, `ft`).
     pub units: String,
     /// The mouse mapping's name.
-    pub navigation: String,
+    pub navigation: T,
 }
 
-pub(crate) fn contents(app: &SolveApp) -> Contents {
+/// Read the model once. The desktop and other hosts receive the same message keys.
+pub(crate) fn describe_contents(app: &SolveApp) -> Contents<Text> {
     let st = crate::open_meshing::still_world(app);
     let sketch = app.session.active_sketch.and_then(|id| st.sketch(id));
     let edited = app
@@ -103,112 +120,195 @@ pub(crate) fn contents(app: &SolveApp) -> Contents {
         .or(app.session.active_sketch)
         .and_then(|id| app.session.doc.feature(id).map(|f| f.name.clone()).or_else(|| st.sketch(id).map(|ss| ss.name.clone())));
     Contents {
-        editing: edited.map(|name| tr!("status.editing", name = &crate::i18n::tr_name(&name))),
+        editing: edited
+            .map(|name| Text::Msg { id: MessageId("status.editing".into()), args: [("name".into(), Arg::Text(crate::i18n::tr_name(&name)))].into() }),
         sketch: sketch.map(SketchState::of),
         units: app.session.doc.units.clone(),
-        navigation: crate::prefs::nav_preset(&app.preferences.nav).translated_label().to_string(),
+        navigation: Text::Msg { id: MessageId(crate::prefs::nav_preset(&app.preferences.nav).label_id.into()), args: Default::default() },
     }
 }
 
-/// Draw the bar along the window's bottom edge. Call it before the panels and the viewport take
-/// the rest of the window: the bar then spans the whole width and sits below History.
-pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    app.shell.status_bar = None;
-    if !shown(app) {
+#[cfg(test)]
+pub(crate) fn contents(app: &SolveApp) -> Contents<String> {
+    let Contents { editing, sketch, units, navigation } = describe_contents(app);
+    let resolve = crate::ui_kit::present::resolve;
+    Contents { editing: editing.as_ref().map(resolve), sketch, units, navigation: resolve(&navigation) }
+}
+
+/// Desktop menus anchor to the measured button. A host without screen geometry can
+/// still open and close the same target.
+pub(crate) fn toggle_menu(app: &mut SolveApp, target: Target) {
+    let handle = match target {
+        Target::Units => "status:units",
+        Target::Navigation => "status:navigation",
+        _ => return,
+    };
+    if app.viewport.context_menu.is_some() && app.menu.target == target {
+        crate::context_menu::close(app);
         return;
     }
-    let t = Tokens::get();
-    let contents = contents(app);
-    let host = Container::new(ui.ctx(), Surface::ApplicationBar);
-    let panel = host.edge("sc_status_bar", Edge::Bottom).exact_size(HEIGHT).show_separator_line(false);
-    let response = host.show_edge(ui, panel, host.edge_frame(t.toolbar), |ui| paint(app, ui, &contents)).response;
-    app.shell.status_bar = Some(response.rect);
-    crate::scenario::publish_target("status:bar", response.rect);
-}
-
-/// The items, right-aligned from the window's right edge: units, the mouse mapping, the sketch's
-/// state, what is being edited. The left end stays free (for next-step hints, #2325). An item
-/// that would not fit is left out, the leftmost first.
-fn paint(app: &mut SolveApp, ui: &mut egui::Ui, contents: &Contents) {
-    let t = Tokens::get();
-    let r = ui.max_rect();
-    let painter = ui.painter().clone();
-    painter.hline(r.x_range(), r.top() + 0.5, t.primary_border(t.border));
-    let font = FontId::proportional(t.font_body);
-    let left = r.left() + t.space_8;
-    let mut right = r.right() - t.space_6;
-
-    // The units, then the mouse mapping: flat buttons that open their menus.
-    let units = tr!("browser.units", units = &contents.units);
-    let button = menu_button(app, ui, right, Target::Units, &contents.units, &units, tr!("status.units_tip"));
-    let navigation = tr!("status.navigation", mapping = &contents.navigation);
-    let tip = tr!("status.navigation_tip");
-    let button = menu_button(app, ui, button.left() - t.space_4, Target::Navigation, &contents.navigation, &navigation, tip);
-    right = button.left() - t.space_6;
-
-    // The sketch's state, after a dot in its colour; then what is being edited.
-    let mut items: Vec<(&str, String, Color32, Option<Color32>)> = Vec::new();
-    if let Some(state) = contents.sketch {
-        let colour = state.colour(&t);
-        items.push(("status:sketch", state.text(), colour, Some(colour)));
-    }
-    if let Some(editing) = &contents.editing {
-        items.push(("status:editing", editing.clone(), t.text_dim, None));
-    }
-    for (handle, text, colour, dot) in items {
-        let galley = painter.layout_no_wrap(text.clone(), font.clone(), colour);
-        let dot_width = if dot.is_some() { t.space_8 + t.space_6 } else { 0.0 };
-        let width = dot_width + galley.size().x;
-        // A rule between this item and the one to its right.
-        let rule = right - t.space_6;
-        if rule - t.space_6 - width < left {
-            break;
-        }
-        t.secondary_vline(&painter, rule, (r.top() + t.space_6)..=(r.bottom() - t.space_6), t.border);
-        let item = Rect::from_min_max(pos2(rule - t.space_6 - width, r.top()), pos2(rule - t.space_6, r.bottom()));
-        if let Some(dot) = dot {
-            painter.circle_filled(pos2(item.left() + t.space_4, item.center().y), t.space_3 + 0.5, dot);
-        }
-        let rise = egui::galley_cap_ink_rise(&painter, &galley);
-        painter.galley(pos2(item.left() + dot_width, item.center().y - galley.size().y / 2.0 - rise), galley, colour);
-        ui.interact(item, egui::Id::unique(handle), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
-        crate::scenario::publish_target(handle, item);
-        right = item.left();
-    }
-}
-
-/// A flat button with the kit's dropdown chevron, its right edge at `right`; a click opens (or
-/// closes) the `target` menu above the bar, its right edge on the button's.
-fn menu_button(app: &mut SolveApp, ui: &mut egui::Ui, right: f32, target: Target, text: &str, label: &str, tip: &str) -> Rect {
-    let handle = if target == Target::Units { "status:units" } else { "status:navigation" };
-    let t = Tokens::get();
-    let r = ui.max_rect();
-    let painter = ui.painter().clone();
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(t.font_body), t.text);
-    let chevron = t.space_10;
-    let width = t.space_6 + galley.size().x + t.space_4 + chevron + t.space_6;
-    let button = Rect::from_min_max(pos2(right - width, r.top() + t.space_3), pos2(right, r.bottom() - t.space_3));
-    let response = ui.interact(button, egui::Id::unique(("sc_status_menu", handle)), Sense::click());
-    let open = app.viewport.context_menu.is_some() && app.menu.target == target;
-    if response.hovered() || open {
-        painter.rect_filled(button, t.control_radius, t.hover);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let text_at = pos2(button.left() + t.space_6, button.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(&painter, &galley));
-    painter.galley(text_at, galley, t.text);
-    let chevron_rect = Rect::from_center_size(pos2(button.right() - t.space_6 - chevron / 2.0, button.center().y), vec2(chevron, chevron));
-    crate::ui_kit::dropdown_indicator(&painter, chevron_rect, t.text_dim);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    crate::scenario::publish_target(handle, button);
-    if response.backing_on_hover_text(tip).clicked() {
-        crate::context_menu::toggle_for(app, button, button.right_top(), target);
-    }
-    button
+    let button = solidcraft_ui_registry::rect_of(handle).unwrap_or(egui::Rect::ZERO);
+    crate::context_menu::toggle_for(app, button, button.right_top(), target);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture_host(h: &mut crate::scenario::Harness, name: &str, width: f32, height: f32) {
+        let Some(dir) = std::env::var_os("SOLIDCRAFT_TOUCH_HOST_EVIDENCE").map(std::path::PathBuf::from) else { return };
+        h.ctx = crate::fonts::test_context();
+        h.ctx.enable_accesskit();
+        solidcraft_theme::apply(&h.ctx);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let mut textures = std::collections::HashMap::new();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..8 {
+            output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+            crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+            output.textures_delta.clear();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(dir.join(format!("{name}.png"))).unwrap();
+    }
+
+    #[test]
+    fn touch_host_describes_the_same_status_nodes_with_its_actual_capabilities() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.call("ui.prefs", json!({"status_bar": true}));
+        let desktop = h.call("ui.describe", json!({"module":"status"}))["result"].clone();
+        assert_eq!(desktop["caps"]["screen"], "desktop");
+        assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), 24.0);
+        capture_host(&mut h, "desktop-1280x720", 1280.0, 720.0);
+
+        h.app.set_ui_host(crate::UiHost::Touch);
+        h.settle();
+        let touch = h.call("ui.describe", json!({"module":"status"}))["result"].clone();
+        assert_eq!(touch["modules"], desktop["modules"], "one description, independent of presentation");
+        assert_eq!(touch["strings"], desktop["strings"]);
+        assert_eq!(touch["caps"]["screen"], "tablet");
+        assert_eq!(touch["caps"]["pointer_precision"], "coarse");
+        assert_eq!(touch["caps"]["text_entry"], "costly");
+        assert_eq!(touch["caps"]["hover"], false);
+        for source in ["finger", "pen", "mouse", "keyboard"] {
+            assert!(touch["caps"]["inputs"].as_array().unwrap().contains(&json!(source)));
+        }
+        assert!(!touch["caps"]["producible"].as_array().unwrap().contains(&json!("hover")));
+        for id in ["status:units", "status:navigation"] {
+            let rect = crate::scenario::rect_of(id).unwrap();
+            assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{id}: {rect:?}");
+        }
+        capture_host(&mut h, "touch-1280x720", 1280.0, 720.0);
+        capture_host(&mut h, "touch-480x720", 480.0, 720.0);
+        h.app.set_ui_host(crate::UiHost::Desktop);
+        h.settle();
+        assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), 24.0);
+    }
+
+    #[test]
+    fn finger_and_pen_status_taps_use_the_shared_menu_path_once_without_moving_the_view() {
+        use crate::input_sources::{Phase as PointerPhase, PointerEvent, PointerFrame, Source};
+        use serde_json::json;
+        for source in [Source::Touch, Source::Pen] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.set_ui_host(crate::UiHost::Touch);
+            h.call("ui.prefs", json!({"status_bar": true}));
+            let camera = h.app.cam;
+            for (handle, target) in [("status:units", Target::Units), ("status:navigation", Target::Navigation)] {
+                for open in [true, false] {
+                    let rect = crate::scenario::rect_of(handle).unwrap();
+                    let pos = rect.center();
+                    for down in [true, false] {
+                        let phase = if down { PointerPhase::Down } else { PointerPhase::Up };
+                        let mut pointer = PointerEvent::new(source, 1, phase, pos, 0.0);
+                        pointer.buttons = u16::from(down);
+                        pointer.button = Some(0);
+                        let input = PointerFrame { events: vec![pointer], ..Default::default() };
+                        let mut events = vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() },
+                        ];
+                        // The native adapter reports the pen through pointer events. Only a
+                        // finger also supplies egui touch events (and loses its pointer on lift).
+                        if source == Source::Touch {
+                            events.push(egui::Event::Touch {
+                                device_id: egui::TouchDeviceId(1),
+                                id: egui::TouchId(1),
+                                phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                                pos,
+                                force: Some(0.5),
+                            });
+                            if !down {
+                                events.push(egui::Event::PointerGone);
+                            }
+                        }
+                        h.frame_with_input(events, input);
+                    }
+                    h.settle();
+                    assert_eq!(h.app.viewport.context_menu.is_some(), open, "{source:?}: {handle}, open={open}");
+                    assert_eq!(h.app.menu.target, target);
+                    assert_eq!(h.app.cam, camera, "the status bar owns these contacts");
+                    assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), h.app.module_status_height());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn touch_host_survives_preferences_and_logic_only_intents_without_showing_hidden_modules() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_ui_host(crate::UiHost::Touch);
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        let saved = h.app.prefs();
+        h.app.load_prefs(&saved);
+        h.settle();
+        let described = h.call("ui.describe", json!({"module":"status"}))["result"].clone();
+        let instance = described["modules"][0]["instance"].clone();
+        h.app.home.open = true;
+        h.settle();
+        let (reply, _) = h.call_queued("ui.intent", json!({"node":"status/units","instance":instance,"act":"activate","phase":"commit"}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.viewport.context_menu.is_none());
+        let hidden = h.call("ui.describe", json!({"module":"status","all":true}))["result"].clone();
+        assert_eq!(hidden["caps"]["screen"], "tablet");
+        assert_eq!(hidden["modules"][0]["visible"], false);
+        assert!(h.app.shell.status_bar.is_none());
+        h.app.home.open = false;
+        h.settle();
+        assert_eq!(crate::scenario::rect_of("status:bar").unwrap().height(), h.app.module_status_height());
+    }
+
+    #[test]
+    fn status_line_intent_opens_and_closes_units() {
+        use crate::ui_intent::{Act, ActionRef, Intent, ModuleId, NodeId, NodeKind, Phase, TestHost, UiAction};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        app.preferences.status_bar = true;
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        rt.visible.insert(ModuleId::new("status").unwrap());
+        let mut host = TestHost::default();
+        rt.frame(&mut app, &mut host);
+        let node = NodeId::new("status/units").unwrap();
+        let NodeKind::Action(action) = &host.find(&node).unwrap().kind else { panic!("units action") };
+        assert_eq!(action.action, ActionRef::Ui(UiAction::OpenMenu { target: node.clone() }));
+        let instance = host.last_frame().unwrap().modules[0].instance.clone();
+        let click = Intent { node, instance, act: Act::Activate, phase: Phase::Commit };
+        for open in [true, false] {
+            host.queue(click.clone());
+            assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
+            assert_eq!(app.viewport.context_menu.is_some(), open);
+            assert_eq!(app.menu.target, Target::Units);
+        }
+    }
 
     #[test]
     fn sketch_states_take_their_texts_and_the_window_themes_sketch_colours() {
