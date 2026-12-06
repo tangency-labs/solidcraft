@@ -1189,6 +1189,25 @@ fn a_title_block_reads_name_split_properties_through_rename_undo_and_reopen() {
     shown(&mut s, ["", ""]);
 }
 
+/// A pick that follows the pointer reads the sheet as it shows, drawing nothing: with the views out
+/// of date after a change to the model it finds no line and draws no view, while a click's pick
+/// draws them first and finds the line.
+#[test]
+fn a_line_picked_under_the_pointer_draws_no_view() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    let d = s.drawing("test").unwrap().clone();
+    let centre = super::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == front).map(|(.., c)| c).unwrap();
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a drawn view's line is found as it shows");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 200, 0], "operation": "new"}));
+    let projections = s.drawing_scenes.projections;
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_none(), "a view out of date has no lines yet");
+    assert_eq!(s.drawing_scenes.projections, projections, "following the pointer draws no view");
+    assert!(!extract(&mut s, sheet).unwrap().stale.is_empty());
+    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a click draws the view first");
+    assert!(s.drawing_scenes.projections > projections);
+}
+
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
 /// a script the drawing's font lacks is off the sheet until the search answers, `step` says there
 /// is more to do though no view is waiting, and the settled sheet is the one `build` gives (which
