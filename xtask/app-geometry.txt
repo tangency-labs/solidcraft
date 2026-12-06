@@ -140,10 +140,10 @@ crates/doc/src/eval_frame.rs:add_corner dot,normalized
 crates/doc/src/eval_frame.rs:along dot
 crates/doc/src/eval_frame.rs:built dot
 crates/doc/src/eval_frame.rs:cut_members dot
+crates/doc/src/eval_frame.rs:laid_sections dot,normalized
 crates/doc/src/eval_frame.rs:ordered dot
 crates/doc/src/eval_frame.rs:plane_up cross,dot,normalized
 crates/doc/src/eval_frame.rs:section_view normalized
-crates/doc/src/eval_frame.rs:untrimmed_member_section dot,normalized
 crates/doc/src/eval_more.rs:FaceSlice::outline dot,triangles
 crates/doc/src/eval_more.rs:chain_loops cross
 crates/doc/src/eval_more.rs:cone cross,normalized
@@ -662,6 +662,7 @@ crates/geom/src/arcfit.rs:Seg2::tangent_in normalized
 crates/geom/src/arcfit.rs:Seg2::tangent_out normalized
 crates/geom/src/arcfit.rs:arc_from dot
 crates/geom/src/arcfit.rs:biarc cross,dot
+crates/geom/src/arcfit.rs:bound dot
 crates/geom/src/arcfit.rs:dist_to dot
 crates/geom/src/ball.rs:circumcentre3 cross
 crates/geom/src/ball.rs:circumcentre4 cross,dot
@@ -741,7 +742,6 @@ crates/geom/src/mesh.rs:Mesh::circular_rim cross,dot,normalized,tangent_chain
 crates/geom/src/mesh.rs:Mesh::crease_corner_normals cross,dot,normalized,triangles
 crates/geom/src/mesh.rs:Mesh::crosses_except triangles
 crates/geom/src/mesh.rs:Mesh::inside_index cross,dot,triangles
-crates/geom/src/mesh.rs:Mesh::mass_properties cross,dot,triangles
 crates/geom/src/mesh.rs:Mesh::measure cross,dot,triangles
 crates/geom/src/mesh.rs:Mesh::ray_crossings triangles
 crates/geom/src/mesh.rs:Mesh::tangent_chain dot,normalized
@@ -1186,7 +1186,6 @@ crates/ui-egui/src/dialogs_assembly.rs:overlay cross,dot,normalized,triangles
 crates/ui-egui/src/dialogs_assembly.rs:plane_disc cross,normalized
 crates/ui-egui/src/dialogs_assembly.rs:snap_of dot,normalized
 crates/ui-egui/src/dialogs_assembly.rs:straight_edge_axis cross,normalized
-crates/ui-egui/src/dialogs_end_cap.rs:for_feature triangles
 crates/ui-egui/src/dialogs_frame_plate.rs:for_feature dot
 crates/ui-egui/src/dialogs_move.rs:euler_from_axis_angle atan2,normalized
 crates/ui-egui/src/dialogs_move.rs:for_feature cross,dot
@@ -1273,12 +1272,12 @@ crates/ui-egui/src/move_preview.rs:MovePreview::compute normalized,triangles
 crates/ui-egui/src/move_preview.rs:draw triangles
 crates/ui-egui/src/move_preview.rs:drawn_points triangles
 crates/ui-egui/src/move_preview.rs:ghost triangles
+crates/ui-egui/src/navigation.rs:apply_orbit_with_pivot hypot
 crates/ui-egui/src/navigation.rs:device atan2,dot
 crates/ui-egui/src/navigation.rs:kept_view_middle distance
 crates/ui-egui/src/navigation.rs:navigator_home_centre distance
-crates/ui-egui/src/navigation.rs:orbit_drag_styled dot
-crates/ui-egui/src/navigation.rs:orbit_styled hypot
 crates/ui-egui/src/navigation.rs:snap_directions normalized
+crates/ui-egui/src/navigation.rs:snap_orbit_with_pivot dot
 crates/ui-egui/src/navigation.rs:snapped_axis_camera dot
 crates/ui-egui/src/navigation.rs:snapped_quarter_roll dot
 crates/ui-egui/src/navigation.rs:view_middle distance,dot
