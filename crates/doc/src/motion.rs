@@ -399,6 +399,16 @@ pub struct MotionStudy {
     pub name: String,
     pub steps: u32,
     pub keys: Vec<StudyKey>,
+    /// The study's length in seconds, when it was given in time (`sample_rate_hz` is then set
+    /// too): `steps` is `round(duration_s * sample_rate_hz)`, or, for a study made from a trajectory
+    /// file (an import), that product rounded up so the last sample is never past `steps`. Saved
+    /// only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// Steps per second, when the study's keys were given in time: step `k` is at `k / sample_rate_hz`
+    /// seconds, and a key's step is its time times this rate. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub configs: Vec<StudyConfigKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -542,7 +552,16 @@ mod tests {
 
         // Adding the study referencing `stroke` and local `t`: `used_params` includes `stroke` (via curve_exprs)
         // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
-        doc.assembly.studies.push(MotionStudy { id: 1, name: "S".into(), steps: 10, keys: vec![curve_key], configs: Vec::new(), params: Vec::new() });
+        doc.assembly.studies.push(MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: vec![curve_key],
+            duration_s: None,
+            sample_rate_hz: None,
+            configs: Vec::new(),
+            params: Vec::new(),
+        });
         assert!(doc.rename_param("t", "thick").is_ok());
         assert_eq!(doc.assembly.studies[0].keys[0].curve(0), Some("stroke * t^2 + step"));
         assert!(doc.rename_param("stroke", "travel").is_ok());
@@ -570,6 +589,8 @@ mod tests {
             name: "Modes".into(),
             steps: 20,
             keys: Vec::new(),
+            duration_s: None,
+            sample_rate_hz: None,
             configs: vec![StudyConfigKey { step: 0, config: "Closed".into() }, StudyConfigKey { step: 10, config: "Open".into() }],
             params: vec![
                 StudyParamKey { step: 0, name: "gap".into(), value: "base * 1".into() },

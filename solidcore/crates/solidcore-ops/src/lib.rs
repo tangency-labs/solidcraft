@@ -96,6 +96,7 @@ pub mod gap_wedge;
 pub mod heal;
 pub mod history;
 pub mod hlr;
+pub mod hole_ligament;
 pub mod joint_offset;
 pub mod joint_turn;
 pub mod label;

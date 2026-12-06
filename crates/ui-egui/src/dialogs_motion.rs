@@ -643,6 +643,8 @@ fn study_model_preview(
         name: String::new(),
         steps: 0,
         keys: Vec::new(),
+        duration_s: None,
+        sample_rate_hz: None,
         configs: sorted_configs,
         params: sorted_params,
     };

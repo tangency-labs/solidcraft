@@ -2752,6 +2752,8 @@ pub(crate) mod param_rows_tests {
             name: "S".into(),
             steps: 10,
             keys: Vec::new(),
+            duration_s: None,
+            sample_rate_hz: None,
             configs: Vec::new(),
             params: vec![
                 crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "width".into() },

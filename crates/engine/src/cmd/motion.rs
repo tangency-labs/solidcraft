@@ -20,7 +20,8 @@ use crate::schema::motion::{
     ContactSetCreated, ContactSetEdited, ContactSetInfo, ContactSets, ContactSwitch, ExplodeCreateParams, ExplodeCreated, ExplodeDeleteParams,
     ExplodeDeleted, ExplodeListParams, ExplodeMoveInfo, ExplodeShowParams, ExplodeShown, ExplodeViews, ExplodedViewInfo, FindLimitsParams,
     FindLimitsResult, MotionListParams, MotionStudies, MotionStudyDeleteParams, MotionStudyDeleted, MotionStudyInfo, MotionStudyKeyInfo,
-    MotionStudyParams, MotionStudySaved, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params, parse_study_segments,
+    MotionStudyParams, MotionStudySaved, PointAt, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params,
+    parse_study_segments, study_point,
 };
 use crate::schema::motion_animation::{AnimationExported, ExportAnimationParams};
 use crate::schema::motion_play::{
@@ -50,6 +51,8 @@ mod route_check;
 mod routes;
 #[path = "motion_sweep.rs"]
 mod sweep;
+#[path = "motion_import.rs"]
+mod trajectory;
 
 macro_rules! trace_doc {
     () => {
@@ -128,7 +131,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
-         configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
+         configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides); \
+         in time instead of steps: sample_rate_hz? (steps per second) with duration_s? (steps = round(duration_s × sample_rate_hz); step k is at k / sample_rate_hz seconds; not with steps) \
+         and points as {time_s, value} (all of a study's points by time_s, or all by step; time_s ≥ 0 needs sample_rate_hz); \
+         from a recorded trajectory instead of keys: file (a .csv with a header row, or .json: {\"<column>\": [values…]} or a list of row objects; \
+         at most 8 MiB and 10000 rows, time strictly increasing), columns: {\"<column>\": \"<joint>\"} (the joint's first value), \
+         format? (csv|json, default from the extension), time_column? (seconds, default \"time\"), units?: {\"<column>\": \"deg\"|\"rad\"|\"mm\"|\"m\"} (default deg and mm), \
+         zero_offset?: bool (subtract each column's first value), sample_rate_hz? (resample to this rate; default the file's average rate) \
+         — the file replaces the keys, steps and duration_s; a study timed in seconds reports duration_s and sample_rate_hz \
          → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
     CommandSpec::new("motion.play", "Play Motion Study", crate::checked!("motion.play", play))
@@ -1020,7 +1030,11 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    let mut keys = Vec::new();
+    let Timing { rate_hz, duration_s, steps: timed_steps, keys: imported } = study_timing(s, p, cmd, existing, steps)?;
+    let steps = steps.or(timed_steps);
+    let replaces_keys = p.get("keys").is_some() || imported.is_some();
+    let mut keys = imported.unwrap_or_default();
+    let (mut any_step, mut any_time) = (false, false);
     if let Some(list) = p.get("keys") {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`keys` must be a list"))?;
         if list.len() > 1000 {
@@ -1052,9 +1066,24 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let mut raw_points = Vec::new();
             for (i, pt) in pts.iter().enumerate() {
-                let (Some(st), Some(v)) = (pt.get(0).and_then(Value::as_f64).filter(|x| x.is_finite() && x.abs() < 1e9), pt.get(1)) else {
-                    return Err(bad(cmd, "points are [step, value]"));
+                let (at, v) = study_point(pt).map_err(|e| bad(cmd, e))?;
+                let st = match at {
+                    PointAt::Step(step) => {
+                        any_step = true;
+                        step
+                    }
+                    PointAt::Time(time_s) => {
+                        any_time = true;
+                        let rate = rate_hz.ok_or_else(|| bad(cmd, "points in time (`time_s`) need `sample_rate_hz`, the steps per second"))?;
+                        trajectory::time_to_step(time_s, rate)
+                    }
                 };
+                if any_step && any_time {
+                    return Err(bad(cmd, "a study's points are all by `step` or all by `time_s`, not some of each"));
+                }
+                if !st.is_finite() || st.abs() >= 1e9 {
+                    return Err(bad(cmd, "a point's step must be within ±1e9 (a time times `sample_rate_hz`)"));
+                }
                 let expr_v = exprs_arr.and_then(|arr| arr.get(i)).filter(|e| !e.is_null());
                 let src = if v.is_string() { v } else { expr_v.unwrap_or(v) };
                 raw_points.push((st, value(s, src, kind.is_angle(index), cmd)?, super::joints::typed(Some(src))));
@@ -1072,6 +1101,27 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             keys.push(key);
         }
     }
+    // A new rate for a study that has one, with its keys kept: they stay at the same seconds, so
+    // their steps scale with it, and so does a timeline set by hand (rounded up, so the keys stay
+    // inside it; with a duration, the steps come from that). Refused before anything is changed.
+    let rescale = existing.and_then(|i| s.doc.assembly.studies.get(i)).and_then(|m| {
+        let (before, now) = (m.sample_rate_hz?, rate_hz?);
+        (!replaces_keys && (before - now).abs() > before * 1e-12).then_some((now / before, m))
+    });
+    let mut rescaled_steps = None;
+    if let Some((ratio, m)) = rescale {
+        if m.keys.iter().flat_map(|key| key.points.iter()).any(|point| !(point.0 * ratio).is_finite() || (point.0 * ratio).abs() >= 1e9) {
+            return Err(bad(cmd, "the new `sample_rate_hz` puts a key past ±1e9 steps"));
+        }
+        if steps.is_none() {
+            let n = trajectory::time_to_step(f64::from(m.steps), ratio).ceil();
+            if !(1.0..=100_000.0).contains(&n) {
+                return Err(bad(cmd, "the new `sample_rate_hz` puts the timeline outside 1…100000 steps"));
+            }
+            rescaled_steps = Some(n as u32);
+        }
+    }
+    let steps = steps.or(rescaled_steps);
     // Keys that ask for a value beyond its joint's limits: motion.play holds the value at the limit (#24243).
     let warnings = study_limit_warnings(s, &keys);
     let configs = match p.get("configs") {
@@ -1111,12 +1161,14 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
     let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
     let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
-    let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
+    let eff_keys = if replaces_keys { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
     let preview_study = MotionStudy {
         id: 0,
         name: str_(p, "name").map(str::to_string).or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
         steps: total_steps,
         keys: eff_keys,
+        duration_s,
+        sample_rate_hz: rate_hz,
         configs: eff_configs,
         params: eff_params,
     };
@@ -1148,9 +1200,19 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(n) = steps {
                 m.steps = n;
             }
-            if p.get("keys").is_some() {
+            if replaces_keys {
                 m.keys = keys;
+            } else if let (Some(before), Some(now)) = (m.sample_rate_hz, rate_hz)
+                && (before - now).abs() > before * 1e-12
+            {
+                // A new rate keeps the keys at the same seconds, so their steps scale with it. (A new
+                // `steps` alone keeps them at the same steps: the timeline is cut or extended.)
+                for point in m.keys.iter_mut().flat_map(|key| key.points.iter_mut()) {
+                    point.0 = trajectory::time_to_step(point.0, now / before);
+                }
             }
+            m.duration_s = duration_s;
+            m.sample_rate_hz = rate_hz;
             if let Some(cs) = configs {
                 m.configs = cs;
             }
@@ -1171,6 +1233,8 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 name: str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Motion Study", a.studies.iter().map(|m| m.name.as_str()))),
                 steps: steps.unwrap_or(100),
                 keys,
+                duration_s,
+                sample_rate_hz: rate_hz,
                 configs: configs.unwrap_or_default(),
                 params: param_keys.unwrap_or_default(),
             };
@@ -1178,7 +1242,93 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             m
         }
     };
-    typed_reply(cmd, MotionStudySaved { study: out.id, name: out.name, steps: out.steps, keys: out.keys.len(), warnings, param_warnings: Vec::new() })
+    typed_reply(
+        cmd,
+        MotionStudySaved {
+            study: out.id,
+            name: out.name,
+            steps: out.steps,
+            keys: out.keys.len(),
+            duration_s: out.duration_s,
+            sample_rate_hz: out.sample_rate_hz,
+            warnings,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// What `motion.study`'s time parameters and `file` make of the study: its time base, the steps
+/// that time base gives, and the keys of a trajectory file.
+struct Timing {
+    rate_hz: Option<f64>,
+    duration_s: Option<f64>,
+    steps: Option<u32>,
+    keys: Option<Vec<StudyKey>>,
+}
+
+/// A number above 0 (and below 1e9) that `key` holds, when it is given.
+fn positive(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite() && *x > 0.0 && *x < 1e9)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("`{key}` must be a number above 0"))),
+    }
+}
+
+/// The study's time base after this call: `sample_rate_hz` and `duration_s` given or kept from the
+/// study being changed (`existing`), the steps they give (`steps` is the call's own, which clears the
+/// duration), and, with `file`, the trajectory's keys, rate, steps and duration. With none of them
+/// in the call and none kept, every field is `None`: a study timed in steps is left as it was.
+fn study_timing(s: &Session, p: &Value, cmd: &str, existing: Option<usize>, steps: Option<u32>) -> Result<Timing> {
+    let file = p.get("file").is_some();
+    if file {
+        if let Some(key) = ["keys", "steps", "duration_s"].into_iter().find(|key| p.get(*key).is_some()) {
+            return Err(bad(cmd, format!("`file` makes the study's keys, steps and duration_s: not with `{key}`")));
+        }
+    } else if let Some(key) = ["columns", "format", "time_column", "units", "zero_offset"].into_iter().find(|key| p.get(*key).is_some()) {
+        return Err(bad(cmd, format!("`{key}` goes with `file`")));
+    }
+    let rate_in = positive(p, "sample_rate_hz", cmd)?;
+    let duration_in = positive(p, "duration_s", cmd)?;
+    if file {
+        let t = trajectory::read(s, p, cmd, rate_in)?;
+        return Ok(Timing { rate_hz: Some(t.rate_hz), duration_s: Some(t.duration_s), steps: Some(t.steps), keys: Some(t.keys) });
+    }
+    let old = existing.and_then(|i| s.doc.assembly.studies.get(i));
+    let (old_rate, old_duration) = (old.and_then(|m| m.sample_rate_hz), old.and_then(|m| m.duration_s));
+    let rate_hz = rate_in.or(old_rate);
+    let timed = |duration: f64, rate: Option<f64>| {
+        let rate = rate.ok_or_else(|| bad(cmd, "`duration_s` needs `sample_rate_hz`, the steps per second"))?;
+        trajectory::steps_for(duration, rate).map_err(|e| bad(cmd, e))
+    };
+    let (duration_s, timed_steps) = match (duration_in, steps) {
+        (Some(d), Some(n)) => {
+            // `motion.list` says all three: they agree when `steps` is the rounded product.
+            let agreed = timed(d, rate_hz)?;
+            // A resampled import has the steps its duration reaches, rounded up.
+            let rounded_up = trajectory::time_to_step(d, rate_hz.unwrap_or_default()).ceil();
+            if agreed != n && f64::from(n) != rounded_up {
+                return Err(bad(
+                    cmd,
+                    format!("give `steps`, or `duration_s` with `sample_rate_hz`, not both (`duration_s` × `sample_rate_hz` is {agreed} steps)"),
+                ));
+            }
+            (Some(d), Some(n))
+        }
+        (Some(d), None) => (Some(d), Some(timed(d, rate_hz)?)),
+        (None, Some(_)) => (None, None),
+        (None, None) => match (rate_in, old_duration) {
+            // The same rate (within the tolerance `motion.study` uses to tell a new rate) keeps the steps:
+            // an import rounded them up from `duration_s` × rate, and `round` would cut one off.
+            (Some(r), Some(d)) if old_rate.is_some_and(|before| (before - r).abs() <= before * 1e-12) => (Some(d), None),
+            (Some(_), Some(d)) => (Some(d), Some(timed(d, rate_hz)?)),
+            _ => (old_duration, None),
+        },
+    };
+    Ok(Timing { rate_hz, duration_s, steps: timed_steps, keys: None })
 }
 
 /// One warning for each key of a study that asks a joint value for more than its limits allow:
@@ -1914,7 +2064,17 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
     }
     let configs = m.configs.iter().map(|c| StudyConfigKeyInfo { step: c.step, config: c.config.clone() }).collect();
     let params = m.params.iter().map(|p| StudyParamKeyInfo { step: p.step, name: p.name.clone(), value: p.value.clone() }).collect();
-    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, configs, params, errors }
+    MotionStudyInfo {
+        id: m.id,
+        name: m.name.clone(),
+        steps: m.steps,
+        keys,
+        duration_s: m.duration_s,
+        sample_rate_hz: m.sample_rate_hz,
+        configs,
+        params,
+        errors,
+    }
 }
 
 fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2152,3 +2312,6 @@ pub fn world_point(s: &Session, occurrence: u64, p: Vec3) -> Vec3 {
 #[cfg(test)]
 #[path = "motion_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "motion_time_tests.rs"]
+mod time_tests;

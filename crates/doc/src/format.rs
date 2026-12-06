@@ -1003,6 +1003,9 @@ fn finish_decode(
         }
     }
     for study in &d.assembly.studies {
+        if [study.duration_s, study.sample_rate_hz].into_iter().flatten().any(|x| !x.is_finite() || x <= 0.0 || x > MAX_REAL) {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid duration or sample rate", study.name)));
+        }
         if study.configs.len() > 256 {
             return Err(DocError::Invalid(format!("damaged design: motion study `{}` has too many configuration keys", study.name)));
         }
