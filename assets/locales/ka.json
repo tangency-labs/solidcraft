@@ -2342,7 +2342,6 @@
   "document.save_selected": "მონიშნულების შენახვა",
   "document.tab_unsaved_changes": "შეუნახავი ცვლილებები",
   "document.unsaved_changes": "{name}-ში შეუნახავი ცვლილებებია. თუ არ შეინახავთ, ისინი დაიკარგება.",
-  "drawing.template_saved_as_scdwg": "შენახულია როგორც {name} (გამოსახულებიანი შაბლონები .scdwg ფორმატში ინახება)",
   "drawing_export.cancelled": "ფურცლის ექსპორტირება გაუქმდა",
   "drawing_export.exporting": "ფურცლის ექსპორტირება",
   "drawing_export.progress.rows": "ფურცლის სტრიქონების დახატვა",

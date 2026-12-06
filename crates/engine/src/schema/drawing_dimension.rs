@@ -391,8 +391,9 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
-    /// A body's full width or height in the view, between flat faces or tangents to cylinders or
-    /// spheres that bound it. Saved as a `faces` dimension.
+    /// A body's full width or height in the view, saved as a `faces` dimension between the flat
+    /// faces or cylinder or sphere tangents that bound it. If one whole cylinder or circle bounds
+    /// both sides, its diameter gives the overall size.
     Overall {
         /// The body's name.
         body: String,

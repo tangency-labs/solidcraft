@@ -26,6 +26,10 @@ macro_rules! layout_preferences {
             /// The Browser draws no Construction folder (except while searching): the History lists the
             /// construction planes, axes and points, so they are not shown twice. Off by default.
             browser_hide_construction_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser draws no Features folder (except while searching): the History panel lists the
+            /// features, so they are not shown twice. No effect with the History in the Browser, which
+            /// has no Features folder. Off by default.
+            browser_hide_features_folder: bool = false, PAGE_LAYOUT;
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
