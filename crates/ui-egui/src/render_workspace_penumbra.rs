@@ -2,7 +2,7 @@
 use super::{ImageMethod, PathHost, RenderSetup, materials, prepare, studio};
 use crate::SolveApp;
 use serde_json::{Value, json};
-use solidcraft_engine::{doc::render_settings::RenderJob, render_preparation::Kind};
+use solidcraft_engine::doc::render_settings::RenderJob;
 
 fn opt_in(flag: &str) -> bool {
     std::env::var_os(flag).as_deref() == Some(std::ffi::OsStr::new("1"))
