@@ -13247,6 +13247,22 @@ mod tests {
         assert!(!h.app.preferences.mark_orbit_point);
     }
 
+    #[test]
+    fn orbit_around_selection_is_off_by_default_and_can_be_turned_on() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
+        assert!(!old.orbit_around_selection, "saved preferences from before the option keep the old orbit point");
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_around_selection");
+        assert!(h.app.preferences.orbit_around_selection);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.orbit_around_selection);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.orbit_around_selection);
+    }
+
     /// An agent's slow commands compute off the window thread unless a person turned that off:
     /// a settings file without the setting follows the default, one that has it keeps its value.
     #[test]

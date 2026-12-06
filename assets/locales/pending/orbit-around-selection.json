@@ -1,0 +1,34 @@
+{
+  "en": {
+    "nav.orbit_around_selection.help": "While something is selected, orbiting with the mouse, twisting on the trackpad and turning the 3D mouse turn the view about the middle of the selection. With nothing selected, the view turns about the Orbit around point.",
+    "nav.orbit_around_selection.label": "Orbit around the selection"
+  },
+  "ar": {
+    "nav.orbit_around_selection.help": "عند تحديد شيء ما، يدور العرض حول منتصف التحديد عند التدوير بالفأرة أو اللف على لوحة اللمس أو تدوير فأرة ثلاثية الأبعاد. عند عدم تحديد أي شيء، يدور العرض حول نقطة \"التدوير حول\".",
+    "nav.orbit_around_selection.label": "التدوير حول التحديد"
+  },
+  "de": {
+    "nav.orbit_around_selection.help": "Solange etwas ausgewählt ist, drehen Orbit mit der Maus, Drehen auf dem Trackpad und die 3D-Maus die Ansicht um die Mitte der Auswahl. Ohne Auswahl dreht sich die Ansicht um den Punkt unter „Umkreisen um“.",
+    "nav.orbit_around_selection.label": "Um die Auswahl drehen"
+  },
+  "he": {
+    "nav.orbit_around_selection.help": "כשמשהו נבחר, סיבוב בעכבר, סיבוב על משטח המגע וסיבוב בעכבר תלת־ממדי מסובבים את התצוגה סביב מרכז הבחירה. כשדבר אינו נבחר, התצוגה מסתובבת סביב נקודת \"סיבוב מבט סביב\".",
+    "nav.orbit_around_selection.label": "סיבוב סביב הבחירה"
+  },
+  "ja": {
+    "nav.orbit_around_selection.help": "何かを選択している間は、マウスでのオービット、トラックパッドのひねり、3D マウスの回転で、ビューが選択範囲の中心を軸に回ります。何も選択していないときは、「回転中心」の点を軸に回ります。",
+    "nav.orbit_around_selection.label": "選択範囲を中心に回転"
+  },
+  "ko": {
+    "nav.orbit_around_selection.help": "무언가 선택되어 있으면 마우스 궤도 회전, 트랙패드 비틀기, 3D 마우스 회전이 선택 항목의 중앙을 기준으로 뷰를 돌립니다. 선택한 것이 없으면 \"궤도 회전 기준\" 점을 기준으로 돕니다.",
+    "nav.orbit_around_selection.label": "선택 항목을 중심으로 회전"
+  },
+  "vi": {
+    "nav.orbit_around_selection.help": "Khi có đối tượng được chọn, xoay bằng chuột, vặn trên bàn di chuột và xoay chuột 3D sẽ xoay khung nhìn quanh tâm của vùng chọn. Khi không chọn gì, khung nhìn xoay quanh điểm \"Xoay quanh\".",
+    "nav.orbit_around_selection.label": "Xoay quanh vùng chọn"
+  },
+  "zh": {
+    "nav.orbit_around_selection.help": "选中对象时，用鼠标环绕、在触控板上旋转以及转动 3D 鼠标，视图都会绕选中内容的中心旋转。未选中任何内容时，视图绕“环绕”点旋转。",
+    "nav.orbit_around_selection.label": "绕所选内容环绕"
+  }
+}

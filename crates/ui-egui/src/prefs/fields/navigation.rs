@@ -79,6 +79,10 @@ macro_rules! navigation_preferences {
             navigator_turn_around: bool = true, PAGE_NAVIGATION;
             /// What an orbit turns around.
             orbit_around: OrbitAround = OrbitAround::default(), PAGE_NAVIGATION;
+            /// While something is selected, a mouse orbit, a trackpad twist and the 3D mouse turn
+            /// about the middle of the selection's box instead of the Orbit around point. Off by
+            /// default: the selection does not move the orbit point, as before.
+            orbit_around_selection: bool = false, PAGE_NAVIGATION => check_tr("nav.orbit_around_selection.label");
             /// The cursor preference as releases before the origin option saved it (`true` = the point
             /// under the cursor). [`migrate`] folds it into `orbit_around` when saved preferences are
             /// read, so an existing choice survives the upgrade; this version only writes `false`.
