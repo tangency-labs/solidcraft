@@ -907,6 +907,62 @@ fn layout_annotations_draw_headings_fold_sections_follow_units_and_link_help() {
 }
 
 #[test]
+fn collapsible_section_can_start_folded_keep_values_and_show_errors() {
+    let schema = json!({"type":"object","x-solidcraft-sections":"collapsible","properties":{
+        "a_depth":{"type":"number","title":"Depth","default":10,"x-solidcraft-section":"Depths"},
+        "b_ramp":{"type":"number","title":"Ramp angle","default":15,"x-solidcraft-section":"Ramping","x-solidcraft-section-open":false},
+        "c_lead":{"type":"number","title":"Lead-in","default":3},
+        "d_tabs":{"type":"array","title":"Tab edges","x-solidcraft-selection":{"version":1,"accept":["edge"]},"x-solidcraft-section":"Tabs","x-solidcraft-section-open":false},
+        "e_notes":{"type":"boolean","title":"Keep notes","default":true,"x-solidcraft-section":""}
+    }});
+    let fields = form(&schema).expect("x-solidcraft-section-open keeps scalar and selection fields drawable");
+    assert_eq!((fields[0].0.layout.collapsible, fields[0].0.layout.section_folded), (true, false), "sections default to open");
+    assert_eq!((fields[1].0.layout.collapsible, fields[1].0.layout.section_folded), (true, true));
+    assert_eq!((fields[3].0.layout.collapsible, fields[3].0.layout.section_folded), (true, true), "selection fields also honor section-open");
+
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("pocket", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("carvepath", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(4);
+
+    // Depths starts open; Ramping and Tabs start folded; the divider ends the folded section.
+    assert!(crate::scenario::handle_at("plugin_dialog:field:a_depth").is_some(), "default-open section starts expanded");
+    assert!(crate::scenario::rect_of("dialog:section:Ramping").is_some(), "folded section heading is still drawn");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_none(), "section with section-open: false starts folded");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:c_lead").is_none(), "subsequent fields in the folded section stay hidden");
+    assert!(crate::scenario::rect_of("dialog:section:Tabs").is_some(), "folded selection section heading is drawn");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:e_notes").is_some(), "divider ends the folded section");
+
+    // Folded fields keep their values and are still sent when Run executes.
+    let sent = params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+    assert_eq!(sent["a_depth"], 10.0);
+    assert_eq!(sent["b_ramp"], 15.0);
+    assert_eq!(sent["c_lead"], 3.0);
+
+    // A folded field with an error is still drawn so its problem is never hidden.
+    let set_ramp = |h: &mut crate::scenario::Harness, value: Input| {
+        let fields = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap();
+        fields.iter_mut().find(|(f, _)| f.key == "b_ramp").unwrap().1 = value;
+        h.frames(2);
+    };
+    set_ramp(&mut h, Input::Typed("steep".into()));
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_some(), "a folded field Run refuses is still drawn");
+    set_ramp(&mut h, Input::Number(15.0));
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_none(), "fixing the error hides it again while folded");
+
+    // Clicking the folded section's heading expands it and reveals all of its fields.
+    h.step(&json!({"click":{"handle":"dialog:section:Ramping"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_some(), "clicking heading expands folded section");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:c_lead").is_some());
+}
+
+#[test]
 fn described_field_labels_and_values_show_the_same_tooltip() {
     for mut property in [
         json!({"type":"number","default":2}),

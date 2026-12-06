@@ -860,15 +860,34 @@ fn dialog_layout_annotations_are_checked_at_load() {
         value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
         parse(&value)
     };
-    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
+    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false,"x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
     let entry = with(json!({"x-solidcraft-sections":"collapsible"}), ok).unwrap().runtime.unwrap().entries.remove(0);
     assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-unit-from"], "units", "annotations reach the dialog unchanged");
+    assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-section-open"], false);
+    assert!(with(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":true})).is_ok());
     assert!(with(json!({}), json!({"x-solidcraft-section":""})).is_ok(), "an empty heading is a divider");
     let refused =
         |root: Value, extra: Value, key: &str| matches!(with(root, extra), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(key));
     assert!(refused(json!({"x-solidcraft-sections":"tabs"}), json!({}), "x-solidcraft-sections"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":7}), "x-solidcraft-section"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":"x".repeat(81)}), "x-solidcraft-section"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":"false"}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(json!({}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"   ","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
     for source in [json!("missing"), json!("width"), json!(1)] {
         assert!(refused(json!({}), json!({"x-solidcraft-unit-from":source}), "x-solidcraft-unit-from"), "{source}");
     }
