@@ -35,9 +35,9 @@ impl<'a> Entries<'a> {
             NodeKind::Text { .. } | NodeKind::Deferred { .. } => return Some(Item::heading(&title)),
             NodeKind::Value(v) => {
                 let mut item = Item::action(id, &title, "");
+                item.keep_open = true;
                 if let ValueData::Bool(on) = v.value {
                     item.checked = Some(on);
-                    item.keep_open = true;
                 }
                 item
             }
@@ -75,7 +75,9 @@ impl Presenter<'_> {
         let mut entries = Entries { nodes: Default::default() };
         let items: Vec<_> = children.filter_map(|node| entries.item(node)).collect();
         let anchor = MenuAnchor::Rect(trigger.rect);
-        let output = if grid {
+        // Mixed galleries need the popup row editors for their value children.
+        let needs_editor = entries.nodes.values().any(|node| matches!(&node.kind, NodeKind::Value(v) if !matches!(v.value, ValueData::Bool(_))));
+        let output = if grid && !needs_editor {
             Menu::grid_popup(ui.ctx(), popup, anchor, &items, opening, &GridPin { pin: "", unpin: "", handle: "" })
         } else {
             Menu::popup_controls(ui.ctx(), popup, anchor, &items, opening, &mut |ui, item| {

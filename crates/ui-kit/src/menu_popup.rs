@@ -238,6 +238,16 @@ fn draw_level(
             continue;
         }
         if let Some(response) = control(ui, item) {
+            if scroll_cursor && cursor == Some(index) && response.enabled() {
+                Menu::focus_row(&response);
+                response.scroll_to_me(None);
+            }
+            let popup = response.id.with("popup");
+            if egui::Popup::is_id_open(ui.ctx(), popup)
+                && let Some(child) = ui.ctx().read_response(popup)
+            {
+                output.inside |= ui.input(|input| input.pointer.interact_pos().is_some_and(|p| child.rect.contains(p)));
+            }
             seen.ids.push((response.id, index));
             seen.auxiliary.push(response.id);
             *editing |= response.has_focus() || response.is_pointer_button_down_on();

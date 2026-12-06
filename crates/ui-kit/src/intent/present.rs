@@ -10,8 +10,18 @@ pub fn present(ui: &mut Ui, described: &Described, state: &mut PresentationState
     let (state, focus_request) = state.module(&described.module, described.instance.instance);
     state.measured.clear();
     state.widgets.clear();
+    state.visible_rows.clear();
     let mut host = Presenter { instance: &described.instance, sink, state, focus_request, focus_order: Vec::new(), reveals: Vec::new() };
     crate::scope(ui, |ui| host.node(ui, &described.root));
+    let finished: Vec<_> = host
+        .state
+        .edits
+        .extract_if(|id, _| !host.state.measured.contains_key(id))
+        .filter_map(|(id, edit)| edit.completion.map(|(value, phase)| (id, value, phase)))
+        .collect();
+    for (id, value, phase) in finished {
+        host.post(&id, Act::Set(value), phase);
+    }
     let now = ui.input(|i| i.time);
     for (attention, target) in host.reveals {
         if let Some(rect) = host.state.measured.get(&target).filter(|r| ui.is_rect_visible(**r)) {
@@ -24,7 +34,6 @@ pub fn present(ui: &mut Ui, described: &Described, state: &mut PresentationState
             ui.ctx().request_repaint();
         }
     }
-    host.state.edits.retain(|id, _| host.state.measured.contains_key(id));
     host.state.attention.retain(|id, _| host.state.measured.contains_key(id));
     host.state.drags.retain(|id, _| host.state.measured.contains_key(id));
     host.state.open_menus.retain(|id| host.state.measured.contains_key(id));
@@ -49,24 +58,34 @@ impl Presenter<'_> {
         let scope_id = if matches!(node.kind, NodeKind::Value(_)) { id.with("scope") } else { id };
         // Anchor the node at the row's current leading edge, including rows packed from the right.
         let scope = UiBuilder::new().scope_id(scope_id).layout(egui::Layout::top_down(ui.layout().horizontal_placement()));
+        let mut modal_rect = None;
         let drawn = ui.scope_builder(scope, |ui| {
             if matches!(available, Availability::Disabled(_)) {
                 ui.disable();
             }
             match &node.kind {
                 NodeKind::Group { purpose, children, .. } => self.group(ui, node, *purpose, &title, children),
-                NodeKind::FocusScope { children } => self.focus_scope(ui, children, false),
                 NodeKind::Modal { children, .. } => {
-                    crate::Panel::card_frame(ui.ctx()).inner_margin(solidcraft_theme::Tokens::get().space_12).show(ui, |ui| {
+                    let frame = crate::Panel::card_frame(ui.ctx()).inner_margin(solidcraft_theme::Tokens::get().space_12);
+                    let enabled = ui.is_enabled();
+                    let modal = crate::Container::new(ui.ctx(), crate::Surface::Window).modal(id.with("modal")).frame(frame).show(ui.ctx(), |ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
+                        ui.ctx().accesskit_node_builder(ui.unique_id(), |n| {
+                            n.set_role(AccessRole::Dialog);
+                            n.set_label(&title);
+                            n.set_modal();
+                        });
                         crate::section_heading(ui, &title);
                         self.focus_scope(ui, children, true);
                     });
-                    ui.ctx().accesskit_node_builder(ui.unique_id(), |n| {
-                        n.set_role(AccessRole::Dialog);
-                        n.set_label(&title);
-                        n.set_modal();
-                    });
+                    modal_rect = Some(modal.response.rect);
+                    if modal.should_close() {
+                        self.post(&node.id, Act::Dismiss, Phase::Commit);
+                    }
                 }
+                NodeKind::FocusScope { children } => self.focus_scope(ui, children, false),
                 NodeKind::Text { role, .. } => {
                     let key = node.id.as_str();
                     let style = match role {
@@ -129,7 +148,7 @@ impl Presenter<'_> {
                 NodeKind::Canvas { fallback, .. } => self.node(ui, fallback),
             }
         });
-        self.state.measured.insert(node.id.clone(), drawn.response.rect);
+        self.state.measured.insert(node.id.clone(), modal_rect.unwrap_or(drawn.response.rect));
         if let Some(reason) = reason(available) {
             drawn.response.backing_on_disabled_hover_text(reason);
         }
@@ -190,7 +209,11 @@ impl Presenter<'_> {
                 }
             }
             GroupPurpose::Steps | GroupPurpose::Tabs => {
-                let labels: Vec<_> = children.iter().map(label).collect();
+                let children: Vec<_> = children.iter().filter(|child| *availability(child) != Availability::Hidden).collect();
+                if children.is_empty() {
+                    return;
+                }
+                let labels: Vec<_> = children.iter().map(|child| label(child)).collect();
                 let labels: Vec<_> = labels.iter().map(String::as_str).collect();
                 let mut selected = children.iter().position(|c| Some(&c.id) == self.state.pages.get(&node.id)).unwrap_or_default();
                 if purpose == GroupPurpose::Steps {
