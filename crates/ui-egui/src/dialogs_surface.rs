@@ -13,6 +13,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Construction, Continuity};
+use solidcraft_panel_layout::continuity::{self, Levels};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OP_LABELS, OPS, op_index};
@@ -56,8 +57,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"strength": strength, "iterations": iterations, "keep_edges": keep_edges});
         Match("surface.match", "ui.match_surface_title", [("Surface or face", BODIES | FACES, true), ("Target", BODIES | FACES, false), ("Target edges", EDGES, true)],
             FeatureKind::SurfaceMatch { order, .. }) {
-            order: usize = 1 => MATCH_CONTINUITY.iter().position(|(_, word)| *word == order.as_str()).unwrap_or(1),
-        } => json!({"order": MATCH_CONTINUITY.get(*order).map_or("g2", |(_, word)| *word)});
+            order: Continuity = Continuity::G2 => *order,
+        } => json!({"order": order.as_str()});
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
             map_mode: usize = 0 => usize::from(matches!(map_mode, solidcraft_engine::doc::MorphMapMode::Translate)),
@@ -222,28 +223,44 @@ impl Surf {
     }
 }
 
-/// The one control that chooses a continuity order, wherever one is chosen: a dropdown of
-/// `allowed` (what the construction builds, `Construction::offered`). Its labels are the orders'
-/// plain words and its hover text a line per order naming its code, both from the kernel's one
-/// table of orders; a value not in `allowed` shows the first. Tokens: `row, dropdown`.
+/// The levels `allowed` offers, for the shared continuity picker (`allowed` is a construction's
+/// run of orders, `Construction::offered`).
+pub(crate) fn levels(allowed: &[Continuity]) -> Levels {
+    let order = |g: Option<&Continuity>| g.map_or(Continuity::G1.order(), |g| g.order());
+    Levels::new(order(allowed.first()), order(allowed.last()))
+}
+
+/// The continuity picker's hover text in the user's language: a line per level, then `note`.
+pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
+    levels.help(|id| solidcraft_ui_text::tr_by_id(id).to_string(), note)
+}
+
+/// The one control that chooses a continuity order, wherever one is chosen: the shared
+/// continuity picker (`solidcraft_panel_layout::continuity`, also `ui_kit::continuity`) over
+/// `allowed` (what the construction builds, `Construction::offered`). Its labels name the order
+/// and its code, "Curvature (G2)", and its hover text has a line per order; a value not in
+/// `allowed` shows the first. Tokens: `row, dropdown`.
 pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
-    continuity_row_explained(host, label, id, value, allowed, &continuity_tip(allowed))
+    continuity_row_noted(host, label, id, value, allowed, None)
 }
 
-/// [`continuity_row`] whose hover text says what each order builds there (`tip`, which names
-/// each order's code), for a choice whose orders stand for constructions (a fillet's corners).
-pub(crate) fn continuity_row_explained(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) {
-    let labels: Vec<_> = allowed.iter().map(|order| order.label_id()).collect();
-    let mut index = allowed.iter().position(|order| order == value).unwrap_or(0);
-    render(host, [Field::choice(id, label, &mut index, &labels).with_help(tip)]);
-    if let Some(selected) = allowed.get(index) {
-        *value = *selected;
+/// [`continuity_row`] with a feature's own line under the orders' hover lines (what a patch does
+/// at a corner).
+pub(crate) fn continuity_row_noted(
+    host: &mut impl ToolBody,
+    label: &str,
+    id: &str,
+    value: &mut Continuity,
+    allowed: &[Continuity],
+    note: Option<&str>,
+) {
+    let mut level = value.order();
+    let levels = levels(allowed);
+    let help = continuity_help(levels, note);
+    continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
+    if let Some(chosen) = Continuity::from_order(level) {
+        *value = chosen;
     }
-}
-
-/// The hover text of a continuity choice: each order's own line, which names its code.
-pub(crate) fn continuity_tip(allowed: &[Continuity]) -> String {
-    allowed.iter().map(|g| solidcraft_ui_text::tr_by_id(g.tip_id())).collect::<Vec<_>>().join("\n")
 }
 
 /// What each dialog's continuity rows offer: the orders its construction builds, from the
@@ -252,11 +269,10 @@ fn patch_orders() -> Vec<Continuity> {
     Construction::Patch.offered()
 }
 
-/// The patch's hover text: each order's line, then what the patch reaches at a corner whose
-/// faces meet each other with different curvatures (tangent only: no surface smooth at the corner
-/// has both curvatures there).
-fn patch_continuity_tip() -> String {
-    format!("{}\n{}", continuity_tip(&patch_orders()), tr!("ui.patch_continuity_corner_tip"))
+/// The patch's own hover line: what it reaches at a corner whose faces meet each other with
+/// different curvatures (tangent only: no surface smooth at the corner has both curvatures there).
+fn patch_corner_note() -> String {
+    tr!("ui.patch_continuity_corner_tip").to_string()
 }
 
 fn blend_orders() -> Vec<Continuity> {
@@ -268,9 +284,6 @@ fn blend_orders() -> Vec<Continuity> {
 pub(crate) fn boundary_orders() -> Vec<Continuity> {
     Construction::Network.offered()
 }
-
-/// The continuity of a surface matched to its target's edge chain.
-const MATCH_CONTINUITY: [(&str, &str); 3] = [("Tangent (G1)", "g1"), ("Curvature (G2)", "g2"), ("Curvature change (G3)", "g3")];
 
 /// What Surface Fillet and Surface Chamfer leave of the two surfaces: both cut back and sewn,
 /// only the first, or neither (the round or bevel alone).
@@ -456,7 +469,7 @@ pub(crate) fn rows(
             render(host, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
         }
         Surf::Match { order } => {
-            enter |= render(host, [Field::choice("match_order", "Continuity", order, &MATCH_CONTINUITY.map(|(label, _)| label))]);
+            continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
         Surf::Fillet { radius, trim, extend } => {
             enter |= render(host, [Field::positive("radius", "Radius", radius, "")]);
@@ -606,7 +619,7 @@ pub(crate) fn rows(
             );
         }
         Surf::Patch { continuity } => {
-            continuity_row_explained(host, "Continuity", "pa_cont", continuity, &patch_orders(), &patch_continuity_tip());
+            continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
         }
         Surf::Blend { continuity, bulge, stitch } => {
             let [from, to] = continuity;
@@ -1877,34 +1890,36 @@ mod tests {
         assert_eq!(app.session.doc.to_json(), before);
     }
 
-    /// Whether `text` names a continuity by its code (G0 … G4).
-    fn coded(text: &str) -> bool {
-        Continuity::ALL.iter().any(|g| text.contains(g.code()))
-    }
-
-    /// The Patch, Blend and Boundary rows offer what their construction builds, from G0; every
-    /// order's label is a word in each complete catalogue (and the RTL ones), never a code, and
-    /// its hover line names the code for those who know it.
+    /// The Patch, Blend, Boundary and Match rows are the kit's one continuity picker over what
+    /// their construction builds. Every level reads as its friendly name with its code after it
+    /// ("Curvature (G2)", owner's decision of 2026-12-06) in each complete catalogue and the RTL
+    /// ones, its hover line names the code, and the kit's word for it is the kernel's.
     #[test]
-    fn continuity_rows_are_words_and_keep_the_codes_for_the_hover_text() {
+    fn continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();
         for orders in [patch_orders(), blend_orders(), boundary_orders()] {
             assert_eq!(orders.first(), Some(&Continuity::G0), "{orders:?}");
         }
         assert_eq!(blend_orders().last(), Some(&Continuity::G3), "a blend builds up to G3 today");
+        assert_eq!(levels(&Construction::Match.offered()).labels(), &["Tangent (G1)", "Curvature (G2)", "Curvature change (G3)"]);
+        for g in Continuity::ALL {
+            assert_eq!(continuity::word(g.order()), g.as_str());
+        }
         for lang in ["en", "ar", "he", "ja", "zh", "de", "ko"] {
             let locale = solidcraft_ui_text::Locale::for_language(lang);
             for g in Continuity::ALL {
-                let (label, tip) = (locale.text(g.label_id()), locale.text(g.tip_id()));
-                assert!(label != g.label_id() && tip != g.tip_id(), "{lang}: {g:?} has no text");
-                assert!(!coded(label), "{lang}: the {g:?} label names a code: {label}");
+                let key = continuity::label(g.order());
+                let (label, tip) = (locale.label(key), locale.text(continuity::tip_id(g.order())));
+                if ["ar", "he", "ja", "zh"].contains(&lang) {
+                    assert_ne!(label, key, "{lang}: {g:?} has no label");
+                }
+                assert!(label.contains(g.code()), "{lang}: the {g:?} label names its code: {label}");
                 assert!(tip.contains(g.code()), "{lang}: the {g:?} hover text names its code: {tip}");
             }
         }
-        assert_eq!(continuity_tip(&blend_orders()).lines().count(), 4);
-        // The patch's hover text adds what it does at a corner whose faces' curvatures differ.
-        let tip = patch_continuity_tip();
-        assert_eq!(tip.lines().count(), patch_orders().len() + 1, "{tip}");
-        assert!(tip.lines().last().is_some_and(|l| l.contains("corner") && l.contains("G1")), "{tip}");
+        assert_eq!(continuity_help(levels(&blend_orders()), None).lines().count(), 4);
+        // The patch's own line says what it does at a corner whose faces' curvatures differ.
+        let note = patch_corner_note();
+        assert!(note.contains("corner") && note.contains("G1"), "{note}");
     }
 }
