@@ -181,10 +181,12 @@ fn a_split_sphere_notched_across_its_seam_shells_closed() {
     assert_eq!(b.counts().unwrap(), [8, 17, 12]);
 }
 
-/// #22792's split sphere as the app builds it. Split Body keeps the part above `z = -240` as
-/// its intersection with a box, and the rim where the ball meets that plane comes out as two
-/// arcs joined at (-1175.76, 0, -240), opposite the sphere's seam: a closed chain of two
-/// edges, the seam's foot between them, where the subtraction above leaves one closed edge.
+/// #22792's split sphere cut the way the app's Split Body cuts it: the part above `z = -240`
+/// is kept as its intersection with a box. The rim where the ball meets that plane comes out
+/// as two arcs, from the seam's foot (1175.76, 0, -240) to a joint and back: here the joint is
+/// at (0, 1175.76, -240), a quarter turn from the seam (in the app's body, cut by other boxes,
+/// it is opposite the seam). A closed chain of two edges, where the subtraction above leaves
+/// one closed edge.
 /// The shell was refused ("the offset of face 0 loses its surface's seam, which meets the
 /// face's boundary at 1 end on 2 rims"). The body and the shell are those of
 /// [`a_split_sphere_notched_across_its_seam_shells_closed`], with the hand values there. The
@@ -209,14 +211,15 @@ fn a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs
     assert_eq!(b.counts().unwrap(), [8, 19, 14]);
 }
 
-/// Splits the first `arcs` of the two floor-rim arcs of [`split_sphere`]'s app-built body
-/// (the edges with both ends at (±1175.76, 0, -240)) at the middle of their intervals, so the
-/// rim becomes a closed chain of `2 + arcs` edges.
+/// Splits the first `arcs` of the two floor-rim arcs of [`split_sphere`]'s body cut as Split
+/// Body cuts it (the edges with both ends on the rim, radius 1175.76 at `z = -240`) at the
+/// middle of their parameter intervals, so the rim becomes a closed chain of `2 + arcs` edges.
 fn split_floor_rim(b: &Body, arcs: usize) {
     use solidcore::geom::object::ObjectRef;
     use solidcore::topology::brep::{p3, p9};
     use solidcore::topology::vertex;
     use solidcore::EntityRef;
+    let radius = 1_175.755_076_535_926; // sqrt(1200^2 - 240^2)
     session::with_body("MakeVertexSplitEdge", b, |k, brep| {
         let rim: Vec<_> = brep
             .edge_list()
@@ -228,7 +231,8 @@ fn split_floor_rim(b: &Body, arcs: usize) {
                     && v[0] != v[1]
                     && v.iter().all(|&x| {
                         let p = vertex::point(brep, x).unwrap();
-                        (p.z + 240.0).abs() < 1e-6 && p.x.abs() > 1100.0
+                        (p.z + 240.0).abs() < 1e-6
+                            && ((p.x * p.x + p.y * p.y).sqrt() - radius).abs() < 1e-6
                     })
             })
             .collect();
@@ -255,10 +259,11 @@ fn split_floor_rim(b: &Body, arcs: usize) {
     .unwrap();
 }
 
-/// The app-built split sphere of
+/// The split sphere of
 /// [`a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs`] with one
-/// or both floor-rim arcs split at their middles, at (0, ±1175.76, -240): a rim of three or
-/// four edges. The extra vertices change no geometry, so the volumes are the same hand values;
+/// or both floor-rim arcs split at the middle of their parameter intervals (the quarter arc
+/// from the seam's foot to the joint, then the three-quarter arc back): a rim of three or four
+/// edges. The extra vertices change no geometry, so the volumes are the same hand values;
 /// each lies on the kept arc of the cavity's rim, far from the notch, so each split adds one
 /// edge and one vertex to the body and one more of each to the cavity.
 #[test]
