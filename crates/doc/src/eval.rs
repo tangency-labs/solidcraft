@@ -15011,7 +15011,7 @@ fn over_a_mouth(body: &Body, p: Vec3) -> bool {
     if body.is_mesh() {
         return false;
     }
-    let tol = body.record().tolerance.max(1e-9);
+    let tol = body.tolerance().max(1e-9);
     (0..body.face_count()).any(|face| {
         body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
             && matches!(body.point_within_face_outline(face, p, tol), Ok(Some(_)))
@@ -15048,7 +15048,7 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         if b.body.is_mesh() {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
-        let tol = b.body.record().tolerance.max(1e-9);
+        let tol = b.body.tolerance().max(1e-9);
         if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
             return false;
         }

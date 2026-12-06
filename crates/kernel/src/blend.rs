@@ -1686,7 +1686,7 @@ fn between_curved(rec: &Brep, e: usize) -> bool {
 /// ([`cylinders_touch`]: their normals are never parallel, so the crease keeps its side all
 /// along). Every edge between curved faces that the body's history does not cover.
 pub(crate) fn crease_candidates(body: &Body) -> Vec<usize> {
-    let rec = body.record();
+    let rec = body.kernel_record();
     let history = body.history().filter(|h| h.edges.len() == rec.edges.len() && h.faces.len() == rec.faces.len());
     let carried = |e: usize| history.is_some_and(|h| carried(h, e));
     (0..rec.edges.len()).filter(|&e| between_curved(rec, e) && !carried(e) && cylinders_touch(rec, e) != Some(false)).collect()
