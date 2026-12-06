@@ -244,16 +244,24 @@ fn compatible_face_surface(old: &ModelBody, old_face: usize, new: &ModelBody, ne
     }
 }
 
-/// What the bodies `new` call the face or edge that `old` calls `name`, found where it is.
+/// What the bodies `new` call the face or edge that `old` calls `name`, found where it is: on the
+/// body of the same name first. Where two bodies meet, a point of one body's face or edge lies on a
+/// face of the other body too (a post whose end butts against a rail). When the other body came
+/// first in `new`, it took the name, and the joint then looked for its face on the wrong body.
 fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Option<String> {
     use solidcraft_doc::{
         appearance::{face_index_at, faces_within},
         naming,
     };
+    // `new` with the bodies called `body` first, each group in its order.
+    let same_first = |body: &str| -> Vec<&ModelBody> {
+        let (same, rest): (Vec<&ModelBody>, Vec<&ModelBody>) = new.iter().copied().partition(|b| b.name == body);
+        same.into_iter().chain(rest).collect()
+    };
     if let Some(hit) = naming::locate_face(old, name, near) {
         let old_body = old.bodies.get(hit.body);
         let ranked = old_body.is_some_and(|ob| has_a_lie(ob, hit.face));
-        return new.iter().find_map(|b| {
+        return same_first(old_body.map_or("", |b| b.name.as_str())).into_iter().find_map(|b| {
             let i = face_index_at(b, hit.point)?;
             let Some(ob) = old_body else {
                 return naming::face_names(b).get(i).cloned();
@@ -277,8 +285,8 @@ fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Opti
             naming::face_names(b).get(best).cloned()
         });
     }
-    let p = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok())?;
-    new.iter().find(|b| face_index_at(b, p).is_some()).and_then(|b| naming::edge_names_at(b, &[p]).pop())
+    let (from, p) = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok().map(|p| (b, p)))?;
+    same_first(&from.name).into_iter().find(|b| face_index_at(b, p).is_some()).and_then(|b| naming::edge_names_at(b, &[p]).pop())
 }
 
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
@@ -884,6 +892,13 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
 /// and the joints among them. The component itself and its own placements stay.
 fn clear_history(s: &mut Session, sc: &Scope) {
     let d = s.doc_mut();
+    // An inserted import owns its component tree. Detach imports on the extracted component
+    // and those pulled in from outside so deleting their history keeps the components they own.
+    for f in d.features.iter_mut().filter(|f| f.inserted && sc.inside.contains(&f.id)) {
+        if f.component == sc.comp || sc.pulled.contains(&f.id) {
+            f.inserted = false;
+        }
+    }
     for id in &sc.inside {
         // A sketch's own features went with it already.
         let _ = d.delete_feature(*id);
@@ -914,7 +929,13 @@ fn clear_history(s: &mut Session, sc: &Scope) {
             .is_none_or(|(c, folder)| !children.contains(&c) && (c != comp || folder == "bodies"))
     });
     let a = &mut d.assembly;
+    // The groups owned by the extracted tree held placements that leave this design.
+    a.rigid_groups.retain(|g| !sc.subtree.contains(&g.component));
+    for group in &mut a.rigid_groups {
+        group.members.retain(|o| !inner.contains(o));
+    }
     a.joints.retain(|j| !inner.contains(&j.a.occurrence) && !inner.contains(&j.b.occurrence));
+    a.origins.retain(|o| !o.origin.occurrences().any(|id| inner.contains(&id)));
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
     a.studies.retain(|study| study.keys.iter().all(|k| joints.contains(&k.joint)));
@@ -1082,13 +1103,13 @@ impl Session {
 
 /// `component.extract`, as the module comment describes it. The new design's file is written
 /// last, once this design is found to look as it did before.
-pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
+pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = component_key(s, p, "component", CMD)?;
     let sc = scope(s, comp, CMD)?;
     let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(CMD, "`path` is required"))?;
     let file = absolute(Path::new(given));
     if !solidcraft_io::is_design_container_path(&file) {
-        return Err(bad(CMD, "the new design must be a .sc file"));
+        return Err(bad(CMD, "the new design must be a design file: .sc, .scprt or .scasm"));
     }
     if s.path.as_deref().is_some_and(|own| absolute(Path::new(own)) == file) {
         return Err(bad(CMD, "choose another file than this design's own"));
@@ -1761,6 +1782,143 @@ mod tests {
     }
 
     #[test]
+    fn extract_keeps_inserted_step_placements_and_joint() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+        let dir = folder("inserted-step");
+        let at = |x, y, z| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]];
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [60.0, 10.0, 5.0, 1.0]];
+        let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 5.0)).unwrap();
+        let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
+        let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
+        let part = |name: &str, body| ExportProduct {
+            name: name.into(),
+            bodies: vec![ExportBody { name: name.into(), body, color: None }],
+            children: Vec::new(),
+        };
+        let products = [
+            ExportProduct {
+                name: "Rig".into(),
+                bodies: Vec::new(),
+                children: vec![
+                    (1, at(0.0, 0.0, 0.0), "Base-1".into()),
+                    (2, at(10.0, 10.0, 5.0), "Arm-1".into()),
+                    (2, turned, "Arm-2".into()),
+                    (4, at(90.0, 50.0, 5.0), "Pin-3".into()),
+                ],
+            },
+            part("Base", &plate),
+            ExportProduct {
+                name: "Arm".into(),
+                bodies: Vec::new(),
+                children: vec![(3, at(0.0, 0.0, 0.0), "Beam-1".into()), (4, at(18.0, 1.0, 4.0), "Pin-1".into())],
+            },
+            part("Beam", &beam),
+            part("Pin", &pin),
+        ];
+        let step = dir.join("rig.step");
+        std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let rig = run(&mut s, "file.insert_step", json!({"path": step, "link": false}))["component"].as_u64().unwrap();
+        assert!(s.doc.rigid_group_of(rig).is_some());
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for x in [200, 400] {
+            run(&mut s, "occurrence.copy", json!({"component": rig, "translate": [x, 0, 0]}));
+        }
+        let stand = run(&mut s, "component.create", json!({"name": "Stand", "grounded": true}));
+        let stand_occ = stand["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-10, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let rig_occ = s.doc.occurrence_of(rig).unwrap().id;
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold", "type": "rigid", "a": {"occurrence": stand_occ, "point": [0, 0, 0]}, "b": {"occurrence": rig_occ, "point": [0, 0, 0]}, "quiet": true}),
+        );
+        let placements = |s: &Session| s.doc.occurrences.iter().filter(|o| o.component == rig).cloned().collect::<Vec<_>>();
+        let before_placements = placements(&s);
+        assert_eq!(before_placements.len(), 3);
+        let before_joints = s.doc.assembly.joints.clone();
+        assert_eq!(before_joints.len(), 1);
+        let before_shapes = shapes(&s);
+        assert_eq!(before_shapes.len(), 3 * 6 + 1);
+
+        let file = dir.join("extracted.sc");
+        let out = run(&mut s, "component.extract", json!({"component": rig, "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!(s.doc.components.iter().any(|c| c.id == rig));
+        assert!(s.doc.links.contains_key(&rig));
+        assert_eq!(placements(&s), before_placements);
+        assert_eq!(s.doc.assembly.joints, before_joints);
+        assert_eq!(shapes(&s), before_shapes);
+        assert!(s.doc.rigid_group_of(rig).is_none());
+
+        let mut extracted = Session::default();
+        run(&mut extracted, "doc.open", json!({"path": file}));
+        assert!(extracted.model.results.iter().all(|r| r.error.is_none()));
+        // Box volumes in mm³ and centres in hundredths of a millimetre, after the STEP placements.
+        assert_eq!(
+            shapes(&extracted),
+            [
+                [40, 2900, 1200, 1400],
+                [40, 5800, 2900, 1400],
+                [40, 9100, 5100, 1000],
+                [320, 2000, 1200, 700],
+                [320, 5800, 2000, 700],
+                [30_000, 5000, 3000, 250],
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_step_subassembly_keeps_its_imported_parent() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+        let dir = folder("inserted-step-subassembly");
+        let at = |x| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+        let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
+        let products = [
+            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, at(10.0), "Arm-1".into())] },
+            ExportProduct { name: "Arm".into(), bodies: Vec::new(), children: vec![(2, at(0.0), "Beam-1".into()), (2, at(25.0), "Beam-2".into())] },
+            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+        ];
+        let step = dir.join("rig.step");
+        std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let rig = run(&mut s, "file.insert_step", json!({"path": step, "link": false}))["component"].as_u64().unwrap();
+        let arm = s.doc.find_component("Arm").unwrap();
+        let rig_placement = s.doc.occurrence_of(rig).unwrap().clone();
+        let arm_placement = s.doc.occurrence_of(arm).unwrap().clone();
+        assert_eq!(arm_placement.parent, rig);
+        assert_eq!(s.doc.rigid_group_of(rig).unwrap().members.len(), 3);
+        let expected = [[320, 2000, 200, 200], [320, 4500, 200, 200]];
+        assert_eq!(shapes(&s), expected);
+        let beam_placement = s.doc.occurrences.iter().find(|o| o.parent == arm).unwrap().id;
+        run(&mut s, "joint.origin", json!({"name": "Beam datum", "occurrence": beam_placement, "point": [10, 0, 0]}));
+        run(&mut s, "joint.origin", json!({"name": "Rig datum", "occurrence": rig_placement.id, "point": [0, 0, 0]}));
+
+        let file = dir.join("arm.sc");
+        let out = run(&mut s, "component.extract", json!({"component": arm, "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!(s.doc.links.contains_key(&arm));
+        assert_eq!(s.doc.occurrence_of(rig), Some(&rig_placement));
+        assert_eq!(s.doc.occurrence_of(arm), Some(&arm_placement));
+        assert_eq!(s.doc.rigid_group_of(rig).unwrap().members, [arm_placement.id]);
+        assert_eq!(shapes(&s), expected);
+        assert_eq!(s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Rig datum"]);
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        let origins: Vec<_> = part.doc.assembly.origins.iter().map(|o| (o.name.as_str(), o.origin.occurrence)).collect();
+        assert_eq!(origins, [("Beam datum", beam_placement)]);
+        assert_eq!(shapes(&part), [[320, 1000, 200, 200], [320, 3500, 200, 200]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extract_keeps_routes_only_in_the_host_and_undo_restores_their_anchors() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("plate.sc");
@@ -1921,7 +2079,7 @@ mod tests {
         };
         refuse(&mut s, json!({"component": 0, "path": file}), "not the design");
         refuse(&mut s, json!({"component": "Plate"}), "`path` is required");
-        refuse(&mut s, json!({"component": "Plate", "path": dir.join("plate.step")}), ".sc file");
+        refuse(&mut s, json!({"component": "Plate", "path": dir.join("plate.step")}), "a design file");
 
         // A joint from Plate's subcomponent to the rest of the design
         let pin_occ = s.doc.occurrences.iter().find(|o| o.name.starts_with("Pin")).map(|o| o.id).unwrap();
@@ -2048,6 +2206,45 @@ mod tests {
         assert_eq!(joint["joints"][0]["errors"], json!([]), "{joint}");
         run(&mut s, "joint.solve", json!({}));
         assert_eq!(centroids(&s), cen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A joint on the end of a tube that butts against another (a clip on a weldment: 53 such joints
+    /// broke when the weldment was linked). The edge the joint is on lies on the other tube's face,
+    /// and that tube comes first among the linked bodies: the joint keeps its own tube's edge and
+    /// face, and still resolves.
+    #[test]
+    fn extract_keeps_a_joint_on_the_body_it_was_picked_on_where_two_bodies_meet() {
+        let dir = folder("touching-bodies");
+        let mut s = Session::default();
+        let frame_occ = run(&mut s, "component.create", json!({"name": "Frame"}))["occurrence"].as_u64().unwrap();
+        // The rail first; then a post whose end butts against the rail's back face, below its top.
+        run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Rail"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 60, "height": 16, "corner": [40, 20, 2], "body_name": "Post"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let clip_occ = run(&mut s, "component.create", json!({"name": "Clip", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [0, 300, 0], "body_name": "ClipBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        // On the post's top face, at its end against the rail: the edge at y 20, z 18.
+        let at = Vec3::new(50.0, 20.0, 18.0);
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "On post", "type": "rigid", "a": {"occurrence": frame_occ, "edge": [50, 20, 18], "on": [50, 40, 18]},
+                   "b": {"occurrence": clip_occ, "face": [5, 305, 0]}}),
+        );
+        let out = run(&mut s, "component.extract", json!({"component": "Frame", "path": dir.join("frame.solidcraft")}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        let joint = run(&mut s, "joint.inspect", json!({"joint": "On post"}));
+        assert_eq!(joint["joints"][0]["errors"], json!([]), "{joint}");
+        let solidcraft_doc::joints::Snap::Edge { edge: Some(edge), face: Some(face), .. } = &s.doc.assembly.joints[0].a.snap else {
+            panic!("not an edge snap with its edge and face: {:?}", s.doc.assembly.joints[0].a.snap);
+        };
+        let st = s.model.state();
+        let post = st.bodies.iter().find(|b| b.name == "Post").expect("the linked post");
+        assert!(solidcraft_doc::naming::face_on_body(post, face, at).is_some(), "the face `{face}` is the post's");
+        assert!(solidcraft_doc::naming::find_edge(post, edge, at).is_ok(), "the edge `{edge}` is the post's");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3046,5 +3243,116 @@ mod tests {
         assert!(!unmeasured(&bodies[0].body).matches(&unmeasured(&moved)));
         assert!(!unmeasured(&bodies[0].body).matches(&unmeasured(&bodies[1].body)));
         assert!(!unmeasured(&bodies[0].body).matches(&Shape::of(&again[0].body).unwrap()));
+    }
+
+    /// Two parts, A grounded and B on a slider joint picked on their faces, in one Unified design.
+    fn slider_design() -> Session {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name}Body")}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let a = s.doc.occurrence_of(s.doc.find_component("A").unwrap()).unwrap().id;
+        run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+        run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"}));
+        s
+    }
+
+    /// Volume, area and centre of mass of everything the design places, rounded past what a link's
+    /// STEP round trip changes.
+    fn mass(s: &Session) -> [i64; 5] {
+        let (mut volume, mut area, mut moment) = (0.0, 0.0, [0.0; 3]);
+        for b in s.world_state().unwrap().bodies.iter() {
+            let m = solidcraft_kernel::measure(&b.body).unwrap();
+            volume += m.volume;
+            area += m.area;
+            for (sum, c) in moment.iter_mut().zip([m.centroid.x, m.centroid.y, m.centroid.z]) {
+                *sum += c * m.volume;
+            }
+        }
+        let [x, y, z] = moment.map(|m| (m / volume * 100.0).round() as i64);
+        [volume.round() as i64, area.round() as i64, x, y, z]
+    }
+
+    /// Split into Part Files: a two-part Unified design becomes two part files and, saved as an
+    /// assembly file, a Linked design with the same bodies and mass, whose slider joint (picked on
+    /// the parts' faces) still drives; one undo step brings the Unified design back, and the
+    /// written files stay. Package then flattens it into one design again, links cut.
+    #[test]
+    fn split_all_makes_a_linked_design_with_the_same_bodies_mass_and_joints() {
+        let dir = folder("split-all");
+        let mut s = slider_design();
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let (before, weight) = (shapes(&s), mass(&s));
+        let out = run(&mut s, "component.split_all", json!({}));
+        let parts: Vec<&str> = out["parts"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect();
+        assert_eq!(parts, [dir.join("A.scprt").to_str().unwrap(), dir.join("B.scprt").to_str().unwrap()], "{out}");
+        assert_eq!(out["kept"], json!([]), "{out}");
+        assert_eq!(out["assembly"], dir.join("rig.scasm").to_str().unwrap(), "{out}");
+        assert_eq!(s.doc.links.len(), 2);
+        assert_eq!((shapes(&s), mass(&s)), (before.clone(), weight));
+
+        // Saved as the assembly file and opened again: the same, and the joint drives B.
+        run(&mut s, "file.save_as", json!({"path": dir.join("rig.scasm")}));
+        let mut linked = Session::default();
+        run(&mut linked, "doc.open", json!({"path": dir.join("rig.scasm")}));
+        assert_eq!(linked.doc.links.len(), 2);
+        assert!(linked.model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((shapes(&linked), mass(&linked)), (before.clone(), weight));
+        let mut unified = slider_design();
+        for x in [&mut linked, &mut unified] {
+            let driven = run(x, "joint.drive", json!({"joint": "Rail", "value": 15}));
+            assert_eq!(driven["moved"], true, "{driven}");
+        }
+        assert_eq!((shapes(&linked), mass(&linked)), (shapes(&unified), mass(&unified)));
+        assert_ne!(shapes(&linked), before, "B slid");
+
+        // Each part file is a design of its own, with its part's history.
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("B.scprt")}));
+        assert_eq!(volumes(&part).get("BBody"), Some(&1_000_000));
+
+        // One undo step; the files stay.
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.links.is_empty() && s.doc.features.iter().all(|f| !matches!(f.kind, FeatureKind::Import { .. })));
+        assert!(dir.join("A.scprt").is_file() && dir.join("B.scprt").is_file());
+
+        // Split again: the part files are there, so nothing is written without `overwrite`.
+        let e = s.execute("component.split_all", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("already there"), "{e}");
+        run(&mut s, "component.split_all", json!({"overwrite": true}));
+
+        // Package: one Unified design, nothing linked, the same bodies and mass.
+        let flat = dir.join("flat.sc");
+        run(&mut linked, "edit.undo", json!({}));
+        run(&mut linked, "file.package", json!({"path": flat}));
+        let mut packed = Session::default();
+        run(&mut packed, "doc.open", json!({"path": flat}));
+        assert!(packed.doc.links.is_empty());
+        assert!(packed.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Box { .. })), "the parts' history came in");
+        assert_eq!((shapes(&packed), mass(&packed)), (before, weight));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save as Part File: the part file goes beside the design, named after the component, and is
+    /// a link at the same placement; a design with no file gives it nowhere to go, and says so.
+    #[test]
+    fn save_part_writes_a_part_file_beside_the_design() {
+        let dir = folder("save-part");
+        let (mut s, plate, _) = assembly();
+        let (vol, cen) = (volumes(&s), centroids(&s));
+        let e = s.execute("component.save_part", &json!({"component": "Plate"})).unwrap_err().to_string();
+        assert!(e.contains("save the design first"), "{e}");
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let out = run(&mut s, "component.save_part", json!({"component": "Plate"}));
+        assert_eq!(out["path"], "Plate.scprt", "{out}");
+        assert!(s.doc.links.contains_key(&plate));
+        assert_eq!((volumes(&s), centroids(&s)), (vol, cen));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
+        assert!(part.doc.param("plate_h").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

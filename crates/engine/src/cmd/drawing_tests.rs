@@ -22,6 +22,46 @@ fn design() -> Session {
     s
 }
 
+/// A through-hole gives the front view one automatic centre mark beside the manual centre line.
+#[test]
+fn centre_annotations_use_the_iso_chain_on_iso_sheets() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 52, "base": [40, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
+    );
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let sheet = "Sheet 1";
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "line_group": "0.7"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true}));
+    run(&mut s, "drawing.center_line.add", json!({"view": view, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2}));
+
+    let check = |s: &mut Session, expected: [f64; 4]| {
+        let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+        let groups = reply["scene"]["groups"].as_array().unwrap();
+        for (kind, count) in [("centre_mark", 2), ("centre_line", 1)] {
+            let group = groups.iter().find(|group| group["kind"] == kind).unwrap();
+            let items = group["items"].as_array().unwrap();
+            assert_eq!(items.len(), count, "{kind}");
+            for stroke in items {
+                assert_eq!(stroke["width_mm"], 0.35, "{kind}");
+                let lengths = stroke["pattern"]["lengths_mm"].as_array().unwrap();
+                assert_eq!(lengths.len(), expected.len(), "{kind}");
+                for (actual, expected) in lengths.iter().zip(expected) {
+                    let actual = actual.as_f64().unwrap();
+                    assert!((actual - expected).abs() < 1e-12, "{kind}: expected {expected} mm, got {actual} mm");
+                }
+            }
+        }
+    };
+    check(&mut s, [8.4, 1.05, 0.175, 1.05]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "size": {"standard": "ansi_b"}}));
+    check(&mut s, [7.0, 1.05, 0.35, 1.05]);
+}
+
 /// A sheet's general tolerances, as `drawing.inspect` lists its cells.
 fn tolerances(made: &Value) -> Value {
     let cells = made["sheets"][0]["title_block_cells"].as_array().unwrap();
