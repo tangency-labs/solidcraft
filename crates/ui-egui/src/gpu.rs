@@ -55,11 +55,15 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
         let picture = BackgroundPicture { path: path.clone(), decoded: Default::default(), texture: None };
         let (path, slot, repaint) = (path.clone(), picture.decoded.clone(), ctx.clone());
         let limit = ctx.input(|i| i.max_texture_side) as u32;
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().name("background picture".into()).spawn(move || {
             let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| decode_background(&bytes, limit));
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             repaint.request_repaint();
         });
+        // No thread to read it on: reported like a picture that can't be read, not a crash.
+        if let Err(e) = spawned {
+            *picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(e.to_string()));
+        }
         picture
     });
     let done = picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
