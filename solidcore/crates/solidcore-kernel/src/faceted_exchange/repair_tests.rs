@@ -1010,14 +1010,25 @@ fn a_collapse_records_each_facet_it_moves() {
 #[test]
 fn a_facet_renamed_split_and_renamed_again_keeps_its_vote() {
     // CodeRabbit's case: a facet A-B-C, its corner A collapsed into D (A-B-C became D-B-C),
-    // D-B-C then split on D-B at M, and D then collapsed into C: of the pieces, M-B-C lives
-    // on. The records follow it over the corners of each time, so the facet's vote reaches
-    // M-B-C exactly, whatever the corners were called after. Here M-B-C is a facet of a tetrahedron
-    // M-B-C-E in a box: with that vote for its way and one other facet given each way, it
-    // stays a solid; without it the votes tie, and parity makes it a cavity.
+    // D-B-C then split on D-B at M, and B then collapsed into F: of the pieces, M-B-C lives
+    // on as M-F-C, so the second rename changes the keys of the piece that survives (a review
+    // on #26759: a rename that left it as it was tested nothing). The records follow it over
+    // the corners of each time, so the facet's vote reaches M-F-C exactly, whatever the
+    // corners were called after. Here M-F-C is a facet of a tetrahedron M-F-C-E in a box:
+    // with that vote for its way and one other facet given each way, it stays a solid;
+    // without the vote (the last rename's records dropped, so the walk ends at M-B-C, which
+    // is no facet) the votes tie, and parity makes it a cavity.
     let (mut points, mut triangles) = cuboid([0.0; 3], [20.0; 3]);
     let base = points.len() as u32;
-    let (a, b, c, d, m, e) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+    let (a, b, c, d, m, e, f) = (
+        base,
+        base + 1,
+        base + 2,
+        base + 3,
+        base + 4,
+        base + 5,
+        base + 6,
+    );
     points.extend([
         [5.0, 5.0, 5.0],
         [15.0, 5.0, 5.0],
@@ -1025,8 +1036,9 @@ fn a_facet_renamed_split_and_renamed_again_keeps_its_vote() {
         [5.0, 5.0, 5.0],
         [10.0, 5.0, 5.0],
         [10.0, 8.0, 12.0],
+        [15.0, 5.0, 5.0],
     ]);
-    let mut tetra = vec![[m, b, c], [m, c, e], [b, m, e], [c, b, e]];
+    let mut tetra = vec![[m, f, c], [m, c, e], [f, m, e], [c, f, e]];
     if volume(&points, &tetra) < 0.0 {
         for t in &mut tetra {
             t.swap(1, 2);
@@ -1034,34 +1046,50 @@ fn a_facet_renamed_split_and_renamed_again_keeps_its_vote() {
     }
     let solid = volume(&points, &tetra);
     let up = tetra[0];
-    // The given facet, the way that leaves M-B-C running as it does in the tetrahedron.
-    let given_abc = if runs_forward(up) == runs_forward([m, b, c]) {
+    // The given facet, the way that leaves M-F-C running as it does in the tetrahedron.
+    let given_abc = if runs_forward(up) == runs_forward([m, f, c]) {
         [a, b, c]
     } else {
         [a, c, b]
     };
     let moved_once = given_abc.map(|x| if x == a { d } else { x });
-    let mut splits = vec![(given_abc, moved_once)];
-    splits.extend(split_records(moved_once, d, b, &[m]));
-    let pieces: Vec<Tri> = splits.iter().skip(1).map(|(_, p)| *p).collect();
+    let mut first = vec![(given_abc, moved_once)];
+    first.extend(split_records(moved_once, d, b, &[m]));
+    let pieces: Vec<Tri> = first.iter().skip(1).map(|(_, p)| *p).collect();
+    let mut last = Vec::new();
     for piece in pieces {
-        let after = piece.map(|x| if x == d { c } else { x });
-        if after[0] != after[1] && after[1] != after[2] && after[2] != after[0] {
-            splits.push((piece, after));
+        let after = piece.map(|x| if x == b { f } else { x });
+        if after != piece {
+            last.push((piece, after));
         }
     }
+    // the last rename changes the keys of the piece that becomes M-F-C
+    assert!(
+        last.iter()
+            .any(|(_, after)| runs_forward(*after) == runs_forward(up)
+                && after.contains(&m)
+                && after.contains(&f)
+                && after.contains(&c)),
+        "{last:?}"
+    );
     let mut given = triangles.clone();
     let flip = |x: Tri| [x[0], x[2], x[1]];
     given.extend([given_abc, tetra[1], flip(tetra[2])]);
     triangles.extend(&tetra);
-    let mut tris = triangles.clone();
-    by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
-    let v = volume(&points, &tris);
-    assert!(
-        (v - (8000.0 + solid)).abs() < 1e-9,
-        "{v} vs {}",
-        8000.0 + solid
-    );
+    for (records, kept) in [(true, true), (false, false)] {
+        let mut splits = first.clone();
+        if records {
+            splits.extend(&last);
+        }
+        let mut tris = triangles.clone();
+        by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
+        let v = volume(&points, &tris);
+        let expected = if kept { 8000.0 + solid } else { 8000.0 - solid };
+        assert!(
+            (v - expected).abs() < 1e-9,
+            "records of the last rename {records}: {v} vs {expected}"
+        );
+    }
 }
 
 /// A comb-shaped rim with `teeth` teeth: each tooth's tip is a convex corner, and each gap
