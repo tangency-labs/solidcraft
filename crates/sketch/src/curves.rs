@@ -98,6 +98,53 @@ pub fn ellipse_point(c: Vec2, m: Vec2, r: f64, t: f64) -> Vec2 {
     c + u * t.cos() + v * t.sin()
 }
 
+/// The principal half axes of the ellipse `c + u·cos t + v·sin t` (`u` and `v` two conjugate half
+/// axes, as an affine map leaves a circle's): the major one on `u`'s side and the minor one on
+/// `toward`'s (a quarter turn counter-clockwise from the major when `toward` is square to it).
+pub fn ellipse_axes(u: Vec2, v: Vec2, toward: Vec2) -> (Vec2, Vec2) {
+    // The eigenvectors of [u v][u v]^T.
+    let (p, s, q) = (u.x * u.x + v.x * v.x, u.y * u.y + v.y * v.y, u.x * u.y + v.x * v.y);
+    let spread = (((p - s) / 2.0).powi(2) + q * q).sqrt();
+    let big = (p + s) / 2.0 + spread;
+    // The product of the two eigenvalues is det²: the small one this way does not cancel to 0
+    // under a stretch of 65536 one way and 1/65536 the other, as `(p + s) / 2 - spread` does.
+    let det = u.x * v.y - u.y * v.x;
+    let small = if big > 0.0 { det * det / big } else { 0.0 };
+    let phi = 0.5 * (2.0 * q).atan2(p - s);
+    let mut major = Vec2::new(phi.cos(), phi.sin()) * big.sqrt();
+    if major.dot(u) < 0.0 {
+        major = major * -1.0;
+    }
+    let mut minor = major.perp() * (small.sqrt() / major.len().max(1e-12));
+    if toward.dot(minor) < 0.0 {
+        minor = minor * -1.0;
+    }
+    (major, minor)
+}
+
+/// The counter-clockwise arc about `o` from `from` to `to` (radius |from − o|; a full turn when
+/// they meet) as the exact rational quadratic spline it is, in spans of a quarter turn at most:
+/// its control points, from `from` to the point at `to`'s angle, and their knots and weights.
+pub fn arc_nurbs(o: Vec2, from: Vec2, to: Vec2) -> (Vec<Vec2>, crate::Nurbs) {
+    let r = (from - o).len();
+    let start = (from.y - o.y).atan2(from.x - o.x);
+    let mut sweep = ((to.y - o.y).atan2(to.x - o.x) - start).rem_euclid(TAU);
+    if sweep < 1e-12 {
+        sweep = TAU;
+    }
+    let spans = (sweep / std::f64::consts::FRAC_PI_2).ceil().clamp(1.0, 4.0) as usize;
+    let half = sweep / spans as f64 / 2.0;
+    let at = |angle: f64, radius: f64| o + Vec2::new(angle.cos(), angle.sin()) * radius;
+    let (mut pts, mut weights, mut knots) = (vec![from], vec![1.0], vec![0.0; 3]);
+    for n in 0..spans {
+        let knot = (n + 1) as f64;
+        pts.extend([at(start + half * (2 * n + 1) as f64, r / half.cos()), at(start + half * (2 * n + 2) as f64, r)]);
+        weights.extend([half.cos(), 1.0]);
+        knots.extend(std::iter::repeat_n(knot, if n + 1 == spans { 3 } else { 2 }));
+    }
+    (pts, crate::Nurbs { knots, weights })
+}
+
 pub fn ellipse_polyline(c: Vec2, m: Vec2, r: f64) -> Vec<Vec2> {
     let n = SPAN_SAMPLES * 4;
     (0..=n).map(|i| ellipse_point(c, m, r, TAU * i as f64 / n as f64)).collect()
@@ -774,6 +821,38 @@ pub fn polyline_signed_dist(poly: &[Vec2], q: Vec2) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arc_s_spline_lies_on_its_circle_from_end_to_end() {
+        let o = Vec2::new(40.0, 0.0);
+        for (from, to, spans) in [(Vec2::new(50.0, 0.0), Vec2::new(30.0, 0.0), 2), (Vec2::new(50.0, 0.0), Vec2::new(50.0, 0.0), 4)] {
+            let (pts, nurbs) = arc_nurbs(o, from, to);
+            assert_eq!((pts.len(), nurbs.knots.len()), (2 * spans + 1, 2 * spans + 4), "{pts:?} {nurbs:?}");
+            nurbs.check(pts.len(), 2).unwrap();
+            assert!(pts[0].dist(from) < 1e-12 && pts[pts.len() - 1].dist(to) < 1e-9, "{pts:?}");
+            for q in nurbs.polyline(&pts, 2) {
+                assert!(((q - o).len() - 10.0).abs() < 1e-9, "{q:?} is off the circle");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretched_circle_s_principal_axes_are_found_from_any_conjugate_pair() {
+        // A circle of radius 1 stretched 3 along x and 1 along y, its half axes turned 30 degrees first.
+        let (s, c) = 30f64.to_radians().sin_cos();
+        let (u, v) = (Vec2::new(3.0 * c, s), Vec2::new(-3.0 * s, c));
+        let (major, minor) = ellipse_axes(u, v, Vec2::new(0.0, -1.0));
+        assert!(major.dist(Vec2::new(3.0, 0.0)) < 1e-12 && minor.dist(Vec2::new(0.0, -1.0)) < 1e-12, "{major:?} {minor:?}");
+        let (_, minor) = ellipse_axes(u, v, Vec2::new(0.0, 0.0));
+        assert!(minor.dist(Vec2::new(0.0, 1.0)) < 1e-12, "{minor:?}");
+    }
+
+    #[test]
+    fn an_extreme_stretch_keeps_the_minor_axis() {
+        let (major, minor) = ellipse_axes(Vec2::new(65536.0, 0.0), Vec2::new(0.0, 1.0 / 65536.0), Vec2::new(0.0, 1.0));
+        assert!(major.dist(Vec2::new(65536.0, 0.0)) < 1e-9, "{major:?}");
+        assert!((minor.y * 65536.0 - 1.0).abs() < 1e-12 && minor.x.abs() < 1e-18, "{minor:?}");
+    }
 
     #[test]
     fn editable_fit_handles_preserve_natural_curves_and_change_the_curvature() {

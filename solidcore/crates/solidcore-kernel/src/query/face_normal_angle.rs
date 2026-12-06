@@ -121,6 +121,10 @@ fn interval(
         SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => {
             net_interval(k, b, f, fu, surface, d)
         }
+        // a revolution's cone holds its normal lines, not one sense: its generator can turn
+        // back inside a ball, so the surface there can be two sheets facing apart, and one
+        // point's outward normal does not decide the sense of the rest
+        SurfaceKind::SurfOfRevolution(_) => Ok(None),
         _ => closed_form_interval(k, b, f, fu, surface, d),
     }
 }

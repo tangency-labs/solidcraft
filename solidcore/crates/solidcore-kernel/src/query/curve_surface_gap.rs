@@ -797,6 +797,50 @@ impl NetSurface {
         continuity: usize,
         centre: bool,
     ) -> Result<(Partials<Ivl>, f64)> {
+        self.partials_across(w, lk, continuity, centre, false)
+    }
+
+    /// [`NetSurface::partials`] to the second order of a plain net (not an offset) over a
+    /// box that crosses one knot line below `C^1` by a sliver: on the other side's
+    /// polynomial `S~` continued over the sliver, as an offset's box across such a line is
+    /// enclosed ([`past_one_low_line`]), with twice the net's jump `sup |S - S~|` there in
+    /// the slack. The net is continuous across the line, so `S - S~` is zero on it and at
+    /// most the sliver's width times the two sides' first partials' difference off it
+    /// ([`NetSurface::continuous_jump`]): however long the box runs along the line, the
+    /// slack is of the size of the sliver.
+    ///
+    /// A trim along a face's boundary that is a join of its net (the line where a shell
+    /// extended a round's net past its end, tangency-labs/solidcraft#25065) crosses the
+    /// join by rounding in every piece of its bound's bisection. [`NetSurface::partials`]
+    /// refuses such a box at the second order, and the first-order bound its callers then
+    /// take (`h sup |g'|`, the two sides' partials hulled) closes a piece only once it is
+    /// short enough for the hull's width: 26,430 pieces for one trim 7.6e-7 from its edge
+    /// at a tolerance of 4e-5.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for an offset (its own boxes take this path already), and those of
+    /// [`NetSurface::partials`] for every other box.
+    fn partials_along_line(&self, w: &[V3<Ivl>], centre: bool) -> Result<(Partials<Ivl>, f64)> {
+        if self.offset.is_some() {
+            return Err(SolidError::Unsupported {
+                operation: OP,
+                reason: "an offset's box across a knot line is enclosed as it stands",
+            });
+        }
+        self.partials_across(w, 2, 1, centre, true)
+    }
+
+    /// [`NetSurface::partials`]; with `along`, a plain net's box may cross one knot line
+    /// below the continuity asked for by a sliver ([`NetSurface::partials_along_line`]).
+    fn partials_across(
+        &self,
+        w: &[V3<Ivl>],
+        lk: usize,
+        continuity: usize,
+        centre: bool,
+        along: bool,
+    ) -> Result<(Partials<Ivl>, f64)> {
         let refused = |reason| SolidError::Unsupported {
             operation: OP,
             reason,
@@ -839,10 +883,11 @@ impl NetSurface {
             if a <= b {
                 match knot_cuts(knots, p, count, a, b, need) {
                     Ok(cuts) => out.extend(cuts),
-                    // (offsets only: their nets' joins below the continuity asked for are
-                    // the extension's, which a trim along the face's boundary crosses by
-                    // rounding; a plain net's falls back to a lower order as before)
-                    Err(e) if lift > 0 => {
+                    // (an offset's net's joins below the continuity asked for are the
+                    // extension's, which a trim along the face's boundary crosses by
+                    // rounding; a plain net's box is refused, and its caller takes a lower
+                    // order, unless it asks for the box along the line, `along`)
+                    Err(e) if lift > 0 || along => {
                         let (cuts, sliver, lower) =
                             past_one_low_line(knots, p, count, a, b, need, slack_range).ok_or(e)?;
                         // (a part past the net's end next to the short part would continue
@@ -946,6 +991,11 @@ impl NetSurface {
                 // which does not grow with the part's length along the line)
                 if let Some(from_net) = self.net_jump([ku, kv], kt, across_u, a)? {
                     jump = jump.max(from_net);
+                    return Ok(());
+                }
+                // (a plain net that is continuous across the line: from the part's width)
+                if let Some(across) = self.continuous_jump([ku, kv], kt, across_u, a, centre)? {
+                    jump = jump.max(across);
                     return Ok(());
                 }
                 let (tu, tv) = if across_u { (kt, kv) } else { (ku, kt) };
@@ -1169,6 +1219,82 @@ impl NetSurface {
             jump = jump + Ivl::from(d.mag()) * Ivl::from(2.0) * turned / Ivl::from(normal);
         }
         Ok(jump.hi.is_finite().then_some(jump.hi))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#25065): `sup |S - S~|` over the part
+    /// `[a0, a1] x [b0, b1]` past a knot line of a plain net (not an offset) that is
+    /// continuous across it, `S` and `S~` as in [`NetSurface::net_jump`]. `None` where it
+    /// does not apply (the caller then encloses the two sides apart): an offset, a line
+    /// with more knots than the degree (the net itself jumps there), or a part that does
+    /// not reach from the line, between the kept span and its own.
+    ///
+    /// With `t` across the line `t = x` and `r` along it, `D = S - S~` is zero on the line:
+    /// at a knot of multiplicity at most the degree the two pieces end on the same row of
+    /// control points, weights included, so they are one curve there. For every `r`, by the
+    /// mean value theorem in `t` alone, each component of `D(r, t)` is `(t - x)` times that
+    /// component of `D_t(r, xi)`, `xi` between `x` and `t`, so in the part; hence
+    /// `|D| <= s sup |S_t - S~_t|` over the part, `s` its width across the line. The two
+    /// first partials are enclosed apart, so their difference is at most their sizes
+    /// added, whatever the net's weights; the bound is of the size of `s` however long the
+    /// part runs along the line. The two sides enclosed about the part's middle differ by
+    /// their enclosures' widths, which grow with that length (2.3 times its square on a
+    /// round's net of degree 6, 8e-5 for a part 6e-3 long and 2e-11 wide).
+    fn continuous_jump(
+        &self,
+        kept: [usize; 2],
+        kt: usize,
+        across_u: bool,
+        a: [f64; 4],
+        centre: bool,
+    ) -> Result<Option<f64>> {
+        if self.offset.is_some() {
+            return Ok(None);
+        }
+        let n = &self.net;
+        let [ku, kv] = kept;
+        let (knots_t, q, count_t, k_kept) = if across_u {
+            (&n.u, n.p, n.nu, ku)
+        } else {
+            (&n.v, n.q, n.nv, kv)
+        };
+        let [t0, t1] = if across_u { [a[0], a[1]] } else { [a[2], a[3]] };
+        if kt == k_kept || kt < q || kt >= count_t || k_kept < q || k_kept >= count_t {
+            return Ok(None);
+        }
+        // the line: the own span's end towards the kept one, where the kept span ends too
+        let (x, kept_end) = if kt > k_kept {
+            (
+                knot(knots_t, kt as isize),
+                knot(knots_t, k_kept as isize + 1),
+            )
+        } else {
+            (
+                knot(knots_t, kt as isize + 1),
+                knot(knots_t, k_kept as isize),
+            )
+        };
+        if !(x == kept_end && t0 <= x && x <= t1 && t0.is_finite() && t1.is_finite()) {
+            return Ok(None);
+        }
+        if knots_t.iter().filter(|&&y| y == x).count() > q {
+            return Ok(None);
+        }
+        let (tu, tv) = if across_u { (kt, kv) } else { (ku, kt) };
+        let own = self.piece_partials(tu, tv, a[0], a[1], a[2], a[3], 1, centre)?;
+        let cont = self.piece_partials(ku, kv, a[0], a[1], a[2], a[3], 1, centre)?;
+        let (own_t, cont_t) = if across_u {
+            (own.at(1, 0), cont.at(1, 0))
+        } else {
+            (own.at(0, 1), cont.at(0, 1))
+        };
+        let Some(d_t) = norm_upper(minus(own_t, cont_t)) else {
+            return Ok(None);
+        };
+        let width = (Ivl::from(t1) - Ivl::from(x))
+            .mag()
+            .max((Ivl::from(x) - Ivl::from(t0)).mag());
+        let jump = (Ivl::from(width) * Ivl::from(d_t)).hi;
+        Ok(jump.is_finite().then_some(jump))
     }
 
     fn slack(p: &Partials<Ivl>, over_u: f64, over_v: f64) -> Result<f64> {
@@ -1536,9 +1662,10 @@ fn piece_reparametrised(
 /// The second-order term of a piece of length `h` of `g = C~ - S(W)`, where `wd` are `W`'s
 /// derivatives over the piece and `c1`, `c2` the first two derivatives of the curve side `C~`
 /// there: `h^2 / 8 * sup |g''|`, or `h * sup |g'|` across a knot line the surface is only C^0
-/// across, enclosed; and apart from it the surface's slack past its net (the box's overshoot
-/// past the net's end times the first partials, [`NetSurface::partials`]). `None` when it is
-/// not enclosed.
+/// across (or, where that is smaller, the second order on one side's polynomial continued
+/// over the box's sliver past the line, [`NetSurface::partials_along_line`]), enclosed; and
+/// apart from it the surface's slack past its net (the box's overshoot past the net's end
+/// times the first partials, [`NetSurface::partials`]). `None` when it is not enclosed.
 fn second_term(
     s: &NetSurface,
     wd: &[V3<Ivl>],
@@ -1554,20 +1681,20 @@ fn second_term(
     let (u2, v2) = (w2.x, w2.y);
     // The second order, where the surface is C^1 across every knot line the box crosses:
     // (S o W)'' = S_uu u'^2 + 2 S_uv u'v' + S_vv v'^2 + S_u u'' + S_v v''
-    let second = s.partials_with(wd, 2, 1, centre).map(|(p, slack)| {
+    let second_order = |(p, slack): (Partials<Ivl>, f64)| {
         let mut swpp = scaled(p.at(2, 0), u1 * u1);
         swpp = plus(swpp, scaled(p.at(1, 1), Ivl::from(2.0) * u1 * v1));
         swpp = plus(swpp, scaled(p.at(0, 2), v1 * v1));
         swpp = plus(swpp, scaled(p.at(1, 0), u2));
         swpp = plus(swpp, scaled(p.at(0, 1), v2));
-        (minus(c2, swpp), slack)
-    });
-    let term = match second {
-        Ok((gpp, slack)) => {
-            let Some(m) = norm_upper(gpp) else {
+        norm_upper(minus(c2, swpp)).map(|m| (h * h * Ivl::from(m) * Ivl::from(0.125), slack))
+    };
+    let term = match s.partials_with(wd, 2, 1, centre) {
+        Ok(p) => {
+            let Some(term) = second_order(p) else {
                 return Ok(None);
             };
-            (h * h * Ivl::from(m) * Ivl::from(0.125), slack)
+            term
         }
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         // a knot line the surface is only C^0 across (a patch corner the curve ends on):
@@ -1578,7 +1705,29 @@ fn second_term(
             let Some(m) = norm_upper(minus(c1, sw)) else {
                 return Ok(None);
             };
-            (h * Ivl::from(m), slack)
+            let lipschitz = h * Ivl::from(m);
+            // A trim along the line crosses it by a sliver in every piece, and the hull of
+            // the two sides' partials is as wide as the piece is long, so that term falls
+            // only with the square of the piece's length, at the size of the curve's own
+            // second derivative. On the other side's polynomial continued over the sliver
+            // the piece is C^2 (`NetSurface::partials_along_line`). Both bounds hold, and
+            // the smaller is taken. The slack reported stays the Lipschitz bound's (the
+            // box's overshoot past the net's end, which `PieceBound::closes` reads as what
+            // a cut may leave as it is); what the bound along the line has above it, the
+            // sliver's, is counted in the term. So a piece's term is never larger than
+            // before and its slack is the same: a piece closes by the rule it closed by
+            // before, or earlier.
+            let along = match s.partials_along_line(wd, centre) {
+                Ok(p) => second_order(p).map(|(term, along_slack)| {
+                    term + Ivl::from((Ivl::from(along_slack) - Ivl::from(slack)).hi.max(0.0))
+                }),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            match along {
+                Some(along) if along.hi < lipschitz.hi => (along, slack),
+                _ => (lipschitz, slack),
+            }
         }
     };
     Ok(Some(term))
@@ -3165,16 +3314,29 @@ fn iso_row_gap_bound(
     // segments taken in the reverse order)
     let rev = u_a > u_b;
     let (u_lo, u_hi) = if rev { (u_b, u_a) } else { (u_a, u_b) };
-    if !(w_a == 1.0 && w_b == 1.0 && v_a == v_b && nu0 <= u_lo && u_lo < u_hi && u_hi <= nu1) {
+    if !(w_a == 1.0 && w_b == 1.0 && nu0 <= u_lo && u_lo < u_hi && u_hi <= nu1) {
         return None;
     }
-    if !(bezier_chain(&knots, cn.p, cn.n) && bezier_chain(&net.u, net.p, net.nu)) {
+    // (at equal parameters, a trim along the row at about the row's own parameter, on a curve
+    // with the row's knots: `S(W(s))` is the row at `s` but for how far the trim's parameter
+    // and its `v` stand off it, which the row's speed and the net's spread across its rows
+    // bound, so no Bézier chain is needed ([`row_parameter_shift`]); taken only where the
+    // chains are not, so the bounds the chains give stay as they were)
+    let chains = bezier_chain(&knots, cn.p, cn.n) && bezier_chain(&net.u, net.p, net.nu);
+    let own_parameter = if chains || !same_parameter {
+        None
+    } else {
+        row_parameter_shift(&knots, &net.u, [lo, hi], [u_a, u_b], rev)
+    };
+    // (a trim whose `v` drifts along it: only on a net of two rows, whose `v` is linear)
+    let drift = v_a != v_b;
+    if !((chains && !drift) || own_parameter.is_some_and(|_| !drift || two_rows)) {
         return None;
     }
     let mut worst = 0.0_f64;
     let row = if two_rows {
         let clamped_v = matches!(net.v.as_slice(), [a, b, c, d] if a == b && b < c && c == d);
-        if !(clamped_v && nv0 <= v_a && v_a <= nv1) {
+        if !(clamped_v && nv0 <= v_a && v_a <= nv1 && nv0 <= v_b && v_b <= nv1) {
             return None;
         }
         // (`nv0 <= v_a <= nv1` exactly, so the true `beta` is in `[0, 1]` as well as in the
@@ -3214,6 +3376,30 @@ fn iso_row_gap_bound(
     // within `L |u - τ(u)| <= L slip` of the row at `τ(u)`, `τ` the linear map of
     // `[u_a, u_b]` onto the whole side keeping its direction, which the bound above holds
     // for)
+    if let Some(shift) = own_parameter {
+        // (about the row's own parameter: the row at the trim's `u(s)` is within the row's
+        // speed times `shift` of the row at `s` (or `lo + hi - s`), the point the curve's is
+        // compared with above; `ψ` is the identity)
+        if shift > 0.0 {
+            let speed = spline_speed(&row, &net.u, net.p)?;
+            worst = (Ivl::from(worst) + Ivl::from(speed) * Ivl::from(shift)).hi;
+        }
+        // (a `v` that drifts from `v_a` to `v_b`: on two rows of equal weights the net at `v` is
+        // `(1 - β) R_0 + β R_1` at every `u`, so moving `β` moves the point by `|Δβ|` times
+        // `|R_1 - R_0| = |Σ R_j (P_j1 - P_j0)| <= max_j |P_j1 - P_j0|`)
+        if drift {
+            let mut spread = 0.0_f64;
+            for j in 0..net.nu {
+                let (p0, _) = point(&net.pw, 2 * j)?;
+                let (p1, _) = point(&net.pw, 2 * j + 1)?;
+                spread = spread.max(norm_upper(minus(p1, p0))?);
+            }
+            let moved =
+                ((Ivl::from(v_b) - Ivl::from(v_a)) / (Ivl::from(nv1) - Ivl::from(nv0))).mag();
+            worst = (Ivl::from(worst) + Ivl::from(spread) * Ivl::from(moved)).hi;
+        }
+        return worst.is_finite().then_some(worst);
+    }
     let slip = (Ivl::from(u_lo) - Ivl::from(nu0))
         .hi
         .max((Ivl::from(nu1) - Ivl::from(u_hi)).hi);
@@ -3229,6 +3415,101 @@ fn iso_row_gap_bound(
         }
     }
     worst.is_finite().then_some(worst)
+}
+
+/// An upper bound on the speed `|r'|` of the polynomial B-spline with the control points `row`
+/// (every weight 1) of degree `p` over the knots `k`, whatever the knots' multiplicities, for
+/// [`iso_row_gap_bound`]: `r'` is the B-spline of degree `p - 1` with the control points
+/// `Q_i = p (D_(i+1) - D_i) / (k_(i+p+1) - k_(i+1))` (a span of zero length gives none), so
+/// `|r'| <= max_i |Q_i|` (its basis is non-negative and sums to 1). `None` for a weight other
+/// than 1, data not of that shape or a bound that is not finite.
+fn spline_speed(row: &[(V3<Ivl>, f64)], k: &[f64], p: usize) -> Option<f64> {
+    if p == 0 || k.len() != row.len().checked_add(p + 1)? {
+        return None;
+    }
+    if row.iter().any(|&(_, w)| w.to_bits() != 1.0_f64.to_bits()) {
+        return None;
+    }
+    let mut most = 0.0_f64;
+    for (i, pair) in row.windows(2).enumerate() {
+        let (Some(&(d0, _)), Some(&(d1, _))) = (pair.first(), pair.get(1)) else {
+            return None;
+        };
+        let span = Ivl::from(*k.get(i + p + 1)?) - Ivl::from(*k.get(i + 1)?);
+        if span.hi <= 0.0 {
+            continue;
+        }
+        if !span.is_positive() {
+            return None;
+        }
+        let q = Ivl::from(p as f64) * Ivl::from(norm_upper(minus(d1, d0))?) / span;
+        most = most.max(q.hi);
+    }
+    most.is_finite().then_some(most)
+}
+
+/// How far the degree-1 trim from `u_a` to `u_b` over `[lo, hi]` (weights 1) stands off a
+/// row of knots `row` at the row's own parameter, on a curve of knots `curve`, for
+/// [`iso_row_gap_bound`] at equal parameters: a proved bound on `|u(s) - τ(s)|` over `[lo, hi]`,
+/// with `τ(s) = s` where the two knot vectors are equal bit for bit, or `τ(s) = lo + hi - s` for
+/// a trim running the row backwards (`rev`) where the curve's knots are the row's reflected,
+/// `c_j = lo + hi - r_(m - j)`, each computed exactly. `0` where the trim's ends are `τ`'s,
+/// bit for bit. `None` for knots that do not match, or a `u` that leaves `[lo, hi]`.
+///
+/// The trim's `u` is `((hi - s) u_a + (s - lo) u_b) / (hi - lo)` and `τ` is affine, so
+/// `u(s) - τ(s)` is affine and largest in size at an end: the bound is the larger of the two
+/// ends' offsets. The row at `τ(s)` is a B-spline in `s` on the curve's own knots (the row
+/// reflected: its points reversed), of the curve's degree and number of points, so
+/// `C(s) - S(u(s), v) = Σ R_i(s) (C_i - D_i) + (R(τ(s)) - R(u(s)))` with the basis `R_i >= 0`
+/// summing to 1 where the weights agree (bit for bit, as the caller checks): at most
+/// `max_i |C_i - D_i|` plus the row's speed times this bound, whatever the knots'
+/// multiplicities. A loft's rails (cubic, C2 through its sections) are rows of their walls'
+/// nets on the nets' own knots, no Bézier chain, and the trims a boolean drops onto them stand
+/// about 1e-10 off: a joined circular pattern of a lofted pleat bisected every copy of such a
+/// trim each union carries down to just under its tolerance (30 to 50 ms each, 4.5e-6 proved of
+/// a gap under 1e-13).
+fn row_parameter_shift(
+    curve: &[f64],
+    row: &[f64],
+    [lo, hi]: [f64; 2],
+    [u_a, u_b]: [f64; 2],
+    rev: bool,
+) -> Option<f64> {
+    if curve.len() != row.len() || lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
+        return None;
+    }
+    let bits = |a: f64, b: f64| a.to_bits() == b.to_bits();
+    let (u_lo, u_hi) = if rev { (u_b, u_a) } else { (u_a, u_b) };
+    if !(lo <= u_lo && u_hi <= hi) {
+        return None;
+    }
+    let matched = if rev {
+        // `a + b` where it is exact (the rounding error of the sum, Knuth's two-sum, is zero)
+        let exact_sum = |a: f64, b: f64| -> Option<f64> {
+            let s = a + b;
+            let bb = s - a;
+            let err = (a - (s - bb)) + (b - bb);
+            (s.is_finite() && err == 0.0).then_some(s)
+        };
+        let ends = exact_sum(lo, hi)?;
+        curve
+            .iter()
+            .zip(row.iter().rev())
+            .all(|(&c, &r)| exact_sum(ends, -r).is_some_and(|m| bits(m, c)))
+    } else {
+        curve.iter().zip(row).all(|(&c, &r)| bits(c, r))
+    };
+    if !matched {
+        return None;
+    }
+    // (`τ(lo)` and `τ(hi)`: the row's ends, in the trim's direction)
+    let (t_a, t_b) = if rev { (hi, lo) } else { (lo, hi) };
+    if bits(u_a, t_a) && bits(u_b, t_b) {
+        return Some(0.0);
+    }
+    let off = |a: f64, b: f64| (Ivl::from(a) - Ivl::from(b)).mag();
+    let shift = off(u_a, t_a).max(off(u_b, t_b));
+    shift.is_finite().then_some(shift)
 }
 
 /// An analytic bound for a degree-1 trim along a constant-`u` ruling of a net of degree 1
@@ -6981,6 +7262,7 @@ fn bound_trim_pair(
                     Some(&mut look),
                 )?
             };
+            k.work_counters.add_trim_bisection_pieces(evaluated);
             if count_move_pieces {
                 k.work_counters.add_move_trim_bisection_pieces(evaluated);
             }
@@ -7073,6 +7355,7 @@ fn bound_trim_pair(
         };
         *endpoints = cache.into_inner();
         let (outcome, evaluated) = bisect_result?;
+        k.work_counters.add_trim_bisection_pieces(evaluated);
         if count_move_pieces {
             k.work_counters.add_move_trim_bisection_pieces(evaluated);
         }
@@ -10518,6 +10801,165 @@ mod tests {
         assert!(gate.is_some_and(|g| g > 1e-5), "{gate:?}");
     }
 
+    /// A loft's side wall as the skin makes it: cubic up its rails over the interior knots
+    /// `knots` (simple, so C2 through the sections: no Bézier chain), linear across between its
+    /// two rails, its rows at `v = 4` and `v = 5` (a pleat's sections, in mm). The wall, and its
+    /// rail at `v = 5` as an edge curve: the net's row there over the net's own `u` knots.
+    fn loft_wall(knots: [f64; 2]) -> (Kernel, Surface, Vec<CPoint>, Vec<f64>) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let u = vec![0.0, 0.0, 0.0, 0.0, knots[0], knots[1], 1.0, 1.0, 1.0, 1.0];
+        let rail = |y: f64| -> Vec<CPoint> {
+            [
+                (93.5, 0.0),
+                (112.5, 30.0),
+                (112.5, 85.0),
+                (112.5, 140.0),
+                (102.8, 160.0),
+                (94.2, 170.0),
+            ]
+            .iter()
+            .map(|&(x, z)| CPoint::new(x, y + 0.01 * x, z, 1.0))
+            .collect()
+        };
+        let (r0, r1) = (rail(0.0), rail(7.0));
+        let net: Vec<Vec<CPoint>> = r0.iter().zip(&r1).map(|(a, b)| vec![*a, *b]).collect();
+        let s = NurbSurface::new(net, 3, 1, u.clone(), vec![4.0, 4.0, 5.0, 5.0]).unwrap();
+        (
+            Kernel::default(),
+            Surface::from(BSplineSurface::from_nurb(s, false)),
+            r1,
+            u,
+        )
+    }
+
+    /// The cubic curve through `points` over the knots `knots`.
+    fn cubic(points: Vec<CPoint>, knots: Vec<f64>) -> Curve {
+        Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(points, 3, knots).unwrap(),
+            3,
+            false,
+        ))
+    }
+
+    /// The trim of degree 1 from `a` to `b` over `[0, 1]`.
+    fn uv_segment(a: [f64; 2], b: [f64; 2]) -> Curve {
+        let c = NurbCurve::new(
+            vec![
+                CPoint::new(a[0], a[1], 0.0, 1.0),
+                CPoint::new(b[0], b[1], 0.0, 1.0),
+            ],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Curve::from(BSplineCurve::from_nurb(c, 2, false))
+    }
+
+    /// A loft's rail trims at equal parameters: the iso line along the wall's end row, on the
+    /// rail with the row's own knots (cubic, C2 through its sections, no Bézier chain), is
+    /// proved at once from the control points; so are the trims a boolean drops onto the rail,
+    /// about `1e-10` off the row's ends and off its `v`, and the trim running the row backwards
+    /// on the rail reversed over the reflected knots. No bisection runs (before, each copy of
+    /// such a trim a union carried in a joined circular pattern of lofted pleats was bisected
+    /// down to just under `1e-5`, 30 to 50 ms each), and each bound is at least the gap sampled
+    /// at equal parameters.
+    #[test]
+    fn a_lofts_rail_trims_are_proved_at_equal_parameters_without_bisecting_them() {
+        let proved = |k: &Kernel, s: &Surface, curve: &Curve, trim: &Curve| {
+            let before = k.work_counters.same_parameter_bisections();
+            let g = trim_same_parameter_gap_bound_within(
+                k,
+                s,
+                curve,
+                trim,
+                [0.0, 1.0],
+                1e-8,
+                [1e-5, 1e-5],
+                Some(MAX_PIECES),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                k.work_counters.same_parameter_bisections(),
+                before,
+                "bisected ({g:e})"
+            );
+            let sampled = sampled_same_parameter_gap(k, s, curve, trim, [0.0, 1.0]);
+            assert!(g >= sampled, "{g:e} under the sampled {sampled:e}");
+            g
+        };
+        let (k, s, row, u) = loft_wall([0.478_668_653_799_649_24, 0.701_414_732_114_373_3]);
+        let rail = cubic(row, u);
+        let g = proved(&k, &s, &rail, &uv_segment([0.0, 5.0], [1.0, 5.0]));
+        assert!(g <= 1e-12, "the iso line itself: {g:e}");
+        // (a dropped trim: its ends short of the row's, its `v` drifting just under the row: the
+        // row's speed and the wall's spread across times those, about 1e-8 here)
+        let dropped = uv_segment([1.4e-13, 5.0 - 1.1e-9], [1.0 - 2.3e-11, 5.0 - 1.2e-9]);
+        let g = proved(&k, &s, &rail, &dropped);
+        assert!(g <= 1e-6, "a dropped trim: {g:e}");
+        // (backwards: the rail reversed over the reflected knots, each reflected exactly)
+        let (k, s, row, _) = loft_wall([0.25, 0.625]);
+        let reflected = vec![0.0, 0.0, 0.0, 0.0, 0.375, 0.75, 1.0, 1.0, 1.0, 1.0];
+        let reversed = cubic(row.into_iter().rev().collect(), reflected);
+        let g = proved(&k, &s, &reversed, &uv_segment([1.0, 5.0], [0.0, 5.0]));
+        assert!(g <= 1e-12, "the row backwards: {g:e}");
+    }
+
+    /// No pass-over for a rail off its row's knots: a rail with the row's points over other
+    /// knots is a different curve, and nothing takes it for the row at equal parameters (the
+    /// structured bound, where any case gives one, is at least the gap sampled there, and the
+    /// gate turns its trim away); a trim whose `v` drifts on a net that is not linear across is
+    /// left to the bisection.
+    #[test]
+    fn a_rail_off_its_rows_knots_is_not_taken_for_the_row() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let (k, s, row, _) = loft_wall([0.25, 0.625]);
+        let moved = cubic(row, vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0]);
+        let trim = uv_segment([0.0, 5.0], [1.0, 5.0]);
+        let sampled = sampled_same_parameter_gap(&k, &s, &moved, &trim, [0.0, 1.0]);
+        assert!(sampled > 1e-2, "{sampled:e}");
+        let (cn, wn, net) = trim_data(&k, &s, &moved, &trim, [0.0, 1.0]);
+        assert_eq!(iso_row_gap_bound(&cn, &wn, &net, [0.0, 1.0], true), None);
+        if let Some(g) = structured_trim_gap_bound_as(&k, &cn, &wn, &net, [0.0, 1.0], true).unwrap()
+        {
+            assert!(g >= sampled, "{g:e} under the sampled {sampled:e}");
+        }
+        let gate = trim_same_parameter_gap_bound_within(
+            &k,
+            &s,
+            &moved,
+            &trim,
+            [0.0, 1.0],
+            1e-8,
+            [1e-5, 1e-5],
+            Some(MAX_PIECES),
+        )
+        .unwrap();
+        assert!(gate.is_some_and(|g| g > 1e-5), "{gate:?}");
+        // (three rows, quadratic across: a drifting `v` is not linear in the net there)
+        let (k, _, row, u) = loft_wall([0.25, 0.625]);
+        let net: Vec<Vec<CPoint>> = row
+            .iter()
+            .map(|p| {
+                (0..3)
+                    .map(|j| CPoint::new(p.x, p.y + f64::from(j), p.z + f64::from(j * j), 1.0))
+                    .collect()
+            })
+            .collect();
+        let s = NurbSurface::new(net, 3, 2, u.clone(), vec![3.0, 3.0, 3.0, 5.0, 5.0, 5.0]).unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(s, false));
+        let top: Vec<CPoint> = row
+            .iter()
+            .map(|p| CPoint::new(p.x, p.y + 2.0, p.z + 4.0, 1.0))
+            .collect();
+        let rail = cubic(top, u);
+        let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
+        let (cn, wn, net) = trim_data(&k, &s, &rail, &drifting, [0.0, 1.0]);
+        assert_eq!(iso_row_gap_bound(&cn, &wn, &net, [0.0, 1.0], true), None);
+    }
+
     /// #22273: a circle split into pieces, as a boolean splits a cylinder's end circle where it
     /// meets the other operand, keeps the structure of the piece of its cylinder's end row each
     /// piece lies on, not of the whole row. Each piece's trim, the iso line along its piece of
@@ -11342,6 +11784,178 @@ mod tests {
             let (_, slack) = net.partials(&[w], 2, 1).unwrap();
             assert!(slack > 0.0 && slack < 1.0e-10, "{slack:e} over {length}");
         }
+    }
+
+    /// A quarter of a cone about `z` (radius `10 + 2.5 v`, height `10 v`, `v` in `[0, 2]`):
+    /// rational of degree 2 around it (`u` in `[0, 1]`), and of degree 2 along it in two
+    /// Bézier pieces, a double knot at `v = 1` (C^0 by count, one polynomial in fact: the
+    /// rows are at the knots' averages, so the net is linear along `v`). With it, its
+    /// circle at `v = 1` as a curve over `[0, 1]` (the net's row there), and a cubic trim
+    /// along that circle, `u = t`, whose `v` control values are `1 + off - 1e-11` and
+    /// `1 + off + 1e-11` in turn: with `off = 0` it crosses the join in every span of its
+    /// knots, as a trim along a face's boundary crosses the join there by rounding; with
+    /// `off = 3e-11` or `-3e-11` it runs beside the join.
+    fn cone_with_a_trim_along_its_join(off: f64) -> (Kernel, Surface, Curve, Curve) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let around = [[1.0, 0.0, 1.0], [1.0, 1.0, w], [0.0, 1.0, 1.0]];
+        let at = |[x, y, w]: [f64; 3], v: f64| {
+            let r = 10.0 + 2.5 * v;
+            CPoint::new(w * r * x, w * r * y, w * 10.0 * v, w)
+        };
+        let net: Vec<Vec<CPoint>> = around
+            .iter()
+            .map(|&c| (0..5).map(|j| at(c, 0.5 * f64::from(j))).collect())
+            .collect();
+        let cone = NurbSurface::new(
+            net,
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(cone, false));
+        let circle = NurbCurve::new(
+            around.iter().map(|&c| at(c, 1.0)).collect(),
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let curve = Curve::from(BSplineCurve::from_nurb(circle, 3, false));
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..8).map(|i| 0.125 * f64::from(i)));
+        knots.extend([1.0; 4]);
+        // (`u` at the knots' averages: the cubic is `u = t`)
+        let points: Vec<Point3> = (0..11)
+            .map(|i| {
+                let u = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                let side = if i % 2 == 0 { -1.0e-11 } else { 1.0e-11 };
+                Point3::new(u, 1.0 + off + side, 0.0)
+            })
+            .collect();
+        let trim = Top::curve(&points, 3, knots, true);
+        (k, surface, curve, trim)
+    }
+
+    /// tangency-labs/solidcraft#25065: a piece of a trim along a join of a plain net (not
+    /// an offset) that is smooth in fact is bounded as a piece beside the join. The cone
+    /// of `cone_with_a_trim_along_its_join` is one polynomial across `v = 1`, so the same
+    /// trim `3e-11` to either side of the join has the same `g = C - S(W)` to within the
+    /// cone's slope (under 11) times the move, and its pieces take the second-order term
+    /// `h^2 / 8 sup |g''|`. The trim across the join takes it on one side's polynomial
+    /// continued over the sliver past the line, plus the sliver's slack: its width (under
+    /// `2.1e-11`) times the first partials, and twice the net's jump there, which is at
+    /// most that width times the two sides' partials' difference
+    /// ([`NetSurface::continuous_jump`]): under `1e-8` in all, whatever the piece's
+    /// length. Before, such a piece took the first-order bound `h sup |g'|` over the two
+    /// sides' partials hulled, 27 to 31 times the second-order term here at `h = 1/8` and
+    /// 1,800 to 2,000 times it at `h = 1/512`: a trim along a shelled round's end was cut
+    /// into 26,430 pieces for a distance of `7.6e-7` at a tolerance of `4e-5`.
+    #[test]
+    fn a_piece_of_a_trim_along_a_smooth_join_of_a_plain_net_is_bounded_as_one_beside_it() {
+        let (k, surface, curve, across) = cone_with_a_trim_along_its_join(0.0);
+        let above = cone_with_a_trim_along_its_join(3.0e-11).3;
+        let below = cone_with_a_trim_along_its_join(-3.0e-11).3;
+        let data = |c: &Curve| NurbsCurve::of(c.b_spline_base().unwrap()).unwrap();
+        let (cn, wn) = (data(&curve), data(&across));
+        let (wa, wb) = (data(&above), data(&below));
+        let probes = [Point2::new(0.5, 0.5), Point2::new(0.5, 1.5)];
+        let net = NetSurface::of_exact(&k, &surface, &probes)
+            .unwrap()
+            .unwrap();
+        assert!(net.offset.is_none());
+        let mut crossed = 0;
+        for cuts in [8_u32, 32, 128, 512] {
+            let h = 1.0 / f64::from(cuts);
+            for i in (cuts / 8)..(cuts - cuts / 8) {
+                let (a, b) = (f64::from(i) * h, f64::from(i + 1) * h);
+                let v = uv_derivs_over(&wn, Ivl::new(a, b), 0).unwrap()[0].y;
+                if !(v.lo < 1.0 && 1.0 < v.hi) {
+                    continue;
+                }
+                crossed += 1;
+                let (ends, rest) = piece_bound(&cn, &wn, &net, a, b)
+                    .unwrap()
+                    .expect("the piece across the join is enclosed");
+                let beside = [&wa, &wb].map(|w| {
+                    piece_bound(&cn, w, &net, a, b)
+                        .unwrap()
+                        .expect("the piece beside the join is enclosed")
+                        .1
+                });
+                let most = beside[0].max(beside[1]);
+                assert!(
+                    rest <= most * (1.0 + 1.0e-6) + 1.0e-8,
+                    "[{a}, {b}]: {rest:e} across the join against {most:e} beside it"
+                );
+                // and the bound holds: the trim's image is within the cone's slope times
+                // its wobble of the circle
+                let mut sampled = 0.0_f64;
+                for j in 0..=16 {
+                    let t = a + (b - a) * f64::from(j) / 16.0;
+                    let uv = across.evaluate_point(&k, t).unwrap();
+                    let on = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    sampled = sampled.max((on - curve.evaluate_point(&k, t).unwrap()).length());
+                }
+                assert!(
+                    sampled <= ends + rest,
+                    "{sampled:e} against {ends:e} + {rest:e}"
+                );
+            }
+        }
+        assert!(crossed >= 30, "{crossed} pieces across the join");
+        // the box across the join by a sliver, a thirty-second of the range long or half
+        // of it: the slack is the sliver's
+        for length in [1.0 / 32.0, 0.5] {
+            let w = V3 {
+                x: Ivl::new(0.25, 0.25 + length),
+                y: Ivl::new(1.0 - 1.0e-11, 1.0 + 1.0e-11),
+                z: Ivl::from(0.0),
+            };
+            assert!(net.partials(&[w], 2, 1).is_err());
+            let (_, slack) = net.partials_along_line(&[w], false).unwrap();
+            assert!(slack > 0.0 && slack < 1.0e-8, "{slack:e} over {length}");
+        }
+    }
+
+    /// tangency-labs/solidcraft#25065, the bisection: the trim across the join of
+    /// `cone_with_a_trim_along_its_join` is proved at equal parameters in as many pieces
+    /// as the same trim beside the join, to the same bound: 4,064 pieces each, where the
+    /// trim across the join took 5,246. (The counts are the pieces the bisection
+    /// evaluates, [`crate::kernel::WorkCounters::trim_bisection_pieces`].)
+    #[test]
+    fn a_trim_along_a_smooth_join_of_a_plain_net_is_proved_in_the_pieces_of_one_beside_it() {
+        let run = |off: f64| {
+            let (k, surface, curve, trim) = cone_with_a_trim_along_its_join(off);
+            let bound = trim_same_parameter_gap_bound_within(
+                &k,
+                &surface,
+                &curve,
+                &trim,
+                [0.125, 0.875],
+                1.0e-9,
+                [f64::NEG_INFINITY, f64::INFINITY],
+                None,
+            )
+            .unwrap()
+            .expect("the trim is enclosed");
+            // (a pair that is not proved comes back as an infinite bound, not as `None`)
+            assert!(
+                bound.is_finite(),
+                "the trim {off:e} off the join is not proved"
+            );
+            (bound, k.work_counters.trim_bisection_pieces())
+        };
+        let (across, pieces) = run(0.0);
+        let (beside, beside_pieces) = run(3.0e-11);
+        assert!(
+            pieces <= beside_pieces + beside_pieces / 8,
+            "{pieces} pieces across the join against {beside_pieces} beside it"
+        );
+        assert!(across <= beside + 1.0e-8, "{across:e} against {beside:e}");
     }
 
     /// A box whose upper end lies on its base's kink (#20544 review): the surface's value

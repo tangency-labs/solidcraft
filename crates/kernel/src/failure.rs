@@ -45,6 +45,15 @@ impl From<solidcraft_smlib::failure::FailureCode> for ErrorCode {
     }
 }
 
+impl ErrorCode {
+    /// A fillet or chamfer whose corner's edges the kernel could not compute: a step of the
+    /// kernel's blend that failed at a corner, told by its kind, never its words.
+    #[must_use]
+    pub fn corner_edges_not_computed(&self) -> bool {
+        self.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
+    }
+}
+
 /// `call · kind · operation`, as a failure signature writes it.
 impl std::fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

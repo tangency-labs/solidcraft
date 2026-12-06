@@ -1047,7 +1047,12 @@ pub fn definition_surface(
                 definition: (**d).clone(),
                 net,
             };
-            let pb = from_record(k, &record)?;
+            let mut pb = from_record(k, &record)?;
+            // A fast read takes the stated bound and marks the blend. A certifying read still
+            // proves it, and does not mark it.
+            if k.uncertified() {
+                pb.mark_uncertified();
+            }
             certified(recertify_remembered(k, &pb, &record), d.bound)?.map(|()| Surface::from(pb))
         }
         FaceDefinition::ExactRound(d) => {
@@ -1067,6 +1072,9 @@ pub fn definition_surface(
             };
             let made = exact_from_record(k, &rec)?;
             let proved = match made.procedural_blend() {
+                // "Certify geometry" off takes a record's exact round as it is stated (§4.7); it
+                // was proved where it was built (`ExactRound::recertify`)
+                Some(_) if k.uncertified() => Ok(()),
                 Some(blend) => certified(
                     proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k)),
                     0.0,
@@ -1076,7 +1084,7 @@ pub fn definition_surface(
             proved.map(|()| made)
         }
         FaceDefinition::Offset(d) => {
-            let definition = OffsetDefinition::from_record(k, d)?;
+            let mut definition = OffsetDefinition::from_record(k, d)?;
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
@@ -1084,6 +1092,10 @@ pub fn definition_surface(
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
+            }
+            // As the procedural arm: a fast read marks the stated bound; a certifying read does not.
+            if k.uncertified() {
+                crate::surface::offset_definition::mark_uncertified(&mut definition);
             }
             let mut surface = Surface::from(sheet);
             surface.set_offset_definition(definition);
@@ -1442,6 +1454,11 @@ pub fn adopt_unchecked_definitions(
             pb.mark_uncertified();
             Surface::from(pb)
         };
+        // the blend is its net with the definition over it, on the net's parameters: the
+        // face's uses keep the UV trims the record gives them across the surface change, as
+        // [`adopt_definitions`] keeps them (else the first check, bounds or measure of the
+        // body made each again, dropping points on the definition S)
+        let trims = take_uv_trims(b, face)?;
         crate::topology::face::p1::set_surface(
             k,
             b,
@@ -1450,6 +1467,7 @@ pub fn adopt_unchecked_definitions(
             made,
             true,
         )?;
+        put_back_uv_trims(b, trims)?;
     }
     Ok(())
 }
@@ -1483,7 +1501,11 @@ fn adopt_unchecked_offset(
         surface.set_offset_definition(definition);
         surface
     };
+    // (the sheet is its net, on the net's parameters: its uses keep their UV trims across the
+    // surface change, as [`adopt_definitions`] keeps them)
+    let trims = take_uv_trims(b, face)?;
     crate::topology::face::p1::set_surface(k, b, face, key_of(EntityRef::Face(face)), made, true)?;
+    put_back_uv_trims(b, trims)?;
     Ok(())
 }
 
