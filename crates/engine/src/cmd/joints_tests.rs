@@ -694,6 +694,14 @@ fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
     assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
     run(&mut s, "joint.delete", json!({"joint": joint}));
     assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    // Undoing the delete brings the joint back to the same design and model: still in error.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
+    // An edit computed on a copy and accepted here brings that copy's report with it.
+    let mut copy = s.scratch();
+    run(&mut copy, "timeline.suppress", json!({"feature": "Foot", "suppressed": false}));
+    s.accept_computed(copy).unwrap();
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
 }
 
 #[test]

@@ -3202,8 +3202,13 @@ impl Session {
             if want_joint_report && evaluated_after_solve {
                 solved = Some(solidcraft_doc::joints::solve(&self.doc, &self.model.state()));
             }
-        } else if !self.joint_issues.is_empty() {
-            self.joint_issues = Default::default();
+        } else {
+            // No joints: nothing is in error, and a later solve (an undo that brings a joint back
+            // to the same design and model) is not skipped as settled (#27039).
+            self.joints_settled = None;
+            if !self.joint_issues.is_empty() {
+                self.joint_issues = Default::default();
+            }
         }
         cmd::motion::associative::refresh(self);
         if let Some(id) = self.active_sketch
@@ -5685,6 +5690,8 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        // The joints in error for that model, as the computation's own refresh found them (#27039).
+        self.joint_issues = computed.joint_issues;
         self.release_left();
         self.world_cache = computed.world_cache;
         self.forms_prototype = computed.forms_prototype;

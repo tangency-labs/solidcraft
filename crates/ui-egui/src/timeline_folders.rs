@@ -308,6 +308,8 @@ pub(crate) fn folder_chip(
     };
     let tip = if folder.open { "click to fold them" } else { "click to show each one" };
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // A failed feature inside outranks a joint's warning: the tip then names no joint.
+    let joint_tip = joint_tip.filter(|_| !(state.error && joint_status == Some(Status::Warning)));
     let response = match joint_tip {
         // The joint in error first, then what the folder holds.
         Some(mut why) => {

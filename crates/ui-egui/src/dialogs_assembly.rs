@@ -4661,7 +4661,8 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
                     );
                     crate::scenario::publish_handle("timeline:joints", response.rect.center());
                     if let Some(status) = status {
-                        let (mark, _) = ui.allocate_exact_size(vec2(t.space_12, t.space_12), egui::Sense::hover());
+                        // Painted just past the label, not laid out.
+                        let mark = egui::Rect::from_min_size(response.rect.right_top() + vec2(t.space_4, 0.0), vec2(t.space_12, t.space_12));
                         paint_joint_status(ui.painter(), mark, status, false, "timeline:joints");
                     }
                     let response = match &status_tip {
