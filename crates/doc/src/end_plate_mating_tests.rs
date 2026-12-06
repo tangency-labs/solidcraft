@@ -477,8 +477,8 @@ fn beams_drawn_to_a_webs_middle_bolt_to_the_web_not_each_others_ends() {
     let second = add_type(&mut doc, &st, "EP-2", vec![end], plate(), holes(), mating(), Direction::Inward);
     for (fid, mark, state) in [(first, "EP-1", HoleState::Clear), (second, "EP-2", HoleState::Shared)] {
         let (kinds, lines) = kinds_of(&doc, fid);
-        assert_eq!(lines, vec![format!("{mark}.1: plate runs 4 mm into the face")], "{kinds:?}");
         assert!(kinds[0].label.ends_with("web") && (kinds[0].thickness - 8.0).abs() < 1e-6, "{kinds:?}");
+        assert_eq!(lines, vec![format!("{mark}.1: plate runs 4 mm into {}; turn on Fit Ends", kinds[0].label)]);
         assert!(kinds[0].holes.iter().all(|h| h.state == state), "{mark}: {:?}", kinds[0].holes);
     }
     // Cut once, by the first, through the web.
@@ -486,6 +486,91 @@ fn beams_drawn_to_a_webs_middle_bolt_to_the_web_not_each_others_ends() {
     let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
     assert!(near(before - after_first, want), "{} vs {want}", before - after_first);
     assert!((volume_of(&state_of(&doc, second), "C") - after_first).abs() < 1e-6);
+}
+
+/// The column's web at x 596..604 and beam `B1` drawn to its middle (x 600, not fitted), with
+/// `B2` drawn to `b2` from the other side when some; EP-1 on B1 (120 x 80, Ø18 holes at ±40, ±25).
+fn drawn_into_the_web(b2: Option<f64>) -> (Document, u64, f64) {
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
+    add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], tube(), "B1", turned());
+    if let Some(x) = b2 {
+        add_member(&mut doc, [[1200.0, 0.0], [x, 0.0]], tube(), "B2", turned());
+    }
+    let st = evaluated(&doc);
+    let before = volume_of(&st, "C");
+    let holes = vec![hole(40.0, 25.0), hole(-40.0, 25.0), hole(40.0, -25.0), hole(-40.0, -25.0)];
+    let end = end_at(&doc, &st, "B1", Vec3::X, 600.0, 1);
+    let fid = add_type(&mut doc, &st, "EP-1", vec![end], rect(-60.0, 60.0, -40.0, 40.0, 10.0), holes, mating(), Direction::Inward);
+    (doc, fid, before)
+}
+
+/// EP-1 of [`drawn_into_the_web`] bolts to the web (its flat, 160 by the column's 600), clear,
+/// says it runs 4 into it, and cuts its four holes through it.
+fn bolts_to_the_web(doc: &Document, fid: u64, before: f64) {
+    let (kinds, lines) = kinds_of(doc, fid);
+    let k = &kinds[0];
+    assert!(k.label.ends_with("web") && (k.thickness - 8.0).abs() < 1e-6, "{kinds:?}");
+    assert_eq!(lines, vec![format!("EP-1.1: plate runs 4 mm into {}; turn on Fit Ends", k.label)]);
+    assert!(k.holes.iter().all(|h| h.state == HoleState::Clear), "{:?}", k.holes);
+    let outer = k.outline.first().unwrap();
+    let extent = |i: usize| {
+        let (lo, hi) = outer.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[i]), hi.max(p[i])));
+        hi - lo
+    };
+    let mut extents = [extent(0), extent(1)];
+    extents.sort_by(f64::total_cmp);
+    assert!((extents[0] - 160.0).abs() < 1e-3 && (extents[1] - 600.0).abs() < 1e-3, "{extents:?}");
+    let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
+    let lost = before - volume_of(&state_of(doc, fid), "C");
+    assert!(near(lost, want), "{lost} vs {want}");
+}
+
+#[test]
+fn a_beam_drawn_to_a_webs_middle_alone_bolts_to_the_web() {
+    let (doc, fid, before) = drawn_into_the_web(None);
+    bolts_to_the_web(&doc, fid, before);
+}
+
+#[test]
+fn a_beam_drawn_to_a_webs_middle_past_another_beams_end_bolts_to_the_web() {
+    // B2 ends 2 into the web, nearer the plate's outer face than the web face it runs through.
+    let (doc, fid, before) = drawn_into_the_web(Some(598.0));
+    bolts_to_the_web(&doc, fid, before);
+}
+
+#[test]
+fn a_fitted_plate_clipping_a_stiffener_still_bolts_to_the_web() {
+    // B1 fitted to the web (x 596); a 6 thick stiffener on the web (x 590..596, y 36..56) runs
+    // under the plate's edge (y to 40), clear of its holes. The plate clips it, but the web face
+    // isn't inside it: the web stays the mating face.
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
+    add_member(&mut doc, [[0.0, 0.0], [596.0, 0.0]], tube(), "B1", turned());
+    let stiffener = FeatureKind::Box {
+        corner: crate::point_expr(Vec3::new(590.0, 36.0, -100.0)),
+        length: e("6"),
+        width: e("20"),
+        height: e("200"),
+        operation: crate::Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(stiffener, None).unwrap();
+    let st = evaluated(&doc);
+    let stiff = st.bodies.iter().find(|b| b.name != "C" && b.name != "B1").map(|b| b.name.clone()).unwrap();
+    assert!(has_face(&st, &stiff, |p| (p.origin.x - 590.0).abs() < 1e-6 && p.normal().x < -0.999));
+    let before = volume_of(&st, "C");
+    let holes = vec![hole(40.0, 25.0), hole(-40.0, 25.0), hole(40.0, -25.0), hole(-40.0, -25.0)];
+    let end = end_at(&doc, &st, "B1", Vec3::X, 596.0, 1);
+    let fid = add_type(&mut doc, &st, "EP-1", vec![end], rect(-60.0, 60.0, -40.0, 40.0, 10.0), holes, mating(), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(lines.is_empty(), "{lines:?} {kinds:?}");
+    assert!(kinds[0].label.ends_with("web") && (kinds[0].thickness - 8.0).abs() < 1e-6, "{kinds:?}");
+    assert!(kinds[0].holes.iter().all(|h| h.state == HoleState::Clear), "{:?}", kinds[0].holes);
+    let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    assert!(near(lost, want), "{lost} vs {want}");
 }
 
 #[test]

@@ -112,16 +112,32 @@ pub struct MatingKind {
     pub checks: Vec<String>,
 }
 
+/// How far past a face, into its own material, another body's section is taken to tell whether
+/// the face lies inside that body, mm.
+const INSIDE: f64 = 0.05;
+
+/// A candidate mating face: how far it lies beyond the plate's outer face, its overlap with the
+/// plate (area and regions), the face and its body.
+struct Found<'a> {
+    gap: f64,
+    area: f64,
+    overlap: Vec<Region2>,
+    face: MatingFace,
+    body: &'a ModelBody,
+}
+
 /// The face the plate of `fr` bolts to: a planar face of a body of `st` facing the plate and
 /// overlapping its `outline` (plate coordinates: `fr.plane`'s x and y), lying in the plate's outer
-/// face `outer` or up to `max_gap` beyond it along the plate's outward normal; or up to `into`
-/// (the plate's thickness) behind it, in a body the plate runs into (its member drawn to the
-/// middle of another and not fitted). A face behind wins over any in front, which lies inside
-/// that body (the end of a member drawn to the same point from the other side); of either, the
-/// nearest to the outer face, then the largest overlap. Candidates are the bodies of the
-/// feature's component but the end's member; the end's own plate never qualifies, its faces
-/// there facing away, nor behind the outer face any of the feature's plates. An error when the
-/// kernel won't read a candidate face's regions or their overlap with the plate.
+/// face `outer` or up to `max_gap` beyond it along the plate's outward normal (the nearest, then
+/// the largest overlap); or up to `into` (the plate's thickness) behind it, in a body the plate
+/// runs into (the first the plate meets from its back, then the largest overlap). The face
+/// behind wins only when most of the face in front lies inside its body: a member drawn to the
+/// middle of another and not fitted runs into it, and the end of one drawn to the same point
+/// from the other side lies inside it too; a plate that only clips a stiffener keeps the face
+/// it sits on. Candidates are the bodies of the feature's component but the end's member; the
+/// end's own plate never qualifies, its faces there facing away, nor behind the outer face any
+/// of the feature's plates. An error when the kernel won't read a candidate face's regions,
+/// their overlap with the plate, or a body's section.
 #[allow(clippy::too_many_arguments)]
 pub fn mating_face(
     doc: &Document,
@@ -136,9 +152,8 @@ pub fn mating_face(
     let n = fr.plane.normal() * f64::from(fr.hand);
     let corners: Vec<Vec2> = outline.iter().map(|q| Vec2::new(q[0], q[1])).collect();
     let plate = [Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }];
-    // (in front, distance from the outer face), the overlap and the face.
-    let mut best: Option<((bool, f64), f64, MatingFace)> = None;
-    let worse = |a: (bool, f64), b: (bool, f64), tol: f64| (a.0 && !b.0) || (a.0 == b.0 && a.1 > b.1 + tol);
+    // Each ranks by its gap, least first: in front the nearest, behind the farthest.
+    let (mut front, mut back): (Option<Found>, Option<Found>) = (None, None);
     // ponytail: bodies placed in another component or with an offset are not candidates (their
     // frame isn't mapped); map them when a frame bolts across components.
     let candidates =
@@ -150,23 +165,56 @@ pub fn mating_face(
             let Some(p) = b.body.planar_face(i) else { continue };
             let gap = along(outer.origin, n, p.origin);
             let parallel = along(Vec3::ZERO, n, p.normal()).abs() > FACING;
-            let key = (gap > -tol, gap.abs());
-            let window = gap <= max_gap + tol && (key.0 || (!own && gap > -into + tol));
-            if !(parallel && window) || best.as_ref().is_some_and(|(k, ..)| worse(key, *k, tol)) {
+            let behind = gap <= -tol;
+            if !parallel || gap > max_gap + tol || (behind && (own || gap <= -into + tol)) {
+                continue;
+            }
+            let slot = if behind { &mut back } else { &mut front };
+            if slot.as_ref().is_some_and(|s| gap > s.gap + tol) {
                 continue;
             }
             let regions = face_regions(b, i, &outer, n, gap, tol)?;
             if regions.is_empty() {
                 continue;
             }
-            let overlap: f64 = kernel::planar_regions_boolean(&regions, &plate, BoolOp::Intersect, tol)?.iter().map(area).sum();
-            if overlap > tol && best.as_ref().is_none_or(|(k, a, _)| worse(*k, key, tol) || overlap > *a) {
+            let overlap = kernel::planar_regions_boolean(&regions, &plate, BoolOp::Intersect, tol)?;
+            let area: f64 = overlap.iter().map(area).sum();
+            if area > tol && slot.as_ref().is_none_or(|s| gap < s.gap - tol || area > s.area) {
                 let plate_body = doc.feature(b.feature).is_some_and(|s| matches!(s.kind, FeatureKind::FrameEndPlate { .. }));
-                best = Some((key, overlap, MatingFace { body: b.name.clone(), face: i, gap, plate_body }));
+                *slot = Some(Found { gap, area, overlap, face: MatingFace { body: b.name.clone(), face: i, gap, plate_body }, body: b });
             }
         }
     }
-    Ok(best.map(|(.., m)| m))
+    let found = match (front, back) {
+        (Some(a), Some(b)) => {
+            if inside(&a, &b, &outer, n)? {
+                b
+            } else {
+                a
+            }
+        }
+        (a, b) => match a.or(b) {
+            Some(found) => found,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(found.face))
+}
+
+/// Whether most of face `a`'s overlap with the plate lies inside `b`'s body, in its section just
+/// past `a` (by [`INSIDE`], into `a`'s own material); never for two faces of one body.
+fn inside(a: &Found, b: &Found, outer: &Plane, n: Vec3) -> kernel::Result<bool> {
+    let Some(at) = Plane::new(outer.origin + n * (a.gap + INSIDE), outer.x, outer.y) else { return Ok(false) };
+    if a.body.name == b.body.name {
+        return Ok(false);
+    }
+    let tol = tolerance(b.body);
+    let section = kernel::plane_section_regions(&b.body.body, &at, tol)?;
+    if section.is_empty() {
+        return Ok(false);
+    }
+    let within: f64 = kernel::planar_regions_boolean(&a.overlap, &section, BoolOp::Intersect, tol)?.iter().map(area).sum();
+    Ok(within >= a.area / 2.0)
 }
 
 /// Face `face` of `b` as regions in plate coordinates, when it lies `gap` beyond `outer` along `n`
@@ -590,7 +638,8 @@ fn report(
             lines.push(format!("{who}: plate is {} mm off the face", frame::short((kind.gap * 10.0).round() / 10.0)));
         }
         if r.face.gap < -r.tol {
-            lines.push(format!("{who}: plate runs {} mm into the face", frame::short((-r.face.gap * 10.0).round() / 10.0)));
+            let into = frame::short((-r.face.gap * 10.0).round() / 10.0);
+            lines.push(format!("{who}: plate runs {into} mm into {}; turn on Fit Ends", kind.label));
         }
         if kind.taper {
             info.push(format!("{who}: taper washers needed"));
