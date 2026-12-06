@@ -496,8 +496,8 @@ pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
 pub use prism::{
-    BoundaryLoop, InputBoundary, RegionWithHistory, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
-    plane_section_regions, region_place, region_reach_lower, regions_overlap,
+    BoundaryLoop, InputBoundary, RegionWithHistory, narrow_stretches, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
+    plane_point, plane_section_regions, reach_beyond, region_place, region_reach_lower, regions_overlap, sharp_corners, slices_along,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
@@ -604,6 +604,7 @@ pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
+pub use solidcore_ops::prism::{Bounded, Corner, IslandStart, Levels, MAX_LEVELS, Narrow, Reach, Side, Slice, Slices};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;

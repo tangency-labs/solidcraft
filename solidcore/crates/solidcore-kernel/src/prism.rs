@@ -9,3 +9,4 @@ pub mod reach;
 pub mod read;
 pub mod section;
 pub mod sheet;
+pub mod slices;
