@@ -254,13 +254,23 @@ pub(crate) fn curve_derivative(c: &Curve, t: f64) -> Option<Vec3> {
 /// face at some radii, and the refusal stays there.
 pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2");
+    let checked = || -> Result<()> {
+        if !(radius.is_finite() && radius > 1e-6 && radius < 1e6) {
+            return Err(KernelError::Invalid("G2 fillet size must be positive and finite".into()));
+        }
+        if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
+            return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2(h, edges, radius)) {
+            return made;
+        }
+    }
     body.require_brep("G2 fillet")?;
-    if !(radius.is_finite() && radius > 1e-6 && radius < 1e6) {
-        return Err(KernelError::Invalid("G2 fillet size must be positive and finite".into()));
-    }
-    if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
-        return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
-    }
+    checked()?;
     let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b));
     or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))
 }
@@ -772,10 +782,22 @@ pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setba
 /// [`fillet_g2_corners`] (circular sections) or [`fillet_g2_with_g2_corners`] (`curvature`).
 fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2_corners");
-    body.require_brep("fillet")?;
-    if !(radius.is_finite() && radius > 0.0) {
-        return Err(KernelError::Invalid("the blend radius must be finite and positive".into()));
+    let checked = || -> Result<()> {
+        if !(radius.is_finite() && radius > 0.0) {
+            return Err(KernelError::Invalid("the blend radius must be finite and positive".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) =
+            crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2_corners(h, edges, radius, setbacks, curvature))
+        {
+            return made;
+        }
     }
+    body.require_brep("fillet")?;
+    checked()?;
     let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
     let rec = body.record();
     let picked: BTreeSet<usize> = picked.into_iter().collect();
@@ -1267,13 +1289,25 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
 
 /// A tangent conic fillet with a setback on each adjacent face.
 pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    let checked = || -> Result<()> {
+        if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
+            return Err(KernelError::Invalid("fillet distances must be positive".into()));
+        }
+        if edges.is_empty() || edges.len() > 1000 {
+            return Err(KernelError::Invalid("select 1…1000 edges".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) =
+            crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_two_distances(h, edges, distances, flip))
+        {
+            return made;
+        }
+    }
     body.require_brep("fillet")?;
-    if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
-        return Err(KernelError::Invalid("fillet distances must be positive".into()));
-    }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    checked()?;
     crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
 }
 
@@ -1652,7 +1686,7 @@ fn between_curved(rec: &Brep, e: usize) -> bool {
 /// ([`cylinders_touch`]: their normals are never parallel, so the crease keeps its side all
 /// along). Every edge between curved faces that the body's history does not cover.
 pub(crate) fn crease_candidates(body: &Body) -> Vec<usize> {
-    let rec = body.record();
+    let rec = body.kernel_record();
     let history = body.history().filter(|h| h.edges.len() == rec.edges.len() && h.faces.len() == rec.faces.len());
     let carried = |e: usize| history.is_some_and(|h| carried(h, e));
     (0..rec.edges.len()).filter(|&e| between_curved(rec, e) && !carried(e) && cylinders_touch(rec, e) != Some(false)).collect()

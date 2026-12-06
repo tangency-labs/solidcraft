@@ -8,9 +8,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui_kit::settings_heading(ui, tr!(app, "prefs.structure.pen"), tr!(app, "prefs.structure.pen_note"));
         device(app, ui);
-        reports(app, ui);
-        touch(app, ui);
+        ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| touch(app, ui));
         ui_kit::settings_section(ui, "pen_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| buttons(app, ui));
+        reports(app, ui);
     });
 }
 
@@ -59,11 +59,13 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 },
             );
+            if app.pen_detector.request.is_some() {
+                ui_kit::settings_form(ui, 0.0, |ui| detection(app, ui));
+            }
         });
         crate::scenario::publish_rect("prefs:pen_device_card", card.response.rect);
-        detection(app, ui);
         if cfg!(target_arch = "wasm32") || caps.pen {
-            hint_under_controls(ui, tr!(app, "ui.pen_discovery_hint"), "pen_discovery_hint");
+            ui_kit::text(ui, tr!(app, "ui.pen_discovery_hint"), ui_kit::Text::Hint("pen_discovery_hint"));
         }
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
@@ -93,7 +95,7 @@ fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
         None => None,
     };
     if let Some(text) = text {
-        hint_under_controls(ui, text, "pen_detect_result");
+        ui_kit::text(ui, text, ui_kit::Text::Hint("pen_detect_result"));
     }
 }
 
@@ -116,20 +118,22 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ],
                 );
                 let selected = app.tr_by_id(app.preferences.touch_twist_snap.label()).to_string();
-                let response = ui_kit::dropdown_menu(ui, "touch_twist_snap", &selected, |ui| {
-                    for (key, choice) in [
-                        ("off", TouchTwistSnap::Off),
-                        ("15", TouchTwistSnap::Fifteen),
-                        ("45", TouchTwistSnap::FortyFive),
-                        ("90", TouchTwistSnap::Ninety),
-                    ] {
-                        let label = app.tr_by_id(choice.label());
-                        let response = ui_kit::list_picker(ui, key, label, app.preferences.touch_twist_snap == choice);
-                        crate::scenario::publish_target(&format!("prefs:touch_twist_snap:{key}"), response.rect);
-                        if response.clicked() {
-                            app.preferences.touch_twist_snap = choice;
+                let response = ui_kit::settings_control_width(ui, Tokens::get().space_24 * 10.0, |ui| {
+                    ui_kit::dropdown_menu(ui, "touch_twist_snap", &selected, |ui| {
+                        for (key, choice) in [
+                            ("off", TouchTwistSnap::Off),
+                            ("15", TouchTwistSnap::Fifteen),
+                            ("45", TouchTwistSnap::FortyFive),
+                            ("90", TouchTwistSnap::Ninety),
+                        ] {
+                            let label = app.tr_by_id(choice.label());
+                            let response = ui_kit::list_picker(ui, key, label, app.preferences.touch_twist_snap == choice);
+                            crate::scenario::publish_target(&format!("prefs:touch_twist_snap:{key}"), response.rect);
+                            if response.clicked() {
+                                app.preferences.touch_twist_snap = choice;
+                            }
                         }
-                    }
+                    })
                 })
                 .backing_on_hover_text(tr!(app, "prefs.touch_twist_snap_tip"));
                 crate::scenario::publish_target("prefs:touch_twist_snap", response.rect);
@@ -151,7 +155,8 @@ fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let shown: Vec<PenButton> = PenButton::ALL.into_iter().filter(|&b| has(b) || app.preferences.pen_buttons.contains_key(&b)).collect();
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
-        hint_under_controls(ui, tr!(app, "ui.pen_buttons_hint"), "pen_buttons");
+        let hint = if shown.is_empty() { tr!(app, "prefs.pen.buttons_empty") } else { tr!(app, "ui.pen_buttons_hint") };
+        hint_under_controls(ui, hint, "pen_buttons");
     });
     if shown.is_empty() {
         return;
@@ -298,7 +303,7 @@ fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
         (tr!(app, "ui.twist"), twist.unwrap_or_else(|| none.clone())),
         (tr!(app, "ui.pen_report_contact"), contact),
     ];
-    ui_kit::settings_section(ui, "pen_reports", tr!(app, "prefs.pen.reports"), |ui| {
+    ui_kit::settings_section(ui, "pen_reports", tr!(app, "prefs.pen.input_readings"), |ui| {
         ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
             hint_under_controls(ui, tr!(app, "prefs.pen.reports_hint"), "pen_reports");
             ui_kit::row(ui, tr!(app, "ui.pen_report_pointer"), |ui| {

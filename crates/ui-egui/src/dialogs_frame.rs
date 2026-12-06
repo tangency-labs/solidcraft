@@ -8,8 +8,8 @@
 
 use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
 use crate::tool_form::Field;
+use cad_values::Vec2;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{self, Anchor, CornerType, MemberProfile, SectionView, TrimEnd, TrimMemberRef, TrimTarget};
 use solidcraft_engine::doc::frame_corners::CORNER_TOL;
@@ -240,8 +240,8 @@ pub struct Centreline {
     pub id: String,
     pub pair: Option<usize>,
     pub sketch: Option<u64>,
-    pub a: solidcore_record::Vec3,
-    pub b: solidcore_record::Vec3,
+    pub a: cad_values::Vec3,
+    pub b: cad_values::Vec3,
 }
 
 /// How near the pointer a centreline lights up and takes a click, in points.
@@ -1795,7 +1795,7 @@ fn no_gap(s: &Session, g: &str) -> bool {
 /// Where a point picked into the path is in the world, as the view shows it: a sketch point picked across sketches
 /// (`<sketch>:<point>`) where its sketch puts it, a construction point where it is built, any other pick as
 /// [`crate::primitive_placement::world_point`] finds it.
-fn path_point(s: &Session, sel: &Sel) -> Option<solidcore_record::Vec3> {
+fn path_point(s: &Session, sel: &Sel) -> Option<cad_values::Vec3> {
     match sel {
         Sel::SketchPoint { id } if id.contains(':') => {
             let (sketch, point) = id.split_once(':')?;
