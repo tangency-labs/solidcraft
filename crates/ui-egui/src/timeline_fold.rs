@@ -356,6 +356,14 @@ pub(crate) fn component_view(app: &SolveApp) -> View {
     View::showing(doc, within.as_ref(), app.tree.history_show_hidden, shared.as_ref())
 }
 
+/// [`component_view`] without the features owned elsewhere: what Clear History and Delete after
+/// marker act on. A cut another component owns shows in this component's bar, but only its own
+/// component deletes it (#25288).
+pub(crate) fn owned_view(app: &SolveApp) -> View {
+    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
+    View::of(&app.session.doc, within.as_ref(), app.tree.history_show_hidden)
+}
+
 /// What tells the bar that its grouped entry structure (`entries`, `folders`, `view`, `within`)
 /// may have changed since it was last built. Steady-state frames (camera movement, idling,
 /// viewport hover changes) keep the exact same key and skip regrouping completely.
