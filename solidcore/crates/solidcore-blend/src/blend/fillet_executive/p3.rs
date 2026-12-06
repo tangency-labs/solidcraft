@@ -3952,6 +3952,106 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Err(failed)
     }
 
+    /// Not the fork's (#26589): a corner whose geometry could not be computed
+    /// (`failed`, "Fillet Corner Error: Unable to Compute Geometry") where a constant round
+    /// meeting it is larger than its faces allow: its radius exceeds the largest at which its
+    /// rails stay on their own faces ([`BrepCreationAccess::creation_largest_size_on_its_faces`],
+    /// `LargestSizeOnItsFaces`). Along the edge such a rail rolls over a smooth edge of its
+    /// face onto the face beyond (a narrow strip of a round, tangent to a wall below it), but
+    /// the corner's ball, touching that strip, the round's other face and the next round's,
+    /// has no contact there. Refused as larger than its faces ([`NoRoomReason::RailLeavesFace`]),
+    /// naming the least such size among the corner's rounds, open, so less the fit margin.
+    /// It runs only after the corner has failed, so no corner that builds is refused; any
+    /// other failure, or one where every round meeting the corner lies within that size,
+    /// stays the corner's failure.
+    ///
+    /// # Errors
+    /// The refusal, or `failed`; those of the sizing.
+    fn refuse_corner_past_its_fit(
+        &mut self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        failed: SolidError,
+    ) -> Result<()> {
+        if failed.is_cancelled()
+            || self.error.code != 3 // SM_FILERR_VERTEX_PROBLEM
+            || self.error.comment != "Fillet Corner Error: Unable to Compute Geometry"
+        {
+            return Err(failed);
+        }
+        let Some(vertex) = self.error.vertex else {
+            return Err(failed);
+        };
+        // the rounds meeting the failed corner, which lies on their tangent chain (a smooth
+        // vertex the chain's round runs through)
+        let mut solvers = Vec::new();
+        let mut c = 0;
+        while let Some(corner) = self.corners.get(c).copied() {
+            c += 1;
+            if access.vertices_corner_vertex(corner)? != Some(vertex)
+                || !access.vertices_is_blending(corner)?
+                || !access.vertices_is_tangent(corner)?
+            {
+                continue;
+            }
+            for solver in access.vertices_solvers(corner, self)? {
+                if !solvers.contains(&solver) {
+                    solvers.push(solver);
+                }
+            }
+        }
+        // the least size past which a round meeting the corner leaves its faces, and that round
+        let mut least: Option<(f64, O)> = None;
+        for &solver in &solvers {
+            let Some(fit) = access.creation_solver_fit(solver)? else {
+                continue;
+            };
+            let Some([d0, d1]) = fit.offsets else {
+                continue;
+            };
+            let Some(FaceFit {
+                size: limit,
+                kind: FitKind::Radius,
+                ..
+            }) = access.creation_largest_size_on_its_faces(k, solver, None)?
+            else {
+                continue;
+            };
+            // a ball: both offsets its radius; within the edge's tolerance of the bound, the
+            // blend is at it, not past it; a NaN radius or bound refuses nothing
+            let radius = smos_max(d0.abs(), d1.abs());
+            if radius.partial_cmp(&(limit + fit.tolerance)) != Some(std::cmp::Ordering::Greater) {
+                continue;
+            }
+            if least.is_none_or(|(l, _)| limit < l) {
+                least = Some((limit, solver));
+            }
+        }
+        let Some((limit, solver)) = least else {
+            return Err(failed);
+        };
+        let (code, status, comment) = (
+            self.error.code,
+            self.error.status,
+            self.error.comment.clone(),
+        );
+        self.note_open_fit(access, true, limit, FitKind::Radius, solver)?;
+        if self.fit_radius < 0.0 {
+            // nothing noted: the failure stays the corner's
+            self.error.code = code;
+            self.error.status = status;
+            self.error.comment = comment;
+            return Err(failed);
+        }
+        let edge = access.geometry_edge(solver)?;
+        let refused = self.record_no_room(
+            NoRoomReason::RailLeavesFace,
+            "Fillet Error: a round meeting a corner is larger than its faces allow: its rail leaves the face it rolls on, and the corner's ball has no contact there",
+        );
+        self.error.edge = Some(edge);
+        refused
+    }
+
     /// Refuse blends whose bands on a face they share overlap, away from any corner that
     /// trims them (not upstream; WR-542, where upstream builds a body that is not closed:
     /// the fork's tangency-labs/smlib@c0d74ee, `SmFilletExecutive::BandsClearOtherRails`,
@@ -5042,7 +5142,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
         }
         let build_result: Result<()> = (|| {
-            self.create_corner_vertices(k, access)?;
+            if let Err(failed) = self.create_corner_vertices(k, access) {
+                return self.refuse_corner_past_its_fit(k, access, failed);
+            }
             self.adjust_corner_topology(k, access)?;
             self.calculate_solver_geometry(k, access)?;
             self.refuse_blends_larger_than_faces(k, access)?;

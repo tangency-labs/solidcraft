@@ -732,3 +732,58 @@ fn groove_then_chamfer_tube_2_5_has_the_derived_volume() {
     }
     assert!(!lines.iter().any(|l| l.contains("FAIL")), "{}", lines.join("\n"));
 }
+
+/// #26589: a 20 x 40 x 3 plate with 2 mm plan corners, its top edge rounded r 1 (cylinders
+/// along the sides, tori at the corners), then cut flat at z 2.4. The crease between the flat
+/// top and the narrow strip of the r 1 round left below it (z 2.0 to 2.4) takes a round only
+/// while the ball touching the top at z 2.4 touches the strip above its lower edge: r <= 0.4.
+fn plate_with_cut_round_top() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-10, -20], "p1": [10, 20], "radius": "2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "3", "operation": "new", "body_name": "plate"}));
+    run(&mut s, "solid.fillet", json!({"body": "plate", "radius": "1", "edges": [[0, 20, 3]]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "30", "width": "50", "height": "2.4", "corner": [-15, -25, 0], "operation": "intersect", "targets": ["plate"]}),
+    );
+    s
+}
+
+/// A round of the crease just too large for the strip is refused naming the radius that fits,
+/// not failed with SMLib's corner error (status 1001).
+#[test]
+fn crease_round_too_large_for_a_narrow_round_names_the_fit() {
+    let mut s = plate_with_cut_round_top();
+    let error = s.execute("solid.fillet", &json!({"body": "plate", "radius": "0.5", "edges": [[-9.9165, 0, 2.4]]})).unwrap_err().to_string();
+    assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+    assert!(error.contains("the largest radius that fits is 0.3"), "{error}");
+    assert!(!error.contains("status 1001"), "{error}");
+    let named: f64 =
+        error.split_once("the largest radius that fits is ").and_then(|(_, r)| r.split(' ').next()).and_then(|r| r.parse().ok()).unwrap();
+    assert!(named > 0.38 && named < 0.4, "{error}");
+}
+
+/// With `fit: reduce` the same round is reduced to a radius that fits and builds.
+#[test]
+fn crease_round_too_large_for_a_narrow_round_reduces_to_fit() {
+    let mut s = plate_with_cut_round_top();
+    run(&mut s, "solid.fillet", json!({"body": "plate", "radius": "0.5", "edges": [[-9.9165, 0, 2.4]], "fit": "reduce"}));
+    let state = s.model.state();
+    let body = &state.body("plate").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// Below the limit the crease's round builds, one closed valid body.
+#[test]
+fn crease_round_that_fits_the_narrow_round_builds() {
+    let mut s = plate_with_cut_round_top();
+    run(&mut s, "solid.fillet", json!({"body": "plate", "radius": "0.39", "edges": [[-9.9165, 0, 2.4]]}));
+    let state = s.model.state();
+    let body = &state.body("plate").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}

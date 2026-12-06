@@ -1950,12 +1950,14 @@ mod ball_fit_tests {
         assert_eq!(refusable(&e), Some((OP, 1001, None)));
     }
 
-    /// A fillet body whose building failed at a stage is not built, as before (the same
-    /// failure, status and error info), keeping the executive's failure as its cause, which
-    /// keeps the stage's error (#13790): the closed corner of a disc's rim round past its
-    /// wall, without the trace reaching its rails (WR-610), whose vertex geometry fails.
+    /// The closed corner of a disc's rim round past its 2 mm wall, without the trace reaching
+    /// its rails (WR-610), whose vertex geometry fails ("Fillet Corner Error: Unable to Compute
+    /// Geometry"): it stood for #13790's failure kept as its cause (the mock stages in
+    /// `p3_tests` keep that). Since #26589 a corner failing where a round meeting it is larger
+    /// than its faces allow is refused as such, naming the largest radius at which its rails
+    /// stay on their faces: the 2 mm wall, less the fit margin.
     #[test]
-    fn a_fillet_body_not_built_keeps_the_executives_failure() {
+    fn a_rim_round_past_its_wall_whose_corner_fails_is_refused_with_its_fit() {
         let mut k = Kernel::default();
         k.fixes.fillet_trace_reaches_rails = false;
         let mut body =
@@ -1980,37 +1982,15 @@ mod ball_fit_tests {
             .prepare_constant_radius_edges(&mut k, &[rim], 2.5, 1, 1, 1.0)
             .unwrap();
         let e = session.do_fillet(&mut k).unwrap_err();
-        let info = session.error_info().clone();
-        // as before: the session's failure, its status and the corner's note
-        let bare = step_failed();
-        assert_eq!(e.operation(), OP, "{e:?}");
-        assert_eq!(e.blend_failure(), bare.blend_failure(), "{e:?}");
-        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
-        assert_eq!(refusable(&e), refusable(&bare), "{e:?}");
-        assert_eq!(info.code, 3);
+        let SolidError::FilletRefused { reason, fit, .. } = &e else {
+            panic!("{e:?}");
+        };
         assert_eq!(
-            info.comment,
-            "Fillet Corner Error: Unable to Compute Geometry"
-        );
-        // now keeping the executive's failure, which keeps the corner's error
-        let executive = e.cause().expect("the executive's failure is kept");
-        assert_eq!(
-            executive.operation(),
-            "blend::fillet_executive::p3",
+            *reason,
+            Some(crate::blend::fillet_executive::NoRoomReason::RailLeavesFace),
             "{e:?}"
         );
-        assert_eq!(
-            executive.blend_failure(),
-            Some(&BlendFailure::ExecutiveStepFailed)
-        );
-        assert_eq!(executive.sm_status(), Some(1001));
-        let stage = executive.cause().expect("the stage's error is kept");
-        assert!(!stage.is_unported_or_cancelled(), "{stage:?}");
-        assert_eq!(
-            e.to_string(),
-            format!("{bare}; caused by {executive}"),
-            "{e:?}"
-        );
+        assert!(fit.size > 1.9 && fit.size < 2.0, "{e:?}");
     }
 
     /// #13790: the executive's decision on a bare `Upstream` (the WR-696 refusal with a fit
