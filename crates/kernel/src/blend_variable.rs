@@ -467,17 +467,20 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 
 /// A constant fillet of `edges` at `radius`; where that is too large, each edge it doesn't fit
 /// on alone gets a [`taper`], and the rest the constant radius. The result and the taper of each
-/// edge (in `edges`' order; None where the radius is constant).
+/// edge (in `edges`' order; None where the radius is constant). Whether the radius fits is asked
+/// without lone edge contact ([`solidcore_ops::session::with_lone_edge_contact`]), as before
+/// #24374: a concave round that fits only by rolling onto a sharp edge is tapered.
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
-    let why = match crate::fillet(body, edges, radius) {
+    let fits = |edges: &[Vec3]| solidcore_ops::session::with_lone_edge_contact(false, || crate::fillet(body, edges, radius));
+    let why = match fits(edges) {
         Err(KernelError::TooLarge(why)) => why,
         other => return other.map(|b| (b, vec![None; edges.len()])),
     };
     let mut tapers = vec![None; edges.len()];
     let mut constant = Vec::new();
     for (p, slot) in edges.iter().zip(tapers.iter_mut()) {
-        match crate::fillet(body, &[*p], radius) {
+        match fits(&[*p]) {
             Ok(_) => constant.push(*p),
             Err(KernelError::TooLarge(_)) => *slot = Some(taper(body, *p, radius)?),
             Err(e) => return Err(e),

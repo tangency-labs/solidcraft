@@ -288,7 +288,7 @@ impl FilletSession<'_> {
             // edge it does not decide) goes to its sections only by a sharp far edge
             let sharp = !self.executive.classify_only
                 && !inputs.chamfer
-                && (lone || apart != Apart::No)
+                && (lone || (k.lone_edge_contact && apart != Apart::No))
                 && match &closed {
                     Some(r) => r.iter().all(Option::is_none),
                     None => !edge_is_curved(k, &*self.objects.target, inputs.edge)?,
@@ -1249,7 +1249,7 @@ fn sides_wholly_off(
         .each_ref()
         .map(|found| found.iter().any(|r| r.onto_edge));
     let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
-    if onto_edge_only && k.fixes.fillet_trace_reaches_rails {
+    if k.lone_edge_contact && onto_edge_only && k.fixes.fillet_trace_reaches_rails {
         let on: &mut Brep = if over_smooth {
             &mut *target
         } else {
@@ -1518,12 +1518,13 @@ fn carried_rolled(
     // ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at r 6.1),
     // which nothing else builds; there it is the kernel's angle tolerance (`SM_ANG_TOL_RAD`,
     // 0.5 degrees), as the solver's angle tests take. A ball rolled onto two edges at once keeps
-    // the tangency tolerance, as before.
-    let fan_margin = if sides.onto_edge_only && rollovers.iter().flatten().count() == 1 {
-        inputs.tangency.min(ANG_TOL_RAD)
-    } else {
-        inputs.tangency
-    };
+    // the tangency tolerance, as before; so does every ball without `Kernel::lone_edge_contact`.
+    let fan_margin =
+        if k.lone_edge_contact && sides.onto_edge_only && rollovers.iter().flatten().count() == 1 {
+            inputs.tangency.min(ANG_TOL_RAD)
+        } else {
+            inputs.tangency
+        };
     for section in &rolled {
         for (rail, rollover) in rollovers.iter().enumerate() {
             let Some(rollover) = rollover else {
@@ -1541,12 +1542,12 @@ fn carried_rolled(
                 // parameter, at this section's other parameter. Evaluate the underlying pipe
                 // clamped to its domain so an infinitesimal solver overshoot past an end
                 // (when setup_offset_extension extends along the spine) does not fall onto
-                // OffsetSurface's zero-derivative fallback.
+                // OffsetSurface's zero-derivative fallback. Without `Kernel::lone_edge_contact`,
+                // the support itself, unclamped, as before #24374.
                 let pipe = match fan_surface.kind() {
-                    SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                    SurfaceKind::OffsetSurface(o) if k.lone_edge_contact => o.base_surface(),
                     _ => fan_surface,
                 };
-                let pipe_dom = pipe.natural_uv_domain_with_nurb(k)?;
                 let clamp_coord = |v: f64, lo_v: f64, hi_v: f64| {
                     if lo_v <= hi_v {
                         v.min(hi_v).max(lo_v)
@@ -1554,10 +1555,15 @@ fn carried_rolled(
                         v
                     }
                 };
-                let clamped = Point2::new(
-                    clamp_coord(uv.x, pipe_dom.min.x, pipe_dom.max.x),
-                    clamp_coord(uv.y, pipe_dom.min.y, pipe_dom.max.y),
-                );
+                let clamped = if k.lone_edge_contact {
+                    let pipe_dom = pipe.natural_uv_domain_with_nurb(k)?;
+                    Point2::new(
+                        clamp_coord(uv.x, pipe_dom.min.x, pipe_dom.max.x),
+                        clamp_coord(uv.y, pipe_dom.min.y, pipe_dom.max.y),
+                    )
+                } else {
+                    uv
+                };
                 let (mut at_lo, mut at_hi) = (clamped, clamped);
                 match axis {
                     FanParameter::U => {

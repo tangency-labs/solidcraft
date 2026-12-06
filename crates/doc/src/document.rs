@@ -4187,17 +4187,23 @@ pub enum FilletStyle {
 /// A fillet radius too large for the geometry around its edges: refused (`Exact`, the default),
 /// reduced to the largest that works for all of them (`Reduce`), or tapered along each edge it
 /// doesn't fit to the room there, down to zero where a face closes to a point (`Taper`); a
-/// warning says what was done. `keep_edge`, which an earlier release wrote for a concave round
-/// taller than the wall it rises on, reads as `Exact`: the default fit now builds that round
-/// (ending on the wall's top edge, tangent to the floor only), so nothing else is saved for it.
+/// warning says what was done. A straight concave round taller than the flat wall it rises on,
+/// its edge ending on flat faces and sharing no vertex with another picked edge, carries the
+/// wall's plane on: the top face grows to meet it, and it ends flat on the faces its edge ends
+/// on, a low wall too, one such edge or several in the fillet. Such a round whose edge ends on a
+/// curved face or shares a vertex with another picked edge `Exact` ends on the wall's top edge,
+/// as `KeepEdge` builds it, and the warning says so; `Reduce` reduces it to the largest that fits
+/// without rolling onto the wall's top edge. `Taper` tapers it to the room beside the wall; `KeepEdge` ends it on the
+/// wall's top edge, tangent to the floor only, so the top face and its edge stay as they are,
+/// and rounds every other edge as usual.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletFit {
     #[default]
-    #[serde(alias = "keep_edge")]
     Exact,
     Reduce,
     Taper,
+    KeepEdge,
 }
 
 impl FilletFit {

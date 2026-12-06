@@ -223,8 +223,9 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
     assert_shallow_boss_fillet_refusal(&error);
 }
 
-// ---- the default fit's edge-contact round: a concave round taller than its wall ends on the
-// wall's top edge, tangent to the floor only (what `fit: keep_edge`, since removed, built) ----
+// ---- a concave round taller than its wall: the default carries the wall's plane on and grows
+// the top face to meet the round; fit: keep_edge ends it on the wall's top edge, tangent to the
+// floor only ----
 
 /// A 20 x 20 plate, 2 thick (z from -2 to 0), with a rib 2 wide (x) and `h` high across it, its
 /// ends flush with the plate's. The wall edges at its foot are [1, 0, 0] and [-1, 0, 0].
@@ -241,22 +242,26 @@ fn rib_on_plate(h: f64) -> Session {
     s
 }
 
-/// What the edge-contact round adds per edge and mm of a wall `h` high at radius `r`: the section
+/// What the keep-edge round adds per edge and mm of a wall `h` high at radius `r`: the section
 /// between the wall, the floor and the circle of radius r tangent to the floor through the wall's
 /// top edge, its centre c = sqrt(r^2 - (r - h)^2) from the wall. Integrated over the height, the
 /// width the circle leaves at height z is c - sqrt(r^2 - (r - z)^2), which is
 /// c h - (r^2 theta - (r - h) c) / 2 with theta = asin(c / r), the closed form
 /// r c - (c (r - h) + r^2 theta) / 2 of the issue's figures.
-fn edge_contact_section(r: f64, h: f64) -> f64 {
+fn keep_edge_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
     r * c - (c * (r - h) + r * r * (c / r).asin()) / 2.0
 }
 
-/// What the ordinary round adds (the wall's plane carried on, the top face grown to meet it) per
+/// What the default round adds (the wall's plane carried on, the top face grown to meet it) per
 /// edge and mm: the same region and the strip between the wall and the circle's top, (r - c) h.
 fn carried_on_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
-    edge_contact_section(r, h) + (r - c) * h
+    keep_edge_section(r, h) + (r - c) * h
+}
+
+fn keep_edge(edges: serde_json::Value, r: f64) -> serde_json::Value {
+    json!({"edges": edges, "radius": r, "fit": "keep_edge", "tangent_chain": false})
 }
 
 /// A constant fillet of `edges` with the default fit, the picked edges only.
@@ -265,18 +270,18 @@ fn concave_round(edges: serde_json::Value, r: f64) -> serde_json::Value {
 }
 
 #[test]
-fn edge_contact_section_matches_the_issue_figures() {
-    assert!((edge_contact_section(1.25, 1.0) - 0.3079642).abs() < 1e-7);
+fn keep_edge_section_matches_the_issue_figures() {
+    assert!((keep_edge_section(1.25, 1.0) - 0.3079642).abs() < 1e-7);
     assert!((carried_on_section(1.25, 1.0) - 0.3332194).abs() < 1e-7);
 }
 
 /// A single wall, the radius just over its height and well over it.
 #[test]
-fn edge_contact_round_on_a_single_wall_adds_the_circle_section() {
+fn keep_edge_round_on_a_single_wall_adds_the_circle_section() {
     for r in [1.02, 1.25, 2.0, 5.0] {
         let mut s = rib_on_plate(1.0);
-        run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
-        let want = 840.0 + 20.0 * edge_contact_section(r, 1.0);
+        run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
+        let want = 840.0 + 20.0 * keep_edge_section(r, 1.0);
         let got = volume(&mut s);
         assert!((got - want).abs() < 1e-6, "R {r}: {got} vs {want}");
         let state = s.model.state();
@@ -284,68 +289,230 @@ fn edge_contact_round_on_a_single_wall_adds_the_circle_section() {
     }
 }
 
-/// Both edges of a rib in one fillet are
-/// 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3.
+/// The same single wall with the default fit and with `reduce`: the round is tangent to the floor
+/// and to the wall's plane carried on past its top, and the top face grows to meet it, as 0.54.0
+/// built it (#24737 had both build the keep-edge round instead).
 #[test]
-fn edge_contact_round_on_both_edges_of_a_rib() {
+fn the_default_round_on_a_single_wall_carries_the_wall_on() {
+    for r in [1.02, 1.25, 2.0, 5.0] {
+        for fit in [None, Some("reduce")] {
+            let mut s = rib_on_plate(1.0);
+            let mut round = concave_round(json!([[1, 0, 0]]), r);
+            if let Some(fit) = fit {
+                round["fit"] = json!(fit);
+            }
+            let out = run(&mut s, "solid.fillet", round);
+            assert!(out.get("radius_applied").is_none_or(serde_json::Value::is_null), "R {r} {fit:?}: {out}");
+            let want = 840.0 + 20.0 * carried_on_section(r, 1.0);
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-6, "R {r} {fit:?}: {got} vs {want}");
+            assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "R {r} {fit:?}");
+        }
+    }
+}
+
+/// `fillet-low-wall-0.54.0.sc`, saved by 0.54.0: a 40 x 24 x 5 plate with a step 15 long and 1
+/// high across it, the concave edge at the step's foot rounded 2 with the default fit. 0.54.0
+/// carried the wall on: the round's axis at x = 17, z = 7, the step's top grown to
+/// x = 17 - a, a = sqrt(2r - 1). Its section (r - a) + r a - (a (r - 1) + r^2 asin(a / r)) / 2
+/// along 24 adds 18.5191 to the part's 5,160 mm3. It opens with that shape.
+#[test]
+fn a_round_past_a_low_wall_saved_by_0_54_0_opens_with_its_shape() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-0.54.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|res| res.error.is_none()), "{:?}", s.model.results);
+    let (r, a) = (2.0_f64, 3.0_f64.sqrt());
+    let want = 5160.0 + 24.0 * ((r - a) + r * a - (a * (r - 1.0) + r * r * (a / r).asin()) / 2.0);
+    assert!((want - 5178.5191).abs() < 1e-4, "{want}");
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// The same step rounded 2 with `fit: taper`: the round does not fit beside the 1 mm wall
+/// without rolling onto its top edge, so it tapers to the room there, as 0.54.0 built it. 0.54.0
+/// added 4.171806655787 mm3 (its CLI on `tools/low-wall/low-wall-taper.json`); #24737 had taper
+/// take the edge-contact round as fitting and build it whole, 12.0883 mm3.
+#[test]
+fn a_tapered_round_past_a_low_wall_tapers_to_the_room() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 24, "height": 5, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 5], "length": 15, "width": 24, "height": 1, "operation": "join", "targets": ["Body1"]}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 12, 5]], "radius": 2, "tangent_chain": false, "fit": "taper"}));
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("tapers to the room on 1 of 1 edges"), "{warning}");
+    let added = volume(&mut s) - before;
+    assert!((added - 4.171_806_655_787).abs() < 1e-4, "{added}");
+}
+
+/// Both edges of a rib in one fillet, apart: each round carries its side of the rib on as when
+/// rounded alone, 840 + 2 * 20 * 0.3332194 mm3, with the default tangent chain too. keep_edge
+/// rolls both onto the rib's top edges, 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3, which #24737
+/// built for the default too.
+#[test]
+fn both_edges_of_a_rib_in_one_fillet_carry_its_sides_on() {
+    let want = 840.0 + 40.0 * carried_on_section(1.25, 1.0);
     let mut s = rib_on_plate(1.0);
     run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
-    let got = volume(&mut s);
-    assert!((got - 852.318_569_0).abs() < 1e-6, "{got}");
-    assert!((got - (840.0 + 40.0 * edge_contact_section(1.25, 1.0))).abs() < 1e-9);
-    // With the default tangent chain the same edges give the same body.
+    assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
     let mut t = rib_on_plate(1.0);
     run(&mut t, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25}));
-    assert!((volume(&mut t) - got).abs() < 1e-9);
+    assert!((volume(&mut t) - want).abs() < 1e-6, "{} vs {want}", volume(&mut t));
+    let mut k = rib_on_plate(1.0);
+    run(&mut k, "solid.fillet", keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
+    let got = volume(&mut k);
+    assert!((got - 852.318_569_0).abs() < 1e-6, "{got}");
+    assert!((got - (840.0 + 40.0 * keep_edge_section(1.25, 1.0))).abs() < 1e-9);
+}
+
+/// A 60 x 40 x 6 block (`Body1`) with each box `(corner, size)` of `cuts` cut from it.
+fn cut_block(cuts: &[([f64; 3], [f64; 3])]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 6, "operation": "new"}));
+    for (corner, size) in cuts {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut", "targets": ["Body1"]}),
+        );
+    }
+    s
+}
+
+/// `Body1`'s flat faces facing up at `z`, by area, and its cylinders' origins.
+fn tops_and_axes(s: &mut Session, z: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
+    let faces = run(s, "model.faces", json!({"body": "Body1"}));
+    let faces = faces["faces"].as_array().unwrap();
+    let up = |f: &serde_json::Value| f["plane_normal"][2].as_f64().is_some_and(|n| (n - 1.0).abs() < 1e-9);
+    let at = |f: &serde_json::Value| f["centroid"][2].as_f64().is_some_and(|c| (c - z).abs() < 1e-9);
+    let tops = faces.iter().filter(|f| up(f) && at(f)).map(|f| f["area"].as_f64().unwrap()).collect();
+    let axes =
+        faces.iter().filter(|f| f["surface_type"] == "cylinder").map(|f| [0, 1, 2].map(|i| f["cylinder"]["origin"][i].as_f64().unwrap())).collect();
+    (tops, axes)
+}
+
+/// The run-over section at r 2 by a 1 mm wall, and the strip it grows the top face by.
+fn run_over_2() -> (f64, f64) {
+    (carried_on_section(2.0, 1.0), 2.0 - 3.0_f64.sqrt())
+}
+
+/// The block's top lowered 1 over its whole length between y = 8 and y = 32 (a slot): the floor
+/// edges at its walls rounded 2 in one fillet, as each is alone: each carries its wall on, adds
+/// the section along its 60 mm, grows its top face by the strip, and has its axis 2 from the
+/// wall and 2 over the floor. With a convex upright corner of the block in the fillet as well,
+/// that corner loses (4 - pi) r^2 / 4 along its 6 mm, as alone. #24737 rolled both rounds onto
+/// the walls' top edges whenever the fillet held two edges.
+#[test]
+fn rounds_past_low_walls_in_one_fillet_carry_each_wall_on() {
+    let (section, strip) = run_over_2();
+    let slot = ([0.0, 8.0, 5.0], [60.0, 24.0, 1.0]);
+    let mut s = cut_block(&[slot]);
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", concave_round(json!([[30, 8, 5], [30, 32, 5]]), 2.0));
+    let added = volume(&mut s) - before;
+    assert!((added - 120.0 * section).abs() < 1e-6, "{added}");
+    assert!((added - 92.5956).abs() < 1e-4, "{added}");
+    let (tops, axes) = tops_and_axes(&mut s, 6.0);
+    assert_eq!(tops.len(), 2, "{tops:?}");
+    assert!(tops.iter().all(|a| (a - (480.0 + 60.0 * strip)).abs() < 1e-6), "{tops:?}");
+    for y in [10.0, 30.0] {
+        assert!(axes.iter().any(|o| (o[1] - y).abs() < 1e-6 && (o[2] - 7.0).abs() < 1e-6), "{y}: {axes:?}");
+    }
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()));
+
+    let mut m = cut_block(&[slot]);
+    let before = volume(&mut m);
+    run(&mut m, "solid.fillet", concave_round(json!([[30, 8, 5], [0, 0, 3]]), 2.0));
+    let added = volume(&mut m) - before;
+    assert!((added - (60.0 * section - 6.0 * (4.0 - PI))).abs() < 1e-6, "{added}");
+    assert!((added - 41.1474).abs() < 1e-4, "{added}");
+}
+
+/// The wall ends at another 1 mm wall in a concave corner: at one end (the top lowered from
+/// x = 0 to 50, a notch) or at both (from x = 10 to 50, a pocket). The round carries its wall on
+/// as where the wall ends open, and ends flat on the side walls: they gain no face, and the
+/// round takes the place of the wall it covers, so the body keeps its face count. It adds the
+/// section along its length, grows the top face by the strip along it, and has its axis 2 from
+/// the wall and 2 over the floor. #24737 rolled it onto the wall's top edge; without that SMLib
+/// refuses it there, as 0.54.0 did, and the wall carried on alone gives the round nothing to end
+/// on above the side walls.
+#[test]
+fn a_round_past_a_low_wall_ending_at_a_low_wall_ends_flat_on_it() {
+    let (section, strip) = run_over_2();
+    for (x0, length, top, want) in [(0.0, 50.0, 1200.0, 38.5815), (10.0, 40.0, 1440.0, 30.8652)] {
+        let mut s = cut_block(&[([x0, 8.0, 5.0], [length, 24.0, 1.0])]);
+        let before = volume(&mut s);
+        let faces = s.model.state().body("Body1").unwrap().body.face_count();
+        run(&mut s, "solid.fillet", concave_round(json!([[30, 8, 5]]), 2.0));
+        let added = volume(&mut s) - before;
+        assert!((added - length * section).abs() < 1e-6, "{length}: {added}");
+        assert!((added - want).abs() < 1e-4, "{length}: {added}");
+        let (tops, axes) = tops_and_axes(&mut s, 6.0);
+        assert_eq!(tops.len(), 1, "{length}: {tops:?}");
+        assert!((tops[0] - (top + length * strip)).abs() < 1e-6, "{length}: {tops:?}");
+        assert!(axes.iter().any(|o| (o[1] - 10.0).abs() < 1e-6 && (o[2] - 7.0).abs() < 1e-6), "{length}: {axes:?}");
+        assert_eq!(s.model.state().body("Body1").unwrap().body.face_count(), faces, "{length}");
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{length}");
+    }
+}
+
+/// `fillet-pocket-two-0.55.0.sc`, saved by a 0.55.0 build with #24737: the pocket of
+/// [`a_round_past_a_low_wall_ending_at_a_low_wall_ends_flat_on_it`], both its long floor edges
+/// rounded 2 in one fillet with the default fit, which that build rolled onto the walls' top
+/// edges (40.2945 mm3 on the part's 13,440). It opens with both rounds carried on, the form the
+/// default documents: 2 x 40 x 0.7716303 = 61.7304 mm3.
+#[test]
+fn a_pocket_round_saved_rolled_onto_its_walls_opens_with_them_carried_on() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-pocket-two-0.55.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|res| res.error.is_none()), "{:?}", s.model.results);
+    let (section, strip) = run_over_2();
+    let added = volume(&mut s) - 13440.0;
+    assert!((added - 80.0 * section).abs() < 1e-6, "{added}");
+    assert!((added - 61.7304).abs() < 1e-4, "{added}");
+    let (tops, _) = tops_and_axes(&mut s, 6.0);
+    assert!(tops.len() == 1 && (tops[0] - (1440.0 + 80.0 * strip)).abs() < 1e-6, "{tops:?}");
 }
 
 /// A wall as high as the radius, or higher, is rounded tangent to both faces, which adds
-/// (1 - pi/4) r^2 per mm.
+/// (1 - pi/4) r^2 per mm; so is it with keep_edge.
 #[test]
 fn a_wall_as_high_as_the_radius_gets_the_round_tangent_to_both_faces() {
-    let mut s = rib_on_plate(1.0);
-    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.0));
     let want = 840.0 + 40.0 * (1.0 - PI / 4.0);
-    assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
+    for round in [concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.0), keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), 1.0)] {
+        let mut s = rib_on_plate(1.0);
+        run(&mut s, "solid.fillet", round);
+        assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
+    }
 }
 
-/// A design saved with `fit: keep_edge` by an earlier release reads as the default exact fit,
-/// builds the same volume as a fillet saved without `fit`, and saves back without `fit`.
+/// `fit: keep_edge` is saved by name and reloaded, undone and redone; without `fit` the fillet
+/// saves none.
 #[test]
-fn a_saved_fit_keep_edge_reads_as_exact_builds_the_same_and_saves_without_fit() {
-    let mut plain = rib_on_plate(1.0);
-    let before = volume(&mut plain);
-    let out = run(&mut plain, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
+fn keep_edge_is_saved_reloaded_undone_and_redone() {
+    let mut s = rib_on_plate(1.0);
+    let before = volume(&mut s);
+    let out = run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), 1.25));
     let id = out["feature"].as_u64().unwrap();
-    let after = volume(&mut plain);
-    assert!(after > before + 12.0);
-    assert!(saved_fillet(&plain).get("fit").is_none());
-    assert!(run(&mut plain, "timeline.inspect", json!({"feature": id}))["error"].is_null());
+    let after = volume(&mut s);
+    assert!((after - (840.0 + 20.0 * keep_edge_section(1.25, 1.0))).abs() < 1e-6, "{after}");
+    assert_eq!(saved_fillet(&s)["fit"], "keep_edge");
+    assert!(run(&mut s, "timeline.inspect", json!({"feature": id}))["error"].is_null());
 
-    // The same design as the earlier release saved it: the fillet with `fit: keep_edge`.
-    let mut saved: serde_json::Value = serde_json::from_str(&plain.doc.to_json()).unwrap();
-    let last = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
-    let fillet = if last.get("type").is_some() { last } else { last.get_mut("kind").unwrap() };
-    assert_eq!(fillet["type"], "fillet");
-    fillet.as_object_mut().unwrap().insert("fit".into(), json!("keep_edge"));
-    let doc = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
-    let mut old = Session::new(doc);
-    assert!((volume(&mut old) - after).abs() < 1e-9);
-    assert!(old.model.results.iter().all(|r| r.error.is_none()));
-    assert!(saved_fillet(&old).get("fit").is_none(), "{}", saved_fillet(&old));
-
-    let bytes = crate::io::write_design_container(&old.doc).unwrap();
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
     let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
     assert!((volume(&mut reopened) - after).abs() < 1e-9);
-    run(&mut plain, "edit.undo", json!({}));
-    assert!((volume(&mut plain) - before).abs() < 1e-9);
-    run(&mut plain, "edit.redo", json!({}));
-    assert!((volume(&mut plain) - after).abs() < 1e-9);
-    // A script's `fit: keep_edge` is accepted as a synonym of the default fit, and not saved.
-    let mut script = rib_on_plate(1.0);
-    run(&mut script, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25, "fit": "keep_edge", "tangent_chain": false}));
-    assert!((volume(&mut script) - after).abs() < 1e-9);
-    assert!(saved_fillet(&script).get("fit").is_none());
+    assert_eq!(saved_fillet(&reopened)["fit"], "keep_edge");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "edit.redo", json!({}));
+    assert!((volume(&mut s) - after).abs() < 1e-9);
+    let mut plain = rib_on_plate(1.0);
+    run(&mut plain, "solid.fillet", concave_round(json!([[1, 0, 0]]), 1.25));
+    assert!(saved_fillet(&plain).get("fit").is_none());
 }
 
 /// The last feature as saved: the fillet's own object.
@@ -361,7 +528,7 @@ fn saved_fillet(s: &Session) -> serde_json::Value {
 /// round meets the top edge, so the section is the same circle's. The rib's top bulges 0.2 over
 /// the chord of 2.
 #[test]
-fn edge_contact_round_under_a_curved_top_face() {
+fn keep_edge_round_under_a_curved_top_face() {
     let (h, sag, r) = (1.0_f64, 0.2_f64, 1.25_f64);
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -381,19 +548,14 @@ fn edge_contact_round_under_a_curved_top_face() {
     let rib = (2.0 * h + segment) * 20.0;
     let joined = volume(&mut s);
     assert!((joined - (800.0 + rib)).abs() < 1e-6, "{joined} vs {}", 800.0 + rib);
-    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), r));
-    let want = joined + 40.0 * edge_contact_section(r, h);
+    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), r));
+    let want = joined + 40.0 * keep_edge_section(r, h);
     assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
-/// a ring (radius 13 to 14, 2 thick) with a tab 1 high over 0.8 rad across it, radial side
-/// walls, its ends on the ring's own cylinders. The round on one wall is cut by those cylinders:
-/// at a distance x from the wall's plane, which passes through the ring's axis, the ring is
-/// sqrt(14^2 - x^2) - sqrt(13^2 - x^2) long, so the round adds the integral over its section
-/// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length.
-#[test]
-fn edge_contact_round_between_curved_ends() {
-    let (r, h) = (1.02_f64, 1.0_f64);
+/// A ring (radius 13 to 14, 2 thick) with a tab `h` high over 0.8 rad across it, radial side
+/// walls, its ends on the ring's own cylinders; the pick on the foot of one side wall.
+fn ring_tab(h: f64) -> (Session, [f64; 3]) {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 14}));
@@ -408,14 +570,18 @@ fn edge_contact_round_between_curved_ends() {
     run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [13.0 * c4, -13.0 * s4], "end": [13.0 * c4, 13.0 * s4]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": h, "operation": "join"}));
-    let joined = volume(&mut s);
-    let at = [13.5 * c4, 13.5 * s4, 0.0];
-    run(&mut s, "solid.fillet", concave_round(json!([at]), r));
-    // sum over the round's section of the ring's length at each distance from the wall
+    (s, [13.5 * c4, 13.5 * s4, 0.0])
+}
+
+/// What [`ring_tab`]'s round with keep_edge adds: it is cut by the ring's cylinders. At a distance
+/// x from the wall's plane, which passes through the ring's axis, the ring is
+/// sqrt(14^2 - x^2) - sqrt(13^2 - x^2) long, so the round adds the integral over its section
+/// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length.
+fn ring_tab_keep_edge_added(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
     let prim = |rho: f64, x: f64| 0.5 * (x * (rho * rho - x * x).sqrt() + rho * rho * (x / rho).asin());
     let n = 20000;
-    let added: f64 = (0..n)
+    (0..n)
         .map(|i| {
             let z = h * (i as f64 + 0.5) / n as f64;
             let w = c - (r * r - (r - z) * (r - z)).sqrt();
@@ -423,11 +589,40 @@ fn edge_contact_round_between_curved_ends() {
         })
         .sum::<f64>()
         * h
-        / n as f64;
+        / n as f64
+}
+
+#[test]
+fn keep_edge_round_between_curved_ends() {
+    let (r, h) = (1.02_f64, 1.0_f64);
+    let (mut s, at) = ring_tab(h);
+    let joined = volume(&mut s);
+    run(&mut s, "solid.fillet", keep_edge(json!([at]), r));
+    let added = ring_tab_keep_edge_added(r, h);
     let got = volume(&mut s) - joined;
     assert!((got - added).abs() < 1e-5, "{got} vs {added}");
     let state = s.model.state();
     assert!(state.body("Main").unwrap().body.validity().is_empty());
+}
+
+/// [`ring_tab`]'s round with the default fit: the tab's wall ends on the ring's cylinders, so it
+/// cannot be carried on, and SMLib builds the round only rolled onto the wall's top edge. That
+/// round stands, as keep_edge builds it, and the warning names its edge and keep_edge. 0.54.0
+/// refused it; #24737 built it with no warning.
+#[test]
+fn a_round_past_a_low_wall_that_cannot_be_carried_on_ends_on_its_top_edge_with_a_warning() {
+    let (r, h) = (1.02_f64, 1.0_f64);
+    let (mut s, at) = ring_tab(h);
+    let joined = volume(&mut s);
+    run(&mut s, "solid.fillet", concave_round(json!([at]), r));
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("the round of the edge at (12.434323, 5.257148, 0)"), "{warning}");
+    assert!(warning.contains("rolls onto the sharp edge of the face beside it"), "{warning}");
+    assert!(warning.contains("as fit: keep_edge builds it"), "{warning}");
+    let got = volume(&mut s) - joined;
+    let added = ring_tab_keep_edge_added(r, h);
+    assert!((got - added).abs() < 1e-5, "{got} vs {added}");
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
 }
 
 /// the round is cut by an opening in the floor, as the ordinary round is, not added over
@@ -440,7 +635,7 @@ fn cut_through(s: &mut Session, sketch: impl FnOnce(&mut Session)) {
 }
 
 /// Area of the round's section over x in [x0, x1] from the wall (the wall at x = 0, c as in
-/// `edge_contact_section`): the section's height at distance x is the circle's z(x) = r - sqrt(r^2 -
+/// `keep_edge_section`): the section's height at distance x is the circle's z(x) = r - sqrt(r^2 -
 /// (c - x)^2) for x < c.
 fn section_between(r: f64, h: f64, x0: f64, x1: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
@@ -456,7 +651,7 @@ fn section_between(r: f64, h: f64, x0: f64, x1: f64) -> f64 {
 }
 
 #[test]
-fn edge_contact_round_is_cut_by_a_hole_in_the_floor() {
+fn keep_edge_round_is_cut_by_a_hole_in_the_floor() {
     for r in [1.25, 3.0] {
         let h = 1.0;
         // A through hole of radius 0.8 centred 1 mm from the wall (x = 1) at y = 8: the round's
@@ -466,7 +661,7 @@ fn edge_contact_round_is_cut_by_a_hole_in_the_floor() {
             run(s, "sketch.circle.center", json!({"center": [2.0, 8.0], "radius": 0.8}));
         });
         let before = volume(&mut s);
-        run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
+        run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
         let added = volume(&mut s) - before;
         // Integrate over y the section area for x in the hole's span at y removed.
         let n = 4000;
@@ -476,14 +671,14 @@ fn edge_contact_round_is_cut_by_a_hole_in_the_floor() {
             let half = (0.64_f64 - (y - 8.0) * (y - 8.0)).max(0.0).sqrt();
             lost += section_between(r, h, 2.0 - half - 1.0, 2.0 + half - 1.0).max(0.0) * 1.6 / n as f64;
         }
-        let want = 20.0 * edge_contact_section(r, h) - lost;
+        let want = 20.0 * keep_edge_section(r, h) - lost;
         assert!((added - want).abs() < 2e-3, "R {r}: {added} vs {want}");
-        assert!(added < 20.0 * edge_contact_section(r, h) - 1e-3, "R {r}: the hole is bridged");
+        assert!(added < 20.0 * keep_edge_section(r, h) - 1e-3, "R {r}: the hole is bridged");
     }
 }
 
 #[test]
-fn edge_contact_round_is_cut_by_a_slot_and_a_partial_hole() {
+fn keep_edge_round_is_cut_by_a_slot_and_a_partial_hole() {
     let (r, h) = (1.25_f64, 1.0_f64);
     let c = (r * r - (r - h) * (r - h)).sqrt();
     // A slot across the whole round's reach, 2 long in y at x from 1.2 to 3: the round's section
@@ -493,8 +688,8 @@ fn edge_contact_round_is_cut_by_a_slot_and_a_partial_hole() {
         run(s, "sketch.rectangle.two_point", json!({"p0": [1.2, 5.0], "p1": [3.0, 7.0]}));
     });
     let before = volume(&mut s);
-    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
-    let want = 20.0 * edge_contact_section(r, h) - 2.0 * section_between(r, h, 0.2, c);
+    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
+    let want = 20.0 * keep_edge_section(r, h) - 2.0 * section_between(r, h, 0.2, c);
     assert!((volume(&mut s) - before - want).abs() < 2e-3, "{} vs {want}", volume(&mut s) - before);
     // A slot from x = 1.5 (0.5 from the wall) takes the section beyond 0.5 over its 2 mm.
     let mut s = rib_on_plate(h);
@@ -502,8 +697,8 @@ fn edge_contact_round_is_cut_by_a_slot_and_a_partial_hole() {
         run(s, "sketch.rectangle.two_point", json!({"p0": [1.5, -3.0], "p1": [4.0, -1.0]}));
     });
     let before = volume(&mut s);
-    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
-    let want = 20.0 * edge_contact_section(r, h) - 2.0 * section_between(r, h, 0.5, c);
+    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
+    let want = 20.0 * keep_edge_section(r, h) - 2.0 * section_between(r, h, 0.5, c);
     assert!((volume(&mut s) - before - want).abs() < 2e-3, "{} vs {want}", volume(&mut s) - before);
 }
 
@@ -529,8 +724,8 @@ fn ordinary_section(r: f64, alpha: f64) -> f64 {
     r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0)
 }
 
-/// Where the ordinary round's contact line is on the wall, the round is the ordinary round: the
-/// closed form. The wall's height `h` is under R but at least R (1 + cos alpha) (the height of
+/// Where the ordinary round's contact line is on the wall, the round is the ordinary round with
+/// the default fit and with keep_edge: the closed form. The wall's height `h` is under R but at least R (1 + cos alpha) (the height of
 /// the ordinary round's contact line on the wall, R / tan(alpha/2) along it), so the ordinary round
 /// fits. The last case is the contact line at the top edge itself.
 #[test]
@@ -546,15 +741,19 @@ fn the_round_is_the_ordinary_round_where_that_fits() {
         let ordinary = volume(&mut base);
         let want = before + 20.0 * ordinary_section(r, alpha);
         assert!((ordinary - want).abs() < 1e-6 * want, "{theta} deg: default {ordinary} vs {want}");
+        let mut s = leaning_rib(theta, h);
+        run(&mut s, "solid.fillet", keep_edge(json!([[1.5, 0, 0]]), r));
+        let kept = volume(&mut s);
+        assert!((kept - ordinary).abs() < 1e-9, "{theta} deg h {h}: keep_edge {kept} vs default {ordinary}");
     }
 }
 
-/// What the edge-contact round adds per mm on a wall leaning back (the faces meet at `alpha` radians
+/// What the keep-edge round adds per mm on a wall leaning back (the faces meet at `alpha` radians
 /// in the air, a wall `h` high, its top edge at x = tx = -h / tan(theta) from the foot): the
 /// circle of radius r tangent to the floor through (tx, h), centre (tx + c, r),
 /// c = sqrt(r^2 - (r - h)^2), and the area between the wall, the floor and the arc: the integral
 /// over z from 0 to h of (arc x at z) minus (wall x at z).
-fn leaning_edge_contact_section(r: f64, h: f64, theta: f64) -> f64 {
+fn leaning_keep_edge_section(r: f64, h: f64, theta: f64) -> f64 {
     let tx = -h / theta.to_radians().tan();
     let c = (r * r - (r - h) * (r - h)).sqrt();
     let n = 400_000;
@@ -569,16 +768,16 @@ fn leaning_edge_contact_section(r: f64, h: f64, theta: f64) -> f64 {
         / n as f64
 }
 
-/// just below the threshold on a wall leaning back, part of the edge-contact round stands over
+/// just below the threshold on a wall leaning back, part of the keep-edge round stands over
 /// the wall's foot, beyond the floor's outline; the wall bounds it, not the floor.
 #[test]
-fn edge_contact_round_on_a_wall_leaning_back_is_whole() {
+fn keep_edge_round_on_a_wall_leaning_back_is_whole() {
     let r = 2.0_f64;
     for (theta, h) in [(80.0_f64, 0.4121759_f64), (60.0, 0.249)] {
         let mut s = leaning_rib(theta, h);
         let before = volume(&mut s);
-        run(&mut s, "solid.fillet", concave_round(json!([[1.5, 0, 0]]), r));
-        let want = 20.0 * leaning_edge_contact_section(r, h, theta);
+        run(&mut s, "solid.fillet", keep_edge(json!([[1.5, 0, 0]]), r));
+        let want = 20.0 * leaning_keep_edge_section(r, h, theta);
         let got = volume(&mut s) - before;
         assert!((got - want).abs() < 2e-3, "{theta} deg: {got} vs {want}");
     }
@@ -607,8 +806,8 @@ fn flatted_shaft(d: Option<f64>) -> Session {
     s
 }
 
-/// the default round matches the issue's closed-form table on all of the circle's edges, in every
-/// row (to 1e-7).
+/// the default round, and keep_edge, match the issue's closed-form table on all of the circle's
+/// edges, in every row (to 1e-7).
 #[test]
 fn the_default_round_on_a_circle_split_by_a_flat_matches_the_closed_form_table() {
     let rows = [
@@ -624,8 +823,11 @@ fn the_default_round_on_a_circle_split_by_a_flat_matches_the_closed_form_table()
         for pick in [[0.0, 2.0, 0.0], [0.0, 0.0, 2.0]] {
             let mut plain = flatted_shaft(d);
             run(&mut plain, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": true}));
-            let p = volume(&mut plain);
+            let mut kept = flatted_shaft(d);
+            run(&mut kept, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": true, "fit": "keep_edge"}));
+            let (p, k) = (volume(&mut plain), volume(&mut kept));
             assert!((p - want).abs() < 1e-6, "d {d:?} pick {pick:?}: default {p} vs {want}");
+            assert!((k - want).abs() < 1e-6, "d {d:?} pick {pick:?}: keep_edge {k} vs {want}");
         }
     }
 }

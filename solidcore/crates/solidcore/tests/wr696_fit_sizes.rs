@@ -155,6 +155,32 @@ fn a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces()
     );
 }
 
+/// The same round without [`Kernel::lone_edge_contact`]: its rail on the wall at z = 2 + r
+/// leaves the wall's top past r = 8 (open) and the round is refused as before #24374: fit 8 less
+/// a thousand edge tolerances of 1e-5. The fork's build: 7.9900000000000002.
+#[test]
+fn without_lone_edge_contact_a_concave_round_past_a_wall_fits_where_its_rail_reaches_the_top() {
+    let mut k = kernel();
+    k.lone_edge_contact = false;
+    let mut b = l_wall(&mut k);
+    let refusal = blend(
+        &mut k,
+        &mut b,
+        &[Point3::new(2.0, 10.0, 2.0)],
+        9.0,
+        1,
+        false,
+    )
+    .expect_err("refused");
+    check(
+        &refusal,
+        NoRoomReason::ConcaveOverflow,
+        FitKind::Radius,
+        8.0 - 0.01,
+        7.9900000000000002,
+    );
+}
+
 /// The L's inner edge blended at a chord width 13: the chord of a ball of radius r in the
 /// square corner is r sqrt 2, its rail reaches the wall's top at r = 8: a width of 8 sqrt 2
 /// (open). The fork's build: 11.303708498984761, kind `SM_FIT_CHORD`.

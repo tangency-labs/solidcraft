@@ -205,6 +205,26 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
+/// Runs `f` with this thread's calls' `Kernel::lone_edge_contact` `on`, restoring the thread's
+/// own setting afterwards, also when `f` panics. A thread outside it has it on.
+pub fn with_lone_edge_contact<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LONE_EDGE_CONTACT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(LONE_EDGE_CONTACT.with(|c| c.replace(on)));
+    f()
+}
+
+/// Whether this thread's calls have `Kernel::lone_edge_contact` ([`with_lone_edge_contact`];
+/// `true` outside it).
+#[must_use]
+pub fn lone_edge_contact() -> bool {
+    LONE_EDGE_CONTACT.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -358,6 +378,7 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let lone_edge_contact = k.lone_edge_contact;
         let call = CURRENT.with(Cell::get);
         #[cfg(test)]
         let counter_fn = COUNTED.with(Cell::get).map(|(counter, _)| counter);
@@ -400,6 +421,7 @@ where
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.lone_edge_contact = lone_edge_contact;
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -481,6 +503,8 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// This thread's `Kernel::lone_edge_contact` ([`with_lone_edge_contact`]).
+    static LONE_EDGE_CONTACT: Cell<bool> = const { Cell::new(true) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -789,6 +813,7 @@ fn run_with<T: Answer>(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.lone_edge_contact = lone_edge_contact();
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);

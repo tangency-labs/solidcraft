@@ -2778,12 +2778,13 @@ impl FilletSolver {
         // any face's UV), so a UV match can sit arbitrarily far from `side_eu` in 3D; reject
         // any solution where the 3D points on the side edge and rail surface do not meet within
         // `tol` so the end corner handles the vertex `NoIntRailEu`.
-        if ops
-            .solver()
-            .rolled_edges
-            .get(rail_index)
-            .and_then(Option::as_ref)
-            .is_some()
+        if k.lone_edge_contact
+            && ops
+                .solver()
+                .rolled_edges
+                .get(rail_index)
+                .and_then(Option::as_ref)
+                .is_some()
         {
             let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
             let side_pt = edge::curve(b, side_id)?

@@ -943,8 +943,8 @@ keyword_param!(
     FilletFitParam,
     "fit",
     &["exact", "reduce", "taper", "keep_edge"],
-    "exact, reduce or taper",
-    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces; keep_edge is kept for older scripts and is the same as exact. reduce and taper take type: constant. Matching ignores case."
+    "exact, reduce, taper or keep_edge",
+    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces, keep_edge is exact but for a concave edge beside a flat wall lower than the radius. Such a straight edge, ending on flat faces and sharing no vertex with another picked edge, alone in the fillet or one of several: exact and reduce round it tangent to the floor and to the wall's plane carried on past its top, the top face grows to meet the round, and the round ends flat on the faces the edge ends on, a low wall too; such an edge ending on a curved face or sharing a vertex with another picked edge: exact rounds it as keep_edge does, noted in the feature's warning, and reduce reduces it to the largest that fits without rolling onto the wall's top edge; taper tapers it to the room beside the wall; keep_edge rounds it tangent to the floor only, ending on the wall's top edge, so the top face and its edge stay as they are. reduce, taper and keep_edge take type: constant. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `corner`.
