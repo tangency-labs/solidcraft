@@ -184,3 +184,40 @@ fn a_failed_worker_start_leaves_jobs_for_an_active_worker() {
         assert!(state.by_mesh[&key].1.as_ref().unwrap().is_empty(), "without a worker the mesh draws in full");
     }
 }
+
+/// A copy of a curved part (a pattern's, a placed component's) is drawn from a level when it is
+/// small on screen. A level of a smooth mesh is lit smoothly too, not facet by facet: a cylinder
+/// copy was drawn banded beside its smooth original (#27344). A mesh of flat facets stays flat.
+#[test]
+fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
+    let smooth = {
+        let flat = sphere(40);
+        let mut m = Mesh::default();
+        for t in &flat.triangles {
+            let k = m.positions.len() as u32;
+            for i in t {
+                let p = flat.positions[*i as usize];
+                m.positions.push(p);
+                m.normals.push(p.normalized().unwrap_or(p));
+            }
+            m.triangles.push([k, k + 1, k + 2]);
+        }
+        m
+    };
+    let levels = make(&smooth, None);
+    assert!(!levels.is_empty());
+    for (tris, error) in &levels {
+        assert!(!tris.flat, "error {error}");
+        for tri in tris.corners() {
+            for (p, n) in tri {
+                // The sphere is centred on the origin: its outward normal is the point's direction.
+                let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                let along = (n[0] * p[0] + n[1] * p[1] + n[2] * p[2]) / length;
+                assert!(along > 0.9, "a corner at {p:?} is lit by {n:?}, error {error}");
+            }
+        }
+    }
+    for (tris, _) in make(&sphere(40), None) {
+        assert!(tris.flat, "a mesh of flat facets keeps its levels flat");
+    }
+}

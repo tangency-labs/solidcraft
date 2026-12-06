@@ -1,5 +1,8 @@
 //! #2421: shelling a circular-meridian barrel must retain its curved wall through the rim.
 
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 

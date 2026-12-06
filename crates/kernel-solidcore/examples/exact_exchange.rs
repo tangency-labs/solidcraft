@@ -3,8 +3,11 @@
 //! an exact body (`solidcraft_kernel::exact`). Each case is a threaded shaft as the thread
 //! feature makes one, or a plain body; each crossing runs `RUNS` times and the best is printed.
 //!
-//! `cargo run --release -p solidcraft-kernel --example exact_exchange [major pitch turns]...`
+//! `cargo run --release -p solidcraft-kernel-solidcore --example exact_exchange [major pitch turns]...`
 //! (default: M20 x 2.5 over 40 mm, M30 x 1.5 over 100 mm).
+
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use std::time::Instant;
 
