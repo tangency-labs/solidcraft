@@ -2757,6 +2757,22 @@ fn by_nesting(
         .map(|(k, m)| (*k, m.iter().filter_map(|i| tris.get(*i).copied()).collect()))
         .collect();
     let mut work = 0u64;
+    // Each shell's facets in the order its probes take them (#26939): by their corners' places,
+    // each facet's corners sorted, so neither the order the facets come in nor where each
+    // facet starts changes which probe decides. For shells that do not cross, any probe that
+    // decides gives the same answer, so this changes no result; for crossing shells (a
+    // self-intersecting mesh) it makes the answer the same whatever the facet order.
+    let probe_tris: Vec<Vec<Tri>> = shell_tris
+        .iter()
+        .map(|(_, mine)| {
+            let mut keyed: Vec<([V3; 3], Tri)> = mine
+                .iter()
+                .map(|t| (corners_in_order(points, *t), *t))
+                .collect();
+            keyed.sort_by(|(a, _), (b, _)| cmp_corners(a, b));
+            keyed.into_iter().map(|(_, t)| t).collect()
+        })
+        .collect();
     // Each shell's bounds; every facet read is charged to the work, and so polled.
     let mut bounds: Vec<(V3, V3)> = Vec::new();
     for (_, mine) in &shell_tris {
@@ -2890,9 +2906,14 @@ fn by_nesting(
                        grids: &mut Views,
                        work: &mut u64|
      -> Result<Option<bool>, RepairError> {
-        let (Some((_, mine)), Some(my_bounds), Some((_, theirs))) =
-            (shell_tris.get(me), bounds.get(me), shell_tris.get(other))
-        else {
+        // `mine` in the probes' order picks the probes; every reading of a shell takes its
+        // facets as `shell_tris` holds them, since the grids kept for it index those
+        let (Some(mine), Some((_, my_own)), Some(my_bounds), Some((_, theirs))) = (
+            probe_tris.get(me),
+            shell_tris.get(me),
+            bounds.get(me),
+            shell_tris.get(other),
+        ) else {
             return Ok(None);
         };
         // A facet centre of this shell, weighed where it is: a point of a shell that lies
@@ -2922,12 +2943,23 @@ fn by_nesting(
         'probe: for stage in 0..3u8 {
             if stage == 1 {
                 let mut seen: BTreeSet<u32> = BTreeSet::new();
-                for corner in mine.iter().flatten() {
+                // each facet's corners in their sorted order, as the facets are (above)
+                let in_order = mine.iter().flat_map(|t| {
+                    let mut c = *t;
+                    c.sort_by(|i, j| {
+                        cmp_point(
+                            &points.get(*i as usize).copied().unwrap_or_default(),
+                            &points.get(*j as usize).copied().unwrap_or_default(),
+                        )
+                    });
+                    c
+                });
+                for corner in in_order {
                     charge(work, 1, cancelled)?;
-                    if !seen.insert(*corner) {
+                    if !seen.insert(corner) {
                         continue;
                     }
-                    let Some(at) = points.get(*corner as usize).copied() else {
+                    let Some(at) = points.get(corner as usize).copied() else {
                         continue;
                     };
                     let reading = read_at(other, theirs, at, grids, work)?;
@@ -2961,10 +2993,13 @@ fn by_nesting(
                     })
                     .fold(f64::INFINITY, f64::min);
                 let step = (nudge * area2.sqrt()).min(1e-3 * thinnest);
+                // the centre summed over the corners in their sorted order, so it is the same
+                // point wherever the facet starts
+                let [p, q, r] = corners_in_order(points, *t);
                 let at = [
-                    (a[0] + b[0] + c[0]) / 3.0 - step * n[0],
-                    (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
-                    (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
+                    (p[0] + q[0] + r[0]) / 3.0 - step * n[0],
+                    (p[1] + q[1] + r[1]) / 3.0 - step * n[1],
+                    (p[2] + q[2] + r[2]) / 3.0 - step * n[2],
                 ];
                 if nudge == 0.0 {
                     charge(work, 1, cancelled)?;
@@ -2978,7 +3013,7 @@ fn by_nesting(
                     }
                 }
                 if nudge > 0.0 {
-                    match read_at(me, mine, at, grids, work)? {
+                    match read_at(me, my_own, at, grids, work)? {
                         Reading::Number(own) if own > 0.75 => {}
                         _ => continue,
                     }
@@ -3465,6 +3500,32 @@ impl ShellTree {
         }
         Ok(found)
     }
+}
+
+/// Two points in a fixed total order: by x, then y, then z ([`f64::total_cmp`]).
+fn cmp_point(a: &V3, b: &V3) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.total_cmp(y))
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// A facet's corners, sorted by [`cmp_point`]: the same whichever corner the facet starts at.
+/// A corner missing from `points` reads as the origin.
+fn corners_in_order(points: &[V3], t: Tri) -> [V3; 3] {
+    let mut c = t.map(|i| points.get(i as usize).copied().unwrap_or_default());
+    c.sort_by(cmp_point);
+    c
+}
+
+/// Two facets' sorted corners ([`corners_in_order`]) in a fixed total order.
+fn cmp_corners(a: &[V3; 3], b: &[V3; 3]) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| cmp_point(p, q))
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
 }
 
 /// A search of a [`ShellTree`] for the shells whose bounds hold `inner`, under way, smallest
