@@ -1072,6 +1072,44 @@ fn a_part_read_finer_than_its_file_states_keeps_its_vertices_within_their_tolera
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
 }
 
+/// Two cylinders of radius 17.65 and height 10, one on the other, whose axes are 1 um apart, in a
+/// file stating 0.01 mm (#25974). At the step their circles cross and leave two strips, each
+/// between two arcs of one circle and two of the other, at most 1 um wide, like the plane strip in
+/// the reported part. Read at the stated tolerance, each strip's sides lay within it of each other,
+/// and SMLib's check failed the part and every cut through the step (SmFace test 34, partially
+/// coincident edges), so the part needed Repair Part first. A strip is a feature as narrow as its
+/// circles are apart, so the part is read at a quarter of that and passes the full check, with the
+/// two cylinders' volume (the strips have none). A hole of radius 1.5 cut through the step passes
+/// it too.
+#[test]
+fn a_strip_between_two_circles_a_micrometre_apart_reads_finer_and_passes_the_check() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/cylinders_offset_by_a_strip.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed, "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 6);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), None, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+    let (r, h) = (17.65, 10.0);
+    assert!(rel(measure(&body.body).unwrap().volume, 2.0 * PI * r * r * h) < 1e-6);
+    // A hole of radius 1.5 about x = -r, from z = 5 to 15, through the wall of both cylinders and
+    // the strip between them.
+    let cut = cylinder(Vec3::new(-r, 0.0, 5.0), Vec3::Z, 1.5, 10.0).unwrap();
+    let holed = boolean(&body.body, &cut, BoolOp::Cut).unwrap().unwrap();
+    assert_eq!(crate::validation::failing_check(&holed).unwrap(), None);
+    // Each half takes the overlap of the hole's disc with its cylinder's disc (radius r, centres
+    // `d` apart: r below, r + 1e-3 above) over a height of 5.
+    let overlap = |d: f64| {
+        let (a, b) = (1.5_f64, r);
+        let s = ((-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b)).sqrt();
+        a * a * ((d * d + a * a - b * b) / (2.0 * d * a)).acos() + b * b * ((d * d + b * b - a * a) / (2.0 * d * b)).acos() - 0.5 * s
+    };
+    let volume = 2.0 * PI * r * r * h - 5.0 * (overlap(r) + overlap(r + 1e-3));
+    let got = measure(&holed).unwrap().volume;
+    assert!(rel(got, volume) < 1e-6, "{got} vs {volume}");
+}
+
 /// The midpoint rule over n even steps of [a, b].
 fn midpoint(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
     let h = (b - a) / n as f64;
