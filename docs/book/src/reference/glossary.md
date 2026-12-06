@@ -705,6 +705,19 @@ component.
 - **Elsewhere:** feature track.
 - **For translators:** not the Model workspace or its toolbar tab.
 
+### model note
+
+A short text pinned to a point of the model, drawn in the view as a callout that always faces
+the screen. It is for the people working on the design (a reminder, a review comment) and is saved
+with it; it is not printed on a drawing.
+
+- **In SolidCraft:** Inspect › Add Note, and Add Note Here in the view's right-click menu;
+  `note.add`, `note.update`, `note.delete` and `note.list`; a design's `notes`.
+- **Don't use:** annotation (the wider kind of thing that includes dimensions and symbols);
+  drawing note (see note).
+- **Elsewhere:** comment, markup, sticky note.
+- **For translators:** a remark to a colleague on the model, not text printed on a drawing.
+
 ### moment of inertia
 
 How a body's mass resists turning about an axis: the mass times the square of its distance from
@@ -1226,11 +1239,11 @@ edge as a torus, where the rolling ball can pass the edge and the rounds are one
 straight edge square to them.
 
 - **In SolidCraft:** the `turn` parameter of `solid.fillet` and its design-file key: `auto` (the
-  default for a new fillet, "Auto": swept where the swept turn is built, mitred
-  elsewhere), `mitre` (a fillet saved without the key, as older designs are) or `swept`; the
-  Fillet dialog's Turns row. A fillet at per-edge radii (`radii`) is the exception: it is
-  mitred when it names no turn, since a swept turn takes one radius, so a caller that wants
-  Auto there says `turn: auto`.
+  default for a new fillet, "Auto": mitred, swept only where the mitre is not built), `mitre` (a
+  fillet saved without the key, as older designs are) or `swept` ("Swept": swept where the
+  swept turn is built, mitred elsewhere; what `auto` was before, and what older designs' `auto`
+  fillets open as); the Fillet dialog's Turns row. A fillet at per-edge radii (`radii`) is
+  mitred when it names no turn or `auto`, since a swept turn takes one radius.
 - **Don't use:** corner (that is what fills a corner where three rounded edges meet, `corner`).
 - **Elsewhere:** mitred corner, swept corner, corner sweep.
 - **For translators:** "Mitre" and "Swept" name the two shapes, not a direction of travel;

@@ -3395,6 +3395,162 @@ fn a_long_note_wraps_inside_its_box() {
     assert!(note.text_rect.expand(0.5).contains_rect(drawn), "painted text {drawn:?} inside box {:?}", note.text_rect);
 }
 
+/// The notes on the design, as `note.list` reads them back: (id, anchor, text, hidden).
+fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
+    let list = h.app.session.execute("note.list", &json!({})).unwrap();
+    list["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| {
+            let a = |i: usize| n["anchor"][i].as_f64().unwrap_or(f64::NAN);
+            (n["id"].as_u64().unwrap_or(0), [a(0), a(1), a(2)], n["text"].as_str().unwrap_or("").to_string(), n["hidden"].as_bool().unwrap_or(false))
+        })
+        .collect()
+}
+
+/// A 40 x 30 x 10 block, its top face at z = 10, seen from the iso view at 1280 x 720.
+fn notes_block() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"})).unwrap();
+    h.run(&json!([{"call": "ui.resize", "params": {"width": 1280, "height": 720}}, {"call": "ui.view", "params": {"view": "iso"}}])).unwrap();
+    h.settle();
+    h
+}
+
+/// Add Note (#1631): a click on a face places the anchor at the point clicked, the text is typed
+/// in the box at the callout (Shift+Enter for a new line), and Enter adds the note with
+/// `note.add`, one undo step.
+#[test]
+fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
+    let mut h = notes_block();
+    let undo = h.app.session.undo.len();
+    h.run(&json!([
+        {"start": "note.add"},
+        {"expect": {"dialog": "Note("}},
+        {"click": {"world": [15, 10, 10]}},
+        {"text": "Check clearance"},
+        {"key": "Enter", "shift": true},
+        {"text": "with the lid"},
+        {"key": "Enter"},
+    ]))
+    .unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Enter adds the note and leaves the tool");
+    let notes = listed_notes(&mut h);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let (_, at, text, hidden) = &notes[0];
+    assert_eq!(text, "Check clearance\nwith the lid");
+    assert!(!hidden);
+    // On the top face, under the click: z is the face's, x and y the clicked point to within a pixel.
+    assert!((at[2] - 10.0).abs() < 1e-6, "{at:?}");
+    assert!((at[0] - 15.0).abs() < 0.5 && (at[1] - 10.0).abs() < 0.5, "{at:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(listed_notes(&mut h).is_empty());
+}
+
+/// Esc leaves Add Note and nothing behind, even with text typed.
+#[test]
+fn esc_cancels_add_note_and_leaves_nothing() {
+    let mut h = notes_block();
+    let undo = h.app.session.undo.len();
+    h.run(&json!([
+        {"start": "note.add"},
+        {"click": {"world": [15, 10, 10]}},
+        {"text": "Not this one"},
+        {"key": "Escape"},
+    ]))
+    .unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Esc leaves the tool");
+    assert!(listed_notes(&mut h).is_empty());
+    assert_eq!(h.app.session.undo.len(), undo, "no undo step");
+}
+
+/// Add Note from the command search or a key, without a pick, waits for one instead of failing,
+/// and a programmatic `note.add` still opens nothing.
+#[test]
+fn add_note_from_search_waits_for_a_point_and_scripts_open_nothing() {
+    let mut h = notes_block();
+    h.app.start("note.add");
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Note(_))), "the tool waits for its point");
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no error: {:?}", h.app.status);
+    crate::dialogs::cancel(&mut h.app);
+    let reply = h.call("engine.execute", json!({"command": "note.add", "params": {"anchor": [1, 2, 3], "text": "From a script"}}));
+    assert!(reply["result"]["note"].is_u64(), "{reply}");
+    h.settle();
+    assert!(h.app.dialog.is_none(), "a programmatic call opens no tool");
+}
+
+/// A note's callout: a double-click edits its text in place (`note.update`); selected, Delete
+/// removes it (`note.delete`); undo brings it back; its right-click menu offers Edit, Hide and
+/// Delete, and Hide keeps it saved but undrawn.
+#[test]
+fn a_note_callout_edits_deletes_and_hides_like_the_rest_of_the_model() {
+    let mut h = notes_block();
+    h.app.run("note.add", json!({"anchor": [20.0, 15.0, 10.0], "text": "Old text"})).unwrap();
+    h.settle();
+    let id = listed_notes(&mut h)[0].0;
+    let callout = json!({"handle": format!("note:{id}")});
+
+    // Double-click: the text is edited at the callout, Enter saves it, one undo step.
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"click": callout.clone()}, {"click": callout.clone(), "double": true}])).unwrap();
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, crate::dialogs::Kind::Note(k) if k.note == Some(id))),
+        "a double-click edits the note"
+    );
+    h.run(&json!([{"key": "A", "cmd": true}, {"text": "New text"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let notes = listed_notes(&mut h);
+    assert_eq!((notes.len(), notes[0].2.as_str(), notes[0].1), (1, "New text", [20.0, 15.0, 10.0]), "the text changes, the anchor stays");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+
+    // A click selects the note on its own; Delete removes it; undo brings it back.
+    h.run(&json!([{"click": callout.clone()}])).unwrap();
+    assert_eq!(h.app.viewport.notes.selected, Some(id));
+    assert!(h.app.session.selection.is_empty(), "the face under the callout is not picked");
+    h.run(&json!([{"key": "Delete"}])).unwrap();
+    h.settle();
+    assert!(listed_notes(&mut h).is_empty(), "Delete removes the selected note");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(listed_notes(&mut h).len(), 1, "undo restores it");
+
+    // The right-click menu: Edit Note, Hide and Delete.
+    let items: Vec<String> =
+        crate::context_menu::items(&h.app, &crate::context_menu::Target::Note { id }).into_iter().map(|i| i.id).filter(|i| i != "-").collect();
+    assert_eq!(items, ["ui.editNote", "ui.hideNote", "ui.deleteNote"]);
+    let hide = crate::context_menu::items(&h.app, &crate::context_menu::Target::Note { id }).remove(1);
+    crate::context_menu::run_item(&mut h.app, &hide, egui::Pos2::ZERO);
+    h.settle();
+    assert!(listed_notes(&mut h)[0].3, "Hide keeps the note, hidden");
+    assert!(h.at(&callout).is_err(), "a hidden note has no callout");
+}
+
+/// Add Note Here, in the view's right-click menu over the model, starts the tool with its point
+/// at the exact place right-clicked, so typing and Enter add the note there.
+#[test]
+fn add_note_here_anchors_at_the_right_clicked_point() {
+    let mut h = notes_block();
+    let [x, y] = h.at(&json!({"world": [10, 20, 10]})).unwrap();
+    h.run(&json!([{"move": [x, y]}, {"click": [x, y], "button": "right"}])).unwrap();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(items.iter().any(|i| i.id == "ui.addNoteHere"), "Add Note Here over the model");
+    let picked = h.call("ui.menuPick", json!({"item": "ui.addNoteHere"}));
+    assert!(picked["ok"].as_bool().unwrap_or(false), "{picked}");
+    h.run(&json!([{"text": "Here"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    let notes = listed_notes(&mut h);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let at = notes[0].1;
+    assert!((at[2] - 10.0).abs() < 1e-6 && (at[0] - 10.0).abs() < 0.5 && (at[1] - 20.0).abs() < 0.5, "{at:?}");
+    assert_eq!(notes[0].2, "Here");
+}
+
 /// #8120: while isolating, with no Isolate slot on the navigation bar, a status pill names the
 /// Isolation and how much it hid; its close exits the isolation, and Escape never does.
 #[test]

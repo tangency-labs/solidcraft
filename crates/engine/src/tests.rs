@@ -5083,6 +5083,41 @@ fn split_body_makes_each_piece_that_does_not_touch_a_body() {
     }
 }
 
+/// A variable round of a cone's top rim (r 3 to 0.5), 0.07 at the rim's start, 0.14 halfway
+/// round and 0.07 back at the start, builds at every height: the cone's three faces and the
+/// round as two, its volume between the constant rounds' of 0.07 and 0.14. The law's corner at
+/// the start is on the rim's seam, so the round's ends meet along the rim but not across it.
+/// The rim dropped onto the round started at whichever end the point solve gave; at heights 30
+/// and 1000 that was the end the rim leaves from, the split at the law's corners cut both faces
+/// to one side, and the round was refused ("lies on no free piece", #26782).
+#[test]
+fn a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height() {
+    for height in [30.0, 300.0, 1000.0] {
+        let cone = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.cone", json!({"radius": 3, "top_radius": 0.5, "height": height, "base": [0, 0, 0], "body_name": "C"}));
+            s
+        };
+        let rim = json!([[0.0, -0.5, height]]);
+        let vol = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("C").unwrap().body).unwrap().volume;
+        let constant = |r: f64| {
+            let mut s = cone();
+            run(&mut s, "solid.fillet", json!({"edges": rim, "radius": r}));
+            vol(&s)
+        };
+        let (v07, v14) = (constant(0.07), constant(0.14));
+        let mut s = cone();
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": rim, "radius": 0.07, "type": "variable", "radius2": 0.07, "start": [0.5, 0.0, height], "mid": [[0.5, 0.14]]}),
+        );
+        let v = vol(&s);
+        assert!(v14 < v && v < v07, "height {height}: {v} not between {v14} and {v07}");
+        assert_eq!(s.world_state().unwrap().body("C").unwrap().body.face_count(), 5, "height {height}");
+    }
+}
+
 /// Fillet types: chord length (radius from the face angle) and a radius varying along the
 /// edge; volumes from the removed material.
 #[test]

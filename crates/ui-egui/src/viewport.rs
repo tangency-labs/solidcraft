@@ -476,6 +476,8 @@ pub struct ViewportState {
     /// The finished sketch whose dimensions Edit Dimensions shows for now (#6642): view state
     /// only, never saved. Esc, a click on empty space or the start of a command hides them.
     pub edit_dimensions: Option<u64>,
+    /// Model notes: the callout selected and the one under the pointer (`model_notes`).
+    pub(crate) notes: crate::model_notes::State,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
     pub(crate) tracking: crate::inference::Tracking,
 
@@ -754,6 +756,11 @@ pub struct Proj {
 }
 
 impl Proj {
+    /// [`Proj::to_screen`] for a point given as `[x, y, z]`.
+    pub(crate) fn on_screen_at(&self, [x, y, z]: [f64; 3]) -> Option<Pos2> {
+        self.to_screen(Vec3::new(x, y, z))
+    }
+
     pub fn to_screen(&self, p: Vec3) -> Option<Pos2> {
         let c = self.vp.apply(p);
         if c[3] <= 1e-9 {
@@ -7964,6 +7971,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         }
     }
     crate::dialogs_assembly::resolve_alignment_order(&app.session, &mut d, None);
+    crate::model_notes::picked(&mut d, hit);
     if let crate::dialogs::Kind::PathPlane { sketch, .. } = &mut d.kind {
         *sketch = match hit {
             Hit::SketchCurve { sketch, .. } => Some(*sketch),
@@ -10997,7 +11005,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     && crate::sketch3d::drawn_at(app, &proj, at).is_none()
                     && picks_with_feedback(app, &proj, at, false, Some(ui.ctx())).is_some_and(|hits| hits.is_empty())
                     && (!skip_picking
-                        || crate::selection::nearest_glyph(skip_markers.iter().copied(), at, crate::pattern_skip::MARKER_RADIUS + 3.0).is_none())
+                        || (!crate::pattern_skip::busy(app)
+                            && crate::selection::nearest_glyph(skip_markers.iter().copied(), at, crate::pattern_skip::MARKER_RADIUS + 3.0).is_none()))
                     && crate::snap_wake::hits(app, &proj, at).is_empty()
             })
         })
@@ -11104,6 +11113,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
+            } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
+                // A note's callout: selected, or edited in place on a double-click.
             } else if crate::pencil::tap_ends_chain(app, &proj, p) {
                 crate::tools::finish(app);
             } else if app.tool.is_some() {
@@ -11772,7 +11783,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
-    draw_notes(app, &painter, &proj);
+    crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press();
     }
@@ -13884,6 +13895,8 @@ impl Conflict {
 /// A note as it is drawn this frame: the anchor on screen and the text box beside it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DrawnNote {
+    /// The note's id.
+    pub id: u64,
     /// The projected anchor point (screen space).
     pub anchor: Pos2,
     /// The text box (screen space), offset up-right from the anchor.
@@ -13904,21 +13917,23 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
         return Vec::new();
     }
     let t = Tokens::get();
+    // The note whose text is edited in place: its box stands where its callout was.
+    let editing = crate::model_notes::editing(app);
     app.session
         .doc
         .notes
         .iter()
-        .filter(|n| !n.hidden)
+        .filter(|n| !n.hidden && Some(n.id) != editing)
         .filter_map(|n| {
             let anchor = proj.to_screen(n.anchor)?;
             let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
             let text_rect = Rect::from_min_size(anchor + vec2(14.0, -14.0) - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(12.0, 8.0));
-            Some(DrawnNote { anchor, text_rect, text: n.text.clone(), galley })
+            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), galley })
         })
         .collect()
 }
 
-fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     if app.session.doc.notes.is_empty() {
         return;
     }
@@ -13929,7 +13944,15 @@ fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.line_segment([note.anchor, note.text_rect.left_bottom() + vec2(6.0, -4.0)], Stroke::new(1.0, t.accent));
         painter.circle_filled(note.anchor, 3.0, t.accent);
         painter.rect_filled(note.text_rect, 4.0, t.panel);
-        painter.rect_stroke(note.text_rect, 4.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        // A selected callout is outlined as a selected edge is; the one under the pointer, thicker.
+        let outline = if app.viewport.notes.selected == Some(note.id) {
+            Stroke::new(2.0, t.sel_edge)
+        } else if app.viewport.notes.hovered == Some(note.id) {
+            Stroke::new(2.0, t.accent)
+        } else {
+            Stroke::new(1.0, t.accent)
+        };
+        painter.rect_stroke(note.text_rect, 4.0, outline, egui::StrokeKind::Inside);
         // The wrapped layout the box was sized from, not a fresh single-line one: a long note
         // wraps inside its box instead of running out of it.
         painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), t.text);
