@@ -76,7 +76,29 @@ struct Band {
     other: Surface,
     inward_sign: f64,
     width: f64,
-    offsets: [f64; 2],
+    /// The ball's oriented offsets of a chamfer of offsets; `None` for a chamfer of setbacks
+    /// (#13710), which has no ball: its band is its setback all along, and its fit a scale.
+    offsets: Option<[f64; 2]>,
+}
+
+/// Whether two bands' fit is a radius, and that radius: where both are chamfers of offsets
+/// whose offsets all have one size `rho` (and the fit is not asked as a scale); else a scale
+/// (a chamfer of setbacks, #13710, has no ball and so no radius).
+fn radius_fit(a: &Band, b: &Band, as_scale: bool) -> Result<(f64, bool)> {
+    let (Some(oa), Some(ob)) = (a.offsets, b.offsets) else {
+        return Ok((0.0, false));
+    };
+    let rho = oa
+        .first()
+        .copied()
+        .ok_or_else(|| missing(BandInput::FirstOffset))?
+        .abs();
+    let equal = !as_scale
+        && oa
+            .iter()
+            .chain(ob.iter())
+            .all(|offset| (offset.abs() - rho).abs() <= EFF_ZERO * (1.0 + rho));
+    Ok((rho, equal))
 }
 
 fn missing(input: BandInput) -> SolidError {
@@ -160,9 +182,14 @@ fn band(target: &Brep, solver: &SolverObject, rail: usize) -> Result<Option<Band
     let Some(chamfer) = base.chamfer.as_ref() else {
         return Ok(None);
     };
-    let Some(offsets) = solver.constant_offsets()? else {
+    // a chamfer of offsets by its ball's oriented offsets; a chamfer of setbacks (#13710) by
+    // its setbacks, the side the other support lies on its orientation, as an oriented
+    // offset's sign is
+    let offsets = solver.constant_offsets()?;
+    let setbacks = chamfer.is_setbacks();
+    if offsets.is_none() && !setbacks {
         return Ok(None);
-    };
+    }
     let other_rail = match rail {
         0 => 1,
         1 => 0,
@@ -207,10 +234,13 @@ fn band(target: &Brep, solver: &SolverObject, rail: usize) -> Result<Option<Band
         .get(rail)
         .copied()
         .ok_or_else(|| missing(BandInput::ChamferSetback))?;
-    let inward_offset = offsets
-        .get(other_rail)
-        .copied()
-        .ok_or_else(|| missing(BandInput::OtherOffset))?;
+    let inward_offset = match offsets {
+        Some(offsets) => offsets
+            .get(other_rail)
+            .copied()
+            .ok_or_else(|| missing(BandInput::OtherOffset))?,
+        None => base.orientation(other_rail)?,
+    };
     if !(width.is_finite() && width > 0.0 && inward_offset.is_finite() && inward_offset != 0.0) {
         return Err(SolidError::invalid_input(OP, "invalid constant band width"));
     }
@@ -681,17 +711,7 @@ pub(super) fn retained_contact(
     let size = foot_a.max_dimension().max(foot_b.max_dimension()) + widths;
     let rounding = crate::nurbs::math::gamma(32) * size;
     let overlapping = gap_proved_under(&gap_squared, &exact_widths, widths, rounding)?;
-    let rho = a
-        .offsets
-        .first()
-        .copied()
-        .ok_or_else(|| missing(BandInput::FirstOffset))?
-        .abs();
-    let equal = !as_scale
-        && a.offsets
-            .iter()
-            .chain(b.offsets.iter())
-            .all(|offset| (offset.abs() - rho).abs() <= EFF_ZERO * (1.0 + rho));
+    let (rho, equal) = radius_fit(&a, &b, as_scale)?;
     let (size, kind) = if equal {
         (rho * gap / widths, FitKind::Radius)
     } else {
