@@ -438,8 +438,9 @@ pub(crate) fn rows(
     let face = k.face;
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.thickness"), "thickness");
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.corners"), "corner");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "top");
+    // Bottom Chamfer above Top Chamfer: the order the two chamfers show on the plate in the view.
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "top");
     host.show([Field::content("end_plate_holes", Content::Heading("ui.end_plate.holes"))]);
     if face {
         enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole"), "hole");
