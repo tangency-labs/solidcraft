@@ -294,6 +294,22 @@ fn on_surface(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize
     guesses.iter().filter_map(|g| surface.closest_point(*g, mid).ok()).map(|on| on.point).collect()
 }
 
+/// Whether face `face` of `body` is a plane, cylinder, cone, sphere or torus: one that agrees with
+/// another of its kind at points spread over it is the same surface, and cannot bulge between them.
+fn analytic(body: &solidcraft_kernel::Body, face: usize) -> bool {
+    matches!(solidcraft_kernel::face_surface_kind(body, face), solidcraft_kernel::FaceSurfaceKind::Analytic(_))
+}
+
+/// Whether face `i` of `a` and face `m` of `b` have the same area by the kernel's exact boundary
+/// integral (kept once measured), to a hundred-thousandth: what catches a face that bulges
+/// another way between the points sampled on it. A face that cannot be measured is not the same.
+fn same_area(a: &solidcraft_kernel::Body, i: usize, b: &solidcraft_kernel::Body, m: usize) -> bool {
+    match (a.face_area(i), b.face_area(m)) {
+        (Ok(Some(x)), Ok(Some(y))) => (x - y).abs() <= 1e-5 * x.abs().max(y.abs()).max(1e-9),
+        _ => false,
+    }
+}
+
 /// The mean of `points`; `None` for none.
 fn centre_of(points: &[[f64; 3]]) -> Option<[f64; 3]> {
     if points.is_empty() {
@@ -409,7 +425,9 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
             let elsewhere = mark.is_some_and(|mark| {
                 to.near(mark).into_iter().any(|m| {
                     mine.as_ref().zip(to.body.face_exact(m)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(x, &y, surface_tol))
-                        || (!spread.is_empty() && spread.iter().all(|p| to.query.face_contains(m, v(*p), tol + BASE_TOL)))
+                        || (!spread.is_empty()
+                            && spread.iter().all(|p| to.query.face_contains(m, v(*p), tol + BASE_TOL))
+                            && (analytic(from, i) || same_area(from, i, to.body, m)))
                 })
             });
             if elsewhere {
