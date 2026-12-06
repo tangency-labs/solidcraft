@@ -149,6 +149,8 @@ const AMBIGUOUS_KEYS: &[&str] = &["path", "paths", "source", "root"];
 /// File extensions that make a bare word a file name.
 const FILE_EXTENSIONS: &[&str] = &[
     "sc",
+    "scprt",
+    "scasm",
     "solidcraft",
     "json",
     "csv",
@@ -172,6 +174,7 @@ const FILE_EXTENSIONS: &[&str] = &[
     "py",
     "toml",
     "scdwg",
+    "scdwgt",
     "hdr",
     "exr",
     "tif",
