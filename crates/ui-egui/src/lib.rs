@@ -48,6 +48,7 @@ mod colour_vision_tests;
 pub mod command_help;
 pub mod command_sketch;
 pub mod context_menu;
+mod context_menu_view;
 pub mod control;
 mod control_click;
 #[cfg(test)]
@@ -195,6 +196,7 @@ mod menu_tests;
 pub(crate) mod mesh_lod;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod model_notes;
 pub(crate) mod motion;
 pub mod occurrence_drag;
 #[cfg(test)]
@@ -443,6 +445,7 @@ pub mod space_mouse_calibration;
 pub mod space_mouse_model;
 pub mod space_mouse_offer;
 pub mod stand_up;
+pub(crate) mod thickness_job;
 pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
@@ -943,6 +946,8 @@ pub struct SolveApp {
     host_save_left_dirty: std::collections::HashSet<u64>,
     /// A signature check running on a worker (see [`verify_job`]).
     verifying: Option<verify_job::Verifying>,
+    /// A Thickness analysis measuring beside the window ([`thickness_job`]).
+    pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
@@ -1038,6 +1043,9 @@ pub struct SolveApp {
     pub deferred: Option<deferred::Deferred>,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
+    /// Commands asked for while a tab showed its saved model during a rebuild, each with that
+    /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
+    pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
     /// A feature started from a sketch while the marker rolls back, and that sketch: it starts
     /// once the marker is back.
     pub start_after_roll: Option<(String, Option<u64>)>,
@@ -1377,6 +1385,8 @@ impl SolveApp {
 
     pub fn new(mut session: Session, services: Services) -> Self {
         session.model_focus = true;
+        // Long work asked for on this thread is left to workers ([`thickness_job`]).
+        solidcraft_engine::mark_window_thread();
         // The app's catalogs, once per process; later calls find them installed.
         i18n::install();
         // The app's look (icons, glyphs and built-in theme files), likewise, before the first frame.
@@ -1445,6 +1455,7 @@ impl SolveApp {
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
             verifying: None,
+            thickness_measuring: None,
             drawing_job: None,
             insert_read: None,
             insert_remeasure: None,
@@ -1497,6 +1508,7 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
+            rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
@@ -2108,19 +2120,24 @@ impl SolveApp {
 
     /// Copy the personal library into a new design without replacing its definitions.
     pub(crate) fn seed_personal_materials(&mut self) {
+        Self::seed_personal_materials_on(&self.personal_materials, &mut self.session);
+    }
+
+    /// Copy `materials` into `session` without replacing existing definitions or dirtying a clean design.
+    pub(crate) fn seed_personal_materials_on(materials: &[solidcraft_engine::doc::UserMaterial], session: &mut solidcraft_engine::Session) {
         // Copy definitions into the design: moving it to another computer must retain them.
         // Never replace a definition already owned by this design.
-        let saved = !self.session.is_dirty();
-        for material in &self.personal_materials {
-            if self.session.doc.user_materials.len() >= solidcraft_engine::doc::MAX_USER_MATERIALS {
+        let saved = !session.is_dirty();
+        for material in materials {
+            if session.doc.user_materials.len() >= solidcraft_engine::doc::MAX_USER_MATERIALS {
                 break;
             }
-            if self.session.doc.material_name(&material.name).is_none() {
-                self.session.doc_mut().user_materials.push(material.clone());
+            if session.doc.material_name(&material.name).is_none() {
+                session.doc_mut().user_materials.push(material.clone());
             }
         }
         if saved {
-            self.session.mark_saved();
+            session.mark_saved();
         }
     }
 
@@ -2186,6 +2203,11 @@ impl SolveApp {
         }
         if id == "file.save_all" {
             return save_job::run_save_all(self, &params);
+        }
+        // A tab showing its saved model while this build rebuilds the design: what would act on
+        // it waits for the rebuild and runs then, in the order asked, instead of being refused.
+        if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
+            return file_load::wait_for_rebuild(self, id, params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
             return Err(documents::per_tab_cycle_refusal(id));
@@ -5434,6 +5456,7 @@ impl SolveApp {
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
         verify_job::tick(self);
+        thickness_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
@@ -6098,8 +6121,28 @@ impl SolveApp {
             || (open_meshing::active(self) && req.method == "ui.screenshot")
     }
 
+    fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
+        if control_job::is_read_only_request(req) || !control_job::changes_the_design(&req.method) {
+            return false;
+        }
+        if matches!(req.method.as_str(), "engine.execute" | "command")
+            && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
+            && let Some(id) = solidcraft_engine::find_command(cmd).map(|s| s.id)
+            && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+        {
+            return false;
+        }
+        true
+    }
+
     fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+            return;
+        }
+        if Self::is_mutating_existing_tab(&req)
+            && let Some(reason) = documents::linked_hierarchy_reserved(self, self.docs.current_tab(), req.chat_turn.as_ref())
+        {
+            let _ = req.reply.send(json!({"ok": false, "error": reason}));
             return;
         }
         // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
@@ -6155,8 +6198,79 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
-            let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
+            let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+                continue;
+            }
+            let target_tab = match documents::resolve_request_tab(self, &req) {
+                Ok(tab) => tab,
+                Err(error) => {
+                    let _ = req.reply.send(json!({"ok": false, "error": error}));
+                    continue;
+                }
+            };
+            documents::strip_document_param(&req.method, &mut req.params);
+            let check_tab = match target_tab {
+                documents::RequestTab::Active => self.docs.current_tab(),
+                documents::RequestTab::Background(tab_id) => tab_id,
+            };
+            if Self::is_mutating_existing_tab(&req)
+                && let Some(reason) = documents::linked_hierarchy_reserved(self, check_tab, req.chat_turn.as_ref())
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": reason}));
+                continue;
+            }
+            if let documents::RequestTab::Background(tab_id) = target_tab {
+                let is_doc_close = req.method == "document.close"
+                    || (matches!(req.method.as_str(), "engine.execute" | "command")
+                        && req
+                            .params
+                            .get("command")
+                            .or_else(|| req.params.get("id"))
+                            .and_then(Value::as_str)
+                            .and_then(solidcraft_engine::find_command)
+                            .is_some_and(|spec| spec.id == "document.close"));
+                if is_doc_close {
+                    let reply = match control::request_scope(self, &req.params) {
+                        Ok(scope) => {
+                            let mut params = if req.method == "document.close" {
+                                req.params.clone()
+                            } else {
+                                req.params.get("params").cloned().unwrap_or(Value::Null)
+                            };
+                            if let Some(o) = params.as_object_mut() {
+                                o.remove("allow_paths");
+                                o.remove("design_folders");
+                                o.remove("allow_open_design");
+                                o.remove("param_check");
+                            }
+                            solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params) {
+                                Ok(result) => json!({"ok": true, "result": result}),
+                                Err(error) => json!({"ok": false, "error": error}),
+                            })
+                        }
+                        Err(error) => json!({"ok": false, "error": error}),
+                    };
+                    let _ = req.reply.send(reply);
+                    continue;
+                }
+                if control_job::is_read_only_request(&req)
+                    && !(control_job::reads_design_contents(&req)
+                        && self.docs.slot_for_tab(tab_id).is_some_and(|s| self.file_load.holds_tab(tab_id, s.session.path.as_deref())))
+                {
+                    self.run_background_control_request(ctx, tab_id, req);
+                    continue;
+                }
+                if let Some(slot) = self.docs.slot_for_tab_mut(tab_id) {
+                    if slot.jobs.chat_jobs.held.len() < MAX_HELD {
+                        slot.jobs.chat_jobs.held.push_back(req);
+                        ctx.request_repaint();
+                    } else {
+                        let _ = req.reply.send(json!({"ok": false, "error": "too many requests queued for background design"}));
+                    }
+                } else {
+                    let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
+                }
                 continue;
             }
             let waits = self.control_waits();

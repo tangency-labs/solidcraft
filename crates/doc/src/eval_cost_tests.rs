@@ -674,6 +674,95 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     assert!(model.state().bodies[0].body.size() > size, "the patch reaches the moved corner");
 }
 
+/// A pipe along curves of a sketch of its own part reads that sketch and the bodies it cuts or
+/// joins (a new body: none), as an extrude of such a sketch does (#27046). A change before it in
+/// another part leaves it as it was. Every pipe was built again after any change before it.
+#[test]
+fn a_pipe_keeps_its_result_when_a_feature_before_it_changes() {
+    let mut doc = Document::new("Pipe");
+    let other_part = doc.add_component(Some("Other"), 0).unwrap();
+    block(&mut doc, "Other", Vec3::new(40.0, 0.0, 0.0), [5.0; 3]);
+    let other = doc.features[0].id;
+    doc.feature_mut(other).unwrap().component = other_part;
+    // The pipe's part is placed away from the origin, so its path is mapped into the part's frame.
+    let cable_part = doc.add_component(Some("Cable"), 0).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.component == cable_part).unwrap().transform = rigid(Vec3::new(0.0, 50.0, 5.0), Vec3::ZERO, Vec3::Z, 0.3);
+    // A line, an arc and a line, tangent where they meet.
+    let mut path = Sketch::new();
+    let start = path.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let bend = path.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+    let first = path.add_line_pts(start, bend, None).unwrap();
+    let arc = path.add_arc(Vec2::new(20.0, 10.0), Vec2::new(20.0, 0.0), Vec2::new(30.0, 10.0), [None, Some(bend), None], None).unwrap();
+    let arc_end = path.points.len() - 1;
+    let end = path.add_point(Vec2::new(30.0, 30.0), None).unwrap();
+    let last = path.add_line_pts(arc_end, end, None).unwrap();
+    let curves = [first, arc, last].iter().map(|&c| path.curves[c].id.clone()).collect();
+    let path_sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: path }, None).unwrap();
+    doc.feature_mut(path_sketch).unwrap().component = cable_part;
+    let pipe = doc
+        .add_feature(
+            FeatureKind::Pipe {
+                path_sketch: path_sketch.into(),
+                path: curves,
+                path_body: None,
+                path_edges: Vec::new(),
+                diameter: "4".into(),
+                wall: Some("1".into()),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let f = doc.feature_mut(pipe).unwrap();
+    f.component = cable_part;
+    f.body_names = vec!["Cable".into()];
+    // Each body's name, volume and face names, to compare with what a fresh evaluation makes.
+    let shape = |m: &Model| -> Vec<(String, i64, Vec<String>)> {
+        let mut bodies: Vec<_> = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64, (*crate::naming::face_names(b)).clone()))
+            .collect();
+        bodies.sort();
+        bodies
+    };
+    let fresh = |doc: &Document| {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        shape(&m)
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().bodies.len(), 2);
+    let cable = |m: &Model| shape(m).into_iter().find(|b| b.0 == "Cable").unwrap().1;
+
+    // The block in the other part grows: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(other).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the block");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The block goes: nothing is built again.
+    doc.feature_mut(other).unwrap().suppressed = true;
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 0);
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // Its path gets longer: the sketch and the pipe are built again.
+    doc.sketch_mut(path_sketch).unwrap().points[end].pos = Vec2::new(30.0, 40.0);
+    let volume = cable(&model);
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the sketch and the pipe");
+    assert!(model.result(pipe).unwrap().error.is_none());
+    assert!(cable(&model) > volume, "the pipe follows its longer path");
+    assert_eq!(shape(&model), fresh(&doc));
+}
+
 /// A sketch's own colour (#18115): a design saved without one reads and saves as before, and a
 /// colour given to one sketch is read back from the file on that sketch only.
 #[test]

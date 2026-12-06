@@ -1228,6 +1228,31 @@ fn a_default_linear_dimension_uses_the_side_inside_the_drawing_space() {
     assert!(drawn_box(&sheet, &manual).max.y > paper.y);
 }
 
+/// The box's lower edge is 4 mm above the title block. The usual 10 mm offset puts its
+/// dimension text inside the block, while the opposite offset clears it.
+#[test]
+fn a_default_linear_dimension_keeps_clear_of_the_title_block() {
+    let (mut s, view) = front_view();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "compact"}));
+    let view = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [350.0, 78.0]}}}));
+    let record = &s.drawing("test").unwrap().sheets[0];
+    let space = record.drawing_space().unwrap();
+    let block = record.title_block_outline().unwrap().unwrap();
+    let kind = json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0], "direction": "horizontal"}});
+    let automatic = run(&mut s, ADD, json!({"view": view, "kind": kind}));
+    let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": -10.0}));
+    let sheet = sheet_now(&s);
+    let requested = drawn_box(&sheet, &manual);
+    assert!(space.contains(requested.min) && space.contains(requested.max), "the requested dimension {requested:?} leaves {space:?}");
+    assert!(block.overlaps(&requested), "the requested dimension {requested:?} misses the title block {block:?}");
+    let bounds = drawn_box(&sheet, &automatic);
+    assert!(!block.overlaps(&bounds), "the default dimension {bounds:?} overlaps the title block {block:?}");
+    assert!(space.contains(bounds.min) && space.contains(bounds.max), "the default dimension {bounds:?} leaves {space:?}");
+    assert_eq!(automatic["record"]["offset_mm"], json!(10.0));
+    assert_eq!(manual["record"]["offset_mm"], json!(-10.0));
+}
+
 /// A chain can flip above its points. The taller block's baseline needs both a flip and a
 /// shorter offset to bring its outer row inside the border.
 #[test]

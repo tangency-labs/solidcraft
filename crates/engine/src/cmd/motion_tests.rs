@@ -4051,6 +4051,24 @@ fn saved_route_anchor_authors_on_a_shown_move_before_capture() {
     assert_eq!(before, run(&mut s, "route.list", json!({})));
 }
 
+/// A preview that only moves a placement poses no joint, but its result still has the
+/// cable routes: the lines it shows ride the moved part, instead of staying at the
+/// committed placement beside the body the preview moved.
+#[test]
+fn a_placement_only_preview_moves_its_route_lines() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Guide", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Guide:1", "translate": [50, 0, 0]}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "Guide:1", "point": [52, 1, 2]}, {"occurrence": "root", "point": [60, 1, 2]}]}));
+    let preview =
+        s.preview_visible_world(&[("occurrence.align".into(), json!({"occurrence": "Guide:1", "from": [52, 0, 0], "to": [102, 0, 0]}))]).unwrap();
+    let routes = preview.routes.expect("the preview resolves its routes");
+    let (name, points) = routes.first().map(|(name, points)| (name.as_str(), points[0])).unwrap();
+    assert_eq!((name, points), ("Route1", Vec3::new(102.0, 1.0, 2.0)), "the line follows the moved part");
+}
+
 /// A keyed study can suppress a placement that was readable in the base model. Saved checks
 /// must revalidate anchors on each keyed pose rather than report a partial route.
 #[test]
@@ -4072,6 +4090,53 @@ fn saved_route_rejects_an_anchor_lost_in_a_keyed_study() {
     let e = s.execute("route.check", &json!({"route": "Route1", "study": "Fold", "samples": 3})).unwrap_err().to_string();
     assert!(e.contains("route `Route1` anchor 0 is broken") && e.contains("occurrence path"), "{e}");
     assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
+}
+
+/// A route-only edit between steps of a keyed study keeps the study's retained baseline:
+/// stepping back still returns the parameter the study set, instead of re-capturing the
+/// study-modified state as the new baseline. A model edit between steps still discards it.
+#[test]
+fn a_route_edit_between_keyed_study_steps_keeps_the_baseline() {
+    let reach = |s: &mut Session| {
+        let listed = s.execute("parameters.list", &json!({})).unwrap();
+        listed["parameters"].as_array().unwrap().iter().find(|p| p["name"] == "reach").and_then(|p| p["value"].as_f64()).unwrap_or(f64::NAN)
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "30 mm"}));
+    run(&mut s, "solid.box", json!({"length": "reach", "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "root", "point": [0, 0, 1]}, {"occurrence": "root", "point": [5, 0, 1]}]}));
+    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 2, "params": [{"step": 2, "name": "reach", "value": "40 mm"}]}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+
+    // A rename, a creation and a deletion each keep the baseline: step 0 returns the
+    // parameter the study changed, and the edit itself survives the step back.
+    run(&mut s, "route.edit", json!({"route": "Route1", "name": "Dress pack"}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 30.0);
+    assert_eq!(s.doc.cable_routes[0].name, "Dress pack");
+
+    let second =
+        run(&mut s, "route.create", json!({"anchors": [{"occurrence": "root", "point": [0, 0, 1]}, {"occurrence": "root", "point": [5, 0, 1]}]}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+    run(&mut s, "route.delete", json!({"route": second["name"].as_str().unwrap()}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 30.0);
+    assert_eq!((s.doc.cable_routes.len(), s.doc.cable_routes[0].name.as_str()), (1, "Dress pack"), "the step back kept the deletion");
+
+    // A model edit is not a route-only change: the pre-study baseline is discarded, so the
+    // step back does not revert the edit, and the study-modified value stands.
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+    run(&mut s, "parameters.add", json!({"name": "spare", "expression": "1 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+    assert!(
+        run(&mut s, "parameters.list", json!({}))["parameters"].as_array().unwrap().iter().any(|p| p["name"] == "spare"),
+        "the step back kept the model edit"
+    );
 }
 
 /// Corrupt stored counts or bends are not valid polylines, even when a call supplies a radius.

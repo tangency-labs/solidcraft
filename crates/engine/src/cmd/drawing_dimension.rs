@@ -18,7 +18,7 @@ use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading};
 use solidcraft_doc::drawing::{ByNumber, Drawing, kept_by_number};
 use solidcraft_doc::ids;
-use solidcraft_geom::EPS;
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
 use solidcraft_geom::paper::Scene;
@@ -28,6 +28,7 @@ use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::{Drag, LineRole, NEAREST_SET_MM, NotDragged, SET_STEP_MM, dragged, paper_group};
 use crate::drawing_scene::{NO_PLACE, moved};
+use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult,
@@ -358,7 +359,12 @@ pub(crate) fn placed(
 /// A placement we cannot lay out leaves the default alone.
 fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Option<f64> {
     let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
-    let space = sheet.drawing_space().ok()?.inflated(EPS);
+    // Single linear dimensions also need to clear the title block.
+    let room = if matches!(dimension.kind, DimensionKind::Linear { .. }) {
+        Room::on(sheet, cmd).ok()?
+    } else {
+        Room { space: sheet.drawing_space().ok()?, block: None }
+    };
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
     let fonts = PaperFonts::new(&d.font, &d.language, false);
     let fits = |dimension: &Dimension| {
@@ -367,7 +373,7 @@ fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Re
         if paper.pending || bounds.is_empty() {
             return None;
         }
-        Some(space.contains(bounds.min + on.centre) && space.contains(bounds.max + on.centre))
+        Some(room.holds(&Aabb2 { min: bounds.min + on.centre, max: bounds.max + on.centre }))
     };
     if fits(dimension)? {
         return None;
