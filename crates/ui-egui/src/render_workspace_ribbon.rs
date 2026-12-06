@@ -81,6 +81,12 @@ pub(super) fn perform_pause(app: &mut SolveApp, paused: bool) -> Result<(), Stri
         let captured = PausedSource::capture(app, job);
         let status = handle.pause().map_err(|e| e.to_string())?;
         if status.pause_requested {
+            let name = captured.shot.clone();
+            if app.session.doc.render.setups.contains_key(&name)
+                && let Ok(Some(preview)) = handle.preview()
+            {
+                app.render_workspace.thumbnails.remember_provisional(app.session.uid, name, &preview);
+            }
             app.render_workspace.view.paused_render_source = Some(captured);
         }
     } else {
