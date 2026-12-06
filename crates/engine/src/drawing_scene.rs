@@ -2633,14 +2633,14 @@ fn banded(of: DrawnFor) -> impl Fn(SheetObject) -> (u8, SheetObject) {
     move |object| (object.kind.band(of), object)
 }
 
+fn is_iso_a_sheet(record: &Sheet) -> bool {
+    matches!(record.sheet.size, SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5))
+}
+
 /// On ISO A-size sheets, the projection symbol's centre lines use the sheet's line group, falling
 /// back to the drawing's group.
 fn projection_symbol_line_group(record: &Sheet, drawing_group: LineGroup) -> Option<LineGroup> {
-    let iso = matches!(
-        record.sheet.size,
-        SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5)
-    );
-    iso.then_some(record.line_group.unwrap_or(drawing_group))
+    is_iso_a_sheet(record).then_some(record.line_group.unwrap_or(drawing_group))
 }
 
 /// The scene of sheet `record`: its border, then `images`, then each of `views` (its id, centre and
