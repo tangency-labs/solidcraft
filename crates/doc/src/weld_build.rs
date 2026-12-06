@@ -30,7 +30,7 @@
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
-use crate::weld::WeldSettings;
+use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
@@ -168,6 +168,72 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
         built.notices.push(WeldNotice::PassesNotShown);
     }
     Ok(built)
+}
+
+/// Builds weld `record` as [`build_weld`] does, then gives it the all-around mark where it runs
+/// closed round its joint (T326; the panel feedback on #21664: all-around is added by itself): a
+/// fillet, butt or edge weld whose every bead is a ring ([`rings`]), as round a rod standing on a
+/// plate or round a pocket's floor. The mark goes in its settings and its saved symbol, unless the
+/// user keeps it off ([`WeldSettings::all_around_kept_off`]). A weld made and a weld rebuilt from
+/// its record both come here. A mark once set stays when the weld no longer runs closed.
+///
+/// # Errors
+/// As [`build_weld`]'s; the record is then left as it was.
+pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let built = build_weld(&record.settings, parts)?;
+    let along_a_joint = ["fillet", "butt", "edge"].contains(&record.settings.weld_type.as_str());
+    if along_a_joint && !record.settings.all_around_kept_off && rings(&built.bodies) {
+        record.settings.all_around = true;
+        if let Some(symbol) = &mut record.symbol {
+            symbol.all_round = true;
+        }
+    }
+    Ok(built)
+}
+
+/// Whether `bodies` are rings: there is a face shell, and each has a hole through it (genus 1 or
+/// more). Read from the topology alone by Euler–Poincaré: one closed shell of genus `g` has
+/// `V − E + F − (L − F) = 2 − 2g`, `L` its faces' loops (an annular face has two), so `g ≥ 1` where
+/// `V + 2F ≤ E + L`.
+fn rings(bodies: &[Body]) -> bool {
+    use solidcore_record::brep::{Loop, Shell};
+    use std::collections::BTreeSet;
+    let mut any = false;
+    for body in bodies {
+        let record = body.record();
+        for shell in &record.shells {
+            let Shell::Faces { faces, .. } = shell else {
+                continue;
+            };
+            let (mut edges, mut vertices, mut loops) = (BTreeSet::new(), BTreeSet::new(), 0);
+            for used in faces {
+                let Some(face) = record.faces.get(used.face as usize) else {
+                    return false;
+                };
+                loops += face.loops.len();
+                for l in &face.loops {
+                    match l {
+                        Loop::Edges { edges: run } => {
+                            for e in run {
+                                edges.insert(e.edge);
+                                if let Some(edge) = record.edges.get(e.edge as usize) {
+                                    vertices.extend(edge.vertices);
+                                }
+                            }
+                        }
+                        Loop::Vertex { vertex } => {
+                            vertices.insert(*vertex);
+                        }
+                    }
+                }
+            }
+            if vertices.len() + 2 * faces.len() > edges.len() + loops {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
 }
 
 /// One edge or face pick, read: the part (its place in `parts`), its record index, the point
