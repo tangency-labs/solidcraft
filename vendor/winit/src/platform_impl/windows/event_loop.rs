@@ -52,7 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE,
     POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, QS_ALLINPUT, RI_MOUSE_HWHEEL,
-    RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
@@ -1567,12 +1567,8 @@ unsafe fn public_window_callback_inner(
                 // See WindowFlags::MARKER_RETAIN_STATE_ON_SIZE docs for info on why this `if` check
                 // exists.
                 if !w.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE) {
-                    let minimized = wparam == SIZE_MINIMIZED as usize;
                     let maximized = wparam == SIZE_MAXIMIZED as usize;
-                    w.set_window_flags_in_place(|f| {
-                        f.set(WindowFlags::MINIMIZED, minimized);
-                        f.set(WindowFlags::MAXIMIZED, maximized);
-                    });
+                    w.set_window_flags_in_place(|f| f.set(WindowFlags::MAXIMIZED, maximized));
                 }
             }
             userdata.send_event(event);
@@ -1780,20 +1776,17 @@ unsafe fn public_window_callback_inner(
 
         // this is necessary for us to maintain minimize/restore state
         WM_SYSCOMMAND => {
-            // SolidCraft: Windows uses the low 4 bits of WM_SYSCOMMAND's wParam internally, so
-            // compare after masking with 0xFFF0 (#26951).
-            let command = syscommand_code(wparam);
-            if command == SC_RESTORE as usize {
+            if wparam == SC_RESTORE as usize {
                 let mut w = userdata.window_state_lock();
                 w.set_window_flags_in_place(|f| f.set(WindowFlags::MINIMIZED, false));
             }
-            if command == SC_MINIMIZE as usize {
+            if wparam == SC_MINIMIZE as usize {
                 let mut w = userdata.window_state_lock();
                 w.set_window_flags_in_place(|f| f.set(WindowFlags::MINIMIZED, true));
             }
             // Send `WindowEvent::Minimized` here if we decide to implement one
 
-            if command == SC_SCREENSAVE as usize {
+            if wparam == SC_SCREENSAVE as usize {
                 let window_state = userdata.window_state_lock();
                 if window_state.fullscreen.is_some() {
                     result = ProcResult::Value(0);
@@ -2458,24 +2451,16 @@ unsafe fn public_window_callback_inner(
 
             let dragging_window: bool;
 
-            let is_minimized = util::is_minimized(window);
-
             {
                 let window_state = userdata.window_state_lock();
                 dragging_window =
                     window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
                 // Unset maximized if we're changing the window's size.
-                if !is_minimized && new_physical_inner_size != old_physical_inner_size {
+                if new_physical_inner_size != old_physical_inner_size {
                     WindowState::set_window_flags(window_state, window, |f| {
                         f.set(WindowFlags::MAXIMIZED, false)
                     });
                 }
-            }
-
-            // SolidCraft: do not reposition an iconic window during WM_DPICHANGED (#26951).
-            if is_minimized {
-                result = ProcResult::Value(0);
-                return;
             }
 
             let new_outer_rect: RECT;
@@ -2991,11 +2976,6 @@ fn takes_suggested_rect(win10_build: Option<u32>, allow_resize: bool) -> bool {
     allow_resize && win10_build.map_or(true, |build| build >= 22000)
 }
 
-/// SolidCraft: mask out Windows' internal low 4 bits on `WM_SYSCOMMAND` `wParam` (#26951).
-fn syscommand_code(wparam: WPARAM) -> usize {
-    wparam & 0xFFF0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3070,12 +3050,5 @@ mod tests {
 
         // Normal focused path uses synchronous state alone.
         assert_eq!(effective_modifiers(true, shift, None, &mut inherited), shift);
-    }
-
-    #[test]
-    fn syscommand_code_masks_windows_internal_low_bits() {
-        assert_eq!(syscommand_code(SC_MINIMIZE as usize), SC_MINIMIZE as usize);
-        assert_eq!(syscommand_code(SC_MINIMIZE as usize | 0x0002), SC_MINIMIZE as usize);
-        assert_eq!(syscommand_code(SC_RESTORE as usize | 0x000F), SC_RESTORE as usize);
     }
 }
