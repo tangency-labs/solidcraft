@@ -188,6 +188,33 @@ pub fn shell_wall_room(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
+    wall_room(k, b, open, wall, false)
+}
+
+/// [`shell_wall_room`] for a body its caller has proved a valid solid facing out
+/// ([`is_outward_solid`] answered true, or a proof that stands in for it) and not changed
+/// since: the proof is not made a second time. Everything else, and every answer, is
+/// [`shell_wall_room`]'s.
+///
+/// # Errors
+/// As [`shell_wall_room`], but for the solid test's.
+pub fn shell_wall_room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<WallRoom> {
+    wall_room(k, b, open, wall, true)
+}
+
+/// [`shell_wall_room`]; `proved`: the caller has proved `b` a valid solid facing out.
+fn wall_room(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    proved: bool,
+) -> Result<WallRoom> {
     if !(wall.is_finite() && wall > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -214,7 +241,7 @@ pub fn shell_wall_room(
     // material, which manifold topology alone does not say (a body with every face flipped
     // is still manifold, and its volume still positive: the validity check's pointer check
     // is what refuses it)
-    if !is_outward_solid(k, b)? {
+    if !proved && !is_outward_solid(k, b)? {
         return Err(SolidError::invalid_input(
             OP,
             "a valid closed solid facing out",

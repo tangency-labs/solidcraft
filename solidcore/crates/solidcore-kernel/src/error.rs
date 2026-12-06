@@ -33,6 +33,7 @@
 //! | [`threads::ThreadFailure`]  | none: why numbers give no screw thread (`crate::threads`) |
 //! | [`curve::CurveFailure`]     | none: why a curve query refuses, and the curve routines' failures |
 //! | [`datum::DatumFailure`]     | none: why a datum construction (a plane, line or point) refuses |
+//! | [`develop::DevelopFailure`] | none: why a development (a surface laid flat, or folded back) refuses |
 //! | [`query::QueryFailure`]     | none: the query routines' failures               |
 //! | [`topology::TopologyFailure`] | none: the topology routines' failures          |
 //! | [`surface::SurfaceFailure`] | none: the surface routines' failures             |
@@ -99,6 +100,7 @@ pub mod boolean;
 pub mod curve;
 pub mod datum;
 pub mod defeature;
+pub mod develop;
 pub mod dome;
 pub mod fill;
 pub mod frame_member;
@@ -235,6 +237,23 @@ pub enum SolidError {
         operation: &'static str,
         /// Human-readable description of what was wrong.
         reason: &'static str,
+    },
+
+    /// A source triangle mesh has invalid edge uses after welding and orientation.
+    #[error(
+        "mesh must be closed and consistently oriented, with two triangles per edge; found {open} open edges, {nonmanifold} non-manifold edges and {inconsistent} inconsistently oriented edges; first invalid edge joins {start:?} and {end:?}"
+    )]
+    MeshTopology {
+        /// Edges used by just one triangle.
+        open: usize,
+        /// Edges used by more than two triangles.
+        nonmanifold: usize,
+        /// Edges used twice in the same direction after orientation.
+        inconsistent: usize,
+        /// First invalid edge's start in source coordinates.
+        start: [f64; 3],
+        /// First invalid edge's end in source coordinates.
+        end: [f64; 3],
     },
 
     /// A typed id did not refer to a live entity of the B-rep it was used with.
@@ -464,7 +483,7 @@ pub enum SolidError {
 // The one definition of every `SmStatus` number; other modules re-export or `use` these.
 // The values are pinned against `SmMessages.h` by `tests::status_codes_match_upstream`.
 
-/// Upstream `SmStatus` value `SM_SUCCESS` (`1000L`, `SmMessages.h`): success: the status every `SE`/`SER` macro tests against. No [`SolidError`] carries it; it is the value of status fields such as `DropCurveFail::fail_status` on success.
+/// Upstream `SmStatus` value `SM_SUCCESS` (`1000L`, `SmMessages.h`): success: the status every `SE`/`SER` macro tests against. No [`SolidError`] carries it; it is the status of a curve drop's outcome `DropOutcome::Dropped`.
 pub const SM_SUCCESS: i32 = 1000;
 
 /// Upstream `SmStatus` value `SM_ERR` (`1001L`, `SmMessages.h`): generic failure.
@@ -841,8 +860,9 @@ impl core::fmt::Debug for Origin {
 /// Build one with [`Failure::new`] and its `at` and `caused_by` methods, then make it a
 /// [`SolidError`] with [`Failure::into_error`]. Its message is
 /// `"{operation}: {reason}"`, followed by the site and the fit when known and
-/// `"; caused by {cause}"` when it keeps the error of the stage it comes from. The cause is
-/// also its [`std::error::Error::source`].
+/// `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
+/// `"; {what}: {retry}"` when a retry that ran after it was refused too ([`Failure::retry`]).
+/// The cause is also its [`std::error::Error::source`].
 ///
 /// Its class is [`Failure::kind`], derived from the reason, so class and cause cannot
 /// disagree. It also records, privately, the status the pinned C++ reports for the same
@@ -864,6 +884,11 @@ pub struct Failure {
     /// The error of the stage this failure comes from, kept where a caller reports a
     /// stage's failure as its own, generic one (#2511).
     pub cause: Option<SolidError>,
+    /// The refusal of a retry that ran after this failure, with the phrase that names the
+    /// retry (e.g. "with the seams turned clear"): shown after the failure's message so a
+    /// reader sees how far the retry got (#22792). It is not a cause: no decision reads it,
+    /// and the failure's reason, class and status stay this failure's own.
+    pub retry: Option<(&'static str, SolidError)>,
     /// The entity a site not yet moved onto [`Failure::site`] names, untyped (its body is
     /// not known to be the caller's): read through [`SolidError::entity`], and by the
     /// decisions that read it before the record existed. [`SolidError::or_at`] never
@@ -894,6 +919,7 @@ impl Failure {
             site: Site::default(),
             fit: None,
             cause: None,
+            retry: None,
             origin: Origin(core::panic::Location::caller()),
         }
     }
@@ -990,6 +1016,9 @@ impl core::fmt::Display for Failure {
         if let Some(cause) = &self.cause {
             write!(f, "; caused by {cause}")?;
         }
+        if let Some((what, retry)) = &self.retry {
+            write!(f, "; {what}: {retry}")?;
+        }
         Ok(())
     }
 }
@@ -1037,6 +1066,8 @@ pub enum Reason {
     Curve(curve::CurveFailure),
     /// A datum construction refused ([`datum::DatumFailure`]).
     Datum(datum::DatumFailure),
+    /// A development refused ([`develop::DevelopFailure`]).
+    Develop(develop::DevelopFailure),
     /// A query failed.
     Query(query::QueryFailure),
     /// A topology routine failed.
@@ -1047,7 +1078,7 @@ pub enum Reason {
     Blend(blend::BlendFailure),
     /// A channel fill cannot be built as asked (`prism::fill`; not upstream, #18500).
     Fill(fill::FillFailure),
-    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_features_shaft_spline`).
+    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_feature_shaft_spline`).
     Teeth(teeth::TeethFailure),
     /// A screw thread, its size, class or tap drill refused (`crate::threads`).
     Threads(threads::ThreadFailure),
@@ -1096,6 +1127,7 @@ impl Reason {
             | Self::Geom(_)
             | Self::Curve(_)
             | Self::Datum(_)
+            | Self::Develop(_)
             | Self::Query(_)
             | Self::Topology(_)
             | Self::Surface(_)
@@ -1128,6 +1160,7 @@ impl Reason {
             Self::Geom(g) => g.comparison_status(),
             Self::Curve(c) => c.comparison_status(),
             Self::Datum(d) => d.comparison_status(),
+            Self::Develop(d) => d.comparison_status(),
             Self::Query(q) => q.comparison_status(),
             Self::Topology(t) => t.comparison_status(),
             Self::Surface(s) => s.comparison_status(),
@@ -1160,6 +1193,7 @@ impl Reason {
             Self::Geom(g) => g.kind(),
             Self::Curve(c) => c.kind(),
             Self::Datum(d) => d.kind(),
+            Self::Develop(d) => d.kind(),
             Self::Query(q) => q.kind(),
             Self::Topology(t) => t.kind(),
             Self::Surface(s) => s.kind(),
@@ -1195,6 +1229,7 @@ impl core::fmt::Display for Reason {
             Self::Geom(g) => g.fmt(f),
             Self::Curve(c) => c.fmt(f),
             Self::Datum(d) => d.fmt(f),
+            Self::Develop(d) => d.fmt(f),
             Self::Query(q) => q.fmt(f),
             Self::Topology(t) => t.fmt(f),
             Self::Surface(s) => s.fmt(f),
@@ -1237,6 +1272,12 @@ impl From<fill::FillFailure> for Reason {
 impl From<datum::DatumFailure> for Reason {
     fn from(d: datum::DatumFailure) -> Self {
         Self::Datum(d)
+    }
+}
+
+impl From<develop::DevelopFailure> for Reason {
+    fn from(d: develop::DevelopFailure) -> Self {
+        Self::Develop(d)
     }
 }
 
@@ -1470,6 +1511,15 @@ pub enum ErrorKind {
     /// support, or a side edge that stays on the curved face
     /// ([`crate::error::blend::BlendFailure::SplitEndSupportNotPlanar`]).
     SplitEndNotPlanar = 133,
+    /// The edges of a fillet's corner could not be computed: the corner step of the fillet
+    /// executive found no edges where the rounds meeting at a corner cross ("Fillet Corner
+    /// Error: Corner Edge Computation Failure"), where the round's rows meet the corner's
+    /// faces or where a closed round's end row misses its start at its join (#3459). The
+    /// executive's step failing, named apart from its other steps so a caller can tell it from
+    /// them by its kind ([`crate::error::blend::BlendFailure::CornerEdgesNotComputed`]):
+    /// neither a defect nor a refusal on its own, as [`ErrorKind::Failed`] is not, so the
+    /// kept cause decides.
+    CornerEdgesNotComputed = 134,
     /// An offset face's offset folds: the wall is thicker than a radius of curvature.
     OffsetFolds = 200,
     /// Loops of an offset face touch without crossing: the offset walls would meet.
@@ -1641,6 +1691,7 @@ impl ErrorKind {
             Self::NotARemovableFillet => "not_a_removable_fillet",
             Self::SideEdgeDegenerate => "side_edge_degenerate",
             Self::SplitEndNotPlanar => "split_end_not_planar",
+            Self::CornerEdgesNotComputed => "corner_edges_not_computed",
             Self::OffsetFolds => "offset_folds",
             Self::OffsetWallsTouch => "offset_walls_touch",
             Self::OffsetLoopsCross => "offset_loops_cross",
@@ -1807,6 +1858,7 @@ impl SolidError {
             | Self::RoundRefused { code, .. } => Some(*code),
             Self::Failed(f) => Some(f.status),
             Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1841,6 +1893,68 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
+            | Self::NotFound { .. }
+            | Self::Degenerate { .. }
+            | Self::NotConverged { .. }
+            | Self::Unsupported { .. }
+            | Self::PortInvariant { .. }
+            | Self::PreparationRequired { .. }
+            | Self::Cancelled { .. }
+            | Self::OutOfFuel { .. }
+            | Self::FaceTrimsUnavailable { .. }
+            | Self::UnsureRegion { .. }
+            | Self::ExtendRefused { .. }
+            | Self::DefinitionNotCertified { .. }
+            | Self::Unported { .. } => false,
+        }
+    }
+
+    /// True when the error is a routine's failure that answers with an `SmStatus` the way a
+    /// [`SolidError::Upstream`] does: an `Upstream` (a status not typed yet), or a
+    /// [`SolidError::Failed`] whose reason replaced an `Upstream` site (the reasons
+    /// [`SolidError::upstream_status`] lists). Named on the variant and the reason without
+    /// reading the status, and `upstream_status()` reads the status through it, so it is
+    /// true exactly when `upstream_status()` is `Some`. Unlike
+    /// [`SolidError::is_operation_failure`] it is false for a [`Reason::Failed`] phrase, the
+    /// refused blends and the causes that never replaced a status. Callers that skip a call failing
+    /// this way use it (RFC 0024 step 2d). Both matches are exhaustive, so a new variant or
+    /// reason is decided here.
+    #[must_use]
+    pub const fn is_failed_routine(&self) -> bool {
+        match self {
+            Self::Upstream { .. } => true,
+            Self::Failed(f) => match &f.reason {
+                Reason::Nurbs(nurbs::NurbsFailure::BSpline(_))
+                | Reason::Intersect(_)
+                | Reason::Primitive(_)
+                | Reason::Mass(_)
+                | Reason::Heal(_)
+                | Reason::Geom(_)
+                | Reason::Query(_)
+                | Reason::Topology(_)
+                | Reason::Surface(_) => true,
+                Reason::Sweep(w) => w.replaces_upstream_status(),
+                Reason::Curve(c) => c.replaces_upstream_status(),
+                Reason::Offset(o) => o.replaces_upstream_status(),
+                Reason::Blend(b) => b.replaces_upstream_status(),
+                Reason::Failed(_)
+                | Reason::Nurbs(_)
+                | Reason::Boolean(_)
+                | Reason::Defeature(_)
+                | Reason::Datum(_)
+                | Reason::Develop(_)
+                | Reason::Fill(_)
+                | Reason::Teeth(_)
+                | Reason::Threads(_)
+                | Reason::FootPastDomainEnd { .. }
+                | Reason::EdgeOffItsFaces { .. } => false,
+            },
+            Self::FilletRefused { .. }
+            | Self::BlendRefused { .. }
+            | Self::RoundRefused { .. }
+            | Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1869,28 +1983,14 @@ impl SolidError {
     /// [`offset::OffsetFailure::replaces_upstream_status`],
     /// [`blend::BlendFailure::replaces_upstream_status`])). The callers that branch on an
     /// upstream status use it so that they treat both alike; it goes with `Upstream` in
-    /// the last PR of the typed-errors work.
+    /// the last PR of the typed-errors work. Which errors have one is
+    /// [`SolidError::is_failed_routine`]; the status is then [`SolidError::sm_status`]'s.
     #[must_use]
     pub fn upstream_status(&self) -> Option<i32> {
-        match self {
-            Self::Upstream { code, .. } => Some(*code),
-            Self::Failed(f) => match &f.reason {
-                Reason::Nurbs(nurbs::NurbsFailure::BSpline(_))
-                | Reason::Intersect(_)
-                | Reason::Primitive(_)
-                | Reason::Mass(_)
-                | Reason::Heal(_)
-                | Reason::Geom(_)
-                | Reason::Query(_)
-                | Reason::Topology(_)
-                | Reason::Surface(_) => Some(f.status),
-                Reason::Sweep(w) if w.replaces_upstream_status() => Some(f.status),
-                Reason::Curve(c) if c.replaces_upstream_status() => Some(f.status),
-                Reason::Offset(o) if o.replaces_upstream_status() => Some(f.status),
-                Reason::Blend(b) if b.replaces_upstream_status() => Some(f.status),
-                _ => None,
-            },
-            _ => None,
+        if self.is_failed_routine() {
+            self.sm_status()
+        } else {
+            None
         }
     }
 
@@ -1973,9 +2073,9 @@ impl SolidError {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::InvalidInput { .. } | Self::DefinitionNotCertified { .. } => {
-                ErrorKind::InvalidInput
-            }
+            Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
+            | Self::DefinitionNotCertified { .. } => ErrorKind::InvalidInput,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::Degenerate { .. } => ErrorKind::Degenerate,
             Self::NotConverged { .. } => ErrorKind::NotConverged,
@@ -2091,6 +2191,21 @@ impl SolidError {
         self.failure().and_then(|f| f.fit)
     }
 
+    /// This error followed by the refusal of a retry that ran after it, which `what` names
+    /// ([`Failure::retry`]), for a [`SolidError::Failed`] whose message the retry's does not
+    /// repeat. What failed, its class and its status stay this error's own; other errors,
+    /// and a retry with the same message, are returned as they are.
+    #[must_use]
+    pub fn with_retry(self, what: &'static str, retry: Self) -> Self {
+        match self {
+            Self::Failed(mut f) if retry.to_string() != f.to_string() => {
+                f.retry = Some((what, retry));
+                Self::Failed(f)
+            }
+            other => other,
+        }
+    }
+
     /// This error with the empty slots of its site filled from `site` (a
     /// [`SolidError::Failed`]; other errors carry no site and are returned as they are). A
     /// slot already set is kept and nothing else changes, so a caller fills what it knows on
@@ -2200,6 +2315,7 @@ impl SolidError {
             | Self::Cancelled { operation }
             | Self::OutOfFuel { operation, .. } => operation,
             Self::Failed(f) => f.operation,
+            Self::MeshTopology { .. } => "reconstruct mesh",
             Self::Unported { upstream, .. } => upstream,
         }
     }
@@ -2218,6 +2334,7 @@ impl SolidError {
             Self::BlendRefused { refusal, .. } => Some(refusal.entity()),
             Self::Failed(f) => f.entity,
             Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
             | Self::NotConverged { .. }
             | Self::Unsupported { .. }
             | Self::PortInvariant { .. }
@@ -2531,6 +2648,40 @@ mod tests {
              offset face run along one another, so the offset walls would meet there"
         );
         assert_eq!(walls_touch(None).entity(), None);
+    }
+
+    #[test]
+    fn a_failure_shows_the_refusal_of_the_retry_after_it_without_taking_its_class() {
+        let first = walls_touch(Some(FaceId::from_index(3)));
+        let retry = walls_touch(Some(FaceId::from_index(5)));
+        let e = first
+            .clone()
+            .with_retry("with the seams turned clear", retry.clone());
+        assert_eq!(
+            e.to_string(),
+            format!("{first}; with the seams turned clear: {retry}")
+        );
+        // what failed stays the first failure's: its class, status, entity and causes
+        assert_eq!(e.kind(), first.kind());
+        assert_eq!(e.sm_status(), first.sm_status());
+        assert_eq!(e.entity(), first.entity());
+        assert_eq!(e.cause(), None);
+        assert_eq!(e.root_cause(), &e);
+        // a retry refused with the same message adds nothing
+        assert_eq!(
+            first
+                .clone()
+                .with_retry("with the seams turned clear", first.clone()),
+            first
+        );
+        // an error that is not a failure carries no retry
+        let cancelled = SolidError::Cancelled { operation: "shell" };
+        assert_eq!(
+            cancelled
+                .clone()
+                .with_retry("with the seams turned clear", retry),
+            cancelled
+        );
     }
 
     #[test]
@@ -2884,6 +3035,11 @@ mod tests {
             ),
             (ErrorKind::SideEdgeDegenerate, 132, "side_edge_degenerate"),
             (ErrorKind::SplitEndNotPlanar, 133, "split_end_not_planar"),
+            (
+                ErrorKind::CornerEdgesNotComputed,
+                134,
+                "corner_edges_not_computed",
+            ),
             (ErrorKind::OffsetFolds, 200, "offset_folds"),
             (ErrorKind::OffsetWallsTouch, 201, "offset_walls_touch"),
             (ErrorKind::OffsetLoopsCross, 202, "offset_loops_cross"),
@@ -2941,11 +3097,12 @@ mod tests {
                 ErrorKind::NotARemovableFillet => 46,
                 ErrorKind::SideEdgeDegenerate => 47,
                 ErrorKind::SplitEndNotPlanar => 48,
-                ErrorKind::OffsetFolds => 49,
-                ErrorKind::OffsetWallsTouch => 50,
-                ErrorKind::OffsetLoopsCross => 51,
-                ErrorKind::OffsetEdgeVanishes => 52,
-                ErrorKind::OffsetCollapses => 53,
+                ErrorKind::CornerEdgesNotComputed => 49,
+                ErrorKind::OffsetFolds => 50,
+                ErrorKind::OffsetWallsTouch => 51,
+                ErrorKind::OffsetLoopsCross => 52,
+                ErrorKind::OffsetEdgeVanishes => 53,
+                ErrorKind::OffsetCollapses => 54,
             }
         };
         for (i, &(kind, code, name)) in PINNED.iter().enumerate() {
@@ -2959,13 +3116,22 @@ mod tests {
             "codes are unique and ascending"
         );
         // the blend's classes: 101 to 127 are the record's numbers less 200, with no gap; 128
-        // to 133 follow them
+        // to 134 follow them
         let blend: Vec<u16> = PINNED
             .iter()
             .map(|r| r.1)
             .filter(|c| (101..200).contains(c))
             .collect();
-        assert_eq!(blend, (101..=133).collect::<Vec<u16>>());
+        assert_eq!(blend, (101..=134).collect::<Vec<u16>>());
+        // 134, a step of the executive that failed at a corner's edges, classes nothing, as the
+        // executive's other steps (Failed) do not: the cause it keeps decides
+        let corner = ErrorKind::CornerEdgesNotComputed;
+        assert!(
+            !corner.is_defect()
+                && !corner.is_refusal()
+                && !corner.sized()
+                && !corner.is_port_failure()
+        );
         // defects, refusals and the sized ones
         let defects = [115, 125, 126, 127];
         let unsized_refusals = [102, 128, 130, 131, 132, 133];
@@ -3696,6 +3862,161 @@ mod tests {
         }
     }
 
+    /// `is_failed_routine` names, without reading a status, the errors `upstream_status()`
+    /// gave a status before it read it through the predicate: `Upstream`, and a `Failed`
+    /// whose reason replaced an `Upstream` site. One error per variant and per reason (a
+    /// sweep, curve and offset cause on each side of its own predicate; every blend cause
+    /// replaced a status), and `upstream_status()` is the status exactly for those (RFC 0024
+    /// step 2d).
+    #[test]
+    fn a_failed_routine_is_what_upstream_status_reads() {
+        use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::{BlendRefusal, FitKind, FitSize};
+        use crate::surface::extend::ExtendRefusal;
+
+        let (op, edge, face) = ("op", EdgeId::from_index(3), FaceId::from_index(4));
+        let failed = |reason: Reason| Failure::new(op, reason).into_error();
+        let routines = [
+            SolidError::Upstream {
+                operation: op,
+                code: SM_ERR_INVALID_INPUT,
+                entity: None,
+            },
+            failed(nurbs::NurbsFailure::BSpline(nurbs::BSplineFailure::ArcKindUnsupported).into()),
+            failed(intersect::IntersectFailure::AbstractLocalSolver.into()),
+            failed(primitive::PrimitiveFailure::AxisInsideFace.into()),
+            failed(mass::MassFailure::EdgeCurveSingular.into()),
+            failed(heal::HealFailure::ChangesStillTracked.into()),
+            failed(geom::GeomFailure::BoxNotSetUp.into()),
+            failed(query::QueryFailure::BoundOverflows.into()),
+            failed(topology::TopologyFailure::AbsorbedCurveAtNoFiniteDistance.into()),
+            failed(surface::SurfaceFailure::AltCachesFull.into()),
+            failed(sweep::SweepFailure::BaseCurveEndsCoincide.into()),
+            failed(curve::CurveFailure::AuxiliaryVectorZero.into()),
+            failed(offset::OffsetFailure::Failed("x").into()),
+            failed(blend::BlendFailure::Failed("x").into()),
+        ];
+        let others = [
+            failed(Reason::Failed("x")),
+            failed(nurbs::NurbsFailure::Knots.into()),
+            failed(boolean::BooleanFailure::CoincidenceUnresolved.into()),
+            failed(defeature::DefeatureFailure::LoopNotPlanar.into()),
+            failed(datum::DatumFailure::ParallelPlanes.into()),
+            failed(develop::DevelopFailure::NotExactClass.into()),
+            failed(fill::FillFailure::NoTouchingLine.into()),
+            failed(
+                teeth::TeethFailure::OutOfRange {
+                    what: "module",
+                    value: -1.0,
+                    above: 0.0,
+                    up_to: 100.0,
+                }
+                .into(),
+            ),
+            failed(threads::ThreadFailure::NotFinite { what: "diameter" }.into()),
+            failed(Reason::FootPastDomainEnd {
+                support: 0,
+                s: [0.0, 1.0],
+                uv: [[0.0, 1.0], [0.0, 1.0]],
+                domain: [[0.0, 0.5], [0.0, 1.0]],
+            }),
+            failed(Reason::EdgeOffItsFaces {
+                gap: 1e-3,
+                bound: 1e-4,
+                tolerance: 1e-6,
+            }),
+            failed(sweep::SweepFailure::LoftEndAngle { end: 0, angle: 2.0 }.into()),
+            failed(curve::CurveFailure::OffsetCurveOutsideModel.into()),
+            failed(offset::OffsetFailure::FacesApart { face }.into()),
+            SolidError::FilletRefused {
+                operation: op,
+                code: SM_ERR,
+                entity: Some(EntityRef::Edge(edge)),
+                reason: None,
+                fit: FitSize {
+                    size: 3.0,
+                    edge: Some(edge),
+                    kind: FitKind::Radius,
+                },
+            },
+            BlendRefusal::RoundTooSmall {
+                edge,
+                turn: 0.1,
+                tolerance: 1e-6,
+                smallest_radius: 1e-5,
+            }
+            .error(op, SM_ERR_INVALID_INPUT),
+            SolidError::RoundRefused {
+                operation: op,
+                code: SM_ERR,
+                refusal: RoundRefusal::LawRadiusUnusable {
+                    at: 2.0,
+                    radius: f64::INFINITY,
+                },
+            },
+            SolidError::invalid_input(op, "x"),
+            SolidError::MeshTopology {
+                open: 1,
+                nonmanifold: 0,
+                inconsistent: 0,
+                start: [0.0; 3],
+                end: [1.0, 0.0, 0.0],
+            },
+            SolidError::NotFound {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::Degenerate {
+                operation: op,
+                entity: None,
+            },
+            SolidError::NotConverged {
+                operation: op,
+                iterations: 9,
+            },
+            SolidError::UnsureRegion {
+                operation: op,
+                region: RegionId::from_index(1),
+            },
+            SolidError::Unsupported {
+                operation: op,
+                reason: "x",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::port_invariant(op, "owner"),
+            SolidError::PreparationRequired { operation: op },
+            SolidError::cancelled(op),
+            SolidError::OutOfFuel {
+                operation: op,
+                spent: 11,
+                limit: 10,
+            },
+            SolidError::ExtendRefused {
+                operation: op,
+                refusal: ExtendRefusal::WeightVanishes,
+                distance: Some(1.0),
+            },
+            SolidError::DefinitionNotCertified {
+                operation: op,
+                face: EntityRef::Face(face),
+                eps: 1e-9,
+            },
+            SolidError::unported("X::y", "geom.x"),
+        ];
+        for e in &routines {
+            assert!(e.is_failed_routine(), "{e:?}");
+            assert!(e.sm_status().is_some(), "{e:?}");
+            assert_eq!(e.upstream_status(), e.sm_status(), "{e:?}");
+        }
+        for e in &others {
+            assert!(!e.is_failed_routine(), "{e:?}");
+            assert_eq!(e.upstream_status(), None, "{e:?}");
+        }
+    }
+
     /// A round's refusal is of class `Failed` whatever status it carries (it is built with
     /// `SM_ERR` only), and the status is kept; a blend refusal still takes its status's
     /// class, which varies with the site for one refusal (#21871).
@@ -3730,6 +4051,7 @@ mod tests {
             face,
             distance: -11.0,
             largest: 10.0,
+            at: None,
         };
         assert_eq!(folds.comparison_status(), SM_ERR);
         assert_eq!(folds.kind(), ErrorKind::OffsetFolds);

@@ -26,6 +26,10 @@ macro_rules! layout_preferences {
             /// The Browser draws no Construction folder (except while searching): the History lists the
             /// construction planes, axes and points, so they are not shown twice. Off by default.
             browser_hide_construction_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser draws no Features folder (except while searching): the History panel lists the
+            /// features, so they are not shown twice. No effect with the History in the Browser, which
+            /// has no Features folder. Off by default.
+            browser_hide_features_folder: bool = false, PAGE_LAYOUT;
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
@@ -143,8 +147,8 @@ macro_rules! layout_preferences {
             remember_toolbar_tab: bool = false, PAGE_LAYOUT;
             /// Ribbon tooltips show a tool's description where it has one. On by default, as before.
             ribbon_help: bool = true, PAGE_LAYOUT;
-            /// Legacy serialized choice, retained so old preference files still load.
-            /// Command menus now use the shared compact menu rows.
+            /// Show the ribbon's panel drop-downs as a grid of large icons, their names in the tooltips,
+            /// instead of the shared menu's rows (#4739, #25167).
             ribbon_icon_grid: bool = false, PAGE_LAYOUT;
             /// Show command names beneath ribbon icons, independently of workspace layout.
             ribbon_labels: bool = true, PAGE_LAYOUT;

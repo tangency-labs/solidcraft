@@ -181,7 +181,7 @@ impl SolveApp {
             }
             Err(()) => {
                 complete(self, None);
-                self.set_status(self.tr("file.picker_unavailable").to_string(), true);
+                self.set_status(tr!(self, "file.picker_unavailable").to_string(), true);
                 return;
             }
         };
@@ -194,7 +194,7 @@ impl SolveApp {
             Ok(path) => complete(app, path),
             Err(()) => {
                 complete(app, None);
-                app.set_status(app.tr("file.picker_unavailable").to_string(), true);
+                app.set_status(tr!(app, "file.picker_unavailable").to_string(), true);
             }
         });
     }

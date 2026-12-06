@@ -2,8 +2,8 @@
 //! made before the interface existed, its refusal's words kept whole.
 
 use solidcore_ops::{affine as ops, prism};
-use solidcore_record::{Loop2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
 use super::Solidcore;
 
@@ -57,6 +57,14 @@ impl Affine for Solidcore {
 
     fn inverse(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused> {
         ops::inverse(matrix).map_err(refused)
+    }
+
+    fn inverse_unchecked(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused> {
+        ops::inverse_unchecked(matrix).map_err(refused)
+    }
+
+    fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>> {
+        solidcore_ops::spline::solve_banded(size, band, rows, right, least_pivot)
     }
 
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
@@ -181,8 +189,49 @@ impl Affine for Solidcore {
         prism::loop_holds(lp, p)
     }
 
+    fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {
+        Some(match prism::loop_placement(a, b, tol)? {
+            prism::LoopPlacement::Inside => LoopPlacement::Inside,
+            prism::LoopPlacement::Outside => LoopPlacement::Outside,
+            prism::LoopPlacement::Coincident => LoopPlacement::Coincident,
+            prism::LoopPlacement::Crossing => LoopPlacement::Crossing,
+        })
+    }
+
+    fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+        prism::region_extent_along(region, d, eps)
+    }
+
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<SignedArea, AffineRefused> {
+        prism::loop_area(lp).map(|a| SignedArea { value: a.value, bound: a.bound }).map_err(AffineRefused)
+    }
+
+    fn segment_point(&self, seg: &Seg2, t: f64) -> Vec2 {
+        prism::segment_point(seg, t)
+    }
+
+    fn loop_crosses_itself(&self, lp: &Loop2, tol: f64) -> Option<bool> {
+        prism::loop_crosses_itself(lp, tol)
+    }
+
+    fn points_along_segment(&self, a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64> {
+        solidcore_ops::line_split::points_along_segment(a, b, points, tol)
+    }
+
+    fn opposed_segment_splits(&self, support: [Vec2; 2], mate: [Vec2; 2], existing: &[f64], tol: f64) -> Option<([Vec2; 2], [Option<f64>; 2])> {
+        solidcore_ops::line_split::opposed_segment_splits(support, mate, existing, tol)
+    }
+
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64> {
         prism::segment_distance(seg, p)
+    }
+
+    fn segment_crossings(&self, a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+        prism::segment_crossings(a, b)
+    }
+
+    fn loop_distance(&self, a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64> {
+        prism::loop_distance(a, b, tolerance)
     }
 
     fn same_circle(&self, a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool {
