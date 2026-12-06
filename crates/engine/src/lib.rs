@@ -1156,6 +1156,11 @@ pub struct Session {
     /// save leaves them out of the file and an opened design starts without them. The user's,
     /// like `param_check`, so it survives opening and starting designs.
     pub keep_print_faces: bool,
+    /// The user's own shop rules profiles (#20113), offered by `sheet.check_shop` beside the built-in
+    /// one. A host preference, never saved in a design: the app holds them in its preferences and
+    /// hands them over, and scripts and the command line keep what they save for the session. Kept
+    /// when a design is opened or started, like `keep_print_faces`.
+    pub shop_presets: doc::shop_presets::Presets,
     /// The local appearance library the user keeps (the Appearance panel's, a
     /// `solidcraft-library` file): `appearance.assign` finds a look in it by name when the
     /// built-in library has none (#23643). The app sets it from its preference before each
@@ -2011,6 +2016,7 @@ impl Session {
             param_check: schema::ParamCheck::Off,
             easyprint_upload: None,
             keep_print_faces: true,
+            shop_presets: Default::default(),
             appearance_library: None,
             linked_bodies: true,
             live_links: None,
@@ -2133,6 +2139,7 @@ impl Session {
         let param_check = self.param_check;
         let easyprint_upload = self.easyprint_upload.take();
         let keep_print_faces = self.keep_print_faces;
+        let shop_presets = std::mem::take(&mut self.shop_presets);
         let appearance_library = self.appearance_library.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
@@ -2171,6 +2178,7 @@ impl Session {
         self.param_check = param_check;
         self.easyprint_upload = easyprint_upload;
         self.keep_print_faces = keep_print_faces;
+        self.shop_presets = shop_presets;
         self.appearance_library = appearance_library;
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
@@ -5079,6 +5087,7 @@ impl Session {
             param_check: self.param_check,
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,
+            shop_presets: self.shop_presets.clone(),
             appearance_library: self.appearance_library.clone(),
             linked_bodies: self.linked_bodies,
             live_links: None,

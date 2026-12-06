@@ -359,6 +359,16 @@ fn distance_to_a_line_or_an_arc_is_exact_and_a_curve_has_none() {
     // Not a number: none, never a NaN.
     assert_eq!(line.distance_to(p(f64::NAN, 1.0)), None);
     assert_eq!(arc.distance_to(p(f64::INFINITY, 0.0)), None);
+    // A segment that is not a number has none even when the point is its centre (the radius
+    // would answer alone): the finite arc keeps its answer.
+    let broken = Seg2::Arc {
+        center: p(0.0, 0.0),
+        radius: 5.0,
+        start: 0.0,
+        sweep: f64::NAN,
+    };
+    assert_eq!(broken.distance_to(p(0.0, 0.0)), None);
+    assert_eq!(arc.distance_to(p(0.0, 0.0)), Some(5.0));
 }
 
 #[test]

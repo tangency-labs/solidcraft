@@ -1,1 +1,2 @@
+assets/sheet-metal/shop-rules.json
 assets/sheet-metal/standard-library.json
