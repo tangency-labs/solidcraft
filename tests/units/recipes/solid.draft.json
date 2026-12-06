@@ -1,0 +1,414 @@
+[
+  {
+    "call": {
+      "command": "solid.draft",
+      "params": {
+        "angle": "5 deg",
+        "faces": [
+          [
+            50.8,
+            "$V",
+            12.7
+          ]
+        ],
+        "neutral": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            0,
+            0,
+            "0.5 in"
+          ]
+        }
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 51.911106,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.draft): invalid parameters for `solid.draft`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.draft",
+      "params": {
+        "angle": "5 deg",
+        "faces": [
+          {
+            "point": [
+              50.8,
+              "$V",
+              12.7
+            ]
+          }
+        ],
+        "neutral": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            0,
+            0,
+            "0.5 in"
+          ]
+        }
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>.point",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 51.911106,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.draft): invalid parameters for `solid.draft`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.draft",
+      "params": {
+        "angle": "5 deg",
+        "faces": [
+          [
+            25.4,
+            50.8,
+            12.7
+          ]
+        ],
+        "neutral": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".neutral<Plane>.origin",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 50.821872,
+        "text": 50.821872,
+        "unit": 51.355553
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.draft",
+      "params": {
+        "angle": "5 deg",
+        "faces": [
+          [
+            25.4,
+            50.8,
+            12.7
+          ]
+        ],
+        "neutral": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".neutral<Plane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 50.821872,
+        "text": 50.821872,
+        "unit": 51.355553
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.draft",
+      "params": {
+        "angle": "5 deg",
+        "faces": [
+          [
+            25.4,
+            25.4,
+            25.4
+          ]
+        ],
+        "neutral": {
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".neutral<Plane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 25.421872,
+        "text": 25.421872,
+        "unit": 25.955553
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.draft",
+      "params": {
+        "angle": "5 deg",
+        "faces": [
+          [
+            50.8,
+            25.4,
+            12.7
+          ]
+        ],
+        "neutral": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        }
+      }
+    },
+    "field": ".neutral<Plane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 50.821872,
+        "text": 50.821872,
+        "unit": 51.355553
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.draft",
+      "params": {
+        "angle": "5 deg",
+        "faces": [
+          [
+            25.4,
+            50.8,
+            12.7
+          ]
+        ],
+        "neutral": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".neutral<Plane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 50.821872,
+        "text": 50.821872,
+        "unit": 51.355553
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

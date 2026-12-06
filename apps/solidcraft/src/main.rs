@@ -62,7 +62,7 @@ mod window_fit;
 mod winit_pointers;
 
 use solidcraft_engine::{Session, io};
-use solidcraft_ui_egui::{Services, SolveApp};
+use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
 /// (a gone monitor, another scale, a taskbar edge). Sizes are in points, the work area in pixels.
@@ -1168,15 +1168,22 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
     Services {
-        pick_open: Some(Box::new(move |first: &[&str]| {
+        pick_open: Some(Box::new(move |filters: &[OpenFilter]| {
             // The chooser that opens may not be the desktop's own (#10159).
             #[cfg(target_os = "linux")]
             desktop_chooser::note_opening(&chooser_ctx);
-            // The file type the command reads comes first, so the picker opens on it (#1801).
+            // The groups the command names come first, so the picker opens on the first of them:
+            // the file type it reads, named after its extensions, or the kinds of file a person
+            // picks one of (Insert PCB's boards) (#1801, #26309).
             let mut dialog = open_folder.start(DialogKind::Open, open_parent.clone());
-            if !first.is_empty() {
-                let label = first.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ");
-                dialog = dialog.add_filter(label, &case_variants(first));
+            for filter in filters {
+                let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+                let label = if filter.label.is_empty() {
+                    filter.extensions.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ")
+                } else {
+                    filter.label.clone()
+                };
+                dialog = dialog.add_filter(label, &case_variants(&extensions));
             }
             // The groups come from the format registry, so a new format joins this dialog by itself.
             // Installed importer plugins read more kinds of file: they join "everything" and add
@@ -1257,15 +1264,16 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
             Box::pin(async move { folder.answer_folder(future.await) })
         })),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| {
-            let design = exts == [io::DESIGN_EXT, "json"];
-            let kind = if design { DialogKind::Design } else { DialogKind::Export };
+            // A design's Save As offers each type a design is saved as (`.sc`, `.scprt`, `.scasm`,
+            // plain JSON), the name's own first; a drawing file's, `.scdwg`.
+            let design = exts == io::formats::DESIGN_SAVE_EXTS;
+            let drawing = exts == [io::DRAWING_EXT];
+            let kind = if design || drawing { DialogKind::Design } else { DialogKind::Export };
             let dialog = save_folder.start(kind, parent.clone()).set_file_name(name);
             let dialog = if design {
-                if name.ends_with(".json") {
-                    dialog.add_filter("Plain JSON design", &["json"]).add_filter("SolidCraft container", &[io::DESIGN_EXT])
-                } else {
-                    dialog.add_filter("SolidCraft container", &[io::DESIGN_EXT]).add_filter("Plain JSON design", &["json"])
-                }
+                io::formats::design_save_filters(name).into_iter().fold(dialog, |dialog, (label, ext)| dialog.add_filter(label, &[ext]))
+            } else if drawing {
+                dialog.add_filter(io::formats::design_type_label(io::DRAWING_EXT), exts)
             } else if exts.is_empty() {
                 // A folder named by the user (an SDF model): no filter, so nothing is appended.
                 dialog
@@ -1473,7 +1481,8 @@ fn agent_http_stream(
 fn easyprint_upload(name: &str, bytes: Vec<u8>, done: std::sync::mpsc::Sender<Result<String, String>>) {
     use solidcraft_engine::easyprint;
     let name = name.to_string();
-    std::thread::spawn(move || {
+    let refused = done.clone();
+    let spawned = std::thread::Builder::new().name("easyprint upload".into()).spawn(move || {
         let (content_type, body) = easyprint::multipart(&name, &bytes);
         let request = solidcraft_ui_egui::agent_chat::backend::HttpRequest {
             method: "POST",
@@ -1484,6 +1493,10 @@ fn easyprint_upload(name: &str, bytes: Vec<u8>, done: std::sync::mpsc::Sender<Re
         };
         let _ = done.send(agent_http(&request).and_then(|(status, body)| easyprint::parse_import_response(status, &body)));
     });
+    // No thread to upload on: answer the failure now, or the upload would wait forever.
+    if let Err(e) = spawned {
+        let _ = refused.send(Err(e.to_string()));
+    }
 }
 
 /// Secrets in the system keychain: API keys (service "SolidCraft agent chat", one entry per
@@ -1997,8 +2010,18 @@ fn main() -> eframe::Result {
     // The log on disk, which a problem report attaches the end of (`log_file`); the run
     // before's log is kept beside it. After the hand-off above: a launch that only passes its
     // files to the running window must not move that window's log aside.
-    if let Some(dir) = solidcraft_engine::recovery::data_dir() {
-        solidcraft_ui_egui::log_file::install(&dir.join("logs"));
+    // An organization's `LogFolder` policy moves it; when that folder can't be written the log
+    // stays in the data folder and says so. Read here because the logger comes first: the app's
+    // own read of the policy later logs any value it ignores.
+    let managed = solidcraft_ui_egui::policy::load().log_folder().map(std::path::Path::to_path_buf);
+    let moved = managed.as_deref().and_then(solidcraft_ui_egui::log_file::install);
+    if moved.is_none() {
+        if let Some(dir) = solidcraft_engine::recovery::data_dir() {
+            solidcraft_ui_egui::log_file::install(&dir.join("logs"));
+        }
+        if let Some(folder) = &managed {
+            log::warn!("policy: LogFolder {} can't be written; the log stays in the data folder", folder.display());
+        }
     }
     log::info!("SolidCraft {} ({}) started", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
     // `--max-file-size 2GB`: the largest files this run reads, over Preferences, never saved (#4086).
@@ -2210,8 +2233,13 @@ fn main() -> eframe::Result {
         log::warn!("{note}");
         notes.push(note);
     }
-    // Crashes leave a report in the crash folder (solidcraft_engine::crash, docs/crash-reports.md).
+    // The administrator's policy, read once here: it may turn crash capture off, and the app
+    // keeps it below.
+    let policy = solidcraft_ui_egui::policy::load();
+    // Crashes leave a report in the crash folder (solidcraft_engine::crash, docs/crash-reports.md),
+    // unless the policy turns them off: then nothing is captured, natively either.
     let crashed = solidcraft_engine::crash::default_dir()
+        .filter(|_| policy.allows("crash_reports"))
         .map(|dir| {
             let build = solidcraft_engine::crash::Build {
                 version: solidcraft_ui_egui::help::VERSION,
@@ -2399,7 +2427,7 @@ fn main() -> eframe::Result {
             app.share_plugin_grants();
         }
         // The administrator's policy holds in safe mode too.
-        app.policy = solidcraft_ui_egui::policy::load();
+        app.policy = policy;
         solidcraft_ui_egui::policy::enforce(&mut app);
         // A person with no saved settings gets the organization's settings profile, once. Safe
         // mode keeps to the defaults, so it does not import the optional customization.

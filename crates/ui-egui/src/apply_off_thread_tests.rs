@@ -664,6 +664,7 @@ fn a_section_stack_is_computed_beside_the_window() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -709,6 +710,7 @@ fn imported_mesh_for_conversion() -> Harness {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -761,4 +763,119 @@ fn cancelling_convert_mesh_while_it_computes_keeps_the_mesh() {
     h.frames(2);
     assert_eq!(h.app.session.doc.to_json(), before);
     assert!(h.app.session.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// Frames until the window's preview of exactly what OK runs is in.
+fn until_previewed(h: &mut Harness) {
+    // The preview's round runs on a worker thread; the ceiling is only for one that never comes.
+    let began = std::time::Instant::now();
+    loop {
+        h.frame();
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        if h.app.preview.evaluated_for(&cmds, h.app.session.revision).is_some() {
+            break;
+        }
+        assert!(h.app.preview.busy || h.app.preview.error.is_none(), "the preview failed: {:?}", h.app.preview.error);
+        assert!(began.elapsed() < Duration::from_secs(300), "no preview");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Open the round `Round` for editing, set its radius to `radius` mm and wait for its preview
+/// of exactly what OK will run (#27101). The preview of the round as it was is waited for first,
+/// so no preview left behind for older inputs still builds afterwards.
+fn edit_round(h: &mut Harness, radius: &str) {
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Round"}})).unwrap();
+    until_previewed(h);
+    let Some(crate::dialogs::Kind::Fillet { radius: r, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the round's window") };
+    *r = radius.into();
+    until_previewed(h);
+}
+
+/// Features built so far by this design's models: the window's, its previews', OK's (they
+/// share one evaluation cache, [`solidcraft_engine::doc::EvalCache::built`]).
+fn built(h: &Harness) -> usize {
+    h.app.session.model.cache.lock().unwrap().built
+}
+
+/// Whether this machine has one core, saying that `test` is skipped there: with one core the
+/// feature checks run in line, and OK builds a round again rather than take its preview's build
+/// (#27101), whose check it could only run beside the evaluation.
+fn one_core(test: &str) -> bool {
+    let one = std::thread::available_parallelism().map_or(1, usize::from) < 2;
+    if one {
+        eprintln!("{test}: skipped: one core, the feature checks run in line and OK builds the round again");
+    }
+    one
+}
+
+/// #27101: OK after a fillet's live preview takes the preview's round and only checks it: the
+/// edit builds the round once, for the preview, and OK builds it no more. The round is the one
+/// asked for: the rim's round takes the ring outside a quarter circle of radius r off the corner,
+/// its area r²(1 - π/4), its centroid r/(6(1 - π/4)) out from the round's centre line (Pappus).
+#[test]
+fn ok_takes_the_previews_round_and_builds_it_no_more() {
+    if one_core("ok_takes_the_previews_round_and_builds_it_no_more") {
+        return;
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"})).unwrap();
+    h.frames(2);
+    let edit = built(&h);
+    edit_round(&mut h, "5");
+    let ok = built(&h);
+    assert!(ok > edit, "the preview builds the round");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(built(&h), ok, "OK built the round again: the edit builds it only for its preview");
+    assert_eq!(h.app.session.doc.marker, None);
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let (big, r) = (20.0_f64, 5.0_f64);
+    let area = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let centroid = big - r + r / (6.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+    let expected = std::f64::consts::PI * big * big * 30.0 - 2.0 * std::f64::consts::PI * centroid * area;
+    assert!((volume - expected).abs() < expected * 1e-5, "{volume} != {expected}");
+}
+
+/// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
+/// its face) previews, unchecked; OK takes that build, its check refuses it, and the window says
+/// exactly what OK says when it builds the round itself.
+#[test]
+fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
+    if one_core("ok_refuses_the_previews_round_with_the_words_building_it_gives") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("solidcraft-27101-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.step");
+    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
+    let import = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).unwrap().id;
+    h.app.session.model.result(import).and_then(|r| r.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+    h.frames(2);
+    // Made with the check off: on this part the check refuses a round (its input already fails it).
+    h.app.preferences.validation = solidcraft_engine::kernel::Validation::Off;
+    h.frames(1);
+    h.app.run("solid.fillet", json!({"edges": [[10, 30, 10]], "radius": 1, "body": "Bloco", "name": "Round"})).unwrap();
+    h.app.preferences.validation = solidcraft_engine::kernel::Validation::EachFeature;
+    h.frames(1);
+    edit_round(&mut h, "1.5");
+    let ok = built(&h);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    let refused = h.app.dialog.as_ref().and_then(|d| d.error.clone()).expect("OK is refused");
+    assert!(refused.contains("SMLib's check refuses the result"), "{refused}");
+    assert_eq!(built(&h), ok, "OK took the preview's round");
+    // The same OK without the preview, on an emptied cache, builds the round and refuses it so.
+    *h.app.session.model.cache.lock().unwrap() = Default::default();
+    assert_eq!(result(&h).err(), Some(refused));
+    assert!(built(&h) >= 1, "built without the preview");
+    let _ = std::fs::remove_dir_all(&dir);
 }

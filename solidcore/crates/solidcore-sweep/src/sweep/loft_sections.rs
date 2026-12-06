@@ -55,8 +55,14 @@
 //! they pair among themselves, so a section keeps as many as the section with more, not the
 //! vertices of every section paired before it), starts the pairing at the
 //! first section with a feature, starts a section that is one smooth run at its point nearest the
-//! start of the section it is paired with, and gives the runs to [`runs`], which joins each into
-//! one curve at the speed its pieces meet with.
+//! start of the section it is paired with (or, where the walls from there would fold through
+//! themselves and the start of another does not, at the start whose walls turn least,
+//! [`folds`]), and gives the runs to [`runs`], which joins each into one curve at the speed its
+//! pieces meet with.
+//!
+//! **Folds.** Two sections in parallel planes whose ruled walls, paired as matched, would fold
+//! through themselves are refused ([`SweepFailure::LoftWallsFold`]): the skin would build a wall
+//! that passes through itself.
 //!
 //! **Connectors and rails.** A connector is a point on every section the walls must join: each
 //! point is a vertex of its section, and the vertices between two connectors pair as they would
@@ -78,6 +84,7 @@ use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, Seg2, H2};
 
+mod folds;
 pub mod handles;
 pub mod open;
 pub mod points;
@@ -307,7 +314,33 @@ fn derivative(s: &Seg2, t: f64) -> Vec2 {
             sweep,
             ..
         } => perp(from_angle(start + sweep * t)) * (radius * sweep),
-        _ => span(s).map_or(Vec2::new(f64::NAN, f64::NAN), |sp| span_derivative(&sp, t)),
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            let d0 = (p1 - p0) * 3.0;
+            let d1 = (p2 - p1) * 3.0;
+            let d2 = (p3 - p2) * 3.0;
+            let q0 = d0 + (d1 - d0) * t;
+            let q1 = d1 + (d2 - d1) * t;
+            q0 + (q1 - q0) * t
+        }
+        Seg2::Conic { a, apex, b, w } => {
+            let [x0, y0, w0] = [a.x, a.y, 1.0];
+            let [x1, y1, w1] = [apex.x * w, apex.y * w, w];
+            let [x2, y2, w2] = [b.x, b.y, 1.0];
+            let sp = [[x0, y0, w0], [x1, y1, w1], [x2, y2, w2]];
+            let p = casteljau(&sp, t);
+            let diffs = [
+                [(x1 - x0) * 2.0, (y1 - y0) * 2.0, (w1 - w0) * 2.0],
+                [(x2 - x1) * 2.0, (y2 - y1) * 2.0, (w2 - w1) * 2.0],
+            ];
+            let dp = casteljau(&diffs, t);
+            let [px, py, pw] = p;
+            let [dpx, dpy, dpw] = dp;
+            let (x, y) = (px / pw, py / pw);
+            Vec2::new((dpx - x * dpw) / pw, (dpy - y * dpw) / pw)
+        }
+        Seg2::Bezier { .. } => {
+            span(s).map_or(Vec2::new(f64::NAN, f64::NAN), |sp| span_derivative(&sp, t))
+        }
     }
 }
 
@@ -861,6 +894,24 @@ impl Frame {
     fn plane_point(&self, q: Vec2) -> Vec2 {
         self.centre + (self.u * q.x + self.v * q.y) * self.scale
     }
+
+    /// Whether the shared axes `(u, v)` are orthonormal to rounding, so line projections in the
+    /// shared frame match projections in plane coordinates.
+    fn is_orthonormal(&self) -> bool {
+        (len2(self.u) - 1.0).abs() <= 1e-12
+            && (len2(self.v) - 1.0).abs() <= 1e-12
+            && dot(self.u, self.v).abs() <= 1e-12
+    }
+
+    /// Operator norm (largest singular value) of [`Frame::dir`]: bounds `|dir(d)| / |d|`.
+    fn dir_norm(&self) -> f64 {
+        let uu = len2(self.u);
+        let vv = len2(self.v);
+        let uv = dot(self.u, self.v);
+        let half_sum = 0.5 * (uu + vv);
+        let half_diff = 0.5 * (uu - vv);
+        (half_sum + (half_diff * half_diff + uv * uv).sqrt()).sqrt()
+    }
 }
 
 /// Where the cuts go that make two loops correspond: `a_cuts[i]` and `b_cuts[j]` are the
@@ -877,6 +928,21 @@ struct Correspondence {
     b_start: usize,
 }
 
+/// Precomputed segment geometry for fast shared-frame landing cost evaluation.
+#[derive(Clone, Copy, Debug)]
+enum SegCache {
+    /// Line segment in shared-frame coordinates (when the frame is orthonormal): start `a`,
+    /// vector `d = b - a`, `inv_len2 = 1 / |d|^2` (0 when degenerate), and unit tangent `tangent`.
+    Line {
+        a: Vec2,
+        d: Vec2,
+        inv_len2: f64,
+        tangent: Vec2,
+    },
+    /// Curved segment or non-orthonormal frame: uses [`Side::land`].
+    General,
+}
+
 /// One loop as the pairing sees it: its segments, and its vertices' places and tangents in the
 /// shared frame.
 struct Side<'a> {
@@ -891,6 +957,8 @@ struct Side<'a> {
     len: Vec<f64>,
     /// For each curved segment, its points at even parameters ([`nearest`]).
     chords: Vec<Vec<Vec2>>,
+    /// Per-segment fast shared-frame projection data.
+    cache: Vec<SegCache>,
 }
 
 impl<'a> Side<'a> {
@@ -926,6 +994,32 @@ impl<'a> Side<'a> {
                     .collect(),
             })
             .collect();
+        let orthonormal = frame.is_orthonormal();
+        let cache = segs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match *s {
+                Seg2::Line { a, b } if orthonormal => {
+                    let a_s = frame.point(a);
+                    let b_s = frame.point(b);
+                    let d = b_s - a_s;
+                    let l2 = len2(d);
+                    let inv_len2 = if l2 > 0.0 && l2.is_finite() {
+                        1.0 / l2
+                    } else {
+                        0.0
+                    };
+                    let tan = after.get(i).copied().unwrap_or(Vec2::new(1.0, 0.0));
+                    SegCache::Line {
+                        a: a_s,
+                        d,
+                        inv_len2,
+                        tangent: tan,
+                    }
+                }
+                _ => SegCache::General,
+            })
+            .collect();
         Ok(Side {
             segs,
             hard,
@@ -935,11 +1029,43 @@ impl<'a> Side<'a> {
             after,
             len,
             chords,
+            cache,
         })
     }
 
     fn count(&self) -> usize {
         self.segs.len()
+    }
+
+    #[inline]
+    fn is_hard(&self, i: usize) -> bool {
+        self.hard.get(i).copied().unwrap_or(true)
+    }
+
+    /// Nearest shared-frame point and unit tangent on segment `e` for shared point `q`.
+    #[inline]
+    fn land_point_tangent(&self, e: usize, q: Vec2) -> Option<(Vec2, Vec2)> {
+        match self.cache.get(e).copied()? {
+            SegCache::Line {
+                a,
+                d,
+                inv_len2,
+                tangent,
+            } => {
+                let t = if inv_len2 > 0.0 {
+                    let u = dot(q - a, d) * inv_len2;
+                    if u.is_finite() {
+                        u.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                Some((a + d * t, tangent))
+            }
+            SegCache::General => self.land(e, q).map(|(_, p, t)| (p, t)),
+        }
     }
 
     /// Where the shared point `q` lands on segment `e`: the parameter of the segment's nearest
@@ -1068,46 +1194,205 @@ fn turn(a: Vec2, b: Vec2) -> f64 {
 struct Grid<'a> {
     a: Side<'a>,
     b: Side<'a>,
+    /// Guaranteed lower bound on any [`Grid::pair`] step cost (non-positive).
+    pair_floor: f64,
+    /// Guaranteed strict lower bound on any [`Grid::alone`] step cost.
+    alone_floor: f64,
 }
 
-impl Grid<'_> {
-    /// Vertex `i` of `a` paired with vertex `j` of `b`.
-    fn pair(&self, i: usize, j: usize) -> f64 {
+impl<'a> Grid<'a> {
+    fn new(a: Side<'a>, b: Side<'a>) -> Grid<'a> {
+        let max_norm = |v: &[Vec2]| v.iter().fold(0.0f64, |acc, p| acc.max(len(*p)));
+        let norm_a = max_norm(&a.before)
+            .max(max_norm(&a.after))
+            .max(a.frame.dir_norm() * (1.0 + 1e-12));
+        let norm_b = max_norm(&b.before)
+            .max(max_norm(&b.after))
+            .max(b.frame.dir_norm() * (1.0 + 1e-12));
+        let turn_floor = (1.0 - norm_a * norm_b * (1.0 + 1e-12)).min(0.0) - 1e-12;
+        let pair_floor = TURN * turn_floor;
+        let alone_floor = UNPAIRED + TURN * turn_floor - 1e-9;
+        Grid {
+            a,
+            b,
+            pair_floor,
+            alone_floor,
+        }
+    }
+
+    #[inline]
+    fn can_prune(&self) -> bool {
+        self.alone_floor.is_finite()
+            && self.pair_floor.is_finite()
+            && self.alone_floor > 0.0
+            && self.pair_floor <= 0.0
+    }
+
+    /// Admissible, consistent lower bound on the remaining cost from a cell with `rem_a` rows and
+    /// `rem_b` columns left to the goal.
+    #[inline]
+    fn heuristic(&self, rem_a: usize, rem_b: usize) -> f64 {
+        rem_a.abs_diff(rem_b) as f64 * self.alone_floor + rem_a.min(rem_b) as f64 * self.pair_floor
+    }
+
+    /// Vertex `i` of `a` paired with vertex `j` of `b`, assuming both vertices are hard.
+    #[inline]
+    fn pair_unchecked_hard(&self, i: usize, j: usize) -> f64 {
         let g = |v: &Vec<Vec2>, k: usize| v.get(k).copied().unwrap_or(Vec2::ZERO);
         let (a, b) = (&self.a, &self.b);
-        // A vertex inside a run of one curve is no feature: it pairs with nothing.
-        let hard = |s: &Side, k: usize| s.hard.get(k).copied().unwrap_or(true);
-        if !(hard(a, i) && hard(b, j)) {
-            return f64::INFINITY;
-        }
         dist(g(&a.at, i), g(&b.at, j))
             + TURN
                 * 0.5
                 * (turn(g(&a.before, i), g(&b.before, j)) + turn(g(&a.after, i), g(&b.after, j)))
     }
 
+    /// Vertex `i` of `a` paired with vertex `j` of `b`.
+    fn pair(&self, i: usize, j: usize) -> f64 {
+        // A vertex inside a run of one curve is no feature: it pairs with nothing.
+        if !(self.a.is_hard(i) && self.b.is_hard(j)) {
+            return f64::INFINITY;
+        }
+        self.pair_unchecked_hard(i, j)
+    }
+
     /// Vertex `i` of `x` alone, on segment `e` of `y`.
+    #[inline]
     fn alone(x: &Side, i: usize, y: &Side, e: usize) -> f64 {
         let (Some(&q), Some(&before), Some(&after)) =
             (x.at.get(i), x.before.get(i), x.after.get(i))
         else {
             return f64::INFINITY;
         };
-        match y.land(e, q) {
-            Some((_, p, t)) => {
-                dist(q, p) + TURN * 0.5 * (turn(before, t) + turn(after, t)) + UNPAIRED
-            }
+        match y.land_point_tangent(e, q) {
+            Some((p, t)) => dist(q, p) + TURN * 0.5 * (turn(before, t) + turn(after, t)) + UNPAIRED,
             None => f64::INFINITY,
         }
     }
 
+    #[inline]
     fn alone_a(&self, i: usize, e: usize) -> f64 {
         Grid::alone(&self.a, i, &self.b, e)
     }
 
+    #[inline]
     fn alone_b(&self, j: usize, e: usize) -> f64 {
         Grid::alone(&self.b, j, &self.a, e)
     }
+}
+
+/// Reusable scratch buffers shared across [`walk_bounded`] calls to avoid per-row and per-start
+/// heap allocations.
+#[derive(Default)]
+struct WalkWork {
+    ranges: Vec<(usize, usize)>,
+    offsets: Vec<usize>,
+    back: Vec<u8>,
+    prev: Vec<f64>,
+    cur: Vec<f64>,
+    row_how: Vec<u8>,
+}
+
+/// Result of a potentially upper-bound-pruned grid search ([`walk_bounded`]).
+enum WalkOutcome {
+    /// Exact least-cost walk within the given column bounds and cost limit.
+    Found(Walk),
+    /// Proven no walk within the given column bounds has cost `<= limit` (cells visited).
+    Pruned(usize),
+    /// Aborted because `cell_budget` was reached before proving a prune (cells visited).
+    BudgetExceeded(usize),
+    /// No finite walk exists within the given column bounds.
+    None,
+}
+
+/// Upper bound used for admissible pruning: strictly above `best_cost + tol` so cost ties within
+/// [`better`]'s rounding tolerance are never pruned.
+fn prune_limit(best_cost: f64) -> f64 {
+    let scale = best_cost.abs().max(1.0);
+    best_cost + (1e-12 + 1e-9) * scale
+}
+
+/// Total cells in the corridor `[lo[i], hi[i]]` reachable from start `s`.
+fn corridor_cells(m: usize, n: usize, s: usize, lo: &[usize], hi: &[usize]) -> usize {
+    let end = s + n;
+    let mut total = 0usize;
+    for i in 0..=m {
+        let l = lo.get(i).copied().unwrap_or(0).max(s);
+        let h = hi.get(i).copied().unwrap_or(0).min(end);
+        if h >= l {
+            total = total.saturating_add(h - l + 1);
+        }
+    }
+    total
+}
+
+/// Cost of the pure 1-to-1 diagonal walk from start `s` when `m == n` and all vertices are hard.
+fn diagonal_cost(g: &Grid, s: usize) -> Option<f64> {
+    let (m, n) = (g.a.count(), g.b.count());
+    if m != n {
+        return None;
+    }
+    let mut cost = 0.0;
+    let mut j_mod = wrap(s, n);
+    for i in 0..m {
+        if !(g.a.is_hard(i) && g.b.is_hard(j_mod)) {
+            return None;
+        }
+        cost += g.pair_unchecked_hard(i, j_mod);
+        if !cost.is_finite() {
+            return None;
+        }
+        j_mod += 1;
+        if j_mod == n {
+            j_mod = 0;
+        }
+    }
+    Some(cost)
+}
+
+/// Cost of the pure diagonal walk from `s` when it lies wholly inside `[lo, hi]`.
+fn diagonal_cost_in_band(g: &Grid, s: usize, lo: &[usize], hi: &[usize]) -> Option<f64> {
+    let m = g.a.count();
+    let fits = (0..=m).all(|i| {
+        let col = s + i;
+        lo.get(i).is_some_and(|&l| l <= col) && hi.get(i).is_some_and(|&h| col <= h)
+    });
+    if !fits {
+        return None;
+    }
+    diagonal_cost(g, s)
+}
+
+/// Cheap valid upper bound from a narrow band (`h = 4`) around `centre`, clipped to `[lo, hi]`.
+fn narrow_band_seed(
+    g: &Grid,
+    s: usize,
+    centre: &[usize],
+    lo: &[usize],
+    hi: &[usize],
+    work: &mut WalkWork,
+) -> Option<f64> {
+    const SEED_HALF_WIDTH: usize = 4;
+    let (m, n) = (g.a.count(), g.b.count());
+    let column = |i: usize, c: usize| centre.get(i).copied().unwrap_or(c);
+    let seed_lo: Vec<usize> = (0..=m)
+        .map(|i| {
+            let c = column(i, s);
+            let before = i.checked_sub(1).map_or(c, |b| column(b, c));
+            c.min(before)
+                .saturating_sub(SEED_HALF_WIDTH)
+                .max(lo.get(i).copied().unwrap_or(s))
+                .max(s)
+        })
+        .collect();
+    let seed_hi: Vec<usize> = (0..=m)
+        .map(|i| {
+            let c = column(i, s);
+            (c.max(column(i + 1, c)) + SEED_HALF_WIDTH)
+                .min(hi.get(i).copied().unwrap_or(s + n))
+                .min(s + n)
+        })
+        .collect();
+    walk_with(g, s, &seed_lo, &seed_hi, work).map(|w| w.cost)
 }
 
 /// A step of a walk through the grid: from node (i, j) (the first i vertices of `a` and the
@@ -1156,101 +1441,284 @@ impl Walk {
 
 /// The least-cost walk from (0, `s`) to (m, `s` + n) through the nodes of row i at columns
 /// `lo[i]..=hi[i]`. Ties go to a pair, then to `a`'s vertex alone.
+#[cfg(test)]
 fn walk(g: &Grid, s: usize, lo: &[usize], hi: &[usize]) -> Option<Walk> {
-    let (m, n) = (g.a.count(), g.b.count());
-    // The rows' column ranges, kept to the columns a walk from this start can reach.
-    let ranges: Vec<(usize, usize)> = (0..=m)
-        .map(|i| {
-            (
-                lo.get(i).copied().unwrap_or(0).max(s),
-                hi.get(i).copied().unwrap_or(0).min(s + n),
-            )
-        })
-        .collect();
-    let width = |r: &(usize, usize)| if r.1 >= r.0 { r.1 - r.0 + 1 } else { 0 };
-    let mut offsets = Vec::new();
-    let mut total = 0usize;
-    for r in &ranges {
-        offsets.push(total);
-        total += width(r);
+    let mut work = WalkWork::default();
+    walk_with(g, s, lo, hi, &mut work)
+}
+
+/// Unpruned [`walk`] reusing `work`.
+fn walk_with(g: &Grid, s: usize, lo: &[usize], hi: &[usize], work: &mut WalkWork) -> Option<Walk> {
+    match walk_bounded(g, s, lo, hi, f64::INFINITY, usize::MAX, work) {
+        WalkOutcome::Found(w) => Some(w),
+        _ => None,
     }
-    // How each node was reached: 0 a pair, 1 `a` alone, 2 `b` alone, 3 the start.
-    let mut back = vec![3u8; total];
-    let mut prev: Vec<f64> = Vec::new();
-    let mut prev_range = (1usize, 0usize);
-    for (i, &(l, h)) in ranges.iter().enumerate() {
-        let mut cur = vec![f64::INFINITY; width(&(l, h))];
-        let off = *offsets.get(i)?;
-        for j in l..=h {
-            let (mut best, mut how) = (if i == 0 && j == s { 0.0 } else { f64::INFINITY }, 3u8);
-            if i > 0 {
-                let within = |c: usize| c >= prev_range.0 && c <= prev_range.1;
-                if j >= 1 && within(j - 1) {
-                    if let Some(&p) = prev.get(j - 1 - prev_range.0) {
-                        let c = p + g.pair(i - 1, wrap(j - 1, n));
-                        if c < best {
-                            (best, how) = (c, 0);
-                        }
-                    }
-                }
-                if within(j) {
-                    if let Some(&p) = prev.get(j - prev_range.0) {
-                        let c = p + g.alone_a(i - 1, wrap(j + n - 1, n));
-                        if c < best {
-                            (best, how) = (c, 1);
-                        }
-                    }
+}
+
+/// Exact least-cost walk within `[lo, hi]`, accelerating dense bands by first finding a valid
+/// upper bound inside `[lo, hi]` and then running admissible A* pruning.
+fn walk_in_band(
+    g: &Grid,
+    s: usize,
+    lo: &[usize],
+    hi: &[usize],
+    work: &mut WalkWork,
+) -> Option<Walk> {
+    let (m, n) = (g.a.count(), g.b.count());
+    if g.can_prune() && corridor_cells(m, n, s, lo, hi) > (m + n).saturating_mul(16) {
+        let mut seed = diagonal_cost_in_band(g, s, lo, hi).unwrap_or(f64::INFINITY);
+        if !(seed.is_finite() && seed <= 16.0 * g.alone_floor) {
+            let mut centre = share_columns(g, (0, m), (s, s + n));
+            centre.push(s + n);
+            for (i, c) in centre.iter_mut().enumerate() {
+                let l = lo.get(i).copied().unwrap_or(s).max(s);
+                let h = hi.get(i).copied().unwrap_or(s + n).min(s + n);
+                if l <= h {
+                    *c = (*c).max(l).min(h);
                 }
             }
-            if j > l {
-                if let Some(&p) = cur.get(j - 1 - l) {
-                    let c = p + g.alone_b(wrap(j - 1, n), wrap(i + m - 1, m));
-                    if c < best {
-                        (best, how) = (c, 2);
-                    }
-                }
-            }
-            if let Some(x) = cur.get_mut(j - l) {
-                *x = best;
-            }
-            if let Some(x) = back.get_mut(off + j - l) {
-                *x = how;
+            if let Some(c) = narrow_band_seed(g, s, &centre, lo, hi, work) {
+                seed = seed.min(c);
             }
         }
-        prev = cur;
-        prev_range = (l, h);
+        if seed.is_finite() {
+            if let WalkOutcome::Found(w) =
+                walk_bounded(g, s, lo, hi, prune_limit(seed), usize::MAX, work)
+            {
+                return Some(w);
+            }
+        }
+    }
+    walk_with(g, s, lo, hi, work)
+}
+
+/// The least-cost walk from `(0, s)` to `(m, s + n)` inside `lo[i]..=hi[i]`, pruning any cell
+/// whose `cost + heuristic(i, j)` exceeds `limit` when `limit` is finite and `g.can_prune()`.
+/// Stops early with [`WalkOutcome::BudgetExceeded`] if more than `cell_budget` cells are visited.
+fn walk_bounded(
+    g: &Grid,
+    s: usize,
+    lo: &[usize],
+    hi: &[usize],
+    limit: f64,
+    cell_budget: usize,
+    work: &mut WalkWork,
+) -> WalkOutcome {
+    let (m, n) = (g.a.count(), g.b.count());
+    if m == 0 || n == 0 {
+        return WalkOutcome::None;
     }
     let end = s + n;
-    if end < prev_range.0 || end > prev_range.1 {
-        return None;
+    let pruning = limit.is_finite() && g.can_prune();
+    let can_skip_alone = g.can_prune();
+    let r_max = if pruning {
+        let slack = limit - m.min(n) as f64 * g.pair_floor - m.abs_diff(n) as f64 * g.alone_floor;
+        if slack < 0.0 {
+            return WalkOutcome::Pruned(0);
+        }
+        (slack / (2.0 * g.alone_floor)).floor().min(n as f64) as usize + 1
+    } else {
+        n
+    };
+    work.ranges.clear();
+    work.offsets.clear();
+    work.back.clear();
+    work.prev.clear();
+    let mut prev_lo = 1usize;
+    let mut prev_hi = 0usize;
+    let mut visited = 0usize;
+    for i in 0..=m {
+        let mut l = lo.get(i).copied().unwrap_or(0).max(s);
+        let mut h_col = hi.get(i).copied().unwrap_or(0).min(end);
+        if pruning {
+            let diag_lo = (s + i)
+                .saturating_sub(m.saturating_sub(n))
+                .saturating_sub(r_max)
+                .max(s);
+            let diag_hi = (s + i)
+                .saturating_add(n.saturating_sub(m))
+                .saturating_add(r_max)
+                .min(end);
+            l = l.max(diag_lo);
+            h_col = h_col.min(diag_hi);
+            if i > 0 {
+                l = l.max(prev_lo);
+            }
+        }
+        if l > h_col {
+            return if pruning {
+                WalkOutcome::Pruned(visited)
+            } else {
+                WalkOutcome::None
+            };
+        }
+        work.cur.clear();
+        work.row_how.clear();
+        let mut live_lo: Option<usize> = None;
+        let mut live_hi = 0usize;
+        let mut left_cost = f64::INFINITY;
+        let mut j_mod = wrap(l, n);
+        let mut j_prev = if j_mod == 0 { n - 1 } else { j_mod - 1 };
+        let e_a = if i == 0 { m - 1 } else { i - 1 };
+        let a_idx = i.saturating_sub(1);
+        let a_hard = i > 0 && g.a.is_hard(a_idx);
+        let rem_a = m - i;
+        for j in l..=h_col {
+            visited += 1;
+            if visited > cell_budget {
+                return WalkOutcome::BudgetExceeded(visited);
+            }
+            let (mut best, mut how) = (if i == 0 && j == s { 0.0 } else { f64::INFINITY }, 3u8);
+            if i > 0 {
+                if j >= 1 && j > prev_lo && j - 1 <= prev_hi {
+                    if let Some(&p) = work.prev.get(j - 1 - prev_lo) {
+                        if p.is_finite() && a_hard && g.b.is_hard(j_prev) {
+                            let c = p + g.pair_unchecked_hard(a_idx, j_prev);
+                            if c < best {
+                                (best, how) = (c, 0);
+                            }
+                        }
+                    }
+                }
+                if j >= prev_lo && j <= prev_hi {
+                    if let Some(&p) = work.prev.get(j - prev_lo) {
+                        if p.is_finite() && (!can_skip_alone || p + g.alone_floor < best) {
+                            let c = p + g.alone_a(a_idx, j_prev);
+                            if c < best {
+                                (best, how) = (c, 1);
+                            }
+                        }
+                    }
+                }
+            }
+            if j > l
+                && left_cost.is_finite()
+                && (!can_skip_alone || left_cost + g.alone_floor < best)
+            {
+                let c = left_cost + g.alone_b(j_prev, e_a);
+                if c < best {
+                    (best, how) = (c, 2);
+                }
+            }
+            if pruning {
+                let f = best + g.heuristic(rem_a, end - j);
+                if f <= limit {
+                    if live_lo.is_none() {
+                        live_lo = Some(j);
+                    }
+                    live_hi = j;
+                    left_cost = best;
+                } else {
+                    best = f64::INFINITY;
+                    left_cost = f64::INFINITY;
+                    // `cost + heuristic` is non-decreasing along horizontal `Step::B` transitions,
+                    // so once past the last column reachable from row `i - 1`, no later column in
+                    // this row can stay within `limit`.
+                    if (i == 0 && j >= s) || (i > 0 && j > prev_hi) {
+                        break;
+                    }
+                }
+            } else {
+                left_cost = best;
+            }
+            work.cur.push(best);
+            work.row_how.push(how);
+            j_prev = j_mod;
+            j_mod += 1;
+            if j_mod == n {
+                j_mod = 0;
+            }
+        }
+        if pruning {
+            let Some(c_lo) = live_lo else {
+                return WalkOutcome::Pruned(visited);
+            };
+            let start = c_lo - l;
+            let end_idx = live_hi - l + 1;
+            let (Some(cur_slice), Some(how_slice)) = (
+                work.cur.get(start..end_idx),
+                work.row_how.get(start..end_idx),
+            ) else {
+                return WalkOutcome::None;
+            };
+            work.offsets.push(work.back.len());
+            work.ranges.push((c_lo, live_hi));
+            work.back.extend_from_slice(how_slice);
+            work.prev.clear();
+            work.prev.extend_from_slice(cur_slice);
+            prev_lo = c_lo;
+            prev_hi = live_hi;
+        } else {
+            work.offsets.push(work.back.len());
+            work.ranges.push((l, h_col));
+            work.back.extend_from_slice(&work.row_how);
+            std::mem::swap(&mut work.prev, &mut work.cur);
+            prev_lo = l;
+            prev_hi = h_col;
+        }
     }
-    let cost = *prev.get(end - prev_range.0)?;
+    if end < prev_lo || end > prev_hi {
+        return if pruning {
+            WalkOutcome::Pruned(visited)
+        } else {
+            WalkOutcome::None
+        };
+    }
+    let Some(&cost) = work.prev.get(end - prev_lo) else {
+        return WalkOutcome::None;
+    };
     if !cost.is_finite() {
-        return None;
+        return if pruning {
+            WalkOutcome::Pruned(visited)
+        } else {
+            WalkOutcome::None
+        };
+    }
+    if pruning && cost > limit {
+        return WalkOutcome::Pruned(visited);
     }
     let mut steps = Vec::new();
     let (mut i, mut j) = (m, end);
     while (i, j) != (0, s) {
-        let (l, _) = *ranges.get(i)?;
-        let how = *back.get(offsets.get(i)? + j.checked_sub(l)?)?;
+        let Some(&(l, _)) = work.ranges.get(i) else {
+            return WalkOutcome::None;
+        };
+        let Some(&off) = work.offsets.get(i) else {
+            return WalkOutcome::None;
+        };
+        let Some(col) = j.checked_sub(l) else {
+            return WalkOutcome::None;
+        };
+        let Some(&how) = work.back.get(off + col) else {
+            return WalkOutcome::None;
+        };
         match how {
             0 => {
                 steps.push(Step::Pair);
-                (i, j) = (i.checked_sub(1)?, j.checked_sub(1)?);
+                let (Some(ni), Some(nj)) = (i.checked_sub(1), j.checked_sub(1)) else {
+                    return WalkOutcome::None;
+                };
+                (i, j) = (ni, nj);
             }
             1 => {
                 steps.push(Step::A);
-                i = i.checked_sub(1)?;
+                let Some(ni) = i.checked_sub(1) else {
+                    return WalkOutcome::None;
+                };
+                i = ni;
             }
             2 => {
                 steps.push(Step::B);
-                j = j.checked_sub(1)?;
+                let Some(nj) = j.checked_sub(1) else {
+                    return WalkOutcome::None;
+                };
+                j = nj;
             }
-            _ => return None,
+            _ => return WalkOutcome::None,
         }
     }
     steps.reverse();
-    Some(Walk {
+    WalkOutcome::Found(Walk {
         start: s,
         cost,
         steps,
@@ -1266,15 +1734,74 @@ fn better(w: &Walk, best: &Walk) -> bool {
 /// The least-cost walk over every start. The best walks from two starts can be chosen not to
 /// cross (where they would, the cheaper of the two pieces between serves both), so a start's
 /// walk is searched only between the walks of the starts either side of it, halving the range
-/// of starts each time: about m·n·log2(n) steps, not m·n².
+/// of starts each time: at most m·n·log2(n) steps in the worst case, and near-linear when
+/// admissible pruning from the anchor walk eliminates non-optimal starts early.
 fn best_walk(g: &Grid) -> Result<Walk> {
     let (m, n) = (g.a.count(), g.b.count());
-    let first = walk(g, 0, &vec![0; m + 1], &vec![n; m + 1]).ok_or_else(unpaired)?;
-    let (lo, hi) = first.bounds(m);
-    // The walk from start n is the first one moved on by a turn.
+    let mut work = WalkWork::default();
+    let full_lo = vec![0usize; m + 1];
+    let full_hi = vec![n.saturating_mul(2); m + 1];
+    let use_prune = g.can_prune() && m.saturating_mul(n) > 256;
+    let s0 = if use_prune {
+        (0..n)
+            .map(|j| (j, g.pair(0, j)))
+            .filter(|(_, c)| c.is_finite())
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(j, _)| j)
+            .or_else(|| {
+                let a0 = *g.a.at.first()?;
+                (0..n).min_by(|&x, &y| {
+                    let dx = g.b.at.get(x).map_or(f64::INFINITY, |p| dist(a0, *p));
+                    let dy = g.b.at.get(y).map_or(f64::INFINITY, |p| dist(a0, *p));
+                    dx.total_cmp(&dy)
+                })
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let anchor = if use_prune {
+        let mut seed = diagonal_cost(g, s0).unwrap_or(f64::INFINITY);
+        if !(seed.is_finite() && seed <= 16.0 * g.alone_floor) {
+            let mut centre = share_columns(g, (0, m), (s0, s0 + n));
+            centre.push(s0 + n);
+            if let Some(c) = narrow_band_seed(g, s0, &centre, &full_lo, &full_hi, &mut work) {
+                seed = seed.min(c);
+            }
+        }
+        if seed.is_finite() {
+            match walk_bounded(
+                g,
+                s0,
+                &full_lo,
+                &full_hi,
+                prune_limit(seed),
+                usize::MAX,
+                &mut work,
+            ) {
+                WalkOutcome::Found(w) => w,
+                _ => walk_with(g, s0, &full_lo, &full_hi, &mut work).ok_or_else(unpaired)?,
+            }
+        } else {
+            walk_with(g, s0, &full_lo, &full_hi, &mut work).ok_or_else(unpaired)?
+        }
+    } else {
+        walk_with(g, s0, &full_lo, &full_hi, &mut work).ok_or_else(unpaired)?
+    };
+    let (lo, hi) = anchor.bounds(m);
+    // The walk from start `s0 + n` is the anchor walk moved on by a turn.
     let hi_n: Vec<usize> = hi.iter().map(|c| c + n).collect();
-    let mut best = first;
-    between(g, (0, &lo), (n, &hi_n), &mut best, 0)?;
+    let mut best = anchor;
+    let mut prune_budget = m.saturating_mul(n);
+    between(
+        g,
+        (s0, &lo),
+        (s0 + n, &hi_n),
+        &mut best,
+        0,
+        &mut prune_budget,
+        &mut work,
+    )?;
     Ok(best)
 }
 
@@ -1287,6 +1814,8 @@ fn between(
     high: (usize, &[usize]),
     best: &mut Walk,
     depth: usize,
+    prune_budget: &mut usize,
+    work: &mut WalkWork,
 ) -> Result<()> {
     if high.0 <= low.0 + 1 {
         return Ok(());
@@ -1294,15 +1823,47 @@ fn between(
     if depth > MAX_DEPTH {
         return Err(invariant("loft section pairing went too deep"));
     }
-    let m = g.a.count();
+    let (m, n) = (g.a.count(), g.b.count());
     let mid = low.0 + (high.0 - low.0) / 2;
-    let w = walk(g, mid, low.1, high.1).ok_or_else(unpaired)?;
-    if better(&w, best) {
-        *best = w.clone();
+    let corridor = corridor_cells(m, n, mid, low.1, high.1);
+    let found = if g.can_prune() && *prune_budget > 0 && corridor > (m + n).saturating_mul(2) {
+        let step_budget = (*prune_budget).min(corridor / 4);
+        match walk_bounded(
+            g,
+            mid,
+            low.1,
+            high.1,
+            prune_limit(best.cost),
+            step_budget,
+            work,
+        ) {
+            WalkOutcome::Found(w) => Some(w),
+            WalkOutcome::Pruned(used) => {
+                *prune_budget = prune_budget.saturating_sub(used);
+                None
+            }
+            WalkOutcome::BudgetExceeded(used) => {
+                *prune_budget = prune_budget.saturating_sub(used);
+                Some(walk_with(g, mid, low.1, high.1, work).ok_or_else(unpaired)?)
+            }
+            WalkOutcome::None => return Err(unpaired()),
+        }
+    } else {
+        Some(walk_with(g, mid, low.1, high.1, work).ok_or_else(unpaired)?)
+    };
+    if let Some(mut w) = found {
+        let (lo, hi) = w.bounds(m);
+        w.start = wrap(w.start, n);
+        if better(&w, best) {
+            *best = w;
+        }
+        between(g, low, (mid, &hi), best, depth + 1, prune_budget, work)?;
+        between(g, (mid, &lo), high, best, depth + 1, prune_budget, work)
+    } else {
+        // `mid` was proven strictly worse than `best`; keep the enclosing bounds for its halves.
+        between(g, low, (mid, high.1), best, depth + 1, prune_budget, work)?;
+        between(g, (mid, low.1), high, best, depth + 1, prune_budget, work)
     }
-    let (lo, hi) = w.bounds(m);
-    between(g, low, (mid, &hi), best, depth + 1)?;
-    between(g, (mid, &lo), high, best, depth + 1)
 }
 
 /// How many times [`banded_walk`] moves its band onto the walk it found; the last band's walk
@@ -1355,7 +1916,7 @@ fn corner_pairs(g: &Grid) -> Vec<(usize, usize)> {
     ) else {
         return Vec::new();
     };
-    let small = Grid { a, b };
+    let small = Grid::new(a, b);
     let walked = if (ca.len() + 1).saturating_mul(cb.len() + 1) > MAX_CELLS {
         banded_walk(&small, false, MAX_CELLS)
     } else {
@@ -1506,7 +2067,8 @@ fn banded_walk(g: &Grid, anchored: bool, cells: usize) -> Result<Walk> {
     }
     let mut centre = band_centres(g, anchored).ok_or_else(unpaired)?;
     let s = *centre.first().ok_or_else(unpaired)?;
-    let mut last: Option<Walk> = None;
+    let mut work = WalkWork::default();
+    let mut last: Option<(Walk, Vec<usize>, Vec<usize>)> = None;
     for _ in 0..BAND_PASSES {
         // Each row's band also spans the columns of the rows either side, so a walk can step
         // from any column of one row's band into the next row and run along it.
@@ -1524,7 +2086,36 @@ fn banded_walk(g: &Grid, anchored: bool, cells: usize) -> Result<Walk> {
                 (c.max(column(i + 1, c)) + h).min(s + n)
             })
             .collect();
-        let w = walk(g, s, &lo, &hi).ok_or_else(unpaired)?;
+        let w = if h > 8 && g.can_prune() {
+            let mut seed = f64::INFINITY;
+            if let Some((prev_w, prev_lo, prev_hi)) = &last {
+                let prev_fits = (0..=m).all(|i| {
+                    prev_lo.get(i).zip(lo.get(i)).is_some_and(|(a, b)| a >= b)
+                        && prev_hi.get(i).zip(hi.get(i)).is_some_and(|(a, b)| a <= b)
+                });
+                if prev_fits {
+                    seed = seed.min(prev_w.cost);
+                }
+            }
+            if let Some(c) = diagonal_cost_in_band(g, s, &lo, &hi) {
+                seed = seed.min(c);
+            }
+            if !(seed.is_finite() && seed <= 16.0 * g.alone_floor) {
+                if let Some(c) = narrow_band_seed(g, s, &centre, &lo, &hi, &mut work) {
+                    seed = seed.min(c);
+                }
+            }
+            if seed.is_finite() {
+                match walk_bounded(g, s, &lo, &hi, prune_limit(seed), usize::MAX, &mut work) {
+                    WalkOutcome::Found(w) => w,
+                    _ => walk_with(g, s, &lo, &hi, &mut work).ok_or_else(unpaired)?,
+                }
+            } else {
+                walk_with(g, s, &lo, &hi, &mut work).ok_or_else(unpaired)?
+            }
+        } else {
+            walk_with(g, s, &lo, &hi, &mut work).ok_or_else(unpaired)?
+        };
         let (vlo, vhi) = w.bounds(m);
         let held = (0..=m).any(|i| {
             let at = |v: &[usize], b: &[usize]| v.get(i).zip(b.get(i)).is_some_and(|(x, y)| x == y);
@@ -1539,9 +2130,9 @@ fn banded_walk(g: &Grid, anchored: bool, cells: usize) -> Result<Walk> {
             .zip(&vhi)
             .map(|(&a, &b)| a + b.saturating_sub(a).checked_div(2).unwrap_or(0))
             .collect();
-        last = Some(w);
+        last = Some((w, vlo, vhi));
     }
-    last.ok_or_else(unpaired)
+    last.map(|(w, _, _)| w).ok_or_else(unpaired)
 }
 
 /// What an event of the correspondence is on one of the loops: one of its vertices, or a point
@@ -1673,10 +2264,7 @@ fn pair_loops(
         (0..a.segs.len()).map(|i| a.is_hard(i)).collect(),
         (0..b.segs.len()).map(|i| b.is_hard(i)).collect(),
     );
-    let g = Grid {
-        a: Side::new(&a.segs, &ha, fa)?,
-        b: Side::new(&b.segs, &hb, fb)?,
-    };
+    let g = Grid::new(Side::new(&a.segs, &ha, fa)?, Side::new(&b.segs, &hb, fb)?);
     let (m, n) = (g.a.count(), g.b.count());
     let pins = pinned_pairs(a, b, section, pair_starts)?;
     let cells = (m + 1).saturating_mul(n + 1);
@@ -1702,7 +2290,8 @@ fn pair_loops(
             ));
         }
         let (lo, hi) = pinned_bounds(m, n, &pins);
-        if let Some(w) = walk(&g, s, &lo, &hi) {
+        let mut work = WalkWork::default();
+        if let Some(w) = walk_in_band(&g, s, &lo, &hi, &mut work) {
             w
         } else {
             // A strip with a path always has one: named by its pins, never an invariant.
@@ -3204,6 +3793,17 @@ fn match_runs(
         });
         givens.push(given);
     }
+    // Each section's plane, its loop placed in space.
+    let planes: Vec<folds::Placed> = sections
+        .iter()
+        .zip(&wound)
+        .map(|(s, w)| folds::Placed {
+            origin: s.origin,
+            x: w.x,
+            y: w.y,
+        })
+        .collect();
+    let placed = |k: usize| planes.get(k).copied();
     // The connectors' and rails' points, checked; each connector's point a pinned vertex (the
     // frames stay those of the loops as given).
     let backs: Vec<bool> = wound.iter().map(|w| w.back).collect();
@@ -3284,7 +3884,20 @@ fn match_runs(
                     l = r;
                     pair_starts = true;
                 } else if let Some(at) = before {
-                    l = started_nearest(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
+                    let near = nearest_place(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
+                    // Where the walls from the nearest start would fold through themselves
+                    // between two smooth sections whose starts the skin keeps, the start
+                    // whose walls turn least (`folds`).
+                    let unfolded = neighbour.and_then(|q| {
+                        let other = done.get(q)?.as_ref()?;
+                        let (there, here) = (placed(q)?, placed(k)?);
+                        let smooth = (1..other.segs.len()).all(|i| !other.is_hard(i));
+                        (smooth && there.parallel(&here))
+                            .then(|| folds::unfolded_start(other, &there, &l, &here, near))
+                            .flatten()
+                    });
+                    let (e, t) = unfolded.unwrap_or(near);
+                    l = started_at(&l, e, t).ok_or_else(unpaired)?;
                     pair_starts = true;
                 }
                 if let Some(h) = l.hard.first_mut() {
@@ -3466,6 +4079,21 @@ fn match_runs(
     for (_, t) in &mut out {
         t.rotate_left(start);
     }
+    // Two sections in parallel planes are skinned as matched, by ruled walls: walls that would
+    // fold through themselves are refused, not built (`folds`). Rails make the walls of their
+    // own.
+    if let ([(i, a), (j, b)], true) = (out.as_slice(), guides.is_empty()) {
+        if let (Some(pa), Some(pb)) = (placed(*i), placed(*j)) {
+            if pa.parallel(&pb) && folds::walls_fold(a, &pa, b, &pb, &joins) {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftWallsFold {
+                        section: (*i).min(*j),
+                    },
+                ));
+            }
+        }
+    }
     let shown = shown_connectors(sections, &wound, &out, count);
     Ok(LoftMatch {
         sections: out
@@ -3582,10 +4210,10 @@ fn nearest_closely(s: &Seg2, p: Vec2) -> (f64, f64) {
     (t, d(t))
 }
 
-/// The closed loop `l` (one smooth run) started at its point nearest the plane point `q`: the
-/// first of equal nearest points (within rounding of its size) along it from its own start, cut
-/// there unless it is a vertex (or within [`MIN_EDGE`] of one along the loop).
-fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
+/// The segment and parameter of the closed loop `l` (one smooth run) nearest the plane point
+/// `q`: the first of equal nearest points (within rounding of its size) along it from its own
+/// start; [`started_at`] starts it there.
+fn nearest_place(l: &Traced, q: Vec2) -> Option<(usize, f64)> {
     let size = extent(&l.segs).max(1.0);
     let mut best: Option<(usize, f64, f64)> = None;
     for (e, s) in l.segs.iter().enumerate() {
@@ -3595,7 +4223,7 @@ fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
         }
     }
     let (e, t, _) = best?;
-    started_at(l, e, t)
+    Some((e, t))
 }
 
 /// The closed loop `l` started at the parameter `t` of its segment `e`: cut there unless it is
@@ -3753,10 +4381,7 @@ mod tests {
             let a = random_polygon(&mut seed, m, Vec2::ZERO);
             let offset = p(next(&mut seed) * 4.0, next(&mut seed) * 4.0);
             let b = random_polygon(&mut seed, n, offset);
-            let g = Grid {
-                a: side(&a),
-                b: side(&b),
-            };
+            let g = Grid::new(side(&a), side(&b));
             let fast = best_walk(&g).unwrap();
             let slow = (0..n)
                 .filter_map(|s| walk(&g, s, &vec![0; m + 1], &vec![2 * n; m + 1]))
@@ -4310,10 +4935,10 @@ mod tests {
         let a = cut_rectangle(10.0, 1.0, [227, 22, 227, 22]);
         let b = cut_rectangle(1.5, 1.0, [150, 100, 150, 100]);
         let frame = |segs: &[Seg2]| Frame::new(p(1.0, 0.0), p(0.0, 1.0), segs);
-        let g = Grid {
-            a: Side::new(&a, &[], frame(&a)).unwrap(),
-            b: Side::new(&b, &[], frame(&b)).unwrap(),
-        };
+        let g = Grid::new(
+            Side::new(&a, &[], frame(&a)).unwrap(),
+            Side::new(&b, &[], frame(&b)).unwrap(),
+        );
         let banded = banded_walk(&g, true, 40_000).unwrap();
         let (m, n) = (g.a.count(), g.b.count());
         let whole = walk(&g, banded.start, &vec![0; m + 1], &vec![2 * n; m + 1]).unwrap();
@@ -4897,10 +5522,10 @@ mod tests {
             (0.0, 20.0),
         ]);
         let frame = |segs: &[Seg2]| Frame::new(p(1.0, 0.0), p(0.0, 1.0), segs);
-        let g = Grid {
-            a: Side::new(&a, &[], frame(&a)).unwrap(),
-            b: Side::new(&b, &[], frame(&b)).unwrap(),
-        };
+        let g = Grid::new(
+            Side::new(&a, &[], frame(&a)).unwrap(),
+            Side::new(&b, &[], frame(&b)).unwrap(),
+        );
         let v = Place::Vertex;
         let events = [
             (v(0), v(0)),
@@ -5699,5 +6324,200 @@ mod tests {
         assert_eq!(paired[0], middle);
         let q = given[1].segs[paired[1].piece].point_at(paired[1].fraction);
         assert!(dist(q, p(30.0, 0.0)) < 1e-6, "{q:?}");
+    }
+
+    fn rotated_gon(n: usize, r: f64, phase: f64) -> Vec<Seg2> {
+        let pts: Vec<(f64, f64)> = (0..n)
+            .map(|k| {
+                let q = from_angle(phase + k as f64 * std::f64::consts::TAU / n as f64) * r;
+                (q.x, q.y)
+            })
+            .collect();
+        poly(&pts)
+    }
+
+    fn star(points: usize, r_outer: f64, r_inner: f64, phase: f64) -> Vec<Seg2> {
+        let n = points * 2;
+        let pts: Vec<(f64, f64)> = (0..n)
+            .map(|k| {
+                let r = if k % 2 == 0 { r_outer } else { r_inner };
+                let q = from_angle(phase + k as f64 * std::f64::consts::TAU / n as f64) * r;
+                (q.x, q.y)
+            })
+            .collect();
+        poly(&pts)
+    }
+
+    fn reverse_poly(segs: &[Seg2]) -> Vec<Seg2> {
+        segs.iter()
+            .rev()
+            .map(|s| Seg2::Line {
+                a: s.end(),
+                b: s.start(),
+            })
+            .collect()
+    }
+
+    fn brute_force_best_walk(g: &Grid) -> Walk {
+        let (m, n) = (g.a.count(), g.b.count());
+        let lo = vec![0usize; m + 1];
+        let hi = vec![2 * n; m + 1];
+        let mut best: Option<Walk> = None;
+        for s in 0..n {
+            let w = walk(g, s, &lo, &hi).unwrap();
+            if best.as_ref().is_none_or(|b| better(&w, b)) {
+                best = Some(w);
+            }
+        }
+        best.unwrap()
+    }
+
+    /// The accelerated cyclic search (`best_walk`, exercising the pruning path for `m * n > 256`)
+    /// and the seeded `banded_walk` produce the exact same cost and pairing as an unpruned
+    /// brute-force search over every start across convex, concave, rotated, and unequal-count
+    /// profiles (#17644).
+    #[test]
+    fn pruned_cyclic_pairing_matches_brute_force_on_convex_concave_rotated_unequal() {
+        let mut seed = 42u64;
+        let cases: [(&str, Vec<Seg2>, Vec<Seg2>); 7] = [
+            ("convex_equal", gon(24, 10.0), gon(24, 18.0)),
+            (
+                "convex_rotated",
+                gon(24, 10.0),
+                rotated(&rotated_gon(24, 15.0, 0.37), 9),
+            ),
+            (
+                "concave_equal",
+                star(14, 12.0, 6.0, 0.0),
+                rotated(&star(14, 20.0, 10.0, 0.0), 11),
+            ),
+            (
+                "concave_rotated",
+                star(14, 12.0, 6.0, 0.0),
+                star(14, 16.0, 8.0, 0.41),
+            ),
+            ("unequal_convex", gon(24, 10.0), gon(37, 14.0)),
+            (
+                "unequal_concave",
+                star(12, 12.0, 6.5, 0.0),
+                star(18, 15.0, 8.0, 0.2),
+            ),
+            (
+                "random_unequal",
+                random_polygon(&mut seed, 22, Vec2::ZERO),
+                random_polygon(&mut seed, 29, p(1.5, -0.8)),
+            ),
+        ];
+        for (name, a, b) in cases {
+            assert!(a.len() * b.len() > 256, "{name} should exercise pruning");
+            let g = Grid::new(side(&a), side(&b));
+            let fast = best_walk(&g).unwrap();
+            let brute = brute_force_best_walk(&g);
+            assert!(
+                (fast.cost - brute.cost).abs() <= 1e-10 * brute.cost.max(1.0),
+                "{name}: fast cost {} vs brute {}",
+                fast.cost,
+                brute.cost
+            );
+            assert_eq!(fast.start, brute.start, "{name}: start mismatch");
+            let count = |w: &Walk, step: Step| w.steps.iter().filter(|x| **x == step).count();
+            assert_eq!(count(&fast, Step::Pair) + count(&fast, Step::A), a.len());
+            assert_eq!(count(&fast, Step::Pair) + count(&fast, Step::B), b.len());
+        }
+
+        // Also verify `banded_walk` with pruning (`h > 8`) matches the unpruned walk from its
+        // start over the whole grid.
+        for (name, a, b) in [
+            (
+                "banded_concave_rotated",
+                star(30, 12.0, 7.0, 0.0),
+                star(30, 16.0, 9.0, 0.23),
+            ),
+            ("banded_unequal_convex", gon(50, 10.0), gon(75, 14.0)),
+        ] {
+            let g = Grid::new(side(&a), side(&b));
+            let banded = banded_walk(&g, true, 20_000).unwrap();
+            let (m, n) = (g.a.count(), g.b.count());
+            let whole = walk(&g, banded.start, &vec![0; m + 1], &vec![2 * n; m + 1]).unwrap();
+            assert!(
+                (banded.cost - whole.cost).abs() <= 1e-10 * whole.cost.max(1.0),
+                "{name}: banded {} vs whole {}",
+                banded.cost,
+                whole.cost
+            );
+        }
+    }
+
+    /// Reversing the second section's winding produces identical matched vertex pairs across
+    /// convex, concave, rotated, and unequal-count sections (#17644).
+    #[test]
+    fn reversed_winding_matches_identical_vertex_pairs_across_profiles() {
+        let cases: [(&str, Vec<Seg2>, Vec<Seg2>); 4] = [
+            (
+                "convex_rotated",
+                gon(32, 10.0),
+                rotated(&rotated_gon(32, 18.0, 0.53), 13),
+            ),
+            (
+                "concave_star",
+                star(14, 12.0, 6.0, 0.0),
+                rotated(&star(14, 18.0, 9.0, 0.19), 7),
+            ),
+            ("unequal_convex", gon(24, 10.0), gon(37, 15.0)),
+            (
+                "unequal_concave",
+                star(12, 12.0, 6.5, 0.0),
+                rotated_gon(30, 15.0, 0.31),
+            ),
+        ];
+        for (name, a, b) in cases {
+            let ccw = match_loft_sections(&[at(0.0, a.clone()), at(10.0, b.clone())], 500).unwrap();
+            let cw = match_loft_sections(&[at(0.0, a), at(10.0, reverse_poly(&b))], 500).unwrap();
+            sound(&ccw);
+            sound(&cw);
+            assert_eq!(ccw[0].segs.len(), cw[0].segs.len(), "{name}: segment count");
+            let pairs = |m: &[MatchedSection]| -> Vec<(Vec2, Vec2)> {
+                starts(&m[0]).into_iter().zip(starts(&m[1])).collect()
+            };
+            for (k, ((a0, b0), (a1, b1))) in pairs(&ccw).into_iter().zip(pairs(&cw)).enumerate() {
+                assert!(
+                    dist(a0, a1) < 1e-9 && dist(b0, b1) < 1e-9,
+                    "{name}[{k}]: ccw ({a0:?}, {b0:?}) vs cw ({a1:?}, {b1:?})"
+                );
+            }
+        }
+    }
+
+    /// Benchmark dense loft section matching on two 2000-gons (and 1999-gons right at
+    /// `MAX_CELLS` so both `best_walk` and `banded_walk` paths are timed) (#17644).
+    #[test]
+    #[ignore = "A+B dense loft matching benchmark; run with -- --ignored --nocapture"]
+    fn bench_dense_loft_section_matching_2000_gon() {
+        let cases: [(&str, Vec<Seg2>, Vec<Seg2>); 5] = [
+            ("1999x1999_aligned", gon(1999, 10.0), gon(1999, 20.0)),
+            (
+                "1999x1999_rotated",
+                gon(1999, 10.0),
+                rotated_gon(1999, 20.0, 1.37),
+            ),
+            ("2000x2000_aligned", gon(2000, 10.0), gon(2000, 20.0)),
+            (
+                "2000x2000_rotated",
+                gon(2000, 10.0),
+                rotated_gon(2000, 20.0, 1.37),
+            ),
+            ("1800x2000_unequal", gon(1800, 10.0), gon(2000, 20.0)),
+        ];
+        for (name, a, b) in cases {
+            let t0 = std::time::Instant::now();
+            let m = match_loft_sections(&[at(0.0, a), at(10.0, b)], 20_000).unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            sound(&m);
+            assert_eq!(m[0].segs.len(), m[1].segs.len());
+            println!(
+                "[bench #17644] {name}: {} matched segs in {elapsed_ms:.2} ms",
+                m[0].segs.len()
+            );
+        }
     }
 }

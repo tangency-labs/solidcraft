@@ -63,8 +63,28 @@ impl Validation {
 #[derive(Debug)]
 pub(crate) struct Scope {
     mode: Validation,
-    /// A step's check was left for the end of the feature ([`Validation::EachFeature`]).
+    /// A step's check was left for the end of the feature ([`Validation::EachFeature`]), or
+    /// recorded for later under [`Validation::Off`] ([`validating_recorded`]).
     deferred: AtomicBool,
+    /// Under [`Validation::Off`]: each step keeps what it combined with its result, as
+    /// [`Validation::EachFeature`] keeps it ([`validating_recorded`]).
+    record: bool,
+    /// Under a recording [`Validation::Off`]: a step did something [`Validation::EachFeature`]
+    /// does otherwise (skipped a check it makes at once), so the work is not the one
+    /// [`Validation::EachFeature`] would have done.
+    diverged: AtomicBool,
+}
+
+/// What work under a recording [`Validation::Off`] left ([`validating_recorded`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recorded {
+    /// A step left its check to the end of the feature: under [`Validation::EachFeature`] the
+    /// bodies the feature keeps are checked ([`check_kept`]).
+    pub deferred: bool,
+    /// The work is not what [`Validation::EachFeature`] would have done: a step skipped a check
+    /// it makes at once under the other modes ([`skipped`]), or the caller said so
+    /// ([`not_recordable`]). Its bodies are not [`Validation::EachFeature`]'s, checked or not.
+    pub diverged: bool,
 }
 
 thread_local! {
@@ -75,19 +95,38 @@ thread_local! {
 /// gives whether a step's check was left for later under [`Validation::EachFeature`]: the
 /// caller then checks the bodies it keeps ([`check_kept`]).
 pub fn validating<R>(mode: Validation, f: impl FnOnce() -> R) -> (R, bool) {
-    let scope = Arc::new(Scope { mode, deferred: AtomicBool::new(false) });
+    let (r, recorded) = validating_recorded(mode, false, f);
+    (r, recorded.deferred)
+}
+
+/// [`validating`], and with `record` under [`Validation::Off`], each step keeps what it combined
+/// with its result ([`Body::left_unchecked`]) as under [`Validation::EachFeature`], unchecked:
+/// the bodies kept can be checked later ([`check_kept`], [`detach_kept`]) with the verdict
+/// [`Validation::EachFeature`] gives, when [`Recorded::diverged`] is not set. A live preview
+/// builds so, and OK takes its build and only checks it. Outside [`Validation::Off`], `record`
+/// changes nothing.
+pub fn validating_recorded<R>(mode: Validation, record: bool, f: impl FnOnce() -> R) -> (R, Recorded) {
+    let record = record && mode == Validation::Off;
+    let scope = Arc::new(Scope { mode, deferred: AtomicBool::new(false), record, diverged: AtomicBool::new(false) });
     let r = within(Some(scope.clone()), f);
-    (r, scope.deferred.load(Ordering::Relaxed))
+    (r, Recorded { deferred: scope.deferred.load(Ordering::Relaxed), diverged: scope.diverged.load(Ordering::Relaxed) })
+}
+
+/// The work under way does what [`Validation::EachFeature`] does otherwise: under a recording
+/// [`Validation::Off`] ([`validating_recorded`]) its result is no longer
+/// [`Validation::EachFeature`]'s ([`Recorded::diverged`]). For the caller's own decisions by the
+/// mode (a refusal searched further, a check it makes itself only under one mode).
+pub fn not_recordable() {
+    CURRENT.with(|c| {
+        if let Some(s) = c.borrow().as_deref().filter(|s| s.record) {
+            s.diverged.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// The scope this thread's work runs in, to hand to the worker threads it starts.
 pub(crate) fn current() -> Option<Arc<Scope>> {
     CURRENT.with(|c| c.borrow().clone())
-}
-
-/// The mode this thread's work is checked under, `None` outside [`validating`].
-pub(crate) fn current_mode() -> Option<Validation> {
-    CURRENT.with(|c| c.borrow().as_deref().map(|s| s.mode))
 }
 
 /// Run `f` in `scope` (one [`current`] gave on another thread), restoring this thread's own
@@ -111,8 +150,9 @@ pub(crate) fn within<R>(scope: Option<Arc<Scope>>, f: impl FnOnce() -> R) -> R {
 pub(crate) enum Step {
     /// Check it now (under [`Validation::EachStep`]).
     Check,
-    /// Leave it to the end of the feature (under [`Validation::EachFeature`]): the body decoded
-    /// from the result keeps it ([`Body::left_unchecked`]) for [`check_kept`].
+    /// Leave it to the end of the feature (under [`Validation::EachFeature`], and recorded for
+    /// later under a recording [`Validation::Off`]): the body decoded from the result keeps it
+    /// ([`Body::left_unchecked`]) for [`check_kept`].
     Defer,
     /// Don't check it (outside [`validating`], and under [`Validation::Off`]).
     Skip,
@@ -123,7 +163,7 @@ pub(crate) enum Step {
 pub(crate) fn step() -> Step {
     CURRENT.with(|c| match c.borrow().as_deref() {
         Some(Scope { mode: Validation::EachStep, .. }) => Step::Check,
-        Some(s @ Scope { mode: Validation::EachFeature, .. }) => {
+        Some(s @ (Scope { mode: Validation::EachFeature, .. } | Scope { mode: Validation::Off, record: true, .. })) => {
             s.deferred.store(true, Ordering::Relaxed);
             Step::Defer
         }
@@ -135,7 +175,14 @@ pub(crate) fn step() -> Step {
 /// result at once under the other modes. Unlike [`step`], it never leaves a check for the end
 /// of the feature.
 pub(crate) fn skipped() -> bool {
-    CURRENT.with(|c| matches!(c.borrow().as_deref(), Some(Scope { mode: Validation::Off, .. })))
+    CURRENT.with(|c| match c.borrow().as_deref() {
+        Some(s @ Scope { mode: Validation::Off, .. }) => {
+            // Checked at once under the other modes: not their work.
+            s.diverged.store(true, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    })
 }
 
 /// A step whose check was left to the end of its feature: kept with the body decoded from it (and
@@ -307,6 +354,27 @@ pub(crate) fn refuses(checks: impl ExactSizeIterator<Item = solidcraft_smlib::Re
     format!("SMLib's check refuses the result{whose}")
 }
 
+/// SMLib's test of a surface whose control net doubles back on itself.
+const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
+
+/// `detail`, the check of a step's result, with what it means when the result keeps a surface
+/// that folds back on itself ([`FOLD_TEST`]) and an operand (`checks`, as [`refuses`] takes
+/// them) already fails the same test: the operand folds through itself, as a sweep round a bend
+/// tighter than its profile does, and the fold is in what the step kept. A fold that lies
+/// outside the other body (inside a hole, or in open space) a cut leaves out, and the surface
+/// it kept is trimmed back to its face before the check (`solidcore_ops::boolean`), so it never
+/// comes here. Any other refusal is `detail` as it is.
+pub(crate) fn with_fold_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
+    let operand_folds = checks.iter().any(|c| c.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST)));
+    if !(detail.contains(FOLD_TEST) && operand_folds) {
+        return detail.to_string();
+    }
+    format!(
+        "{}\nAn operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.",
+        detail.trim_end()
+    )
+}
+
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
 /// (its `N failed tests:` header and "AssertValid skipped" lines apart).
@@ -459,6 +527,13 @@ pub fn check_kept(body: &Body) -> Result<()> {
     }
 }
 
+/// Whether [`check_kept`] of `body` would still judge it as the step that made it left it: no
+/// check took the step's operands yet ([`detach_kept`] takes them once). A body no step left
+/// unchecked is checked whole either way.
+pub fn kept_check_intact(body: &Body) -> bool {
+    body.unchecked.as_deref().is_none_or(|u| u.operands.lock().is_ok_and(|o| o.is_some()))
+}
+
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
 fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand]) -> Result<()> {
     match check? {
@@ -469,6 +544,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
             if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
                 return Ok(());
             }
+            let detail = with_fold_note(&detail, &checks);
             Err(KernelError::Failed(format!("{what}: {}: {detail}", refuses(checks.into_iter()))))
         }
     }
@@ -806,6 +882,49 @@ mod tests {
         assert!(deferred && e.contains("SMLib fillet: SMLib's check refuses the result (the input already fails it)"), "{e}");
         let (off, deferred) = validating(Validation::Off, || crate::boolean(&bad, &tool, crate::BoolOp::Union));
         assert!(off.is_ok_and(|b| b.is_some()) && !deferred);
+    }
+
+    /// Recorded under off ([`validating_recorded`]), a step keeps what it combined as under
+    /// each_feature and checks nothing: checked afterwards, its result gets each_feature's
+    /// verdict word for word, its input named as already failing. A step that would check at once
+    /// under each_feature says its work is not each_feature's.
+    #[test]
+    fn work_recorded_under_off_is_checked_later_as_each_feature_checks_it() {
+        use solidcore_record::Vec3;
+        let good = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut record = good.record().clone();
+        record.vertices[0].point[2] += 0.5;
+        let bad = Body::from_record(record).unwrap();
+        let edge = [Vec3::new(10.0, 5.0, 10.0)];
+        let (round, deferred) = validating(Validation::EachFeature, || crate::fillet(&bad, &edge, 1.0));
+        let each_feature = check_kept(&round.unwrap()).unwrap_err().to_string();
+        assert!(deferred && each_feature.contains("SMLib fillet: SMLib's check refuses the result (the input already fails it)"), "{each_feature}");
+        let (round, recorded) = validating_recorded(Validation::Off, true, || crate::fillet(&bad, &edge, 1.0));
+        assert_eq!(recorded, Recorded { deferred: true, diverged: false });
+        let round = round.unwrap();
+        assert!(kept_check_intact(&round));
+        let detached = detach_kept(&round);
+        assert!(!kept_check_intact(&round), "the check took the step's operands");
+        assert_eq!(detached.run().unwrap_err().to_string(), each_feature);
+        // Not recording, off keeps nothing to check later, as before.
+        let (round, recorded) = validating_recorded(Validation::Off, false, || crate::fillet(&bad, &edge, 1.0));
+        assert_eq!(recorded, Recorded::default());
+        let plain = check_kept(&round.unwrap()).unwrap_err().to_string();
+        assert!(!plain.contains("SMLib fillet"), "{plain}");
+        // A round of a body the check accepts passes, recorded or not.
+        let (round, recorded) = validating_recorded(Validation::Off, true, || crate::fillet(&good, &edge, 1.0));
+        assert!(recorded.deferred && !recorded.diverged);
+        assert!(check_kept(&round.unwrap()).is_ok());
+        // Surface Offset checks its face at once under each_feature: under off it does not.
+        let face = good.record().edges[0].uses[0].face as usize;
+        let (_, recorded) = validating_recorded(Validation::Off, true, || crate::offset_surface(&good, &[face], 1.0, 0.01));
+        assert!(recorded.diverged, "{recorded:?}");
+        // Recording means nothing under the other modes.
+        assert_eq!(validating_recorded(Validation::EachStep, true, step).0, Step::Check);
+        assert_eq!(
+            validating_recorded(Validation::Off, true, || (not_recordable(), step()).1),
+            (Step::Defer, Recorded { deferred: true, diverged: true })
+        );
     }
 
     /// The SMLib steps of shell, offset faces, draft and thicken (`crate::offset_backend::run`)
