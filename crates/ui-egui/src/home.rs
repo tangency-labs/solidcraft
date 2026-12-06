@@ -2038,8 +2038,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let asked: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
         let log = asked.clone();
-        h.app.services.pick_open = Some(Box::new(move |extensions| {
-            log.borrow_mut().push(extensions.iter().map(|e| e.to_string()).collect());
+        h.app.services.pick_open = Some(Box::new(move |filters: &[crate::OpenFilter]| {
+            log.borrow_mut().push(filters.first().map(|filter| filter.extensions.clone()).unwrap_or_default());
             Box::pin(std::future::ready(None))
         }));
         h.app.home.show(0);

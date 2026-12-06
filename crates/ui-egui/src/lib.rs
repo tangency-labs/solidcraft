@@ -89,6 +89,7 @@ pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+mod dialogs_new_component;
 pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
@@ -270,7 +271,7 @@ pub(crate) mod frame_watch;
 mod history_off_thread_tests;
 mod move_preview;
 pub use file_load::running_summary as file_load_running_summary;
-pub use file_picker::{FilePickerFuture, FilesPickerFuture};
+pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
 #[cfg(test)]
 mod blend_arrow_tests;
 #[cfg(test)]
@@ -714,9 +715,11 @@ pub struct Services {
     /// Open a dialog for several folders at once (the agent chat's files). `None`: one, with
     /// `pick_folder`.
     pub pick_folders: Option<Box<dyn Fn() -> FilesPickerFuture>>,
-    /// Ask for a file to open. The extensions are the file type the command reads, offered as
-    /// the picker's first filter (`&[]`: designs, CAD files and meshes, #1801).
-    pub pick_open: Option<Box<dyn Fn(&[&str]) -> FilePickerFuture>>,
+    /// Ask for a file to open. The groups are what the picker offers first, the first one being
+    /// what it opens on, each with the label it shows: the command's own type ([`OpenFilter::unnamed`]),
+    /// or the kinds of file a person picks one of (Insert PCB), and `&[]` for designs, CAD files and
+    /// meshes (#1801). The host adds the kinds of file every Open offers after them.
+    pub pick_open: Option<Box<dyn Fn(&[OpenFilter]) -> FilePickerFuture>>,
     /// Open a dialog asking for a program (a slicer); `None` when the host has no such dialog.
     pub pick_program: Option<Box<dyn Fn() -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
@@ -2354,6 +2357,13 @@ impl SolveApp {
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
             Some("edit.undo" | "edit.redo") if r.is_ok() => {
                 self.agent_chat.clear_model_changes();
+                if let Some(mut tool) = self.tool.take() {
+                    crate::sketch_line_arc::rejoin(self, &mut tool);
+                    if !tool.pts.is_empty() && !tool.dims.is_empty() {
+                        tool.dims_focus = true;
+                    }
+                    self.tool = Some(tool);
+                }
                 r
             }
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
@@ -3243,7 +3253,7 @@ impl SolveApp {
         // context menu (#17189). With none selected they say what to pick, where they used to
         // answer "`constraint` must be a dimension id".
         if matches!(id, "sketch.toggle_driven" | "sketch.toggle_diameter") {
-            let dimensions: Vec<String> = self
+            let mut dimensions: Vec<String> = self
                 .session
                 .selection
                 .iter()
@@ -3252,6 +3262,19 @@ impl SolveApp {
                     _ => None,
                 })
                 .collect();
+            if id == "sketch.toggle_diameter" && dimensions.is_empty() {
+                if let [solidcraft_engine::Sel::SketchCurve { id: curve_id, sketch }] = self.session.selection.as_slice()
+                    && sketch.is_none_or(|s| Some(s) == self.session.active_sketch)
+                    && let Some(sid) = self.session.active_sketch
+                {
+                    let state = crate::open_meshing::session_world(&self.session);
+                    if let Some(cid) = state.sketch(sid).and_then(|ss| crate::dim_view::single_radial_dimension(&ss.sketch, curve_id)) {
+                        dimensions.push(cid);
+                    }
+                } else if crate::dim_view::toggle_radial_placement(self) {
+                    return;
+                }
+            }
             if dimensions.is_empty() {
                 self.set_status(tr!(self, "ui.toggle_dimension_select_first"), false);
                 return;
@@ -3545,11 +3568,33 @@ impl SolveApp {
             return;
         }
         if id == "file.insert_gerber" {
-            // Like Insert STEP: the board's zip, or any file in its folder, is picked and the
-            // board goes in beside the window, each file's layer found from what it says.
-            // On the web only the chosen file is uploaded, not its folder: there the board's zip.
-            let extensions: &[&str] = if cfg!(target_arch = "wasm32") { &["zip"] } else { &solidcraft_engine::io::BOARD_EXTENSIONS };
-            self.pick_open_for(extensions, |app, path| {
+            // Every board goes in here, whatever it comes as: a KiCad board with its own options, or
+            // a board's fabrication files as one (a zip, a folder, or any file in its folder, each
+            // file's layer found from what it says). The picker offers them all first, as any board
+            // file does, then each kind on its own for someone narrowing it down (#26309). On the web
+            // only the chosen file is uploaded, not its folder.
+            let fabrication: &[&str] = if cfg!(target_arch = "wasm32") { &["zip"] } else { &solidcraft_engine::io::BOARD_EXTENSIONS };
+            // On the web the picked file is the only one uploaded, and a project file stands for a
+            // board beside it: there a board is the board itself.
+            let kicad: Vec<&str> = solidcraft_engine::io::formats::find("kicad")
+                .map(|format| format.extensions)
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(|extension| !(cfg!(target_arch = "wasm32") && *extension == "kicad_pro"))
+                .collect();
+            let mut any = fabrication.to_vec();
+            for extension in &kicad {
+                if !any.contains(extension) {
+                    any.push(extension);
+                }
+            }
+            let filters = [
+                OpenFilter::named(tr!("ui.insert_pcb.filter_any"), &any),
+                OpenFilter::named(tr!("ui.insert_pcb.filter_fabrication"), fabrication),
+                OpenFilter::named(tr!("ui.insert_pcb.filter_kicad"), &kicad),
+            ];
+            self.pick_open_filters(&filters, |app, path| {
                 if let Some(path) = path {
                     file_load::insert_board(app, &path, cfg!(target_arch = "wasm32"));
                 }
@@ -5612,11 +5657,19 @@ impl SolveApp {
             self.pen_release = self.pen_release.or(self.held_pen_release.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
-        if let Some(i) = button
-            && raw.events[..i].iter().any(issue_report::typing)
-        {
-            self.held_click = raw.events.split_off(i);
-            self.held_pen_release = self.pen_release.take();
+        if let Some(i) = button {
+            let tool_tap = self.pointers.tool_tap(true).is_some() || self.pointers.has_held_tool_tap();
+            let trailing = tool_tap && raw.events[i..].iter().any(issue_report::typing);
+            if raw.events[..i].iter().any(issue_report::typing) || trailing {
+                self.held_click = raw.events.split_off(i);
+                if trailing {
+                    // A pen or finger tap waits for typing after its button too.
+                    let (typing, clicks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_click).into_iter().partition(issue_report::typing);
+                    raw.events.extend(typing);
+                    self.held_click = clicks;
+                }
+                self.held_pen_release = self.pen_release.take();
+            }
         }
     }
 

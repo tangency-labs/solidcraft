@@ -112,8 +112,8 @@ use crate::drawing_dimension_paper::ViewShape;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
-    CHORD_MM, Choice, DrawnView, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured,
-    ViewSessions, copy_for, drawn_view, paper_lines,
+    CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
+    Unmeasured, ViewSessions, copy_for, drawn_view, paper_lines,
 };
 use crate::occurrences::DesignHidden;
 use crate::params::bad;
@@ -667,9 +667,16 @@ fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option
     let s = copy.as_ref().unwrap_or(s);
     let mut sessions = ViewSessions::new(s);
     let choice = sessions.choice(&view);
-    let drawn = match sessions.drawing(&choice) {
-        Ok((from, failing)) => draw(from, failing, &crate::drawing_view::shown(from), &mut PreparedBodies::default(), None, id, &view),
-        Err(why) => draw(s, &[], &Err(why), &mut PreparedBodies::default(), None, id, &view),
+    // With its overlays, as the sheet draws it (#13048): their reach is part of its box.
+    let own = sessions.drawing(&choice).and_then(|(from, _)| crate::drawing_view::shown(from));
+    let overlays = match &own {
+        Ok(set) => crate::drawing_view::overlays(&mut sessions, &view, &set.of_view(&view)),
+        Err(_) => Vec::new(),
+    };
+    let overlays = with_sessions(&sessions, overlays);
+    let drawn = match sessions.made(&choice) {
+        Some(Ok((from, failing))) => draw(from, failing, &own, &overlays, &mut PreparedBodies::default(), None, id, &view),
+        _ => draw(s, &[], &own, &[], &mut PreparedBodies::default(), None, id, &view),
     };
     Some((drawn.boundary, drawn.group))
 }
@@ -810,38 +817,45 @@ fn built_sheet(
     let mut drawn = Vec::with_capacity(on.len());
     for (id, view, centre) in &on {
         let choice = sessions.choice(view);
-        let (lines, shows) = match sessions.drawing(&choice) {
-            Ok((from, failing)) => {
-                let shown = shown.entry(choice.clone()).or_insert_with(|| crate::drawing_view::shown(from));
-                match last_drawn(*id, view, &choice) {
-                    Some(kept) => kept,
-                    None => {
+        let own = shown.entry(choice.clone()).or_insert_with(|| sessions.drawing(&choice).and_then(|(from, _)| crate::drawing_view::shown(from)));
+        let (lines, shows) = match last_drawn(*id, view, &choice) {
+            Some(kept) => kept,
+            None => {
+                let overlays = match &*own {
+                    Ok(set) => crate::drawing_view::overlays(&mut sessions, view, &set.of_view(view)),
+                    Err(_) => Vec::new(),
+                };
+                // Every session is made now, so the view's and its overlays' are held together.
+                let overlays = with_sessions(&sessions, overlays);
+                let shows = SourceKey::of(own, overlays.iter().map(|overlay| overlay.as_ref().map(|(_, set)| set).map_err(|why| *why)));
+                let lines = match sessions.made(&choice) {
+                    Some(Ok((from, failing))) => {
                         #[cfg(test)]
                         built_views::count();
                         let use_placed = choice.is_placed() && !from_copy;
-                        let drawn = if use_placed {
+                        if use_placed {
                             if let Some(cut) = &view.cut {
                                 let mut scratch = PreparedBodies::default();
                                 if kept {
                                     let mut section = lent_sections.take(*id, cut);
-                                    let drawn = draw(from, failing, shown, &mut scratch, Some(&mut section), *id, view);
+                                    let drawn = draw(from, failing, own, &overlays, &mut scratch, Some(&mut section), *id, view);
                                     lent_sections.keep(*id, section);
                                     drawn
                                 } else {
-                                    draw(from, failing, shown, &mut scratch, None, *id, view)
+                                    draw(from, failing, own, &overlays, &mut scratch, None, *id, view)
                                 }
                             } else {
                                 let placed_prepared = lent_prepared.get_or_insert_with(Box::default);
-                                draw(from, failing, shown, placed_prepared.as_mut(), None, *id, view)
+                                draw(from, failing, own, &overlays, placed_prepared.as_mut(), None, *id, view)
                             }
                         } else {
-                            draw(from, failing, shown, other_prepared.entry(choice.clone()).or_default(), None, *id, view)
-                        };
-                        (drawn, SourceKey::of(shown))
+                            draw(from, failing, own, &overlays, other_prepared.entry(choice.clone()).or_default(), None, *id, view)
+                        }
                     }
-                }
+                    _ => draw(s, &[], own, &[], &mut PreparedBodies::default(), None, *id, view),
+                };
+                (lines, shows)
             }
-            Err(why) => (draw(s, &[], &Err(why), &mut PreparedBodies::default(), None, *id, view), None),
         };
         owners.extend(lines.owners.clone().map(|of| (*id, choice, of)));
         drawn.push((*id, *centre, lines, shows));
@@ -1028,6 +1042,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
             }
             lent_sections.prune(d);
             s.drawing_scenes.section_prepared = lent_sections;
+            s.drawing_scenes.keep_within(SHEET_KEPT_BYTES);
         }
         let built = result?;
         record_built(s, d, built.recorded);
@@ -1307,17 +1322,49 @@ impl Lettering {
     }
 }
 
+/// One of a view's overlays as [`draw`] draws it (#13048): the session its position draws from and
+/// the parts that position moves ([`crate::drawing_view::overlays`]), or why it can't be drawn.
+type Overlay<'a> = std::result::Result<(&'a Session, ShownSet), Unmeasured>;
+
+/// What the sheet says beside view `view` drawn from `s` ([`ViewState::why`]): its state
+/// ([`crate::drawing_view::state_reason`], with its row's `failing` features), what a section draws
+/// `uncut`, and each overlay it leaves out, with why: `left_out` holds each overlay's, in order, or
+/// none for one it draws. A drawn view and a kept one ([`keep_what_shows_the_same`]) say it alike.
+fn view_reason(
+    s: &Session,
+    view: &ResolvedView,
+    failing: &[String],
+    uncut: Option<String>,
+    left_out: impl IntoIterator<Item = Option<Unmeasured>>,
+) -> Option<String> {
+    let left_out = left_out.into_iter().enumerate().filter_map(|(at, why)| why.map(|why| format!("its overlay {}: {why}", at + 1)));
+    let said: Vec<String> = crate::drawing_view::state_reason(s, view, failing).into_iter().chain(uncut).chain(left_out).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// `overlays` with the session each draws from, from `sessions`, which made them.
+fn with_sessions<'a>(sessions: &'a ViewSessions, overlays: Vec<(Choice, std::result::Result<ShownSet, Unmeasured>)>) -> Vec<Overlay<'a>> {
+    let one = |(choice, set): (Choice, std::result::Result<ShownSet, Unmeasured>)| {
+        let (from, _) = sessions.made(&choice).ok_or(Unmeasured::NotPosed)??;
+        Ok((from, set?))
+    };
+    overlays.into_iter().map(one).collect()
+}
+
 /// View `id`, drawing as `view` does, of the bodies `shown` holds, from `s`, where its configuration
 /// row fails to build `failing` features the design builds: its lines, the hidden ones too
 /// when its style draws them, sampled at
 /// [`CHORD_MM`] on paper, or coarser past 100:1, where that would ask the mesh for chords finer than
-/// [`MIN_MODEL_CHORD_MM`]; centred on the view ([`assemble`] moves them to its centre). Lines past
+/// [`MIN_MODEL_CHORD_MM`]; centred on the view ([`assemble`] moves them to its centre). Then each of
+/// its `overlays`' visible lines through the same frame, as phantom lines over its own
+/// ([`crate::drawing_view::phantom_items`]); its boundary holds them. Lines past
 /// the paper scene's [`MAX_RECORDS`] are refused here, so no view holds more than a scene takes.
 /// The bodies its exact lines need come from `prepared`, as the sheet's other views left them.
 fn draw(
     s: &Session,
     failing: &[String],
     shown: &std::result::Result<ShownSet, Unmeasured>,
+    overlays: &[Overlay],
     prepared: &mut PreparedBodies,
     section_prepared: Option<&mut SectionPrepared>,
     id: u64,
@@ -1327,27 +1374,27 @@ fn draw(
         return draw_flat(s, id, view, of);
     }
     // What the view chooses to show ([`crate::drawing_view::measured`]), and its reference parts' reach.
+    let drawn_overlays = || overlays.iter().filter_map(|overlay| overlay.as_ref().ok());
     let (section_hlr, section_measured) = match section_prepared {
         Some(section) => (Some(section.prepared.as_mut()), Some(&mut section.measured)),
         None => (None, None),
     };
     let measured = crate::drawing_view::measured_with_section(shown, view, section_measured).map(|(set, extents)| {
-        let around = crate::drawing_view::shows(&set, &view.drawn(), &extents, view.reference_shown_percent);
+        let turned = view.drawn();
+        let around = crate::drawing_view::shows(&set, &turned, &extents, view.reference_shown_percent);
+        let around = crate::drawing_view::reach(around, drawn_overlays().map(|(_, set)| set), &turned);
         (set, extents, around)
     });
     let placing = measured.as_ref().map(|(_, extents, around)| (*extents, *around)).map_err(|why| *why);
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
-    // A section view also says which of its parts it draws uncut.
+    // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
     let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
     // An offset section also says when it closed a step of its line.
     let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
         (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
         (closed, uncut) => closed.or(uncut),
     };
-    let why = match (crate::drawing_view::state_reason(s, view, failing), uncut) {
-        (Some(state), Some(uncut)) => Some(format!("{state}; {uncut}")),
-        (state, uncut) => state.or(uncut),
-    };
+    let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
     let none = |status| Drawn {
         group: None,
         status,
@@ -1390,11 +1437,18 @@ fn draw(
         Ok(frame) => frame,
         Err(e) => return none(Status::Failed(reason(e))),
     };
+    // An overlay's lines are its visible ones, each from the session its position draws from.
+    let phantom = LineRequest { hidden: false, reference_hidden: false, ..request };
+    let overlaid = |(from, set): &(&Session, ShownSet)| -> Result<Vec<Item>> {
+        let lines = crate::drawing_view::lines(from, set, &frame, &phantom, &mut PreparedBodies::default(), CMD)?;
+        Ok(crate::drawing_view::phantom_items(&lines, view.line_group.value))
+    };
     // A detail view shows only its region: its boundary is the region's.
     let around = view.detail.map_or(around, |region| region.shape().bounds());
     let lines = frame.boundary(&around).map_err(|e| bad(CMD, e.to_string())).and_then(|rect| {
         let mut lines = crate::drawing_view::lines(s, &set, &frame, &request, prepared, CMD)?;
         styles.leave_shaded_to_pictures(&mut lines);
+        let phantom = drawn_overlays().filter(|(_, set)| !set.bodies.is_empty()).map(overlaid).collect::<Result<Vec<_>>>()?;
         let hatched = match &view.cut {
             Some(cut) => crate::drawing_view::hatches(&set, cut, &frame, view.line_group.value),
             None => crate::drawing_view::Hatching::default(),
@@ -1404,14 +1458,19 @@ fn draw(
         } else {
             wall_outlines(s, &set, &frame, &request, &hatched.wall_edges, view.line_group.value)?
         };
-        Ok((lines, rect, hatched, outlines))
+        Ok((lines, rect, hatched, phantom, outlines))
     });
     match lines {
-        Ok((lines, rect, hatched, outlines)) => {
+        Ok((lines, rect, hatched, phantom, outlines)) => {
             let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
             group.items.extend(outlines);
+            // The overlays' strokes go over the view's own, and name no body to pick.
+            for item in phantom.into_iter().flatten() {
+                group.items.push(item);
+                drew.push(None);
+            }
             // A detail view's lines are cut to its window, each line on its own, so each part keeps
             // the line's owner.
             let (mut group, drew) = match view.detail {
@@ -3009,6 +3068,18 @@ impl SectionCaches {
         self.recent.truncate(count);
     }
 
+    /// Each section's store, the one drawn longest ago first.
+    fn stores_oldest_first(&mut self) -> Vec<&mut PreparedBodies> {
+        self.recent.iter_mut().rev().map(|(_, section)| &mut *section.prepared).collect()
+    }
+
+    /// Counts again what each section keeps, after the sheet let go of some of it.
+    fn recount(&mut self) {
+        for (_, section) in &mut self.recent {
+            section.retained = section.prepared.retained_hlr();
+        }
+    }
+
     fn prune(&mut self, drawing: &Drawing) {
         self.recent.retain(|(id, _)| drawing.views.iter().any(|view| view.id == *id));
     }
@@ -3088,21 +3159,35 @@ struct FillRegionEntry {
 /// threads (which change no geometry, yet draw lines of their own). A world state
 /// with the same draws the same lines, so an appearance, or an edit taken back, draws nothing. It
 /// keys the whole set, not a view's own bodies: which bodies share a mesh, so the lines' last bits,
-/// hangs on all of them ([`crate::mesh_lines`]).
+/// hangs on all of them ([`crate::mesh_lines`]). Then the same of what each of the view's overlays
+/// draws (#13048), empty for one that can't be drawn, so an edit that moves only an overlay's parts
+/// draws the view again.
 #[derive(Debug, PartialEq)]
-pub(crate) struct SourceKey(Vec<(Vec<u64>, String, bool, u64, Vec<ThreadInfo>)>);
+pub(crate) struct SourceKey(Vec<Vec<(Vec<u64>, String, bool, u64, Vec<ThreadInfo>)>>);
 
 impl SourceKey {
     /// None when there is nothing to show, or a body's geometry has no key: a view drawn from it
     /// always draws again.
-    fn of(shown: &std::result::Result<ShownSet, Unmeasured>) -> Option<Arc<SourceKey>> {
-        let set = shown.as_ref().ok()?;
-        let body = |one: &Shown| {
-            let body = set.body(one)?;
-            let threads = set.state.threads.iter().filter(|t| t.body == body.name).cloned().collect();
-            Some((one.path.clone(), one.body.clone(), one.reference, body.geometry_key()?, threads))
+    fn of<'a>(
+        shown: &std::result::Result<ShownSet, Unmeasured>,
+        overlays: impl IntoIterator<Item = std::result::Result<&'a ShownSet, Unmeasured>>,
+    ) -> Option<Arc<SourceKey>> {
+        let keys = |set: &ShownSet| {
+            let body = |one: &Shown| {
+                let body = set.body(one)?;
+                let threads = set.state.threads.iter().filter(|t| t.body == body.name).cloned().collect();
+                Some((one.path.clone(), one.body.clone(), one.reference, body.geometry_key()?, threads))
+            };
+            set.bodies.iter().map(body).collect::<Option<Vec<_>>>()
         };
-        set.bodies.iter().map(body).collect::<Option<Vec<_>>>().map(|bodies| Arc::new(SourceKey(bodies)))
+        let mut sets = vec![keys(shown.as_ref().ok()?)?];
+        for overlay in overlays {
+            sets.push(match overlay {
+                Ok(set) => keys(set)?,
+                Err(_) => Vec::new(),
+            });
+        }
+        Some(Arc::new(SourceKey(sets)))
     }
 }
 
@@ -3312,7 +3397,35 @@ impl Assembled {
     }
 }
 
+/// The heap a sheet keeps between drawings at most, all its stores together: the design's and each
+/// section's prepared bodies, meshes, the index over them and the scenes `hlr` drew
+/// ([`Cache::keep_within`]). Each store has its own caps too; this one bounds their sum.
+const SHEET_KEPT_BYTES: usize = 512 << 20;
+
 impl Cache {
+    /// Lets go of what the sheet keeps until its stores together hold at most `most` bytes: each
+    /// kind in turn, quickest to make again first ([`KeptKind::ALL`]), from the section drawn longest
+    /// ago to the design's own store last.
+    fn keep_within(&mut self, most: usize) {
+        let mut stores: Vec<&mut PreparedBodies> = self.section_prepared.stores_oldest_first();
+        if let Some(prepared) = self.prepared.as_deref_mut() {
+            stores.push(prepared);
+        }
+        let held = stores.iter().flat_map(|store| KeptKind::ALL.map(|kind| store.kept_bytes(kind))).fold(0usize, usize::saturating_add);
+        let mut over = held.saturating_sub(most);
+        for kind in KeptKind::ALL {
+            for store in &mut stores {
+                if over == 0 {
+                    break;
+                }
+                let before = store.kept_bytes(kind);
+                store.shrink(kind, before.saturating_sub(over));
+                over = over.saturating_sub(before.saturating_sub(store.kept_bytes(kind)));
+            }
+        }
+        self.section_prepared.recount();
+    }
+
     /// What [`as_shown`] reads of the drawing open, for a copy of the session that exports it
     /// ([`Session::scratch_as_shown`]): the world state its last [`update`] took, each view's and
     /// dimension's last drawing, and the serial they were numbered to, so the copy's numbers never
@@ -4027,11 +4140,13 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
-    // No view left to draw: the meshes go, and what a view drawn again can still use stays.
+    // No view left to draw: the meshes go, and what a view drawn again can still use stays, within
+    // what the sheet keeps.
     if let Some(prepared) = &mut s.drawing_scenes.prepared {
         prepared.rest();
     }
     s.drawing_scenes.section_prepared.prune(d);
+    s.drawing_scenes.keep_within(SHEET_KEPT_BYTES);
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -4098,6 +4213,10 @@ struct ViewJob {
     later: Option<Choice>,
     /// Whether its view draws the design as it places its parts, whose shown set the cache keeps.
     placed: bool,
+    /// The design as it places its parts, where its view's overlays' copies are made from (#13048),
+    /// when `copy` isn't it: a view in another position, with overlays. Boxed, so a job keeps one
+    /// session's size in [`Work`], beside a picture's.
+    base: Option<Box<Session>>,
     /// The drawing open when the job was asked for: its records of the view's dimensions and notes.
     drawing: Arc<Drawing>,
     ticket: Ticket,
@@ -4148,7 +4267,7 @@ struct ViewDone {
 impl ViewJob {
     /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
     fn run(self) -> ViewDone {
-        let ViewJob { copy, refused, later, placed, drawing, ticket, shown, mut prepared, mut section_prepared, neighbours } = self;
+        let ViewJob { copy, refused, later, placed, base, drawing, ticket, shown, mut prepared, mut section_prepared, neighbours } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
         // job isn't asked for again until the design changes.
@@ -4162,37 +4281,45 @@ impl ViewJob {
             }))
         });
         let panicked = matches!(made, Some(Err(_)));
-        let (copy, failing, refused) = match made {
-            Some(Ok(Ok(made))) => (made.session, made.failing, None),
-            Some(Ok(Err(why))) => (copy, Vec::new(), Some(why)),
+        let (made, failing, refused) = match made {
+            Some(Ok(Ok(made))) => (Some(made.session), made.failing, None),
+            Some(Ok(Err(why))) => (None, Vec::new(), Some(why)),
             // Drawn as its placeholder, then failed, below.
-            Some(Err(_)) => (copy, Vec::new(), Some(Unmeasured::NotConfigured)),
-            None => (copy, Vec::new(), refused),
+            Some(Err(_)) => (None, Vec::new(), Some(Unmeasured::NotConfigured)),
+            None => (None, Vec::new(), refused),
         };
+        // The session the view draws from, and the design its overlays' copies are made from.
+        let (from, design) = (made.as_ref().unwrap_or(&copy), base.as_deref().unwrap_or(&copy));
         // A design whose parts can't be placed draws its views as placeholders (`shown` says why).
-        let state = copy.world_state().unwrap_or_else(|_| copy.model.state());
+        let state = from.world_state().unwrap_or_else(|_| from.model.state());
         let shown = match (refused, shown) {
             (Some(why), _) => Err(why),
             (None, Some((was, shown))) if Arc::ptr_eq(&was, &state) => shown,
-            _ => crate::drawing_view::shown(&copy),
+            _ => crate::drawing_view::shown(from),
         };
+        let mut sessions = ViewSessions::new(design);
+        let overlays = match &shown {
+            Ok(set) => crate::drawing_view::overlays(&mut sessions, &ticket.resolved, &set.of_view(&ticket.resolved)),
+            Err(_) => Vec::new(),
+        };
+        let overlays = with_sessions(&sessions, overlays);
         // What the sheet's earlier views prepared is lent to this one, and what it prepares to the next.
         let mut scratch_prepared = PreparedBodies::default();
         let active_prepared = prepared.as_deref_mut().unwrap_or(&mut scratch_prepared);
-        let mut drawn = draw(&copy, &failing, &shown, active_prepared, section_prepared.as_deref_mut(), ticket.view, &ticket.resolved);
+        let mut drawn = draw(from, &failing, &shown, &overlays, active_prepared, section_prepared.as_deref_mut(), ticket.view, &ticket.resolved);
         if panicked {
             drawn.status = Status::Failed(COPY_PANICKED.into());
         }
-        let shows = SourceKey::of(&shown);
+        let shows = SourceKey::of(&shown, overlays.iter().map(|overlay| overlay.as_ref().map(|(_, set)| set).map_err(|why| *why)));
         // The view's dimensions and notes through its new frame, taken in the same swap as its lines.
         let frame = drawn.frame.map(|frame| (frame, ticket.resolved.line_group.value));
         let dimensions = dimensions_on(&drawing, std::iter::once(ticket.view));
-        // `copy` is the session the view draws from (its row's copy, or the design when the row can't be
+        // `from` is the session the view draws from (its row's copy, or the design when the row can't be
         // put on it), so its records are read on it.
-        let lines = draw_dimensions(&copy, None, &drawing, &dimensions, |_| frame, |_| drawn.shape(&neighbours), false);
+        let lines = draw_dimensions(from, None, &drawing, &dimensions, |_| frame, |_| drawn.shape(&neighbours), false);
         let frames = drawn.frame.map(|frame| BTreeMap::from([(ticket.view, (frame, Vec2::ZERO))])).unwrap_or_default();
         let marks = if drawn.frame.is_some() {
-            marks::groups(&copy, &drawing, &frames, Some(&shown))
+            marks::groups(from, &drawing, &frames, Some(&shown))
         } else {
             marks::unframed(&drawing, ticket.view, &drawn.status)
         };
@@ -4262,14 +4389,15 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
     let lettering = Lettering::of(s, d);
     let choice = ViewSessions::new(s).choice(&view);
     let placed = choice.is_placed();
-    let (copy, refused, later, shown) = if placed {
-        (designed(s), None, None, s.drawing_scenes.shown.take())
+    let (copy, refused, later, shown, base) = if placed {
+        (designed(s), None, None, s.drawing_scenes.shown.take(), None)
     } else if choice.evaluates() {
-        (designed(s), None, Some(choice), None)
+        (designed(s), None, Some(choice), None, None)
     } else {
+        let base = (!view.overlays.value.is_empty()).then(|| Box::new(designed(s)));
         match copy_for(s, &choice) {
-            Ok(copy) => (copy.session, None, None, None),
-            Err(why) => (designed(s), Some(why), None, None),
+            Ok(copy) => (copy.session, None, None, None, base),
+            Err(why) => (designed(s), Some(why), None, None, None),
         }
     };
     // What was prepared of another world state serves this one as far as its bodies are the same
@@ -4289,7 +4417,7 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
         (None, None)
     };
     let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
-    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
+    ViewJob { copy, refused, later, placed, base, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
@@ -4345,6 +4473,9 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     if let Some(sp) = section_prepared {
         cache.section_prepared.keep(ticket.view, *sp);
     }
+    // What came back stays within what the sheet keeps, also when it was the last view to draw
+    // (a sheet with none waiting asks [`next`] nothing more).
+    cache.keep_within(SHEET_KEPT_BYTES);
     cache.serial = cache.serial.wrapping_add(1);
     let serial = cache.serial;
     // Its last pictures show, stale, until they are drawn again.
@@ -4457,40 +4588,50 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
 /// Each is worked out only when a view drawing it is behind. A view of another configuration is left
 /// behind: its copy evaluates the design, which only its job does ([`Job::run`]).
 fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
-    // Each with what it says now: a joint deleted may leave its picture as it was. A view whose row
-    // fails to build features is of another configuration, which is left behind.
-    let says = |view: &ResolvedView| crate::drawing_view::state_reason(s, view, &[]);
     // Each by the key of the session it draws from, so a view of the active row is the design's.
-    let behind: Vec<(u64, Choice, Option<String>)> = {
+    let behind: Vec<(u64, Choice, DrawnView)> = {
         let sessions = ViewSessions::new(s);
         on.filter_map(|id| {
             let entry = s.drawing_scenes.views.get(&id).filter(|e| e.shows.is_some() && !Arc::ptr_eq(&e.state, state))?;
-            Some((id, sessions.choice(&entry.view), says(&entry.view.view)))
+            Some((id, sessions.choice(&entry.view), entry.view.clone()))
         })
         .collect()
     };
-    let mut now: BTreeMap<Choice, Option<Arc<SourceKey>>> = BTreeMap::new();
-    if behind.iter().any(|(_, choice, _)| choice.is_placed()) {
+    let mut now: BTreeMap<Choice, std::result::Result<ShownSet, Unmeasured>> = BTreeMap::new();
+    if behind.iter().any(|(_, choice, ..)| choice.is_placed()) {
         let shown = match s.drawing_scenes.shown.take() {
             Some((was, shown)) if Arc::ptr_eq(&was, state) => shown,
             _ => crate::drawing_view::shown(s),
         };
-        now.insert(Choice::default(), SourceKey::of(&shown));
+        now.insert(Choice::default(), shown.clone());
         s.drawing_scenes.shown = Some((state.clone(), shown));
     }
+    // What each shows now, with its overlays, as its job keys it ([`Job::run`]).
+    let mut keys = Vec::with_capacity(behind.len());
     {
         let mut sessions = ViewSessions::new(s);
-        for (_, choice, _) in &behind {
-            if !now.contains_key(choice) && !choice.evaluates() {
-                let shown = sessions.drawing(choice).and_then(|(from, _)| crate::drawing_view::shown(from));
-                now.insert(choice.clone(), SourceKey::of(&shown));
+        for (id, choice, view) in behind {
+            if choice.evaluates() {
+                continue;
             }
+            let shown = now.entry(choice.clone()).or_insert_with(|| sessions.drawing(&choice).and_then(|(from, _)| crate::drawing_view::shown(from)));
+            let overlays = match &*shown {
+                Ok(set) => crate::drawing_view::overlays(&mut sessions, &view, &set.of_view(&view)),
+                Err(_) => Vec::new(),
+            };
+            // What it says now: a joint deleted may leave its picture as it was, and an overlay that
+            // still can't be drawn is still said, as a fresh drawing says it. A view whose row fails to
+            // build features is of another configuration, which is left behind, so none fail here. A
+            // section's uncut note isn't read again here, as before.
+            let why = view_reason(s, &view, &[], None, overlays.iter().map(|(_, set)| set.as_ref().err().copied()));
+            let overlays = overlays.iter().map(|(_, set)| set.as_ref().map_err(|why| *why));
+            keys.push((id, SourceKey::of(shown, overlays), why));
         }
     }
     let cache = &mut s.drawing_scenes;
-    for (id, choice, why) in behind {
-        let Some(Some(now)) = now.get(&choice) else { continue };
-        if let Some(entry) = cache.views.get_mut(&id).filter(|e| e.shows_the_same(state, now)) {
+    for (id, now, why) in keys {
+        let Some(now) = now else { continue };
+        if let Some(entry) = cache.views.get_mut(&id).filter(|e| e.shows_the_same(state, &now)) {
             entry.state = state.clone();
             // A new reason is a new drawing of the view, so the sheet is assembled again.
             if entry.drawn.why != why {
