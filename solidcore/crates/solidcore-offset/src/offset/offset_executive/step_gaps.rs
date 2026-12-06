@@ -59,6 +59,12 @@ const OP: &str = "offset::offset_executive::step_gaps";
 /// The gap search's passes per face (the fork's `lGuard`).
 const MAX_GAP_PASSES: usize = 64;
 
+/// Whether pass number `passes` (from 1) of a face's gap search is past the limit: the limit
+/// bounds the passes that close something, so one more pass is allowed, to find nothing left.
+fn gap_passes_exceeded(passes: usize) -> bool {
+    passes > MAX_GAP_PASSES + 1
+}
+
 /// The fraction of a gap's tolerance below which the bound on its straight bridge's distance
 /// from the face stops tightening (the scale `curve_surface_gap_bound_within` asks for: a
 /// hundredth of the tolerance the bound is held to).
@@ -306,7 +312,7 @@ impl OffsetExecutive {
     /// [`crate::error::offset::OffsetFailure::LoopGapEndsAmbiguous`] for a gap both or neither
     /// end of which is at the vertex,
     /// [`crate::error::offset::OffsetFailure::LoopGapPassLimit`] for a face still searched
-    /// after [`MAX_GAP_PASSES`] passes, and
+    /// after [`MAX_GAP_PASSES`] passes that each closed something, and
     /// [`crate::error::offset::OffsetFailure::SplitAtEdgeEnd`] where the bridged edge is not
     /// split at the joint (each a defect of the search, `SM_ERR`);
     /// [`crate::error::offset::OffsetFailure::LoopGapUncertified`] where the straight
@@ -638,7 +644,7 @@ impl OffsetExecutive {
             while closed {
                 closed = false;
                 passes += 1;
-                if passes > MAX_GAP_PASSES {
+                if gap_passes_exceeded(passes) {
                     // one gap closed per pass: a face with this many gaps or more, or a gap
                     // not really closed found again; either is the search's limit, a defect
                     return Err(gap_failure(
@@ -4191,6 +4197,20 @@ mod tests {
             assert_eq!(site.face.map(TargetFace::id), Some(input_face));
             assert_eq!(site.at, Some(point));
         }
+    }
+
+    /// Review of #26541 (CodeRabbit): the limit bounds the passes that close something. A
+    /// face that closes in exactly `MAX_GAP_PASSES` passes needs one more pass, to see that
+    /// nothing is left, and that pass is not refused; only a pass past it that closes
+    /// something again is.
+    #[test]
+    fn a_face_closed_in_the_last_allowed_pass_is_not_refused_for_the_pass_that_checks_it() {
+        assert!(!gap_passes_exceeded(MAX_GAP_PASSES), "the last closing pass");
+        assert!(
+            !gap_passes_exceeded(MAX_GAP_PASSES + 1),
+            "the pass that finds nothing left"
+        );
+        assert!(gap_passes_exceeded(MAX_GAP_PASSES + 2));
     }
 
     #[test]
