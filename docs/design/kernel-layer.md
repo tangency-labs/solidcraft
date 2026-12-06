@@ -279,6 +279,9 @@ Each comes later as its own `OpKind`, once v1 is measured:
 - **Direct edit and repair:** delete, remove, copy and reverse faces; `repair` and
   `heal_tolerance_defects`.
 - **Record services that measure slow:** classification, distance and rays.
+- **Swept volume of a solid:** `Modelling::swept_volume`, a body carried along a slide, a turn
+  or a screw (`SolidMotion`). It is in the interface already; solidcore builds it and the other
+  backends refuse it until they do, so it is not routed yet.
 
 ### The trait
 

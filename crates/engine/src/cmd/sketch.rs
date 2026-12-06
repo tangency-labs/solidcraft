@@ -23,7 +23,7 @@ use crate::schema::sketch_session::{
     Activated, Attachment, BrokenLink, ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, CurveGroupKind,
     DeleteParams, DeleteResult, DetachPointParams, DetachPointResult, DimensionTextParams, DimensionTextResult, DragEndParams, DragEndResult,
     DragParams, DragResult, Frame, MovePointParams, MovePointResult, MovePointsParams, MovePointsResult, MovedPoint, OptionsParams, OptionsReply,
-    OptionsResult, SketchOptions, SolveParams, SolveResult, UnlinkCurveGroupParams, UnlinkCurveGroupResult,
+    OptionsResult, SetColorParams, SetColorResult, SketchOptions, SolveParams, SolveResult, UnlinkCurveGroupParams, UnlinkCurveGroupResult,
 };
 use crate::schema::sketch_shapes::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
@@ -69,6 +69,7 @@ const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const DRAG_END_CONTRACT: TypedContract<DragEndParams> = TypedContract::new();
 const DIMENSION_TEXT_CONTRACT: TypedContract<DimensionTextParams> = TypedContract::new();
 const OPTIONS_CONTRACT: TypedContract<OptionsParams> = TypedContract::new();
+const SET_COLOR_CONTRACT: TypedContract<SetColorParams> = TypedContract::new();
 const CHAIN_CONTRACT: TypedContract<ChainParams> = TypedContract::new();
 const SOLVE_CONTRACT: TypedContract<SolveParams> = TypedContract::new();
 const DRAW_DIMENSIONED_CONTRACT: TypedContract<DrawDimensionedParams> = TypedContract::new();
@@ -464,6 +465,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<OptionsResult>)
         .params(
         "sketch?: id|name (default active); any of show_profile, show_points, show_dimensions, show_constraints, show_projected, show_construction, show_control_polygons, grid, snap, slice, sketch_3d: bool. Returns them all",
+    ),
+    CommandSpec::new("sketch.set_color", "Sketch Color", crate::checked!("sketch.set_color", set_color))
+        .icon("sketch")
+        .doc_only()
+        .contract(&SET_COLOR_CONTRACT)
+        .output(output_schema_for::<SetColorResult>)
+        .params(
+        "sketch?: id|name (default active); color?: \"#rrggbb\" or [r, g, b] (0-255), left out or null to take the colour away. \
+         Outside editing the sketch's finished curves take the colour and its icon is drawn in it; projected, lost, construction, \
+         centreline and locked curves keep the theme's colours. Nothing is evaluated again",
     ),
     CommandSpec::new("sketch.chain", "Chain", crate::checked!("sketch.chain", chain_cmd)).in_sketch_part().icon("chain")
         .enabled(in_sketch)
@@ -1982,6 +1993,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             visibility: entry.visibility.clone(),
             part: None,
             section,
+            evaluated: None,
         });
         if s.undo.len() > crate::MAX_UNDO {
             s.undo.remove(0);
@@ -3479,25 +3491,31 @@ fn apply_in_order_with_size(
         ordered(&[second], *f);
     }
     const TEMP: &str = "__keep_size";
-    for (h, extra) in tries {
-        let mut trial = sk.clone();
-        trial.constraints.extend(extra.into_iter().map(|kind| solidcraft_sketch::Constraint {
-            id: TEMP.into(),
-            kind,
-            param: None,
-            driven: false,
-            driven_param: None,
-            text: None,
-        }));
-        let ok = solve_with(&mut trial, &h, None, Analysis::StatusOnly, None).ok();
-        trial.constraints.retain(|c| c.id != TEMP);
-        // A supporting-line constraint may legitimately shorten a segment by a large
-        // fraction when it projects almost side-on.
-        let degenerate = if keep_size_first { collapsed(sk, &trial) } else { shrunk(sk, &trial).is_some() };
-        if ok && !degenerate && !flung(sk, &trial) {
-            *sk = trial;
-            return Ok(());
-        }
+    let held = |base: &Sketch| {
+        tries.iter().find_map(|(h, extra)| {
+            let mut trial = base.clone();
+            trial.constraints.extend(extra.iter().cloned().map(|kind| solidcraft_sketch::Constraint {
+                id: TEMP.into(),
+                kind,
+                param: None,
+                driven: false,
+                driven_param: None,
+                text: None,
+            }));
+            let ok = solve_with(&mut trial, h, None, Analysis::StatusOnly, None).ok();
+            trial.constraints.retain(|c| c.id != TEMP);
+            // A supporting-line constraint may legitimately shorten a segment by a large
+            // fraction when it projects almost side-on.
+            let degenerate = if keep_size_first { collapsed(sk, &trial) } else { shrunk(sk, &trial).is_some() };
+            (ok && !degenerate && !flung(sk, &trial)).then_some(trial)
+        })
+    };
+    // Held where it is, a shape whose size is all dimensioned (a slot with its length) far
+    // from where the new constraint puts it reads as turning its tangent caps over: shifted
+    // there whole first, it only has to settle (#26218).
+    if let Some(trial) = held(sk).or_else(|| shifted_whole(sk, new).and_then(|moved| held(&moved))) {
+        *sk = trial;
+        return Ok(());
     }
     // Both could move but holding either one leads nowhere: solve as usual. One movable first
     // entity is enough: a symmetry's axis never moves, and with a width fixed between the mirrored
@@ -3538,6 +3556,78 @@ fn apply_in_order_with_size(
         return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", conflicts.join(", "))));
     }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// The sketch with the free geometry joined to the point of a just-added MidPoint (one of
+/// `new`) moved as one piece, so that the point is at the line's middle: `None` when no new
+/// constraint is a MidPoint on a line, the point is there already, or the piece holds a point
+/// that can't move (fixed, projected, or pinned by a constraint).
+fn shifted_whole(sk: &Sketch, new: &[String]) -> Option<Sketch> {
+    let (q, delta) = sk.constraints.iter().filter(|c| new.contains(&c.id)).find_map(|c| match c.kind {
+        ConstraintKind::Midpoint { p, l } => {
+            let (a, b) = line_pts(sk, l)?;
+            let (at, to) = (sk.point(p)?, (a + b) * 0.5);
+            let delta = to - at;
+            (delta.x.is_finite() && delta.y.is_finite() && at.dist(to) > 1e-9).then_some((p, delta))
+        }
+        _ => None,
+    })?;
+    let piece = joined_to(sk, q, new);
+    let locked = sk.locked_points();
+    if piece.iter().any(|i| locked.get(*i).copied().unwrap_or(true)) {
+        return None;
+    }
+    let mut moved = sk.clone();
+    for i in piece {
+        if let Some(pt) = moved.points.get_mut(i) {
+            pt.pos += delta;
+        }
+    }
+    Some(moved)
+}
+
+/// The points joined to point `q` through curves and the constraints other than `new`
+/// (`q` among them).
+fn joined_to(sk: &Sketch, q: usize, new: &[String]) -> Vec<usize> {
+    // Each curve's points, and each constraint's points and curves' points, as one link.
+    let curve_points = |c: usize| sk.curves.get(c).map(|c| c.kind.point_ids()).unwrap_or_default();
+    let mut links: Vec<Vec<usize>> = (0..sk.curves.len()).map(curve_points).collect();
+    for c in sk.constraints.iter().filter(|c| !new.contains(&c.id)) {
+        let found = std::cell::RefCell::new(Vec::new());
+        c.kind.clone().remap(
+            &|p| {
+                found.borrow_mut().push(p);
+                Some(p)
+            },
+            &|l| {
+                found.borrow_mut().extend(curve_points(l));
+                Some(l)
+            },
+        );
+        links.push(found.into_inner());
+    }
+    let mut of_point = vec![Vec::new(); sk.points.len()];
+    for (k, link) in links.iter().enumerate() {
+        for p in link {
+            if let Some(ks) = of_point.get_mut(*p) {
+                ks.push(k);
+            }
+        }
+    }
+    let mut seen = vec![false; sk.points.len()];
+    let mut stack = vec![q];
+    let mut out = Vec::new();
+    while let Some(p) = stack.pop() {
+        match seen.get_mut(p) {
+            Some(s) if !*s => *s = true,
+            _ => continue,
+        }
+        out.push(p);
+        for link in of_point.get(p).into_iter().flatten().filter_map(|k| links.get(*k)) {
+            stack.extend(link.iter().copied());
+        }
+    }
+    out
 }
 
 /// A sketch this large is not probed constraint by constraint for a conflict message.
@@ -6601,6 +6691,29 @@ fn sketch_options(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(options_of(v))
     })?;
     reply(cmd, OptionsResult { options: OptionsReply::Changed { options: v, sketch: info }, param_warnings: Vec::new() })
+}
+
+/// Give a sketch a colour of its own, or take it away (#18115). Only display reads it, so the
+/// model is not evaluated again (evaluation leaves it out of the sketch's fingerprint).
+fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.set_color";
+    if s.sheet_sketching() {
+        return Err(bad(cmd, "sketch colours are for the model's sketches"));
+    }
+    let color = match p.get("color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            Some(crate::cmd::inspect::color_param(v).ok_or_else(|| bad(cmd, "color must be \"#rrggbb\" or [r, g, b] with values from 0 to 255"))?)
+        }
+    };
+    let id = sketch_store::target(s, p, cmd)?;
+    if sketch_store::read(&s.doc, id)?.view.color != color {
+        sketch_store::update(s, id, |_, _, sk| {
+            sk.view.color = color;
+            Ok(())
+        })?;
+    }
+    reply(cmd, SetColorResult { sketch: id, color, param_warnings: Vec::new() })
 }
 
 fn chain_cmd(s: &mut Session, p: &Value) -> Result<Value> {

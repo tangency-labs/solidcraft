@@ -7,7 +7,9 @@ use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
 use solidcraft_kernel_api::{Curves, OpKind};
 
-pub use solidcore_record::curve_query::{Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanePart, PlaneSection};
+pub use solidcore_record::curve_query::{
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
+};
 pub use solidcraft_kernel_api::curves::{CurveRefused, CurveSample};
 
 use super::{Which, which};
@@ -176,6 +178,31 @@ pub fn fit_beziers(p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRe
 pub fn natural_spans(p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused> {
     match which(OpKind::Curves) {
         Which::Solidcore => Solidcore.natural_spans(p),
+    }
+}
+
+/// Exact closest point on a non-rational planar B-spline, including active basis weights and unit
+/// left normal; `None` for rational splines or invalid inputs.
+#[must_use]
+pub fn bspline_closest(
+    ctrl: &[Vec2],
+    degree: u8,
+    periodic: bool,
+    knots: Option<&[f64]>,
+    weights: Option<&[f64]>,
+    q: Vec2,
+) -> Option<PlanarBsplineClosest> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.bspline_closest(ctrl, degree, periodic, knots, weights, q),
+    }
+}
+
+/// Exact squared distance from `q` to the axis-aligned bounding box of `seg`'s control points
+/// (a guaranteed lower bound on `min_t |q - seg(t)|^2` for convex-hull segments).
+#[must_use]
+pub fn seg_ctrl_aabb_dist2(seg: &Seg2, q: Vec2) -> f64 {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.seg_ctrl_aabb_dist2(seg, q),
     }
 }
 

@@ -1944,6 +1944,14 @@ impl SurfaceSheet {
         Ok(if n.dot(f.across) > 0.0 { FoldSide::Left } else { FoldSide::Right })
     }
 
+    /// Where a fold along the line from `a` to `b` lies when the side `stays` stays (see
+    /// [`SurfaceSheet::add_fold`]): where the panel it folds lies in space, and the unit vector
+    /// across the line toward the side that moves, in that panel's chart.
+    pub(crate) fn fold_toward(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool, stays: FoldSide) -> Result<(Rigid3, Vec2)> {
+        let f = self.fold_setup(a, b, angle, radius, flip)?;
+        Ok((f.place, if stays == FoldSide::Left { f.across } else { -f.across }))
+    }
+
     /// What a fold works on, whichever side stays (see [`SurfaceSheet::add_fold`]).
     fn fold_setup(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool) -> Result<FoldSetup> {
         if !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6) {
@@ -2546,7 +2554,21 @@ impl SurfaceSheet {
         // own bend, along the chords taken that it hangs from; where it hangs from several, the
         // gaps between them are cut-outs across that one bend. A piece that still reaches across
         // the line stays.
-        let freed: Vec<bool> = pieces.iter().map(|g| extent(g, n).0 >= s0 + ba - tol).collect();
+        // A piece past the zone's near line that hangs only from the far side of the chords taken
+        // is freed too, with its material beside the zone past the line's end (a leg that runs on
+        // past its bend beside a relief notch, #6842): the notch parts it from what stays there,
+        // so it turns with the rest of the piece.
+        let held_below: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(below, _)| below.contains(&k))).collect();
+        let hung_beyond: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(_, beyond)| beyond.contains(&k))).collect();
+        let freed: Vec<bool> = pieces
+            .iter()
+            .enumerate()
+            .map(|(k, g)| {
+                let from = extent(g, n).0;
+                from >= s0 + ba - tol
+                    || (from > s0 + tol && hung_beyond.get(k).copied().unwrap_or(false) && !held_below.get(k).copied().unwrap_or(true))
+            })
+            .collect();
         let mut hangs: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
         let mut split = Vec::new();
         for (c, (_, beyond)) in sides.iter().enumerate() {
@@ -4007,6 +4029,12 @@ pub(crate) fn close_corners_on(
         if !(mw.dot(on_w.dir.perp() * side_w) > 1e-9) {
             continue;
         }
+        // Flanges whose planes meet on a line that runs almost along a bend (a 90 degree flange
+        // beside one 3 degrees off the plane) would each be run out along it, `height / tan(angle)`
+        // past the panel: a wedge far longer than either flange. Such a corner stays open.
+        if [(mf, &on_f), (mw, &on_w)].into_iter().any(|(m, an)| m.normalized().is_none_or(|m| m.cross(an.dir).abs() < MITRE_MIN_SIN)) {
+            continue;
+        }
         // Across a bend, on its outside: the line leans back past the new flange's end, away from
         // its bend, so the flanges part as they rise. Closed, each would grow past its end into
         // the V over the bend; and each, running to the bend's sharp, already lies past the bend's
@@ -4203,6 +4231,10 @@ pub(crate) fn close_corners_on(
     }
     Ok((left_open, origins))
 }
+
+/// The least sine of the angle a mitre line may make with a flange's bend, 15 degrees: leaner, and
+/// the mitre would run the flange's end out `height / tan(angle)`, more than 3.7 times its height.
+const MITRE_MIN_SIN: f64 = 0.258_819_045_102_520_74;
 
 /// What a Flange says of a corner [`close_corners_on`] leaves open on the outside of a bend.
 pub const OUTSIDE_BEND_OPEN: &str = "are left open: closed, the flanges would overlap in the flat pattern";
@@ -5013,7 +5045,7 @@ fn cross_lines((p, u): (Vec2, Vec2), (q, w): (Vec2, Vec2)) -> Option<Vec2> {
 }
 
 /// Moves a bend's edge end `end` (0 or its length) to `at`, along its anchors.
-fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
+pub(crate) fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
     if end == 0.0 {
         a.origin += a.dir * at;
         b.origin += b.dir * at;
