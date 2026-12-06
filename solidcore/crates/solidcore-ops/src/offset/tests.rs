@@ -219,20 +219,20 @@ fn split_floor_rim(b: &Body, arcs: usize) {
     use solidcore::topology::brep::{p3, p9};
     use solidcore::topology::vertex;
     use solidcore::EntityRef;
-    let radius = 1_175.755_076_535_926; // sqrt(1200^2 - 240^2)
+    // the rim's radius squared, 1200^2 - 240^2; within 1e-2 mm^2 is within about 4e-6 mm
+    let radius_squared = 1_382_400.0;
     session::with_body("MakeVertexSplitEdge", b, |k, brep| {
         let rim: Vec<_> = brep
             .edge_list()
             .iter()
             .copied()
             .filter(|&e| {
-                let v = brep.edge(e).unwrap().vertices.clone();
-                v.len() == 2
-                    && v[0] != v[1]
+                let v = brep.edge(e).unwrap().vertices;
+                v[0] != v[1]
                     && v.iter().all(|&x| {
                         let p = vertex::point(brep, x).unwrap();
                         (p.z + 240.0).abs() < 1e-6
-                            && ((p.x * p.x + p.y * p.y).sqrt() - radius).abs() < 1e-6
+                            && (p.x * p.x + p.y * p.y - radius_squared).abs() < 1e-2
                     })
             })
             .collect();
