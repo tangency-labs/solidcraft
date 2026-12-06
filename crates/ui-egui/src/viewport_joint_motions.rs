@@ -134,9 +134,12 @@ fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
     // Sorted again too when what is shown changed (a body, sketch or construction hidden or shown
     // mid-drag), and when the scene a moving body waits for its slot in has been built again.
     let waits = l.slotless && l.scene != app.viewport.key;
-    if moves.keys().any(|o| !l.moved.contains(o)) || waits || l.shown != super::base_scene_key(app) {
+    // The previous motion state is detached during follow(). Use the drag's starting world
+    // for the edge mask so a scene key lookup cannot place the drag preview on the CPU.
+    let shown = super::base_scene_key(app, &l.world);
+    if moves.keys().any(|o| !l.moved.contains(o)) || waits || l.shown != shown {
         l.moved.extend(moves.keys().copied());
-        l.sort(app);
+        l.sort(app, shown);
     }
     l.on = !l.bodies.is_empty() && !l.slotless && drawable(app, &l);
     if l.on {
@@ -201,7 +204,7 @@ impl DragMotions {
 
     /// Sort the bodies into the still ones and those the moved occurrences carry: the bodies under
     /// each moved occurrence path, each with its slot in the motion table.
-    fn sort(&mut self, app: &SolveApp) {
+    fn sort(&mut self, app: &SolveApp, shown: u64) {
         let boxes = super::body_bounds(app, &self.world);
         let arena = app.viewport.palette.lock().unwrap_or_else(|e| e.into_inner());
         let mut carriers: Vec<Carrier> = Vec::new();
@@ -263,7 +266,7 @@ impl DragMotions {
             || self.world.sketches.iter().any(|sk| solidcraft_engine::view::sketch_shown(s, sk.feature) && moves_with(sk.feature))
             || self.world.construct.iter().any(|c| s.construction_visible(&c.name) && moves_with(c.feature));
         self.carriers = carriers;
-        self.shown = super::base_scene_key(app);
+        self.shown = shown;
         self.scene = app.viewport.key;
     }
 
