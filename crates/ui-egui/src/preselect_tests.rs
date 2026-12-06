@@ -3717,6 +3717,70 @@ fn extend_dialog_goes_up_to_a_picked_face_or_plane() {
     assert!(matches!(picked, Some(Sel::Body { name }) if name == "Block"), "editing shows the body");
 }
 
+/// Extend's Continuity row is the shared continuity picker with Natural first. Natural, the
+/// default, sends no `mode`; Tangent (G1) and Curvature (G2) send theirs; an edit shows the stored
+/// level; a law extension keeps its mode with no row.
+#[test]
+fn extend_dialog_chooses_the_continuity() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"F"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[20,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch":"F","body_name":"Sheet"})).unwrap();
+    h.frames(4);
+    // The extension's `mode` as OK sends it; an edit sends the extension inside its redefine.
+    let sent = |h: &crate::scenario::Harness| {
+        let (cmd, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        let p = if cmd == "timeline.redefine" { p["params"].clone() } else { p };
+        assert!(p.get("edges").is_some(), "{cmd}: {p}");
+        p.get("mode").cloned()
+    };
+    let choose = |h: &mut crate::scenario::Harness, option: &str| {
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Continuity:{option}")}})).unwrap();
+        h.frames(2);
+    };
+    let stored = |h: &crate::scenario::Harness| match h.app.session.doc.features.last().map(|f| &f.kind) {
+        Some(solidcraft_engine::doc::FeatureKind::SurfaceExtend { mode, .. }) => *mode,
+        _ => panic!("the last feature is an extend"),
+    };
+    h.app.session.selection = vec![crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 5.0, 0.0)).expect("the sheet's edge")];
+    h.app.start("surface.extend");
+    h.frames(2);
+    assert_eq!(sent(&h), None, "Natural, the default, is not sent");
+    choose(&mut h, "Tangent (G1)");
+    assert_eq!(sent(&h), Some(json!("tangent")));
+    choose(&mut h, "Curvature (G2)");
+    assert_eq!(sent(&h), Some(json!("curvature")));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::ExtendMode::Curvature);
+    // Editing shows Curvature (G2); Natural sends no mode, and the extension is natural again.
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": &name}})).unwrap();
+    h.frames(4);
+    assert!(matches!(&h.app.dialog, Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { mode: 2, .. }), .. })));
+    assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("mode"), "the row holds the mode, not the kept values");
+    choose(&mut h, "ui.extend_natural");
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::ExtendMode::Natural);
+    // A law extension has no row; its mode is kept as stored.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": &name}})).unwrap();
+    h.frames(4);
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        if let Kind::Surface(crate::dialogs_surface::Surf::Extend { mode, .. }) = &mut d.kind {
+            *mode = 3;
+        }
+        d.extra.insert("mode".into(), json!("law"));
+    }
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Continuity").is_none(), "no Continuity row for a law extension");
+    assert_eq!(sent(&h), Some(json!("law")));
+}
+
 /// A trim whose curves are projected along the surface's normal is made by a script (the
 /// dialog has no control for it). Edit Feature keeps the choice: the dialog sends
 /// `direction: "face_normal"` again, so OK does not turn the trim into a sweep along the
