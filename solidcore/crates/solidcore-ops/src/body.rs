@@ -22,6 +22,7 @@ use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_s
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::face::p2 as face_p2;
@@ -971,7 +972,8 @@ pub enum Contract {
     /// no validity check runs and no volume is computed, on the operand or on the result, so
     /// a volume whose sign the kernel cannot decide never refuses a result, and the result
     /// holds no proof. An application that wants a result checked asks for it
-    /// ([`Body::check_solid`]) when it chooses.
+    /// ([`Body::check_solid`]) when it chooses. A blend is the exception: where its operand passes
+    /// the validity check at level 2, its result must pass it too (`Expect::with_valid`).
     #[default]
     Closed,
     /// An operand counts as a solid only when it is closed and proved valid and facing out
@@ -991,6 +993,9 @@ pub struct Expect {
     solid: bool,
     /// A solid result may be solids touching along edges or at vertices (a boolean's).
     touching: bool,
+    /// The input passes the validity check at level 2, so the result must too
+    /// ([`Expect::with_valid`]).
+    valid: bool,
 }
 
 impl Expect {
@@ -1007,6 +1012,7 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
+            valid: false,
         })
     }
 
@@ -1039,6 +1045,7 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
+            valid: false,
         })
     }
 
@@ -1058,6 +1065,7 @@ impl Expect {
             Contract::Closed => Ok(Expect {
                 solid: is_manifold_solid(input)?,
                 touching: false,
+                valid: false,
             }),
             Contract::Proved => Expect::of_held(k, input, proof),
         }
@@ -1072,16 +1080,35 @@ impl Expect {
         }
     }
 
+    /// `self`, and a blend's result held to `input`'s validity: where `input` passes the
+    /// validity check at level 2, the result must pass it too ([`finish_under`]). The fillet
+    /// sessions' own guards are what decide a blend's construction; without this, under
+    /// [`Contract::Closed`], a result one of them let through wrongly (an edge or a vertex off
+    /// its faces past its tolerance) would be returned as made. An input that already fails the
+    /// check (an imported body with gaps) holds its result to nothing more than before. The
+    /// check reads the faces, edges and vertices the last clean check of the same geometry
+    /// did not (the kernel's check memo), so on a body an earlier blend left it is mostly
+    /// the structural tests.
+    ///
+    /// # Errors
+    /// The kernel's, from the check.
+    pub(crate) fn with_valid(self, k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        let valid = check_brep(k, input, CheckLevel::Level2)?.is_valid();
+        Ok(Expect { valid, ..self })
+    }
+
     /// A result that must be a solid (an operation whose every input is one).
     pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
+        valid: false,
     };
 
     /// A result of an operation with no solid input (a primitive, a sheet's).
     pub(crate) const FACES: Expect = Expect {
         solid: false,
         touching: false,
+        valid: false,
     };
 
     /// Whether a result must be a solid: closed, manifold, valid and facing out.
@@ -1152,20 +1179,51 @@ pub(crate) fn finish_proved(
             SolidTest::NotManifold
         })));
     };
+    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err(Error::NotSolidBecause(test)));
+    }
     Ok(Ok((b, Some(outward))))
+}
+
+/// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
+/// of the level-2 check that `b` fails: [`SolidTest::PointersInvalid`] where the pointer check
+/// fails (and `AssertValid` does not run), else [`SolidTest::Invalid`]. `None` where `b`
+/// passes, or where nothing is asked.
+///
+/// # Errors
+/// The kernel's, from the check.
+fn invalid_as_held(
+    k: &mut Kernel,
+    b: &mut Brep,
+    expect: Expect,
+) -> solidcore::Result<Option<SolidTest>> {
+    if !expect.valid {
+        return Ok(None);
+    }
+    let c = check_brep(k, b, CheckLevel::Level2)?;
+    Ok(if c.is_valid() {
+        None
+    } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        Some(SolidTest::PointersInvalid)
+    } else {
+        Some(SolidTest::Invalid)
+    })
 }
 
 /// The result contract under `contract`. [`Contract::Proved`]: [`finish_proved`]'s.
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives
 /// a closed result ([`Error::NotSolid`] if not: a manifold solid, or where `expect` allows
 /// them solids touching along edges or at vertices), by the topology tests alone; no proof is
-/// made, so the result brings none.
+/// made, so the result brings none. Under either, a blend's result whose input passed the
+/// validity check at level 2 must pass it too (`Expect::with_valid`;
+/// [`Error::NotSolidBecause`] naming [`SolidTest::PointersInvalid`] or [`SolidTest::Invalid`]
+/// if not).
 ///
 /// # Errors
-/// The kernel's error from the solid test.
+/// The kernel's error from the solid test and the validity check.
 pub fn finish_under(
     k: &mut Kernel,
-    b: Brep,
+    mut b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
@@ -1180,6 +1238,9 @@ pub fn finish_under(
         && !(expect.touching && brep_is_closed_touching_solids(&b)?)
     {
         return Ok(Err(Error::NotSolid));
+    }
+    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err(Error::NotSolidBecause(test)));
     }
     Ok(Ok((b, None)))
 }

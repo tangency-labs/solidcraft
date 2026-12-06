@@ -36,7 +36,9 @@
 //! sides and the variable rounds take it in their `_with` forms. The blend corner's Roll-over takes the proof
 //! under either contract, once its passes have built: there the proof chooses between two
 //! constructions. Proved, a blend also refuses rounds that leave a face whose boundary crosses
-//! itself ([`Error::RoundsCross`]); closed, it tests the result as topology only.
+//! itself ([`Error::RoundsCross`]); closed, it tests the result as topology only. Under either,
+//! a result must pass the validity check at level 2 where the body it was given does
+//! (`Expect::with_valid`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -4752,12 +4754,12 @@ fn spread_dropped(picks: &[bool], places: &[usize], dropped: &mut [bool]) {
 }
 
 /// What a blend's result must be, as its input `b` says, under `contract`
-/// ([`Expect::under`]).
+/// ([`Expect::under`]), and valid at level 2 where `b` is ([`Expect::with_valid`]).
 ///
 /// # Errors
-/// Those of [`Expect::under`].
+/// Those of [`Expect::under`] and of the check.
 fn blend_expect(k: &mut Kernel, b: &mut Brep, contract: Contract) -> solidcore::Result<Expect> {
-    Expect::under(k, b, Proof::default(), contract)
+    Expect::under(k, b, Proof::default(), contract)?.with_valid(k, b)
 }
 
 /// The result contract on the body in place ([`finish_under`]).
