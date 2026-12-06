@@ -961,10 +961,52 @@ fn a_fillet_where_a_line_runs_on_smoothly_into_a_conic_is_refused() {
     assert_eq!(sk(&s), before);
 }
 
+/// A fit point spline side is rounded like a control point spline: it becomes the control point
+/// spline it is, exactly, and is cut back at the tangent point. What is left of it lies on the
+/// spline as drawn, the arc is tangent to both sides, and the fit points it keeps stay where they
+/// were.
+#[test]
+fn a_fit_point_spline_side_is_rounded_exactly() {
+    let mut s = new_sketch();
+    let sp = curves(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "connect": false})))[0]
+        .clone();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [format!("{sp}.end"), [40, 30]], "connect": false})))[0].clone();
+    let before = sk(&s);
+    let ci = before.curve_index(&sp).unwrap();
+    let drawn = before.exact_segs(ci).unwrap();
+    let fit: Vec<Vec2> = match &before.curves[ci].kind {
+        solidcraft_sketch::CurveKind::Spline { pts, .. } => pts.iter().map(|p| before.point(*p).unwrap()).collect(),
+        _ => unreachable!(),
+    };
+    let out = run(&mut s, "sketch.fillet", json!({"a": sp, "b": l, "radius": 3}));
+    let after = sk(&s);
+    let arc = after.curve_index(curves(&out)[0].as_str()).unwrap();
+    let solidcraft_sketch::CurveKind::Arc { c, a, b } = after.curves[arc].kind else { panic!("{out}") };
+    let (centre, ta, tb) = (after.point(c).unwrap(), after.point(a).unwrap(), after.point(b).unwrap());
+    assert!((centre.dist(ta) - 3.0).abs() < 1e-7 && (centre.dist(tb) - 3.0).abs() < 1e-7, "{out}");
+    let si = after.curve_index(&sp).unwrap();
+    assert!(matches!(after.curves[si].kind, solidcraft_sketch::CurveKind::Spline { control: true, .. }), "{:?}", after.curves[si].kind);
+    let kept = after.exact_segs(si).unwrap();
+    let on = |q: Vec2, segs: &[solidcraft_kernel::api::record::Seg2]| {
+        segs.iter().map(|g| g.point_at(g.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min)
+    };
+    for g in &kept {
+        for k in 0..=40 {
+            let q = g.point_at(k as f64 / 40.0);
+            assert!(on(q, &drawn) < 1e-9, "the rest of the spline moved off it by {} at {q:?}", on(q, &drawn));
+        }
+    }
+    // The fit points short of the round are still points of the kept spline, on it.
+    for q in &fit[..fit.len() - 1] {
+        assert!(on(*q, &kept) < 1e-9, "fit point {q:?} is off the kept spline");
+    }
+    // The arc meets the spline and the line where it leaves them, tangent to both.
+    assert!(on(ta, &kept) < 1e-7 || on(tb, &kept) < 1e-7, "{out}");
+}
+
 /// What a round with a conic or spline side refuses, each with a message naming the cause, and
 /// changing nothing: a radius too large, a chamfer there, a side of a kind fillets do not take
-/// (an ellipse, a closed spline through the corner, a fit point spline, also one with tangent
-/// handles), a corner that would have to stay as a virtual sharp corner (a dimension measures to
+/// (an ellipse, a closed spline through the corner), a fit point spline with tangent handles, a corner that would have to stay as a virtual sharp corner (a dimension measures to
 /// it, or a construction line or curve ends there too, which is never taken as a side), a point
 /// held on the cut conic, a conic whose apex point is held, a spline control point that the cut
 /// moves and that another curve holds, and a spline that starts and ends at the corner.
@@ -999,7 +1041,7 @@ fn rounds_with_a_conic_or_spline_side_refuse_with_the_cause_named() {
         &mut s,
         "sketch.fillet",
         json!({"a": l, "b": e, "radius": 1}),
-        &format!("fillets work on lines, arcs, conics and control point splines: `{e}` is an ellipse"),
+        &format!("fillets work on lines, arcs, conics and open splines: `{e}` is an ellipse"),
     );
     let arc = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": [40, 0], "end": [50, 10], "through": [47, 3]})))[0].clone();
     refused(&mut s, "sketch.fillet", json!({"a": arc, "b": e, "radius": 1}), &format!("`{e}` is an ellipse"));
@@ -1009,16 +1051,12 @@ fn rounds_with_a_conic_or_spline_side_refuse_with_the_cause_named() {
     let closed =
         curves(&run(&mut s, "sketch.spline.fit_point", json!({"points": [format!("{l}.end"), [5, -5], [0, -8]], "periodic": true})))[0].clone();
     refused(&mut s, "sketch.fillet", json!({"point": format!("{l}.end"), "radius": 1}), &format!("`{closed}` is a closed spline"));
-    // A fit point spline, also one with tangent handles (their lines end at the corner too).
-    for handles in [false, true] {
-        let mut s = new_sketch();
-        let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
-        let sp = curves(&run(&mut s, "sketch.spline.fit_point", json!({"points": [format!("{l}.end"), [15, 5], [20, 4], [25, 10]]})))[0].clone();
-        if handles {
-            run(&mut s, "sketch.spline.handles", json!({"curve": sp}));
-        }
-        refused(&mut s, "sketch.fillet", json!({"point": format!("{l}.end"), "radius": 1}), &format!("`{sp}`, a fit point spline"));
-    }
+    // A fit point spline with tangent handles (their lines end at the corner too).
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+    let sp = curves(&run(&mut s, "sketch.spline.fit_point", json!({"points": [format!("{l}.end"), [15, 5], [20, 4], [25, 10]]})))[0].clone();
+    run(&mut s, "sketch.spline.handles", json!({"curve": sp}));
+    refused(&mut s, "sketch.fillet", json!({"point": format!("{l}.end"), "radius": 1}), &format!("`{sp}` has tangent handles"));
     // A dimension to the corner.
     let (mut s, l, _) = line_conic();
     run(&mut s, "sketch.dimension", json!({"entities": ["origin", format!("{l}.end")], "type": "horizontal", "value": 10}));
