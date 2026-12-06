@@ -83,3 +83,34 @@ python3 -m unittest discover -s tools/penumbra/reference -p 'test*fold_reference
 
 Do not change Tiled Final admission or claim that Opus V renders
 correctly under all authored lights on the strength of this reference.
+
+## Radeon replay and root-selection experiment
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_refractive_fold > radeon.json
+cargo run -p solidcraft-gpu --example penumbra_refractive_fold -- --software > software.json
+python3 tools/penumbra/reference/check_refractive_fold_gpu.py radeon.json software.json
+python3 tools/penumbra/reference/caustic_basin_weight_reference.py
+```
+
+The independent WGSL forward shader emits one reply per ray; a readback
+rejects invalid intersections or power values before reducing on the
+host. Radeon RX 9070 XT traced all 196,608 rays. Its maximum deviation from
+the analytic inverse detector is **3.447e-5** of total emitted energy in a
+bin, and **2.667e-6** from the independently formulated CPU forward trace.
+Software Vulkan gives **3.447e-5** and **3.205e-6**, respectively. The
+energy ledger closes by construction from per-ray power; agreement with
+the independent detector and category results is the meaningful check.
+This WGSL belongs to a qualification executable, not the production
+shader.
+
+The analytic branch integrals can also act as ground truth for an SMS
+weighting experiment. Use manufactured basin probabilities (.05, .65,
+.10) and 20% initial failure. They are **not** measured basin sizes of
+this lens. With 240,000 trials the uncapped independent geometric
+reciprocal estimates 0.545997720 ± 0.001650183 (one standard error)
+against 0.546166585. Capping the trial at eight gives 0.426336306; the
+analytically predicted 0.426543958 is a **21.90%** underestimate.
+Neither collecting the first root nor cutting off rare retries is
+suitable as an unlabelled production estimator. See
+[specular manifold sampling, section 4.3](https://rgl.epfl.ch/publications/Zeltner2020Specular).

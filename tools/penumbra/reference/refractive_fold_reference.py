@@ -161,9 +161,11 @@ def sources(n):
     return [-0.16+0.32*(j+0.5)/n for j in range(n)]
 
 
-def inverse(bins, n, steps=192, occult=True, central_only=False):
+def inverse(bins, n, steps=192, occult=True, branch=None):
     if not 1 <= bins <= 1024 or not 16 <= steps <= 4096:
         raise ValueError("invalid integration bounds")
+    if branch not in (None, 0, 1, 2):
+        raise ValueError("invalid branch")
     receipt = Receipt([0.0]*bins)
     edges = [-FOV+2*FOV*i/bins for i in range(bins+1)]
     for s in sources(n):
@@ -175,7 +177,7 @@ def inverse(bins, n, steps=192, occult=True, central_only=False):
                        *(crossings(s,Y_STOP,STOP,blade) if occult else [])})
         for a,b in zip(cuts,cuts[1:]):
             middle = (a+b)/2
-            if central_only and not plane[1] <= middle <= plane[2]:
+            if branch is not None and not plane[branch] <= middle <= plane[branch+1]:
                 continue
             w = (b-a)/(2*APERTURE*n)
             gas = integrate(a,b)/n/w
@@ -198,7 +200,7 @@ def trace(bins, n, rays, occult=True):
 if __name__ == "__main__":
     inv = inverse(73,24)
     fwd = trace(73,24,8192)
-    one = inverse(73,24,central_only=True)
+    one = inverse(73,24,branch=1)
     print(f"received={fsum(inv.bins):.9f} blocked={inv.blocked:.9f} "
           f"outside={inv.outside:.9f} non_family={inv.non_family:.9f}")
     print(f"forward_received={fsum(fwd.bins):.9f} "

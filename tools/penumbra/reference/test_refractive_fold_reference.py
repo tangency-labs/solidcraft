@@ -45,7 +45,7 @@ class FiniteSourceRefractiveFoldTests(unittest.TestCase):
         inv = inverse(73, 24)
         fwd = trace(73, 24, 8192)
         refined = inverse(73, 24, steps=768)
-        central = inverse(73, 24, central_only=True)
+        central = inverse(73, 24, branch=1)
         for a,b,c in zip(inv.bins,fwd.bins,refined.bins):
             self.assertLess(abs(a-b), 4e-5)
             self.assertAlmostEqual(a,c,places=11)
