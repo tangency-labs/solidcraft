@@ -413,27 +413,29 @@ fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
 /// form over that box has its end row a circle of a radius of rounding, not the apex point (and
 /// a negative one turns its control net back on itself). The end circle's points lie `|radius|
 /// / sin(half angle)` from the apex, so an end within `tolerance` of it is the apex to the face's
-/// tolerance, as a quarter's end within its reach is that quarter's ([`face_quarters`]).
-fn on_apex(s: &Surface, [lo, hi]: [f64; 2], tolerance: f64) -> [f64; 2] {
+/// tolerance, as a quarter's end within its reach is that quarter's ([`face_quarters`]). With the
+/// range comes which of its ends is now the apex.
+fn on_apex(s: &Surface, [lo, hi]: [f64; 2], tolerance: f64) -> ([f64; 2], [bool; 2]) {
+    let as_is = ([lo, hi], [false, false]);
     let Surface::Cone {
         radius_at_origin,
         half_angle,
         ..
     } = s
     else {
-        return [lo, hi];
+        return as_is;
     };
     let slope = det::tan(*half_angle);
     let apex = -radius_at_origin / slope;
     let sine = det::sin(*half_angle).abs();
     if !(tolerance > 0.0 && sine > 0.0 && apex.is_finite()) {
-        return [lo, hi];
+        return as_is;
     }
     let near = |h: f64| (radius_at_origin + h * slope).abs() <= tolerance * sine;
     match (near(lo), near(hi)) {
-        (true, false) if apex < hi => [apex, hi],
-        (false, true) if apex > lo => [lo, apex],
-        _ => [lo, hi],
+        (true, false) if apex < hi => ([apex, hi], [true, false]),
+        (false, true) if apex > lo => ([lo, apex], [false, true]),
+        _ => as_is,
     }
 }
 
@@ -561,7 +563,8 @@ pub fn tube_turned(s: &Surface, angle: f64) -> Option<Surface> {
 /// of the face in that direction), the form ends there too. A face's box is the extent of its
 /// boundary's points ([`extent`]), which may run past a quarter's end by as much as its edges lie
 /// off the surface; the form then covers no quarter for that alone (a torus face of half a tube
-/// would otherwise go round the whole tube).
+/// would otherwise go round the whole tube). A cone face's height range that ends within
+/// `tolerance` of the apex ends on the apex, its end row the apex point.
 pub fn surface_within(
     s: &Surface,
     domain: [[f64; 2]; 2],
@@ -704,7 +707,7 @@ fn surface_on(
             ))
         };
     }
-    let v = on_apex(s, v, tolerance);
+    let (v, apex_end) = on_apex(s, v, tolerance);
     let (reach_u, reach_v) = reaches(s, v, tolerance);
     let ((u_knots, ring), fu) = face_arcs(u, reach_u, own, wound)?;
     // The ring of arcs times a profile `(control, weight)` mapped to (radial, axial) about the
@@ -748,17 +751,12 @@ fn surface_on(
             half_angle,
         } => {
             let slope = det::tan(*half_angle);
-            // The apex row ([`on_apex`]) is the apex point itself: its radial exactly zero, not
-            // the rounding `radius_at_origin + apex * slope` leaves.
-            let apex = -radius_at_origin / slope;
-            let radial = |h: f64| {
-                if h == apex {
-                    0.0
-                } else {
-                    radius_at_origin + h * slope
-                }
-            };
-            let homogeneous = net(frame, &line, &|[h, _]| (radial(h), h))?;
+            // An end on the apex ([`on_apex`]) has its row the apex point itself: its radial
+            // exactly zero, not the rounding `radius_at_origin + apex * slope` leaves.
+            let [lo, hi] = [(v[0], apex_end[0]), (v[1], apex_end[1])]
+                .map(|(h, on)| if on { 0.0 } else { radius_at_origin + h * slope });
+            let ends = [([v[0], lo], 1.0), ([v[1], hi], 1.0)];
+            let homogeneous = net(frame, &ends, &|[h, radial]| (radial, h))?;
             Some((
                 Surface::RationalSpline {
                     u_knots,
