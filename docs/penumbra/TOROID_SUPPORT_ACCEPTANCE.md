@@ -84,3 +84,6 @@ the default admission unchanged.
   forward captures. Radeon also matches the previous one- and two-strip
   references byte for byte (`4a729047d04878e02…`). Do not infer bitwise
   cross-adapter equality or complete flux from these checks.
+- A 64-spp Radeon replay of the same isolated pair also passed; its
+  master is identical when body order is reversed (SHA-256
+  `6f7eb4360e9dcfdc5a83ddf8ebc450a6a125b57602c4a8ce870dc925a02a493b`). No denoiser was applied.
