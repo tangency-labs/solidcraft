@@ -448,3 +448,50 @@ fn a_blend_between_offset_tubes_reads_stations_on_the_walls_seams() {
         assert!(gap < 1e-3, "{orders:?}: {gap}");
     }
 }
+
+/// The solid of tangency-labs/solidcore#3458's script: a radius-25 cylinder over z in [-20, 0] and a
+/// radius-15 one over [40, 60], the upper one's bottom rim blended to the lower one's top rim at
+/// `orders`, crowned as the script asks, stitched into one closed solid when `stitch`.
+fn blended_cylinders(orders: [Continuity; 2], stitch: bool) -> Body {
+    let low = cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 25.0, 20.0).unwrap();
+    let high = cylinder(Vec3::new(0.0, 0.0, 40.0), Vec3::Z, 15.0, 20.0).unwrap();
+    let (made, _) =
+        blend_between(&high, &[Vec3::new(-15.0, 0.0, 40.0)], &low, &[Vec3::new(-25.0, 0.0, 0.0)], orders, [3.0, 2.43], None, None, 41, stitch)
+            .unwrap();
+    made
+}
+
+#[test]
+fn a_blend_between_closed_rims_has_no_crease_along_its_seam() {
+    // Round two closed rims the stations close on themselves, and the face's two sides of its
+    // seam (its first and last stations) are one surface: the same tangent plane on both. The
+    // fit holds the derivatives along the rims equal at the two ends as equations, so the
+    // normals there differ by rounding only (sine of the angle under 1e-10, where an open fit
+    // left 1.2e-3 rad between them).
+    for orders in [[Continuity::G0; 2], [Continuity::G1; 2], [Continuity::G2; 2]] {
+        let made = blended_cylinders(orders, false);
+        let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+        for k in 0..=8 {
+            let v = v0 + (v1 - v0) * f64::from(k) / 8.0;
+            let normal = |u: f64| {
+                let (_, du, dv) = surf.derivs(u, v).unwrap();
+                du.cross(dv).normalized().unwrap()
+            };
+            let crease = normal(u0).cross(normal(u1)).len();
+            assert!(crease < 1e-10, "{orders:?}: the seam bends by {crease} rad at v = {v}");
+        }
+    }
+}
+
+#[test]
+fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
+    // Every face moved 3 inward: the cavity repeats the solid's 5 faces, 7 edges and 4
+    // vertices; open at the top, the top face is a ring from radius 12 to 15 instead of a disc
+    // and a cap of the cavity.
+    let solid = blended_cylinders([Continuity::G1; 2], true);
+    assert_eq!((solid.face_count(), solid.edge_count(), solid.vertex_count()), (5, 7, 4));
+    for (open, faces) in [(vec![], 10), (vec![Vec3::new(0.0, 0.0, 60.0)], 9)] {
+        let shelled = crate::shell(&solid, &open, 3.0).unwrap_or_else(|e| panic!("open at {open:?}: {e}"));
+        assert_eq!((shelled.face_count(), shelled.edge_count(), shelled.vertex_count()), (faces, 14, 8), "open at {open:?}");
+    }
+}
