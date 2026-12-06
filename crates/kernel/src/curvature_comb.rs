@@ -108,6 +108,13 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
     })
 }
 
+/// How far the middle of edge `edge` of `body` ([`edge_middle`]) lies from `other`: the exact
+/// distance to `other`'s nearest face. `None` for an edge with no middle, or an `other` with no
+/// exact faces (a mesh or an empty body).
+pub fn edge_middle_offset(body: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
+    Ok(edge_middle(body, edge)?.and_then(|m| other.nearest_face(m)).map(|(d, _)| d))
+}
+
 /// Edge `edge`'s curve, and its nearest of [`PICK_SAMPLES`] + 1 even samples to `at` (how far, and
 /// which). `None` for a periodic face's own seam, a degenerate edge (a pole), or a curve that does
 /// not evaluate.
@@ -203,4 +210,29 @@ pub fn iso_comb(body: &Body, face: usize, line: &IsoLine, density: usize) -> Res
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each edge of a box is as far from a box beside it as its middle is: the gap, plus the box's
+    /// width for the edges on its far side; an edge the box does not have has no offset.
+    #[test]
+    fn an_edge_middle_offset_is_the_exact_distance_from_its_middle() {
+        let near = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let beside = crate::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 10.0)).unwrap();
+        let edges = near.topology().edge_count();
+        assert_eq!(edges, 12);
+        let mut offsets = Vec::new();
+        for e in 0..edges {
+            let middle = edge_middle(&near, e).unwrap().unwrap();
+            let offset = edge_middle_offset(&near, e, &beside).unwrap().unwrap();
+            assert!((offset - (20.0 - middle.x)).abs() < 1e-9, "edge {e}: {offset} from {middle:?}");
+            offsets.push(offset);
+        }
+        offsets.sort_by(f64::total_cmp);
+        assert!((offsets[0] - 10.0).abs() < 1e-9 && (offsets[11] - 20.0).abs() < 1e-9, "{offsets:?}");
+        assert_eq!(edge_middle_offset(&near, edges + 5, &beside).unwrap(), None);
+    }
 }

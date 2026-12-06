@@ -194,6 +194,17 @@ pub struct Built {
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
+    /// The model the preview evaluated, with the commands it ran and the design's revision: OK
+    /// takes its build of a round or chamfer and only checks it (#27101).
+    pub evaluated: Option<Evaluation>,
+}
+
+/// A preview's evaluation ([`Built::evaluated`]).
+#[derive(Clone, Debug)]
+pub struct Evaluation {
+    pub cmds: Vec<(String, Value)>,
+    pub revision: u64,
+    pub model: solidcraft_engine::Evaluated,
 }
 
 /// The solved joint pose a preview shows: the joints it posed, with what posed them and the
@@ -253,6 +264,8 @@ pub struct JointInteraction {
 #[derive(Default)]
 struct PreviewWork {
     progress: Arc<Progress>,
+    /// The design's revision the commands run on ([`Evaluation::revision`]).
+    revision: u64,
     fallback: Option<Vec<(String, Value)>>,
     /// The commands are a Join the window's check already evaluated: their whole result, not
     /// only the tool, taken from that evaluation ([`joined_ahead`]), with the bodies the view
@@ -372,6 +385,9 @@ pub struct PreviewState {
     /// The design's public revision (`document.revision`) the preview was computed against: a
     /// pose of another revision is not the pose of this design.
     base_revision: Option<u64>,
+    /// The model the shown preview evaluated ([`Built::evaluated`]): OK offers it to its own
+    /// evaluation ([`PreviewState::evaluated_for`]).
+    evaluated: Option<Evaluation>,
 }
 
 impl PreviewState {
@@ -393,6 +409,11 @@ impl PreviewState {
     }
 
     /// Bodies the model scene should hide for the preview (empty while rolled back).
+    /// The model the shown preview evaluated for exactly `cmds` on the design of `revision`.
+    pub(crate) fn evaluated_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<&solidcraft_engine::Evaluated> {
+        self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -512,6 +533,7 @@ impl PreviewState {
         self.pose = None;
         self.source = None;
         self.base_revision = None;
+        self.evaluated = None;
         self.hide_scene();
     }
 
@@ -582,6 +604,7 @@ impl PreviewState {
         self.ms = crate::now_ms() - self.started;
         match job {
             Ok(b) => {
+                self.evaluated = b.evaluated;
                 self.interaction = b.interaction;
                 self.routes = b.routes;
                 self.sketches = b.sketches;
@@ -632,6 +655,7 @@ impl PreviewState {
             // The current inputs make no feature: the last good geometry would contradict
             // them (a 1 mm extrusion still drawn at 0 mm), so nothing is drawn.
             Err(e) => {
+                self.evaluated = None;
                 if !self.retain_joint_pose || self.interaction.is_none() {
                     self.hide_scene();
                 }
@@ -1067,7 +1091,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some((_, evaluated)) = &joined {
             scratch.prime(evaluated);
         }
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, joined: lit, ..PreviewWork::default() });
+        let revision = app.session.revision;
+        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { revision, fallback, joined: lit, ..PreviewWork::default() });
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     app.preview.busy = app.preview.running.is_some() || waiting;
@@ -1187,7 +1212,7 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress, fallback, joined } = work;
+    let PreviewWork { progress, revision, fallback, joined } = work;
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let watched = progress.clone();
@@ -1197,7 +1222,7 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
                 compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref())
             })
         });
-        let _ = tx.send(job);
+        let _ = tx.send(with_revision(job, revision));
     });
     match spawned {
         Ok(_) => {
@@ -1212,8 +1237,18 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 /// No threads on the web: compute right away.
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress: _progress, fallback, joined } = work;
-    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref()));
+    let PreviewWork { progress: _progress, revision, fallback, joined } = work;
+    pv.apply(key, with_revision(compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref()), revision));
+}
+
+/// `job` with the revision its evaluation ran on ([`Evaluation::revision`]).
+fn with_revision(job: Job, revision: u64) -> Job {
+    job.map(|mut b| {
+        if let Some(e) = b.evaluated.as_mut() {
+            e.revision = revision;
+        }
+        b
+    })
 }
 
 fn compute_candidate(
@@ -1313,9 +1348,10 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
 /// not only its tool). A body the view lights (`lit`) is drawn lit where it is drawn changed, as
 /// the view draws it unchanged.
 fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> Job {
-    let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
-        Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
-        None => s.preview(cmds),
+    // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
+    let (p, evaluated) = match crate::dialogs::pattern_edit_all_copies(cmds) {
+        Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)).map(|p| (p, None)),
+        None => s.preview_evaluated(cmds).map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model }))),
     }
     .map_err(|e| e.to_string())?;
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
@@ -1362,6 +1398,7 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[S
         }
     }
     b.report = report(cmds, &p.replies);
+    b.evaluated = evaluated;
     Ok(b)
 }
 
@@ -1554,6 +1591,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         plugin_view: None,
         centrelines: Vec::new(),
         routes: None,
+        evaluated: None,
     }
 }
 
@@ -1641,6 +1679,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         plugin_view: None,
         centrelines: Vec::new(),
         routes: None,
+        evaluated: None,
     }
 }
 
@@ -2062,6 +2101,7 @@ fn build_scene(
         plugin_view: None,
         centrelines: Vec::new(),
         routes: None,
+        evaluated: None,
     }
 }
 
@@ -2588,6 +2628,7 @@ mod tests {
             plugin_view: None,
             centrelines: Vec::new(),
             routes: None,
+            evaluated: None,
         }
     }
 
