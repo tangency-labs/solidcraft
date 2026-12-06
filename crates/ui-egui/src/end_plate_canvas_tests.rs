@@ -870,6 +870,21 @@ fn end_plate_edit_plate_window_leaves_the_axis_view_room_in_a_narrow_window() {
     crate::viewport_layout::tests::assert_top_left_of(axis, window.union(dialog));
 }
 
+/// Where the room between the Browser and the dialog only just takes the Edit Plate window, the
+/// window still opens: the axis view's room on its left gives way to it.
+#[test]
+fn end_plate_edit_plate_window_still_opens_where_it_only_just_fits() {
+    let mut h = editor();
+    h.app.ui.show_browser = true;
+    h.call("ui.resize", json!({"width": 850, "height": 1024}));
+    h.frames(4);
+    let dialog = h.app.viewport.dialog_rect.expect("the dialog is drawn");
+    let browser = h.app.shell.browser.expect("the Browser is shown");
+    let room = dialog.left() - browser.right();
+    assert!((260.0..370.0).contains(&room), "the room between the Browser and the dialog takes the window but not the axis view too: {room}");
+    open_window(&mut h);
+}
+
 #[test]
 fn end_plate_pick_of_an_end_that_does_not_fit_is_not_added() {
     let mut h = editor();
