@@ -974,10 +974,8 @@ fn a_fit_point_spline_side_is_rounded_exactly() {
     let before = sk(&s);
     let ci = before.curve_index(&sp).unwrap();
     let drawn = before.exact_segs(ci).unwrap();
-    let fit: Vec<Vec2> = match &before.curves[ci].kind {
-        solidcraft_sketch::CurveKind::Spline { pts, .. } => pts.iter().map(|p| before.point(*p).unwrap()).collect(),
-        _ => unreachable!(),
-    };
+    let solidcraft_sketch::CurveKind::Spline { pts, .. } = &before.curves[ci].kind else { panic!("a fit point spline") };
+    let fit: Vec<Vec2> = pts.iter().map(|p| before.point(*p).unwrap()).collect();
     let out = run(&mut s, "sketch.fillet", json!({"a": sp, "b": l, "radius": 3}));
     let after = sk(&s);
     let arc = after.curve_index(curves(&out)[0].as_str()).unwrap();
