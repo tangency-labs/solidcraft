@@ -4088,7 +4088,8 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
         angle = core::f64::consts::PI - angle;
     }
     // written so that a NaN angle refuses
-    if !(angle < 5.0 * crate::geom::tol::ANG_TOL_RAD) {
+    let tangent = angle < 5.0 * crate::geom::tol::ANG_TOL_RAD;
+    if !tangent {
         return Ok(());
     }
     let step = crate::geom::tol::map_to_1d_on_curve(k, tol, t0, source)?;
@@ -4144,7 +4145,8 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
         {
             clear = clear && topo_vertex::point(eb, v)?.distance(p_end) > tol;
         }
-        if !(clear && d < tol) || within(t0, other)?.is_none() {
+        let on_edge = d < tol;
+        if !(clear && on_edge) || within(t0, other)?.is_none() {
             continue;
         }
         // a touch, not a crossing at a small angle: a parabola's point `way` from its
@@ -4153,7 +4155,8 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
             continue;
         };
         let way = reach.abs() / step * tol;
-        if !(d0 > TOUCH_GAP_RATIO * angle * way) {
+        let off_edge = d0 > TOUCH_GAP_RATIO * angle * way;
+        if !off_edge {
             continue;
         }
         // a touch, by upstream's measure of one: out of the band within a twentieth of
@@ -4165,7 +4168,8 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
         let Some((d_far, _)) = drop(far)? else {
             continue;
         };
-        if !(d_far > tol) {
+        let leaves = d_far > tol;
+        if !leaves {
             continue;
         }
         *sol.start.param_mut(0)? = end;
@@ -4995,7 +4999,7 @@ mod tests {
         for before_end in [5e-6, 0.05] {
             let t = 1.0 - before_end / len;
             let mut sol = touch_at(&k, &geo, edge, t);
-            let was = sol.clone();
+            let was = sol;
             snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
             assert_eq!(sol.start.param(0).expect("param"), t, "{before_end}");
             assert_eq!(

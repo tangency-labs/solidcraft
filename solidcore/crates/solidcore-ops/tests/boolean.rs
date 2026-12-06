@@ -9180,6 +9180,7 @@ fn cone_cut_flat_through_its_rim() -> Body {
 
 /// The material outside a round of radius `r` in the corner between the planes `y = 50` and
 /// `z = 100`, as a bar along x: its cylinder is tangent to both planes.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
 fn corner_round_bar(r: f64) -> Body {
     let half = 7500.0_f64.sqrt() + r;
     let section = [
