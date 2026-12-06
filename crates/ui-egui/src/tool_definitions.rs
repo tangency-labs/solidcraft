@@ -62,7 +62,16 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Draft { angle } => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
-        Kind::PathPlane { t, .. } | Kind::Construct { t: Some(t), .. } => vec![Field::expr("position", "Position (0 to 1)", t, "")],
+        Kind::PathPlane { t, chain, .. } => {
+            vec![Field::expr("position", "Position (0 to 1)", t, ""), Field::toggle("chain", "Tangent chain", chain)]
+        }
+        Kind::Construct { t: Some(t), chain, .. } => {
+            let mut fields = vec![Field::expr("position", "Position (0 to 1)", t, "")];
+            if let Some(chain) = chain {
+                fields.push(Field::toggle("chain", "Tangent chain", chain));
+            }
+            fields
+        }
         Kind::MeshConvert { tolerance, method, repair } => vec![
             Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
                 .with_help(tr!("ui.mesh_convert.method_tip")),
