@@ -1219,6 +1219,126 @@ fn a_loft_from_a_spline_circle_to_a_spline_ellipse_is_one_smooth_face_from_any_s
     assert_eq!(crate::loft_sheet_with_rails_joined(&chains, &joins, &[], crate::RailFit::Scale).unwrap().face_count(), 1);
 }
 
+/// T-4813's first section: a closed fit point spline of 8 points, a blob with one dent.
+const BLOB: [[f64; 2]; 8] =
+    [[178.0, 89.0], [178.0, -5.0], [324.0, -18.0], [404.0, 53.0], [328.0, 62.0], [363.0, 137.0], [280.0, 160.0], [188.0, 118.0]];
+
+/// T-4813's second section: a closed fit point spline of 25 points, folded deeply in and out.
+const FOLDED: [[f64; 2]; 25] = [
+    [244.0, 236.0],
+    [172.0, 168.0],
+    [230.0, 76.0],
+    [186.0, 14.0],
+    [156.0, -44.0],
+    [264.0, -112.0],
+    [426.0, -62.0],
+    [464.0, 28.0],
+    [394.0, 44.0],
+    [354.0, 28.0],
+    [324.0, 44.0],
+    [390.0, 72.0],
+    [438.0, 96.0],
+    [468.0, 158.0],
+    [426.0, 214.0],
+    [386.0, 206.0],
+    [386.0, 164.0],
+    [364.0, 108.0],
+    [332.0, 108.0],
+    [326.0, 172.0],
+    [356.0, 226.0],
+    [356.0, 274.0],
+    [294.0, 258.0],
+    [264.0, 244.0],
+    [250.0, 232.0],
+];
+
+/// A closed fit point spline through `points` on the plane z = `z` (x and y its axes), as a
+/// region.
+fn xy_spline_section(z: f64, points: &[[f64; 2]]) -> (Plane, Region2) {
+    let pts: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y };
+    (plane, region(Loop2 { segs: crate::loft_rails_tests::fit_cubics(&pts, true) }))
+}
+
+/// How many times the closed polygon `p` crosses itself (pairs of its edges that cross properly).
+fn self_crossings(p: &[Vec2]) -> usize {
+    let n = p.len();
+    let o = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let mut count = 0;
+    for i in 0..n {
+        for j in i + 2..n {
+            if (j + 1) % n == i {
+                continue;
+            }
+            let (a, b, c, d) = (p[i], p[(i + 1) % n], p[j], p[(j + 1) % n]);
+            if o(c, d, a) * o(c, d, b) < 0.0 && o(a, b, c) * o(a, b, d) < 0.0 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// T-4813: a loft from a blob (one closed fit point spline of 8 points) to an outline folded deeply
+/// in and out (one of 25 points), 250 mm above it, built a side wall that passed through itself:
+/// the folded section started at its point nearest the blob's start, and from there the two
+/// pair points where their outlines run opposite ways (the walls' normal vanishes there and turns
+/// over), so the wall's sections between 60 and 100 mm up crossed themselves. The folded section
+/// now starts where the walls turn least, and they fold nowhere: every section of the side wall
+/// across the loft is a simple loop (the wall is ruled, so its section at height `250 u` is the
+/// wall's line `u` across, sampled at 1500 points round).
+#[test]
+fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
+    use solidcore_record::brep as rb;
+    let sections = [xy_spline_section(0.0, &BLOB), xy_spline_section(250.0, &FOLDED)];
+    let b = crate::loft_regions_joined(&sections, &all_joined(&sections)).unwrap();
+    assert_eq!(b.face_count(), 3, "one side face and the caps");
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    let side = b
+        .record()
+        .faces
+        .iter()
+        .map(|f| f.nurbs.as_ref().unwrap_or(&f.surface))
+        .find(|s| !matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }))
+        .unwrap();
+    let rb::Surface::Spline { points, .. } = side else { panic!("a side wall that is not a spline: {side:?}") };
+    assert_eq!(points.len(), 2, "the side wall is ruled from the first section to the second");
+    let e = solidcraft_geom::brep::eval::SurfaceEval::new(side).unwrap();
+    for k in 1..50 {
+        let u = f64::from(k) / 50.0;
+        let ring: Vec<Vec2> = (0..1500)
+            .map(|j| {
+                let p = e.point([u, f64::from(j) / 1500.0]).unwrap();
+                Vec2::new(p.x, p.y)
+            })
+            .collect();
+        assert_eq!(self_crossings(&ring), 0, "the side wall's section {:.1} mm up crosses itself", 250.0 * u);
+    }
+}
+
+/// A circle (a closed fit point spline of 24 points, radius 100) lofted 100 mm up to an outline
+/// with a slot that spirals 1¼ turns into it: going in along the slot the outline turns back by
+/// 450°, which a circle's steady turn cannot follow within half a turn wherever it starts (the
+/// circle's tangent would have to stay within 180° of both ends of that 450° swing), so the
+/// walls fold through themselves for every pairing. The loft is refused, saying so.
+#[test]
+fn a_loft_whose_walls_fold_for_every_start_is_refused() {
+    let circle: Vec<[f64; 2]> = (0..24).map(|k| f64::from(k) * TAU / 24.0).map(|a| [100.0 * a.cos(), 100.0 * a.sin()]).collect();
+    // The outline: an arc from 40° to 320°, then into the slot along its outer wall and back out
+    // along its inner one, 7 mm either side of a centre line from radius 80 at 0° to radius 25
+    // at -450°.
+    let mut spiral: Vec<[f64; 2]> = (4..=32).map(|k| f64::from(k * 10).to_radians()).map(|a| [100.0 * a.cos(), 100.0 * a.sin()]).collect();
+    let wall = |s: f64, side: f64| {
+        let (r, a) = (80.0 - 55.0 * s + side, (360.0 - 450.0 * s).to_radians());
+        [r * a.cos(), r * a.sin()]
+    };
+    spiral.extend((0..=46).map(|i| wall(f64::from(i) / 46.0, 7.0)));
+    spiral.extend((0..=46).rev().map(|i| wall(f64::from(i) / 46.0, -7.0)));
+    let sections = [xy_spline_section(0.0, &circle), xy_spline_section(100.0, &spiral)];
+    let e = crate::loft_regions_joined(&sections, &all_joined(&sections)).unwrap_err().to_string();
+    assert!(e.contains("would fold through themselves between sections 1 and 2"), "{e}");
+}
+
 /// A square against a closed spline ellipse: the square's corners cut the ellipse's one run where
 /// they land on it (at their share of its length from the paired starts), and the loft has an
 /// edge at each corner and nowhere else: four side faces and the caps.

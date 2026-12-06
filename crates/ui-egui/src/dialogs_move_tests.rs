@@ -3770,3 +3770,183 @@ fn empty_tap_finishes_only_transform_and_pattern_dialogs() {
         assert_eq!(h.app.dialog.as_ref().unwrap().confirm, expected, "{command}");
     }
 }
+
+#[test]
+fn empty_taps_keep_a_waiting_pick_field_open() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for source in [Source::Pen, Source::Touch] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = source == Source::Touch;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("solid.move");
+        if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *x = "10 mm".into();
+        }
+        h.frames_after_preview(4);
+        h.step(&json!({"click":{"handle":"dialog:Selection"}})).unwrap();
+        assert!(h.app.dialog.as_ref().unwrap().awaiting_pick);
+        let keyboard = h.ctx.memory(|memory| memory.focused());
+        let before = h.app.session.doc.to_json();
+        let pos = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+        for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+            let pressed = phase == Phase::Down;
+            let mut event = PointerEvent::new(source, 1, phase, pos, time);
+            event.buttons = u16::from(pressed);
+            event.button = Some(0);
+            let mut events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ];
+            if source == Source::Touch {
+                events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                    pos,
+                    force: None,
+                });
+                if !pressed {
+                    events.push(egui::Event::PointerGone);
+                }
+            }
+            h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+        }
+        h.frames_after_preview(4);
+        assert!(h.app.dialog.is_some(), "an empty tap keeps a waiting pick field open");
+        assert!(h.app.dialog.as_ref().unwrap().awaiting_pick);
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), keyboard);
+        assert_eq!(h.app.session.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn empty_taps_replay_after_trailing_typing() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for source in [Source::Pen, Source::Touch] {
+        for (frames, lost) in [(1, false), (2, false), (1, true), (2, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.pencil_mode = source == Source::Touch;
+            h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            h.app.start("solid.move");
+            if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                *x = "10 mm".into();
+            }
+            h.frames_after_preview(4);
+            h.ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+            let pos = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+            let mut input = PointerFrame::default();
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+                let pressed = phase == Phase::Down;
+                let mut event = PointerEvent::new(source, 1, phase, pos, time);
+                event.buttons = u16::from(pressed);
+                event.button = Some(0);
+                input.push(event);
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                if source == Source::Touch {
+                    events.push(egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(1),
+                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                        pos,
+                        force: None,
+                    });
+                }
+            }
+            if source == Source::Touch {
+                events.push(egui::Event::PointerGone);
+            }
+            events.push(egui::Event::Text("2".into()));
+            h.frame_with_input(events, input);
+            assert!(h.app.dialog.is_some() && h.app.applying.is_none());
+            for _ in 1..frames {
+                h.frame_with_input(vec![egui::Event::Text("3".into())], PointerFrame::default());
+                assert!(h.app.dialog.is_some() && h.app.applying.is_none());
+            }
+            let events = if lost { vec![egui::Event::WindowFocused(false), egui::Event::PointerGone] } else { Vec::new() };
+            h.frame_with_input(events, PointerFrame { lost, ..Default::default() });
+            let replay = (
+                h.ctx.input(|i| (i.pointer.any_click(), i.pointer.could_any_button_be_click(), i.events.clone())),
+                h.app.held_click.len(),
+                h.app.pointers.tool_tap(true),
+            );
+            h.frames_after_preview(4);
+            assert_eq!(
+                h.app.dialog.is_none(),
+                !lost,
+                "an empty tap after trailing typing finishes when it replays: {source:?}, frames={frames}, lost={lost}, replay={replay:?}, dialog={:?}",
+                h.app.dialog.as_ref().map(|d| (&d.kind, &d.error, d.awaiting_pick, d.confirm))
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_taps_leave_pattern_markers_available_for_selection() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for source in [Source::Pen, Source::Touch, Source::Mouse] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = source == Source::Touch;
+        h.app.set_origin_shown(false);
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Seed"})).unwrap();
+        h.app
+            .run("solid.pattern.rectangular", json!({"bodies":["Seed"],"dir1":[1,0,0],"count1":4,"spacing1":20,"skip":[4],"name":"Copies"}))
+            .unwrap();
+        h.call("ui.editFeature", json!({"feature":"Copies"}));
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[36,5,0],"distance":150}));
+        h.frames_after_preview(4);
+        h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+        h.settle();
+        assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [4]);
+        let [x, y] = h.at(&json!({"handle":"pattern:instance:4"})).unwrap();
+        let tap = |h: &mut crate::scenario::Harness, pos, id| {
+            for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+                let pressed = phase == Phase::Down;
+                let mut event = PointerEvent::new(source, id, phase, pos, time);
+                event.buttons = u16::from(pressed);
+                event.button = Some(0);
+                let mut events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                ];
+                if source == Source::Touch {
+                    events.push(egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(id as u64),
+                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                        pos,
+                        force: None,
+                    });
+                    if !pressed {
+                        events.push(egui::Event::PointerGone);
+                    }
+                }
+                h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+            }
+            (h.ctx.input(|i| (i.pointer.any_click(), i.pointer.could_any_button_be_click(), i.pointer.interact_pos())), h.app.viewport.hover.clone())
+        };
+        let marker_input = tap(&mut h, egui::pos2(x as f32, y as f32), 1);
+        h.frames_after_preview(4);
+        assert!(h.app.dialog.is_some(), "a tap on a pattern marker keeps the pattern open");
+        assert!(
+            crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()).is_empty(),
+            "the excluded marker is restored: {source:?}, input={marker_input:?}, skipped={:?}, active={}",
+            h.app.dialog.as_ref().unwrap().pattern_skipped(),
+            crate::pattern_skip::active(&h.app)
+        );
+        let empty = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+        let _ = tap(&mut h, empty, 2);
+        h.frames_after_preview(4);
+        assert_eq!(h.app.dialog.is_none(), source != Source::Mouse, "only a tap away from the pattern markers finishes");
+    }
+}

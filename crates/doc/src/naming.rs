@@ -130,8 +130,8 @@ impl VertexNameIndex {
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
     pub origin: Option<Arc<NamingOrigin>>,
-    /// Direct construction verified from identical cached body/name cells during adoption.
-    /// Used only by manual Project compatibility, independently of general naming history.
+    /// Direct construction verified at stamp time or from identical cached body/name cells during
+    /// adoption. Used only by manual Project compatibility, independently of general naming history.
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,

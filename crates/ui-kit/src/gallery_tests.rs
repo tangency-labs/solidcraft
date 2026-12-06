@@ -1461,6 +1461,12 @@ pub const ELEMENTS: &[Element] = &[
     element!("add_column_button", |ui, _| {
         add_column_button(ui, |_| {});
     }),
+    element!("add_row_button", |ui, _| {
+        add_row_button(ui, |_| {});
+    }),
+    element!("plus_button", |ui, _| {
+        plus_button(ui, "Add configuration");
+    }),
     element!("grid", |ui, _| {
         Grid::new("gallery_grid").empty("Empty").show(ui, &mut GallerySheet);
     }),

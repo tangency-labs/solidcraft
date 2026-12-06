@@ -1430,6 +1430,15 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         let prev = (s.doc.clone(), s.model.clone());
         let (base_doc, base_model) = match &s.study_model_baseline {
             Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => (b.base_doc.clone(), b.base_model.clone()),
+            // A route-only edit between steps keeps the pre-study baseline, with the edit
+            // carried in, so stepping back does not re-capture the study-modified state as
+            // the new baseline. Any other change still discards the baseline.
+            Some(b) if b.study_id == raw.id && s.doc.differs_only_in_routes(&b.after_doc) => {
+                let mut base = (*b.base_doc).clone();
+                base.cable_routes.clone_from(&s.doc.cable_routes);
+                base.next_id = s.doc.next_id;
+                (std::sync::Arc::new(base), b.base_model.clone())
+            }
             _ => (s.doc.clone(), s.model.clone()),
         };
         s.doc = base_doc.clone();
