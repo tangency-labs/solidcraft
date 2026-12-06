@@ -690,9 +690,9 @@ impl ShapeNow {
 
 /// The boxes of the views of `boxes` (each its id, its centre on the sheet and its box from there, or
 /// none) other than `view` and on its sheet of `d`, on paper from `view`'s centre, in `boxes`' order,
-/// and then the paper's surroundings ([`off_paper`]): what an ordinate set on `view` keeps off
-/// ([`ViewShape::neighbours`]), as Check Drawing compares views and holds dimensions to the paper.
-/// None when `view` isn't among them.
+/// and then what lies outside its sheet's drawing space ([`off_room`]): what an ordinate set on `view`
+/// keeps off ([`ViewShape::neighbours`]), as Check Drawing compares views. None when `view` isn't among
+/// them.
 fn neighbours(d: &Drawing, view: u64, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> Vec<Aabb2> {
     let Some(&(_, centre, _)) = boxes.iter().find(|(id, ..)| *id == view) else { return Vec::new() };
     let sheet = d.view(view).map(|v| v.sheet);
@@ -700,24 +700,28 @@ fn neighbours(d: &Drawing, view: u64, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> V
     let mut out: Vec<Aabb2> = others
         .filter_map(|(_, at, b)| b.filter(|b| !b.is_empty()).map(|b| Aabb2 { min: b.min + (*at - centre), max: b.max + (*at - centre) }))
         .collect();
-    out.extend(sheet.and_then(|sheet| off_paper(d, sheet, centre)).into_iter().flatten());
+    out.extend(sheet.and_then(|sheet| off_room(d, sheet, centre)).into_iter().flatten());
     out
 }
 
-/// How far past the paper's edges [`off_paper`]'s boxes reach: further than any sheet.
+/// How far past the drawing space's border [`off_room`]'s boxes reach: further than any sheet.
 const PAST_PAPER_MM: f64 = 1e5;
 
-/// Four boxes round sheet `sheet`'s paper, on paper from `centre`: off them, a thing lies on the paper,
-/// as Check Drawing holds a dimension to it. None when the sheet or its size can't be read.
-fn off_paper(d: &Drawing, sheet: u64, centre: Vec2) -> Option<[Aabb2; 4]> {
-    let size = crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?.sheet.size_mm().ok()?;
-    let (lo, hi, far) = (-centre, size - centre, PAST_PAPER_MM);
-    Some([
+/// Four boxes round sheet `sheet`'s drawing space and its title block, on paper from `centre`: off them,
+/// a thing lies inside the border and clear of the title block, where ISO 5457 and ASME Y14.1 keep the
+/// drawing and where a view is held ([`crate::drawing_view::Room`]). On a sheet with no border the space
+/// is the paper. None when the sheet or its room can't be read.
+fn off_room(d: &Drawing, sheet: u64, centre: Vec2) -> Option<Vec<Aabb2>> {
+    let room = crate::drawing_view::Room::on(crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?, "drawing.scene").ok()?;
+    let (lo, hi, far) = (room.space.min - centre, room.space.max - centre, PAST_PAPER_MM);
+    let mut out = vec![
         Aabb2 { min: Vec2::new(lo.x - far, lo.y - far), max: Vec2::new(lo.x, hi.y + far) },
         Aabb2 { min: Vec2::new(hi.x, lo.y - far), max: Vec2::new(hi.x + far, hi.y + far) },
         Aabb2 { min: Vec2::new(lo.x, lo.y - far), max: Vec2::new(hi.x, lo.y) },
         Aabb2 { min: Vec2::new(lo.x, hi.y), max: Vec2::new(hi.x, hi.y + far) },
-    ])
+    ];
+    out.extend(room.block.map(|block| Aabb2 { min: block.min - centre, max: block.max - centre }));
+    Some(out)
 }
 
 /// [`neighbours`] of each of the views of `boxes`, by id.
