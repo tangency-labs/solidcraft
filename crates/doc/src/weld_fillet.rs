@@ -93,7 +93,8 @@ pub enum FilletNotice {
     /// face width on joint `joint`.
     ConvexityPastStandard { joint: usize, height: f64, limit: f64, source: &'static str },
     /// On joint `joint` an edge runs past the end of the part it lies on: the bead stops where that
-    /// part ends, `length` of the edge's `edge_length` (T208).
+    /// part ends, `length` of the edge's `edge_length` (T208). Given only where the weld's spans
+    /// reach that end (spans are fractions of the joint, the stretch the faces meet along).
     StopsAtPartEnd { joint: usize, length: f64, edge_length: f64 },
 }
 
@@ -296,7 +297,11 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 let Some(read) = bead::meet_read(&parts, &meet)? else {
                     return Err(FilletRefusal::FacesApart { joint });
                 };
-                for cut in &read.cut_short {
+                // only where the bead reaches the end the part cuts: spans are fractions of the joint
+                let reaches = |[start, end]: [bool; 2]| {
+                    weld.spans.is_empty() || weld.spans.iter().any(|&[from, to]| (start && from <= 0.0) || (end && to >= 1.0))
+                };
+                for cut in read.cut_short.iter().filter(|cut| reaches(cut.ends)) {
                     notices.push(FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length });
                 }
                 placed.push((Placed::Meet(meet), joint, Some(read.angle)));
@@ -587,6 +592,14 @@ mod tests {
             got.notices
         );
         assert!(web.record() == &before.0 && base.record() == &before.1, "a part changed");
+        // spans that stop short of both ends the base cuts: no notice
+        w.spans = vec![[0.25, 0.75]];
+        let got = fillet_weld(&w).unwrap();
+        assert!(got.notices.is_empty(), "{:?}", got.notices);
+        // a span that runs to the joint's end does reach it
+        w.spans = vec![[0.5, 1.0]];
+        let got = fillet_weld(&w).unwrap();
+        assert!(matches!(got.notices.as_slice(), [FilletNotice::StopsAtPartEnd { joint: 1, .. }]), "{:?}", got.notices);
     }
 
     /// A fillet weld round a rod standing on a plate, two separate parts (T289): the rod's side and

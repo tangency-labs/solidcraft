@@ -895,7 +895,7 @@ fn a_joint_past_a_part_s_end_is_cut_short_at_that_end() {
             assert_eq!(found.len(), 1, "{from} {name}: {found:?}");
             let joint = found.first().unwrap();
             let interval = joint.curve.natural_interval();
-            let mut ys = [
+            let at = [
                 joint.curve.evaluate_point(&k, interval.min()).unwrap(),
                 joint.curve.evaluate_point(&k, interval.max()).unwrap(),
             ]
@@ -906,8 +906,14 @@ fn a_joint_past_a_part_s_end_is_cut_short_at_that_end() {
                 );
                 p.y
             });
+            // an end is where the base ends when it is not one of the web's own ends
+            if let Some(c) = joint.cut_short {
+                let base_ends = at.map(|y| (y - from).abs() > 1.0 && (y - to).abs() > 1.0);
+                assert_eq!(c.ends, base_ends, "{from} {name}: {at:?}");
+            }
             // a cut end lies inside the base, by up to twice the zone tolerance (a point within it
             // past the boundary counts as on the face, and the end is pulled back by twice that)
+            let mut ys = at;
             ys.sort_by(f64::total_cmp);
             let [y0, y1] = ys;
             assert!(
@@ -927,6 +933,66 @@ fn a_joint_past_a_part_s_end_is_cut_short_at_that_end() {
             }
         }
         assert!(state(&k, &web, &base) == before, "{from}: a part changed");
+    }
+}
+
+/// Two more parts ending mid-weld (T208, #27265 review), in either order of the faces. A base ending
+/// at x = 45 under a web standing past both its ends (y from -20 to 120): the base's top edge lies
+/// on the web's side whole, and the web's foot on the base's top from y = 0 to 100. That is one
+/// joint, the base's edge, not cut short. A web from y = 0 to 140 on a base from y = 138: only the
+/// web's last station lies on the base, and the joint from y = 138 to 140 is still found, cut short
+/// at the base's end only (2 of 140).
+#[test]
+fn a_joint_found_from_both_faces_or_at_one_station_is_found_once() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
+    let top = face_at(&k, &base, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let web = block(&mut k, [45.0, -20.0, 10.0], [10.0, 140.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, -20.0, 35.0]);
+    for found in [
+        joints_found_between(&k, &web, side, &base, top).unwrap(),
+        joints_found_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        let [joint] = found.as_slice() else {
+            panic!("one joint: {found:?}");
+        };
+        assert!(joint.cut_short.is_none(), "{joint:?}");
+        let interval = joint.curve.natural_interval();
+        let mut ys = [interval.min(), interval.max()]
+            .map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+        ys.sort_by(f64::total_cmp);
+        assert!(ys[0].abs() <= 1e-9 && (ys[1] - 100.0).abs() <= 1e-9, "{ys:?}");
+    }
+
+    let base = block(&mut k, [0.0, 138.0, 0.0], [100.0, 100.0, 10.0]);
+    let top = face_at(&k, &base, [50.0, 138.0, 10.0], [0.0, 188.0, 10.0]);
+    let web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 140.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 70.0, 10.0], [45.0, 0.0, 35.0]);
+    for found in [
+        joints_found_between(&k, &web, side, &base, top).unwrap(),
+        joints_found_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        let [joint] = found.as_slice() else {
+            panic!("one joint: {found:?}");
+        };
+        let Some(cut) = joint.cut_short else {
+            panic!("cut short: {joint:?}");
+        };
+        let interval = joint.curve.natural_interval();
+        let ys = [interval.min(), interval.max()]
+            .map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+        assert_eq!(cut.ends, ys.map(|y| y < 139.0), "{ys:?}");
+        let mut sorted = ys;
+        sorted.sort_by(f64::total_cmp);
+        assert!(
+            (sorted[0] - 138.0).abs() <= 3.0 * ZONE && (sorted[1] - 140.0).abs() <= 1e-9,
+            "{ys:?}"
+        );
+        assert!(
+            (cut.length - 2.0).abs() <= 6.0 * ZONE && (cut.edge_length - 140.0).abs() <= 1e-9,
+            "{cut:?}"
+        );
     }
 }
 

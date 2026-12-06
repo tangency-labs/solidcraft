@@ -585,6 +585,9 @@ pub struct CutShort {
     pub length: f64,
     /// The length of the whole edge.
     pub edge_length: f64,
+    /// Whether the joint's start and its end are where a part ends (the bead stops there); an
+    /// end that is the edge's own end is not. Spans are fractions of the joint from its start.
+    pub ends: [bool; 2],
 }
 
 /// What [`meet_read`] reads of a [`Meet`].
@@ -659,6 +662,7 @@ fn meet_joints(
             let cut = found.cut_short.map(|c| CutShort {
                 length: c.length,
                 edge_length: c.edge_length,
+                ends: c.ends,
             });
             let joint = BeadJoint::Faces {
                 bodies: meet.parts,
