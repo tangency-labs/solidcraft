@@ -1228,7 +1228,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // Commands speak world coordinates; the feature is authored in the active component.
     let mut kind = kind;
     if world {
-        super::component::to_active_frame(s, &mut kind);
+        super::component::to_active_frame(s, &mut kind)?;
     }
     super::component::pin_picked_placements(s, &mut kind);
     in_design_units(s, &mut kind);
@@ -1698,7 +1698,9 @@ pub(crate) fn to_object_targets(s: &Session, sketch: u64, extent: &Extent) -> Ve
         targets: Vec::new(),
         thin: None,
     };
-    super::component::to_active_frame(s, &mut kind);
+    if super::component::to_active_frame(s, &mut kind).is_err() {
+        return Vec::new();
+    }
     let FeatureKind::Extrude { extent, .. } = &kind else { return Vec::new() };
     let st = s.model.state();
     let mut out: Vec<String> = Vec::new();
@@ -4273,7 +4275,7 @@ fn add_copy_of_features(
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
     if !captured_plane {
-        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from))?;
         mirror_plane_into(s, &mut kind, &owner_frame);
     }
     let saved = (s.active_component, s.active_occurrence_path.take());
@@ -4553,7 +4555,7 @@ pub(super) fn normalize_pattern_exclusions(
         let frame = s.active_component_frame();
         if !solidcraft_doc::is_identity(&frame) {
             let inv = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(command, "the component placement has no inverse"))?;
-            local.transform_geometry(&inv);
+            local.transform_geometry(&inv)?;
         }
         if s.doc.units.trim() != "mm" {
             for (_, expr, unit) in local.inputs_mut() {
@@ -4769,7 +4771,7 @@ impl Session {
         let frame = self.active_component_frame();
         if !solidcraft_doc::is_identity(&frame) {
             let inv = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(command, "the component placement has no inverse"))?;
-            kind.transform_geometry(&inv);
+            kind.transform_geometry(&inv)?;
         }
         if self.doc.units.trim() != "mm" {
             for (_, expr, unit) in kind.inputs_mut() {
@@ -5655,7 +5657,7 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
         if let PlaneRef::ThroughPoint { point, .. } = &mut plane {
             // The captured face is local already; only the separately picked point is world geometry.
             let mut kind = FeatureKind::ConstructionPoint { def: solidcraft_doc::construct::PointDef::At { point: (**point).clone() } };
-            super::component::to_active_frame(s, &mut kind);
+            super::component::to_active_frame(s, &mut kind)?;
             if let FeatureKind::ConstructionPoint { def: solidcraft_doc::construct::PointDef::At { point: local } } = kind {
                 **point = local;
             }
@@ -7156,7 +7158,7 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The path's points on a body's edges and the direction the profile follows are given in the
     // world: they go into the active component's frame, as `frames` maps the face pick.
-    super::component::to_active_frame_geometry(s, &mut kind);
+    super::component::to_active_frame_geometry(s, &mut kind)?;
     add_feature_in(s, p, kind, false)
 }
 

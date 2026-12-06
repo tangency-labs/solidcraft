@@ -299,7 +299,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 super::clipboard::explicit_planes(plane);
             }
         }
-        feature.kind.transform_geometry(transform);
+        feature.kind.transform_geometry(transform)?;
         let id = *ids.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch id"))?;
         let added = scratch.doc_mut().feature_mut(id).ok_or_else(|| bad(CMD, "missing pasted sketch"))?;
         added.kind = feature.kind;

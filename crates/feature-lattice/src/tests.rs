@@ -132,13 +132,12 @@ fn quarter_turn_sines_and_cosines_enclose_their_closed_forms() {
 }
 
 #[test]
-fn a_cubic_cell_encloses_its_closed_form_volume_and_is_one_closed_piece() {
+fn a_cubic_cell_encloses_its_closed_form_volume_and_is_closed() {
     let spec = struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25);
     let mesh = build(&spec, &Limits::default()).unwrap();
     check_proofs(&spec, &mesh);
     let exact = cubic_cell_volume(4.0, 0.5);
     assert!(mesh.volume[0] <= exact && exact <= mesh.volume[1], "{exact} outside {:?}", mesh.volume);
-    assert_eq!(mesh.pieces, 1);
 }
 
 #[test]
@@ -224,6 +223,37 @@ fn a_graded_radius_lies_between_its_ends() {
     check_proofs(&spec, &mesh);
     assert!(mesh.volume[0] <= cubic_cell_volume(4.0, r1));
     assert!(cubic_cell_volume(4.0, r0) <= mesh.volume[1]);
+}
+
+#[test]
+fn the_radius_at_both_grade_ends_and_midpoint() {
+    let (r0, r1) = (0.3, 0.6);
+    let radius = Grade::Linear { from: v(0.0, 0.0, 1.0), to: v(0.0, 0.0, 3.0), start: r0, end: r1 };
+    let spec = LatticeSpec {
+        fill: Fill::Struts { cell: CellKind::Cubic, size: 4.0, radius },
+        min: v(0.0, 0.0, 0.0),
+        max: v(4.0, 4.0, 4.0),
+        tolerance: 0.25,
+    };
+    let solid = spec.solid();
+    for (z, below, above) in [(1.0, 0.29, 0.31), (2.0, 0.44, 0.46), (3.0, 0.59, 0.61)] {
+        assert!(solid.inside([below, 0.0, z]).unwrap(), "below the radius at z={z}");
+        assert!(!solid.inside([above, 0.0, z]).unwrap(), "above the radius at z={z}");
+    }
+}
+
+#[test]
+fn exact_gyroid_phase_lines_include_the_boundary() {
+    let constant = Grade::Constant { value: 1.0 };
+    let clamped = Grade::Linear { from: v(2.0, 2.0, 2.0), to: v(3.0, 3.0, 3.0), start: 1.0, end: 0.0 };
+    let below = Grade::Constant { value: 0.99 };
+    for (level, inside) in [(constant, true), (clamped, true), (below, false)] {
+        let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level }, min: Vec3::ZERO, max: v(4.0, 4.0, 4.0), tolerance: 0.22 };
+        let solid = spec.solid();
+        for p in [[0.0625, 1.0, 0.0], [0.0, 0.0625, 1.0], [1.0, 0.0, 0.0625]] {
+            assert_eq!(solid.inside(p).unwrap(), inside, "{p:?}");
+        }
+    }
 }
 
 #[test]

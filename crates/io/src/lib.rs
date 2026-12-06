@@ -384,6 +384,8 @@ pub const MAX_DESIGN_BYTES: usize = 256 << 20;
 pub enum IoError {
     #[error("unsupported format `{0}` (use stl, obj, step, 3mf, glb, urdf or sc)")]
     Format(String),
+    #[error("STL placement or float encoding of terminal lattice `{0}` cannot be proved within its mesh tolerance")]
+    LatticeStlDeviation(String),
     #[error("nothing to export: the design has no bodies")]
     Empty,
     #[error("{0}")]
@@ -1409,6 +1411,18 @@ fn stl_solid_name(raw: &str) -> String {
     if name.is_empty() { "_".to_string() } else { name }
 }
 
+fn certified_stl_mesh(b: &solidcraft_doc::ModelBody) -> Result<Option<Mesh>> {
+    let Some(lattice) = &b.lattice else { return Ok(None) };
+    let positions = lattice.stl_points(&b.source_transform).ok_or_else(|| IoError::LatticeStlDeviation(b.name.clone()))?;
+    let mut triangles = lattice.indices().to_vec();
+    if solidcraft_kernel::affine::linear_determinant(&b.source_transform) < 0.0 {
+        for triangle in &mut triangles {
+            triangle.swap(1, 2);
+        }
+    }
+    Ok(Some(Mesh { positions, tri_face: vec![0; triangles.len()], triangles, ..Mesh::default() }))
+}
+
 /// ASCII STL with one `solid <name>` ... `endsolid <name>` block per B-rep face of the given
 /// bodies (all when `bodies` is empty), for meshers that make a patch of each solid. Meshed and
 /// welded as [`export_with_parts_noted`] does for STL, so the triangles are those of the body
@@ -1422,6 +1436,10 @@ fn stl_solid_name(raw: &str) -> String {
 pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: MeshQuality) -> Result<(Vec<u8>, Vec<String>)> {
     let sel = selected(state, bodies)?;
     let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
+        if let Some(mut mesh) = certified_stl_mesh(b)? {
+            let faces = std::mem::take(&mut mesh.tri_face);
+            return Ok(((mesh, faces), Vec::new()));
+        }
         let (m, mut n) = body_mesh(b, body, quality)?;
         let count = u32::try_from(m.triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
         let (positions, triangles, origin) = threemf::weld_tagged(&m.positions, &m.triangles, &(0..count).collect::<Vec<_>>(), weld_eps(&b.body));
@@ -1946,6 +1964,7 @@ fn per_placed_body<'a, R: Send>(
                 successful.push((*b, val));
                 notes.extend(item_notes);
             }
+            Some(Err(e @ IoError::LatticeStlDeviation(_))) => return Err(e),
             Some(Err(e)) => {
                 if failures == MeshFailures::RequireAllSelected {
                     return Err(IoError::Invalid(format!("3MF export could not mesh selected body `{}`: {e}", b.name)));
@@ -2089,6 +2108,9 @@ pub fn export_with_parts_noted(
             // Each body welded on its own (as for 3MF), so shared vertices are written identically
             // and the file is closed where faces meet.
             let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
+                if let Some(mesh) = certified_stl_mesh(b)? {
+                    return Ok((mesh, Vec::new()));
+                }
                 let (m, mut n) = body_mesh(b, body, quality)?;
                 let (positions, triangles) = weld(&m.positions, &m.triangles, weld_eps(&b.body));
                 if !b.body.is_surface() && !b.body.is_mesh() {

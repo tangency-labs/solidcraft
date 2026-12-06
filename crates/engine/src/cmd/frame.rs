@@ -596,7 +596,7 @@ pub fn member_section_view(s: &Session, p: &Value) -> Result<frame::SectionView>
 /// `kind` as the feature it will be added as: in the active component, whose frame it is laid out in.
 fn feature_in_active(s: &Session, cmd: &str, kind: &FeatureKind) -> Result<Feature> {
     let mut laid = kind.clone();
-    super::component::to_active_frame(s, &mut laid);
+    super::component::to_active_frame(s, &mut laid)?;
     let mut v = serde_json::to_value(&laid).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(o) = v.as_object_mut() {
         o.extend([("id".to_string(), json!(0)), ("name".to_string(), json!("")), ("component".to_string(), json!(s.active_component))]);

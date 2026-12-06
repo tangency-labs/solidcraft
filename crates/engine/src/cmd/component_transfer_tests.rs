@@ -1018,7 +1018,7 @@ fn putting_a_new_box_into_a_turned_active_component_adds_no_turn() {
         centred: false,
         turn: None,
     };
-    crate::cmd::component::to_active_frame_geometry(&s, &mut kind);
+    crate::cmd::component::to_active_frame_geometry(&s, &mut kind).unwrap();
     assert!(matches!(kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {kind:?}");
 }
 
@@ -1223,7 +1223,7 @@ fn composing_noisy_frames_keeps_the_box_turn_a_rotation() {
     }
     assert!(solidcraft_doc::is_placement(&frame), "the frame is within the placement tolerance");
     for step in 1..=1000 {
-        kind.transform_geometry(&frame);
+        kind.transform_geometry(&frame).unwrap();
         let solidcraft_doc::FeatureKind::Box { turn: Some(turn), .. } = &kind else {
             assert!(step == 0, "step {step}: the box has a turn");
             continue;

@@ -5109,7 +5109,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
 
     // transform_geometry must leave MoveSpace origin untouched.
     let before_kind = kind.clone();
-    kind.transform_geometry(&rigid(Vec3::new(50.0, 60.0, 70.0), Vec3::ZERO, Vec3::Z, 0.5));
+    kind.transform_geometry(&rigid(Vec3::new(50.0, 60.0, 70.0), Vec3::ZERO, Vec3::Z, 0.5)).unwrap();
     assert_eq!(kind, before_kind);
 
     let cap_id = doc.add_feature(kind, None).unwrap();
@@ -7461,7 +7461,7 @@ fn turned_box_doc(corner: Vec3, size: [f64; 3], turn: Option<Mat>) -> Document {
 /// component does.
 fn mapped_by(doc: &Document, m: &Mat) -> Document {
     let mut out = doc.clone();
-    out.features.iter_mut().for_each(|f| f.kind.transform_geometry(m));
+    out.features.iter_mut().for_each(|f| f.kind.transform_geometry(m).unwrap());
     out
 }
 

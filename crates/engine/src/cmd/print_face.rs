@@ -172,6 +172,9 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
         match solidcraft_kernel::transform_matrix(&b.body, m) {
             Ok(body) => {
                 b.body = body;
+                if b.lattice.is_some() {
+                    b.source_transform = solidcraft_doc::mat_mul(&m, &b.source_transform);
+                }
                 laid.bodies.push(b.name.clone());
             }
             Err(e) => laid.warnings.push(format!("`{}` was exported as it lies: {e}", b.name)),

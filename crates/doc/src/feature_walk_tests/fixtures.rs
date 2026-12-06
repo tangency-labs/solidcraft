@@ -414,7 +414,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("mesh_reduce", json!({"type": "mesh_reduce", "body": "B", "triangle_count": 10})),
         (
             "lattice",
-            json!({"type": "lattice", "spec": {"fill": {"kind": "struts", "cell": "octet", "size": 4.0, "radius": {"kind": "constant", "value": 0.4}}, "min": o, "max": [4, 4, 4], "tolerance": 0.5}}),
+            json!({"type": "lattice", "spec": {"fill": {"kind": "struts", "cell": "octet", "size": 4.0, "radius": {"kind": "linear", "from": o, "to": [0, 0, 4], "start": 0.4, "end": 0.6}}, "min": o, "max": [4, 4, 4], "tolerance": 0.5}}),
         ),
         ("mesh_import", json!({"type": "mesh_import", "file": "a.stl", "meshes": []})),
         ("repair", json!({"type": "repair", "body": "B", "gap": "repair.gap", "patch_holes": true})),

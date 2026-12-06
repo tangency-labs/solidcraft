@@ -676,9 +676,26 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
 
 impl FeatureKind {
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
-    pub fn transform_geometry(&mut self, m: &Mat) {
+    pub fn transform_geometry(&mut self, m: &Mat) -> crate::Result<()> {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
-            return;
+            return Ok(());
+        }
+        if let FeatureKind::Lattice { spec } = self {
+            use solidcraft_feature_lattice::{Fill, Grade};
+            if m[..3] != IDENTITY[..3] || m[3][3] != 1.0 {
+                return Err(crate::DocError::LatticeReframe);
+            }
+            spec.min = apply_point(m, spec.min);
+            spec.max = apply_point(m, spec.max);
+            let grade = match &mut spec.fill {
+                Fill::Struts { radius, .. } => radius,
+                Fill::Gyroid { level, .. } => level,
+            };
+            if let Grade::Linear { from, to, .. } = grade {
+                *from = apply_point(m, *from);
+                *to = apply_point(m, *to);
+            }
+            return Ok(());
         }
         use crate::feature_geometry::Geo;
         use crate::walk::Walk;
@@ -740,6 +757,7 @@ impl FeatureKind {
                 rotate_axis.0 = -rotate_axis.0;
             }
         }
+        Ok(())
     }
 }
 

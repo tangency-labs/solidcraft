@@ -293,5 +293,6 @@ import
 mesh_convert
 mesh_reduce
 lattice
+  moves: spec.fill.radius.from[0], spec.fill.radius.from[1], spec.fill.radius.from[2], spec.fill.radius.to[0], spec.fill.radius.to[1], spec.fill.radius.to[2], spec.max[0], spec.max[1], spec.max[2], spec.min[0], spec.min[1], spec.min[2]
 mesh_import
 repair

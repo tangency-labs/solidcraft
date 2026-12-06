@@ -28,7 +28,7 @@
 //! is 1. Where struts meet, the surface has a concave crease, and cells there may be undecided two
 //! cells from the nearest triangle at every grid size; the next pass is then sized for the reach it
 //! found instead of only halved. Coordinates are written as floats exactly, so the bound holds for
-//! an STL of the mesh too.
+//! an STL of the unplaced mesh too.
 //!
 //! # Closed
 //! Each corner has one side, each tetrahedron's triangles separate its inside corners from its
@@ -222,8 +222,8 @@ impl Pass<'_> {
 }
 
 /// Checks that every edge is used twice in opposite directions and every vertex's triangles form
-/// one fan; returns the number of connected pieces.
-fn check_closed(positions: usize, triangles: &[[u32; 3]]) -> Result<usize, LatticeError> {
+/// one fan.
+fn check_closed(positions: usize, triangles: &[[u32; 3]]) -> Result<(), LatticeError> {
     let mut edges: HashMap<(u32, u32), (u32, i32)> = HashMap::with_capacity(triangles.len() * 3 / 2);
     let mut links: Vec<Vec<(u32, u32)>> = vec![Vec::new(); positions];
     for &[a, b, c] in triangles {
@@ -238,22 +238,7 @@ fn check_closed(positions: usize, triangles: &[[u32; 3]]) -> Result<usize, Latti
     if edges.values().any(|&(count, sense)| count != 2 || sense != 0) {
         return Err(LatticeError::Topology("an edge is open or used the same way twice".into()));
     }
-    let mut parent: Vec<usize> = (0..positions).collect();
-    fn root(parent: &mut [usize], mut v: usize) -> usize {
-        loop {
-            let p = parent.get(v).copied().unwrap_or(v);
-            if p == v {
-                return v;
-            }
-            // Path halving: point at the grandparent and step to it.
-            let up = parent.get(p).copied().unwrap_or(p);
-            if let Some(slot) = parent.get_mut(v) {
-                *slot = up;
-            }
-            v = up;
-        }
-    }
-    for (v, link) in links.iter().enumerate() {
+    for link in &links {
         if link.is_empty() {
             return Err(LatticeError::Topology("a vertex is in no triangle".into()));
         }
@@ -276,17 +261,8 @@ fn check_closed(positions: usize, triangles: &[[u32; 3]]) -> Result<usize, Latti
         if at != start || steps != link.len() {
             return Err(LatticeError::Topology("a vertex joins two sheets".into()));
         }
-        for &(x, _) in link {
-            let (rv, rx) = (root(&mut parent, v), root(&mut parent, x as usize));
-            if rv != rx
-                && let Some(slot) = parent.get_mut(rv)
-            {
-                *slot = rx;
-            }
-        }
     }
-    let pieces = (0..positions).filter(|&v| root(&mut parent, v) == v).count();
-    Ok(pieces)
+    Ok(())
 }
 
 /// The most levels the volume enclosure halves the unknown cells by, past the mesh's grid.
@@ -294,8 +270,8 @@ const VOLUME_LEVELS: u32 = 1;
 
 /// The volume enclosure: the proved-inside volume `solid`, and the unknown cells (lower corners,
 /// side `side`) halved up to [`VOLUME_LEVELS`] times while `budget` boxes allow, each half again
-/// proved inside, outside or unknown. Returns the enclosure and the boxes classified.
-fn volume(solid: &Solid, mut boxes: Vec<[f64; 3]>, mut side: f64, mut inside: Ivl, budget: usize) -> ([f64; 2], usize) {
+/// proved inside, outside or unknown. Returns the enclosure.
+fn volume(solid: &Solid, mut boxes: Vec<[f64; 3]>, mut side: f64, mut inside: Ivl, budget: usize) -> [f64; 2] {
     let mut used = 0usize;
     for _ in 0..VOLUME_LEVELS {
         let more = boxes.len().saturating_mul(8);
@@ -322,7 +298,7 @@ fn volume(solid: &Solid, mut boxes: Vec<[f64; 3]>, mut side: f64, mut inside: Iv
     }
     #[allow(clippy::cast_precision_loss)]
     let unknown = Ivl::from(side) * Ivl::from(side) * Ivl::from(side) * Ivl::from(boxes.len() as f64);
-    ([inside.lo.max(0.0), (inside + unknown).hi], used)
+    [inside.lo.max(0.0), (inside + unknown).hi]
 }
 
 /// The largest power of two at most `x` (`x` positive and normal).
@@ -468,17 +444,10 @@ pub(crate) fn mesh(solid: &Solid, tolerance: f64, limits: &Limits) -> Result<Lat
         if let Some(d) = covered
             && bound(d, grid.edge) <= tolerance
         {
-            let pieces = check_closed(pass.positions.len(), &pass.triangles)?;
+            check_closed(pass.positions.len(), &pass.triangles)?;
             let boxes: Vec<[f64; 3]> = unknown.iter().map(|&c| grid.point(c)).collect();
-            let (volume, used) = volume(solid, boxes, grid.edge, solid_volume, limits.max_cells.saturating_sub(cells));
-            return Ok(LatticeMesh {
-                positions: pass.positions,
-                triangles: pass.triangles,
-                deviation: bound(d, grid.edge),
-                volume,
-                pieces,
-                cells: cells + used,
-            });
+            let volume = volume(solid, boxes, grid.edge, solid_volume, limits.max_cells.saturating_sub(cells));
+            return Ok(LatticeMesh { positions: pass.positions, triangles: pass.triangles, deviation: bound(d, grid.edge), volume, tolerance });
         }
         drop(pass);
         // A reach past the one the grid was sized for: size it for that reach. Some surface farther

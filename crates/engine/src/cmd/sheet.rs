@@ -1155,7 +1155,7 @@ fn settle_side(s: &Session, kind: &mut FeatureKind, cmd: &str) -> Result<()> {
         _ => return Ok(()),
     };
     let mut authored = kind.clone();
-    super::component::to_active_frame(s, &mut authored);
+    super::component::to_active_frame(s, &mut authored)?;
     if s.doc.units.trim() != "mm" {
         let doc = s.doc.clone();
         for (_, e, k) in authored.inputs_mut() {

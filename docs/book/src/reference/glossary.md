@@ -535,8 +535,8 @@ features are computed.
 
 ### gyroid
 
-A periodic surface, the set where `sin X cos Y + sin Y cos Z + sin Z cos X` equals a level, that
-splits space into two connected channels.
+A periodic surface, the set where `sin X cos Y + sin Y cos Z + sin Z cos X` equals a level. Connectivity depends on the level. For example, below `-sqrt(2)` the material is
+confined to separate period cells.
 
 - **In SolidCraft:** `fill: gyroid` on `solid.lattice`, with `size` its period and `level` the
   value it is cut at; the body is the side where the function is at most the level (a network

@@ -2026,24 +2026,25 @@ fn revert(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The active component's frame from world coordinates (for new features' geometry).
-pub fn to_active_frame(s: &Session, kind: &mut FeatureKind) {
+pub fn to_active_frame(s: &Session, kind: &mut FeatureKind) -> Result<()> {
     // Commands whose picks `frames` maps are already in their frames.
     if s.active_component == 0 || crate::frames::mapped() {
-        return;
+        return Ok(());
     }
-    to_active_frame_geometry(s, kind);
+    to_active_frame_geometry(s, kind)
 }
 
 /// The active component's frame from world coordinates, for a command whose picks `frames` maps
 /// but whose other geometry is still in the world: a sweep's path on a body's edges and the
 /// direction its profile follows.
-pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
+pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) -> Result<()> {
     if s.active_component == 0 {
-        return;
+        return Ok(());
     }
     let m = s.active_component_frame();
-    if solidcraft_doc::is_identity(&m) {
-        return;
+    let lattice = matches!(kind, FeatureKind::Lattice { .. });
+    if !lattice && solidcraft_doc::is_identity(&m) {
+        return Ok(());
     }
     if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
         // A new box is square to its component: only its corner goes into the frame. The turn a
@@ -2053,11 +2054,14 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
             FeatureKind::Box { turn, .. } => Some(*turn),
             _ => None,
         };
-        kind.transform_geometry(&inv);
+        kind.transform_geometry(&inv)?;
         if let (Some(kept), FeatureKind::Box { turn, .. }) = (box_turn, kind) {
             *turn = kept;
         }
+    } else if lattice {
+        return Err(solidcraft_doc::DocError::LatticeReframe.into());
     }
+    Ok(())
 }
 
 /// Pins where each component with bodies stands, relative to the active one, on an extrude that

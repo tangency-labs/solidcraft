@@ -87,7 +87,8 @@ fn geometry_record() -> String {
     for (name, v) in fixtures() {
         let kind: FeatureKind = serde_json::from_value(with_points(name, with_refs(name, v))).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut moved = kind.clone();
-        moved.transform_geometry(&m);
+        let frame = if name == "lattice" { [crate::IDENTITY[0], crate::IDENTITY[1], crate::IDENTITY[2], m[3]] } else { m };
+        moved.transform_geometry(&frame).unwrap();
         let mut paths = Vec::new();
         changed(&serde_json::to_value(&kind).unwrap(), &serde_json::to_value(&moved).unwrap(), "", &mut paths);
         out += &format!("{name}\n");

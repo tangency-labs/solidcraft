@@ -109,7 +109,7 @@ impl Default for Limits {
 /// A closed, outward-wound triangle mesh of a lattice body, and what is proved about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LatticeMesh {
-    /// Vertex positions in millimetres. Each is exactly a float, so an STL keeps them unrounded.
+    /// Vertex positions in millimetres. Each is exactly a float in the definition frame.
     pub positions: Vec<[f32; 3]>,
     /// Triangles, wound counter-clockwise seen from outside.
     pub triangles: Vec<[u32; 3]>,
@@ -118,19 +118,10 @@ pub struct LatticeMesh {
     pub deviation: f64,
     /// The proved lower and upper bounds of the exact solid's volume, in cubic millimetres.
     pub volume: [f64; 2],
-    /// The number of separate pieces of the mesh.
-    pub pieces: usize,
-    /// The grid boxes classified.
-    pub cells: usize,
+    tolerance: f64,
 }
 
 impl LatticeMesh {
-    /// The number of triangles.
-    #[must_use]
-    pub fn triangle_count(&self) -> usize {
-        self.triangles.len()
-    }
-
     /// The vertex positions as points in millimetres, each the float it was exactly.
     #[must_use]
     pub fn points(&self) -> Vec<Vec3> {
@@ -141,6 +132,49 @@ impl LatticeMesh {
     #[must_use]
     pub fn indices(&self) -> &[[u32; 3]] {
         &self.triangles
+    }
+
+    /// Vertices for STL at this placement, if the placed and encoded facets stay within tolerance.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn stl_points(&self, m: &[[f64; 4]; 4]) -> Option<Vec<Vec3>> {
+        use solidcraft_math::interval::Ivl;
+
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        if *m == identity {
+            return Some(self.points());
+        }
+        if m.iter().flatten().any(|x| !x.is_finite()) {
+            return None;
+        }
+        let linear = &m[..3];
+        let stretch = if linear == &identity[..3] {
+            Ivl::from(1.0)
+        } else {
+            let row_bound = |a: &[f64; 4]| {
+                let dot = |b: &[f64; 4]| (0..3).fold(Ivl::from(0.0), |sum, i| sum + Ivl::from(a[i]) * Ivl::from(b[i]));
+                linear.iter().fold(Ivl::from(0.0), |sum, b| sum + Ivl::from(dot(b).mag())).hi
+            };
+            Ivl::from(linear.iter().map(row_bound).fold(0.0, f64::max)).sqrt()
+        };
+        let placed_bound = stretch * Ivl::from(self.deviation);
+        self.positions
+            .iter()
+            .map(|point| {
+                let mut encoded = [0.0; 3];
+                let mut error_squared = Ivl::from(0.0);
+                for (i, coordinate) in encoded.iter_mut().enumerate() {
+                    let linear_part = (0..3).fold(Ivl::from(0.0), |sum, j| sum + Ivl::from(m[j][i]) * Ivl::from(f64::from(point[j])));
+                    *coordinate = f64::from((linear_part.mid() + m[3][i]) as f32);
+                    if !coordinate.is_finite() {
+                        return None;
+                    }
+                    let error = Ivl::from((linear_part + (Ivl::from(m[3][i]) - Ivl::from(*coordinate))).mag());
+                    error_squared = error_squared + error * error;
+                }
+                ((placed_bound + error_squared.sqrt()).hi <= self.tolerance).then(|| Vec3::from(encoded))
+            })
+            .collect()
     }
 }
 
@@ -198,33 +232,6 @@ impl LatticeSpec {
         };
         Solid { field, region: Region { min: anchor, max: [self.max.x, self.max.y, self.max.z] } }
     }
-}
-
-/// The builds kept by [`build_cached`]: a design rebuilds its timeline often, and a lattice whose
-/// numbers did not change is the same mesh.
-const KEPT: usize = 2;
-
-/// [`build`], reusing the mesh of a recent build of the same spec and limits. A build is a pure
-/// function of them, so the kept mesh is the one a new build would make.
-///
-/// # Errors
-///
-/// As [`build`].
-pub fn build_cached(spec: &LatticeSpec, limits: &Limits) -> Result<std::sync::Arc<LatticeMesh>, LatticeError> {
-    use std::sync::{Arc, LazyLock, Mutex};
-    type Kept = Vec<(LatticeSpec, Limits, Arc<LatticeMesh>)>;
-    static KEPT_BUILDS: LazyLock<Mutex<Kept>> = LazyLock::new(Default::default);
-    let found =
-        KEPT_BUILDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(s, l, _)| s == spec && l == limits).map(|k| k.2.clone());
-    if let Some(mesh) = found {
-        return Ok(mesh);
-    }
-    let mesh = Arc::new(build(spec, limits)?);
-    let mut kept = KEPT_BUILDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    kept.retain(|(s, l, _)| !(s == spec && l == limits));
-    kept.insert(0, (*spec, *limits, mesh.clone()));
-    kept.truncate(KEPT);
-    Ok(mesh)
 }
 
 /// Builds the mesh of a lattice body, with its proved deviation and volume.

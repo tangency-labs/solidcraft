@@ -22,7 +22,7 @@ pub enum LatticeFillParam {
 /// A linear grade: the radius or level given at `from` changes linearly to `end` at `to`, and is
 /// held past both points.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct LatticeGradeParam {
     /// Where the radius or level has its given value, in millimetres.
     pub from: [f64; 3],
@@ -35,7 +35,7 @@ pub struct LatticeGradeParam {
 /// Fill a box with a strut lattice or a network gyroid, as a mesh body with a proved distance to
 /// the exact surface and a proved volume. Lengths are in millimetres.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct LatticeParams {
     /// What fills the box.
     pub fill: LatticeFillParam,
@@ -75,10 +75,6 @@ pub struct LatticeResult {
     pub volume_min: f64,
     /// The exact solid's volume is at most this, in cubic millimetres.
     pub volume_max: f64,
-    /// The mesh's triangles.
-    pub triangles: usize,
-    /// The mesh's separate pieces.
-    pub pieces: usize,
 }
 
 #[cfg(test)]

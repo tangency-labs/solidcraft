@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::f64::consts::{PI, SQRT_2};
 
 use serde_json::Value;
@@ -32,12 +31,10 @@ fn a_cubic_cell_makes_one_mesh_body_whose_proved_volume_holds_the_closed_form() 
     let exact = cubic_cell_volume(4.0, 0.5);
     assert!(lo <= exact && exact <= hi, "{exact} outside [{lo}, {hi}]");
     assert!(r["deviation"].as_f64().unwrap() <= 0.25, "{r}");
-    assert_eq!(r["pieces"], json!(1));
     let st = s.model.state();
     let body = st.body("Lattice").unwrap();
     assert!(body.body.is_mesh() && body.body.is_closed_mesh());
-    let (_, triangles) = body.body.triangle_mesh().unwrap();
-    assert_eq!(triangles.len() as u64, r["triangles"].as_u64().unwrap());
+    assert!(!body.body.triangle_mesh().unwrap().1.is_empty());
 }
 
 /// A gyroid at level 0 fills half of a whole period cube: `p -> (a, a, a) - p` maps the cube to
@@ -50,31 +47,38 @@ fn a_gyroid_period_holds_half_the_cube() {
     assert!(lo <= 32.0 && 32.0 <= hi, "32 outside [{lo}, {hi}]");
 }
 
-/// The STL holds the body's own vertices, unrounded: each was a float exactly, so the proved
-/// deviation holds for the file.
 #[test]
-fn the_stl_holds_the_meshes_own_vertices() {
-    let dir = std::env::temp_dir().join(format!("solidcraft-lattice-stl-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("lattice.stl").to_string_lossy().to_string();
+fn stl_keeps_every_certified_facet_in_all_three_encodings() {
     let mut s = Session::default();
-    let r = run(&mut s, one_cell());
-    s.execute("file.export", &json!({"path": path})).unwrap();
-    let bytes = std::fs::read(&path).unwrap();
-    let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
-    assert_eq!(count as u64, r["triangles"].as_u64().unwrap());
-    let st = s.model.state();
-    let (positions, _) = st.body("Lattice").unwrap().body.triangle_mesh().unwrap();
-    let known: HashSet<[u32; 3]> = positions.iter().map(|p| [(p.x as f32).to_bits(), (p.y as f32).to_bits(), (p.z as f32).to_bits()]).collect();
-    assert!(positions.iter().all(|p| [p.x, p.y, p.z].iter().all(|c| f64::from(*c as f32) == *c)), "a vertex is not a float");
-    for t in 0..count {
-        for v in 0..3 {
-            let at = 84 + 50 * t + 12 + 12 * v;
-            let xyz: [u32; 3] = std::array::from_fn(|i| f32::from_le_bytes(bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap()).to_bits());
-            assert!(known.contains(&xyz), "triangle {t} vertex {v} is not a mesh vertex");
-        }
+    run(&mut s, one_cell());
+    let state = s.world_state().unwrap();
+    let (positions, triangles) = state.body("Lattice").unwrap().body.triangle_mesh().unwrap();
+    assert!(positions.iter().all(|p| [p.x, p.y, p.z].iter().all(|c| f64::from(*c as f32) == *c)));
+    let expected: Vec<_> = triangles.iter().map(|tri| tri.map(|i| positions[i as usize].to_f32())).collect();
+    for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+        let bytes = solidcraft_io::export(&state, &[], format, "Cell").unwrap();
+        assert_eq!(solidcraft_io::read_stl(&bytes).unwrap(), expected);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    let (bytes, _) = solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()).unwrap();
+    assert_eq!(solidcraft_io::read_stl(&bytes).unwrap(), expected);
+}
+
+#[test]
+fn a_far_occurrence_cannot_export_an_uncertified_stl() {
+    let mut s = Session::default();
+    let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    s.execute("component.activate", &json!({"component": part["component"]})).unwrap();
+    run(&mut s, one_cell());
+    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [134217728, 0, 0], "capture": true, "move_grounded": true}))
+        .unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    let state = s.world_state().unwrap();
+    let refused = |e| assert!(matches!(e, solidcraft_io::IoError::LatticeStlDeviation(name) if name == "Lattice"));
+    for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+        refused(solidcraft_io::export(&state, &[], format, "Cell").unwrap_err());
+    }
+    refused(solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()).unwrap_err());
 }
 
 #[test]
@@ -83,19 +87,38 @@ fn a_saved_lattice_opens_as_the_same_body() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("lattice.sc").to_string_lossy().to_string();
     let mut s = Session::default();
-    let r = run(
+    run(
         &mut s,
         json!({"fill": "octet", "size": 4, "radius": 0.4, "grade": {"from": [0, 0, 0], "to": [0, 0, 4], "end": 0.6}, "min": [0, 0, 0], "max": [4, 4, 4], "tolerance": 0.5, "name": "Core"}),
     );
+    let mesh = |session: &Session| {
+        let state = session.model.state();
+        let (points, triangles) = state.body("Lattice").unwrap().body.triangle_mesh().unwrap();
+        (points.to_vec(), triangles.to_vec())
+    };
+    let authored_mesh = mesh(&s);
     s.execute("file.save_as", &json!({"path": path})).unwrap();
     s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
     s.execute("file.revert_saved", &json!({})).unwrap();
     let st = s.model.state();
     let names: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["Lattice"]);
-    let (_, triangles) = st.body("Lattice").unwrap().body.triangle_mesh().unwrap();
-    assert_eq!(triangles.len() as u64, r["triangles"].as_u64().unwrap());
-    assert!(s.doc.features.iter().any(|f| f.name == "Core"));
+    assert_eq!(mesh(&s), authored_mesh);
+    let feature = s.doc.find_feature("Core").unwrap();
+    let solidcraft_doc::FeatureKind::Lattice { spec } = &feature.kind else { panic!("expected the saved lattice") };
+    assert_eq!(
+        spec.fill,
+        solidcraft_feature_lattice::Fill::Struts {
+            cell: solidcraft_feature_lattice::CellKind::Octet,
+            size: 4.0,
+            radius: solidcraft_feature_lattice::Grade::Linear {
+                from: solidcraft_feature_lattice::Vec3::ZERO,
+                to: solidcraft_feature_lattice::Vec3::new(0.0, 0.0, 4.0),
+                start: 0.4,
+                end: 0.6,
+            },
+        }
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -115,4 +138,80 @@ fn a_refused_lattice_names_its_cause_and_leaves_the_design() {
         assert!(e.contains(cause), "{p}: {e}");
         assert!(s.doc.features.is_empty(), "{p} changed the design");
     }
+}
+
+#[test]
+fn lattice_is_terminal_in_commands_and_saved_replay() {
+    let mut s = Session::default();
+    let r = run(&mut s, one_cell());
+    let before = s.doc.to_json();
+    for (cmd, params) in [
+        ("solid.scale", json!({"bodies": ["Lattice"], "factor": 2})),
+        ("solid.move", json!({"bodies": ["Lattice"], "translate": [1, 0, 0]})),
+        ("solid.mirror", json!({"bodies": ["Lattice"], "plane": "YZ"})),
+        ("solid.pattern.rectangular", json!({"features": [r["name"]], "dir1": [1, 0, 0], "spacing1": 8, "count1": 2})),
+        ("solid.bounding_solid", json!({"bodies": ["Lattice"]})),
+        ("component.from_bodies", json!({"bodies": ["Lattice"]})),
+        ("mesh.convert", json!({"body": "Lattice"})),
+        ("mesh.convert", json!({"body": "Lattice", "method": "reconstruct"})),
+        ("mesh.reduce", json!({"body": "Lattice", "percentage": 50})),
+        ("mesh.section_stack", json!({"body": "Lattice", "plane": "XY", "spacing": 1})),
+    ] {
+        let e = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(e.contains("body `Lattice` is a terminal lattice"), "{cmd}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{cmd} changed the design");
+    }
+
+    let mut doc = solidcraft_doc::Document::from_json(&before).unwrap();
+    let kind = serde_json::from_value(json!({"type": "scale", "bodies": ["Lattice"], "factor": "2", "origin": [0, 0, 0]})).unwrap();
+    let id = doc.add_feature(kind, None).unwrap();
+    let doc = solidcraft_doc::Document::from_json(&doc.to_json()).unwrap();
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    let error = model.result(id).unwrap().error.as_deref().unwrap();
+    assert!(error.contains("body `Lattice` is a terminal lattice"), "{error}");
+}
+
+#[test]
+fn authoring_and_moving_a_graded_lattice_use_the_component_frame() {
+    let mut s = Session::default();
+    let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    let component = &part["component"];
+    let occurrence = &part["occurrence"];
+    s.execute("occurrence.move", &json!({"occurrence": occurrence, "translate": [20, -8, 12], "capture": true, "move_grounded": true})).unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    let mut p = one_cell();
+    p["name"] = json!("Core");
+    p["grade"] = json!({"from": [0, 0, 1], "to": [0, 0, 3], "end": 0.6});
+    run(&mut s, p.clone());
+    s.execute("component.move_features", &json!({"component": component, "features": ["Core"]})).unwrap();
+
+    let moved = s.doc.find_feature("Core").unwrap();
+    assert_eq!(moved.component, component.as_u64().unwrap());
+    let solidcraft_doc::FeatureKind::Lattice { spec } = moved.kind else { panic!("expected the moved lattice") };
+    let spec_json = serde_json::to_value(spec).unwrap();
+    assert_eq!(spec_json["min"], json!([-20.0, 8.0, -12.0]));
+    assert_eq!(spec_json["max"], json!([-16.0, 12.0, -8.0]));
+    assert_eq!(spec_json["fill"]["radius"]["from"], json!([-20.0, 8.0, -11.0]));
+    assert_eq!(spec_json["fill"]["radius"]["to"], json!([-20.0, 8.0, -9.0]));
+
+    s.execute("component.activate", &json!({"component": component})).unwrap();
+    p["name"] = json!("Core2");
+    run(&mut s, p.clone());
+    assert_eq!(s.doc.find_feature("Core2").unwrap().kind, solidcraft_doc::FeatureKind::Lattice { spec });
+    s.execute("timeline.copy", &json!({"features": ["Core2"]})).unwrap();
+    let pasted = s.execute("timeline.paste", &json!({"translate": [1, 2, 3]})).unwrap();
+    let copied = s.doc.feature(pasted["pasted"][0]["id"].as_u64().unwrap()).unwrap();
+    let solidcraft_doc::FeatureKind::Lattice { spec } = copied.kind else { panic!("expected the pasted lattice") };
+    let spec_json = serde_json::to_value(spec).unwrap();
+    assert_eq!(spec_json["min"], json!([-19.0, 10.0, -9.0]));
+    assert_eq!(spec_json["max"], json!([-15.0, 14.0, -5.0]));
+    assert_eq!(spec_json["fill"]["radius"]["from"], json!([-19.0, 10.0, -8.0]));
+    assert_eq!(spec_json["fill"]["radius"]["to"], json!([-19.0, 10.0, -6.0]));
+
+    s.execute("occurrence.move", &json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg", "move_grounded": true})).unwrap();
+    p["name"] = json!("Refused");
+    let e = s.execute("solid.lattice", &p).unwrap_err().to_string();
+    assert!(e.contains("only be reframed by translation"), "{e}");
+    assert!(s.doc.find_feature("Refused").is_none());
 }

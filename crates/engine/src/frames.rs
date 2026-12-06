@@ -1531,7 +1531,7 @@ fn map_local_with_input(
         // (Run directly, the plane goes into the active frame as a whole: `to_active_frame`.)
         let plane = crate::cmd::picked_plane(s, id, params).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPlane { plane };
-        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?).ok()?;
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {

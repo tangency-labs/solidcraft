@@ -11815,7 +11815,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     let mut f = s.doc.feature(id)?.clone();
     if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
         // The dialog and command receive world geometry, while the saved pattern is local.
-        f.kind.transform_geometry(&feature_frame(s, f.component));
+        f.kind.transform_geometry(&feature_frame(s, f.component)).ok()?;
     }
     let st = crate::open_meshing::session_world(s);
     let start = |cmd: &str| Dialog::for_command(app, cmd);
@@ -12931,7 +12931,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     .collect();
             }
             let mut world = f.kind.clone();
-            world.transform_geometry(&frame);
+            world.transform_geometry(&frame).ok()?;
             let FeatureKind::ConstructionPlane { plane: PlaneRef::ThroughPoint { point, .. } } = &world else { return None };
             if d.inputs.get(1).is_some_and(|input| !input.items.is_empty()) {
                 d.extra.insert("through".into(), serde_json::to_value(point).ok()?);
@@ -12982,7 +12982,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             plane: PlaneRef::AxisPoint { .. } | PlaneRef::TwoEdges { .. } | PlaneRef::ThreePoints { .. } | PlaneRef::Perpendicular { .. },
         } => {
             let mut world = f.kind.clone();
-            world.transform_geometry(&feature_frame(s, f.component));
+            world.transform_geometry(&feature_frame(s, f.component)).ok()?;
             let FeatureKind::ConstructionPlane { plane } = &world else { return None };
             let (command, refs) = solidcraft_engine::cmd::picked_plane_refs(plane)?;
             let mut d = start(command)?;

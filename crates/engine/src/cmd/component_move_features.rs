@@ -71,11 +71,11 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let delta = mat_mul(&to_dest, &s.doc.component_transform(old.component));
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
-        if !is_identity(&delta) {
+        if !is_identity(&delta) || matches!(f.kind, FeatureKind::Lattice { .. }) {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut f.kind {
                 explicit_planes(plane);
             }
-            f.kind.transform_geometry(&delta);
+            f.kind.transform_geometry(&delta)?;
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()

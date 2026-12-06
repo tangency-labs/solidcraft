@@ -413,13 +413,21 @@ impl Gyroid {
 
     fn inside(&self, p: [f64; 3]) -> Result<bool, LatticeError> {
         let eighths = [self.eighth_turns(p[0], 0)?, self.eighth_turns(p[1], 1)?, self.eighth_turns(p[2], 2)?];
-        if let [Some(ex), Some(ey), Some(ez)] = eighths {
-            // Every sine and cosine is 0, ±1 or ±sqrt(2)/2, so `g - c` is `a + b sqrt 2` with `a`
-            // and `b` rational, and its sign is exact.
-            let [(sx, cx), (sy, cy), (sz, cz)] = [Surd::eighth(ex), Surd::eighth(ey), Surd::eighth(ez)];
-            let g = sx.mul(&cy).add(&sy.mul(&cz)).add(&sz.mul(&cx));
-            let f = Surd { a: g.a - self.level.exact_at(&qp(p)?)?, b: g.b };
-            return Ok(f.sign() != Ordering::Greater);
+        if eighths.iter().flatten().count() >= 2 {
+            let [x, y, z] = eighths.map(|e| e.map(Surd::eighth));
+            let product = |a: Option<&(Surd, Surd)>, b: Option<&(Surd, Surd)>| match (a, b) {
+                (Some((sin, _)), Some((_, cos))) => Some(sin.mul(cos)),
+                (Some((sin, _)), None) if sin.sign() == Ordering::Equal => Some(sin.clone()),
+                (None, Some((_, cos))) if cos.sign() == Ordering::Equal => Some(cos.clone()),
+                _ => None,
+            };
+            if let (Some(xy), Some(yz), Some(zx)) =
+                (product(x.as_ref(), y.as_ref()), product(y.as_ref(), z.as_ref()), product(z.as_ref(), x.as_ref()))
+            {
+                let mut g = xy.add(&yz).add(&zx);
+                g.a -= self.level.exact_at(&qp(p)?)?;
+                return Ok(g.sign() != Ordering::Greater);
+            }
         }
         let mut sc = [(Ivl::whole(), Ivl::whole()); 3];
         for (i, s) in sc.iter_mut().enumerate() {
