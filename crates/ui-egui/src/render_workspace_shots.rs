@@ -44,6 +44,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     let queue = app.session.render_queue_state();
     let queue_label = tr!("render.batch_status", running = &queue.running.to_string(), waiting = &queue.waiting.to_string());
     let (mut hide, mut start, mut save, mut chosen, mut size) = (false, false, false, None, None);
+    let mut pause = None;
     let mut visible = Vec::new();
     let controls = |ui: &mut egui::Ui| {
         if inline {
@@ -58,6 +59,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         crate::scenario::publish_target("render:shots:render", response.rect);
         start = response.clicked();
+        pause = super::ribbon::pause_control(app, ui);
         let response = ui_kit::compact_dropdown_menu(ui, "render_shots_size", &size_label, |ui| {
             for (label, width, height) in SIZE_PRESETS {
                 let text = format!("{label} · {width} × {height}");
@@ -130,6 +132,11 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     }
     if start {
         app.start("render.start");
+    }
+    if let Some(paused) = pause
+        && let Err(error) = super::ribbon::perform_pause(app, paused)
+    {
+        app.set_status(error, true);
     }
     if save {
         app.start("render.settings.set");
