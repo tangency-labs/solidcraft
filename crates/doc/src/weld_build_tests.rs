@@ -45,7 +45,7 @@ fn placed<const N: usize>(parts: [Body; N], there: bool) -> [Body; N] {
 /// and in its symbol, made from its settings, alike.
 fn marked(s: WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let symbol = s.symbol().ok();
-    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol };
+    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol, symbol_place: None };
     super::build_record(&mut record, parts).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(record.symbol.as_ref().map(|w| w.all_round), Some(record.settings.all_around), "the symbol and the settings agree");
     record.settings.all_around

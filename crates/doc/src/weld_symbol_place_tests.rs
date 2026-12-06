@@ -31,7 +31,15 @@ fn tee() -> (Body, Body) {
 
 /// A fillet in the corner between the base's top and the plate's +x side, on `side`.
 fn fillet(base: &Body, plate: &Body, side: &str) -> WeldSettings {
-    let pick = |body: &str, at: [f64; 3], index: usize| WeldPick { point: None, edge: None, face: Some(at), body: Some(body.into()), index: Some(index) };
+    let pick = |body: &str, at: [f64; 3], index: usize| WeldPick {
+        point: None,
+        edge: None,
+        face: Some(at),
+        body: Some(body.into()),
+        index: Some(index),
+        name: None,
+        from_edges: None,
+    };
     let picks = vec![pick("base", [10.0, 0.0, 0.0], face(base, [0.0, 0.0, 1.0])), pick("plate", [4.0, 0.0, 10.0], face(plate, [1.0, 0.0, 0.0]))];
     WeldSettings { side: side.into(), picks: [("line".to_owned(), picks)].into_iter().collect(), ..Default::default() }
 }
@@ -127,7 +135,7 @@ fn a_joint_no_longer_found_has_no_tie() {
 
 #[test]
 fn a_spot_s_symbol_sits_at_its_saved_point_and_a_weld_with_no_point_has_none() {
-    let point = WeldPick { point: Some([1.0, 2.0, 3.0]), edge: None, face: None, body: None, index: None };
+    let point = WeldPick { point: Some([1.0, 2.0, 3.0]), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
     let spot = WeldSettings { weld_type: "spot".into(), picks: [("point".to_owned(), vec![point])].into_iter().collect(), ..Default::default() };
     let tie = weld_tie(&spot, &[]).unwrap().unwrap();
     assert_eq!((tie.run, tie.side), ([[1.0, 2.0, 3.0]; 2], [0.0, 0.0, 1.0]));

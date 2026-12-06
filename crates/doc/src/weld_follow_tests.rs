@@ -51,7 +51,7 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -366,8 +366,11 @@ fn a_seam_refused_at_a_joint_names_the_width_that_fits() {
 /// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
 /// read as saved, and its model at the end of its timeline.
 fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>) -> (crate::Document, std::sync::Arc<ModelState>) {
-    let welds =
-        welds.into_iter().zip(1u32..).map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None }).collect();
+    let welds = welds
+        .into_iter()
+        .zip(1u32..)
+        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None })
+        .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();
     let mut model = Model::new();

@@ -152,7 +152,8 @@ mod tests {
         assert_eq!(s.doc.welds[0].symbol_place.unwrap().offset, Some([2.0, 30.0, -4.0]));
         s.execute("weld.symbol.place", &json!({"id":id,"reset":true})).unwrap();
         assert_eq!(s.doc.welds[0].symbol_place, None, "the default place saves nothing");
-        for bad in [json!({"id":id,"along":1.5}), json!({"id":id,"offset":[1e7,0,0]}), json!({"id":id + 1000,"along":0.5}), json!({"id":id,"spin":1})] {
+        for bad in [json!({"id":id,"along":1.5}), json!({"id":id,"offset":[1e7,0,0]}), json!({"id":id + 1000,"along":0.5}), json!({"id":id,"spin":1})]
+        {
             assert!(s.execute("weld.symbol.place", &bad).is_err(), "{bad}");
         }
     }
