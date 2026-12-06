@@ -4806,6 +4806,45 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
 }
 
+/// #27509: a tapped hole drilled at several points says how many of them its thread skipped: one
+/// spot whose wall cannot take the thread does not make the whole hole unthreaded.
+#[test]
+fn a_tapped_hole_at_several_points_says_how_many_threads_are_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 40, "body_name": "Block"}));
+    // Two bores already there, each threaded 6 mm down its wall: one 10 mm deep, one 30 mm deep.
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 40], "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "BoreShort"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 15, 40], "thread": "M4", "depth": 30, "thread_depth": 6, "modeled": false, "name": "BoreLong"}));
+    assert_eq!(s.world_state().unwrap().threads.len(), 2, "the two bores' threads");
+    let before = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Pts"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 15], "id": "a"}));
+    run(&mut s, "sketch.point", json!({"point": [30, 15], "id": "b"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A tapped hole at both points, over the bores: it removes nothing, and asks for 20 mm of
+    // thread, which only the long bore's wall can take.
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"sketch": "Pts", "points": ["a", "b"], "thread": "M4", "depth": 10, "thread_depth": 20, "modeled": false, "name": "Tapped"}),
+    );
+    let after = volume(&mut s);
+    let st = s.world_state().unwrap();
+    for sk in &st.sketches {
+        println!("DBG sketch origin={:?} x={:?} y={:?}", sk.plane.origin, sk.plane.x, sk.plane.y);
+        for p in &sk.sketch.points {
+            println!("DBG point {} local={:?} world={:?}", p.id, p.pos, sk.plane.origin + sk.plane.x * p.pos.x + sk.plane.y * p.pos.y);
+        }
+    }
+    for t in &st.threads {
+        println!("DBG thread body={} axis_point={:?} start={} end={}", t.body, t.axis_point, t.start, t.end);
+    }
+    println!("DBG dv={} threads={} reply={r}", before - after, st.threads.len());
+    assert!(r["error"].is_null(), "{r}");
+    assert!(r.to_string().contains("1 of 2 holes are not threaded: their walls cannot take the thread"), "{r}");
+    assert_eq!(st.threads.len(), 3, "the long bore's second thread");
+}
+
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.
 #[test]
 fn separate_body_pattern_copies_tapped_hole_markings() {
