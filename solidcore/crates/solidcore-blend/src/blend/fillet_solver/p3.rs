@@ -23,7 +23,12 @@
 //!   `StepSolve` branches on [`FilletSolverOps::solver_type`] and reads a
 //!   constant-distance solver's distance through [`FilletSolverOps::constant_distance`]
 //!   (both added to the trait for this unit). The variable-radius branch casts to
-//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`) and is a stub.
+//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`).
+//! - **A clipped step's radius past the edge** (not upstream, tangency-labs/solidcore#3486).
+//!   The variable-radius branch drops the boundary point on the original edge curve, as
+//!   upstream, and reads the law at [`law_station`]: a foot on or past the curve's end runs on
+//!   along the tangent there, as upstream's `SmVariableRadiusFS::LoadInitialValues` takes the
+//!   trace's first point. Upstream keeps the foot where the solve stops, a B-spline's end.
 //! - **Offset surface copies.** As in `blend.fillet_solver_p1`, the iso curve and its
 //!   `LocalCurveIntersect` run on copies of the solver's offset surfaces;
 //!   `LoadInitialValues` receives a copy of the first one (upstream passes
@@ -1857,14 +1862,15 @@ impl FilletSolver {
 /// `pnt`, given the foot `t` that a point solve on the curve found for it.
 ///
 /// Not upstream (tangency-labs/solidcore#3486). `FilletSolver::step_solve` reads the radius of a
-/// step clipped at a face's boundary from the foot of the point on the edge's curve. A point
-/// past the edge's end then gets the foot at that end, where a B-spline's point solve stops (a
-/// line's runs on), and with it the radius at the end, not the continued law's radius where the
-/// round has run on to; on a drafted boss's edge, a B-spline, the trace then crept up to the
-/// boundary in ever smaller steps. Upstream's `SmVariableRadiusFS::LoadInitialValues` takes the
-/// station of such a point on the end's tangent line, and so does this: a foot inside the
-/// curve's interval stands, one on or past an end moves along that end's tangent to the
-/// point's foot on it.
+/// step clipped at a face's boundary from the foot of the point on the edge's curve. Past the
+/// curve's end, a B-spline's point solve stops at the end (a line's runs on), so the point got
+/// the radius at the end, not the continued law's radius where the round has run on to; on a
+/// drafted boss's edge, a B-spline, the trace then crept up to the boundary in ever smaller
+/// steps. Upstream's `SmVariableRadiusFS::LoadInitialValues` takes the station of such a point
+/// on the tangent at its foot, and so does this: a foot inside the curve's interval stands, one
+/// on or past an end moves along the tangent at the foot (the end's, where the solve stopped
+/// there) to the point's foot on it. A curve that cannot be evaluated there (a composite) is
+/// the evaluation's error, as in `LoadInitialValues`.
 fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Result<f64> {
     // Negative tolerance: a foot on an end is past it too.
     if curve.natural_interval().contains_value(t, -EFF_ZERO) {

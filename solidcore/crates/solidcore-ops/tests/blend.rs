@@ -3397,10 +3397,11 @@ fn a_variable_round_runs_from_its_start() {
 ///
 /// The round takes no less than the constant round of its smallest radius and no more than that
 /// of its largest on the same edge: between two planes the region a ball of radius r cuts off
-/// at the edge grows with r. It is one face, which carries the round's definition as the
-/// upright boss's round does: a law that runs out to nothing past the edge's foot (the plate's
-/// cases, and 2 to 0 alone) leaves the upright round a skin without one too, while 2 to 1 alone
-/// stays positive and keeps it.
+/// at the edge grows with r. The body has the upright boss's faces, edges and vertices; the round
+/// is one face, which carries the round's definition as the upright boss's round does: a law
+/// that runs out to nothing past the edge's foot (the plate's cases, and 2 to 0 alone) leaves
+/// the upright round a skin held to the tolerance (#15256) without its definition too (that is
+/// tangency-labs/solidcraft#15657), while 2 to 1 alone stays positive and keeps it.
 #[test]
 fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -3433,15 +3434,22 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
         [10.0 + run, 10.0 + run, z]
     };
     let edge = |b: &Body, draft: f64| edge_at(b, on_edge(draft, 25.0));
-    // the round's faces of the variable round from 2 to `end`: whether each carries its
-    // definition
+    // the variable round from 2 to `end`: the volume it removes, whether each of its faces
+    // carries its definition, and the body's faces, edges and vertices
     let round = |draft: f64, plate: bool, end: f64| {
         let b = boss(draft, plate);
         let before = volume(&b);
         let top = on_edge(draft, 40.0);
         let case = format!("draft {draft}, plate {plate}, 2 to {end}");
-        fillet_variable_from(&b, edge(&b, draft), top, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, end])
-            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        fillet_variable_from(
+            &b,
+            edge(&b, draft),
+            top,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[2.0, end],
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
         b.check_solid().unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
         let (_, made) = kernel_copy(&b);
@@ -3452,18 +3460,36 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
             .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_)))
             .map(|s| s.procedural_blend().is_some())
             .collect();
-        (before - volume(&b), defined)
+        let counts = (
+            made.face_list().len(),
+            made.edge_list().len(),
+            made.vertex_list().len(),
+        );
+        (before - volume(&b), defined, counts)
     };
-    for (plate, end) in [(true, 0.0), (true, 1.0), (false, 0.0), (false, 1.0)] {
+    for (plate, end) in [
+        (true, 0.0),
+        (true, 0.1),
+        (true, 1.0),
+        (false, 0.0),
+        (false, 1.0),
+    ] {
         let case = format!("plate {plate}, 2 to {end}");
         let removed_by_constant = |r: f64| {
             let b = boss(2.0, plate);
             let before = volume(&b);
-            blend(&b, Blend::Round, &[edge(&b, 2.0)], &[r], &[], Corners::Filled)
-                .unwrap_or_else(|e| panic!("{case}: the constant round of {r}: {e:?}"));
+            blend(
+                &b,
+                Blend::Round,
+                &[edge(&b, 2.0)],
+                &[r],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: the constant round of {r}: {e:?}"));
             before - volume(&b)
         };
-        let (removed, defined) = round(2.0, plate, end);
+        let (removed, defined, counts) = round(2.0, plate, end);
         let least = if end > 0.0 {
             removed_by_constant(end)
         } else {
@@ -3474,9 +3500,10 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
             removed > least && removed < most,
             "{case}: removed {removed}, not between {least} and {most}"
         );
-        let (_, upright) = round(0.0, plate, end);
+        let (_, upright, upright_counts) = round(0.0, plate, end);
         assert_eq!(defined.len(), 1, "{case}: the round's faces");
         assert_eq!(defined, upright, "{case}: the round's definition");
+        assert_eq!(counts, upright_counts, "{case}: faces, edges, vertices");
     }
 }
 
