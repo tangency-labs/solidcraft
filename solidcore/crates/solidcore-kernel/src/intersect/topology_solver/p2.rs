@@ -249,17 +249,17 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
         let Some(local) = self.local_solver.as_ref() else {
             return true;
         };
-        // a surface that keeps a procedural definition or a fitted net may be evaluated
-        // off the net its box holds: such a surface is kept for its exact solve. A B-rep
-        // cache's tree records whether it holds any (one flag, set when it is built);
-        // another tree's surface is read itself
+        // only a face whose box is known to hold it is skipped ([`face_box_holds_surface`]);
+        // any other is kept for its exact solve. A B-rep cache's tree records whether all
+        // its faces are such (one flag, set when it is built); another tree's surface is
+        // read itself
         if object.kind() == ObjectKind::Surface {
             let exact = if boxes_hold_tolerance {
                 surface_boxes_exact
             } else {
-                self.objects.surface(object).is_ok_and(|surface| {
-                    surface.procedural_definition().is_none() && !surface.net_is_fitted()
-                })
+                self.objects
+                    .surface(object)
+                    .is_ok_and(face_box_holds_surface)
             };
             if !exact {
                 return true;
@@ -327,6 +327,29 @@ fn sum_of_tolerances(tolerances: &[f64]) -> Option<f64> {
 /// grown by its tolerance, which the box cull already relies on) is then met by every
 /// segment that comes within `tol` of the object. An empty box or a non-finite value
 /// answers true, leaving the decision to the box cull.
+/// (not upstream, #26758) Whether a face on `surface` lies inside the box the B-rep gives it,
+/// so the segment cull may skip the face when the query segment misses that box. A face box
+/// is made from the face's edges and vertices when the surface is linear in one direction
+/// (`query::face::p1::loose_face_box`): that holds the face only where the lines of that
+/// direction are straight across the face, ending on its edges, as on a plane (a planar face
+/// lies in the hull of its edges) or a cylinder or cone. A spline linear in a direction of
+/// several spans bends at an inner knot that is no edge, and may leave that box (a review case
+/// on #26759); a surface of revolution or extrusion may be such a spline; a sphere's or a
+/// torus's box is that of the surface itself. A surface that keeps a procedural definition or
+/// a fitted net may be evaluated off the net its box holds. So only planes, cones (cylinders),
+/// spheres and tori with neither are skipped; every other face is kept.
+pub(crate) fn face_box_holds_surface(surface: &Surface) -> bool {
+    use crate::surface::surface::SurfaceKind;
+    matches!(
+        surface.kind(),
+        SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    ) && surface.procedural_definition().is_none()
+        && !surface.net_is_fitted()
+}
+
 pub(crate) fn segment_meets_box(segment: [Point3; 2], bbox: &Extent3d, tol: f64) -> bool {
     let [start, end] = segment;
     let (lo, hi) = (bbox.min(), bbox.max());

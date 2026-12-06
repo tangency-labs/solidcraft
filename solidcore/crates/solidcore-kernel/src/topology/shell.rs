@@ -3027,6 +3027,78 @@ mod tests {
         ray_brep_solve_counted(k, b, &ray_line(ray), 1e-6).unwrap()
     }
 
+    /// A review case on #26759: a face whose box is made from its edges but which leaves
+    /// that box. The box's bottom face is given a spline linear in both directions with two
+    /// spans each, its edges the box's at z = 0 and its inner corner pulled to (5, 5, -5): a
+    /// pyramid under the face that no edge holds, so the face's box is flat at z = 0. Such a
+    /// face is not one whose box holds it (`face_box_holds_surface`), so the B-rep cache's
+    /// surface tree is built not exact, and the segment cull keeps every face of it; the
+    /// planes of the box alone leave the tree exact.
+    #[test]
+    fn a_spline_face_off_its_edge_box_is_kept_by_the_segment_cull() {
+        use crate::intersect::topology_solver::p2::face_box_holds_surface;
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep_cache::{make_brep_cache, CacheObject, CacheSource};
+        use crate::topology::loopuse::notify_ref;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let keys = |o: CacheObject| crate::topology::brep::p2::caller_cache_key(&notify_ref, o);
+        let exact = |k: &Kernel, b: &Brep| {
+            make_brep_cache(k, CacheSource::Brep(b), &keys)
+                .unwrap()
+                .surface_tree()
+                .unwrap()
+                .surface_boxes_exact()
+        };
+        let faces = crate::topology::brep::faces(&b, None).unwrap();
+        for &f in &faces {
+            let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+            assert!(face_box_holds_surface(surface), "a plane of the box");
+        }
+        assert!(exact(&k, &b), "a box of planes");
+
+        let bottom = faces
+            .into_iter()
+            .find(|&f| {
+                let fb =
+                    crate::query::face::p1::calculate_bounding_box(&k, &mut b, f, false).unwrap();
+                fb.max().z.abs() < 1e-3
+            })
+            .unwrap();
+        let mut points = Vec::new();
+        for i in 0..3u8 {
+            for j in 0..3u8 {
+                let z = if i == 1 && j == 1 { -5.0 } else { 0.0 };
+                points.push(Point3::new(5.0 * f64::from(i), 5.0 * f64::from(j), z));
+            }
+        }
+        let pyramid = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 1, 2],
+                v_multiplicities: &[2, 1, 2],
+                u_knots: &[0.0, 5.0, 10.0],
+                v_knots: &[0.0, 5.0, 10.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        assert!(!face_box_holds_surface(&pyramid), "a spline of two spans");
+        b.face_mut(bottom).unwrap().surface = Some(pyramid);
+        assert!(!exact(&k, &b), "a box with a spline face");
+    }
+
     /// A review question on #26759: a face whose net is fitted to a procedural
     /// definition (a swept wall, `bound` above the cull's reach) has a cache box around
     /// its net, not around the definition. The local curve/face solve evaluates such a

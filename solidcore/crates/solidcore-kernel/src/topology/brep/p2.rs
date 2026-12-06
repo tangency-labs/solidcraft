@@ -1516,15 +1516,15 @@ fn add_to_tree(
         TreeKind::Surface => cache.surface_tree_mut(),
     }
     .ok_or(null_deref("B-rep cache without spatial tree"))?;
-    // (not upstream, #26758) a face that joins the surface tree with a surface that keeps a
-    // procedural definition or a fitted net (or none) may be evaluated off the box it gets:
-    // the tree no longer vouches for its surface boxes, so the segment cull keeps them all
+    // (not upstream, #26758) a face that joins the surface tree with a surface its box may not
+    // hold (`face_box_holds_surface`): the tree no longer vouches for its surface boxes, so
+    // the segment cull keeps them all
     if let (TreeKind::Surface, Some(CacheObject::Surface(f))) = (kind, object) {
         let exact = b
             .face(f)
             .ok()
             .and_then(|data| data.surface.as_ref())
-            .is_some_and(|s| s.procedural_definition().is_none() && !s.net_is_fitted());
+            .is_some_and(crate::intersect::topology_solver::p2::face_box_holds_surface);
         if !exact {
             tree.set_surface_boxes_exact(false);
         }

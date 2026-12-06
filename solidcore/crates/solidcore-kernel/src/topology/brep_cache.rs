@@ -246,13 +246,12 @@ impl<O: Copy + PartialEq> BrepCache<O> {
                 }
             }
             CacheSource::Brep(b) => {
-                // a face whose surface keeps a procedural definition or a fitted net may be
-                // evaluated off the net its box holds: the segment cull keeps the surfaces
-                // of such a B-rep (#26758)
+                // a face whose box may not hold it (`face_box_holds_surface`): the segment cull
+                // keeps the surfaces of such a B-rep (#26758)
                 let mut exact = true;
                 for f in brep_faces(b)? {
                     if let Some(surface) = b.face(f)?.surface.as_ref() {
-                        if surface.procedural_definition().is_some() || surface.net_is_fitted() {
+                        if !crate::intersect::topology_solver::p2::face_box_holds_surface(surface) {
                             exact = false;
                             break;
                         }
