@@ -822,9 +822,9 @@ fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
 
 #[test]
 fn weld_symbol_iso_a_side_shows_by_the_line_the_symbol_sits_on() {
-    use solidcore_record::Seg2;
     use solidcraft_engine::geom::paper::Item;
     use solidcraft_feature_weld::symbol_drawing::{Style, TextRole};
+    use solidcraft_kernel::api::record::Seg2;
     let h = Style::default().height_mm;
     let mut state = WeldPanelState::default();
     // Arrow side: the size sits above the continuous line (y = 0). Other side: below the dashed line.
