@@ -1553,7 +1553,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
 #[test]
 fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
     use crate::cmd::sketch_store;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_doc::drawing::{Owner, SheetSketch};
     use solidcraft_sketch::Sketch;
 
@@ -1599,7 +1599,7 @@ fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
 #[test]
 fn receiver_store_callback_failure_preserves_model_drawings_and_history() {
     use crate::cmd::sketch_store;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2487,7 +2487,7 @@ fn sheet_editor_owner_deletion_requires_finish_and_explicit_contents() {
 
 #[test]
 fn sheet_editor_existing_tools_make_paper_geometry_without_evaluating_the_model() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let (mut s, d, sk, made) = sheet_editor();
     let source = s.doc.clone();
     let model = s.model.state();
@@ -2916,7 +2916,7 @@ fn sheet_review_publication_revalidates_unchanged_sketch_records() {
     let mut other = (*next.sheet_sketch(sk).unwrap().as_ref()).clone();
     other.id = next.allocate_id(&mut IdSource::seeded(7608)).unwrap();
     other.name = "Unchanged invalid payload".into();
-    other.sketch.add_point(solidcore_record::Vec2::new(4.0, 5.0), Some("invalid_point")).unwrap();
+    other.sketch.add_point(cad_values::Vec2::new(4.0, 5.0), Some("invalid_point")).unwrap();
     other.sketch.points[1].pos.x = solidcraft_sketch::MAX_COORD;
     let invalid = Arc::new(other);
     next.sketches.push(invalid.clone());
@@ -2949,7 +2949,7 @@ fn sheet_review_shared_store_noop_keeps_the_document_and_record_arcs() {
 // W38a R6: existing 2D constructors use the sheet receiver and never its model's snaps.
 #[test]
 fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut s = design();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let model_id = s.active_sketch.unwrap();
@@ -2992,7 +2992,7 @@ fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
 
 #[test]
 fn sheet_next_circles_keep_analytic_centres_radii_and_paper_units() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params) in [
         ("sketch.circle.center", json!({"center":[30,40],"radius":5})),
@@ -3024,7 +3024,7 @@ fn sheet_next_circles_keep_analytic_centres_radii_and_paper_units() {
 
 #[test]
 fn sheet_next_arcs_keep_signed_direction_and_analytic_endpoints() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params, end, reversed) in [
         ("sketch.arc.center_point", json!({"center":[30,40],"start":[35,40],"sweep":90}), [30.0, 45.0], false),
@@ -3056,7 +3056,7 @@ fn sheet_next_arcs_keep_signed_direction_and_analytic_endpoints() {
 
 #[test]
 fn sheet_next_rectangle_variants_keep_their_constraints_and_construction_geometry() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     for (command, params, corners, construction) in [
         ("sketch.rectangle.center", json!({"center":[35,20],"corner":[55,30]}), [[15.0, 10.0], [55.0, 10.0], [55.0, 30.0], [15.0, 30.0]], 2),
         (
@@ -3164,7 +3164,7 @@ fn sheet_next_accept_computed_adopts_the_open_owner_entry_and_cancel_boundary() 
 
 #[test]
 fn sheet_next_curved_point_expressions_use_paper_defaults_and_keep_source_read_only() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     let mut s = design();
     s.doc_mut().units = "in".into();
@@ -3195,7 +3195,7 @@ fn sheet_next_curved_point_expressions_use_paper_defaults_and_keep_source_read_o
 // W38a R7: reuse the existing polygon and slot constructors as paper-sketch tools.
 #[test]
 fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{ConstraintKind, CurveKind};
     // Hand-derived vertices. A circumscribed square with apothem 10 has
     // vertices at (+/-10, +/-10); the edge-defined square has centre (40,30).
@@ -3320,7 +3320,7 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 
 #[test]
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params, centres) in [
         ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
@@ -3404,7 +3404,7 @@ fn sheet_next_polygon_and_slot_rejections_leave_the_source_and_history_untouched
 // W38a R8: the six point-parser sites not covered by R6's inch drawing.
 #[test]
 fn sheet_reviewer_curved_parser_sites_use_paper_mm_and_keep_expressions() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let cases = [
         (
             "circle through",
@@ -4590,7 +4590,7 @@ fn sheet_batch_command_capability_matrix_refuses_unsafe_record_families() {
 /// while its model path still interprets bare strings in the model's design unit.
 #[test]
 fn sheet_batch_typed_creator_points_use_paper_units_without_changing_model_units() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     fn typed(value: &mut Value, source: bool) {
         match value {
@@ -5163,7 +5163,7 @@ fn sheet_editor_restore_editor_preserves_ids_consumed_after_its_original() {
 /// Source A puts the inner rectangle wholly outside its former outer boundary;
 /// B returns it to [25,35], while C moves it to [30,40]. The actual source fields
 /// use millimetres even though sheet_editor's display/source units are inches.
-fn w38d_source_history_fixture() -> (Session, u64, u64, solidcore_record::Region2) {
+fn w38d_source_history_fixture() -> (Session, u64, u64, cad_values::Region2) {
     let (mut s, drawing, _, made, boundary) = sheet_fill_fixture(true);
     s.doc_mut().set_param("FillHistoryShift", "40 mm", Some("mm"), None).unwrap();
     let mut owner = (**s.doc.drawing(drawing).unwrap()).clone();

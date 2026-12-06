@@ -1801,6 +1801,9 @@ pub struct PatternResult {
     pub curves: Vec<String>,
     /// The constraints of every instance.
     pub constraints: Vec<String>,
+    /// A rectangular pattern's spacing dimensions, one for each direction set by count and
+    /// spacing with a copy along it: `sketch.toggle_driven` lets other constraints set it.
+    pub dimensions: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.

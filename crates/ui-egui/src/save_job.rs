@@ -284,7 +284,7 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
         value
     });
     if active || result.is_err() {
-        app.finish_command(command, &result);
+        app.finish_host_command(command, &result);
         offer_container(app, &result);
     } else if let Some(path) = copy.path.as_deref() {
         app.home.add_recent(path);

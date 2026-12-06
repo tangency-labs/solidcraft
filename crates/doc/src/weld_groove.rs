@@ -61,7 +61,7 @@
 //! plate's end comes later. A J or U face reads its arc from an end square to the joint: one whose
 //! ends are both cut at an angle gives no section.
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
 use solidcraft_kernel::{

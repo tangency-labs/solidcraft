@@ -122,7 +122,11 @@ fn fitted(segs: &[Seg2], tolerance: f64) -> Result<Vec<DxfShape>> {
             push_shape(&mut shapes, exact(seg, piece)?)?;
             continue;
         }
-        let adjusted = seg.fit_arcs(tolerance).ok_or_else(|| piece.invalid("curve could not be fitted within the arc fitting budget"))?;
+        // proved when the work runs certified (Certify Geometry), sampled when it runs fast
+        let certify = solidcraft_kernel::rigor::rigor() == solidcraft_kernel::rigor::Rigor::Certified;
+        let adjusted = seg
+            .fit_arcs_within(tolerance, Some(MAX_FIT_PIECES), certify)
+            .ok_or_else(|| piece.invalid("curve could not be fitted within the arc fitting budget"))?;
         if adjusted.is_empty() {
             return Err(piece.invalid("fitting produced no pieces"));
         }

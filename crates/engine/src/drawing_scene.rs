@@ -79,7 +79,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
@@ -585,7 +585,11 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+    // Following the pointer, a view out of date has no lines until it is drawn beside the window.
+    // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
+    // picked are those the view shows, of the model as it was.
+    let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
+    if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
@@ -1114,6 +1118,12 @@ pub(crate) fn settle(s: &mut Session, d: &Drawing) {
 /// drawing holds again. [`step`] does the drawing, on whichever sheet is shown.
 pub(crate) fn update(s: &mut Session) {
     s.drawing_scenes.updated = s.world_state().ok();
+}
+
+/// A number that changes each time a view of the drawing open is drawn again, or its dimensions are
+/// read again: what was picked on the sheet before it changed may no longer be what it shows.
+pub fn drawn_serial(s: &Session) -> u64 {
+    s.drawing_scenes.serial
 }
 
 /// `d`, the drawing open, is deferred and the model has moved on from its last [`update`].

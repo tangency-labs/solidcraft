@@ -3454,10 +3454,32 @@ impl Session {
 
     /// Open while returning only linked source repairs; other warnings remain logged.
     pub(crate) fn opened_at_validating_with_repairs(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, true)
+    }
+
+    /// [`Self::opened_at_validating_with_repairs`] without re-opening the container on disk to read
+    /// `provenance_chain`, for transient read-only evaluations (e.g. linked design evaluation)
+    /// whose session is discarded without saving.
+    pub(crate) fn opened_at_validating_with_repairs_no_provenance(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, false)
+    }
+
+    fn opened_at_validating_inner(
         mut doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
+        read_provenance: bool,
     ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
         super::component_link::resolve_design_links(&mut doc, path);
@@ -3469,7 +3491,8 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        let opened = Self::opened_validating(doc, saved, validation).located(path);
+        let session = Self::opened_validating(doc, saved, validation);
+        let opened = if read_provenance { session.located(path) } else { session.located_with(path, None) };
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }

@@ -363,6 +363,32 @@ fn a_seam_refused_at_a_joint_names_the_width_that_fits() {
     assert_eq!(size_that_fits(&WeldBuildRefusal::Seam(none)), None);
 }
 
+#[test]
+fn a_face_or_layer_refused_names_the_height_or_thickness_that_fits() {
+    use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
+    use crate::weld_groove::GrooveRefusal;
+    use crate::weld_groove_bent::BentRefusal;
+    use crate::weld_groove_revolved::RevolvedRefusal;
+    use crate::weld_surfacing::SurfacingRefusal;
+    use solidcraft_kernel::{FillFailure, FillSide};
+
+    // a groove's or a fillet's convex face too high to build: the height that builds is `h`'s
+    let high = FillFailure::ConvexFaceTooHigh { side: FillSide::Face, height: 9.0 };
+    let groove = |fit| GrooveRefusal::Fill { why: high, fit };
+    for refusal in [
+        WeldBuildRefusal::Groove(groove(Some(4.0))),
+        WeldBuildRefusal::Bent(BentRefusal::Groove(groove(Some(4.0)))),
+        WeldBuildRefusal::Revolved(RevolvedRefusal::Groove(groove(Some(4.0)))),
+        WeldBuildRefusal::FilletApart(ApartRefusal::Fill { why: high, fit: Some(4.0) }),
+    ] {
+        assert_eq!(size_that_fits(&refusal), Some(("h", 4.0)), "{refusal:?}");
+    }
+    // a fill refused with no size that builds
+    assert_eq!(size_that_fits(&WeldBuildRefusal::Groove(groove(None))), None);
+    // surfacing laid as one layer: the thickness of all the layers is the weld's `t`
+    assert_eq!(size_that_fits(&WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits: 2.5 })), Some(("t", 2.5)));
+}
+
 /// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
 /// read as saved, and its model at the end of its timeline.
 fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>) -> (crate::Document, std::sync::Arc<ModelState>) {
