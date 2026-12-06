@@ -6522,6 +6522,7 @@ version = "0.57.0"
 dependencies = [
  "cad-values",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
