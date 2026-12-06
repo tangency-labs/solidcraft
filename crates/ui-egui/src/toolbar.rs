@@ -4,6 +4,9 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use egui::{Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, StateOverlay, command_state, ribbon_pressed};
+#[cfg(test)]
+use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
 
 use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT, ICON_GROUP_HEIGHT};
 use crate::{SolveApp, app_bar};
@@ -123,23 +126,17 @@ fn open_window(app: &SolveApp, id: &str) -> Option<&'static OpenWindow> {
     OPEN_WINDOWS.iter().find(|w| w.commands.contains(&id) && (w.open)(app))
 }
 
-/// Whether command `id`'s tool, dialog or window is open now. Several can be: the tool or
-/// command dialog, and each window of [`OPEN_WINDOWS`] beside it.
-fn command_open(app: &SolveApp, id: &str) -> bool {
-    running_command(app).as_deref() == Some(id) || open_window(app, id).is_some()
+fn state_overlay(app: &SolveApp) -> StateOverlay {
+    StateOverlay {
+        running: running_command(app),
+        open: OPEN_WINDOWS.iter().filter(|w| (w.open)(app)).flat_map(|w| w.commands.iter().map(|id| (*id).to_owned())).collect(),
+    }
 }
 
-/// Whether the toolbar shows command `id` pressed: its tool, dialog or window is open, or it
-/// turned on the view analysis on now (one at a time, `Session::active_analysis`), its tool
-/// running or not.
+/// Query the engine with the same live facts supplied to the ribbon.
+#[cfg(test)]
 pub(crate) fn shows_pressed(app: &SolveApp, id: &str) -> bool {
-    command_open(app, id) || app.session.active_analysis() == Some(id)
-}
-
-/// [`shows_pressed`] for a ribbon button: a command with a persistent effect is pressed only while
-/// its tool runs, since `persistent_ribbon_pressed` alone decides how its effect is shown.
-fn ribbon_shows_pressed(app: &SolveApp, id: &str) -> bool {
-    if persistent_available(app, id) { running_command(app).as_deref() == Some(id) } else { shows_pressed(app, id) }
+    command_state(&app.session, &state_overlay(app), id).pressed
 }
 
 /// An application-bar chip for something on offer (Update) at the right of `span` (the bar's free
@@ -1274,39 +1271,14 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     app.set_localized_status(line, false);
 }
 
-/// Commands opt into persistent presentation; the engine status list remains the only truth.
-const PERSISTENT_COMMANDS: &[&str] = &[
-    "inspect.accessibility",
-    "inspect.continuity",
-    "inspect.curvature_map",
-    "inspect.draft",
-    "inspect.environment_map",
-    "inspect.overhang",
-    "inspect.section",
-    "inspect.thickness",
-    "inspect.zebra",
-];
-
-/// Component Colors is a plain on/off display setting: it shows pressed like the effects above,
-/// but is no status item (nothing to clear with Esc), so it stays out of the list.
-const COMPONENT_COLORS: &str = "inspect.colored_components";
-
-fn persistent_command(id: &str) -> bool {
-    PERSISTENT_COMMANDS.contains(&id) || id == COMPONENT_COLORS
-}
-
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
-    persistent_command(id) && (id != "inspect.section" || app.preferences.viewport_section_status)
+    state::persistent_available(id, app.preferences.viewport_section_status)
 }
 
 pub(crate) fn persistent_pressed(app: &SolveApp, id: &str) -> bool {
     app.preferences.persistent_ribbon_pressed
         && persistent_available(app, id)
-        && if id == COMPONENT_COLORS {
-            app.session.colored_components.is_some()
-        } else {
-            app.session.status_items().iter().any(|item| item.command == id)
-        }
+        && command_state(&app.session, &StateOverlay::default(), id).checked == Some(true)
 }
 
 /// The text a ribbon button's width is measured from. A command's is its own label, as the
@@ -1780,7 +1752,8 @@ struct RibbonPanels {
 }
 
 impl RibbonPanels {
-    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter, running: Option<String>) -> Self {
+    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter) -> Self {
+        let overlay = state_overlay(app);
         let labels = app.preferences.ribbon_labels;
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         let panels = lists
@@ -1814,7 +1787,8 @@ impl RibbonPanels {
                         icon: if selected.id == "sketch.finish" { "finish" } else { info.icon },
                         size,
                         enabled: can_start(app, selected),
-                        pressed: ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed),
+                        pressed: ribbon_pressed(&app.session, &overlay, selected.id, app.preferences.viewport_section_status)
+                            && !(persistent && app.preferences.persistent_ribbon_pressed),
                         // The buttons that leave the sketch or the edit never show pressed; a
                         // tool pinned into their group does.
                         exit: finish
@@ -1845,7 +1819,7 @@ impl RibbonPanels {
                         icon: info.icon,
                         size: ButtonSize { width: 0.0, min_width: 0.0 },
                         enabled: can_start(app, c),
-                        pressed: ribbon_shows_pressed(app, c.id),
+                        pressed: ribbon_pressed(&app.session, &overlay, c.id, app.preferences.viewport_section_status),
                         exit: false,
                         persistent: false,
                         disabled: info.disabled_reason,
@@ -1858,8 +1832,7 @@ impl RibbonPanels {
                     .into_iter()
                     .map(|c| {
                         let info = crate::render_workspace::interactive_command_info(app, c);
-                        let checked =
-                            (persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed).then(|| persistent_pressed(app, c.id));
+                        let checked = info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed);
                         let mut item = ui_kit::Item::action(c.id, info.label, info.icon)
                             .key(&crate::keymap::display_starting(app, c.id).unwrap_or_default())
                             .on_if(can_start(app, c));
@@ -1915,7 +1888,7 @@ impl RibbonPanels {
             panels,
             plugins,
             exit,
-            running: if app.preferences.ribbon_reveal { running } else { None },
+            running: if app.preferences.ribbon_reveal { overlay.running } else { None },
             small_icons: app.preferences.ribbon_small_icons,
         }
     }
@@ -2156,8 +2129,6 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         // Panels.
         let tab = app.ui.tab.clone();
-        // The command whose tool or dialog is open right now, shown pressed in the toolbar.
-        let running = running_command(app);
         // The command the search points out (#7287): a preview while a result is hovered, or the
         // short pulse after starting one.
         let now = ui.input(|i| i.time);
@@ -2215,7 +2186,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             ribbon::text(ui, at, tr!(app, "ui.toolbar_tabs_hidden"), t.font_body, t.text_dim, false);
             crate::scenario::publish_handle("ribbon:tabs_hidden", at);
         }
-        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter, running.clone());
+        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter);
         let more_tip = solidcraft_ui_text::tr_label("More toolbar panels");
         let accent = crate::workspace::tab_accent(&t, &tab);
         let mut row = panels.row(accent, labels, reveal.as_ref().map(|r| ribbon::Reveal { id: r.id, preview: r.preview, strength: pulse }), more_tip);
@@ -2607,18 +2578,14 @@ struct RowData {
     hint: bool,
 }
 
-fn dropdown_checkable(app: &SolveApp, id: &str) -> bool {
-    id == "view.shots_strip" || (persistent_available(app, id) && app.preferences.persistent_ribbon_pressed)
-}
-
 impl RowData {
     fn new(app: &SolveApp, c: &'static solidcraft_engine::CommandSpec) -> Self {
         let info = crate::render_workspace::interactive_command_info(app, c);
         let label = app.tr_command(c.id, info.label).to_string();
         let checked = if c.id == "view.shots_strip" {
-            Some(app.preferences.render_shots_strip)
+            command_state(&app.session, &state_overlay(app), c.id).checked
         } else {
-            dropdown_checkable(app, c.id).then(|| persistent_pressed(app, c.id))
+            info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed)
         };
         let shortcut = crate::keymap::display_starting(app, c.id).unwrap_or_default();
         // A disabled row says why; a documented command also shows its help (#2758).
@@ -6365,7 +6332,7 @@ mod app_bar_tests {
         let examine = |h: &crate::scenario::Harness| {
             let mut result = None;
             crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
-                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter());
                 let plugin = data.plugins.as_ref().expect("plugins stay accessible on the Model tab");
                 result = Some((
                     plugin.buttons.iter().map(|b| b.id.clone()).collect::<Vec<_>>(),

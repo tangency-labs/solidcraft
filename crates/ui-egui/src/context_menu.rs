@@ -234,6 +234,19 @@ pub(crate) fn cmd(app: &SolveApp, id: &str, label: &str) -> Item {
     }
 }
 
+/// Apply the engine's check for the argument represented by this row.
+pub(crate) fn checked_choice(app: &SolveApp, mut item: Item, current: &Value) -> Item {
+    item.checked =
+        item.params.as_ref().and_then(|params| solidcraft_engine::cmd::state::command_choice_checked(&app.session, &item.id, params, current));
+    item
+}
+
+fn choice(app: &SolveApp, id: &str, label: &str, params: Value, current: &Value) -> Item {
+    let mut item = checked_choice(app, cmd(app, id, label).with(params), current);
+    item.shortcut.clear();
+    item
+}
+
 /// A view action (`ui.*`).
 pub(crate) fn act(id: &str, label: &str, icon: &str) -> Item {
     Item::action(id, label, icon)
@@ -540,6 +553,25 @@ fn body_feature(app: &SolveApp, body: &str) -> Option<u64> {
     crate::open_meshing::session_world(&app.session).body(body).map(|b| b.feature)
 }
 
+/// The features that built the bodies a body transfer moves (#26732), in timeline order and
+/// without the transfers themselves: where those bodies are changed, which is in the history of
+/// the component they came from. Empty when the feature is not a transfer.
+fn transfer_sources(app: &SolveApp, transfer: u64) -> Vec<u64> {
+    let doc = &app.session.doc;
+    let Some(FeatureKind::BodyTransfer { bodies, .. }) = doc.feature(transfer).map(|f| &f.kind) else { return Vec::new() };
+    let built = app.session.body_features();
+    let mut out: Vec<u64> = bodies
+        .iter()
+        .filter_map(|b| built.get(&b.0))
+        .flatten()
+        .copied()
+        .filter(|id| !matches!(doc.feature(*id).map(|f| &f.kind), Some(FeatureKind::BodyTransfer { .. })))
+        .collect();
+    out.sort_by_key(|id| doc.feature_index(*id));
+    out.dedup();
+    out
+}
+
 /// Remove Tube ("Remove N Tubes") when every one of `bodies` is a member of one Frame Member; off
 /// while any of them is locked (`frame.remove_member` doesn't look at locks).
 fn remove_tube_item(app: &SolveApp, bodies: &[String]) -> Option<Item> {
@@ -798,8 +830,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Units => crate::prefs::UNITS
             .iter()
             .map(|u| {
-                let item = cmd(app, "document.units", u).with(json!({ "units": u }));
-                if app.session.doc.units == *u { item.key("current") } else { item }
+                let mut item = checked_choice(app, cmd(app, "document.units", u).with(json!({ "units": u })), &Value::Null);
+                if item.checked == Some(true) {
+                    item.shortcut.clear();
+                }
+                item
             })
             .collect(),
         Target::Navigation => crate::prefs::NAV_PRESETS
@@ -831,8 +866,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .iter()
             .enumerate()
             .map(|(index, (style, label))| {
-                let current = usize::from(app.ui.visual_style) == index;
-                let mut item = cmd(app, "view.visual_style", label).with(json!({"style": style})).key(if current { "current" } else { "" });
+                let current = crate::navigation_slots::VISUAL_STYLES.get(usize::from(app.ui.visual_style)).map(|(id, _)| id);
+                let mut item = choice(app, "view.visual_style", label, json!({"style": style}), &json!(current));
                 item.icon = crate::navigation_slots::visual_style_icon(u8::try_from(index).unwrap_or_default()).into();
                 item
             })
@@ -840,7 +875,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SelectionMode => crate::navigation_slots::selection_mode_icons()
             .map(|(mode, icon)| {
                 let label = app.tr_by_id(crate::selection_mode::label_id(mode));
-                let mut item = cmd(app, "select.mode", label).with(json!({"mode": mode})).key(if app.ui.pick_mode == mode { "current" } else { "" });
+                let mut item = choice(app, "select.mode", label, json!({"mode": mode}), &json!(app.ui.pick_mode));
                 item.icon = icon.into();
                 item
             })
@@ -855,13 +890,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             [("orbit", "Orbit"), ("pan", "Pan"), ("zoom", "Zoom")]
                 .into_iter()
                 .map(|(tool, label)| {
-                    let current = latched == tool;
+                    let mut item = choice(app, "view.tool", label, json!({"tool": tool}), &json!(latched));
                     // Picking the latched tool again releases it, as its navigation-bar button does.
-                    let mut item = cmd(app, "view.tool", label).with(json!({"tool": if current { "none" } else { tool }})).key(if current {
-                        "current"
-                    } else {
-                        ""
-                    });
+                    if item.checked == Some(true) {
+                        item.params = Some(json!({"tool": "none"}));
+                    }
                     item.icon = tool.into();
                     item
                 })
@@ -871,9 +904,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             let mode = app.pick_mode();
             [("face", "Faces"), ("body", "Bodies"), ("component", "Components")]
                 .into_iter()
-                .map(|(choice, label)| {
-                    cmd(app, "select.filter", label).with(json!({"mode": choice})).key(if mode == choice { "current" } else { "" })
-                })
+                .map(|(filter, label)| choice(app, "select.filter", label, json!({"mode": filter}), &json!(mode)))
                 .collect()
         }
     };
@@ -1070,6 +1101,10 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         zoom_item(vec![Sel::Feature { id }], exists),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find).on(exists),
     ]);
+    // A body transfer leads back to where its bodies came from (#26732).
+    if let Some(f) = feature.filter(|_| !rule.many) {
+        items.extend(crate::timeline::transfer_items(&f.kind, id));
+    }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
     if app.preferences.history_in_browser {
@@ -1610,6 +1645,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.sketchDims", if dims { "Hide Dimension" } else { "Show Dimension" }, "dimension").with(json!({ "sketch": id })),
         act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": id })).on(!editing),
         act(if visible { "ui.hideSketch" } else { "ui.showSketch" }, "Show/Hide", "eye").key("V").with(json!({ "sketch": id })),
+        sketch_color_item(app, id, |item| rule.one(item)),
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
@@ -1631,6 +1667,33 @@ fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
     }
     let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
     item.off_because(none)
+}
+
+/// Sketch Color ▸ (#18115): the components' identification palette, with the sketch's own
+/// colour marked, then Clear Color, which is off while the sketch has none. The colour shows
+/// once the sketch is not being edited.
+/// `one` is the menu's one-sketch rule: each choice colours only the sketch right-clicked, so
+/// with several selected the submenu and its choices are off.
+fn sketch_color_item(app: &SolveApp, id: u64, one: impl Fn(Item) -> Item) -> Item {
+    let own = app.session.doc.sketch_color(id);
+    let mut menu = one(cmd(app, "sketch.set_color", "Sketch Color"));
+    menu.children = solidcraft_engine::doc::component_color::PALETTE
+        .iter()
+        .map(|&color| {
+            let [r, g, b] = color;
+            let mut item = cmd(app, "sketch.set_color", &format!("#{r:02X}{g:02X}{b:02X}")).with(json!({ "sketch": id, "color": color }));
+            item.swatch = Some(color);
+            item.radio = true;
+            item.checked = Some(own == Some(color));
+            item
+        })
+        .collect();
+    menu.children.push(Item::sep());
+    menu.children.push(cmd(app, "sketch.set_color", "Clear Color").with(json!({ "sketch": id })).on(own.is_some()));
+    if !menu.enabled {
+        menu.children.iter_mut().for_each(|item| item.enabled = false);
+    }
+    menu
 }
 
 /// Replace Sketch (#11125): each other sketch of the design, whose contents can take the place
@@ -2962,6 +3025,14 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 // Selected first: the rows above the body stay marked until the selection changes.
                 let _ = app.run("select.set", json!({"items": [{"type": "body", "name": b}]}));
                 crate::browser::reveal_body(app, b);
+            } else if let Some(component) = id_of(&p, "component") {
+                // A component, at its first placement (a body transfer's source, #26732):
+                // selected, so its row stands out also when it was already in view.
+                let path = app.session.doc.first_path(component);
+                if !path.is_empty() {
+                    let _ = app.run("select.set", json!({"items": [{"type": "occurrence", "path": &path}]}));
+                    crate::browser::reveal_occurrence(app, &path);
+                }
             } else if let Some(id) = id_of(&p, "construction") {
                 crate::browser::reveal_construction(app, id);
             } else if let Some(features) = ids_of(&p, "features") {
@@ -2989,12 +3060,18 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.findTimeline" => {
             let body = p.get("body").and_then(Value::as_str);
-            let f = id_of(&p, "feature").or_else(|| body.and_then(|b| body_feature(app, b)));
+            // A body transfer's bodies: the features that built them, the first one shown. Worked
+            // out on the click, not while the menu is drawn: it walks the whole history.
+            let built = id_of(&p, "transfer").map(|t| transfer_sources(app, t));
+            let f = match &built {
+                Some(built) => built.first().copied(),
+                None => id_of(&p, "feature").or_else(|| body.and_then(|b| body_feature(app, b))),
+            };
             if let Some(f) = f.filter(|f| app.session.doc.feature(*f).is_some()) {
                 // Every selected feature stays selected and has its folders opened. An id that
                 // names no feature is left out. `f`, the row the menu was opened on, is revealed
                 // last: the Browser has one reveal slot, and the timeline scrolls to `f`.
-                let listed = ids_of(&p, "features").unwrap_or_default();
+                let listed = built.unwrap_or_else(|| ids_of(&p, "features").unwrap_or_default());
                 let others: Vec<u64> = listed.into_iter().filter(|id| *id != f && app.session.doc.feature(*id).is_some()).collect();
                 let mut all = others.clone();
                 all.push(f);
@@ -4692,7 +4769,7 @@ mod tests {
         assert_eq!(h.app.viewport.context_menu, Some(button.left_bottom()));
         assert_eq!(h.app.menu.target, Target::Units);
         assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
-        assert_eq!(items(&h.app, &Target::Units).iter().find(|item| item.label == "cm").unwrap().shortcut, "current");
+        assert_eq!(items(&h.app, &Target::Units).iter().find(|item| item.label == "cm").unwrap().checked, Some(true));
         h.step(&json!({"click":{"handle":"button:document.units"}})).unwrap();
         assert!(h.app.viewport.context_menu.is_none());
     }
@@ -4711,7 +4788,7 @@ mod tests {
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges"]);
         let rows = items(&h.app, &Target::VisualStyle);
-        assert_eq!(rows.iter().filter(|i| i.shortcut == "current").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
+        assert_eq!(rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
         h.call("ui.menuPick", json!({"item":"Wireframe"}));
         assert_eq!(h.app.ui.visual_style, 2);
         assert!(h.app.viewport.context_menu.is_none());
@@ -4724,7 +4801,7 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
-        assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().shortcut, "current");
+        assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().checked, Some(true));
         // The drop-down closes on a pick, so the toggle is checked with the opener's rect directly.
         let button = egui::Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(28.0, 28.0));
         h.app.start_at("view.visual_style", Some(button));
@@ -4827,11 +4904,11 @@ mod tests {
         let menu = describe(&h.app);
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Orbit", "Pan", "Zoom"]);
-        assert!(items(&h.app, &Target::ViewTool).iter().all(|i| i.shortcut != "current"));
+        assert!(items(&h.app, &Target::ViewTool).iter().all(|i| i.checked != Some(true)));
         h.call("ui.menuPick", json!({"item":"Pan"}));
         assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Pan));
         h.call("ui.start", json!({"command":"view.tool"}));
-        assert_eq!(items(&h.app, &Target::ViewTool).iter().find(|i| i.label == "Pan").unwrap().shortcut, "current");
+        assert_eq!(items(&h.app, &Target::ViewTool).iter().find(|i| i.label == "Pan").unwrap().checked, Some(true));
         h.call("ui.menuPick", json!({"item":"Pan"}));
         assert_eq!(h.app.viewport.nav, None, "picking the latched tool releases it, as its navigation-bar button does");
         assert!(!error(&h));
@@ -4853,7 +4930,7 @@ mod tests {
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Faces", "Bodies", "Components"]);
         let current = |h: &crate::scenario::Harness| {
-            items(&h.app, &Target::SelectionFilter).into_iter().filter(|i| i.shortcut == "current").map(|i| i.label).collect::<Vec<_>>()
+            items(&h.app, &Target::SelectionFilter).into_iter().filter(|i| i.checked == Some(true)).map(|i| i.label).collect::<Vec<_>>()
         };
         assert_eq!(current(&h), ["Faces"]);
         h.call("ui.menuPick", json!({"item":"Bodies"}));
@@ -4888,7 +4965,7 @@ mod tests {
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Faces & edges", "Bodies", "Features", "Parts", "Components", "Sketch geometry"]);
         let current = |h: &crate::scenario::Harness| {
-            items(&h.app, &Target::SelectionMode).iter().filter(|i| i.shortcut == "current").map(|i| i.label.clone()).collect::<Vec<_>>()
+            items(&h.app, &Target::SelectionMode).iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect::<Vec<_>>()
         };
         assert_eq!(current(&h), ["Faces & edges"]);
         h.call("ui.menuPick", json!({"item":"Parts"}));
@@ -6088,7 +6165,7 @@ mod workspace_menu_tests {
         }
         let layouts = &list[0].children;
         assert!(!layouts.is_empty() && layouts.iter().all(|i| i.id == "layout.apply" && i.enabled), "{layouts:?}");
-        assert_eq!(layouts.iter().filter(|i| i.shortcut == "current").count(), 1, "the layout in use is ticked");
+        assert_eq!(layouts.iter().filter(|i| i.checked == Some(true)).count(), 1, "the layout in use is ticked");
         assert!(!list.iter().any(|i| i.id == "layout.reset" && i.enabled), "already the default arrangement");
         close(&mut h.app);
         h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
@@ -6114,7 +6191,7 @@ mod workspace_menu_tests {
         let list = items(&h.app, &Target::WorkspaceOptions);
         assert!(list[0].children.iter().any(|i| i.label == "Bench setup"), "the saved layout is offered");
         // Saved unchanged, it sits as the default does: the first that matches is ticked, as in Preferences.
-        assert_eq!(list[0].children.iter().filter(|i| i.shortcut == "current").count(), 1);
+        assert_eq!(list[0].children.iter().filter(|i| i.checked == Some(true)).count(), 1);
         // Applying a layout from the menu reports it as Preferences does.
         let other = list[0].children.iter().find(|i| i.label != "Bench setup").unwrap().clone();
         run_item(&mut h.app, &other, Pos2::ZERO);

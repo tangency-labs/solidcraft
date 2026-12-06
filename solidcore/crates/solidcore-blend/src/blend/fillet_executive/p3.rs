@@ -47,7 +47,7 @@ use crate::blend::fillet_geom::p1::{FilStatus, FilletCornerType, FilletEdgeType,
 use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
 use crate::blend::fillet_solver::p5::RailsFit;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
-use crate::error::blend::BlendFailure;
+use crate::error::blend::{BlendFailure, SolverFailure};
 pub use crate::error::blend::{FitKind, FitSize, NoRoomReason};
 use crate::error::{Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::assert_array::c_general;
@@ -2239,6 +2239,17 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         only: Option<O>,
     ) -> Result<Option<FaceFit<O>>>;
 
+    /// A certified support-face limit for an unseeded round, where its rails can be
+    /// bounded without a trace. Only a live session can inspect the support faces.
+    fn creation_unseeded_wall_fit(
+        &mut self,
+        _k: &Kernel,
+        _solver: O,
+        _margin: f64,
+    ) -> Result<Option<FaceFit<O>>> {
+        Ok(None)
+    }
+
     /// Not the fork's (#20314): the radius at which the corner `corner` of the constant balls
     /// of solvers `a` and `b`, which roll on one face, leaves that face
     /// (`session::fit_size::corner_leaves_face`). `None` by default, and where no size is
@@ -3227,6 +3238,77 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             index += 1;
         }
         Ok(())
+    }
+
+    /// A single convex round with no trace seed can have both end sections off a
+    /// support face before the overflow classifier has any rails to inspect.
+    /// Use the bound from that face, with the same margin as an open cliff end.
+    /// A classification probe inside a larger blend must defer to the full blend:
+    /// its neighboring rounds can supply the missing sections.
+    fn refuse_unseeded_round_past_its_faces(
+        &mut self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        failed: SolidError,
+    ) -> Result<()> {
+        let [solver] = self.solvers.as_slice() else {
+            return Err(failed);
+        };
+        let solver = *solver;
+        let Some(stage) = failed.cause() else {
+            return Err(failed);
+        };
+        // The session may have diagnosed the off-face rail without finding a size.
+        // Keep its sized refusals and let the support-face bound size the unsized ones.
+        let trace = match stage.blend_failure() {
+            Some(BlendFailure::NoRoom(NoRoomReason::RailLeavesFace)) if stage.fit().is_none() => {
+                stage.root_cause()
+            }
+            _ => stage,
+        };
+        if self.classify_only
+            || !matches!(
+                trace.blend_failure(),
+                Some(BlendFailure::Solver(SolverFailure::NoTracePoints))
+            )
+        {
+            return Err(failed);
+        }
+        let Some(fit) = access.creation_solver_fit(solver)? else {
+            return Err(failed);
+        };
+        let Some([offset, _]) = fit.offsets else {
+            return Err(failed);
+        };
+        let radius = offset.abs();
+        if !radius.is_finite() || access.geometry_blend_adds_material(k, solver)? {
+            return Err(failed);
+        }
+        let Some(bound) = access.creation_unseeded_wall_fit(k, solver, fit.fit_margin)? else {
+            return Err(failed);
+        };
+        if bound.kind != FitKind::Radius
+            || !bound.size.is_finite()
+            || bound.size <= fit.fit_margin
+            || radius <= bound.size + fit.tolerance
+        {
+            return Err(failed);
+        }
+        self.note_open_fit(access, true, bound.size, bound.kind, solver)?;
+        let refused = self.record_no_room(
+            NoRoomReason::RailLeavesFace,
+            "Fillet Error: the round has no end section on its faces because its rail leaves the face it rolls on",
+        );
+        if let (Some(face), Some(at)) = (bound.face, bound.at) {
+            self.error.side_face = Some(face);
+            self.error.location = Some(at);
+            self.error.no_room_without_site = false;
+        }
+        refused.map_err(|_| {
+            Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::RailLeavesFace))
+                .caused_by(failed)
+                .into_error()
+        })
     }
 
     /// Judge blends whose rails leave the faces they roll on, after every solver's fillet
@@ -5112,7 +5194,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let build_result: Result<()> = (|| {
             self.create_corner_vertices(k, access)?;
             self.adjust_corner_topology(k, access)?;
-            self.calculate_solver_geometry(k, access)?;
+            if let Err(failed) = self.calculate_solver_geometry(k, access) {
+                return self.refuse_unseeded_round_past_its_faces(k, access, failed);
+            }
             self.refuse_blends_larger_than_faces(k, access)?;
             self.refuse_face_consuming_blends(k, access)?;
             self.refuse_overlapping_bands(k, access)?;

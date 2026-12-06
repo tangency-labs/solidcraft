@@ -7229,6 +7229,26 @@ impl Document {
         *self == normalized
     }
 
+    /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's
+    /// fingerprint and display reads them from the design, so the model stays valid. The same
+    /// whole-Document proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_sketch_colors(&self, previous: &Document) -> bool {
+        fn colors(doc: &Document) -> Vec<Option<[u8; 3]>> {
+            doc.features.iter().map(|f| if let FeatureKind::Sketch { sketch, .. } = &f.kind { sketch.view.color } else { None }).collect()
+        }
+        let now = colors(self);
+        if self.features.len() != previous.features.len() || now == colors(previous) {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        for (f, color) in normalized.features.iter_mut().zip(now) {
+            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                sketch.view.color = color;
+            }
+        }
+        *self == normalized
+    }
+
     /// Only drawings changed: nothing to evaluate, as a drawing reads the model and never changes
     /// it. The same whole-Document proof as [`Document::differs_only_in_render`]; a model edit
     /// shares every drawing's `Arc`, so it costs nothing here.
@@ -7541,7 +7561,7 @@ impl Document {
     /// or placed from a source, keeps the component it was given; any other is
     /// [`Document::legacy_body_component`]'s. `feature_component` finds a feature's component:
     /// the timeline for one body, a map built once for many ([`Document::body_owners`]).
-    fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
+    pub(crate) fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
         if body.transferred || body.source_name.is_some() {
             body.component
         } else {
@@ -8450,6 +8470,13 @@ impl Document {
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
             None => Err(DocError::Unknown(format!("sketch {id}"))),
         }
+    }
+
+    /// The colour sketch `id` was given (#18115), if it is a sketch and has one. Display reads
+    /// it from the design, not from the model's solved copy: evaluation leaves the colour out of
+    /// the sketch's fingerprint, so the solved copy may still hold the colour it had before.
+    pub fn sketch_color(&self, id: u64) -> Option<[u8; 3]> {
+        self.sketch(id).ok().and_then(|sketch| sketch.view.color)
     }
 
     /// Apply parameter values to every dimension in a sketch, to its points placed by parameters

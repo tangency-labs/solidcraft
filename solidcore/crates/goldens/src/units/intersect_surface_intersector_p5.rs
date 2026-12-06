@@ -1116,8 +1116,8 @@ pub(crate) fn certify_restored_touching_point(
 /// along it) is one certified component, and the components are pairwise disjoint, so the
 /// true intersection has at least `chains.len()` of them. The crossing curves in no chain
 /// are `open`: each ends inside both domains at no other curve's end, since an arc of its
-/// component lies in no curve (known, tangency-labs/solidcraft#18488), and they prove
-/// nothing either way.
+/// component lies in no curve (a trace that ended early), and they prove nothing either
+/// way.
 #[cfg(test)]
 pub(crate) fn assert_certified_components(
     k: &Kernel,
@@ -1415,6 +1415,56 @@ mod tests {
     }
 
 
+    /// A row's answer as the unit computes it, with its surfaces and domains.
+    fn replay(name: &str) -> (Kernel, [Surface; 2], [Extent2d; 2], SurfaceIntersection) {
+        let case = crate::case::regression_case(&Runner, name);
+        let i: Inputs = case.parse().unwrap();
+        let a = rust_surface_with(&i.a, i.raw_knots[0]).unwrap();
+        let b = match &i.b {
+            Some(b) => rust_surface_with(b, i.raw_knots[1]).unwrap(),
+            None => a.clone(),
+        };
+        let (dom1, dom2) = (ext(i.dom1), ext(i.dom2));
+        let k = Kernel::default();
+        let r = match &i.trees {
+            None => do_intersection(&k, &a, &dom1, &b, &dom2, i.edges, i.tol, i.ang).unwrap(),
+            Some((ta, tb)) => {
+                let mut caches = vec![rust_cache(a.clone(), ta, H(0)).unwrap()];
+                if let Some(tb) = tb {
+                    caches.push(rust_cache(b.clone(), tb, H(1)).unwrap());
+                }
+                let mut ssi: AdvSurfaceIntersector<'_, '_, H> =
+                    AdvSurfaceIntersector::new(&k, &a, &dom1, &b, &dom2, false).unwrap();
+                ssi.base.set_use_surface_edges(i.edges[0], i.edges[1]);
+                ssi.do_intersection_with_caches(&k, &mut caches, i.tol, i.ang).unwrap()
+            }
+        };
+        (k, [a, b], [dom1, dom2], r)
+    }
+
+    /// Asserts that each crossing curve of `name`'s answer is one whole component, and
+    /// that there are `curves` of them.
+    fn assert_crossing_curves_are_components(name: &str, curves: usize) {
+        use solidcore::surface::surface::p2::TsectCurveType;
+        let (k, s, d, r) = replay(name);
+        let crossing: Vec<[usize; 1]> = (0..r.curves_3d.len())
+            .filter(|&i| r.curve_types[i] == TsectCurveType::Crossing)
+            .map(|i| [i])
+            .collect();
+        assert_eq!(crossing.len(), curves, "{name}: {:?}", r.curve_types);
+        let chains: Vec<&[usize]> = crossing.iter().map(<[usize; 1]>::as_slice).collect();
+        assert_certified_components(
+            &k,
+            [&s[0], &s[1]],
+            [&d[0], &d[1]],
+            &r.curves_3d,
+            [&r.surface1_uv_curves, &r.surface2_uv_curves],
+            &r.curve_types,
+            &chains,
+            &[],
+        );
+    }
+
     /// tangency-labs/solidcraft#17720: the rows whose curve count the default from both
     /// surfaces moved, replayed through the tube certificate: each curve is one
     /// component.
@@ -1426,36 +1476,18 @@ mod tests {
             "edge_crossing_tiny_plane_noedges",
             "edge_crossing_tiny_plane_thin_noedges",
         ] {
-            let case = crate::case::regression_case(&Runner, name);
-            let i: Inputs = case.parse().unwrap();
-            let a = rust_surface_with(&i.a, i.raw_knots[0]).unwrap();
-            let b_owned = i.b.as_ref().map(|b| rust_surface_with(b, i.raw_knots[1]).unwrap());
-            let b = b_owned.as_ref().unwrap_or(&a);
-            let (dom1, dom2) = (ext(i.dom1), ext(i.dom2));
-            let k = Kernel::default();
-            let r = match &i.trees {
-                None => do_intersection(&k, &a, &dom1, b, &dom2, i.edges, i.tol, i.ang).unwrap(),
-                Some((ta, tb)) => {
-                    let mut caches = vec![rust_cache(a.clone(), ta, H(0)).unwrap()];
-                    if let Some(tb) = tb {
-                        caches.push(rust_cache(b.clone(), tb, H(1)).unwrap());
-                    }
-                    let mut ssi: AdvSurfaceIntersector<'_, '_, H> =
-                        AdvSurfaceIntersector::new(&k, &a, &dom1, b, &dom2, false).unwrap();
-                    ssi.base.set_use_surface_edges(i.edges[0], i.edges[1]);
-                    ssi.do_intersection_with_caches(&k, &mut caches, i.tol, i.ang).unwrap()
-                }
-            };
-            assert_certified_components(
-                &k,
-                [&a, b],
-                [&dom1, &dom2],
-                &r.curves_3d,
-                [&r.surface1_uv_curves, &r.surface2_uv_curves],
-                &r.curve_types,
-                &[&[0]],
-                &[],
-            );
+            assert_crossing_curves_are_components(name, 1);
+        }
+    }
+
+    /// #18488: the rows whose answer moved when the trace turns the corner on a `C0` knot
+    /// line, replayed through the tube certificate: each crossing curve is one whole
+    /// component; before the corner turn, one component came back in pieces split at the
+    /// line.
+    #[test]
+    fn knot_corner_rows_are_certified_components() {
+        for (name, curves) in [("gen0123", 2), ("gen0854", 1)] {
+            assert_crossing_curves_are_components(name, curves);
         }
     }
 }
