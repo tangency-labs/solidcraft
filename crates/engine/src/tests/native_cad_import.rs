@@ -239,9 +239,7 @@ fn a_freecad_file_with_only_a_sketch_brings_the_sketch_alone() {
             assert!(sketch.constraints.iter().any(|c| c.kind.value().is_some_and(|v| (v - 30.0).abs() < 1e-9)), "{at}");
             assert!(s.model.state().bodies.is_empty(), "{at}");
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{at}");
-            if cmd == "file.insert_step" {
-                assert_eq!(r["features_added"], json!([f.id]), "{at}");
-            }
+            assert_eq!(r["features_added"], json!([f.id]), "{at}");
         }
     }
     let mut s = Session::default();
