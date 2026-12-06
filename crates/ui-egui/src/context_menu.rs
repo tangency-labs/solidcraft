@@ -752,8 +752,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             // Design, then Drawing (the owner's order), then Render: the workspaces there are. Ones still
             // to come aren't listed.
             let plugin = crate::plugin_workspaces::active_id(app).is_some();
+            let animation = crate::animation_workspace::active(app);
             let mut items = vec![
-                act("ui.workspace.design", "Design", "ws_design").with(json!({"workspace":"design"})).key(if rendering || drawing || plugin {
+                act("ui.workspace.design", "Design", "ws_design").with(json!({"workspace":"design"})).key(if rendering || drawing || animation || plugin {
                     ""
                 } else {
                     "current"
@@ -774,6 +775,12 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     },
                 ),
             ];
+            if crate::animation_workspace::available(app) {
+                items.push(act("ui.workspace.animation", "Animation", "ws_animate")
+                    .with(json!({"workspace":"animation"}))
+                    .key(if animation { "current" } else { "" })
+                    .on(crate::workspace::switcher_available(app)));
+            }
             items.extend(crate::plugin_workspaces::switcher_items(app));
             items
         }
@@ -3057,7 +3064,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(e, true);
             }
         }
-        id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
+        id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing" | "ui.workspace.animation")
             || id.starts_with("ui.workspace.plugin:") =>
         {
             let result = p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace));
