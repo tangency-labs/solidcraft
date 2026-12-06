@@ -502,10 +502,15 @@ pub(crate) type Chain = Vec<(usize, bool)>;
 /// ([`crate::fill`], with no crown; loops that do not bound one are refused). Its history is over
 /// `[body]`: the face is new, its edges the body's own.
 pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
-    body.require_brep("patch")?;
-    if at.is_empty() || at.len() > 10_000 {
-        return Err(invalid("pick the edges of a closed loop"));
+    let checked = || if at.is_empty() || at.len() > 10_000 { Err(invalid("pick the edges of a closed loop")) } else { Ok(()) };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one_named(body, "patch", |k, h| k.patch_edges(h, at)) {
+            return made;
+        }
     }
+    body.require_brep("patch")?;
+    checked()?;
     crate::fill::patch_loop(body, at, 0.0)
 }
 
@@ -732,10 +737,15 @@ fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
 /// Faces of a body copied out as a surface body (faces picked by points on them). Its history is
 /// over `[body]`: the faces and their edges are the body's.
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
-    body.require_brep("copy faces")?;
-    if at.is_empty() {
-        return Err(invalid("pick the faces to copy"));
+    let checked = || if at.is_empty() { Err(invalid("pick the faces to copy")) } else { Ok(()) };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one_named(body, "copy faces", |k, h| k.copy_faces(h, at)) {
+            return made;
+        }
     }
+    body.require_brep("copy faces")?;
+    checked()?;
     let chosen = picked_faces(body, at)?;
     let r = body.record();
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
@@ -802,6 +812,9 @@ fn picks_off_the_rounds(body: &Body, a: Vec3, b: Vec3, rounds: &[usize]) -> Resu
 /// its own surface body, and the faces left, if any, one surface body. A solid comes apart into
 /// surfaces. Histories are over `[body]`: each face is the body's.
 pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    if let Some(made) = crate::route::held_pieces_named(body, "unstitch", |k, h| k.unstitch(h, at)) {
+        return made;
+    }
     body.require_brep("unstitch")?;
     let r = body.record();
     if r.faces.len() < 2 {
@@ -818,10 +831,15 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 /// over: their normals point the other way. A solid is refused (its faces face out). The history
 /// is over `[body]`: each face is the body's, turned over or not.
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
-    body.require_brep("reverse normal")?;
-    if !body.is_surface() {
-        return Err(invalid("a solid's faces face out: unstitch it into surfaces first"));
+    let checked = || if !body.is_surface() { Err(invalid("a solid's faces face out: unstitch it into surfaces first")) } else { Ok(()) };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one_named(body, "reverse normal", |k, h| k.reverse_faces(h, at)) {
+            return made;
+        }
     }
+    body.require_brep("reverse normal")?;
+    checked()?;
     let chosen = picked_faces(body, at)?;
     let r = body.record();
     taken(body, r, &(0..r.faces.len()).map(|f| (f, chosen.contains(&f))).collect::<Vec<_>>())
@@ -831,10 +849,16 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// surface body of the faces left. Deleting every face is refused. The history is over `[body]`:
 /// each face left is the body's.
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
-    body.require_brep("Delete Face")?;
-    if faces.is_empty() {
-        return Err(invalid("no faces given"));
+    let checked = || if faces.is_empty() { Err(invalid("no faces given")) } else { Ok(()) };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        let ids = body.held_face_ids(faces);
+        if let Some(made) = crate::route::held_one_named(body, "delete face", |k, h| k.remove_faces(h, ids.as_deref()?)) {
+            return made;
+        }
     }
+    body.require_brep("Delete Face")?;
+    checked()?;
     // Solidcore's operation, on its own form of the body.
     let r = body.kernel_record();
     let left: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !faces.contains(f)).map(|f| (f, false)).collect();
@@ -972,6 +996,9 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     if bodies.is_empty() {
         return Err(invalid("nothing to stitch"));
     }
+    if let Some(made) = crate::route::held_of_many(bodies, "stitch", |k, held| k.stitch(held, tol)) {
+        return made;
+    }
     for b in bodies {
         b.require_brep("stitch")?;
     }
@@ -1104,10 +1131,15 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
 /// the face's plane by `distance`, their neighbours lengthened to meet them. The result's history
 /// is over `[body]`: the face is the body's face rebuilt, each edge the one it was moved from.
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
-    body.require_brep("extend")?;
-    if !(distance.is_finite() && distance > 0.0) {
-        return Err(invalid("the extension distance must be positive"));
+    let checked = || if !(distance.is_finite() && distance > 0.0) { Err(invalid("the extension distance must be positive")) } else { Ok(()) };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one_named(body, "extend", |k, h| k.extend_edges(h, at, distance)) {
+            return made;
+        }
     }
+    body.require_brep("extend")?;
+    checked()?;
     let r = body.record();
     let [face] = r.faces.as_slice() else { return Err(invalid("not supported yet: extending a surface of more than one face")) };
     let (origin, du, dv) = match face.surface {

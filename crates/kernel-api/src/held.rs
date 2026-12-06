@@ -700,6 +700,58 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The faces of `body` at the points `at` copied out as a surface body, held by this kernel,
+    /// with its history over `[body]` (each face and edge the body's). `None`: the router runs
+    /// solidcore's.
+    fn copy_faces(&self, _body: &dyn HeldBody, _at: &[crate::Vec3]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A one-face planar surface whose straight edges at the points `at` move outward in its
+    /// plane by `distance`, their neighbours lengthened to meet them; held by this kernel, with its
+    /// history over `[body]`. `None`: the router runs solidcore's.
+    fn extend_edges(&self, _body: &dyn HeldBody, _at: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A surface filling the closed loop of the edges of `body` at the points `at`, on the body's
+    /// own edges; held by this kernel, with its history over `[body]`. `None`: the router runs
+    /// solidcore's.
+    fn patch_edges(&self, _body: &dyn HeldBody, _at: &[crate::Vec3]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body` with the faces `faces` (this kernel's ids) taken away and the gap left open, held
+    /// by this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
+    fn remove_faces(&self, _body: &dyn HeldBody, _faces: &[u64]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A surface body with the faces at the points `at` (every face when none) turned over, held
+    /// by this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
+    fn reverse_faces(&self, _body: &dyn HeldBody, _at: &[crate::Vec3]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The faces of `body` taken apart: each face at a point of `at` (every face when none) a
+    /// surface body of its own, and the faces left, if any, one more; each held by this kernel,
+    /// with its history over `[body]`. `None`: the router runs solidcore's.
+    #[allow(clippy::type_complexity)]
+    fn unstitch(
+        &self,
+        _body: &dyn HeldBody,
+        _at: &[crate::Vec3],
+    ) -> Option<Result<(Vec<std::sync::Arc<dyn HeldBody>>, Option<std::sync::Arc<dyn HeldBody>>), BackendError>> {
+        None
+    }
+
+    /// `bodies` (all this kernel's) sewn along edges that coincide within `tol` (the kernel's
+    /// working tolerance when not positive): one body, a solid when the faces close up, held by
+    /// this kernel, with its history over `bodies`. `None`: the router runs solidcore's.
+    fn stitch(&self, _bodies: &[&dyn HeldBody], _tol: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// Constant-radius rounds of the edges of `body` nearest `edges`, set back from the corners at
     /// the vertices nearest each point of `setbacks` by its distance, with a patch between the
     /// rounds there; held by this kernel. `None`: the router runs solidcore's.
