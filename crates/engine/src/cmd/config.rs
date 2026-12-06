@@ -390,7 +390,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
-        return row_reply(s, removed.id, removed.name, None, true);
+        return row_reply(s, removed.id, removed.name.clone(), None, true);
     }
     if p.get("index").is_some() {
         // Only moves the row: the others keep their order, and the active row stays active.
