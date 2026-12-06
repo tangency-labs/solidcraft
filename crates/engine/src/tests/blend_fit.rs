@@ -766,26 +766,43 @@ fn crease_round_too_large_for_a_narrow_round_names_the_fit() {
     assert!(named > 0.38 && named < 0.4, "{error}");
 }
 
-/// With `fit: reduce` the same round is reduced to a radius that fits and builds.
-#[test]
-fn crease_round_too_large_for_a_narrow_round_reduces_to_fit() {
+/// The material the crease's round of `radius` takes off the plate (`fit` as the fillet's),
+/// after checking the result is one closed valid body.
+fn crease_round_removes(radius: &str, fit: Option<&str>) -> f64 {
     let mut s = plate_with_cut_round_top();
-    run(&mut s, "solid.fillet", json!({"body": "plate", "radius": "0.5", "edges": [[-9.9165, 0, 2.4]], "fit": "reduce"}));
-    let state = s.model.state();
-    let body = &state.body("plate").unwrap().body;
-    assert_eq!(body.shell_count(), 1);
-    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let before = volume(&mut s);
+    let mut params = json!({"body": "plate", "radius": radius, "edges": [[-9.9165, 0, 2.4]]});
+    if let Some(fit) = fit {
+        params["fit"] = json!(fit);
+    }
+    run(&mut s, "solid.fillet", params);
+    {
+        let state = s.model.state();
+        let body = &state.body("plate").unwrap().body;
+        assert_eq!(body.shell_count(), 1, "{radius} {fit:?}");
+        assert!(body.validity().is_empty(), "{radius} {fit:?}: {:?}", body.validity());
+    }
+    before - volume(&mut s)
 }
 
-/// Below the limit the crease's round builds, one closed valid body.
+/// Below the limit the crease's round builds, one closed valid body, taking material off.
 #[test]
 fn crease_round_that_fits_the_narrow_round_builds() {
-    let mut s = plate_with_cut_round_top();
-    run(&mut s, "solid.fillet", json!({"body": "plate", "radius": "0.39", "edges": [[-9.9165, 0, 2.4]]}));
-    let state = s.model.state();
-    let body = &state.body("plate").unwrap().body;
-    assert_eq!(body.shell_count(), 1);
-    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let removed = crease_round_removes("0.39", None);
+    assert!(removed > 0.0, "{removed}");
+}
+
+/// With `fit: reduce` the same round is reduced to a radius that builds: the search for the
+/// largest that builds starts from the fit named (between 0.38 and 0.4 mm) and may end a
+/// little past it, short of 0.41 mm, which the report found failing. The section a round takes
+/// grows as its radius squared, so it takes off between 0.38²/0.39² and 0.41²/0.39² of what
+/// the 0.39 mm round does.
+#[test]
+fn crease_round_too_large_for_a_narrow_round_reduces_to_fit() {
+    let reduced = crease_round_removes("0.5", Some("reduce"));
+    let at_039 = crease_round_removes("0.39", None);
+    let ratio = reduced / at_039;
+    assert!(ratio > 0.94 && ratio < 1.11, "{reduced} vs {at_039}");
 }
 
 /// [T-4812](https://tickets.solidcraft.io/t/4812): a block with its long top edges rounded, cut

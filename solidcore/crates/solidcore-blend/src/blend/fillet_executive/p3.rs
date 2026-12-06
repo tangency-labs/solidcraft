@@ -4055,11 +4055,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// (`failed`, "Fillet Corner Error: Unable to Compute Geometry") where a constant round
     /// meeting it is larger than its faces allow: its radius exceeds the largest at which its
     /// rails stay on their own faces ([`BrepCreationAccess::creation_largest_size_on_its_faces`],
-    /// `LargestSizeOnItsFaces`). Along the edge such a rail rolls over a smooth edge of its
-    /// face onto the face beyond (a narrow strip of a round, tangent to a wall below it), but
-    /// the corner's ball, touching that strip, the round's other face and the next round's,
-    /// has no contact there. Refused as larger than its faces ([`NoRoomReason::RailLeavesFace`]),
-    /// naming the least such size among the corner's rounds, open, so less the fit margin.
+    /// `LargestSizeOnItsFaces`, the size the other refusals of an overflow name). Along the
+    /// edge such a rail rolls over a smooth edge of its face onto the face beyond (a narrow
+    /// strip of a round, tangent to a wall below it), which the corner does not build.
+    /// Refused as larger than its faces ([`NoRoomReason::RailLeavesFace`]), naming the least
+    /// such size among the rounds of the edges the corner blends, open, so less the fit
+    /// margin, with the corner's failure kept as its cause.
     /// It runs only after the corner has failed, so no corner that builds is refused; any
     /// other failure, or one where every round meeting the corner lies within that size,
     /// stays the corner's failure.
@@ -4081,20 +4082,19 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let Some(vertex) = self.error.vertex else {
             return Err(failed);
         };
-        // the rounds meeting the failed corner, which lies on their tangent chain (a smooth
-        // vertex the chain's round runs through)
+        // the rounds meeting the failed corner: those of the edges it blends, each once
         let mut solvers = Vec::new();
         let mut c = 0;
         while let Some(corner) = self.corners.get(c).copied() {
             c += 1;
-            if access.vertices_corner_vertex(corner)? != Some(vertex)
-                || !access.vertices_is_blending(corner)?
-                || !access.vertices_is_tangent(corner)?
-            {
+            if access.vertices_corner_vertex(corner)? != Some(vertex) {
                 continue;
             }
-            for solver in access.vertices_solvers(corner, self)? {
-                if !solvers.contains(&solver) {
+            let blended = access.geometry_corner_blended_edges(corner)?;
+            let mut index = 0;
+            while let Some(solver) = self.solvers.get(index).copied() {
+                index += 1;
+                if blended.contains(&access.geometry_edge(solver)?) && !solvers.contains(&solver) {
                     solvers.push(solver);
                 }
             }
@@ -4145,10 +4145,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let edge = access.geometry_edge(solver)?;
         let refused = self.record_no_room(
             NoRoomReason::RailLeavesFace,
-            "Fillet Error: a round meeting a corner is larger than its faces allow: its rail leaves the face it rolls on, and the corner's ball has no contact there",
+            "Fillet Error: a round meeting a corner whose geometry failed is larger than its faces allow: its rail leaves the face it rolls on",
         );
         self.error.edge = Some(edge);
-        refused
+        // the corner's failure is kept as the refusal's cause
+        refused.map_err(|refusal| keeping_cause(refusal, failed))
     }
 
     /// Refuse blends whose bands on a face they share overlap, away from any corner that
