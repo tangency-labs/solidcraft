@@ -8389,6 +8389,14 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
         let (ab, sab) = arc(a, at(40.977168, 0.522934), b);
         let (bc, sbc) = arc(b, at(28.373866, 2.058865), c);
         let (fa, sfa) = arc(f, at(28.83205, -3.178202), a);
+        // The neck arcs' centers, where their faces' axes must be.
+        let necks: Vec<Vec2> = [&bc, &fa]
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg2::Arc { center, .. } => Some(*center),
+                _ => None,
+            })
+            .collect();
         let area = sab + sbc + sfa + (cross(c, d) + cross(d, e) + cross(e, f)) / 2.0;
         let center = v(35.0, 0.0);
         let rod = Region2 {
@@ -8487,6 +8495,16 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
                         "{degrees} degrees: a cylinder is not vertical"
                     );
                     let from_bore = det::hypot(frame.origin[0] - 35.0, frame.origin[1]);
+                    if from_bore > 1.0 {
+                        let on_a_neck = necks.iter().any(|n| {
+                            det::hypot(frame.origin[0] - n.x, frame.origin[1] - n.y) < 1e-4
+                        });
+                        assert!(
+                            on_a_neck,
+                            "{degrees} degrees: a cylinder's axis at {:?} is on neither neck arc's center",
+                            frame.origin
+                        );
+                    }
                     cylinders.push([
                         (radius * 1e4).round() / 1e4,
                         (from_bore * 1e4).round() / 1e4,
