@@ -7743,10 +7743,9 @@ mod tests {
     #[test]
     fn an_image_draws_its_quad_or_only_its_region() {
         let floats = |bytes: Vec<u8>| -> Vec<[f32; 6]> {
-            bytes
-                .chunks_exact(super::IMG_SIZE)
-                .map(|v| std::array::from_fn(|k| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]])))
-                .collect()
+            let (vertices, rest) = bytes.as_chunks::<{ super::IMG_SIZE }>();
+            assert!(rest.is_empty(), "whole vertices only");
+            vertices.iter().map(|v| std::array::from_fn(|k| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]))).collect()
         };
         let mut img = image(1);
         img.corners = [[0.0, 0.0, 5.0], [20.0, 0.0, 5.0], [20.0, 10.0, 5.0], [0.0, 10.0, 5.0]];

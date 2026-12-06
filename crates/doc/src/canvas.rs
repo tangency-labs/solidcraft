@@ -249,7 +249,7 @@ impl crate::Document {
         let in_body = crate::map_plane(&solidcraft_kernel::affine::inverse(&to_canvas).ok()?, &plane)?;
         let size = body.body.size();
         let (tol, sag) = ((size * 1e-6).max(1e-6), (size * 1e-4).max(1e-4));
-        let q = solidcraft_develop::Query::of(&body.body);
+        let q = solidcraft_feature_sheet_metal::Query::of(&body.body);
         let mut face = Vec::with_capacity(faces.len());
         for f in faces {
             let (_, out) = crate::sheet_surface_convert::planar_face(&body.body, &q, f, tol)?;
