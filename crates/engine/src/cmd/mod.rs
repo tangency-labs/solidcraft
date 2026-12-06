@@ -72,6 +72,7 @@ mod drawing_view;
 mod edit;
 mod envelopes;
 mod export_stamp;
+mod extrude_component;
 mod face;
 mod fastener_rationalize;
 mod features;
