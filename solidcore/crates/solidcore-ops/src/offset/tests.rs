@@ -4978,6 +4978,22 @@ fn the_offset_refusals_are_typed() {
             why: crate::OffsetRefusal::EdgeVanishes,
         }
     );
+    // the same refusal wrapped by the executive's "the offset could not be built" (a whole-body
+    // offset of a modelled thread, #27107): its reason, no longer the wrapper's bare status
+    let wrapped = SolidError::failed_after(
+        "offset::offset_executive::p2::offset_brep",
+        "the offset could not be built",
+        refused(OffsetFailure::EdgeVanishes {
+            edge: Some(solidcore::topology::EdgeId::from_index(30)),
+            face: None,
+        }),
+    );
+    let vanishes = Error::OffsetRefused {
+        face: None,
+        why: crate::OffsetRefusal::EdgeVanishes,
+    };
+    assert_eq!(super::status(wrapped.clone(), &none), vanishes);
+    assert_eq!(super::diagnostic(&wrapped).refusal, Some(vanishes));
     // an unresolved crossing says how it crosses (#14783), no longer a bare status
     assert_eq!(
         super::status(

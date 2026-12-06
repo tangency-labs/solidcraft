@@ -272,8 +272,10 @@ extension the kernel names as working, where it reaches the operation unwrapped 
 symmetric thicken, a refusal `offset_brep` returns before its executive runs (such as
 `DistanceUnresolved`) and the
 merge check's `Unsound` reach ops with their reasons; what the executive itself fails with is
-wrapped in a failure of its own (`collapse_offset_status`), so ops sees no offset reason there and
-passes the kernel's status. That mapping is open.
+wrapped in a failure of its own (`collapse_offset_status`); ops types it by the first offset
+reason in that failure's chain of causes (`typed`), so a whole-body offset that moves a vertex past
+an edge's end is refused as `EdgeVanishes`, not as a bare `SM_ERR` (solidcraft#27107). A wrapped
+failure with no offset reason in its causes still passes the kernel's status.
 
 ### 4.3 Room for an inward wall
 
