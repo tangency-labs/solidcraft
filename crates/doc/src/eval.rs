@@ -14998,7 +14998,7 @@ fn over_a_mouth(body: &Body, p: Vec3) -> bool {
     if body.is_mesh() {
         return false;
     }
-    let tol = body.record().tolerance.max(1e-9);
+    let tol = body.tolerance().max(1e-9);
     (0..body.face_count()).any(|face| {
         body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
             && matches!(body.point_within_face_outline(face, p, tol), Ok(Some(_)))

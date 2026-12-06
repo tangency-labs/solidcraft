@@ -56,7 +56,7 @@ fn recharted(surface: &NurbsSurface, boundaries: &[Vec<[f64; 2]>], tolerance: f6
     }
     // Only this fitted subdivision API may use a different nonplanar atlas.
     let body = planar_supported(body)?;
-    if body.record().faces.iter().all(|face| matches!(face.surface, b::Surface::Plane { .. })) {
+    if body.kernel_record().faces.iter().all(|face| matches!(face.surface, b::Surface::Plane { .. })) {
         return Ok((body, 0.0));
     }
     let [[u0, u1], [v0, v1]] = surface.domain();
