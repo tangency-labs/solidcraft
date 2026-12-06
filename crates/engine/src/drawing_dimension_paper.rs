@@ -44,14 +44,15 @@ const SAME_POINT_MM: f64 = 1e-6;
 const STACK_MM: f64 = 7.0;
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
-/// The nearest an ordinate set's line comes to its view's outline when it moves in to keep off another
-/// view: the spacing of the next row of dimensions ([`STACK_MM`]). It moves in [`SET_STEP_MM`] at a time.
-const NEAREST_SET_MM: f64 = STACK_MM;
+/// The minimum offset when moving a dimension set in to fit, equal to the spacing between
+/// rows of dimensions ([`STACK_MM`]).
+pub(crate) const NEAREST_SET_MM: f64 = STACK_MM;
 /// The nearest an ordinate set's line ever stands to its view's outline, whatever its offset: a gap
 /// off the outline where its leaders start, room for a moved number's [`JOG_MM`], and a gap's length
 /// of leader before it, so no leader ends where it starts or runs back towards its point.
 const SHORTEST_SET_MM: f64 = SIZES.gap + JOG_MM + SIZES.gap;
-const SET_STEP_MM: f64 = 1.0;
+/// How far to move a dimension set in at each try.
+pub(crate) const SET_STEP_MM: f64 = 1.0;
 
 /// What a dimension's view draws, centred on the view as its lines are (and turned with it), and the
 /// other views on its sheet: what an ordinate set keeps clear of. The default knows nothing of them,
