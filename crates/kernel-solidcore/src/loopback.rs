@@ -135,6 +135,11 @@ impl LoopbackKernel {
 }
 
 impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
+    /// The loopback is solidcore behind the held interface: it builds what solidcore builds.
+    fn continuity_levels(&self, by: solidcraft_kernel_api::Construction) -> solidcraft_kernel_api::ContinuityLevels {
+        crate::continuity_order::solidcore_levels(by)
+    }
+
     fn backend(&self) -> solidcraft_kernel_api::BackendId {
         solidcraft_kernel_api::BackendId(NAME)
     }

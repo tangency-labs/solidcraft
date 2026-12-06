@@ -31,6 +31,7 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 pub use solidcore_record as record;
 
 pub mod affine;
+pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
@@ -58,6 +59,7 @@ pub mod threads;
 pub mod topology;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
+pub use continuity::{Construction, Continuity, ContinuityLevels};
 pub use curves::{CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;

@@ -12,7 +12,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::kernel::{Construction, Continuity};
+use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OP_LABELS, OPS, op_index};
@@ -233,6 +233,13 @@ pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, va
 /// [`continuity_row`] whose hover text says what each order builds there (`tip`, which names
 /// each order's code), for a choice whose orders stand for constructions (a fillet's corners).
 pub(crate) fn continuity_row_explained(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) {
+    // A saved order the active kernel does not build stays shown and kept, never lowered: the
+    // router hands it to solidcore (counted) or refuses it, naming the kernel.
+    let mut allowed = allowed.to_vec();
+    if !allowed.contains(value) {
+        allowed.push(*value);
+        allowed.sort();
+    }
     let labels: Vec<_> = allowed.iter().map(|order| order.label_id()).collect();
     let mut index = allowed.iter().position(|order| order == value).unwrap_or(0);
     render(host, [Field::choice(id, label, &mut index, &labels).with_help(tip)]);

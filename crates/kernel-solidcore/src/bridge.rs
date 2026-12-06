@@ -23,8 +23,8 @@ use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::continuity_order::Construction;
 pub use crate::continuity_order::Continuity;
+use crate::continuity_order::{BuiltBy, Construction};
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
 

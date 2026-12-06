@@ -21,7 +21,7 @@ use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::continuity_order::{Construction, Continuity};
+use crate::continuity_order::{BuiltBy, Construction, Continuity};
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::text::point_text;
 use crate::{KernelError, PathSeg, PointPath, Result};
