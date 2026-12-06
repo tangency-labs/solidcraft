@@ -83,6 +83,10 @@ pub const TABLE: &[(&str, Class)] = &[
     ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
     ("step", Class::Layer(1)),
+    // solidcore's adapter to the kernel interface (docs/design/kernel-layer.md §12 step 10): the only
+    // crate besides smlib that reaches solidcore beyond its record types; only the router names it
+    ("kernel-solidcore", Class::Layer(1)),
+    // the kernel router: the app's one door to a kernel; names no solidcore crate itself
     ("kernel", Class::Layer(1)),
     ("render", Class::Layer(1)),
     // multibody dynamics (rigid bodies, joints, forces, time integration; geom only)
@@ -160,8 +164,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
     &["gpu", "mcp"],
-    &["smlib", "kernel"],
-    &["step", "kernel"],
+    &["smlib", "kernel-solidcore", "kernel"],
+    &["step", "kernel-solidcore", "kernel"],
     &["kernel", "sketch"],
     &["io", "exchange"],
     &["cadmpeg", "io"],
@@ -287,7 +291,18 @@ pub enum Violation {
         krate: String,
         dep: String,
     },
+    /// A crate other than the router ([`ROUTER_CRATE`]) depends on a kernel's adapter.
+    AdapterOutsideRouter {
+        krate: String,
+        dep: String,
+    },
 }
+
+/// The kernel router (docs/design/kernel-layer.md §1): the one crate that names a kernel's adapter.
+pub const ROUTER_CRATE: &str = "solidcraft-kernel";
+/// The kernels' adapters behind the router: only [`ROUTER_CRATE`] depends on one, in any
+/// dependency kind, so every caller goes through the router.
+pub const ADAPTER_PACKAGES: &[&str] = &["solidcraft-kernel-solidcore"];
 
 /// Kernels built against the kernel interface alone, as an adapter outside this tree would be
 /// (docs/design/kernel-layer.md §12): no dependency but `solidcraft-kernel-api`, so a type an
@@ -339,6 +354,12 @@ impl std::fmt::Display for Violation {
                 write!(
                     f,
                     "{krate} depends on `{dep}`; a probe kernel builds against solidcraft-kernel-api alone: what it needs must come from the kernel interface (docs/design/kernel-layer.md §12)"
+                )
+            }
+            Violation::AdapterOutsideRouter { krate, dep } => {
+                write!(
+                    f,
+                    "{krate} depends on kernel adapter `{dep}`; only the router ({ROUTER_CRATE}, crates/kernel) names an adapter: call the kernel through solidcraft_kernel (docs/design/kernel-layer.md §1)"
                 )
             }
         }
@@ -411,6 +432,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
     out.extend(plugin_reaches_solidcraft(crates));
     out.extend(script_engine_outside_script(crates));
     out.extend(probe_beyond_kernel_api(crates));
+    out.extend(adapter_outside_router(crates));
     out.sort_by_key(|v| v.to_string());
     out.dedup();
     out
@@ -449,6 +471,21 @@ fn probe_beyond_kernel_api(crates: &[Crate]) -> Vec<Violation> {
                 .iter()
                 .filter(|d| d.kind != DepKind::Dev && d.name != "solidcraft-kernel-api" && d.name != c.name)
                 .map(|d| Violation::ProbeBeyondKernelApi { krate: c.name.clone(), dep: d.name.clone() })
+        })
+        .collect()
+}
+
+/// Only the router ([`ROUTER_CRATE`]) depends on a kernel's adapter ([`ADAPTER_PACKAGES`]), in any
+/// dependency kind: the rest of the app calls the kernel through the router's paths.
+fn adapter_outside_router(crates: &[Crate]) -> Vec<Violation> {
+    crates
+        .iter()
+        .filter(|c| c.name != ROUTER_CRATE)
+        .flat_map(|c| {
+            c.deps
+                .iter()
+                .filter(|d| ADAPTER_PACKAGES.contains(&d.name.as_str()) && d.name != c.name)
+                .map(|d| Violation::AdapterOutsideRouter { krate: c.name.clone(), dep: d.name.clone() })
         })
         .collect()
 }
@@ -643,7 +680,7 @@ pub const ADAPTER_LIST: &str = "xtask/kernel-adapter.txt";
 /// The SolidCraft crates that are solidcore's adapter to the kernel interface
 /// (docs/design/kernel-layer.md): only they may depend on solidcore crates beyond
 /// `solidcore-record`.
-pub const ADAPTER_CRATES: &[&str] = &["crates/kernel", "crates/smlib"];
+pub const ADAPTER_CRATES: &[&str] = &["crates/kernel-solidcore", "crates/smlib"];
 
 /// The cadmpeg boundary (RFC 0021 §3.2): `crates/cadmpeg` is the one caller of `solidcore-cadir`,
 /// which reads CADIR into B-rep records and writes records into CADIR. That use is the boundary's
@@ -707,7 +744,7 @@ pub fn adapter_check(crates: &[Crate], allow: &str) -> Vec<String> {
             used.push(key.clone());
             if !listed.contains(&key) {
                 errors.push(format!(
-                    "{} ({}) uses solidcore crate `{}` [{:?}]: only the kernel adapter (crates/kernel) may; take it from solidcraft_kernel::services, or the operation from solidcraft_kernel (docs/design/kernel-layer.md)",
+                    "{} ({}) uses solidcore crate `{}` [{:?}]: only the kernel adapter (crates/kernel-solidcore) may; take it from solidcraft_kernel::services, or the operation from solidcraft_kernel (docs/design/kernel-layer.md)",
                     c.path, c.name, d.name, d.kind
                 ));
             }
@@ -1131,6 +1168,16 @@ mod tests {
                 let v = check(&[c(probe, &[("solidcraft-kernel-api", Normal, true), (dep, kind, workspace)])]);
                 assert!(v.iter().any(|v| matches!(v, Violation::ProbeBeyondKernelApi { dep: d, .. } if d == dep)), "{dep} [{kind:?}]");
             }
+        }
+    }
+
+    #[test]
+    fn only_the_router_names_a_kernel_adapter() {
+        let adapter = "solidcraft-kernel-solidcore";
+        assert!(check(&[c(ROUTER_CRATE, &[(adapter, Normal, true), ("solidcraft-kernel-api", Normal, true)])]).is_empty());
+        for kind in [Normal, Dev, Build] {
+            let v = check(&[c("solidcraft-doc", &[(adapter, kind, true)])]);
+            assert!(v.iter().any(|v| matches!(v, Violation::AdapterOutsideRouter { krate, .. } if krate == "solidcraft-doc")), "{kind:?}: {v:?}");
         }
     }
 

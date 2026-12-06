@@ -1,7 +1,7 @@
 [package]
 include = ["**"]
-name = "solidcraft-kernel"
-description = "SolidCraft B-rep kernel boundary: solids, extrude/revolve/booleans/fillets, meshes, measures and STEP, behind our own API (implemented with solidcore)"
+name = "solidcraft-kernel-solidcore"
+description = "solidcore's adapter to the SolidCraft kernel interface: solids, extrude/revolve/booleans/fillets, meshes, measures and STEP on solidcore (docs/design/kernel-layer.md, §12 step 10)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

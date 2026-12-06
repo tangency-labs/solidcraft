@@ -65,7 +65,7 @@ test, and the body says its order is proven. A copy of the part moved to another
 too. Whether each void really lies inside the outer shell is still the modelling check's to say,
 as for any body.
 
-`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+`benchmark_declared_void_order` (`crates/kernel-solidcore/src/step_in/tests.rs`) reads a solid with 100
 cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
 of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
 20 threads, `profiling` build):
@@ -445,9 +445,9 @@ Cross-part scheduling, parallel B-rep reconstruction and later display meshes re
 Reproduce after compiling, without other builds running:
 
 ```sh
-cargo test -p solidcraft-kernel --profile ci benchmark_independent_step_solids --no-run
+cargo test -p solidcraft-kernel-solidcore --profile ci benchmark_independent_step_solids --no-run
 SOLIDCRAFT_STEP_BENCH_COUNT=512 SOLIDCRAFT_STEP_BENCH_KIND=cylinder \
-  cargo test -p solidcraft-kernel --profile ci benchmark_independent_step_solids \
+  cargo test -p solidcraft-kernel-solidcore --profile ci benchmark_independent_step_solids \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -1061,7 +1061,7 @@ grew with the fit points of its four outer curves, not with the surface. A canop
 `curve_face_gap_bound`, run 864 times.
 
 After the surface is built, each side's drawn curve is proved to lie within its edges'
-tolerance (#16510, `input_gap` in `crates/kernel/src/boundary_network.rs`). The proof took a 3D
+tolerance (#16510, `input_gap` in `crates/kernel-solidcore/src/boundary_network.rs`). The proof took a 3D
 sketch curve as the points the surface is fitted to, 24 for each span of a drawn spline, and
 ran once for every line between two of them. A proof costs the same for a short line as for a
 whole span: 257 nearest-point searches on the surface, the first a global search over its
@@ -1089,7 +1089,7 @@ the `surface.boundary` command:
 The canopy's script is in #26358; every fit point of it is a crossing. The design that showed
 the problem (13 × 7 splines, a 201 × 319 control net) went from 84.9 s to 4.8 s for the whole
 run, 1,056 proofs to 44 (one run each).
-`benchmark_network_of_drawn_splines` (`crates/kernel/src/boundary_network.rs`) builds the
+`benchmark_network_of_drawn_splines` (`crates/kernel-solidcore/src/boundary_network.rs`) builds the
 canopy both ways in one process, alternating: 9.3 s (9.2–9.6) against 0.67 s (0.66–0.70) for
 5 × 4, and 32.6 s (32.5–33.5) against 0.99 s (0.98–1.03) for 13 × 7.
 
@@ -1171,7 +1171,7 @@ are numbered again; faces keep their order, and the history maps each edge to it
 body with other surfaces (cylinders, cones, spheres, tori, revolutions, blends, sweeps) or a
 mirror that also scales still goes through SMLib.
 
-`benchmark_mirror_large_sheet` (`crates/kernel/src/placement_tests.rs`) imports an open sheet of
+`benchmark_mirror_large_sheet` (`crates/kernel-solidcore/src/placement_tests.rs`) imports an open sheet of
 n × n bilinear spline patches from IGES and mirrors it both ways, alternating, three runs each in
 one process (Windows 11, 6 cores, `profiling` build, other builds running), medians and ranges:
 

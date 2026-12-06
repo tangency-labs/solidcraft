@@ -39,6 +39,8 @@ solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-contact = { path = "crates/feature-contact" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
+# solidcore's adapter behind the router (docs/design/kernel-layer.md §1, §12 step 10): only crates/kernel names it
+solidcraft-kernel-solidcore = { path = "crates/kernel-solidcore" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
@@ -316,6 +318,8 @@ opt-level = 3
 [profile.web-release.package.solidcore-tess]
 opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
+opt-level = 3
+[profile.web-release.package.solidcraft-kernel-solidcore]
 opt-level = 3
 # The feature crates that hold geometry maths.
 [profile.web-release.package.solidcraft-feature-sheet-metal]
