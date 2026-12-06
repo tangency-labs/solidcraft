@@ -79,7 +79,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 place(app, ready, point);
                 None
             }
-            None => match edge_pick::pick(app, sheet, point, band) {
+            None => match edge_pick::pick(app, sheet, point, band, true) {
                 Ok(hit) => hit.filter(|(_, edge)| !edge.is_outline()).map(|(view, picked)| Draft { sheet, revision, view, picked }),
                 Err(error) => {
                     app.set_status(error, true);

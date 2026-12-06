@@ -27,7 +27,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// shaded, and a click marks its centre. A click on any other line says what to pick.
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
     if clicked {
-        match edge_pick::pick(app, sheet, point, band) {
+        match edge_pick::pick(app, sheet, point, band, true) {
             Ok(Some((view, edge))) if round(app, &edge) => mark(app, view, &edge),
             Ok(Some(_)) => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
             Ok(None) => {}

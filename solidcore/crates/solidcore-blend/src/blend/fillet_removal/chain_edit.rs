@@ -10,11 +10,12 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
 use crate::error::blend::{BlendFailure, RemovalInput, RemovalRefusal as R, RemovalStop};
 use crate::error::{EntityRef, Failure, Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -461,6 +462,81 @@ fn open_supports(
     Ok(())
 }
 
+/// How near its domain's edge a UV trim may end and still be read as ending on it, relative to
+/// the domain's size: rounding, far below any tolerance.
+const TRIM_ROUNDING: f64 = 1e-9;
+
+/// The UV trim `uv` (over `span`) on `surface` moved off the edge of a closed direction of the
+/// surface's domain where its certified box reaches within rounding ([`TRIM_ROUNDING`]) of that
+/// edge, or past it by no more than that, and the other side leaves room: moved so that it
+/// stays that margin inside. A trim projected onto a closed surface from a point on its seam ends on the
+/// seam's side of the domain, and the lift of a trim is certified only on a part that keeps
+/// inside the domain (past it, a closed surface wraps round); the outward rounding of the
+/// part at the trim's end reaches past the edge. The move is at most twice the margin, far
+/// less than any edge's tolerance, and the removal's check of the result still refuses a
+/// trim it takes off its edge. `None` where the trim keeps that far inside already (or the
+/// direction is open: an open direction does not wrap), has no certified box, runs past by
+/// more, or reaches both edges.
+///
+/// # Errors
+/// Those of the box, the domain and moving the curve.
+fn trim_inside_domain(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    uv: &Curve,
+    span: Extent1d,
+) -> Result<Option<Curve>> {
+    let Some(bounds) = uv.certified_bounding_box(k, &span)? else {
+        return Ok(None);
+    };
+    let dom = surface.natural_uv_domain_with_nurb(k)?;
+    // only a closed direction wraps round past its domain's edge
+    let (closed_u, _) = surface.is_closed(k, &dom, SurfParamType::U, None, false)?;
+    let (closed_v, _) = surface.is_closed(k, &dom, SurfParamType::V, None, false)?;
+    // the step along one direction that keeps [lo, hi] `margin` inside [dlo, dhi], where the
+    // trim's box comes within `margin` of one edge: a lift is certified only on a part whose own
+    // outward rounding stays inside, so a trim inside by less than that is moved too
+    let step = |closed: bool, lo: f64, hi: f64, dlo: f64, dhi: f64| -> Option<f64> {
+        if !closed {
+            return Some(0.0);
+        }
+        let margin = TRIM_ROUNDING * (1.0 + (dhi - dlo).abs());
+        let (low, high) = (lo < dlo + margin, hi > dhi - margin);
+        match (low, high) {
+            (false, false) => Some(0.0),
+            (true, false) => {
+                let d = dlo + margin - lo;
+                (d <= 2.0 * margin && hi + d <= dhi - margin).then_some(d)
+            }
+            (false, true) => {
+                let d = hi - (dhi - margin);
+                (d <= 2.0 * margin && lo - d >= dlo + margin).then_some(-d)
+            }
+            (true, true) => None,
+        }
+    };
+    let (lo, hi) = (bounds.min(), bounds.max());
+    let (Some(du), Some(dv)) = (
+        step(closed_u, lo.x, hi.x, dom.min().x, dom.max().x),
+        step(closed_v, lo.y, hi.y, dom.min().y, dom.max().y),
+    ) else {
+        return Ok(None);
+    };
+    if du == 0.0 && dv == 0.0 {
+        return Ok(None);
+    }
+    let mut moved = uv.clone();
+    let mut by = Axis2Placement::default();
+    by.set_canonical(
+        Point3::new(du, dv, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    )?;
+    moved.transform(k, &by, None)?;
+    moved.convert_to_2d(k)?;
+    Ok(Some(moved))
+}
+
 /// The caller owns the rollback covering recognition, intersection and this edit.
 pub(super) fn remove_chain(
     k: &mut Kernel,
@@ -555,6 +631,25 @@ pub(super) fn remove_chain(
             }
             get_or_create_uv_trim_curve(k, b, use_id, false, false, true)?.status?;
             let f = have(eu::face(b, use_id)?, RemovalInput::EdgeUseFace)?;
+            // A trim that ends where a closed support's seam is can be projected a rounding
+            // step past the seam's side of the domain, where no lift is certified: moved back
+            // inside by that step.
+            let moved = match eu::uv_trim_curve(b, use_id)? {
+                (Some(uv), Some(holder)) => {
+                    trim_inside_domain(k, face_surface(b, f)?, uv, span)?.map(|m| (m, holder))
+                }
+                _ => None,
+            };
+            if let Some((moved, holder)) = moved {
+                eu::set_uv_trim_curve(
+                    b,
+                    holder,
+                    UvTrimCurveArg::New(Box::new(moved)),
+                    0.0,
+                    true,
+                    None,
+                )?;
+            }
             let Some(uv) = eu::uv_trim_curve(b, use_id)?.0 else {
                 return Err(Failure::new(
                     super::OP,
