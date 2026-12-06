@@ -78,6 +78,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             text,
             decimals: 2,
             override_text: None,
+            tolerance: None,
             last_good: None,
             from_model: None,
         })]);
@@ -301,6 +302,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         text: TextPlace::Centred,
         decimals: 1,
         override_text: None,
+        tolerance: None,
         last_good: None,
         from_model: None,
     })]);
@@ -341,6 +343,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         text: TextPlace::Centred,
         decimals: 1,
         override_text: None,
+        tolerance: None,
         last_good: None,
         from_model: None,
     })]);
@@ -387,8 +390,18 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
     };
     let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
     let kind = DimensionKind::Baseline { origin, targets: vec![hole(4), hole(3), hole(5), hole(3)], direction: LinearDirection::Horizontal };
-    let dimension =
-        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    let dimension = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 8.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+    };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
     let set_id = ids::encode(id);
@@ -437,8 +450,18 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
     let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
     let target = ModelPoint { centre: true, ..corner(&["F3:hole|F1:front"]) };
     let kind = DimensionKind::Ordinate { origin, targets: vec![target], direction: LinearDirection::Vertical };
-    let dimension =
-        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    let dimension = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 8.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+    };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
     let set_id = ids::encode(id);
@@ -486,6 +509,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             text: TextPlace::Centred,
             decimals: 1,
             override_text: None,
+            tolerance: None,
             last_good: None,
             from_model: None,
         })]);
@@ -581,6 +605,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         text: TextPlace::Centred,
         decimals: 1,
         override_text: None,
+        tolerance: None,
         last_good: None,
         from_model: None,
     })]);
@@ -1156,4 +1181,47 @@ fn a_corner_reads_its_saved_end_of_first_old_or_new() {
         )
         .is_err()
     );
+}
+
+/// A dimension's tolerance or fit code saves only when set, roundtrips across save/reopen,
+/// leaves older drawings without `tolerance` unchanged, and enforces its validation rules.
+#[test]
+fn a_dimension_tolerance_saves_validates_and_formats() {
+    let (mut d, [linear, length, angle]) = measured();
+    let linear_id = ids::encode(linear);
+    let length_id = ids::encode(length);
+    let angle_id = ids::encode(angle);
+    assert_eq!(dim(&mut file(&d), &linear_id).get("tolerance"), None, "none: not written");
+
+    let at = |d: &Drawing, id| d.dimension_index(id).unwrap();
+    let i = at(&d, linear);
+    Arc::make_mut(&mut d.dimensions[i]).tolerance = Some(DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.1 });
+    let j = at(&d, length);
+    Arc::make_mut(&mut d.dimensions[j]).tolerance = Some(DimensionTolerance::Limits { upper: 80.1, lower: 79.9 });
+    let k = at(&d, angle);
+    Arc::make_mut(&mut d.dimensions[k]).tolerance = Some(DimensionTolerance::PlusMinus { plus: 0.5_f64.to_radians(), minus: 0.25_f64.to_radians() });
+
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &linear_id)["tolerance"], json!({"plus": 0.1, "minus": 0.1}));
+    assert_eq!(dim(&mut v, &length_id)["tolerance"], json!({"upper": 80.1, "lower": 79.9}));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(read, d);
+
+    // An older drawing lacking `tolerance` reads cleanly with `None`.
+    dim(&mut v, &linear_id).as_object_mut().unwrap().remove("tolerance");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimension(linear).unwrap().tolerance, None);
+
+    // Invalid tolerances and unknown fields are refused.
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"plus": 0.1, "minus": -0.1})).contains("upper deviation"));
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"upper": 19.9, "lower": 20.1})).contains("upper limit"));
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"fit": "H99"})).contains("fit class"));
+    assert!(refused(&d, |v| dim(v, &angle_id)["tolerance"] = json!({"fit": "H7"})).contains("angle dimension cannot have an ISO fit"));
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"plus": 0.1, "minus": 0.1, "extra": 1})).starts_with("damaged drawing:"));
+
+    // A fit code is accepted on linear/radial dimensions.
+    let mut with_fit = d.clone();
+    Arc::make_mut(&mut with_fit.dimensions[i]).tolerance = Some(DimensionTolerance::Fit { fit: "H7".into() });
+    with_fit.validate().unwrap();
+    let fit_v = file(&with_fit);
+    assert_eq!(fit_v["dimensions"][i]["tolerance"], json!({"fit": "H7"}));
 }

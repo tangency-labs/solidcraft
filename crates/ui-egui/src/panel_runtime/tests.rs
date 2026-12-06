@@ -14836,6 +14836,46 @@ fn plugin_panels_declared_hidden_stay_out_of_the_dock_until_the_plugin_shows_the
     assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open, "show-panel(true) docks it");
 }
 
+/// The body height the host gives `instance`'s section this frame, and whether it is collapsed.
+fn plugin_panel_body(h: &crate::scenario::Harness, instance: &InstanceId) -> (f32, bool) {
+    let frame = h.app.panel_runtime.as_ref().unwrap().host().unwrap().frame().unwrap();
+    let card = frame.layout.sections.iter().find(|card| card.instance == *instance).expect("the plugin panel is presented");
+    let collapsed = h.app.panel_runtime().unwrap().layout().layout().containing(instance).unwrap().collapsed;
+    (card.outer.size.height - card.header.size.height, collapsed)
+}
+
+#[test]
+fn plugin_panels_docked_beside_a_sized_side_section_get_a_usable_height() {
+    // #26931: a second plugin panel docked into the column of a section the user had sized
+    // showed only its title bar.
+    // A short window, as with display scaling on a laptop.
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1600,"height":600}));
+    h.frames(2);
+    let mut first = plugin_table_snapshot();
+    first.panel.zones = vec![solidcraft_engine::plugin::ui::DockZone::Right];
+    let mut second = first.clone();
+    second.panel.id = "help".into();
+    second.panel.title = "Help".into();
+    let first_id = InstanceId(super::plugin::registration(&first).unwrap().kind.0);
+    let second_id = InstanceId(super::plugin::registration(&second).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, first);
+    h.frames(3);
+    let sized = h.app.panel_runtime().unwrap().layout().layout().containing(&first_id).unwrap().clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::SetSize {
+            section: sized.id.clone(),
+            size: Size { width: sized.size.width, height: 574.4 },
+        }]))
+        .unwrap();
+    h.frames(2);
+    install_plugin_panel(&mut h.app, second);
+    h.frames(3);
+    let (body, collapsed) = plugin_panel_body(&h, &second_id);
+    assert!(!collapsed, "a newly docked plugin panel is open");
+    assert!(body >= 160.0, "a newly docked plugin panel shows its content, got a {body} px body");
+}
+
 #[test]
 fn plugin_panels_failed_open_does_not_starve_a_later_close() {
     let mut h = plugin_panel_harness();
@@ -16980,4 +17020,35 @@ fn designs_opened_one_after_another_keep_their_panels() {
         let count = app.panel_runtime().unwrap().controller_count();
         assert_eq!(*retained.get_or_insert(count), count, "opening {opening}");
     }
+}
+
+#[test]
+fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
+    let mut h = production_content_harness(false, true);
+    assert!(h.app.preferences.agent_follow_opened_tabs, "defaults to true");
+    let action_id = ControlId::new("follow-opened-tabs").unwrap();
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).expect("follow-opened-tabs in Assistant header");
+    assert_eq!(binding.pressed, Some(true));
+
+    let control = h
+        .app
+        .universal_panel_frame()
+        .unwrap()
+        .controls
+        .iter()
+        .find(|c| c.target == HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: id("assistant"), action: action_id.clone() }))
+        .expect("follow-opened-tabs header button is rendered in Assistant panel")
+        .clone();
+    let at = egui::pos2(control.bounds.origin.x + control.bounds.size.width / 2.0, control.bounds.origin.y + control.bounds.size.height / 2.0);
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(!h.app.preferences.agent_follow_opened_tabs, "clicking header icon toggles follow-opened-tabs off");
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.pressed, Some(false));
+
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.preferences.agent_follow_opened_tabs, "clicking header icon again toggles follow-opened-tabs back on");
 }

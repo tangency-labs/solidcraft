@@ -194,6 +194,70 @@ fn a_check_for_inputs_since_changed_is_stopped() {
     assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some(), "the Join of the latest inputs is OK's");
 }
 
+/// Extruded up from the face of a body, the body is the window's Target Body and drawn lit. While
+/// the Join of each new distance runs, the preview is the tool over that lit body; once it is in,
+/// the joined body stands in for it, drawn lit too. On every frame between, a preview is drawn
+/// and the body is lit, so it doesn't flash from lit to unlit at each change of the inputs (in
+/// 0.56 the joined body was drawn unlit, and the body flickered while a distance was typed or
+/// dragged).
+#[test]
+fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
+    let mut h = cube();
+    h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    let started = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": "Sketch1"}}));
+    assert_eq!(started["ok"], true, "{started}");
+    let lit = |h: &Harness| -> usize {
+        let selected = crate::preview::colors(&h.app).selected;
+        let Some(scene) = h.app.preview.slot.lock().ok().and_then(|s| s.clone()) else { return 0 };
+        let scene = scene.merged();
+        scene
+            .tris
+            .chunks(crate::gpu::TRI_SIZE)
+            .filter(|v| {
+                v.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i)))
+                    == Some(selected)
+            })
+            .count()
+    };
+    let joined = |h: &Harness| h.app.preview.replaced.iter().any(|b| b == "Base");
+    let settle = |h: &mut Harness| {
+        let began = Instant::now();
+        while (h.app.preview.busy || h.app.op_check.busy() || !joined(h)) && began.elapsed() < Duration::from_secs(60) {
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    settle(&mut h);
+    assert!(joined(&h), "the joined body stands in for the cube: {:?}", h.app.preview.error);
+    assert!(h.app.highlighted().iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if name == "Base")), "the cube is lit");
+    let mut tool_frames = 0;
+    for distance in ["12 mm", "14 mm", "6 mm"] {
+        if let Some(Kind::Extrude { distance: d, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *d = distance.into();
+        }
+        let began = Instant::now();
+        loop {
+            h.frames(1);
+            let pv = &h.app.preview;
+            assert!(pv.active && pv.error.is_none(), "{distance}: a preview is drawn on every frame ({:?})", pv.error);
+            if joined(&h) {
+                assert!(lit(&h) > 0, "{distance}: the joined body stands in for the lit cube, and is drawn lit");
+            } else {
+                tool_frames += 1;
+                assert!(pv.replaced.is_empty(), "{distance}: the tool alone, over the cube the view lights");
+            }
+            if !h.app.preview.busy && !h.app.op_check.busy() && joined(&h) || began.elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined(&h), "{distance}: the Join of the new distance comes in");
+    }
+    assert!(tool_frames > 0, "the tool shows while the Join of a new distance runs");
+}
+
 #[test]
 fn with_new_body_by_default_the_window_opens_and_stays_in_new_body() {
     assert!(!serde_json::from_value::<crate::prefs::Prefs>(json!({})).unwrap().new_body_default, "off for saved settings without it");

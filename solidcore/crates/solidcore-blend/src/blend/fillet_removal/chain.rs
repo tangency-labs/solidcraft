@@ -12,14 +12,15 @@ use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
 };
 use crate::curve::curve::Curve;
-use crate::curve::ellipse::Ellipse;
+use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
 use crate::error::blend::{BlendFailure, RemovalRefusal as R};
 use crate::error::{Result, SolidError};
 use crate::geom::context::Context;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::math::{det, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::implicit::{curve_lies_on, AnalyticSupport};
 use crate::topology::brep::validation;
@@ -114,6 +115,9 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
     let Some(&first) = group.first() else {
         return Err(defect("a group holds the face it was started from"));
     };
+    if let Some((sections, junctions)) = lens_plan(k, b, group, tol)? {
+        return remove_checked(k, b, &sections, &junctions, tol);
+    }
     if group.len() == 1 {
         return delete_fillet_face(k, b, first, Some(tol));
     }
@@ -127,12 +131,449 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
     for (&id, band) in &bands {
         sections.push(band.plan(k, b, id, tol, &mut junctions)?);
     }
-    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
     let junctions: Vec<_> = junctions.into_values().collect();
-    remove_chain(k, b, &sections, &junctions, tol)?;
+    remove_checked(k, b, &sections, &junctions, tol)
+}
+
+/// [`remove_chain`], checked against the B-rep as it stood before.
+fn remove_checked(
+    k: &mut Kernel,
+    b: &mut Brep,
+    sections: &[Section],
+    junctions: &[Junction],
+    tol: f64,
+) -> Result<()> {
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    remove_chain(k, b, sections, junctions, tol)?;
     b.refresh_cached_topology();
     let found = validation::standing(k, &mut b.clone_standing_for_self()?)?;
     validate_chain(&input, &found)
+}
+
+/// Most steps of the alternating projection that finds a point where two supports meet.
+const MEET_STEPS: usize = 200;
+
+/// The least sine of the angle between two supports' normals where a lens's supports meet
+/// between its rails (2 degrees, the removal's tangency): below it they lie on each other.
+const CROSSING_SINE: f64 = 0.034_899_496_702_500_97;
+
+/// `x` moved onto the quadric `q` along its normal: a plane, a sphere or a cylinder.
+/// `None` for another kind, or for a point on a sphere's centre or a cylinder's axis.
+fn onto(q: &BlendQuadric, x: Point3) -> Option<Point3> {
+    match q.kind {
+        QuadricKind::Plane | QuadricKind::Sphere | QuadricKind::Cylinder => q.foot(x),
+        _ => None,
+    }
+}
+
+/// The sharp edge of a lens ([`lens_plan`]): an arc of the plane section of a cylinder, about
+/// `centre`, `rx` along `x` and `ry` along `y`, from the angle `start` (degrees) through `sweep`
+/// more. A place on it is its angle past `start`, `0` to `sweep`.
+struct Conic {
+    centre: Point3,
+    x: Vec3,
+    y: Vec3,
+    rx: f64,
+    ry: f64,
+    start: f64,
+    sweep: f64,
+}
+
+impl Conic {
+    /// The plane section of the cylinder `cyl` through `pa`, `q` and `pz` (all on it), as the
+    /// arc from `pa` through `q` to `pz`. `None` where the plane runs along the axis or the
+    /// points do not span it.
+    fn through(cyl: &BlendQuadric, pa: Point3, q: Point3, pz: Point3) -> Option<Self> {
+        let n = (pz - pa).cross(q - pa).unitize().ok()?;
+        let tilt = cyl.dir.dot(n);
+        if tilt.abs() <= EFF_ZERO {
+            return None;
+        }
+        let centre = cyl.point + cyl.dir * ((pa - cyl.point).dot(n) / tilt);
+        // The minor axis lies square to the axis and the plane, the cylinder's radius long; the
+        // major axis is square to it in the plane, longer by the tilt.
+        let (x, rx, ry) = match cyl.dir.cross(n).unitize() {
+            Ok(minor) => (minor, cyl.radius, cyl.radius / tilt.abs()),
+            // The plane square to the axis: a circle.
+            Err(_) => ((pa - centre).unitize().ok()?, cyl.radius, cyl.radius),
+        };
+        let mut conic = Self {
+            centre,
+            x,
+            y: n.cross(x),
+            rx,
+            ry,
+            start: 0.0,
+            sweep: 0.0,
+        };
+        // From `pa`, through `q`, to `pz`.
+        conic.start = conic.angle(pa);
+        if conic.along(q) > conic.along(pz) {
+            conic.y = -conic.y;
+            conic.start = conic.angle(pa);
+        }
+        conic.sweep = conic.along(pz);
+        (conic.sweep > EFF_ZERO).then_some(conic)
+    }
+
+    /// The angle of `p` about the centre, in degrees.
+    fn angle(&self, p: Point3) -> f64 {
+        let w = p - self.centre;
+        det::atan2(w.dot(self.y) / self.ry, w.dot(self.x) / self.rx).to_degrees()
+    }
+
+    /// How far past `start` the angle of `p` is, `0` to `360` degrees.
+    fn along(&self, p: Point3) -> f64 {
+        (self.angle(p) - self.start).rem_euclid(360.0)
+    }
+
+    /// The point `t` degrees past `start`.
+    fn point(&self, t: f64) -> Point3 {
+        let (s, c) = det::sin_cos((self.start + t).to_radians());
+        self.centre + self.x * (self.rx * c) + self.y * (self.ry * s)
+    }
+
+    /// Where the arc crosses the plane through `o` square to `m`, strictly between its ends:
+    /// the crossing nearest `near`. `None` where it does not cross there.
+    fn crossing(&self, o: Point3, m: Vec3, near: Point3) -> Option<f64> {
+        let (a, b) = (self.rx * self.x.dot(m), self.ry * self.y.dot(m));
+        let c = (self.centre - o).dot(m);
+        let r = det::hypot(a, b);
+        if r <= EFF_ZERO {
+            return None;
+        }
+        let ratio = -c / r;
+        if ratio.abs() > 1.0 + EFF_ZERO {
+            return None;
+        }
+        let (phi, half) = (det::atan2(b, a), det::acos(ratio.clamp(-1.0, 1.0)));
+        let inside = EFF_ZERO * (1.0 + self.sweep);
+        [phi + half, phi - half]
+            .into_iter()
+            .map(|angle| (angle.to_degrees() - self.start).rem_euclid(360.0))
+            .filter(|t| *t > inside && *t < self.sweep - inside)
+            .min_by(|s, t| {
+                self.point(*s)
+                    .distance(near)
+                    .total_cmp(&self.point(*t).distance(near))
+            })
+    }
+
+    /// The piece of the arc from `from` to `to` degrees past `start`, running that way.
+    fn piece(&self, k: &Kernel, from: f64, to: f64) -> Result<Curve> {
+        let options = EllipseOptions {
+            dim: 3,
+            nurb: None,
+            inside_out: false,
+        };
+        // Made running forwards, from an angle in [0, 360), and turned round by the ellipse's
+        // own reversal where it is to run backwards.
+        let (lo, hi) = if from < to { (from, to) } else { (to, from) };
+        let first = (self.start + lo).rem_euclid(360.0);
+        let span = Extent1d::from_min_max(first, first + (hi - lo));
+        let mut curve = Curve::from(Ellipse::new(
+            k,
+            self.centre,
+            self.x,
+            self.y,
+            span,
+            self.rx,
+            self.ry,
+            &options,
+        )?);
+        if from > to {
+            let ivl = curve.natural_interval();
+            curve.reverse_parameterization(k, &ivl)?;
+        }
+        Ok(curve)
+    }
+}
+
+/// Where the arc `conic` crosses the cross edge `e` (from `v0` to `v1`) a lens's sections share:
+/// in the plane the edge lies in (a rolling ball's arc), or, for a straight edge, the plane
+/// through it and a side edge at its end that the removal runs on to the sharp corner. `None`
+/// where no such plane is found or the arc does not cross it between its ends.
+fn cross_along(
+    k: &Kernel,
+    b: &Brep,
+    conic: &Conic,
+    e: EdgeId,
+    [v0, v1]: [VertexId; 2],
+    strip: &BTreeSet<EdgeId>,
+) -> Result<Option<f64>> {
+    let (p0, p1) = (vertex::point(b, v0)?, vertex::point(b, v1)?);
+    let mid = edge_curve(b, e)?.evaluate_point(k, edge::interval(b, e)?.mid())?;
+    let mut normal = (p1 - p0).cross(mid - p0).unitize().ok();
+    if normal.is_none() {
+        'ends: for v in [v0, v1] {
+            for side in vertex::edges(b, v, None)? {
+                if strip.contains(&side) {
+                    continue;
+                }
+                let Ok([a, z]) = endpoints(b, side) else {
+                    continue;
+                };
+                let far = vertex::point(b, if a == v { z } else { a })?;
+                if let Ok(n) = (p1 - p0).cross(far - p0).unitize() {
+                    normal = Some(n);
+                    break 'ends;
+                }
+            }
+        }
+    }
+    Ok(normal.and_then(|m| conic.crossing(p0, m, mid)))
+}
+
+/// Not upstream: a round or chamfer that narrows to nothing at both ends, such as the one along
+/// half a mitre's ellipse between two tubes, which ends where the tubes are tangent. It is one
+/// face whose two edges (the rails) share both their vertices, or a strip of faces, each with
+/// one rail on each of the same two supports, sharing a cross edge with the next (a tube's
+/// seam splits the round there), its end faces' rails meeting at a tip. The supports, two
+/// quadrics of which one is a cylinder, meet from tip to tip along a plane section of the
+/// cylinder: the sharp edge, exact and proved to lie on both supports, cut where it crosses
+/// each cross edge's plane. Each face is planned as a strip section, the tips staying where
+/// they are and each cross edge closing to its point on the sharp edge, the side edges there
+/// run on to it. `None` where the group is not such a lens, its supports are of other kinds,
+/// or they do not meet along such a conic.
+fn lens_plan(
+    k: &Kernel,
+    b: &Brep,
+    group: &BTreeSet<FaceId>,
+    tol: f64,
+) -> Result<Option<(Vec<Section>, Vec<Junction>)>> {
+    // Each face's rails, with the supports across them, and the edges it shares with the group.
+    let mut faces = Vec::new();
+    let mut strip = BTreeSet::new();
+    for &f in group {
+        let (mut rails, mut cross) = (Vec::new(), Vec::new());
+        for e in face::p4::edges(b, f, None, false, None)? {
+            let Ok(other) = neighbour(b, e, f) else {
+                return Ok(None);
+            };
+            if group.contains(&other) {
+                cross.push(e);
+            } else {
+                rails.push((e, other));
+            }
+            strip.insert(e);
+        }
+        faces.push((f, rails, cross));
+    }
+    let Some((_, first, _)) = faces.first() else {
+        return Ok(None);
+    };
+    let [(_, s0), (_, s1)] = *first.as_slice() else {
+        return Ok(None);
+    };
+    if s0 == s1 {
+        return Ok(None);
+    }
+    // Each face's rails, the one on `s0` first, with their ends; the tips where two rails of
+    // one face meet.
+    let mut tips: Vec<VertexId> = Vec::new();
+    let mut planned = Vec::new();
+    for (f, rails, cross) in &faces {
+        let [(ea, fa), (eb, fb)] = *rails.as_slice() else {
+            return Ok(None);
+        };
+        let [r0, r1] = if (fa, fb) == (s0, s1) {
+            [ea, eb]
+        } else if (fa, fb) == (s1, s0) {
+            [eb, ea]
+        } else {
+            return Ok(None);
+        };
+        if r0 == r1 {
+            return Ok(None);
+        }
+        let (Ok(e0), Ok(e1)) = (endpoints(b, r0), endpoints(b, r1)) else {
+            return Ok(None);
+        };
+        let shared: Vec<VertexId> = e0.iter().copied().filter(|v| e1.contains(v)).collect();
+        if shared.len() + cross.len() != 2 {
+            return Ok(None);
+        }
+        for v in shared {
+            if !tips.contains(&v) {
+                tips.push(v);
+            }
+        }
+        planned.push((*f, [r0, r1], [e0, e1], cross.clone()));
+    }
+    let [ta, tz] = *tips.as_slice() else {
+        return Ok(None);
+    };
+    let surfaces = [face_surface(b, s0)?, face_surface(b, s1)?];
+    let quadric = |s: &crate::surface::surface::Surface| {
+        BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
+    };
+    // a support off its quadric is no lens's; a stop asked for is passed on
+    let (q0, q1) = match (quadric(surfaces[0]), quadric(surfaces[1])) {
+        (Ok(q0), Ok(q1)) => (q0, q1),
+        (Err(e), _) | (_, Err(e)) if e.is_cancelled() => return Err(e),
+        _ => return Ok(None),
+    };
+    let Some(cyl) = [q0, q1]
+        .into_iter()
+        .find(|q| q.kind == QuadricKind::Cylinder)
+    else {
+        return Ok(None);
+    };
+    // Where the supports meet between the first face's rails: from halfway between the rails'
+    // middles, moved onto each support in turn until it stays put.
+    let Some((_, [m0, m1], _, _)) = planned.first() else {
+        return Ok(None);
+    };
+    let middle = |e: EdgeId| -> Result<Point3> {
+        edge_curve(b, e)?.evaluate_point(k, edge::interval(b, e)?.mid())
+    };
+    let mut q = (middle(*m0)? + middle(*m1)?) * 0.5;
+    for _ in 0..MEET_STEPS {
+        let Some(next) = onto(&q0, q).and_then(|on0| onto(&q1, on0)) else {
+            return Ok(None);
+        };
+        let moved = next.distance(q);
+        q = next;
+        if moved <= tol * 1e-3 {
+            break;
+        }
+    }
+    let on_both = |p: Point3| {
+        [q0, q1]
+            .iter()
+            .all(|s| onto(s, p).is_some_and(|f| f.distance(p) <= tol))
+    };
+    let (pa, pz) = (vertex::point(b, ta)?, vertex::point(b, tz)?);
+    if !(on_both(q) && on_both(pa) && on_both(pz)) {
+        return Ok(None);
+    }
+    // The supports cross there, not two pieces of one surface lying on each other.
+    let normal = |s: &BlendQuadric| match s.kind {
+        QuadricKind::Plane => Some(s.dir),
+        QuadricKind::Sphere => (q - s.point).unitize().ok(),
+        QuadricKind::Cylinder => (q - s.point - s.dir * (q - s.point).dot(s.dir))
+            .unitize()
+            .ok(),
+        _ => None,
+    };
+    let (Some(n0), Some(n1)) = (normal(&q0), normal(&q1)) else {
+        return Ok(None);
+    };
+    if n0.cross(n1).length() <= CROSSING_SINE {
+        return Ok(None);
+    }
+    let Some(conic) = Conic::through(&cyl, pa, q, pz) else {
+        return Ok(None);
+    };
+    if conic.point(0.0).distance(pa) > tol || conic.point(conic.sweep).distance(pz) > tol {
+        return Err(defect("a lens's sharp edge runs from tip to tip"));
+    }
+    // Each cross edge closes to where the sharp edge crosses it.
+    let mut junctions: BTreeMap<EdgeId, (Junction, f64)> = BTreeMap::new();
+    for (_, _, _, cross) in &planned {
+        for &e in cross {
+            if junctions.contains_key(&e) {
+                continue;
+            }
+            let Ok(vertices) = endpoints(b, e) else {
+                return Ok(None);
+            };
+            let Some(t) = cross_along(k, b, &conic, e, vertices, &strip)? else {
+                return Ok(None);
+            };
+            let point = conic.point(t);
+            junctions.insert(
+                e,
+                (
+                    Junction {
+                        cross_edge: e,
+                        vertices,
+                        point,
+                    },
+                    t,
+                ),
+            );
+        }
+    }
+    // A rail's end: a tip, or a vertex of a cross edge of its face, as its place on the arc.
+    let along = |v: VertexId, cross: &[EdgeId]| -> Option<f64> {
+        if v == ta {
+            return Some(0.0);
+        }
+        if v == tz {
+            return Some(conic.sweep);
+        }
+        cross
+            .iter()
+            .filter_map(|e| junctions.get(e))
+            .find(|(j, _)| j.vertices.contains(&v))
+            .map(|(_, t)| *t)
+    };
+    let Some(supports) = surfaces
+        .into_iter()
+        .map(AnalyticSupport::of)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let mut sections = Vec::new();
+    for (face_id, [r0, r1], [e0, e1], cross) in &planned {
+        let [start0, end0] = *e0;
+        let [start1, _] = *e1;
+        let (Some(from), Some(to), Some(other)) = (
+            along(start0, cross),
+            along(end0, cross),
+            along(start1, cross),
+        ) else {
+            return Ok(None);
+        };
+        if (from - to).abs() <= EFF_ZERO {
+            return Ok(None);
+        }
+        let sharp = conic.piece(k, from, to)?;
+        let ivl = sharp.natural_interval();
+        if sharp
+            .evaluate_point(k, ivl.min())?
+            .distance(conic.point(from))
+            > tol
+            || sharp
+                .evaluate_point(k, ivl.max())?
+                .distance(conic.point(to))
+                > tol
+        {
+            return Err(defect(
+                "a lens's sharp edge piece ends where its section was cut",
+            ));
+        }
+        // Proved to lie on both supports along its whole length, as a chain's sharp edge is.
+        let net = own(
+            bspline_part_with_nurb(&sharp)?,
+            "an ellipse just made has a B-spline part",
+        )?;
+        for support in &supports {
+            if !curve_lies_on(&net, &support.implicit())? {
+                return Ok(None);
+            }
+        }
+        let (t0, t1) = (edge::tolerance(b, *r0)?, edge::tolerance(b, *r1)?);
+        if ![t0, t1].iter().all(|t| t.is_finite() && *t >= 0.0) {
+            return Err(refused(R::RailTrimOutsideTolerance));
+        }
+        sections.push(Section {
+            face: *face_id,
+            rails: [*r0, *r1],
+            rail_tolerance: t0.min(t1),
+            sharp,
+            // The second rail starts at the same end of the section as the first.
+            rail_orientation: if (other - from).abs() < (other - to).abs() {
+                OrientType::Same
+            } else {
+                OrientType::Opposite
+            },
+        });
+    }
+    let junctions = junctions.into_values().map(|(j, _)| j).collect();
+    Ok(Some((sections, junctions)))
 }
 
 fn validate_chain(input: &validation::Standing, found: &validation::Standing) -> Result<()> {

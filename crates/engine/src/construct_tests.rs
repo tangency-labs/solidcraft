@@ -763,6 +763,188 @@ fn plane_along_a_path() {
 }
 
 #[test]
+fn along_path_with_chain_runs_around_a_rounded_rim() {
+    // A 40 × 30 × 20 box with its upright edges rounded (radius 5): its top rim is eight edges,
+    // four lines and four quarter circles, each continuing the next tangentially (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    let rim = json!({"edge": [20, 0, 20]});
+    for (name, t) in [("Start", 0.0), ("End", 1.0), ("Half", 0.5)] {
+        run(&mut s, "construct.point.along_path", json!({"path": rim, "t": t, "chain": true, "name": name}));
+    }
+    run(&mut s, "construct.point.along_path", json!({"path": rim, "t": 0.5, "name": "Alone"}));
+    let (start, end, half) = (point(&s, "Start"), point(&s, "End"), point(&s, "Half"));
+    // The closed chain starts at an end of the picked edge and comes back to it.
+    assert!(near(start, end), "{start:?} {end:?}");
+    assert!(near(start, Vec3::new(5.0, 0.0, 20.0)) || near(start, Vec3::new(35.0, 0.0, 20.0)), "{start:?}");
+    // Halfway round (by length), the rim is at the point opposite through the box's middle.
+    assert!(near(half, Vec3::new(40.0 - start.x, 30.0, 20.0)), "{start:?} {half:?}");
+    // Without the chain, the picked edge alone is the path.
+    assert!(near(point(&s, "Alone"), Vec3::new(20.0, 0.0, 20.0)), "{:?}", point(&s, "Alone"));
+    // A plane along the chain there is square to the back edge.
+    run(&mut s, "construct.plane.along_path", json!({"path": rim, "t": 0.5, "chain": true, "name": "Across"}));
+    let p = plane(&s, "Across");
+    assert!(parallel(p.normal(), Vec3::X) && on_plane(&p, half), "{p:?}");
+    // `chain` takes only true or false.
+    assert!(s.execute("construct.plane.along_path", &json!({"path": rim, "chain": "yes"})).is_err());
+}
+
+#[test]
+fn along_path_with_chain_runs_from_end_to_end_of_an_open_chain() {
+    // One upright edge of a 40 × 30 × 20 box rounded (radius 5): the rim's quarter circle runs on
+    // smoothly into the front edge (35 long) and the left edge (25 long), and both of those meet
+    // the next edges at a corner, so the chain is open (#26900). Picked on the quarter circle.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
+    let h = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let arc = json!({"edge": [h, h, 20]});
+    for (name, t) in [("Start", 0.0), ("End", 1.0), ("Half", 0.5)] {
+        run(&mut s, "construct.point.along_path", json!({"path": arc, "t": t, "chain": true, "name": name}));
+    }
+    let (start, end, half) = (point(&s, "Start"), point(&s, "End"), point(&s, "Half"));
+    // The ends are the chain's far ends, one each.
+    let (left, front) = (Vec3::new(0.0, 30.0, 20.0), Vec3::new(40.0, 0.0, 20.0));
+    assert!(near(start, left) && near(end, front) || near(start, front) && near(end, left), "{start:?} {end:?}");
+    // Halfway by length (60 + 2.5π long in all) is on the front edge, the same either way round.
+    let total = 60.0 + 2.5 * std::f64::consts::PI;
+    assert!(near(half, Vec3::new(40.0 - total / 2.0, 0.0, 20.0)), "{half:?}");
+}
+
+#[test]
+fn plane_along_a_path_can_lie_along_it_and_touch_the_wall() {
+    // The cylinder's top rim (radius 5 about (60, 0), at z = 10): a plane along it at any
+    // position touches the cylinder, its normal pointing out from the axis (#26900).
+    let mut s = part();
+    let rim = json!({"edge": [65, 0, 10]});
+    for (name, t) in [("Quarter", 0.25), ("Half", 0.5)] {
+        run(&mut s, "construct.plane.along_path", json!({"path": rim, "t": t, "orientation": "along", "name": name}));
+        let p = plane(&s, name);
+        let axis = Vec3::new(60.0, 0.0, 10.0);
+        let n = p.normal();
+        assert!(n.z.abs() < 1e-6, "{name}: {p:?}");
+        assert!(((p.origin - axis).dot(n) - 5.0).abs() < 1e-3, "{name}: {p:?}");
+    }
+    // Across (the default) still stands square to the rim there.
+    run(&mut s, "construct.plane.along_path", json!({"path": rim, "t": 0.25, "orientation": "across", "name": "Across"}));
+    let across = plane(&s, "Across");
+    assert!(((across.origin - Vec3::new(60.0, 0.0, 10.0)).dot(across.normal())).abs() < 1e-3, "{across:?}");
+    // A straight edge spans no plane to lie in, and only the two words are taken.
+    assert!(s.execute("construct.plane.along_path", &json!({"path": {"edge": [20, 0, 0]}, "orientation": "along"})).is_err());
+    assert!(s.execute("construct.plane.along_path", &json!({"path": rim, "orientation": "sideways"})).is_err());
+}
+
+#[test]
+fn plane_along_a_chain_lies_against_the_back_wall_at_the_back_edges_middle() {
+    // The rounded box's rim as a chain, from an end of the front edge: the front edge (30), a
+    // quarter circle (2.5π), a side (20), another quarter circle and half the back edge (15) on,
+    // (65 + 5π) of its 100 + 10π, is the back edge's middle. A plane lying along the rim there
+    // is the back wall's plane, facing +Y, out of the part, with its x axis along the edge
+    // (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    let pi = std::f64::consts::PI;
+    let t = (65.0 + 5.0 * pi) / (100.0 + 10.0 * pi);
+    run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [20, 0, 20]}, "t": t, "chain": true, "orientation": "along", "name": "Back"}));
+    let p = plane(&s, "Back");
+    assert!(near(p.origin, Vec3::new(20.0, 30.0, 20.0)) && parallel(p.normal(), Vec3::Y) && p.normal().y > 0.0, "{p:?}");
+    assert!(parallel(p.x, Vec3::X), "{p:?}");
+}
+
+#[test]
+fn plane_along_a_holes_rim_faces_out_of_the_material() {
+    // A hole of radius 5 through the box at (20, 15): its top rim is a loop like a post's, but
+    // the part is outside it, so a plane lying along the rim touches the hole's wall facing in,
+    // towards the axis (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "profiles": [0], "distance": 20, "operation": "cut", "targets": ["Box"]}));
+    for (name, t) in [("Quarter", 0.25), ("Half", 0.5)] {
+        run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [25, 15, 20]}, "t": t, "orientation": "along", "name": name}));
+        let p = plane(&s, name);
+        let axis = Vec3::new(20.0, 15.0, 20.0);
+        let n = p.normal();
+        assert!(n.z.abs() < 1e-6 && ((axis - p.origin).dot(n) - 5.0).abs() < 1e-3, "{name}: {p:?}");
+    }
+}
+
+#[test]
+fn plane_along_a_hollow_round_faces_out_of_the_material_alone_or_in_its_chain() {
+    // The U's notch corner at (40, 15), rounded (radius 4) about (36, 19) in the notch: picked
+    // alone, the round turns towards the notch, but the plane along it still lies against the
+    // round and faces out of the part, into the notch, as it does in the whole rim's chain.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40], [40, 40], [40, 15], [20, 15], [20, 40], [0, 40], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "U", "profiles": [0], "distance": 20, "body_name": "U"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 4}));
+    let h = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let middle = Vec3::new(36.0 + h, 19.0 - h, 20.0);
+    run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [middle.x, middle.y, 20]}, "t": 0.5, "orientation": "along", "name": "Round"}));
+    let p = plane(&s, "Round");
+    let into_notch = Vec3::new(-1.0, 1.0, 0.0);
+    assert!(near(p.origin, middle) && parallel(p.normal(), into_notch) && p.normal().dot(into_notch) > 0.0, "{p:?}");
+    // In its chain, the notch's floor (16 long), the round (2π) and the notch's right wall (21),
+    // halfway (18.5 + π) is on the round from either end: the plane there faces its centre.
+    run(
+        &mut s,
+        "construct.plane.along_path",
+        json!({"path": {"edge": [middle.x, middle.y, 20]}, "t": 0.5, "chain": true, "orientation": "along", "name": "Chained"}),
+    );
+    let p = plane(&s, "Chained");
+    let centre = Vec3::new(36.0, 19.0, 20.0);
+    assert!(p.normal().z.abs() < 1e-6 && ((centre - p.origin).dot(p.normal()) - 4.0).abs() < 1e-3, "{p:?}");
+}
+
+#[test]
+fn plane_along_an_s_curve_lies_in_its_plane() {
+    // An S (a cubic Bézier, point-symmetric about (15, 0)) bends one way and then the other as
+    // much, but it still lies in one plane: a plane along it there stands square to that plane.
+    // At its middle it runs along (2, -1, 0), so the plane faces along ±(1, 2, 0) (#26900).
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let curve = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "S", "curve": curve}, "t": 0.5, "orientation": "along", "name": "Mid"}));
+    let p = plane(&s, "Mid");
+    assert!(near(p.origin, Vec3::new(15.0, 0.0, 0.0)) && parallel(p.normal(), Vec3::new(1.0, 2.0, 0.0)), "{p:?}");
+}
+
+#[test]
+fn plane_along_a_loop_faces_out_on_a_hollow_stretch_too() {
+    // A U, 60 × 40 with a notch 20 wide and 25 deep, all its upright edges rounded (radius 4), so
+    // its top rim is one closed chain. The notch's floor is a hollow stretch of the rim, closer
+    // to the U's middle than its ends, and the plane along it there faces out of the U, into the
+    // notch (+Y), not into the part (#26900). The chain starts on the picked edge (the floor, 20 - 2 × 4
+    // long), so the floor's middle is at 6 of the rim's 186 + 16π.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40], [40, 40], [40, 15], [20, 15], [20, 40], [0, 40], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "U", "profiles": [0], "distance": 20, "body_name": "U"}));
+    let upright = [[0, 0, 10], [60, 0, 10], [60, 40, 10], [40, 40, 10], [40, 15, 10], [20, 15, 10], [20, 40, 10], [0, 40, 10]];
+    run(&mut s, "solid.fillet", json!({"edges": upright, "radius": 4}));
+    let t = 6.0 / (186.0 + 16.0 * std::f64::consts::PI);
+    run(
+        &mut s,
+        "construct.plane.along_path",
+        json!({"path": {"edge": [30, 15, 20]}, "t": t, "chain": true, "orientation": "along", "name": "Floor"}),
+    );
+    let p = plane(&s, "Floor");
+    assert!(near(p.origin, Vec3::new(30.0, 15.0, 20.0)), "{p:?}");
+    assert!(parallel(p.normal(), Vec3::Y) && p.normal().y > 0.0, "{p:?}");
+}
+
+#[test]
 fn construction_on_a_3d_wire_ignores_its_sketch_plane_and_follows_edits() {
     let mut s = Session::default();
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"origin":[100,200,300],"x_dir":[0,1,0],"y_dir":[0,0,1]}}))["sketch"].as_u64().unwrap();

@@ -195,8 +195,8 @@ mod tests {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1]})).unwrap();
         let original = app.session.forms_prototype.as_ref().unwrap().cage.clone();
-        app.services.pick_open = Some(Box::new(|ext| {
-            assert_eq!(ext, ["blend"]);
+        app.services.pick_open = Some(Box::new(|groups| {
+            assert_eq!(crate::OpenFilter::every(groups), ["blend"]);
             Box::pin(std::future::ready(None))
         }));
         app.services.pick_save = Some(Box::new(|name, ext| {
@@ -305,8 +305,8 @@ mod tests {
         h.app.services.pick_open = Some(Box::new({
             let answer = answer_open.clone();
             let calls = open_calls.clone();
-            move |extensions| {
-                assert_eq!(extensions, ["blend"]);
+            move |groups| {
+                assert_eq!(crate::OpenFilter::every(groups), ["blend"]);
                 calls.set(calls.get() + 1);
                 let answer = answer.clone();
                 let path = open_path.clone();

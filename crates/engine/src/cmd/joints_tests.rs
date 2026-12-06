@@ -2945,6 +2945,20 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     pin(&mut s, "revolute", "Azimuth", "Pedestal", "Turret", Vec3::new(51.0, 1.0, 2.0), Vec3::Z);
     let corner = Vec3::new(52.0, 0.0, 2.0);
     let start = place(&s, "Turret", corner);
+    // Author the study and route before driving any joint. In particular, a rebuild during
+    // authoring must not consume the new value stored by a drive that didn't move the turret.
+    let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
+    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
+    let fixed = Vec3::new(0.0, 0.0, 2.0);
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Turret cable", "anchors": [
+            {"occurrence": [], "point": [fixed.x, fixed.y, fixed.z]},
+            {"occurrence": "Turret", "point": [start.x, start.y, start.z]}
+        ]}),
+    );
+    assert!(near(place(&s, "Turret", corner), start), "authoring must not move the turret");
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 30, "quiet": true}));
     assert_eq!((&r["moved"], &r["unconnected"]), (&json!(false), &json!("Pedestal:1")), "{r}");
     assert!(r["reason"].as_str().is_some_and(|w| w.starts_with("Pedestal:1 is not connected to anything grounded")), "{r}");
@@ -2954,15 +2968,46 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     assert!(near(place(&s, "Turret", corner), start));
     let l = run(&mut s, "joint.list", json!({}));
     assert_eq!(l["floating"], json!([{"occurrences": ["Pedestal:1", "Turret:1"], "joints": ["Azimuth"]}]), "{l}");
+    // Editing a route changes no joint inputs and must not start applying the stored angle.
+    let placed = s.doc.occurrences.clone();
+    run(&mut s, "route.edit", json!({"route": "Turret cable", "name": "Cable"}));
+    assert_eq!(s.doc.occurrences, placed, "renaming a route moved the turret");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.occurrences, placed, "undoing a rename moved the turret");
+    let anchors = json!([{"occurrence": [], "point": [0, 0, 2]}, {"occurrence": "Turret", "point": [start.x, start.y, start.z]}]);
+    let extra = run(&mut s, "route.create", json!({"name": "Extra", "anchors": anchors}));
+    assert_eq!(s.doc.occurrences, placed, "creating a route moved the turret");
+    run(&mut s, "route.delete", json!({"route": extra["route"]}));
+    assert_eq!(s.doc.occurrences, placed, "deleting a route moved the turret");
+    for cmd in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        run(&mut s, cmd, json!({}));
+        assert_eq!(s.doc.occurrences, placed, "{cmd} of a route edit moved the turret");
+    }
+    assert_eq!(s.doc.cable_routes.len(), 1);
     // A study keying both joints moves the arm and says the turret can't move.
-    let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
-    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
     let r = run(&mut s, "motion.play", json!({"study": "Scan", "step": 10, "quiet": true}));
     assert_eq!(r["moved"], true, "{r}");
     let unmoved = r["unmoved"].as_array().cloned().unwrap_or_default();
     assert!(unmoved.len() == 1 && unmoved[0]["name"] == "Azimuth" && unmoved[0]["reason"].as_str().is_some_and(|w| w.contains("Pedestal:1")), "{r}");
     // Quiet: only the arm, which moved, has its pose in the answer.
     assert_eq!(r["positions"].as_array().map(|p| p.iter().map(|x| x["occurrence"].clone()).collect::<Vec<_>>()), Some(vec![json!("Arm:1")]), "{r}");
+    // Playback and a sampled check must agree about the floating part after the
+    // command's refresh, not just in the reply built before the refresh.
+    assert!(near(place(&s, "Turret", corner), start), "playback moved the turret after reporting it unmoved");
+    let checked = run(&mut s, "route.check", json!({"route": "Turret cable", "study": "Scan", "samples": 2}));
+    let lengths = checked["lengths_mm"].as_array().unwrap();
+    assert_eq!(lengths.len(), 2, "both study poses must be reached: {checked}");
+    let length = start.dist(fixed);
+    for value in lengths {
+        assert!((value.as_f64().unwrap() - length).abs() < 1e-9, "a floating turret cannot change the route: {checked}");
+    }
+    for step in [0, 10] {
+        run(&mut s, "motion.play", json!({"study": "Scan", "step": step}));
+        let listed = run(&mut s, "route.list", json!({}));
+        let point = listed["routes"][0]["anchors"][1]["at"].as_array().unwrap();
+        let at = Vec3::new(point[0].as_f64().unwrap(), point[1].as_f64().unwrap(), point[2].as_f64().unwrap());
+        assert!(near(at, start), "the route anchor moved at step {step}: {listed}");
+    }
     // Fixed to the chassis, the pedestal is placed and the turret turns.
     run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Chassis", "b": "Pedestal", "name": "Mount"}));
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 60}));
