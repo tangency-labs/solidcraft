@@ -183,7 +183,9 @@ pub fn plan_levels(span: [f64; 2], levels: &Levels) -> Result<Vec<(f64, [f64; 2]
             if at.len() > MAX_LEVELS {
                 return Err(invalid("more planes than the most one call sections"));
             }
-            if at.iter().any(|l| !l.is_finite()) || at.iter().zip(at.iter().skip(1)).any(|(a, b)| !(a < b)) {
+            if at.iter().any(|l| !l.is_finite())
+                || at.iter().zip(at.iter().skip(1)).any(|(a, b)| !(a < b))
+            {
                 return Err(invalid("levels that are not finite and increasing"));
             }
             Ok(at.iter().map(|&l| (l, [l, l])).collect())
@@ -253,10 +255,7 @@ pub fn slices_along(
         };
         for (r, region) in slice.regions.iter().enumerate() {
             let held = match below {
-                Some(s) => s
-                    .regions
-                    .iter()
-                    .any(|q| regions_overlap(q, region, tol) != Some(false)),
+                Some(s) => s.regions.iter().any(|q| share_area(q, region, tol)),
                 None => false,
             };
             if held {
@@ -283,6 +282,31 @@ pub fn slices_along(
         slices,
         starts,
     })
+}
+
+/// Whether `a` and `b` (sections at two levels, in one frame) share area, an undecided answer
+/// counting as sharing. First a point just inside each, off the middle of its first segment, is
+/// placed in the other ([`in_material`]): inside settles it at once, as for the coincident sections
+/// of a prism, which [`regions_overlap`]'s walk along their common boundary would take long over.
+/// Else [`regions_overlap`] decides.
+fn share_area(a: &Region2, b: &Region2, tol: f64) -> bool {
+    for (x, y) in [(a, b), (b, a)] {
+        if let Some(p) = just_inside(x, tol) {
+            if in_material(std::slice::from_ref(y), p) == Some(true) {
+                return true;
+            }
+        }
+    }
+    regions_overlap(a, b, tol) != Some(false)
+}
+
+/// A point in `region`'s material: the middle of its outer loop's first segment moved inward a
+/// little (a hundred times `tol`), when the region holds it there.
+fn just_inside(region: &Region2, tol: f64) -> Option<Point2> {
+    let seg = region.outer.segs.first()?;
+    let (p, t) = seg_point_tangent(seg, 0.5)?;
+    let q = p + Vec2::new(-t.y, t.x) * (100.0 * tol);
+    (in_material(std::slice::from_ref(region), q) == Some(true)).then_some(q)
 }
 
 fn bracket(lo: f64, hi: f64) -> Bounded {
@@ -327,9 +351,7 @@ fn place_start(
         let Ok(probe) = section_at(mid) else {
             break;
         };
-        let found = probe
-            .into_iter()
-            .find(|q| regions_overlap(q, &track, tol) != Some(false));
+        let found = probe.into_iter().find(|q| share_area(q, &track, tol));
         match found {
             Some(q) => {
                 hi = mid;
@@ -389,7 +411,9 @@ pub fn region_perimeter(region: &Region2) -> Result<Bounded> {
     let mut parts = Vec::new();
     for lp in region.loops() {
         for seg in &lp.segs {
-            parts.push(seg_length(seg).ok_or_else(|| refused("a segment whose length is not measured"))?);
+            parts.push(
+                seg_length(seg).ok_or_else(|| refused("a segment whose length is not measured"))?,
+            );
         }
     }
     Ok(sum(&parts))
@@ -578,7 +602,11 @@ fn seg_point_tangent(seg: &Seg2, t: f64) -> Option<(Point2, Vec2)> {
         } => {
             let ang = start + sweep * t;
             let (s, c) = (det::sin(ang), det::cos(ang));
-            let dir = if sweep >= 0.0 { Vec2::new(-s, c) } else { Vec2::new(s, -c) };
+            let dir = if sweep >= 0.0 {
+                Vec2::new(-s, c)
+            } else {
+                Vec2::new(s, -c)
+            };
             Some((center + Vec2::new(c, s) * radius, dir))
         }
         _ => {
@@ -678,7 +706,10 @@ fn seg_nearest(seg: &Seg2, p: Point2, tol: f64) -> Option<(f64, Point2)> {
                     return None;
                 }
                 let pts: Vec<Point2> = span.iter().map(|q| point_of(*q)).collect();
-                let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+                let (mut lo, mut hi) = (
+                    Vec2::new(f64::INFINITY, f64::INFINITY),
+                    Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                );
                 for q in &pts {
                     lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
                     hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
@@ -747,7 +778,14 @@ fn in_material(regions: &[Region2], p: Point2) -> Option<bool> {
 /// boundary lies inside it, it shrinks to the ball through `p` and `q` tangent at `p`, radius
 /// `|q - p|² / (2 n·(q - p))`. Returns the radius, the ball's centre and the other point it
 /// touches (`None` when it kept the cap).
-fn ball(regions: &[Region2], p: Point2, t: Vec2, side: Side, cap: f64, tol: f64) -> Option<(f64, Point2, Option<Point2>)> {
+fn ball(
+    regions: &[Region2],
+    p: Point2,
+    t: Vec2,
+    side: Side,
+    cap: f64,
+    tol: f64,
+) -> Option<(f64, Point2, Option<Point2>)> {
     let n = match side {
         Side::Material => Vec2::new(-t.y, t.x),
         Side::Gap => Vec2::new(t.y, -t.x),
@@ -805,18 +843,30 @@ fn separation(c: Point2, p: Point2, q: Point2) -> Option<f64> {
 ///
 /// `InvalidInput` for a `limit`, `step` or `tol` that is not finite and positive; `Unsupported`
 /// for a malformed segment, more than [`MAX_SAMPLES`] samples, or a nearest point not found.
-pub fn narrow_stretches(regions: &[Region2], side: Side, limit: f64, step: f64, tol: f64) -> Result<Vec<Narrow>> {
+pub fn narrow_stretches(
+    regions: &[Region2],
+    side: Side,
+    limit: f64,
+    step: f64,
+    tol: f64,
+) -> Result<Vec<Narrow>> {
     for x in [limit, step, tol] {
         if !(x.is_finite() && x > 0.0) {
-            return Err(invalid("a limit, step or tolerance that is not finite and positive"));
+            return Err(invalid(
+                "a limit, step or tolerance that is not finite and positive",
+            ));
         }
     }
     let all = samples(regions, step).ok_or_else(|| refused("a boundary not sampled"))?;
     let mut widths = Vec::new();
     for s in &all {
-        let (r, c, contact) = ball(regions, s.p, s.t, side, limit * 0.5, tol).ok_or_else(|| refused("a nearest point not found"))?;
+        let (r, c, contact) = ball(regions, s.p, s.t, side, limit * 0.5, tol)
+            .ok_or_else(|| refused("a nearest point not found"))?;
         // a ball shrunk to nothing sits at a cusp: as narrow as can be
-        let facing = r <= tol || contact.and_then(|q| separation(c, s.p, q)).is_some_and(|a| a >= NARROW_SEPARATION);
+        let facing = r <= tol
+            || contact
+                .and_then(|q| separation(c, s.p, q))
+                .is_some_and(|a| a >= NARROW_SEPARATION);
         widths.push((if facing { 2.0 * r } else { f64::INFINITY }, c));
     }
     let under = |w: f64| w < limit - tol;
@@ -829,33 +879,40 @@ pub fn narrow_stretches(regions: &[Region2], side: Side, limit: f64, step: f64, 
             None => break,
         };
         let mut j = i;
-        while all.get(j).is_some_and(|s| s.region == region && s.loop_index == loop_index) {
+        while all
+            .get(j)
+            .is_some_and(|s| s.region == region && s.loop_index == loop_index)
+        {
             j += 1;
         }
         let ids: Vec<usize> = (i..j).collect();
-        out.extend(runs(&ids, |k| widths.get(k).is_some_and(|w| under(w.0))).into_iter().filter_map(|run| {
-            let mut best: Option<(f64, Point2, Point2)> = None;
-            let (mut max_w, mut length) = (0.0_f64, 0.0);
-            for &k in &run {
-                let (w, c) = *widths.get(k)?;
-                let s = all.get(k)?;
-                length += s.len;
-                max_w = max_w.max(w);
-                if best.is_none_or(|b| w < b.0) {
-                    best = Some((w, c, s.p));
-                }
-            }
-            let (min_width, at, foot) = best?;
-            Some(Narrow {
-                region,
-                loop_index,
-                min_width,
-                max_width: max_w,
-                at,
-                foot,
-                length,
-            })
-        }));
+        out.extend(
+            runs(&ids, |k| widths.get(k).is_some_and(|w| under(w.0)))
+                .into_iter()
+                .filter_map(|run| {
+                    let mut best: Option<(f64, Point2, Point2)> = None;
+                    let (mut max_w, mut length) = (0.0_f64, 0.0);
+                    for &k in &run {
+                        let (w, c) = *widths.get(k)?;
+                        let s = all.get(k)?;
+                        length += s.len;
+                        max_w = max_w.max(w);
+                        if best.is_none_or(|b| w < b.0) {
+                            best = Some((w, c, s.p));
+                        }
+                    }
+                    let (min_width, at, foot) = best?;
+                    Some(Narrow {
+                        region,
+                        loop_index,
+                        min_width,
+                        max_width: max_w,
+                        at,
+                        foot,
+                        length,
+                    })
+                }),
+        );
         i = j;
     }
     Ok(out)
@@ -903,8 +960,10 @@ pub fn sharp_corners(regions: &[Region2], below: f64) -> Result<Vec<Corner>> {
         for (l, lp) in region.loops().enumerate() {
             let nexts = lp.segs.iter().cycle().skip(1);
             for (a, b) in lp.segs.iter().zip(nexts) {
-                let (at, t_in) = seg_point_tangent(a, 1.0).ok_or_else(|| refused("a tangent not read"))?;
-                let (_, t_out) = seg_point_tangent(b, 0.0).ok_or_else(|| refused("a tangent not read"))?;
+                let (at, t_in) =
+                    seg_point_tangent(a, 1.0).ok_or_else(|| refused("a tangent not read"))?;
+                let (_, t_out) =
+                    seg_point_tangent(b, 0.0).ok_or_else(|| refused("a tangent not read"))?;
                 let turn = det::atan2(t_in.x * t_out.y - t_in.y * t_out.x, t_in.dot(t_out));
                 let angle = std::f64::consts::PI - turn;
                 if angle < below {
@@ -930,9 +989,18 @@ pub fn sharp_corners(regions: &[Region2], below: f64) -> Result<Vec<Corner>> {
 /// # Errors
 ///
 /// As [`narrow_stretches`], `min` may be zero.
-pub fn reach_beyond(upper: &[Region2], lower: &[Region2], min: f64, step: f64, tol: f64) -> Result<Vec<Reach>> {
-    if !(min.is_finite() && min >= 0.0) || !(step.is_finite() && step > 0.0) || !(tol.is_finite() && tol > 0.0) {
-        return Err(invalid("a limit, step or tolerance that is not finite and positive"));
+pub fn reach_beyond(
+    upper: &[Region2],
+    lower: &[Region2],
+    min: f64,
+    step: f64,
+    tol: f64,
+) -> Result<Vec<Reach>> {
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !(min.is_finite() && min >= 0.0 && positive(step) && positive(tol)) {
+        return Err(invalid(
+            "a limit, step or tolerance that is not finite and positive",
+        ));
     }
     if lower.is_empty() {
         return Ok(Vec::new());
@@ -941,7 +1009,11 @@ pub fn reach_beyond(upper: &[Region2], lower: &[Region2], min: f64, step: f64, t
     let mut dist = Vec::new();
     for s in &all {
         let d = match in_material(lower, s.p) {
-            Some(false) => boundary_nearest(lower, s.p, tol).ok_or_else(|| refused("a nearest point not found"))?.0,
+            Some(false) => {
+                boundary_nearest(lower, s.p, tol)
+                    .ok_or_else(|| refused("a nearest point not found"))?
+                    .0
+            }
             _ => 0.0,
         };
         dist.push(d);
@@ -1062,7 +1134,10 @@ mod tests {
         assert_eq!(p.len(), 6);
         assert!((p[5].0 - 1.05).abs() < 1e-12 && (p[5].1[1] - 1.1).abs() < 1e-15);
         let p = plan_levels([2.0, 4.0], &Levels::Count(4)).unwrap();
-        assert_eq!(p.iter().map(|q| q.0).collect::<Vec<_>>(), vec![2.25, 2.75, 3.25, 3.75]);
+        assert_eq!(
+            p.iter().map(|q| q.0).collect::<Vec<_>>(),
+            vec![2.25, 2.75, 3.25, 3.75]
+        );
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
@@ -1093,12 +1168,17 @@ mod tests {
         let long: f64 = n.iter().map(|s| s.length).sum();
         assert!(long > 19.0, "{long}");
         let block = [rect(0.0, 0.0, 10.0, 5.0)];
-        assert!(narrow_stretches(&block, Side::Material, 0.8, 0.05, 1e-9).unwrap().is_empty());
+        assert!(narrow_stretches(&block, Side::Material, 0.8, 0.05, 1e-9)
+            .unwrap()
+            .is_empty());
         let pair = [rect(0.0, 0.0, 5.0, 5.0), rect(5.2, 0.0, 10.0, 5.0)];
         let g = narrow_stretches(&pair, Side::Gap, 0.4, 0.05, 1e-9).unwrap();
         assert_eq!(g.len(), 2, "{g:?}");
         for s in &g {
-            assert!((s.min_width - 0.2).abs() < 1e-9 && (s.at.x - 5.1).abs() < 1e-9, "{s:?}");
+            assert!(
+                (s.min_width - 0.2).abs() < 1e-9 && (s.at.x - 5.1).abs() < 1e-9,
+                "{s:?}"
+            );
             assert!((s.length - 5.0).abs() < 0.11, "{s:?}");
         }
     }
@@ -1112,14 +1192,22 @@ mod tests {
         let o = Vec2::new(0.0, 0.0);
         let tri = Region2 {
             outer: super::super::profile::Loop2 {
-                segs: vec![Seg2::Line { a: o, b: tip }, Seg2::Line { a: tip, b: top }, Seg2::Line { a: top, b: o }],
+                segs: vec![
+                    Seg2::Line { a: o, b: tip },
+                    Seg2::Line { a: tip, b: top },
+                    Seg2::Line { a: top, b: o },
+                ],
             },
             holes: vec![],
         };
         let c = sharp_corners(&[tri], 20f64.to_radians()).unwrap();
         assert_eq!(c.len(), 1);
         assert!((c[0].angle - a).abs() < 1e-12 && c[0].at.distance(tip) < 1e-12);
-        assert!(sharp_corners(&[rect(0.0, 0.0, 1.0, 1.0)], 20f64.to_radians()).unwrap().is_empty());
+        assert!(
+            sharp_corners(&[rect(0.0, 0.0, 1.0, 1.0)], 20f64.to_radians())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A 4 × 1 block over a 1 × 1 block: the upper reaches 3 past the lower at its far end; a
@@ -1130,9 +1218,16 @@ mod tests {
         let lower = [rect(0.0, 0.0, 1.0, 1.0)];
         let r = reach_beyond(&upper, &lower, 0.1, 0.01, 1e-9).unwrap();
         assert_eq!(r.len(), 1, "{r:?}");
-        assert!((r[0].distance - 3.0).abs() < 0.01 && (r[0].at.x - 4.0).abs() < 0.01, "{r:?}");
-        assert!(reach_beyond(&lower, &lower, 0.1, 0.01, 1e-9).unwrap().is_empty());
-        assert!(reach_beyond(&upper, &[], 0.1, 0.01, 1e-9).unwrap().is_empty());
+        assert!(
+            (r[0].distance - 3.0).abs() < 0.01 && (r[0].at.x - 4.0).abs() < 0.01,
+            "{r:?}"
+        );
+        assert!(reach_beyond(&lower, &lower, 0.1, 0.01, 1e-9)
+            .unwrap()
+            .is_empty());
+        assert!(reach_beyond(&upper, &[], 0.1, 0.01, 1e-9)
+            .unwrap()
+            .is_empty());
         assert!(narrow_stretches(&upper, Side::Material, f64::NAN, 0.1, 1e-9).is_err());
     }
 }

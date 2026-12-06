@@ -1487,9 +1487,8 @@ pub fn slices_along(
     tolerance: f64,
     level_tolerance: f64,
 ) -> Result<Slices> {
-    if !(tolerance.is_finite() && tolerance > 0.0)
-        || !(level_tolerance.is_finite() && level_tolerance > 0.0)
-    {
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !(positive(tolerance) && positive(level_tolerance)) {
         return Err(Error::Argument);
     }
     let (o, x, y) = (plane.origin, plane.x, plane.y);
@@ -1543,7 +1542,11 @@ pub use solidcore::prism::slices::Side;
 /// in the plane's coordinates.
 #[must_use]
 pub fn plane_point(plane: &Plane, p: Vec2, level: f64) -> Vec3 {
-    convert::record_vec3(kp::to_world(&convert::plane(plane), convert::vec2(p), level))
+    convert::record_vec3(kp::to_world(
+        &convert::plane(plane),
+        convert::vec2(p),
+        level,
+    ))
 }
 
 /// A stretch of a section's boundary narrower than a limit ([`narrow_stretches`]).
@@ -1600,7 +1603,13 @@ pub struct Reach {
 /// # Errors
 ///
 /// The kernel's refusal as [`Error::Status`].
-pub fn narrow_stretches(regions: &[Region2], side: Side, limit: f64, step: f64, tolerance: f64) -> Result<Vec<Narrow>> {
+pub fn narrow_stretches(
+    regions: &[Region2],
+    side: Side,
+    limit: f64,
+    step: f64,
+    tolerance: f64,
+) -> Result<Vec<Narrow>> {
     let rs: Vec<kp::Region2> = regions.iter().map(convert::region2).collect();
     let found = solidcore::prism::slices::narrow_stretches(&rs, side, limit, step, tolerance)
         .map_err(crate::error::status)?;
@@ -1626,7 +1635,8 @@ pub fn narrow_stretches(regions: &[Region2], side: Side, limit: f64, step: f64, 
 /// The kernel's refusal as [`Error::Status`].
 pub fn sharp_corners(regions: &[Region2], below: f64) -> Result<Vec<Corner>> {
     let rs: Vec<kp::Region2> = regions.iter().map(convert::region2).collect();
-    let found = solidcore::prism::slices::sharp_corners(&rs, below).map_err(crate::error::status)?;
+    let found =
+        solidcore::prism::slices::sharp_corners(&rs, below).map_err(crate::error::status)?;
     Ok(found
         .into_iter()
         .map(|c| Corner {
@@ -1644,7 +1654,13 @@ pub fn sharp_corners(regions: &[Region2], below: f64) -> Result<Vec<Corner>> {
 /// # Errors
 ///
 /// The kernel's refusal as [`Error::Status`].
-pub fn reach_beyond(upper: &[Region2], lower: &[Region2], min: f64, step: f64, tolerance: f64) -> Result<Vec<Reach>> {
+pub fn reach_beyond(
+    upper: &[Region2],
+    lower: &[Region2],
+    min: f64,
+    step: f64,
+    tolerance: f64,
+) -> Result<Vec<Reach>> {
     let up: Vec<kp::Region2> = upper.iter().map(convert::region2).collect();
     let lo: Vec<kp::Region2> = lower.iter().map(convert::region2).collect();
     let found = solidcore::prism::slices::reach_beyond(&up, &lo, min, step, tolerance)
