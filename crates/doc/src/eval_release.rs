@@ -219,6 +219,19 @@ impl HeldSolids {
     }
 }
 
+#[cfg(test)]
+impl Model {
+    /// The live states [`HeldSolids`] holds weakly, by address, and those of them the cache's
+    /// noted states ([`Noted`]) do not hold weakly too.
+    pub(super) fn held_states_not_noted(&self) -> (usize, Vec<usize>) {
+        let live: Vec<(usize, &Weak<ModelState>)> =
+            self.held_solids.states.iter().filter(|(_, (w, _))| w.strong_count() > 0).map(|(&addr, (w, _))| (addr, w)).collect();
+        let Ok(cache) = self.cache.lock() else { return (live.len(), live.iter().map(|(addr, _)| *addr).collect()) };
+        let missing = live.iter().filter(|(addr, w)| !cache.noted.states.get(addr).is_some_and(|n| n.ptr_eq(w))).map(|(addr, _)| *addr).collect();
+        (live.len(), missing)
+    }
+}
+
 impl Model {
     /// Every state this model holds: after every feature, and of the features the history marker
     /// hides ([`Model::rolled_results`]).

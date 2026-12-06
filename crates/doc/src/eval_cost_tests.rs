@@ -14436,3 +14436,57 @@ fn moving_one_body_does_not_read_every_earlier_state() {
     assert!(few[1..].iter().all(|&n| n <= 1), "{few:?}");
     assert_eq!(few[1..], many[1..], "the states read must not depend on the bodies left alone");
 }
+
+/// The solids a state holds are counted once per state, by states held weakly, and a weakly
+/// held state is moved by `Arc::make_mut` instead of changed in place. The cache's noted states
+/// already hold every state an evaluation starts from weakly, so counting holds weakly no state
+/// that was not held so before: after evaluations that supersede bodies, in the model and in a
+/// copy of it, and after live sketch frames, every live state counted is a noted state (#27041).
+#[test]
+fn counted_states_are_states_the_cache_already_holds_weakly() {
+    let mut doc = Document::new("counted states are noted states");
+    block(&mut doc, "M", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    block(&mut doc, "N", Vec3::new(40.0, 0.0, 0.0), [20.0, 20.0, 20.0]);
+    let sketch = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(2., 1.)), None).unwrap();
+    let move_body = |name: &str| FeatureKind::Move {
+        bodies: vec![BodyName(name.into())],
+        translate: ["0".into(), "0".into(), "1".into()],
+        rotate_axis: None,
+        rotate_about: None,
+        origin: None,
+        angle: None,
+        copy: false,
+        copy_frames: Vec::new(),
+        carry: Vec::new(),
+        leave: Vec::new(),
+    };
+    let all_noted = |model: &Model, when: &str| {
+        let (live, missing) = model.held_states_not_noted();
+        assert!(live > 0, "{when}: the Moves counted states");
+        assert!(missing.is_empty(), "{when}: {} of {live} counted states are not noted", missing.len());
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for name in ["M", "N", "M"] {
+        doc.add_feature(move_body(name), None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.last());
+        all_noted(&model, "after a Move");
+    }
+    let mut copy = model.clone();
+    let mut more = doc.clone();
+    more.add_feature(move_body("N"), None).unwrap();
+    copy.evaluate(&more);
+    all_noted(&copy, "a copy after a Move");
+    all_noted(&model, "the model beside its copy");
+    let solved = model.state().sketch(sketch).unwrap().clone();
+    for dy in [1.0, 2.0] {
+        let mut live = solved.sketch.clone();
+        live.points[1].pos.y += dy;
+        assert!(model.show_live_sketch(sketch, live, solved.report.clone()));
+    }
+    doc.add_feature(move_body("N"), None).unwrap();
+    model.evaluate(&doc);
+    assert!(!model.is_stale());
+    all_noted(&model, "after live frames and a Move");
+}

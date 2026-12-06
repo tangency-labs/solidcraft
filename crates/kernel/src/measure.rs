@@ -543,6 +543,26 @@ mod tests {
         assert_eq!(joined_close.lumps().map_or(0, |l| l.len()), 2);
     }
 
+    /// A body's solid id names its record cell, not the record read from it: moving a lazy copy
+    /// when it is first read, making its SMLib form and letting it go keep the id. An evaluation
+    /// counts the solids a state holds by these ids once per state (#27041).
+    #[test]
+    fn a_lazy_copy_keeps_its_solid_id_when_moved_and_through_its_kernel_forms() {
+        let template = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let copy = crate::transform(&template, Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_8).unwrap();
+        assert!(copy.has_pending_lazy_record());
+        let id = copy.solid_id();
+        assert!(!copy.record.arc().faces.is_empty());
+        assert!(!copy.has_pending_lazy_record());
+        assert_eq!(copy.solid_id(), id, "moving the record when it is read keeps the id");
+        copy.smlib().unwrap();
+        assert!(copy.holds_kernel_form());
+        copy.release_kernel_form();
+        assert!(!copy.holds_kernel_form());
+        assert_eq!(copy.solid_id(), id, "letting the forms go keeps the id");
+        assert_eq!(copy.clone().solid_id(), id, "a clone shares the id");
+    }
+
     /// Contact tests reject clearly apart bodies from their exact boxes without meshing either,
     /// while pairs within the contact-mesh chord margin (`gap + 2 * tol`) still run the mesh test.
     #[test]
