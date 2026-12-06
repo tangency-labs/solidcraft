@@ -275,15 +275,17 @@ pub(super) fn classify_crv_loc_by_index<O: ClassObject>(
 }
 
 /// `SmCurveClassification::AreCoincidentMaybe(other, index, endOfCoincidentMaybe)`
-/// (`bReportProb` at its default `TRUE`).
+/// (`bReportProb` at its default `TRUE`), with the seam runs already proved over the same
+/// geometry (`proofs`, not upstream, #27212: [`super::p7::SeamProofs`]).
 pub(super) fn are_coincident_maybe<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
     cc: &CurveClassification<O>,
     other: &CurveClassification<O>,
     index: usize,
+    proofs: Option<&mut super::p7::SeamProofs<O>>,
 ) -> Result<(Coincident, IntervalPosition)> {
-    let (coin, position) = cc.are_coincident_maybe(k, geometry, other, index, true)?;
+    let (coin, position) = cc.are_coincident_maybe_with(k, geometry, other, index, true, proofs)?;
     let coin = match coin {
         CoincidentMaybe::No => Coincident::No,
         CoincidentMaybe::Fixable => Coincident::Yes,
@@ -1839,6 +1841,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let src_zone_tol_3d = self.src_zone_tol_3d();
         let xsect_tol_3d = xsect_tol_3d_from_zones(k, src_zone_tol_3d, src_zone_tol_3d);
 
+        // Not upstream (#27212): the seam runs proved so far, in this pass and the earlier
+        // ones (`geometry` is read only, so each handle names one curve throughout)
+        let mut proofs = super::p7::SeamProofs::default();
+
         // iterate until all intervals fail the AreCoincidentMaybe() test
         let mut done = false;
         while !done {
@@ -1846,7 +1852,8 @@ impl<O: ClassObject> CurveClassification<O> {
             // for every interval
             for ii in 0..self.size() {
                 // if interval passes AreCoincidentMaybe() test
-                let (mut coin, mut end_of_cm) = are_coincident_maybe(k, geometry, self, other, ii)?;
+                let (mut coin, mut end_of_cm) =
+                    are_coincident_maybe(k, geometry, self, other, ii, Some(&mut proofs))?;
                 if coin == Coincident::Unsure {
                     // This signals an unrecoverable error: unsure only for an end classified
                     // to an edge whose object is not an edge, the classification's object
