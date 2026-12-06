@@ -89,7 +89,7 @@ pub(super) fn flake_parameters(layers: &[solidcraft_viewport::flakes::FlakeLayer
     for layer in layers {
         let q = origin / layer.size_mm();
         if !q.is_finite() || q.x.abs().max(q.y.abs()).max(q.z.abs()) > 1.0e12 {
-            return Err(invalid("the camera target is beyond the paint flake pattern's reach"));
+            return Err(invalid("the rebase origin is beyond the paint flake pattern's reach"));
         }
         let whole = Vec3::new(q.x.floor(), q.y.floor(), q.z.floor());
         let fraction = q - whole;
@@ -585,7 +585,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             }
             let position = *position - origin;
             if !position.is_finite() || [position.x, position.y, position.z].iter().any(|x| x.abs() > 1e7) {
-                return Err(invalid("path geometry must be finite and within 1e7 mm of the camera target"));
+                return Err(invalid("path geometry must be finite and within 1e7 mm of the scene centre (rebase origin)"));
             }
             let normal = solidcraft_viewport::surface::unit_direction(*normal).map_err(|_| invalid("invalid mesh normal"))?;
             vector(&mut vertices, position, 0.0);
@@ -616,7 +616,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             for (corner, &vertex) in indices.iter().enumerate() {
                 let position = *mesh.positions.get(vertex as usize).ok_or_else(|| invalid("triangle index out of bounds"))? - origin;
                 if !position.is_finite() || [position.x, position.y, position.z].iter().any(|x| x.abs() > 1e7) {
-                    return Err(invalid("path geometry must be finite and within 1e7 mm of the camera target"));
+                    return Err(invalid("path geometry must be finite and within 1e7 mm of the scene centre (rebase origin)"));
                 }
                 if let Some(v) = p.get_mut(corner) {
                     *v = position;

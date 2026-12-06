@@ -2541,8 +2541,10 @@ impl Task {
 
     fn finish_output(&mut self, mut linear: Vec<[f32; 4]>) -> Result<TaskPoll> {
         if let Some(denoiser) = self.denoiser.as_ref().filter(|_| self.options.denoise) {
-            // Diagnose the raw path buffer before filtering: never hide invalid media
-            // or nonfinite radiance by replacing a pixel with neighbouring values.
+            // The filtered image replaces the film and the raw film is not read back here, so
+            // invalid media and nonfinite radiance are caught by the shader-side `failures` words
+            // (`validate_failures`) and by the check on the filtered output, never by filtering
+            // them away with neighbouring pixels.
             drop(linear);
             linear = self.resolve_output(denoiser.read_filtered(self, self.encoding_preview && self.options.adaptive.is_some())?)?;
         }

@@ -173,7 +173,7 @@ pub(super) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, or
         write_word(&mut bytes, 4 + binding.body_index + 1, record as u32)?;
         let delta = vector(binding.frame.origin) - origin;
         if [delta.x, delta.y, delta.z].iter().any(|v| v.abs() > 1e7) {
-            return Err(JobError::new(ErrorCode::InvalidScene, "texture frame must be within 1e7 mm of camera target"));
+            return Err(JobError::new(ErrorCode::InvalidScene, "texture frame must be within 1e7 mm of the scene centre (rebase origin)"));
         }
         let u = vector(binding.frame.u);
         let v = vector(binding.frame.v);
