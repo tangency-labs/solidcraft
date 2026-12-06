@@ -76,7 +76,7 @@ impl Noted {
                 }
             }
             direct = None;
-            cur = b.rounds().map(|(earlier, _)| earlier);
+            cur = b.rounds().map(|(earlier, _, _)| earlier);
         }
     }
 

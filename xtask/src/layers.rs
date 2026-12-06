@@ -56,6 +56,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ui-text-macros", Class::Standalone),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
+    // security-scoped bookmarks for the Mac App Store build (no workspace dependencies; #26091)
+    ("bookmarks", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
     ("profile", Class::Standalone),
     // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
@@ -66,14 +68,16 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-sheet-metal", Class::Layer(1)),
     ("feature-cam", Class::Layer(1)),
     ("feature-cell-grid", Class::Layer(1)),
+    ("feature-contact", Class::Layer(1)),
     ("feature-drawing", Class::Layer(1)),
     ("feature-fabrication", Class::Layer(1)),
     ("feature-frames", Class::Layer(1)),
     ("feature-holes", Class::Layer(1)),
+    ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
-    // weld symbols and their drawing, on geom's shapes
+    // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
     // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
     ("smlib", Class::Layer(1)),
@@ -162,6 +166,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["io", "exchange"],
     &["cadmpeg", "io"],
     &["kernel", "feature-cell-grid"],
+    &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],
     &["kernel", "feature-frames"],
     &["kernel", "feature-holes"],
@@ -169,6 +174,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-plastic"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
+    &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
 ];

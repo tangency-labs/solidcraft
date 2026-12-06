@@ -8,6 +8,9 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod document_icons;
+mod drawing_corpus;
+mod drawing_standards;
 mod external_corpus;
 mod fast;
 mod features;
@@ -17,6 +20,7 @@ mod kernel_cases;
 mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
+mod kernel_perf;
 mod known_failing;
 mod layers;
 mod licences;
@@ -67,6 +71,8 @@ commands:
   package-includes check compile-time includes stay inside their package
   assets          check that every non-code asset file is attributed in ATTRIBUTION.md
   app-icons       regenerate shared app-icon exports for Linux, FreeBSD and Windows
+  document-icons  regenerate the Part, Assembly, Drawing and Drawing Template file icons' exports
+                  (Linux, FreeBSD, Windows, macOS) from assets/icons/documents/source
   icons           validate UI icon standards, discovery and review-tool behavior (Python 3.11+)
   plugin-examples [--run]
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
@@ -87,7 +93,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -112,6 +118,17 @@ commands:
                   kernel operations, operand records, fix set and expected values in
                   DIR/<area>/<case>.json and DIR/manifest.json, every case not expressible as
                   kernel input listed with its reasons; with --ladder too
+                  --base-cli BIN: the speed and quality gate too (#26304): every case also runs on
+                  BIN, the base's build (needs --cli), and the run fails on a case this build makes
+                  dramatically slower (over 2x and 0.25 s, confirmed by more runs) or worse (2x the
+                  kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
+                  --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
+                  lines are history (only this change's new lines accept a slowdown); with --ladder too
+  perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+                  the speed and quality gate before pushing, as CI runs it: the rig areas this change
+                  reaches (CI's plan, from the files changed since REF, default upstream/main), and the
+                  ladder, on this tree's CLI and the base's (built in target/perf-base, kept for an
+                  incremental build next time); fails on a case dramatically slower or worse
   known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
@@ -129,6 +146,15 @@ commands:
   book [--no-build]
                   generate docs/book's command reference and screenshots, then mdbook build
                   into target/book
+  drawing-corpus (--manifest FILE | --count N [--seed S]) [--out DIR] [--json-out FILE] [--md-out FILE] [--standards asme,iso] [--timeout SECS] [--jobs N] [--only NAME] [--limit N] [--cli PATH] [--sufficiency-cmd CMD] [--keep-exports] [--no-fail]
+                  run the headless drawing pipeline (ASME B 3rd-angle and ISO A3 1st-angle,
+                  front/top/right + iso, auto dimensions, PDF/SVG export) and checkers
+                  (drawing-standards, its re-measure pass, drawing-sufficiency hook) over a public
+                  synthetic STEP manifest; defaults to tools/synthetic-step/drawing-l0.toml
+  drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--drawing ID_OR_NAME] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--sufficiency] [--remeasure] [--json] [--json-out FILE] [--no-fail]
+                  check a drawing's paper scene (drawing.scene) and optional exports against ASME Y14 /
+                  ISO 128 / 129 / 5455 / 5457 / AWS A2.4 drafting standards rules; separate from
+                  drawing.check. Optional passes check missing and redundant dimensions or re-measure paper values.
   external-corpus [--bless WHY] [--only NAME] [--cli PATH]
                   import the real-world STEP files listed in tests/external-corpus.toml and
                   check body counts, total volumes and areas within tolerances and time and
@@ -236,11 +262,13 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
+        Some("document-icons") => document_icons::run(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
+        Some("perf") => kernel_perf::run_local(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
         Some("oracle") => cmd_oracle(rest.iter().position(|a| *a == "--cli").and_then(|i| rest.get(i + 1)).copied()),
         Some("action-matrix") => {
@@ -248,6 +276,8 @@ fn main() -> ExitCode {
             cmd_action_matrix(rest.contains(&"--bless"), arg("--results"), arg("--from"))
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
+        Some("drawing-corpus") => drawing_corpus::run(&root(), &rest),
+        Some("drawing-standards") => drawing_standards::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
         Some("symbols") => symbols::run(&root(), &rest),
@@ -356,6 +386,19 @@ pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
     c
+}
+
+/// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
+/// directory of its own (`<target>/clippy`). Sharing the tests' target directory, a clippy run
+/// after a test build (or the other way round) sometimes found `ring` changed and rebuilt it and
+/// everything above it, `ureq` to the engine and the UI: about 5 minutes of clippy and 25 of test
+/// build on a run that changed nothing.
+pub fn clippy_workspace() -> (Command, &'static str) {
+    let mut c = cargo();
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
+    c.env("CARGO_TARGET_DIR", target.join("clippy"));
+    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
+    (c, "cargo clippy --workspace --all-targets --profile ci -- -D warnings")
 }
 
 pub(crate) fn run(mut cmd: Command, what: &str) -> Result<(), String> {

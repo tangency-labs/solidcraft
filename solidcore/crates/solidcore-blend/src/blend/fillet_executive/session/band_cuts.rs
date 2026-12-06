@@ -401,6 +401,25 @@ fn keeps_material_behind(
         (Curve::from(circle), middle)
     };
     let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
+    // The middle in the part's material keeps material, and so does a middle on the part's
+    // boundary. The full classification first solves the point against every vertex, edge and
+    // face for the boundary (nearly all of this check's time on curved parts), and only off
+    // the boundary fires a ray for the region; that ray, fired alone, gives the same region.
+    // So a region in the material answers as the full classification would, on or off the
+    // boundary; any other answer (a void, a failed ray) is judged by the full classification.
+    match cache.query.point_3d_classify(k, body, middle, zone, false) {
+        Ok(fast) => {
+            if fast.point_class() == PointClassType::Region {
+                if let Some(EntityRef::Region(region)) = fast.object() {
+                    if body.region(region)?.is_void() == 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => {}
+    }
     let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
     if class.point_class() != PointClassType::Region {
         return Ok(true);
@@ -540,37 +559,24 @@ fn section_points(
     let uvs = [pnt.uv_pos(SrfIndex::First), pnt.uv_pos(SrfIndex::Second)];
     let base = solver.base_mut();
     let mut at = [Point3::UNDEF; 3];
-    {
-        let slot = base
-            .surface_mut(0)?
-            .ok_or_else(|| null_defect(BALL_OFFSETS))?;
-        at[0] = slot.surface.surface.evaluate_point_extending(k, uvs[0])?;
-    }
     for (rail, uv) in uvs.into_iter().enumerate() {
         let slot = base
-            .surface(rail)?
+            .surface_mut(rail)?
             .ok_or_else(|| null_defect(BALL_OFFSETS))?;
-        let offset = &slot.surface.surface;
-        let p = offset.base_surface().evaluate_point(k, uv)?;
+        let offset = &mut slot.surface.surface;
+        let q = offset.evaluate_point_extending(k, uv)?;
+        if rail == 0 {
+            at[0] = q;
+        }
+        // Read each rail point where its offset read its base — wrapped across any periodic
+        // seam (`evaluated_uv`, #19679) and on the extension just made — so `|rail - centre| == R`
+        // holds instead of clamping raw wrapped UV onto the base domain boundary.
+        let at_uv = offset.evaluated_uv(k, uv)?;
+        let base_srf = offset.base_surface();
+        let p = offset
+            .with_extended_base_surface(|ext| ext.unwrap_or(base_srf).evaluate_point(k, at_uv))?;
         if let Some(dst) = at.get_mut(rail + 1) {
             *dst = p;
-        }
-        // a rail past its base surface's domain lies on its extension, as the offset
-        // evaluates it
-        if let Some(extended) = offset.extended_base_surface() {
-            if !offset
-                .base_surface()
-                .natural_uv_domain_with_nurb(k)?
-                .contains_point(uv, 0.0)
-                && extended
-                    .natural_uv_domain_with_nurb(k)?
-                    .contains_point(uv, 0.0)
-            {
-                let p = extended.evaluate_point(k, uv)?;
-                if let Some(dst) = at.get_mut(rail + 1) {
-                    *dst = p;
-                }
-            }
         }
     }
     Ok(Some((pnt, at)))
