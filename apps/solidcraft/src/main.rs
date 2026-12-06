@@ -1257,15 +1257,16 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
             Box::pin(async move { folder.answer_folder(future.await) })
         })),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| {
-            let design = exts == [io::DESIGN_EXT, "json"];
-            let kind = if design { DialogKind::Design } else { DialogKind::Export };
+            // A design's Save As offers each type a design is saved as (`.sc`, `.scprt`, `.scasm`,
+            // plain JSON), the name's own first; a drawing file's, `.scdwg`.
+            let design = exts == io::formats::DESIGN_SAVE_EXTS;
+            let drawing = exts == [io::DRAWING_EXT];
+            let kind = if design || drawing { DialogKind::Design } else { DialogKind::Export };
             let dialog = save_folder.start(kind, parent.clone()).set_file_name(name);
             let dialog = if design {
-                if name.ends_with(".json") {
-                    dialog.add_filter("Plain JSON design", &["json"]).add_filter("SolidCraft container", &[io::DESIGN_EXT])
-                } else {
-                    dialog.add_filter("SolidCraft container", &[io::DESIGN_EXT]).add_filter("Plain JSON design", &["json"])
-                }
+                io::formats::design_save_filters(name).into_iter().fold(dialog, |dialog, (label, ext)| dialog.add_filter(label, &[ext]))
+            } else if drawing {
+                dialog.add_filter(io::formats::design_type_label(io::DRAWING_EXT), exts)
             } else if exts.is_empty() {
                 // A folder named by the user (an SDF model): no filter, so nothing is appended.
                 dialog

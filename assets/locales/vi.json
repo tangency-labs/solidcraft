@@ -2487,7 +2487,6 @@
   "document.save_selected": "Lưu mục đã chọn",
   "document.tab_unsaved_changes": "Thay đổi chưa lưu",
   "document.unsaved_changes": "{name} có các thay đổi chưa lưu. Nếu không lưu, các thay đổi sẽ bị mất.",
-  "drawing.template_saved_as_scdwg": "Đã lưu thành {name} (mẫu có hình ảnh được lưu dưới dạng .scdwg)",
   "drawing_export.cancelled": "Đã hủy xuất bản vẽ",
   "drawing_export.exporting": "Đang xuất bản vẽ",
   "drawing_export.progress.rows": "Đang vẽ các hàng của bản vẽ",
