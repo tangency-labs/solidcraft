@@ -168,7 +168,9 @@ dimensions.
 
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
 does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
-editing, first gives it the next free name (`d3`, for example), then inserts that name.
+editing, asks for a name first, suggesting one from the sketch and what the dimension measures
+(`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
+it, or Esc to go back to the value without it.
 
 ## Checking a design across a parameter's range
 

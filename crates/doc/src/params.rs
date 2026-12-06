@@ -420,6 +420,17 @@ impl Document {
             .unwrap_or_else(|| base.to_string())
     }
 
+    /// The first of `base`, `base2`, `base3`, … that names nothing yet: no parameter, text
+    /// parameter, feature input or driven dimension. Suggests a name a person can keep.
+    pub fn free_param_name(&self, base: &str) -> String {
+        // One candidate more than there are names, so one of them is free.
+        let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
+        (1..=names + self.driven_params().len() + 1)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
+            .find(|name| !self.name_taken(name))
+            .unwrap_or_else(|| base.to_string())
+    }
+
     /// The next free `dN` name.
     pub fn next_d_name(&self) -> String {
         self.free_d_names().next().unwrap_or_else(|| "d1".into())

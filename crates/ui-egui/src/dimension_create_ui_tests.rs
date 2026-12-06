@@ -171,21 +171,21 @@ fn clicking_a_named_driven_dimension_inserts_its_name() {
     crate::dim_view::cancel();
 }
 
-/// A driven dimension without a name, clicked while another dimension's value is typed, gets the
-/// next free `dN` as its read-only name, and that name goes in: before, the click did nothing and
-/// only the `sketch.toggle_driven` command could name it.
+/// While a value is typed, a click on an unnamed driven dimension of the sketch asks for its name,
+/// suggesting one from the sketch and what it measures; Enter gives it that name and the name goes
+/// in. Before, the click did nothing and only the `sketch.toggle_driven` command could name it.
 #[test]
-fn clicking_an_unnamed_driven_dimension_names_it_and_inserts_the_name() {
+fn clicking_an_unnamed_driven_dimension_asks_for_its_name_and_inserts_it() {
     let mut h = line([20., 0.]);
     h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
     h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
     h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
     let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
     let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
-    let name_of = |h: &Harness| {
-        let sketch = h.app.session.active_sketch.expect("the sketch being edited");
-        h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone())
-    };
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
     assert_eq!(name_of(&h), None, "made without a name");
     h.settle();
     crate::dim_view::edit_param(&h.app, "d2");
@@ -198,11 +198,96 @@ fn clicking_an_unnamed_driven_dimension_names_it_and_inserts_the_name() {
     h.step(&json!({"click":{"dimension":driven}})).unwrap();
     assert!(crate::dim_view::editing(), "a reference click keeps the editor open");
     h.frames(40);
-    assert_eq!(name_of(&h).as_deref(), Some("d3"), "{:?}", h.app.status);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    assert_eq!(name_of(&h), None, "nothing is named before the name is given");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some(suggested.as_str()), "{:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the value stays open for more typing");
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
-    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "( d3) / 4");
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, format!("( {suggested}) / 4"));
     assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 5.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// A new dimension's value keeps what was typed when a driven dimension is named from it: the
+/// naming changes the design the draft was made on, and the draft was dropped with its value.
+/// Esc in the prompt goes back to the value and names nothing.
+#[test]
+fn naming_a_driven_dimension_keeps_the_new_dimension_being_typed() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.settle();
+    place(&mut h, &[[6., -10.]], [6., -16.]);
+    let target = h.app.session.doc.next_d_name();
+    type_value(&mut h, "2 * ");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "Esc in the prompt keeps the value: {:?}", h.app.status);
+    assert!(h.widget("Name the driven dimension").is_none(), "Esc closes the prompt");
+    assert_eq!(name_of(&h), None, "Esc names nothing");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    type_value(&mut h, "span");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some("span"), "{:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the new dimension's value is still open: {:?}", h.app.status);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param(&target).unwrap().expr, "2 * span");
+    assert!((h.app.session.doc.eval(&target, solidcraft_engine::doc::expr::Kind::Length).unwrap() - 40.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// Straight after the pick, while the new dimension's text still follows the pointer, a click on
+/// an unnamed driven dimension opens the prompt beside it. The text stays put while it is open,
+/// so the pointer can reach OK, and the click on OK names the dimension instead of placing the
+/// text.
+#[test]
+fn the_name_prompt_stays_put_while_the_new_dimension_follows_the_pointer() {
+    let mut h = sketch_with(
+        &[
+            ("sketch.line", json!({"points":[[0,0],[20,0]],"infer":false})),
+            ("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})),
+            ("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})),
+            ("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})),
+        ],
+        [6., 2.],
+    );
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let driven = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.driven).map(|c| c.id.clone()).unwrap();
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let target = h.app.session.doc.next_d_name();
+    h.step(&json!({"click":{"world":[6,-10,0]}})).unwrap();
+    assert_live(&h);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    let prompt = h.widget("Name the driven dimension").unwrap();
+    h.step(&json!({"move":{"world":[30,-30,0]}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.widget("Name the driven dimension"), Some(prompt), "the prompt stays where it opened");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    let named = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    assert_eq!(named.as_deref(), Some(suggested.as_str()), "OK names it: {:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the new dimension's value is still open");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param(&target).unwrap().expr, suggested);
     crate::dim_view::cancel();
 }
 
