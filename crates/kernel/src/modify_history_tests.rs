@@ -824,6 +824,25 @@ mod smlib {
         }
     }
 
+    /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
+    /// their gap, which is the refused wall itself: the walls meet there at that wall, so the hint
+    /// says a wall must be thinner than it, never that the refused wall is the largest that fits.
+    #[test]
+    fn a_shell_where_the_walls_meet_asks_for_a_thinner_wall_than_the_refused_one() {
+        use crate::offset_backend::thinner_shell_hint;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let failure = SmError::RefusedWithDiagnostic {
+            refusal: Ops::OffsetRefused { face: None, why: Why::WallsMeetAcross { distance: -2.0, largest: 2.0 } },
+            diagnostic: "offset::…".into(),
+        };
+        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
+        let e = thinner_shell_hint(2.0, &failure, first, |w| w <= 1.0).to_string();
+        assert!(e.contains("shell: a wall of 2 mm does not fit: the wall reaches half the width between two opposite faces"), "{e}");
+        assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
+        assert!(!e.contains("largest wall that fits"), "{e}");
+    }
+
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.
     fn closed_shell_refusal(b: &Body, t: f64) -> solidcraft_smlib::Error {
         let (sb, _) = crate::native::smlib_body_ordered(b).unwrap();
