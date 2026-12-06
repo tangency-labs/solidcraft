@@ -9,11 +9,11 @@
 //!   any tolerance growth.
 //! - Recorded moves, grown entities, old/new tolerances, and refusal reasons.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::tolerance_defects::curve_as_bspline;
 use crate::blend::fillet_section::interval::Ivl;
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::CurveKind;
 use crate::error::{Result, SolidError};
 use crate::geom::certified::next_up;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
@@ -23,12 +23,12 @@ use crate::heal::gap::{Gap, VertexEdgeGap, VertexFaceGap};
 use crate::heal::stitch::bounds;
 use crate::kernel::Kernel;
 use crate::math::{Point3, UNDEF_DOUBLE};
-use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::curve_surface_gap::{
     curve_face_gap_bound_within, line_evaluation_slack, point_face_gap_bound,
 };
 use crate::topology::brep::validation::{
-    edge_tube_reaches_trimmed, vertex_ball_reaches, GROWTH_PAST_RATIO,
+    edge_tube_reaches_trimmed_cached, face_passes_test34, vertex_ball_reaches_cached,
+    ClearanceCache, GROWTH_PAST_RATIO,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, VertexId, VertexuseId};
@@ -148,69 +148,6 @@ fn bump_ulps(x: f64, count: usize) -> f64 {
     v
 }
 
-/// Extracts a `BSplineCurve` sharing the exact parameterisation of `c`, if supported.
-fn curve_as_bspline<'a>(k: &Kernel, c: &'a Curve) -> Result<Option<Cow<'a, BSplineCurve>>> {
-    match c.kind() {
-        CurveKind::BSpline(bs) => Ok(Some(Cow::Borrowed(bs))),
-        CurveKind::Line(l) => Ok(Some(l.base_with_nurb()?)),
-        CurveKind::Ellipse(e) => {
-            if e.base().nurb.is_some() {
-                Ok(Some(Cow::Borrowed(e.base())))
-            } else {
-                let mut copy = e.clone();
-                if let Err(err) = copy.ensure_nurb_for_assert(k) {
-                    if err.is_unported_or_cancelled() {
-                        return Err(err);
-                    }
-                    return Ok(None);
-                }
-                Ok(copy
-                    .base()
-                    .nurb
-                    .is_some()
-                    .then(|| Cow::Owned(copy.base().clone())))
-            }
-        }
-        CurveKind::Hyperbola(h) => {
-            if h.base().nurb.is_some() {
-                Ok(Some(Cow::Borrowed(h.base())))
-            } else {
-                let mut copy = h.clone();
-                if let Err(err) = copy.make_nurb(c.owner()) {
-                    if err.is_unported_or_cancelled() {
-                        return Err(err);
-                    }
-                    return Ok(None);
-                }
-                Ok(copy
-                    .base()
-                    .nurb
-                    .is_some()
-                    .then(|| Cow::Owned(copy.base().clone())))
-            }
-        }
-        CurveKind::Parabola(p) => {
-            if p.base().nurb.is_some() {
-                Ok(Some(Cow::Borrowed(p.base())))
-            } else {
-                let mut copy = p.clone();
-                if let Err(err) = copy.make_nurb(c.owner()) {
-                    if err.is_unported_or_cancelled() {
-                        return Err(err);
-                    }
-                    return Ok(None);
-                }
-                Ok(copy
-                    .base()
-                    .nurb
-                    .is_some()
-                    .then(|| Cow::Owned(copy.base().clone())))
-            }
-        }
-        _ => Ok(None),
-    }
-}
-
 /// Largest distance from vertex `v`'s point to every incident UV trim endpoint evaluated on its face.
 fn max_trim_end_distance(k: &Kernel, b: &Brep, v: VertexId, at: Point3) -> Result<Option<f64>> {
     let mut worst = 0.0_f64;
@@ -285,12 +222,24 @@ fn vertex_gaps_and_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<(f64, V
     Ok((worst, ends))
 }
 
-fn probe_edge_tube_reaches_trimmed(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
-    b.with_rollback_untouched(|probe| edge_tube_reaches_trimmed(k, probe, e), |_| false)
+fn probe_edge_tube_reaches_trimmed(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    cache: &mut ClearanceCache,
+) -> Result<bool> {
+    cache.invalidate_edge(b, e)?;
+    edge_tube_reaches_trimmed_cached(k, b, e, Some(cache))
 }
 
-fn probe_vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
-    b.with_rollback_untouched(|probe| vertex_ball_reaches(k, probe, v), |_| false)
+fn probe_vertex_ball_reaches(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    cache: &mut ClearanceCache,
+) -> Result<bool> {
+    cache.invalidate_vertex(b, v)?;
+    vertex_ball_reaches_cached(k, b, v, Some(cache))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,6 +252,7 @@ fn recenter_move_passes(
     old_trim: f64,
     cur_tol: f64,
     max_gap: f64,
+    cache: &mut ClearanceCache,
 ) -> Result<bool> {
     reset_vertex_gap_caches(b, v)?;
     let (new_worst, _) = vertex_gaps_and_ends(k, b, v)?;
@@ -315,13 +265,41 @@ fn recenter_move_passes(
     {
         return Ok(false);
     }
-    Ok(!probe_vertex_ball_reaches(k, b, v)?)
+    Ok(!probe_vertex_ball_reaches(k, b, v, cache)?)
 }
 
-fn try_recenter_vertex(k: &Kernel, b: &mut Brep, v: VertexId, max_gap: f64) -> Result<Option<f64>> {
+fn vertex_incident_faces(b: &Brep, v: VertexId) -> Result<Vec<FaceId>> {
+    let mut faces = BTreeSet::new();
+    for e in vertex::edges(b, v, None)? {
+        for &eu in &b.edge(e)?.edgeuses {
+            if let Some(f) = eu1::face(b, eu)? {
+                faces.insert(f);
+            }
+        }
+    }
+    Ok(faces.into_iter().collect())
+}
+
+fn passing_test34_faces(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Vec<FaceId>> {
+    let mut passing = Vec::new();
+    for &f in faces {
+        if face_passes_test34(k, b, f)? {
+            passing.push(f);
+        }
+    }
+    Ok(passing)
+}
+
+fn try_recenter_vertex(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    max_gap: f64,
+    cache: &mut ClearanceCache,
+) -> Result<Option<f64>> {
     let cur_tol = b.vertex(v)?.tolerance;
     let (old_worst, ends) = vertex_gaps_and_ends(k, b, v)?;
-    if !(old_worst.is_finite() && old_worst > cur_tol / 2.0) {
+    if !(old_worst.is_finite() && old_worst > cur_tol / 2.0 && old_worst <= max_gap) {
         return Ok(None);
     }
     let Some((&first, rest)) = ends.split_first() else {
@@ -344,17 +322,35 @@ fn try_recenter_vertex(k: &Kernel, b: &mut Brep, v: VertexId, max_gap: f64) -> R
     let Some(old_trim) = max_trim_end_distance(k, b, v, old_point)? else {
         return Ok(None);
     };
+    let inc_faces = vertex_incident_faces(b, v)?;
+    let passing_before = passing_test34_faces(k, b, &inc_faces)?;
     b.vertex_mut(v)?.point = target;
-    match recenter_move_passes(k, b, v, target, old_worst, old_trim, cur_tol, max_gap) {
-        Ok(true) => Ok(Some(move_dist)),
+    let revert = |b: &mut Brep, cache: &mut ClearanceCache| -> Result<()> {
+        b.vertex_mut(v)?.point = old_point;
+        reset_vertex_gap_caches(b, v)?;
+        cache.invalidate_vertex(b, v)?;
+        Ok(())
+    };
+    match recenter_move_passes(
+        k, b, v, target, old_worst, old_trim, cur_tol, max_gap, cache,
+    ) {
+        Ok(true) => {
+            for f in passing_before {
+                if !face_passes_test34(k, b, f)? {
+                    revert(b, cache)?;
+                    return Ok(None);
+                }
+            }
+            Ok(Some(move_dist))
+        }
         Ok(false) => {
-            b.vertex_mut(v)?.point = old_point;
-            reset_vertex_gap_caches(b, v)?;
+            revert(b, cache)?;
             Ok(None)
         }
         Err(e) => {
             let _ = b.vertex_mut(v).map(|vr| vr.point = old_point);
             let _ = reset_vertex_gap_caches(b, v);
+            let _ = cache.invalidate_vertex(b, v);
             Err(e)
         }
     }
@@ -395,6 +391,7 @@ fn try_heal_edge(
     grown_edges: &mut Vec<GrownEdge>,
     grown_vertices: &mut BTreeMap<VertexId, VertexRecordState>,
     refused_edges: &mut Vec<(EdgeId, GapRefusal)>,
+    cache: &mut ClearanceCache,
 ) -> Result<()> {
     let cur_tol = b.edge(e)?.tolerance;
     let edgeuses = b.edge(e)?.edgeuses.clone();
@@ -567,37 +564,39 @@ fn try_heal_edge(
         b.vertex_mut(v)?.tolerance = old_v.max(new_e_tol);
     }
 
-    let restore = |b: &mut Brep| -> Result<()> {
+    let restore = |b: &mut Brep, cache: &mut ClearanceCache| -> Result<()> {
         b.edge_mut(e)?.tolerance = cur_tol;
         for &(v, old_v) in &end_verts {
             b.vertex_mut(v)?.tolerance = old_v;
         }
+        cache.invalidate_edge(b, e)?;
         Ok(())
     };
 
-    let clearance: Result<Option<GapRefusal>> = match probe_edge_tube_reaches_trimmed(k, b, e) {
-        Ok(true) => Ok(Some(GapRefusal::TubeReachesOtherTopology)),
-        Ok(false) => {
-            let mut res = Ok(None);
-            for &(v, old_v) in &end_verts {
-                if b.vertex(v).is_ok_and(|vr| vr.tolerance > old_v) {
-                    match probe_vertex_ball_reaches(k, b, v) {
-                        Ok(true) => {
-                            res = Ok(Some(GapRefusal::BallReachesOtherTopology));
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            res = Err(e);
-                            break;
+    let clearance: Result<Option<GapRefusal>> =
+        match probe_edge_tube_reaches_trimmed(k, b, e, cache) {
+            Ok(true) => Ok(Some(GapRefusal::TubeReachesOtherTopology)),
+            Ok(false) => {
+                let mut res = Ok(None);
+                for &(v, old_v) in &end_verts {
+                    if b.vertex(v).is_ok_and(|vr| vr.tolerance > old_v) {
+                        match probe_vertex_ball_reaches(k, b, v, cache) {
+                            Ok(true) => {
+                                res = Ok(Some(GapRefusal::BallReachesOtherTopology));
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
                         }
                     }
                 }
+                res
             }
-            res
-        }
-        Err(e) => Err(e),
-    };
+            Err(e) => Err(e),
+        };
 
     match clearance {
         Ok(None) => {
@@ -618,12 +617,12 @@ fn try_heal_edge(
             Ok(())
         }
         Ok(Some(reason)) => {
-            restore(b)?;
+            restore(b, cache)?;
             refused_edges.push((e, reason));
             Ok(())
         }
         Err(err) => {
-            let _ = restore(b);
+            let _ = restore(b, cache);
             Err(err)
         }
     }
@@ -732,6 +731,7 @@ fn try_heal_vertex(
     initial_v_tols: &BTreeMap<VertexId, f64>,
     grown_vertices: &mut BTreeMap<VertexId, VertexRecordState>,
     refused_vertices: &mut Vec<(VertexId, GapRefusal)>,
+    cache: &mut ClearanceCache,
 ) -> Result<()> {
     let cur_tol = b.vertex(v)?.tolerance;
     let mut max_inc_e_tol = b.tolerance();
@@ -740,16 +740,54 @@ fn try_heal_vertex(
     }
 
     let gaps = VertexGaps::read(k, b, v)?;
-    if !(cur_tol < max_inc_e_tol || gaps.exceeds(cur_tol / 2.0)) {
+    let v_pt = b.vertex(v)?.point;
+    let trim_end_gap = max_trim_end_distance(k, b, v, v_pt)?;
+    let trim_end_exceeds = matches!(trim_end_gap, Some(d) if !d.is_finite() || d > cur_tol / 2.0);
+    if !(cur_tol < max_inc_e_tol || gaps.exceeds(cur_tol / 2.0) || trim_end_exceeds) {
         return Ok(());
     }
-    let certified_max = match gaps.bound(k, b, v)? {
+    let mut certified_max = match gaps.bound(k, b, v)? {
         Ok(bound) => bound,
         Err(why) => {
             refused_vertices.push((v, why));
             return Ok(());
         }
     };
+
+    if matches!(trim_end_gap, Some(d) if d.is_finite() && d > cur_tol / 2.0) {
+        for e in vertex::edges(b, v, None)? {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for &eu in &b.edge(e)?.edgeuses {
+                let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                let Some(f) = eu1::face(b, eu)? else {
+                    continue;
+                };
+                let domain = trim.natural_interval();
+                for (here, t) in [(start, domain.min()), (end, domain.max())] {
+                    if here != Some(v) {
+                        continue;
+                    }
+                    let pt = trim.evaluate_point(k, t)?;
+                    let uv = Point2::new(pt.x, pt.y);
+                    if !uv.x.is_finite() || !uv.y.is_finite() {
+                        refused_vertices.push((v, GapRefusal::MissingGeometry));
+                        return Ok(());
+                    }
+                    let Some(bound) = point_face_gap_bound(k, b, f, v_pt, uv)? else {
+                        refused_vertices.push((v, GapRefusal::UncertifiedSurface));
+                        return Ok(());
+                    };
+                    if !bound.is_finite() {
+                        refused_vertices.push((v, GapRefusal::UncertifiedSurface));
+                        return Ok(());
+                    }
+                    certified_max = certified_max.max(bound);
+                }
+            }
+        }
+    }
 
     if certified_max > max_gap {
         refused_vertices.push((
@@ -793,18 +831,20 @@ fn try_heal_vertex(
     }
 
     b.vertex_mut(v)?.tolerance = new_v_tol;
-    match probe_vertex_ball_reaches(k, b, v) {
+    match probe_vertex_ball_reaches(k, b, v, cache) {
         Ok(false) => {
             record_vertex_growth(grown_vertices, initial_v_tols, v, new_v_tol, certified_max);
             Ok(())
         }
         Ok(true) => {
             b.vertex_mut(v)?.tolerance = cur_tol;
+            let _ = cache.invalidate_vertex(b, v);
             refused_vertices.push((v, GapRefusal::BallReachesOtherTopology));
             Ok(())
         }
         Err(err) => {
             let _ = b.vertex_mut(v).map(|vr| vr.tolerance = cur_tol);
+            let _ = cache.invalidate_vertex(b, v);
             Err(err)
         }
     }
@@ -961,10 +1001,11 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
         initial_v_tols.insert(v, b.vertex(v)?.tolerance);
     }
 
+    let mut clearance_cache = ClearanceCache::default();
     let mut moved_vertices = Vec::new();
     for &v in &vertices {
         k.check_cancelled(OP)?;
-        if let Some(distance) = try_recenter_vertex(k, b, v, max_gap)? {
+        if let Some(distance) = try_recenter_vertex(k, b, v, max_gap, &mut clearance_cache)? {
             moved_vertices.push(VertexMove {
                 vertex: v,
                 distance,
@@ -989,6 +1030,7 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
             &mut grown_edges,
             &mut grown_vertex_map,
             &mut refused_edges,
+            &mut clearance_cache,
         )?;
     }
 
@@ -1004,6 +1046,7 @@ pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHea
             &initial_v_tols,
             &mut grown_vertex_map,
             &mut refused_vertices,
+            &mut clearance_cache,
         )?;
     }
 
@@ -1078,6 +1121,149 @@ mod tests {
         assert!(
             after.is_valid(),
             "expected valid brep after heal_bad_gaps, failed: {:?}",
+            after
+                .reports
+                .reports()
+                .iter()
+                .chain(after.pointer_reports.reports().iter())
+                .filter(|r| !r.ok)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn heals_v_direction_trim_endpoint_gap_on_vertex() {
+        use crate::curve::curve::Curve;
+
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+
+        // Pick an edgeuse whose uv_trim_curve is a BSplineCurve and perturb only its start UV in V
+        // by 2.5e-4 (beyond vertex/edge tolerance 1e-5 -> SmTrimmingTools / SmBrep #0/#2 V-dir gap).
+        let target_eu = b
+            .edge_list()
+            .iter()
+            .flat_map(|&e| b.edge(e).unwrap().edgeuses.iter().copied())
+            .find(|&eu| {
+                eu1::uv_trim_curve(&b, eu)
+                    .unwrap()
+                    .0
+                    .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(_)))
+            })
+            .unwrap();
+        let (Some(trim_curve), Some(owner_eu)) = eu1::uv_trim_curve(&b, target_eu).unwrap() else {
+            panic!("missing owner edgeuse for uv trim curve");
+        };
+        let shifted = match trim_curve.kind() {
+            CurveKind::BSpline(bs) => {
+                let mut nurb = bs.nurb_ref().unwrap().clone();
+                let cpts = nurb.cpts_mut();
+                let first = cpts[0];
+                let w = if first.w == crate::nurbs::math::NOW {
+                    1.0
+                } else {
+                    first.w
+                };
+                cpts[0].y += 2.5e-4 * w;
+                Curve::from(crate::nurbs::b_spline_curve::BSplineCurve::from_nurb(
+                    nurb, 2, false,
+                ))
+            }
+            other => panic!("expected BSpline trim curve, got {other:?}"),
+        };
+        eu1::set_uv_trim_curve(
+            &mut b,
+            owner_eu,
+            eu1::UvTrimCurveArg::New(Box::new(shifted)),
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let before = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(!before.is_valid(), "expected trim gap failure before heal");
+
+        let healed = heal_bad_gaps(&k, &mut b, 0.2).unwrap();
+        assert!(
+            !healed.grown_vertices.is_empty(),
+            "vertex tolerance should grow to cover the V-dir UV trim endpoint gap: {healed:?}"
+        );
+
+        let after = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(
+            after.is_valid(),
+            "expected valid brep after healing V-dir trim endpoint gap, failed: {:?}",
+            after
+                .reports
+                .reports()
+                .iter()
+                .chain(after.pointer_reports.reports().iter())
+                .filter(|r| !r.ok)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn heals_displaced_vertex_near_thin_cylindrical_strip() {
+        let mut k = Kernel::default();
+        let box_brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        // Thin cylindrical strip (height 0.017 mm, radius 1.6 mm, 280 deg arc) sitting 0.021 mm
+        // from the box corner at (0, 0, 0).
+        let cyl = crate::primitive::api_primitives::create_partial_cylinder(
+            &mut k,
+            Point3::new(-1.621, 0.0, 0.0),
+            1.6,
+            0.017,
+            0.0,
+            280.0,
+        )
+        .unwrap();
+        let mut b =
+            crate::boolean::api_brep::combine_disjoint_breps(&mut k, vec![box_brep, cyl]).unwrap();
+
+        // Raise body/edge/vertex tolerances to 5e-3 mm and displace (0,0,0) by 4.5e-3 mm away from
+        // the cylinder so its worst vertex gap exceeds cur_tol/2 while the cylinder sits > 0.02 mm
+        // away (clear of both cur_tol and any grown ball).
+        b.set_tolerance(5.0e-3);
+        for &f in &b.face_list().to_vec() {
+            b.face_mut(f).unwrap().tolerance = 5.0e-3;
+        }
+        for &e in &b.edge_list().to_vec() {
+            b.edge_mut(e).unwrap().tolerance = 5.0e-3;
+        }
+        for &v in &b.vertex_list().to_vec() {
+            b.vertex_mut(v).unwrap().tolerance = 5.0e-3;
+        }
+        let v_corner = b
+            .vertex_list()
+            .iter()
+            .copied()
+            .find(|&v| b.vertex(v).unwrap().point.distance(Point3::ZERO) < 1e-9)
+            .unwrap();
+        b.vertex_mut(v_corner).unwrap().point = Point3::new(4.5e-3, 0.0, 0.0);
+        // Reset vertex gap caches so check_brep sees the displaced vertex.
+        reset_vertex_gap_caches(&mut b, v_corner).unwrap();
+
+        let before = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(!before.is_valid(), "expected Bad Gap failures before heal");
+
+        let healed = heal_bad_gaps(&k, &mut b, 0.2).unwrap();
+        assert!(
+            healed.refused_vertices.is_empty(),
+            "thin cylindrical strip at 0.021 mm must prove clear instead of BallReachesOtherTopology: {:?}",
+            healed.refused_vertices
+        );
+        assert!(!healed.moved_vertices.is_empty());
+
+        let after = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(
+            after.is_valid(),
+            "expected valid brep after healing vertex near thin cylindrical strip, failed: {:?}",
             after
                 .reports
                 .reports()
