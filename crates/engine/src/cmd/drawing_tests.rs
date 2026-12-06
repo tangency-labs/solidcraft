@@ -502,9 +502,9 @@ fn a_new_drawings_title_block_shows_the_design() {
     let applied = run(&mut s, "drawing.inspect", json!({}));
     assert_eq!((&applied["sheets"][0]["documents"], cell(&applied, "title")), (&own(&s), json!(s.doc.name)), "kept by a template");
     let folder = Folder::new("drawing-documents-template");
-    run(&mut s, "drawing.template.save", json!({"path": folder.path("plain.json")}));
+    let template = run(&mut s, "drawing.template.save", json!({"path": folder.path("plain.scdwgt")}))["path"].clone();
     run(&mut s, "drawing.close", json!({}));
-    let made = run(&mut s, "drawing.create", json!({"template": folder.path("plain.json")}));
+    let made = run(&mut s, "drawing.create", json!({"template": template}));
     assert_eq!(made["sheets"][0]["documents"], own(&s), "a drawing from a saved template documents its own design");
 }
 
