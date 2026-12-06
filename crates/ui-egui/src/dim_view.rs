@@ -49,7 +49,7 @@ struct Drawn {
 
 /// The inline value editor: parameter, expression, where it sits, first frame.
 #[derive(Clone, Debug)]
-struct Edit {
+pub(super) struct Edit {
     param: String,
     expr: String,
     /// Where it sits (None until the dimension has been drawn).
@@ -176,6 +176,9 @@ struct DimensionDraft {
     /// It scales about the sketch origin even for a drawing nothing ties there (the Sketch
     /// preference, off by default: a free drawing scales about its own middle, #11043).
     scale_about_origin: bool,
+    /// Explicit diameter (`Some(true)`) or radius (`Some(false)`) override while placing on a
+    /// circle or arc; `None` keeps the command's default (`Circle` -> diameter, `Arc` -> radius).
+    radial_diameter: Option<bool>,
 }
 
 impl DimensionDraft {
@@ -197,6 +200,9 @@ impl DimensionDraft {
         });
         if let Some(at) = self.at {
             params["text_at"] = json!([at.x, at.y]);
+        }
+        if let Some(diameter) = self.radial_diameter {
+            params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
         previous_axis(self.sketch, &self.entities, &mut params);
         ellipse_as_before(self.half_axes, &mut params);
@@ -243,6 +249,7 @@ fn shown_error(id: &str, e: &str) -> String {
 pub fn cancel() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
+    RADIAL_MODE.with(|mode| mode.set(None));
     CONSUMED_OUTSIDE_PRESS.set(false);
     PAD_AT.set(None);
     window::forget();
@@ -325,10 +332,15 @@ fn remember_axis(sketch: u64, entities: &[String], params: &serde_json::Value, r
 /// parameter or an undo entry. Only accepting the editor executes the command on the design.
 /// A driven dimension has no value to accept, so it is added at once.
 pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> Result<(), String> {
-    let (param, expr, draft) = dimension_draft(app, entities, Some(at))?;
+    let radial = RADIAL_MODE.with(std::cell::Cell::get);
+    let (param, expr, draft) = dimension_draft_with_mode(app, entities, Some(at), radial)?;
     if draft.driven {
         PLACEMENT.with(|preview| *preview.borrow_mut() = None);
+        RADIAL_MODE.with(|mode| mode.set(None));
         let mut params = json!({"entities": entities_value(&draft.entities), "text_at": [at.x, at.y], "driven": true});
+        if let Some(diameter) = draft.radial_diameter {
+            params["type"] = json!(if diameter { "diameter" } else { "radius" });
+        }
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
         AXIS.with(|axis| *axis.borrow_mut() = None);
@@ -381,7 +393,8 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
     // A midpoint pair chooses its orientation and text position before entering a value.
     // This also permits switching freely between driving and reference spans.
     let midpoint_pair = entities.len() == 2 && entities.iter().all(|id| id.starts_with("mid:"));
-    let (param, expr, draft) = dimension_draft(app, entities, None)?;
+    RADIAL_MODE.with(|mode| mode.set(None));
+    let (param, expr, draft) = dimension_draft_with_mode(app, entities, None, None)?;
     if draft.driven || midpoint_pair {
         return Ok(false);
     }
@@ -441,7 +454,7 @@ fn move_text(app: &SolveApp, e: &mut Edit, at: Vec2) {
     let typed = e.live.is_none_or(|l| l.typed);
     let Some(draft) = e.draft.as_mut() else { return };
     if !typed
-        && let Ok((param, expr, redone)) = dimension_draft(app, draft.entities.clone(), Some(at))
+        && let Ok((param, expr, redone)) = dimension_draft_with_mode(app, draft.entities.clone(), Some(at), draft.radial_diameter)
         && !redone.driven
     {
         if expr != e.expr {
@@ -494,23 +507,168 @@ fn entities_value(entities: &[String]) -> serde_json::Value {
     )
 }
 
-fn dimension_draft(app: &SolveApp, entities: Vec<String>, at: Option<Vec2>) -> Result<(String, String, DimensionDraft), String> {
+fn dimension_draft_with_mode(
+    app: &SolveApp,
+    entities: Vec<String>,
+    at: Option<Vec2>,
+    radial_diameter: Option<bool>,
+) -> Result<(String, String, DimensionDraft), String> {
     let sketch = app.session.active_sketch.ok_or("Edit a sketch to add a dimension")?;
     if entities.is_empty() || entities.len() > 2 || at.is_some_and(|at| !at.x.is_finite() || !at.y.is_finite()) {
         return Err("Pick one edge or two endpoints, then place the dimension".into());
     }
+    let radial_diameter = radial_curve_default(app, &entities).and(radial_diameter);
     // A dimension the sketch can't take (it would over-constrain it) becomes a driven one,
     // which only measures; when that fails too, the first refusal is the one to report.
-    draft_of(app, sketch, &entities, at, false).or_else(|error| draft_of(app, sketch, &entities, at, true).map_err(|_| error))
+    draft_of(app, sketch, &entities, at, false, radial_diameter)
+        .or_else(|error| draft_of(app, sketch, &entities, at, true, radial_diameter).map_err(|_| error))
+}
+
+/// Default radial representation when `entities` is a single circle (`Some(true)` = diameter)
+/// or arc (`Some(false)` = radius); `None` for any other selection.
+fn radial_curve_default(app: &SolveApp, entities: &[String]) -> Option<bool> {
+    let [id] = entities else { return None };
+    let sid = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let ss = state.sketch(sid)?;
+    let ci = ss.sketch.curve_index(id)?;
+    match ss.sketch.curves.get(ci)?.kind {
+        solidcraft_engine::sketch::CurveKind::Circle { .. } => Some(true),
+        solidcraft_engine::sketch::CurveKind::Arc { .. } => Some(false),
+        _ => None,
+    }
+}
+
+/// If `curve_id` is a circle or arc of `sk` with **exactly one** `Radius` or `Diameter`
+/// constraint, return that constraint's id. Zero or multiple radial dimensions return `None`.
+pub(crate) fn single_radial_dimension(sk: &solidcraft_engine::sketch::Sketch, curve_id: &str) -> Option<String> {
+    let curve_idx = sk.curve_index(curve_id)?;
+    if !matches!(
+        sk.curves.get(curve_idx)?.kind,
+        solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Arc { .. }
+    ) {
+        return None;
+    }
+    let mut matches = sk.constraints.iter().filter_map(|k| match k.kind {
+        ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } if c == curve_idx => Some(k.id.as_str()),
+        _ => None,
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then(|| only.to_string())
+}
+
+/// While placing a dimension on a single circle or arc, return `Some(is_diameter)` for its
+/// current radius/diameter mode; `None` when not placing a radial dimension.
+pub(crate) fn placing_radial(app: &SolveApp) -> Option<bool> {
+    let edit_radial = EDIT.with(|edit| {
+        let edit = edit.borrow();
+        let e = edit.as_ref()?;
+        let draft = e.draft.as_ref()?;
+        let default = radial_curve_default(app, &draft.entities)?;
+        Some(draft.radial_diameter.unwrap_or(default))
+    });
+    if edit_radial.is_some() {
+        return edit_radial;
+    }
+    let tool = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension)?;
+    let default = radial_curve_default(app, &tool.picks)?;
+    Some(RADIAL_MODE.with(std::cell::Cell::get).unwrap_or(default))
+}
+
+pub(super) fn toggle_radial_in_edit(app: &SolveApp, e: &mut Edit) -> bool {
+    let Some(draft) = e.draft.as_ref() else { return false };
+    let Some(default) = radial_curve_default(app, &draft.entities) else { return false };
+    let next = !draft.radial_diameter.unwrap_or(default);
+    RADIAL_MODE.with(|mode| mode.set(Some(next)));
+    let entities = draft.entities.clone();
+    let at = draft.at;
+    let Ok((param, expr, mut redone)) = dimension_draft_with_mode(app, entities, at, Some(next)) else {
+        return false;
+    };
+    e.param = param;
+    if e.typed {
+        let typed = e.expr.clone();
+        reevaluate(app, &mut redone, &typed);
+    } else {
+        e.expr = expr;
+        e.owned = false;
+    }
+    e.fresh = FRESH;
+    e.draft = Some(redone);
+    PLACEMENT.with(|preview| *preview.borrow_mut() = None);
+    true
+}
+
+/// Toggle between radius and diameter while placing a radial dimension (`sketch.dimension`).
+pub(crate) fn toggle_radial_placement(app: &mut SolveApp) -> bool {
+    let toggled = EDIT.with(|edit| {
+        let mut edit = edit.borrow_mut();
+        let Some(e) = edit.as_mut() else { return false };
+        toggle_radial_in_edit(app, e)
+    });
+    if toggled {
+        return true;
+    }
+    let Some(tool) = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension) else {
+        return false;
+    };
+    let Some(default) = radial_curve_default(app, &tool.picks) else {
+        return false;
+    };
+    let next = !RADIAL_MODE.with(std::cell::Cell::get).unwrap_or(default);
+    RADIAL_MODE.with(|mode| mode.set(Some(next)));
+    PLACEMENT.with(|preview| *preview.borrow_mut() = None);
+    true
+}
+
+/// Unmistakable `"R"` or `"Ø"` indicator for the editor when editing or placing a radial or
+/// linear-diameter dimension; `None` for lengths, angles, or ellipse half-axes.
+pub(super) fn radial_prefix(app: &SolveApp, e: &Edit) -> Option<&'static str> {
+    if e.sheet.is_some() {
+        return None;
+    }
+    let kind_for = |sk: &solidcraft_engine::sketch::Sketch, half_axes: bool| {
+        let c = sk.constraints.iter().find(|c| {
+            e.driven.as_deref().is_some_and(|id| c.id == id) || c.param.as_deref() == Some(e.param.as_str()) || (c.driven && c.id == e.param)
+        })?;
+        match c.kind {
+            ConstraintKind::Radius { .. } if !matches!(shown_frame(half_axes, sk, &c.kind, None), Some(DimFrame::HalfAxis { .. })) => Some("R"),
+            ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => Some("Ø"),
+            _ => None,
+        }
+    };
+    if let Some(draft) = &e.draft {
+        let ss = draft.preview.sketch(draft.sketch)?;
+        return kind_for(&ss.sketch, draft.half_axes);
+    }
+    let sid = e.sketch.or(app.session.active_sketch)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = st.sketch(sid)?;
+    kind_for(&ss.sketch, app.preferences.ellipse_axes)
+}
+
+#[cfg(test)]
+pub(crate) fn current_radial_prefix(app: &SolveApp) -> Option<&'static str> {
+    EDIT.with(|edit| edit.borrow().as_ref().and_then(|e| radial_prefix(app, e)))
 }
 
 /// The draft of one dimension: its parameter (for a driven one, its constraint id, since it
 /// has no parameter), the parameter's expression, and the scratch session it was added in.
-fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, driven: bool) -> Result<(String, String, DimensionDraft), String> {
+fn draft_of(
+    app: &SolveApp,
+    sketch: u64,
+    entities: &[String],
+    at: Option<Vec2>,
+    driven: bool,
+    radial_diameter: Option<bool>,
+) -> Result<(String, String, DimensionDraft), String> {
     let mut scratch = app.session.scratch();
     let mut params = json!({"entities": entities_value(entities), "driven": driven});
     if let Some(at) = at {
         params["text_at"] = json!([at.x, at.y]);
+    }
+    if let Some(diameter) = radial_diameter {
+        params["type"] = json!(if diameter { "diameter" } else { "radius" });
     }
     previous_axis(sketch, entities, &mut params);
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
@@ -544,6 +702,7 @@ fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, 
         half_axes: app.preferences.ellipse_axes,
         scale_sketch: app.preferences.first_dimension_scales,
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
+        radial_diameter,
     };
     if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
         return Err("That dimension conflicts with the sketch constraints".into());
@@ -561,12 +720,14 @@ struct Placement {
     pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     entities: Vec<String>,
     at: Vec2,
+    radial_diameter: Option<bool>,
     draft: Option<(String, DimensionDraft)>,
 }
 
 fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
     let tool = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension && !t.picks.is_empty())?;
     let at = tool.hover.as_ref()?.0;
+    let radial_diameter = radial_curve_default(app, &tool.picks).and(RADIAL_MODE.with(std::cell::Cell::get));
     PLACEMENT.with(|preview| {
         let mut preview = preview.borrow_mut();
         let current = preview.as_ref().is_some_and(|p| {
@@ -577,9 +738,10 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 && p.pending == app.session.pending_moves
                 && p.entities == tool.picks
                 && p.at == at
+                && p.radial_diameter == radial_diameter
         });
         if !current {
-            let draft = dimension_draft(app, tool.picks.clone(), Some(at)).ok().map(|(param, _, draft)| (param, draft));
+            let draft = dimension_draft_with_mode(app, tool.picks.clone(), Some(at), radial_diameter).ok().map(|(param, _, draft)| (param, draft));
             *preview = Some(Placement {
                 baseline: app.session.doc.clone(),
                 sketch: app.session.active_sketch,
@@ -588,6 +750,7 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 pending: app.session.pending_moves.clone(),
                 entities: tool.picks.clone(),
                 at,
+                radial_diameter,
                 draft,
             });
         }
@@ -614,6 +777,9 @@ thread_local! {
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
     static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Explicit radius (`Some(false)`) or diameter (`Some(true)`) choice while placing a radial
+    /// dimension in the Dimension tool (`None` keeps circle=diameter / arc=radius default).
+    static RADIAL_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The tooltip of the sketch dimension under the pointer this frame: its parameter's name and
@@ -1865,7 +2031,18 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         let focused = ui.memory(|m| m.has_focus(id));
                         e.owned = focused && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
                     }
-                    let r = crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false);
+                    let prefix = radial_prefix(app, &e);
+                    let r = if let Some(prefix) = prefix {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = Tokens::get().space_4;
+                            let mark = crate::ui_kit::text(ui, prefix, crate::ui_kit::Text::Inline);
+                            crate::scenario::publish_target("dim:radial_prefix", mark.rect);
+                            crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)
+                        })
+                        .inner
+                    } else {
+                        crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)
+                    };
                     if held {
                         r.request_focus();
                     }
@@ -1916,6 +2093,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                     if (r.lost_focus() || pad_key.is_some()) && enter {
                         done = Some(true);
+                    } else if crate::context_menu::dimension_placement_open(app) {
+                        // Keep the live placement box open while its right-click radius/diameter
+                        // menu is open, without stealing focus away from the menu.
                     } else if e.fresh > 0 || on_pad || (lost_or_outside_press && press_on_reference) {
                         if !r.has_focus() {
                             r.request_focus();
@@ -2080,6 +2260,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
 /// The Dimension tool starts over (its picks became a dimension, or were cancelled).
 fn clear_picks(app: &mut SolveApp) {
     AXIS.with(|axis| *axis.borrow_mut() = None);
+    RADIAL_MODE.with(|mode| mode.set(None));
     if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Dimension) {
         tool.picks.clear();
         tool.point_picks.clear();

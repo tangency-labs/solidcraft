@@ -910,6 +910,33 @@ fn mark_moved(b: &mut Brep, picked: &[FaceId]) -> solidcore::Result<()> {
     Ok(())
 }
 
+/// Gives every face of `b` that has an edge use without a UV trim curve all its UV trim
+/// curves, made for the face at once (the kernel's `CreateUVTrimCurves`), so the drops of a
+/// loop's edge uses meet where its edges do; faces whose edge uses all have one are left as
+/// they are. Dropped one edge use at a time instead (`GetOrCreateUVTrimCurve`), the curves of a
+/// loop can end a few millionths apart in UV at a vertex they share, and the local operation
+/// widens that into a gap the body it builds fails (#26774).
+///
+/// # Errors
+/// The kernel's, from the topology queries and the curves' drops.
+fn complete_uv_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+    use solidcore::topology::edgeuse::p1 as eu1;
+    for f in b.face_list().to_vec() {
+        let mut missing = false;
+        for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
+            for u in solidcore::topology::edge::edgeuses(b, e, None, None)? {
+                if eu1::face(b, u)? == Some(f) && eu1::uv_trim_curve(b, u)?.0.is_none() {
+                    missing = true;
+                }
+            }
+        }
+        if missing {
+            solidcore::topology::face::p3::create_uv_trim_curves(k, b, f, true, None)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether any face of `b` carries the draft's mark; every such mark removed, so none
 /// outlives the call.
 fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
@@ -1072,6 +1099,7 @@ pub fn draft_with(
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
+        complete_uv_trims(k, b)?;
         let mut surfaces = Vec::new();
         for &f in &picked {
             match draft_surface(k, b, f, &the_draft) {
