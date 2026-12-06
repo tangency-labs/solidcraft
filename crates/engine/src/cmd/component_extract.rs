@@ -184,6 +184,38 @@ fn keep_component_looks(doc: &mut Document, owners: &BTreeMap<String, u64>, comp
     }
 }
 
+/// Whether [`surface_agreement`] can tell how closely other faces lie like this one: a plane, a
+/// cylinder or a cone.
+fn has_a_lie(body: &ModelBody, face: usize) -> bool {
+    use solidcraft_kernel::FaceSurface;
+    matches!(
+        solidcraft_kernel::face_surface(&body.body, face),
+        Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. })
+    )
+}
+
+/// How closely face `new_face` of `new` lies the way face `old_face` of `old` did: the kernel's
+/// cosine between two planes' outward normals, or between two axes whichever way they point (1
+/// when they are alike); 0 for other surfaces. A cylinder and a cone on one axis agree fully.
+fn surface_agreement(old: &ModelBody, old_face: usize, new: &ModelBody, new_face: usize) -> f64 {
+    use solidcraft_kernel::FaceSurface;
+    let cosine = |a: [f64; 3], b: [f64; 3]| solidcraft_kernel::direction_cosine(a, b).unwrap_or(0.0);
+    match (solidcraft_kernel::face_surface(&old.body, old_face), solidcraft_kernel::face_surface(&new.body, new_face)) {
+        (Some(FaceSurface::Plane { normal: a, .. }), Some(FaceSurface::Plane { normal: b, .. })) => {
+            let (a, b) = (a.vec(), b.vec());
+            cosine([a.x, a.y, a.z], [b.x, b.y, b.z])
+        }
+        (
+            Some(FaceSurface::Cylinder { axis: a, .. } | FaceSurface::Cone { axis: a, .. }),
+            Some(FaceSurface::Cylinder { axis: b, .. } | FaceSurface::Cone { axis: b, .. }),
+        ) => {
+            let (a, b) = (a.vec(), b.vec());
+            cosine([a.x, a.y, a.z], [b.x, b.y, b.z]).abs()
+        }
+        _ => 0.0,
+    }
+}
+
 /// Whether two faces have compatible analytic surface orientations for automatic re-binding:
 /// planar normals must agree within 60° (rejecting perpendicular/opposite faces), cylindrical or
 /// conical axes must align within 60°, and planar vs. round classes must not swap.
@@ -216,17 +248,29 @@ fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Opti
     };
     if let Some(hit) = naming::locate_face(old, name, near) {
         let old_body = old.bodies.get(hit.body);
+        let ranked = old_body.is_some_and(|ob| has_a_lie(ob, hit.face));
         return new.iter().find_map(|b| {
             let i = face_index_at(b, hit.point)?;
-            if old_body.is_none_or(|ob| compatible_face_surface(ob, hit.face, b, i)) {
+            let Some(ob) = old_body else {
+                return naming::face_names(b).get(i).cloned();
+            };
+            let agreement = |j: usize| surface_agreement(ob, hit.face, b, j);
+            // A face within 60° of the face named that lies just as it did, or any such face when
+            // the face named has no lie to compare: no other face at the point can do better.
+            if compatible_face_surface(ob, hit.face, b, i) && (!ranked || agreement(i) >= 1.0 - 1e-12) {
                 return naming::face_names(b).get(i).cloned();
             }
-            // When `hit.point` lies on a shared edge (e.g., an edge snap), `face_index_at` can
-            // tie-break onto the adjacent perpendicular face; recover the matching face on that edge.
-            let ob = old_body?;
+            // A point on an edge (an edge snap's) lies on both faces of the edge, and `face_index_at`
+            // takes either. Of the faces at the point within 60° of the face named, the one whose
+            // normal or axis agrees best is the face: the other face of the edge can be within 60°
+            // too (the end of a tube mitred at 45°), and the first of them used to take the name.
+            // Faces that agree equally (a cylinder and a cone on one axis) keep the first.
             let tol = (b.body.size() * 1e-4).max(1e-4);
-            let matched = faces_within(b, hit.point, tol).into_iter().find(|&j| compatible_face_surface(ob, hit.face, b, j))?;
-            naming::face_names(b).get(matched).cloned()
+            let at = std::iter::once(i).chain(faces_within(b, hit.point, tol).into_iter().filter(|&j| j != i));
+            let fits: Vec<(usize, f64)> = at.filter(|&j| compatible_face_surface(ob, hit.face, b, j)).map(|j| (j, agreement(j))).collect();
+            let most = fits.iter().map(|&(_, a)| a).fold(f64::NEG_INFINITY, f64::max);
+            let (best, _) = fits.into_iter().find(|&(_, a)| a >= most - 1e-9)?;
+            naming::face_names(b).get(best).cloned()
         });
     }
     let p = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok())?;
@@ -482,8 +526,8 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
 }
 
 /// The design `sc` makes on its own, called `stem`, evaluated and checked to build the bodies it
-/// has here; with notes on what stays behind.
-fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Session, Vec<String>)> {
+/// has here, with notes on what stays behind and where its link belongs in the original timeline.
+fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Session, Vec<String>, usize)> {
     let source = &s.doc;
     let (comp, name, bodies) = (sc.comp, &sc.name, &sc.bodies);
     // Features from outside that built its bodies come along at the new design's root
@@ -492,12 +536,33 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.name = stem.to_string();
     part.marker = None;
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));
+    // A name may be used again after Remove. Follow each body from the feature that created it.
+    let results = &s.model.results;
+    let positions: BTreeMap<_, _> = results.iter().enumerate().map(|(i, r)| (r.id, (i, r))).collect();
+    let mut removed = BTreeMap::new();
+    let mut property_bodies = bodies.clone();
+    let mut removed_owners = BTreeMap::new();
     for f in &mut part.features {
         f.component = to_root(f.component);
         // Bodies numbered or suffixed after the other bodies here (Body2, `X (2)`) keep those
         // names in the new design, where later features and sketches still look them up by them
-        if let Some(result) = s.model.result(f.id) {
-            let built: Vec<String> = result.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+        if let Some(&(i, result)) = positions.get(&f.id) {
+            let mut built = Vec::new();
+            for b in result.state.bodies.iter().filter(|b| b.feature == f.id) {
+                built.push(b.name.clone());
+                if !bodies.contains(&b.name)
+                    && let Some(consumer) =
+                        results.iter().skip(i + 1).filter(|r| !r.skipped).find(|r| r.state.body(&b.name).is_none_or(|old| old.feature != f.id))
+                    && !sc.inside.contains(&consumer.id)
+                {
+                    removed.insert((f.id, b.name.as_str()), consumer.id);
+                    removed_owners.insert(b.name.clone(), source.model_body_component(b));
+                    // Settings keyed by name belong to the present body if the name has been reused.
+                    if !sc.owners.contains_key(&b.name) {
+                        property_bodies.insert(b.name.clone());
+                    }
+                }
+            }
             if !built.is_empty() && (f.body_names.is_empty() || super::super::component_clone::named_by(&f.body_names, &built)) {
                 f.body_names = built;
             }
@@ -560,10 +625,13 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let moved = part.body_components.clone();
     part.body_offsets.retain(|b, _| moved.contains_key(b));
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
-    part.materials.retain(|b, _| bodies.contains(b));
-    part.collision_shapes.retain(|b, _| bodies.contains(b));
-    part.appearances.bodies.retain(|b, _| bodies.contains(b));
-    part.appearances.faces.retain(|f| bodies.contains(&f.body));
+    part.materials.retain(|b, _| property_bodies.contains(b));
+    part.collision_shapes.retain(|b, _| property_bodies.contains(b));
+    part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
+    part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
+    // A later body can reuse the name and have its own look. Discard that override before
+    // giving the removed body the look it inherited from the component being extracted.
+    keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
     part.appearances.components.retain(|c, _| sc.children.contains(c));
     part.canvases.retain(|c| sc.subtree.contains(&c.component));
     for c in &mut part.canvases {
@@ -591,7 +659,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.configs = Default::default();
     part.assembly = Default::default();
     let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect();
-    let body_map: BTreeMap<String, String> = bodies.iter().map(|b| (b.clone(), b.clone())).collect();
+    let body_map: BTreeMap<String, String> =
+        bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();
     // Joints from the component to the rest of the design stay here, so they are not copied
     let mut scope = Document { assembly: source.assembly.clone(), ..Document::default() };
     let mapped = |o: &u64| sc.occurrences.contains_key(o);
@@ -617,8 +686,30 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         return Err(bad(cmd, format!("{name} does not build on its own: {}", failing.join("; "))));
     }
     let (state, built) = (s.model.state(), part.model.state());
-    if built.bodies.len() != bodies.len() {
-        return Err(bad(cmd, format!("{name} builds {} bodies on its own instead of {}", built.bodies.len(), bodies.len())));
+    let mut at = source.features.iter().rposition(|f| sc.inside.contains(&f.id)).unwrap_or(source.features.len());
+    let mut used_up = 0;
+    for b in built.bodies.iter().filter(|b| !bodies.contains(&b.name)) {
+        if let Some(index) = removed.get(&(b.feature, b.name.as_str())).and_then(|id| source.feature_index(*id)) {
+            if b.body.is_mesh() {
+                return Err(bad(cmd, format!("mesh body {} can't be linked", b.name)));
+            }
+            // An outside feature may read this body and keep it before a later feature removes it.
+            let first_reader = source.feature_index(b.feature).and_then(|start| {
+                source
+                    .features
+                    .get(start + 1..index)?
+                    .iter()
+                    .position(|f| {
+                        !sc.inside.contains(&f.id) && positions.get(&f.id).is_some_and(|(_, r)| !r.skipped) && f.kind.input_bodies().contains(&b.name)
+                    })
+                    .map(|offset| start + 1 + offset)
+            });
+            at = at.min(first_reader.unwrap_or(index));
+            used_up += 1;
+        }
+    }
+    if built.bodies.len() != bodies.len() + used_up {
+        return Err(bad(cmd, format!("{name} builds {} bodies on its own instead of {}", built.bodies.len(), bodies.len() + used_up)));
     }
     let identity = solidcraft_doc::IDENTITY;
     for b in bodies {
@@ -632,7 +723,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
             return Err(bad(cmd, format!("body {b} comes out differently on its own: something outside {name} changes it")));
         }
     }
-    Ok((part, notices))
+    Ok((part, notices, at))
 }
 
 /// Take the history of `sc` out of this design: its features, subcomponents, their placements
@@ -797,7 +888,7 @@ fn copies_of(s: &Session, linked: u64) -> Result<Vec<u64>> {
             continue;
         }
         let Ok(sc) = scope(s, c.id, CMD) else { continue };
-        let Ok((part, _)) = part_design(s, &sc, &c.name, CMD) else { continue };
+        let Ok((part, _, _)) = part_design(s, &sc, &c.name, CMD) else { continue };
         let world = part.world_state()?;
         let built: Vec<&ModelBody> = world.bodies.iter().collect();
         if same_solids(&reference, &built)? {
@@ -844,7 +935,7 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "choose another file than this design's own"));
     }
     let stem = file.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| sc.name.clone());
-    let (mut part, notices) = part_design(s, &sc, &stem, CMD)?;
+    let (mut part, notices, last) = part_design(s, &sc, &stem, CMD)?;
     // The display opacity of the placements inside it goes along, from where the component was.
     let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
     for entry in s.visibility.opacity.placements() {
@@ -881,7 +972,6 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let state = s.model.state();
     let before = Before::take(s)?;
-    let last = s.doc.features.iter().rposition(|f| sc.inside.contains(&f.id)).unwrap_or(s.doc.features.len());
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, &sc);
     let d = s.doc_mut();
@@ -1012,7 +1102,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{lname} can't replace itself")));
         }
         let sc = scope(s, t, cmd)?;
-        let (part, _) = part_design(s, &sc, &sc.name, cmd)?;
+        let (part, _, _) = part_design(s, &sc, &sc.name, cmd)?;
         let state = s.model.state();
         let reference = linked_bodies(s, &state, linked, &link);
         let world = part.world_state()?;
@@ -1513,7 +1603,7 @@ mod tests {
         let expected = vec![[64, 200, 200, 200], [64, 4200, 200, 200]];
         assert_eq!(shapes(&s), expected, "the original and instance 3 remain");
         let scope = scope(&s, holder, CMD).unwrap();
-        let (part, _) = part_design(&s, &scope, "holder", CMD).unwrap();
+        let (part, _, _) = part_design(&s, &scope, "holder", CMD).unwrap();
         assert_eq!(shapes(&part), expected, "extraction must not restore the skipped instance");
         let after = serde_json::to_value(&part.doc.feature(pattern).unwrap().kind).unwrap();
         assert_eq!(after["placements"], json!([[pin]]));
@@ -1646,6 +1736,62 @@ mod tests {
         assert!(err.contains("Block is placed inside Holder and elsewhere"), "{err}");
         assert_eq!(serde_json::to_value(&*t.doc).unwrap(), before);
         assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Joints on the edge where a tube's side meets its end, mitred at 45° (a clip on a weldment: it
+    /// turned 45° and moved 304 mm when the weldment was linked). The edge's point lies on both
+    /// faces and the end is within 60° of the side, so the side's name could go to the end,
+    /// whichever of the two comes first: one joint is picked on each face, and each keeps its face;
+    /// nothing moves.
+    #[test]
+    fn extract_keeps_a_joints_face_where_its_edge_meets_a_mitred_end() {
+        let dir = folder("mitred-end");
+        let mut s = Session::default();
+        let frame_occ = run(&mut s, "component.create", json!({"name": "Frame"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Rail"}));
+        // The top of the end at x 100 cut back at 45°: the edge at x 90, z 20 joins the top and the cut.
+        run(&mut s, "solid.chamfer", json!({"edges": [[100, 10, 20]], "distance": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut clips = Vec::new();
+        for (name, y) in [("ClipTop", 300), ("ClipCut", 400)] {
+            let occ = run(&mut s, "component.create", json!({"name": name, "grounded": false}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [0, y, 0], "body_name": format!("{name}Body")}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            clips.push((occ, y));
+        }
+        // A point on the top, and one on the cut.
+        let (top_at, cut_at) = ([50.0, 10.0, 20.0], [95.0, 10.0, 15.0]);
+        for ((occ, y), (joint, on)) in clips.iter().zip([("On top", top_at), ("On cut", cut_at)]) {
+            run(
+                &mut s,
+                "joint.create",
+                json!({"name": joint, "type": "rigid", "a": {"occurrence": frame_occ, "edge": [90, 10, 20], "on": on},
+                       "b": {"occurrence": occ, "face": [5, y + 5, 0]}}),
+            );
+        }
+        let placed: Vec<_> = clips.iter().map(|(occ, _)| (*occ, s.doc.occurrences.iter().find(|o| o.id == *occ).map(|o| o.transform))).collect();
+        let out = run(&mut s, "component.extract", json!({"component": "Frame", "path": dir.join("frame.solidcraft")}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        let st = s.model.state();
+        let rail = st.bodies.iter().find(|b| b.name == "Rail").expect("the linked rail");
+        let names = solidcraft_doc::naming::face_names(rail);
+        let name_at = |p: [f64; 3]| {
+            let i = solidcraft_doc::appearance::face_index_at(rail, Vec3::new(p[0], p[1], p[2])).expect("a face of the rail there");
+            names[i].clone()
+        };
+        for (j, (joint, on)) in [("On top", top_at), ("On cut", cut_at)].into_iter().enumerate() {
+            let inspected = run(&mut s, "joint.inspect", json!({"joint": joint}));
+            assert_eq!(inspected["joints"][0]["errors"], json!([]), "{inspected}");
+            let solidcraft_doc::joints::Snap::Edge { face: Some(face), .. } = &s.doc.assembly.joints[j].a.snap else {
+                panic!("not an edge snap with its face: {:?}", s.doc.assembly.joints[j].a.snap);
+            };
+            assert_eq!(*face, name_at(on), "joint {joint} keeps the face it was picked on");
+        }
+        for (id, transform) in placed {
+            let now = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform);
+            assert!(transform.is_some() && now == transform, "clip {id} stays where it was");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2060,6 +2206,169 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Holder, with bodies Kept and Spare, and RemoveSpare at the design's root removing Spare.
+    fn holder_with_a_spare() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Holder"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Kept"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "operation": "new", "body_name": "Spare"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Spare"], "name": "RemoveSpare"}));
+        s
+    }
+
+    /// A body a feature outside the component uses up (a reference body removed later) is one its
+    /// design builds on its own and this design has not: the new design keeps it, and the feature
+    /// here takes it from the link.
+    #[test]
+    fn extract_keeps_a_body_a_feature_outside_uses_up() {
+        let dir = folder("used-up");
+        let file = dir.join("holder.sc");
+        let mut s = holder_with_a_spare();
+        let world = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component": "Holder", "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert_eq!(out["bodies"], json!(["Kept"]), "{out}");
+        assert_eq!(shapes(&s), world, "the design looks as it did");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let holder = s.doc.components.iter().find(|c| c.name == "Holder").map(|c| c.id).unwrap();
+        let link = s.doc.links[&holder].feature;
+        let at = |id: u64| s.doc.features.iter().position(|f| f.id == id).unwrap();
+        let remove = s.doc.features.iter().find(|f| f.name == "RemoveSpare").map(|f| f.id).unwrap();
+        assert!(at(link) < at(remove), "the link comes before what uses its Spare up");
+        let mut linked: Vec<String> =
+            s.model.result(link).unwrap().state.bodies.iter().filter(|b| b.feature == link).map(|b| b.name.clone()).collect();
+        linked.sort_unstable();
+        assert_eq!(linked, ["Kept", "Spare"]);
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert!(part.model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(volumes(&part).keys().collect::<Vec<_>>(), ["Kept", "Spare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_keeps_the_material_of_a_removed_body_whose_name_was_reused() {
+        let dir = folder("used-up-name");
+        let file = dir.join("holder.sc");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Spare"}));
+        run(&mut s, "solid.remove", json!({"bodies":["Spare"]}));
+        run(&mut s, "component.create", json!({"name":"Holder"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Kept"}));
+        run(&mut s, "solid.box", json!({"corner":[20,0,0],"length":5,"width":5,"height":5,"operation":"new","body_name":"Spare"}));
+        run(&mut s, "material.assign", json!({"bodies":["Spare"],"material":"Aluminum"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "solid.remove", json!({"bodies":["Spare"]}));
+        let before = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component":"Holder","path":file}));
+        assert_eq!(out["warnings"], json!([]));
+        assert_eq!(shapes(&s), before);
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        assert_eq!(volumes(&part).get("Spare"), Some(&125_000), "the second box is 5 mm on each side");
+        assert_eq!(part.doc.materials.get("Spare").map(String::as_str), Some("Aluminum"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extract_leaves_a_later_body_with_the_same_name_in_the_assembly() {
+        let dir = folder("used-up-replaced");
+        let file = dir.join("holder.sc");
+        let mut s = holder_with_a_spare();
+        run(&mut s, "solid.box", json!({"corner":[40,0,0],"length":2,"width":2,"height":2,"operation":"new","body_name":"Spare"}));
+        run(&mut s, "material.assign", json!({"bodies":["Spare"],"material":"Steel"}));
+        run(&mut s, "appearance.assign", json!({"components":["Holder"],"color":"#123456"}));
+        run(&mut s, "appearance.assign", json!({"bodies":["Spare"],"color":"#fedcba"}));
+        let before = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component":"Holder","path":file}));
+        assert_eq!(out["warnings"], json!([]));
+        assert_eq!(shapes(&s), before);
+        assert_eq!(volumes(&s).get("Spare"), Some(&8_000));
+        assert_eq!(s.doc.body_material("Spare"), "Steel");
+        assert_eq!(s.doc.appearances.bodies["Spare"].color, [254, 220, 186]);
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        assert_eq!(volumes(&part).get("Spare"), Some(&125_000));
+        assert_eq!(part.doc.body_material("Spare"), solidcraft_doc::DEFAULT_MATERIAL);
+        assert_eq!(part.doc.appearances.bodies["Spare"].color, [18, 52, 86]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extract_places_the_link_before_a_cut_that_keeps_the_tool_for_a_later_remove() {
+        let dir = folder("read-before-remove");
+        let file = dir.join("holder.sc");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name":"Holder"}));
+        run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"body_name":"Spare"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":"Block"}));
+        run(&mut s, "solid.combine", json!({"target":"Block","tools":["Spare"],"operation":"cut","keep_tools":true}));
+        run(&mut s, "solid.remove", json!({"bodies":["Spare"]}));
+        run(&mut s, "component.activate", json!({"component":"Holder"}));
+        run(&mut s, "solid.box", json!({"corner":[30,0,0],"length":2,"width":2,"height":2,"operation":"new","body_name":"Kept"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        let before = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component":"Holder","path":file}));
+        assert_eq!(out["warnings"], json!([]));
+        assert_eq!(shapes(&s), before);
+        assert_eq!(volumes(&s).get("Block"), Some(&875_000));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        assert_eq!(volumes(&part).get("Spare"), Some(&125_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A feature outside that uses up a body of the component before the component's last
+    /// feature takes it from the link all the same: the link comes just before that feature.
+    #[test]
+    fn extract_puts_the_link_before_a_feature_outside_that_uses_up_a_body_of_it() {
+        let dir = folder("used-up-early");
+        let file = dir.join("holder.sc");
+        let mut s = holder_with_a_spare();
+        let holder = s.doc.components.iter().find(|c| c.name == "Holder").map(|c| c.id).unwrap();
+        run(&mut s, "component.activate", json!({"component": holder}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 20, 0], "operation": "new", "body_name": "Late"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let world = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component": "Holder", "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert_eq!(shapes(&s), world, "the design looks as it did");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let link = s.doc.links[&holder].feature;
+        let at = |id: u64| s.doc.features.iter().position(|f| f.id == id).unwrap();
+        let remove = s.doc.features.iter().find(|f| f.name == "RemoveSpare").map(|f| f.id).unwrap();
+        assert!(at(link) < at(remove), "the link comes before what uses its Spare up");
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert_eq!(volumes(&part).keys().collect::<Vec<_>>(), ["Kept", "Late", "Spare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Coming before such a feature, the link would also come before a feature outside that read
+    /// a body of the component as it was then, before the component changed it: refused.
+    #[test]
+    fn extract_refuses_to_come_before_a_feature_that_read_a_body_as_it_was() {
+        let dir = folder("used-up-read");
+        let file = dir.join("holder.sc");
+        let mut s = holder_with_a_spare();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [-10, -10, 8], "operation": "new", "body_name": "Lid"}));
+        run(&mut s, "solid.combine", json!({"target": "Lid", "tools": ["Kept"], "operation": "cut", "keep_tools": true}));
+        let holder = s.doc.components.iter().find(|c| c.name == "Holder").map(|c| c.id).unwrap();
+        run(&mut s, "component.activate", json!({"component": holder}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 10], "operation": "new", "body_name": "Grow"}));
+        run(&mut s, "solid.combine", json!({"target": "Kept", "tools": ["Grow"], "operation": "join"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let err = s.execute("component.extract", &json!({"component": "Holder", "path": file})).unwrap_err().to_string();
+        assert!(err.contains("would look different without the history of Holder"), "{err}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_body_built_with_one_that_stays_outside_names_the_feature() {
         let dir = folder("built-with");
@@ -2117,11 +2426,12 @@ mod tests {
         run(&mut s, "component.create", json!({"name": "Taller"}));
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 13}));
         run(&mut s, "component.activate", json!({"component": 0}));
-        // Nothing is grounded, so OnCopy floats until PinHold, the first joint, goes with Plate's
-        // history: then the copy holds still and Other is placed on it
+        // Nothing is grounded, and the solver places the copy's joint chain either way (holding
+        // one of its own where the design has it): OnCopy places Other before PinHold goes with
+        // Plate's history as it does after, so the swap moves nothing and warns of nothing (#26373).
         let out = run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
         assert_eq!(out["copies"], json!([{"component": copy, "name": s.doc.components.iter().find(|c| c.id == copy).unwrap().name}]), "{out}");
-        assert!(out["warnings"].to_string().contains("the joints now place Other"), "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
         assert_eq!(run(&mut s, "component.copies", json!({"component": plate}))["copies"], out["copies"]);
         let shapes_before = shapes(&s);
 

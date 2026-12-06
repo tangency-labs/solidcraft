@@ -82,6 +82,7 @@ pub mod drawing_centre_mark;
 pub mod drawing_check;
 pub mod drawing_dimension;
 pub mod drawing_export;
+pub mod drawing_file;
 pub mod drawing_fill;
 pub mod drawing_gdt;
 pub mod drawing_hardware_callout;

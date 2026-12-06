@@ -414,7 +414,7 @@ pub(super) fn chain_dashes_mm(dots: usize, group: LineGroup) -> Vec<f64> {
 
 /// A chain line `length_mm` long with `dots` dots in line `group` ([`chain_dashes_mm`]), its pattern
 /// started so the first long dash is centred on the line's middle.
-pub(super) fn chain_line(dots: usize, group: LineGroup, length_mm: f64) -> Dashes {
+pub(crate) fn chain_line(dots: usize, group: LineGroup, length_mm: f64) -> Dashes {
     centred(chain_dashes_mm(dots, group), length_mm)
 }
 
