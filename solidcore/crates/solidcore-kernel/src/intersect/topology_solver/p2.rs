@@ -353,6 +353,11 @@ pub(crate) fn segment_meets_box(segment: [Point3; 2], bbox: &Extent3d, tol: f64)
             continue;
         }
         let (a, b) = ((low - from) / step, (high - from) / step);
+        // finite ends far apart (near the double range) can overflow the step or the
+        // parameters: what cannot be told is kept, as for input that is not finite
+        if !step.is_finite() || !a.is_finite() || !b.is_finite() {
+            return true;
+        }
         enter = enter.max(a.min(b));
         leave = leave.min(a.max(b));
         // the parameters' rounding is far below the margin's share of the segment
@@ -1627,6 +1632,21 @@ pub(crate) mod tests {
             segment_meets_box([a, b], &origin, reach + rounding),
             "{rounding}"
         );
+    }
+
+    /// A review case on #26759: a segment whose finite ends lie near the double range on
+    /// either side (-1e308 to 1e308) overflows its step to infinity. Such a segment now
+    /// keeps every box explicitly. (Before, the overflowing axis gave the parameters
+    /// [0, 0], and the margin, which grows with the coordinates to about 1e294, let every
+    /// other axis pass, so the box was kept as well: this pins the behaviour, it does not
+    /// catch an old loss.)
+    #[test]
+    fn a_segment_whose_step_overflows_keeps_the_box() {
+        let along_x = [Point3::new(-1e308, 0.0, 0.0), Point3::new(1e308, 0.0, 0.0)];
+        let at_origin = Extent3d::from_point(Point3::ZERO);
+        assert!(segment_meets_box(along_x, &at_origin, 1e-6));
+        let beside = Extent3d::from_point(Point3::new(5.0, 0.0, 0.0));
+        assert!(segment_meets_box(along_x, &beside, 1e-6));
     }
 
     /// A tolerance the cull cannot trust (NaN or infinite) gives no reach, so the object
