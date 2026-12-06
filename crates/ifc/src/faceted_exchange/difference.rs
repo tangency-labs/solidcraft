@@ -2,7 +2,8 @@
 //! faceted boundary, not a reconstruction of an editable analytic solid.
 
 use super::geometry::{bounds_of, boxes_overlap};
-use crate::Vec3;
+use super::math::Vec3Math;
+use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeMap;
 
 type Tri = [u32; 3];
@@ -13,13 +14,7 @@ pub use super::mesh::Refusal;
 type Result<T> = std::result::Result<T, Refusal>;
 
 fn vertices(points: &[P], [a, b, c]: Tri) -> Result<[Vec3; 3]> {
-    let get = |i: u32| {
-        points
-            .get(i as usize)
-            .copied()
-            .map(Vec3::from)
-            .ok_or(Refusal::Invalid)
-    };
+    let get = |i: u32| points.get(i as usize).copied().map(Vec3::from).ok_or(Refusal::Invalid);
     Ok([get(a)?, get(b)?, get(c)?])
 }
 
@@ -27,69 +22,22 @@ fn edges([a, b, c]: Tri) -> [(u32, u32); 3] {
     [(a, b), (b, c), (c, a)]
 }
 
-fn reverse([a, b, c]: Tri) -> Tri {
-    [a, c, b]
-}
-
 /// Orient each edge-connected sheet consistently. Only a closed component is
 /// flipped as a whole; the sign of the volume of an open sheet is not meaningful.
 pub fn orient(points: &[P], triangles: &mut [Tri]) -> Result<()> {
-    if !points.iter().flatten().all(|c| c.is_finite()) {
-        return Err(Refusal::Invalid);
-    }
-    let key = |(a, b): (u32, u32)| (a.min(b), a.max(b));
-    let mut uses: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    solidcraft_kernel::services::faceted_exchange::orientation::orient(points, triangles)?;
+    // Unlike mesh repair, IFC refuses a sheet with contradictory winding.
+    let mut uses: BTreeMap<_, Vec<(usize, bool)>> = BTreeMap::new();
     for (i, &tri) in triangles.iter().enumerate() {
-        vertices(points, tri)?;
-        for edge in edges(tri) {
-            uses.entry(key(edge)).or_default().push(i);
+        for (a, b) in edges(tri) {
+            uses.entry((a.min(b), a.max(b))).or_default().push((i, a < b));
         }
     }
-    let mut seen = vec![false; triangles.len()];
-    for start in 0..triangles.len() {
-        if std::mem::replace(seen.get_mut(start).ok_or(Refusal::Invalid)?, true) {
-            continue;
-        }
-        let mut stack = vec![start];
-        let mut members = Vec::new();
-        let mut closed = true;
-        while let Some(at) = stack.pop() {
-            members.push(at);
-            for edge in edges(*triangles.get(at).ok_or(Refusal::Invalid)?) {
-                let Some(&[one, other]) = uses.get(&key(edge)).map(Vec::as_slice) else {
-                    closed = false;
-                    continue;
-                };
-                let next = if one == at { other } else { one };
-                if std::mem::replace(seen.get_mut(next).ok_or(Refusal::Invalid)?, true) {
-                    continue;
-                }
-                let n = triangles.get_mut(next).ok_or(Refusal::Invalid)?;
-                if edges(*n).contains(&edge) {
-                    *n = reverse(*n);
-                }
-                stack.push(next);
-            }
-        }
-        if closed {
-            // Use source order both for choosing the reference point and summing.
-            members.sort_unstable();
-            let mut origin = None;
-            let mut volume = 0.;
-            for &i in &members {
-                let [a, b, c] = vertices(points, *triangles.get(i).ok_or(Refusal::Invalid)?)?;
-                let o = *origin.get_or_insert(a);
-                volume += (a - o).dot((b - o).cross(c - o));
-            }
-            if volume < 0. {
-                for i in members {
-                    let t = triangles.get_mut(i).ok_or(Refusal::Invalid)?;
-                    *t = reverse(*t);
-                }
-            }
-        }
+    if uses.values().any(|uses| matches!(uses.as_slice(), [(one, first), (other, second)] if one == other || first == second)) {
+        Err(Refusal::Invalid)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 /// Discard fragments of insufficient doubled area after sewing their vertices.
@@ -98,8 +46,7 @@ pub fn remove_slivers(points: &[P], triangles: &mut Vec<Tri>, minimum: f64) -> R
         return Err(Refusal::Invalid);
     }
     let mut kept = Vec::new();
-    kept.try_reserve_exact(triangles.len())
-        .map_err(|_| Refusal::Limit)?;
+    kept.try_reserve_exact(triangles.len()).map_err(|_| Refusal::Limit)?;
     for &tri in triangles.iter() {
         let [a, b, c] = vertices(points, tri)?;
         if (b - a).cross(c - a).length() > minimum {
@@ -136,17 +83,11 @@ fn pieces(points: &[P], triangles: &[Tri], origin: Vec3) -> Result<Vec<Piece>> {
         if !size.is_finite() {
             return Err(Refusal::Invalid);
         }
-        if size < 1e-9 {
+        if size == 0. {
             continue;
         }
         let normal = normal / size;
-        out.push(Piece {
-            corners: vec![a, b, c],
-            plane: Plane {
-                normal,
-                at: normal.dot(a),
-            },
-        });
+        out.push(Piece { corners: vec![a, b, c], plane: Plane { normal, at: normal.dot(a) } });
     }
     Ok(out)
 }
@@ -167,10 +108,7 @@ impl Work {
     fn partition(&mut self, plane: Plane, pieces: Vec<Piece>) -> Result<Sorted> {
         let mut out = Sorted::default();
         for piece in pieces {
-            self.left = self
-                .left
-                .checked_sub(piece.corners.len())
-                .ok_or(Refusal::Limit)?;
+            self.left = self.left.checked_sub(piece.corners.len()).ok_or(Refusal::Limit)?;
             let side = |p: Vec3| {
                 let distance = plane.normal.dot(p) - plane.at;
                 if distance > self.on {
@@ -189,11 +127,7 @@ impl Work {
                 _ => {
                     let mut front = Vec::new();
                     let mut back = Vec::new();
-                    for (&a, &b) in piece
-                        .corners
-                        .iter()
-                        .zip(piece.corners.iter().cycle().skip(1))
-                    {
+                    for (&a, &b) in piece.corners.iter().zip(piece.corners.iter().cycle().skip(1)) {
                         let (sa, sb) = (side(a), side(b));
                         if sa != 2 {
                             front.push(a);
@@ -209,16 +143,10 @@ impl Work {
                         }
                     }
                     if front.len() >= 3 {
-                        out.front.push(Piece {
-                            corners: front,
-                            plane: piece.plane,
-                        });
+                        out.front.push(Piece { corners: front, plane: piece.plane });
                     }
                     if back.len() >= 3 {
-                        out.back.push(Piece {
-                            corners: back,
-                            plane: piece.plane,
-                        });
+                        out.back.push(Piece { corners: back, plane: piece.plane });
                     }
                 }
             }
@@ -258,11 +186,7 @@ impl Tree {
                 }
                 let len = self.0.len();
                 let current = self.0.get_mut(id).ok_or(Refusal::Invalid)?;
-                let link = if front {
-                    &mut current.front
-                } else {
-                    &mut current.back
-                };
+                let link = if front { &mut current.front } else { &mut current.back };
                 let child = *link.get_or_insert(len);
                 if child == len {
                     self.0.push(Node::default());
@@ -345,12 +269,7 @@ pub enum Difference {
 /// Subtract already oriented source facets, working about a local origin. `on` is the
 /// point-to-plane tolerance in source units. `budget` bounds the cumulative number of
 /// polygon corners classified, including fragments created during partitioning.
-pub fn subtract(
-    left: (&[P], &[Tri]),
-    right: (&[P], &[Tri]),
-    on: f64,
-    budget: usize,
-) -> Result<Difference> {
+pub fn subtract(left: (&[P], &[Tri]), right: (&[P], &[Tri]), on: f64, budget: usize) -> Result<Difference> {
     if !on.is_finite() || on <= 0. {
         return Err(Refusal::Invalid);
     }
@@ -359,10 +278,10 @@ pub fn subtract(
             return Err(Refusal::Invalid);
         }
     }
-    let (Some((lo, hi)), Some(other)) = (
-        bounds_of(left.0.iter().copied()),
-        bounds_of(right.0.iter().copied()),
-    ) else {
+    if left.1.is_empty() || right.1.is_empty() {
+        return Ok(Difference::Unchanged);
+    }
+    let (Some((lo, hi)), Some(other)) = (bounds_of(left.0.iter().copied()), bounds_of(right.0.iter().copied())) else {
         return Ok(Difference::Unchanged);
     };
     if !boxes_overlap((lo, hi), other, on) {
@@ -391,10 +310,7 @@ pub fn subtract(
             triangles.push([start, start + k - 1, start + k]);
         }
     }
-    Ok(Difference::Facets {
-        positions,
-        triangles,
-    })
+    Ok(Difference::Facets { positions, triangles })
 }
 
 #[cfg(test)]
@@ -402,14 +318,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_operand_has_no_boundary_to_subtract() {
+        let points = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        assert!(matches!(subtract((&points, &[]), (&points, &faces), 1e-8, 10000), Ok(Difference::Unchanged)));
+        assert!(matches!(subtract((&points, &faces), (&points, &[]), 1e-8, 10000), Ok(Difference::Unchanged)));
+    }
+
+    #[test]
+    fn a_resolved_small_cutter_keeps_all_its_planes() {
+        let points = [[0., 0., 0.], [1e-3, 0., 0.], [0., 1e-3, 0.], [0., 0., 1e-3]];
+        let cutter = [[1e-4, 1e-4, 1e-4], [1.1e-4, 1e-4, 1e-4], [1e-4, 1.1e-4, 1e-4], [1e-4, 1e-4, 1.1e-4]];
+        let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let Difference::Facets { positions, triangles } = subtract((&points, &faces), (&cutter, &faces), 1e-8, 100000).unwrap() else {
+            panic!("the interior cutter must leave a cavity");
+        };
+        let mesh = super::super::mesh::Mesh::new(positions, triangles);
+        let expected = (1e-9 - 1e-15) / 6.;
+        assert!((mesh.volume_mm3() - expected).abs() < 1e-24, "{}", mesh.volume_mm3());
+    }
+
+    #[test]
+    fn contradictory_sheet_orientation_is_refused() {
+        let mut points = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..3 {
+            let a = f64::from(i) * std::f64::consts::TAU / 3.;
+            for width in [-1., 1.] {
+                points.push([(3. + width * f64::cos(a / 2.)) * f64::cos(a), (3. + width * f64::cos(a / 2.)) * f64::sin(a), width * f64::sin(a / 2.)]);
+            }
+            let (a, b) = (2 * i, 2 * i + 1);
+            let (c, d) = if i == 2 { (1, 0) } else { (a + 2, b + 2) };
+            triangles.extend([[a, b, d], [a, d, c]]);
+        }
+        assert_eq!(orient(&points, &mut triangles), Err(Refusal::Invalid));
+    }
+
+    #[test]
+    fn repeating_a_corner_does_not_bypass_orientation_refusal() {
+        let points = [[0., 0., 0.], [1., 0., 0.]];
+        assert_eq!(orient(&points, &mut [[0, 1, 0]]), Err(Refusal::Invalid));
+    }
+
+    #[test]
     fn a_budget_refusal_is_not_an_empty_solid() {
         let points = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
         let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
         let t = (points.as_slice(), faces.as_slice());
         assert!(matches!(subtract(t, t, 1e-5, 1), Err(Refusal::Limit)));
-        assert!(
-            matches!(subtract(t,t,1e-5,10000),Ok(Difference::Facets{triangles,..}) if triangles.is_empty())
-        );
+        assert!(matches!(subtract(t,t,1e-5,10000),Ok(Difference::Facets{triangles,..}) if triangles.is_empty()));
         assert_eq!(orient(&points, &mut [[0, 1, 4]]), Err(Refusal::Invalid));
     }
 }

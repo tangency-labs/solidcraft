@@ -75,15 +75,16 @@ pub struct DocSlot {
 
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
 /// switching designs" preference (`keep_work_on_tab_switch`, #9360): the open dialog with its
-/// picks and values, the Parameters and Design Properties windows with what was typed in them
-/// (#26352), the tool, and the toolbar tab. They act on that design's session, which waits in
-/// the same slot, so showing the tab again picks up exactly where it was left.
+/// picks and values, the Parameters, Design Properties and IFC Properties windows with what was
+/// typed in them (#26352), the tool, and the toolbar tab. They act on that design's session, which
+/// waits in the same slot, so showing the tab again picks up exactly where it was left.
 #[derive(Default)]
 struct DocWork {
     /// Shared panel content belongs to the design, independently of its current placement.
     bom: Option<crate::bom_panel::BomPanel>,
     params: Option<crate::params_dialog::ParamsDialog>,
     design_properties: Option<crate::design_properties::DesignProperties>,
+    ifc_properties: Option<crate::ifc_properties::Inspector>,
     dialog: Option<crate::dialogs::Dialog>,
     /// A New Sketch of that dialog (#6383): its checkpoint is in this design's session.
     inline_sketch: Option<crate::command_sketch::InlineSketch>,
@@ -110,19 +111,20 @@ impl DocSlot {
     }
 }
 
-/// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
-/// tab, to keep with its tab. A feature still computing after OK can't wait (its result belongs
-/// to the window thread): that dialog is cancelled, as without the preference. Without the
+/// Take the active design's dialog, Parameters, Design Properties and IFC Properties windows, tool
+/// and toolbar tab, to keep with its tab. A feature still computing after OK can't wait (its result
+/// belongs to the window thread): that dialog is cancelled, as without the preference. Without the
 /// preference the toolbar tab is still kept (`remember_toolbar_tab`), once the dialog and tool
 /// are gone, so it is a tab they leave behind.
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
     let bom = app.bom.take();
-    // Parameters and Design Properties hold no part of a feature still computing, so they follow
-    // the preference alone. Without it they close as their close buttons close them: what was
-    // typed and not applied goes.
+    // Parameters, Design Properties and IFC Properties hold no part of a feature still computing,
+    // so they follow the preference alone. Without it they close as their close buttons close
+    // them: what was typed and not applied goes.
     let keep_windows = presenting || app.preferences.keep_work_on_tab_switch;
     let params = app.params.take().filter(|_| keep_windows);
     let design_properties = app.design_properties.take().filter(|_| keep_windows);
+    let ifc_properties = app.ifc_properties.take().filter(|_| keep_windows);
     if !presenting && (!app.preferences.keep_work_on_tab_switch || app.applying.is_some()) {
         crate::dialogs::cancel(app);
         // A sketch still open for a New Sketch stays, as any open sketch does.
@@ -130,12 +132,13 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         app.tool = None;
         crate::drawing_workspace::close_panel(app);
         let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
-        return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
+        return DocWork { bom, params, design_properties, ifc_properties, tab, ..DocWork::default() };
     }
     DocWork {
         bom,
         params,
         design_properties,
+        ifc_properties,
         dialog: app.dialog.take(),
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
@@ -151,6 +154,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
     app.bom = work.bom;
     app.params = work.params;
     app.design_properties = work.design_properties;
+    app.ifc_properties = work.ifc_properties;
     crate::bom_panel::set_focus_pending(app, true);
     // Session::invalidate_view accounts for the tab's view-only revision jump.
     // Keep the editor's original source counters paired: restore_editor accepts
@@ -2632,6 +2636,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     app.tool = None;
     app.bom = None;
     crate::design_properties::close_object(app);
+    app.ifc_properties = None;
     crate::sketch_attachment_ui::clear(app);
     app.session.replace_design(session);
     forget_sketch_views(app);

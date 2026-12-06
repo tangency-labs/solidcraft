@@ -14,7 +14,7 @@
 //!    over the corners it has. An open edge with an open corner of another face on it (to a
 //!    micrometre, between its ends) is split there, so faces that meet part way along an edge
 //!    share whole edges (a T-junction, common in exports from CAD).
-//! 2. Each sheet is turned one way ([`difference::orient`]), so a hole's rim runs one way.
+//! 2. Each sheet is turned one way ([`orientation::orient`]), so a hole's rim runs one way.
 //! 3. An edge that more than two facets share (a fin, a flap, a wall inside the part) keeps the
 //!    two that best continue each other: one each way along it, held to the rest by the most
 //!    ordinary edges, bending least. The others go, and the holes they leave are filled next
@@ -63,8 +63,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
-use super::difference;
 use super::mesh::{weld_mapped, Mesh, Refusal};
+use super::orientation;
 use crate::math::det;
 
 type V3 = [f64; 3];
@@ -430,7 +430,7 @@ fn attempt(
     // The same facets each piece turned one way, for the volume it encloses: a facet given
     // the wrong way round would take away what it should add.
     let mut oriented = exact.clone();
-    if difference::orient(positions, &mut oriented).is_err() {
+    if orientation::orient(positions, &mut oriented).is_err() {
         oriented.clone_from(&exact);
     }
 
@@ -605,7 +605,7 @@ fn one_pass(
 
     // 2. Each sheet one way, so the rim of every hole runs one way round.
     stop()?;
-    difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
+    orientation::orient(points, tris).map_err(|_| RepairError::Invalid)?;
 
     // 3. An edge of more than two facets keeps the pair that continue each other best; the
     // others (flaps, fins, walls inside) go, and the holes they leave are filled below. The
@@ -615,7 +615,7 @@ fn one_pass(
     report.facets_unhooked += unhooked;
     report.triangles_removed += unhooked;
     if unhooked > 0 {
-        difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
+        orientation::orient(points, tris).map_err(|_| RepairError::Invalid)?;
     }
 
     // 4. The holes.
@@ -2705,7 +2705,7 @@ fn by_nesting(
     splits: &[(Tri, Tri)],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<u64, RepairError> {
-    difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
+    orientation::orient(points, tris).map_err(|_| RepairError::Invalid)?;
     let piece = pieces(tris);
     let mut shells: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, of) in piece.iter().enumerate() {

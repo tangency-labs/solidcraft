@@ -1,0 +1,83 @@
+{
+  "en": {
+    "ifc.export.description": "Choose the IFC schema to write.",
+    "ifc.export.menu": "Export IFC…",
+    "ifc.export.schema": "Schema version",
+    "ifc.export.title": "Export IFC",
+    "ifc.import.brep": "Solids where possible",
+    "ifc.import.mesh": "Mesh bodies",
+    "ui.export": "Export"
+  },
+  "ar": {
+    "ifc.export.description": "اختر مخطط IFC المراد كتابته.",
+    "ifc.export.menu": "تصدير IFC…",
+    "ifc.export.schema": "إصدار المخطط",
+    "ifc.export.title": "تصدير IFC",
+    "ifc.import.brep": "أجسام صلبة حيثما أمكن",
+    "ifc.import.mesh": "أجسام شبكية",
+    "ui.export": "تصدير"
+  },
+  "cs": {
+    "ifc.export.description": "Vyberte verzi schématu IFC.",
+    "ifc.export.menu": "Exportovat IFC…",
+    "ifc.export.schema": "Verze schématu",
+    "ifc.export.title": "Export IFC",
+    "ifc.import.brep": "Přesná tělesa, kde jsou možná",
+    "ifc.import.mesh": "Tělesa jako sítě",
+    "ui.export": "Exportovat"
+  },
+  "de": {
+    "ifc.export.description": "Wählen Sie das IFC-Schema für den Export.",
+    "ifc.export.menu": "IFC exportieren…",
+    "ifc.export.schema": "Schemaversion",
+    "ifc.export.title": "IFC exportieren",
+    "ifc.import.brep": "Volumenkörper, soweit möglich",
+    "ifc.import.mesh": "Netzkörper",
+    "ui.export": "Exportieren"
+  },
+  "he": {
+    "ifc.export.description": "בחר את סכמת IFC לכתיבה.",
+    "ifc.export.menu": "ייצוא IFC…",
+    "ifc.export.schema": "גרסת סכימה",
+    "ifc.export.title": "ייצוא IFC",
+    "ifc.import.brep": "גופים מדויקים כשאפשר",
+    "ifc.import.mesh": "גופים כרשתות",
+    "ui.export": "ייצוא"
+  },
+  "ja": {
+    "ifc.export.description": "書き出す IFC スキーマを選択します。",
+    "ifc.export.menu": "IFC をエクスポート…",
+    "ifc.export.schema": "スキーマのバージョン",
+    "ifc.export.title": "IFC をエクスポート",
+    "ifc.import.brep": "可能な場合は正確なソリッド",
+    "ifc.import.mesh": "メッシュボディ",
+    "ui.export": "エクスポート"
+  },
+  "ko": {
+    "ifc.export.description": "내보낼 IFC 스키마를 선택하세요.",
+    "ifc.export.menu": "IFC 내보내기…",
+    "ifc.export.schema": "스키마 버전",
+    "ifc.export.title": "IFC 내보내기",
+    "ifc.import.brep": "가능한 경우 솔리드",
+    "ifc.import.mesh": "메시 바디",
+    "ui.export": "내보내기"
+  },
+  "vi": {
+    "ifc.export.description": "Chọn phiên bản lược đồ IFC để ghi.",
+    "ifc.export.menu": "Xuất IFC…",
+    "ifc.export.schema": "Phiên bản lược đồ",
+    "ifc.export.title": "Xuất IFC",
+    "ifc.import.brep": "Khối đặc nếu có thể",
+    "ifc.import.mesh": "Khối dạng lưới",
+    "ui.export": "Xuất"
+  },
+  "zh": {
+    "ifc.export.description": "选择要写入的 IFC 架构版本。",
+    "ifc.export.menu": "导出 IFC…",
+    "ifc.export.schema": "架构版本",
+    "ifc.export.title": "导出 IFC",
+    "ifc.import.brep": "可用时使用精确实体",
+    "ifc.import.mesh": "网格体",
+    "ui.export": "导出"
+  }
+}

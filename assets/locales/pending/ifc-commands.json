@@ -1,0 +1,177 @@
+{
+  "en": {
+    "cmd.ifc_element": "IFC Properties",
+    "cmd.ifc_model": "IFC Model",
+    "cmd.ifc_property_set": "Change IFC Property"
+  },
+  "ar": {
+    "cmd.ifc_element": "خصائص IFC",
+    "cmd.ifc_model": "نموذج IFC",
+    "cmd.ifc_property_set": "تغيير خاصية IFC"
+  },
+  "bg": {
+    "cmd.ifc_element": "Свойства IFC",
+    "cmd.ifc_model": "Модел IFC",
+    "cmd.ifc_property_set": "Промяна на свойство IFC"
+  },
+  "bs": {
+    "cmd.ifc_element": "IFC svojstva",
+    "cmd.ifc_model": "IFC model",
+    "cmd.ifc_property_set": "Promijeni IFC svojstvo"
+  },
+  "ca": {
+    "cmd.ifc_element": "Propietats IFC",
+    "cmd.ifc_model": "Model IFC",
+    "cmd.ifc_property_set": "Canvia la propietat IFC"
+  },
+  "cs": {
+    "cmd.ifc_element": "Vlastnosti IFC",
+    "cmd.ifc_model": "Model IFC",
+    "cmd.ifc_property_set": "Změnit vlastnost IFC"
+  },
+  "da": {
+    "cmd.ifc_element": "IFC-egenskaber",
+    "cmd.ifc_model": "IFC-model",
+    "cmd.ifc_property_set": "Rediger IFC-egenskab"
+  },
+  "de": {
+    "cmd.ifc_element": "IFC-Eigenschaften",
+    "cmd.ifc_model": "IFC-Modell",
+    "cmd.ifc_property_set": "IFC-Eigenschaft ändern"
+  },
+  "es": {
+    "cmd.ifc_element": "Propiedades IFC",
+    "cmd.ifc_model": "Modelo IFC",
+    "cmd.ifc_property_set": "Cambiar propiedad IFC"
+  },
+  "fi": {
+    "cmd.ifc_element": "IFC-ominaisuudet",
+    "cmd.ifc_model": "IFC-malli",
+    "cmd.ifc_property_set": "Muuta IFC-ominaisuutta"
+  },
+  "fr": {
+    "cmd.ifc_element": "Propriétés IFC",
+    "cmd.ifc_model": "Modèle IFC",
+    "cmd.ifc_property_set": "Modifier la propriété IFC"
+  },
+  "gl": {
+    "cmd.ifc_element": "Propiedades IFC",
+    "cmd.ifc_model": "Modelo IFC",
+    "cmd.ifc_property_set": "Cambiar propiedade IFC"
+  },
+  "he": {
+    "cmd.ifc_element": "מאפייני IFC",
+    "cmd.ifc_model": "מודל IFC",
+    "cmd.ifc_property_set": "שינוי מאפיין IFC"
+  },
+  "hr": {
+    "cmd.ifc_element": "IFC svojstva",
+    "cmd.ifc_model": "IFC model",
+    "cmd.ifc_property_set": "Promijeni IFC svojstvo"
+  },
+  "hu": {
+    "cmd.ifc_element": "IFC-tulajdonságok",
+    "cmd.ifc_model": "IFC-modell",
+    "cmd.ifc_property_set": "IFC-tulajdonság módosítása"
+  },
+  "id": {
+    "cmd.ifc_element": "Properti IFC",
+    "cmd.ifc_model": "Model IFC",
+    "cmd.ifc_property_set": "Ubah Properti IFC"
+  },
+  "it": {
+    "cmd.ifc_element": "Proprietà IFC",
+    "cmd.ifc_model": "Modello IFC",
+    "cmd.ifc_property_set": "Modifica proprietà IFC"
+  },
+  "ja": {
+    "cmd.ifc_element": "IFC プロパティ",
+    "cmd.ifc_model": "IFC モデル",
+    "cmd.ifc_property_set": "IFC プロパティを変更"
+  },
+  "ka": {
+    "cmd.ifc_element": "IFC-ის თვისებები",
+    "cmd.ifc_model": "IFC მოდელი",
+    "cmd.ifc_property_set": "IFC-ის თვისების შეცვლა"
+  },
+  "ko": {
+    "cmd.ifc_element": "IFC 속성",
+    "cmd.ifc_model": "IFC 모델",
+    "cmd.ifc_property_set": "IFC 속성 변경"
+  },
+  "lv": {
+    "cmd.ifc_element": "IFC īpašības",
+    "cmd.ifc_model": "IFC modelis",
+    "cmd.ifc_property_set": "Mainīt IFC īpašību"
+  },
+  "ms": {
+    "cmd.ifc_element": "Sifat IFC",
+    "cmd.ifc_model": "Model IFC",
+    "cmd.ifc_property_set": "Ubah Sifat IFC"
+  },
+  "nb": {
+    "cmd.ifc_element": "IFC-egenskaper",
+    "cmd.ifc_model": "IFC-modell",
+    "cmd.ifc_property_set": "Endre IFC-egenskap"
+  },
+  "nl": {
+    "cmd.ifc_element": "IFC-eigenschappen",
+    "cmd.ifc_model": "IFC-model",
+    "cmd.ifc_property_set": "IFC-eigenschap wijzigen"
+  },
+  "pl": {
+    "cmd.ifc_element": "Właściwości IFC",
+    "cmd.ifc_model": "Model IFC",
+    "cmd.ifc_property_set": "Zmień właściwość IFC"
+  },
+  "pt-BR": {
+    "cmd.ifc_element": "Propriedades IFC",
+    "cmd.ifc_model": "Modelo IFC",
+    "cmd.ifc_property_set": "Alterar propriedade IFC"
+  },
+  "ro": {
+    "cmd.ifc_element": "Proprietăți IFC",
+    "cmd.ifc_model": "Model IFC",
+    "cmd.ifc_property_set": "Modifică proprietatea IFC"
+  },
+  "ru": {
+    "cmd.ifc_element": "Свойства IFC",
+    "cmd.ifc_model": "Модель IFC",
+    "cmd.ifc_property_set": "Изменить свойство IFC"
+  },
+  "sr": {
+    "cmd.ifc_element": "IFC својства",
+    "cmd.ifc_model": "IFC модел",
+    "cmd.ifc_property_set": "Измени IFC својство"
+  },
+  "sv": {
+    "cmd.ifc_element": "IFC-egenskaper",
+    "cmd.ifc_model": "IFC-modell",
+    "cmd.ifc_property_set": "Ändra IFC-egenskap"
+  },
+  "tr": {
+    "cmd.ifc_element": "IFC Özellikleri",
+    "cmd.ifc_model": "IFC Modeli",
+    "cmd.ifc_property_set": "IFC Özelliğini Değiştir"
+  },
+  "uk": {
+    "cmd.ifc_element": "Властивості IFC",
+    "cmd.ifc_model": "Модель IFC",
+    "cmd.ifc_property_set": "Змінити властивість IFC"
+  },
+  "vi": {
+    "cmd.ifc_element": "Thuộc tính IFC",
+    "cmd.ifc_model": "Mô hình IFC",
+    "cmd.ifc_property_set": "Thay đổi thuộc tính IFC"
+  },
+  "zh": {
+    "cmd.ifc_element": "IFC 属性",
+    "cmd.ifc_model": "IFC 模型",
+    "cmd.ifc_property_set": "更改 IFC 属性"
+  },
+  "zh-TW": {
+    "cmd.ifc_element": "IFC 屬性",
+    "cmd.ifc_model": "IFC 模型",
+    "cmd.ifc_property_set": "變更 IFC 屬性"
+  }
+}

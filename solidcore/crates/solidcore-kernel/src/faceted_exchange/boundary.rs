@@ -79,21 +79,7 @@ pub fn resolvable_rings<'a>(
             if !coords.iter().all(|c| c.is_finite()) {
                 return false;
             }
-            let point = Vec3::from(coords);
-            if distinct
-                .last()
-                .is_none_or(|&q| point.distance(q) >= precision)
-            {
-                distinct.push(point);
-            }
-        }
-        while distinct.len() > 1
-            && distinct
-                .first()
-                .zip(distinct.last())
-                .is_some_and(|(&p, &q)| p.distance(q) < precision)
-        {
-            distinct.pop();
+            distinct.push(Vec3::from(coords));
         }
         if distinct.len() < 3 {
             return false;
@@ -148,6 +134,20 @@ pub fn resolvable_rings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_exported_corner_must_be_resolvable() {
+        let points = [
+            [0., 0., 0.],
+            [0.05, 0., 0.],
+            [10., 0., 0.],
+            [10., 10., 0.],
+            [0., 10., 0.],
+        ];
+        let ring = [0, 1, 2, 3, 4];
+        assert!(!resolvable_rings(&points, [ring.as_slice()], 0.1));
+        assert!(resolvable_rings(&points, [ring.as_slice()], 0.01));
+    }
 
     #[test]
     fn neighbouring_cells_at_integer_limits_do_not_wrap() {

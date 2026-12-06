@@ -6358,6 +6358,7 @@ dependencies = [
  "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
+ "solidcraft-ifc",
  "solidcraft-kernel",
  "solidcraft-profile",
  "solidcraft-render",
@@ -6422,6 +6423,7 @@ dependencies = [
  "solidcraft-feature-weld",
  "solidcraft-geom",
  "solidcraft-icon-svg",
+ "solidcraft-ifc",
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-panel-layout",
@@ -6664,6 +6666,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-ifc"
+version = "0.56.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "solidcraft-kernel",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-io"
 version = "0.56.0"
 dependencies = [
@@ -6697,6 +6709,7 @@ dependencies = [
  "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
+ "solidcraft-ifc",
  "solidcraft-kernel",
  "solidcraft-profile",
  "solidcraft-sketch",
@@ -6954,6 +6967,7 @@ dependencies = [
  "solidcraft-feature-frames",
  "solidcraft-feature-weld",
  "solidcraft-gpu",
+ "solidcraft-ifc",
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",

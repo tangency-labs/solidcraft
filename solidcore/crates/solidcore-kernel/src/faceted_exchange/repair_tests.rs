@@ -1,5 +1,5 @@
 use super::*;
-use crate::faceted_exchange::mend::shown_closed;
+use crate::faceted_exchange::orientation::shown_closed;
 use crate::math::det;
 
 thread_local! {

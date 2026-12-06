@@ -530,6 +530,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         welds,
         visibility,
         plugin_data,
+        ifc,
+        ifc_proxy_ids,
     )
 }
 

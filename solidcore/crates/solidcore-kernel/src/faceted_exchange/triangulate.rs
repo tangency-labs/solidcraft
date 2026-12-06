@@ -6,11 +6,35 @@
 //! still cut into triangles that hang together along every edge. It adds no corners, and a
 //! corner on a straight run may be left out (see [`triangulate`]).
 
-use super::geometry::signed_area;
 use crate::math::det;
 use crate::Vec3;
 
 type P2 = [f64; 2];
+type P3 = [f64; 3];
+
+fn signed_area(points: &[P2]) -> f64 {
+    let Some(&origin) = points.first() else {
+        return 0.;
+    };
+    let local: Vec<_> = points
+        .iter()
+        .map(|p| [p[0] - origin[0], p[1] - origin[1]])
+        .collect();
+    local
+        .iter()
+        .zip(local.iter().cycle().skip(1))
+        .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+        .sum::<f64>()
+        / 2.
+}
+
+fn relative(point: P3, origin: P3) -> P3 {
+    [
+        point[0] - origin[0],
+        point[1] - origin[1],
+        point[2] - origin[2],
+    ]
+}
 
 /// Twice the signed area of the triangle `a`, `b`, `c`: positive when it turns left.
 fn turn(a: P2, b: P2, c: P2) -> f64 {
@@ -229,6 +253,20 @@ fn segments_cross(a: P2, b: P2, c: P2, d: P2) -> bool {
     d1 * d2 < 0.0 && d3 * d4 < 0.0
 }
 
+fn face_normal(outer: &[P3]) -> Option<P3> {
+    // Newell's normal copes with rings that are only nearly flat.
+    let origin = outer.first().copied().unwrap_or([0.; 3]);
+    let mut normal = [0.0f64; 3];
+    for (p, q) in outer.iter().zip(outer.iter().cycle().skip(1)) {
+        let (p, q) = (relative(*p, origin), relative(*q, origin));
+        normal[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        normal[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        normal[2] += (p[0] - q[0]) * (p[1] + q[1]);
+    }
+    let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    (len.is_finite() && len >= 1e-12).then(|| normal.map(|c| c / len))
+}
+
 /// Triangulate a flat polygon with holes given in space, by projecting it onto its own plane.
 /// Returns the points (outer ring, then each hole of three points or more) and triangles over
 /// them.
@@ -236,23 +274,15 @@ pub fn triangulate_face(
     outer: &[[f64; 3]],
     holes: &[Vec<[f64; 3]>],
 ) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
-    // Newell's normal copes with rings that are only nearly flat.
-    let mut normal = [0.0f64; 3];
-    for (p, q) in outer.iter().zip(outer.iter().cycle().skip(1)) {
-        normal[0] += (p[1] - q[1]) * (p[2] + q[2]);
-        normal[1] += (p[2] - q[2]) * (p[0] + q[0]);
-        normal[2] += (p[0] - q[0]) * (p[1] + q[1]);
-    }
-    let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    let origin = outer.first().copied().unwrap_or([0.; 3]);
     let all: Vec<[f64; 3]> = outer
         .iter()
-        .chain(holes.iter().flatten())
+        .chain(holes.iter().filter(|h| h.len() >= 3).flatten())
         .copied()
         .collect();
-    if len < 1e-12 {
+    let Some(n) = face_normal(outer) else {
         return (all, Vec::new());
-    }
-    let n = normal.map(|c| c / len);
+    };
     let seed = if n[0].abs() < 0.9 {
         [1.0, 0.0, 0.0]
     } else {
@@ -263,6 +293,7 @@ pub fn triangulate_face(
     let u = u.map(|c| c / ul);
     let v = Vec3::from(n).cross(u.into()).to_array();
     let flat = |p: &[f64; 3]| {
+        let p = relative(*p, origin);
         [
             p[0] * u[0] + p[1] * u[1] + p[2] * u[2],
             p[0] * v[0] + p[1] * v[1] + p[2] * v[2],
@@ -270,20 +301,28 @@ pub fn triangulate_face(
     };
     let outer2: Vec<P2> = outer.iter().map(flat).collect();
     let holes2: Vec<Vec<P2>> = holes.iter().map(|h| h.iter().map(flat).collect()).collect();
-    // Holes of fewer than three points are dropped by `triangulate`; keep the point list in step
-    // with it.
-    let kept: Vec<[f64; 3]> = outer
-        .iter()
-        .chain(holes.iter().filter(|h| h.len() >= 3).flatten())
-        .copied()
-        .collect();
     let (_, triangles) = triangulate(&outer2, &holes2);
-    (kept, triangles)
+    (all, triangles)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_degenerate_face_keeps_the_documented_point_order() {
+        let outer = [[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]];
+        let holes = [
+            vec![[3., 0., 0.], [4., 0., 0.]],
+            vec![[5., 0., 0.], [6., 0., 0.], [7., 0., 0.]],
+        ];
+        let (points, triangles) = triangulate_face(&outer, &holes);
+        assert_eq!(
+            points,
+            outer.iter().chain(&holes[1]).copied().collect::<Vec<_>>()
+        );
+        assert!(triangles.is_empty());
+    }
 
     #[test]
     fn a_face_with_aligned_corners_and_holes_is_cut_into_its_own_area() {
