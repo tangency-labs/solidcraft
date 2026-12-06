@@ -1003,7 +1003,7 @@ mod tests {
         // along the whole curve, and ever nearer its end
         let even = (0..=200).map(|i| lo + (hi - lo) * f64::from(i) / 200.0);
         let near =
-            (0..40).flat_map(|j| [0.25, 0.5, 0.75].map(|f| hi - (hi - lo) * f * 0.5_f64.powi(j)));
+            (0..40).flat_map(|j| [0.25, 0.5, 0.75].map(|f| hi - (hi - lo) * f * det::powi(0.5, j)));
         for t in even.chain(near) {
             let uv = r.uv_surface.evaluate_point(&k, t).unwrap();
             assert!((uv.x - uv.y).abs() <= 1.0e-9, "at {t}: {uv:?}");

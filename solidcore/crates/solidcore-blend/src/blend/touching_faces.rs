@@ -208,11 +208,11 @@ fn round_at(
         return Ok(None);
     }
     let at = vertex::point(b, v)?;
-    let (cos, sin) = (phi.cos(), phi.sin());
+    let (cos, sin) = (crate::math::det::cos(phi), crate::math::det::sin(phi));
     // in each plane square to the line, into its face: away from the other plane's outside
     let ua = (nb - na * cos) * (-1.0 / sin);
     let ub = (na - nb * cos) * (-1.0 / sin);
-    let width = radius * (phi / 2.0).tan();
+    let width = radius * crate::math::det::tan(phi / 2.0);
     let centre_off = (na + nb) * (-radius / (1.0 + cos));
     // each rail crosses its face's two edges before their far ends: there the far end is
     // further into the face than the rail
