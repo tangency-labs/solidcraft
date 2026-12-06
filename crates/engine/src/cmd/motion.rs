@@ -13,7 +13,7 @@ use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_kernel::Body;
 
 use super::CommandSpec;
-use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, place_holding, value};
+use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, place_grounded, value};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -46,6 +46,8 @@ pub(crate) mod associative;
 pub(crate) mod contact_sweep;
 #[path = "route_check.rs"]
 mod route_check;
+#[path = "routes.rs"]
+mod routes;
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -220,6 +222,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::route_check::RouteCheckParams>::new())
         .output(output_schema_for::<crate::schema::route_check::RouteChecked>)
         .params(route_check::DOC),
+    CommandSpec::new("route.create", "New Cable Route", crate::checked!("route.create", routes::create))
+        .icon("trace")
+        .contract(&TypedContract::<crate::schema::routes::RouteCreateParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteCreated>)
+        .params(routes::CREATE_DOC),
+    CommandSpec::new("route.list", "List Cable Routes", crate::checked!("route.list", routes::list))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&TypedContract::<crate::schema::routes::RouteListParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteListed>)
+        .params(routes::LIST_DOC),
+    CommandSpec::new("route.edit", "Edit Cable Route", crate::checked!("route.edit", routes::edit))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteEdited>)
+        .params(routes::EDIT_DOC),
+    CommandSpec::new("route.delete", "Delete Cable Route", crate::checked!("route.delete", routes::delete))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::routes::RouteDeleteParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteDeleted>)
+        .params(routes::DELETE_DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
@@ -705,7 +729,9 @@ fn drive_with_contact_within(
                 j.values = q;
             }
         }
-        place_holding(s, &held)
+        // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
+        // the group's parts, but the trial keeps them where the design has them.
+        place_grounded(s, &held)
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
     // the t = 0 solve unless the target pose has conflicts and needs to distinguish pre-existing
@@ -1463,6 +1489,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.pending_joint_bases = pending;
+    // Keep the drive's placements on refresh, as joint.drive does. A fresh solve for the
+    // same model would move the floating groups that the drive deliberately left alone.
+    s.joints_placed();
     if let Some((_, _, base_doc, base_model)) = prev_state {
         s.study_model_baseline = Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, after_doc: s.doc.clone() });
     }

@@ -196,6 +196,11 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// Whether its views draw tangent edges unless a view chooses ([`Drawing::resolve_view`]). None:
+    /// the built-in default, hide. Saved only when chosen, so a template can carry the choice into
+    /// every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -271,12 +276,14 @@ const RECORD_FIELDS: &[&str] = &[
     "sources",
     "properties",
     "units",
+    "drafting_profile",
     "length_format",
     "projection",
     "updates",
     "language",
     "font",
     "line_group",
+    "tangent_edges",
     "view_letters",
     "sheets",
     "views",
@@ -528,6 +535,7 @@ impl Drawing {
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            tangent_edges: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -1308,6 +1316,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     line_group: LineGroup,
     #[serde(default)]
+    tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
@@ -1371,6 +1381,7 @@ impl DrawingWire<'_> {
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            tangent_edges: self.tangent_edges,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
@@ -1432,3 +1443,21 @@ impl crate::Document {
 #[cfg(test)]
 #[path = "drawing_tests.rs"]
 mod tests;
+
+#[test]
+fn a_drawing_keeps_its_saved_drafting_profile() {
+    let mut drawing = tests::plate();
+    let saved = drawing.to_json().unwrap();
+    let value: Value = serde_json::from_str(&saved).unwrap();
+    assert!(value.get("drafting_profile").is_none());
+    assert_eq!(Drawing::from_json(&saved).unwrap().drafting_profile().id, "iso_decimal_point");
+
+    let profile = DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    drawing.drafting_profile = Some(profile.clone());
+    let saved = drawing.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap().drafting_profile(), &profile);
+    let mut value: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(Drawing::from_value(value.clone()).unwrap().drafting_profile(), &profile);
+    value["drafting_profile"]["version"] = serde_json::json!(0);
+    assert!(Drawing::from_json(&value.to_string()).unwrap_err().to_string().contains("version starts at 1"));
+}

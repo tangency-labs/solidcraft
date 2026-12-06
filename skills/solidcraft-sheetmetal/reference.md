@@ -67,7 +67,8 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.
   Walls round an opening that meet at its corners (a collar modelled as a solid) convert, and so
   does `sheet.recognize`, with each corner cut on its diagonal: the walls' ends give up a triangle
-  each, and a note says how much. Two walls standing apart at a corner are refused.
+  each, and a note says how much. Two walls standing apart at a corner by the sheet's thickness
+  (each its own box, as long as its edge) are cut the same way; one ending further short is refused.
 - `sheet.perforate`: `diameter`, `pitch`, `margin?`, `pattern?` (`staggered`|`square`), `body?`,
   `sketch?`+`profiles?`, `cut?`; holes go in the flat pattern, the DXF and the volume, and with
   `cut: "model"` (margin at least 0.01) into the B-rep too, each hole on a flat panel clear of every
