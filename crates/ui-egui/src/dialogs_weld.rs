@@ -104,6 +104,11 @@ const PREVIEW_WHITE: [f32; 3] = [0.72, 0.83, 1.0];
 /// How much of the preview bead the view draws: a see-through ghost.
 pub(crate) const PREVIEW_OPACITY: f64 = 0.6;
 
+/// Whether the Weld panel is open (a double click on a placed bead then opens that weld instead).
+pub(crate) fn is_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_)))
+}
+
 /// Whether `name` is a bead of the open Weld panel's preview ("W1 preview 1").
 pub(crate) fn is_preview(app: &SolveApp, name: &str) -> bool {
     name.contains(" preview ") && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_)))
@@ -213,13 +218,28 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         // the preview waits for the type
         return true;
     }
-    let Ok(p) = request(d) else { return false };
+    let Ok(mut p) = request(d) else { return false };
+    // a spot follows the pointer before it is clicked: the place under it on a part's face
+    // (to half a millimetre, so a still pointer asks for nothing new) previews as one more spot
+    let mut shown = items.clone();
+    if let Kind::Weld(state) = &d.kind
+        && state.panel.weld_type == WeldType::Spot
+        && let Some(crate::viewport::Hit::Face { body, index, point }) = &app.viewport.hover
+        && app.session.world_state().is_ok_and(|w| w.body(body).is_some())
+    {
+        let snap = |v: f64| (v * 2.0).round() / 2.0;
+        let mut point = *point;
+        (point.x, point.y, point.z) = (snap(point.x), snap(point.y), snap(point.z));
+        shown.push(Sel::Face { body: body.clone(), index: *index, point });
+        p["picks"] = Value::Object(grouped(state, &shown));
+    }
     let key = p.to_string();
     let Kind::Weld(state) = &mut d.kind else { return false };
-    if key != state.previewed {
+    // one preview is worked out at a time: a newer one starts when the one running is done
+    let waiting = key != state.previewed && state.jobs.build.is_some();
+    if key != state.previewed && state.jobs.build.is_none() {
         state.previewed = key.clone();
-        state.jobs.build = None;
-        let plan = if items.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
+        let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
         match plan {
             Ok(Some((settings, world))) => {
                 state.jobs.build = Some((key, off_thread(move || solidcraft_engine::weld_beads::build_weld_preview(&settings, &world))));
@@ -235,7 +255,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             show_preview(state, built);
         }
     }
-    state.jobs.build.is_some()
+    state.jobs.build.is_some() || waiting
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::SelInput>)> {
@@ -588,6 +608,17 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             Sel::Face { body, .. } | Sel::Edge { body, .. } => world.body(body).is_some(),
             _ => true,
         });
+        // a face clicked again is taken out, where the weld does not take places on one face
+        let places = matches!(&d.kind, Kind::Weld(state) if matches!(state.panel.weld_type, WeldType::Spot | WeldType::Seam | WeldType::Surfacing));
+        if !places
+            && let Some(Sel::Face { body, index, .. }) = input.items.last().cloned()
+            && let Some(earlier) = input.items[..input.items.len() - 1]
+                .iter()
+                .position(|s| matches!(s, Sel::Face { body: b, index: i, .. } if *b == body && *i == index))
+        {
+            input.items.pop();
+            input.items.remove(earlier);
+        }
         // a sketch point picked is a fixed point where its sketch puts it now
         for sel in &mut input.items {
             let Sel::SketchPoint { id } = sel else { continue };

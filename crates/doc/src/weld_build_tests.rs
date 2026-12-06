@@ -126,7 +126,7 @@ fn a_groove_with_passes_shown_and_no_layout_saved_shows_one_pass() {
         (s.face, s.passes_shown, s.passes) = ("flat".into(), true, Vec::new());
     });
     let built = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap();
-    assert_eq!(built.bodies.len(), 1, "one pass");
+    assert_eq!(built.bodies.len(), 1, "one pass: the bead itself");
     assert!(!built.notices.contains(&WeldNotice::PassesNotShown));
 }
 

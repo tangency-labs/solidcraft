@@ -240,6 +240,29 @@ debug = false
 opt-level = 1
 debug = "line-tables-only"
 
+# Weld playground (local only, never a PR): the geometry a weld bead is built with, fully
+# optimised in the dev build too, so previews and OK do not crawl.
+[profile.dev.package.solidcore]
+opt-level = 3
+[profile.dev.package.solidcore-kernel]
+opt-level = 3
+[profile.dev.package.solidcore-sweep]
+opt-level = 3
+[profile.dev.package.solidcore-blend]
+opt-level = 3
+[profile.dev.package.solidcore-offset]
+opt-level = 3
+[profile.dev.package.solidcore-ops]
+opt-level = 3
+[profile.dev.package.solidcore-record]
+opt-level = 3
+[profile.dev.package.solidcore-tess]
+opt-level = 3
+[profile.dev.package.solidcraft-kernel]
+opt-level = 3
+[profile.dev.package.solidcraft-doc]
+opt-level = 2
+
 # Tests and lints (`cargo xtask ci`, GitHub CI): quick to build, quick enough to run. Light
 # optimisation, line tables only (file:line in backtraces), no LTO, no debug assertions.
 [profile.ci]

@@ -11129,12 +11129,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 Hit::Face { body, .. } | Hit::Edge { body, .. } => app.session.weld_of_body(body),
                                 _ => None,
                             });
-                            let picked = if weld.is_some() { None } else { picked };
+                            // The bead's face or edge is selected too, so the click shows in the view
+                            // (weld playground).
                             if weld.is_some() || !add {
                                 app.tree.selected_weld = weld;
                             }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
-                            select(app, sel.clone(), add && weld.is_none(), allow_toggle);
+                            select(app, sel.clone(), add, allow_toggle);
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
                             }
@@ -11246,9 +11247,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !dim_edit
             && mods.is_none()
             && app.tool.is_none()
-            && app.dialog.is_none()
+            && (app.dialog.is_none() || crate::dialogs_weld::is_open(app))
             && crate::sketch_view::active_sketch(app).is_none()
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
+            && (app.dialog.is_none() || app.session.weld_of_body(&body).is_some())
         {
             // A bead opens its weld in the Weld panel.
             if let Some(weld) = app.session.weld_of_body(&body) {

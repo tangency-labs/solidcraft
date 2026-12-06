@@ -56,12 +56,12 @@ impl Session {
     /// Keep `beads`, built on `world` as weld `id` was placed, as its beads in the view: they are
     /// drawn as they are, and stay when a later rebuild on the view's model fails (weld playground:
     /// the bead seen at OK is the bead drawn).
-    pub(crate) fn keep_weld_beads(&self, id: u64, world: &Arc<ModelState>, beads: Vec<Body>) {
+    pub(crate) fn keep_weld_beads(&self, id: u64, _world: &Arc<ModelState>, beads: Vec<Body>) {
         let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
         let name = weld.name();
         let beads = Ok(named(&name, &weld.settings.weld_type, beads));
         if let Ok(mut held) = self.weld_beads.lock() {
-            held.built.insert(id, Built { world: Arc::downgrade(world), settings: weld.settings.clone(), name, beads });
+            held.built.insert(id, Built { world: Arc::downgrade(&self.model.state()), settings: weld.settings.clone(), name, beads });
             held.shown = None;
         }
     }
@@ -96,6 +96,9 @@ impl Session {
         let held = &mut *held;
         held.built.retain(|id, _| self.doc.welds.iter().any(|w| w.id == *id));
         let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        // beads are current while the session's model is the one they were built on (the view may
+        // draw a copy of it, an opened design's picture: no reason to build them again)
+        let model = self.model.state();
         let mut live = Vec::new();
         let mut rebuilt = false;
         for weld in &self.doc.welds {
@@ -103,7 +106,7 @@ impl Session {
             let current = held
                 .built
                 .get(&weld.id)
-                .is_some_and(|b| b.world.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &world)) && b.settings == weld.settings && b.name == name);
+                .is_some_and(|b| b.world.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model)) && b.settings == weld.settings && b.name == name);
             if !current {
                 rebuilt = true;
                 let mut beads = build(&weld.settings, &parts).map(|beads| named(&name, &weld.settings.weld_type, beads));
@@ -116,7 +119,7 @@ impl Session {
                 {
                     beads = kept.beads;
                 }
-                held.built.insert(weld.id, Built { world: Arc::downgrade(&world), settings: weld.settings.clone(), name, beads });
+                held.built.insert(weld.id, Built { world: Arc::downgrade(&model), settings: weld.settings.clone(), name, beads });
             }
             if !held.folder_hidden
                 && !held.hidden.contains(&weld.id)

@@ -300,20 +300,34 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         "rounded" => End::Round,
         _ => End::Square,
     };
-    let weld = FilletWeld {
-        part: parts[order[0]].1,
-        others: order[1..].iter().map(|&i| parts[i].1).collect(),
-        picks,
-        size,
-        face,
-        other_side: s.side == "other",
-        spans: Vec::new(),
-        ends: [end; 2],
-        family: Family::of(&s.symbol_standard),
-        level,
+    let attempt = |size: FilletSize| {
+        fillet_weld(&FilletWeld {
+            part: parts[order[0]].1,
+            others: order[1..].iter().map(|&i| parts[i].1).collect(),
+            picks: picks.clone(),
+            size,
+            face,
+            other_side: s.side == "other",
+            spans: Vec::new(),
+            ends: [end; 2],
+            family: Family::of(&s.symbol_standard),
+            level,
+        })
     };
     use crate::weld_fillet::FilletRefusal as R;
-    match fillet_weld(&weld) {
+    let mut built = attempt(size);
+    // a size that does not fit the joint: the largest of a few smaller ones that does (weld
+    // playground; the joint's own refusals, which the gap builder below takes, are kept)
+    if matches!(&built, Err(e) if !matches!(e, R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) {
+        let smaller = |k: f64| match size {
+            FilletSize::Legs([z1, z2]) => FilletSize::Legs([z1 * k, z2 * k]),
+            FilletSize::Throat(a) => FilletSize::Throat(a * k),
+        };
+        if let Some(fits) = [0.75, 0.5, 0.35, 0.25].into_iter().find_map(|k| attempt(smaller(k)).ok()) {
+            built = Ok(fits);
+        }
+    }
+    match built {
         Ok(f) => Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }),
         // two parts apart, one joint picked: the fillet across the gap between them (flat faces
         // only for now); the gap builder takes one joint, so more picks keep the refusal
@@ -384,7 +398,9 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         return Err(WeldBuildRefusal::Picks("a butt weld needs faces or edges of two plates in `groove`"));
     };
     let outer = |part: usize| area.iter().filter(|p| p.part == part).map(|p| p.index).collect::<Vec<_>>();
-    let ((oa, fa), (ob, fb)) = (plate(parts[a].1, &groove, a, outer(a), parts[b].1)?, plate(parts[b].1, &groove, b, outer(b), parts[a].1)?);
+    let other_side = s.side == "other";
+    let ((oa, fa), (ob, fb)) =
+        (plate(parts[a].1, &groove, a, outer(a), parts[b].1, other_side)?, plate(parts[b].1, &groove, b, outer(b), parts[a].1, other_side)?);
     if s.add_fillet {
         return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
     }
@@ -445,9 +461,10 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         },
     };
     let notices = g.notes().into_iter().map(WeldNotice::Groove).collect();
-    if wants_passes(s) {
-        // no layout saved: one pass
-        let layout: &[u32] = if s.passes.is_empty() { &[1] } else { &s.passes };
+    // no layout saved, or one pass: the bead itself (one pass drawn as a single round bar through
+    // the whole section's corners bulges far out of the groove)
+    if wants_passes(s) && s.passes.iter().sum::<u32>() > 1 {
+        let layout: &[u32] = &s.passes;
         let bodies = weld_passes(&g.body, &g.frame, &touching, layout)?.into_iter().map(|p| p.body).collect();
         return Ok(BuiltWeld { bodies, notices });
     }
@@ -459,7 +476,7 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// With no `area` pick the face farthest from the `other` plate is the arrow side; a plate with
 /// only its top face picked has its groove face found across its edge nearest the other plate
 /// (picking rules, 30 Nov).
-fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: &Body) -> Result<(Vec<usize>, Vec<usize>)> {
+fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: &Body, other_side: bool) -> Result<(Vec<usize>, Vec<usize>)> {
     let adjacency = body.edge_faces_and_points();
     let mut faces: Vec<usize> = Vec::new();
     for p in groove.iter().filter(|p| p.part == part) {
@@ -522,7 +539,15 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
             let outer = if spread > 0.1 {
                 ns.iter().copied().filter(|&g| shared_far(f, g).is_finite()).max_by(|x, y| shared_far(f, *x).total_cmp(&shared_far(f, *y)))
             } else {
-                ns.iter().copied().max_by(|x, y| area(*x).total_cmp(&area(*y)))
+                // a square gap: the plate's two sides are its largest neighbours; the arrow side
+                // is the upper one (Z up), the other side the lower one
+                let largest = ns.iter().map(|&g| area(g)).fold(0.0, f64::max);
+                let height = |g: usize| {
+                    let (sum, n) = edges_of(g).flat_map(|(_, pts)| pts.iter().map(|v| v.z)).fold((0.0, 0usize), |(s, n), z| (s + z, n + 1));
+                    if n == 0 { 0.0 } else { sum / n as f64 }
+                };
+                let sides = ns.iter().copied().filter(|&g| area(g) >= 0.99 * largest);
+                if other_side { sides.min_by(|x, y| height(*x).total_cmp(&height(*y))) } else { sides.max_by(|x, y| height(*x).total_cmp(&height(*y))) }
             };
             (outer.ok_or(WeldBuildRefusal::Picks("the face picked in the gap has no neighbour"))?, vec![f])
         }
@@ -740,8 +765,13 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     }
     let start = at(first)?;
     let path = rest.iter().map(|p| Ok(SeamPiece::Line { to: at(p)? })).collect::<Result<Vec<_>>>()?;
-    let (order, sheets) = stack(&line, &area, parts);
-    let picked_sheet = place(&order, first.part);
+    let (order, mut sheets) = stack(&line, &area, parts);
+    let mut picked_sheet = place(&order, first.part);
+    // the top sheet alone picked: the sheets (or the web) under the path's start, as for a spot
+    if sheets.len() < 2 {
+        sheets = spot_stack(first.part, first.index, &[], start, parts)?;
+        picked_sheet = 0;
+    }
     let w = size(s, "w")?;
     match heat(s)? {
         Heat::Resistance => {
@@ -1016,6 +1046,12 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
             })
             .collect()
     };
+    // a curved face (a rod's or a tube's side) and another part: a fillet round it, whatever
+    // flat joint lies under its foot
+    let round = picks.iter().any(|p| !p.2 && part_of(p.0).is_some_and(|i| parts[i].1.planar_face(p.1).is_none()));
+    if round && named.len() >= 2 {
+        return Some("fillet");
+    }
     let found = match named[..] {
         [a, b, ..] => joint_weld_type([parts[a].1, parts[b].1], &on(a, b)),
         [a] => {

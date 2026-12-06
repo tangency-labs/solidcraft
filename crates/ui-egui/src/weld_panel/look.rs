@@ -111,7 +111,12 @@ fn texture_index(number: &str) -> Option<usize> {
 
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group(host, "look", |sink| {
-        if state.weld_type == WeldType::Spot {
+        // the six looks are a resistance spot's; a projection or a fusion spot has its own shape
+        let resistance = state.process.starts_with('2') && !state.process.starts_with("23");
+        if state.weld_type == WeldType::Spot && !resistance {
+            let notes = [Report::Note("ui.weld.spot.two_sheets".to_owned(), tr!("ui.weld.spot.two_sheets").to_owned())];
+            render(sink, [Field::content("spot_notes", Content::Report(&notes))]);
+        } else if state.weld_type == WeldType::Spot {
             let looks = [
                 "ui.weld.spot.marks",
                 "ui.weld.spot.ball",
@@ -139,14 +144,19 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     },
                 )],
             );
-            render(
-                sink,
-                [
-                    Field::toggle("passes", tr!("ui.weld.passes"), &mut state.passes_shown),
-                    Field::toggle("penetration", tr!("ui.weld.penetration"), &mut state.penetration_shown),
-                ],
-            );
+            // weld playground: passes are built in a groove weld only, and nothing draws the
+            // penetration yet, so neither is offered where it would change nothing
+            if state.weld_type == WeldType::Butt {
+                render(sink, [Field::toggle("passes", tr!("ui.weld.passes"), &mut state.passes_shown)]);
+            } else {
+                state.passes_shown = false;
+            }
+            state.penetration_shown = false;
             if state.passes_shown {
+                // a first layout to see passes at once: a root pass, then two on top
+                if state.passes_layout.trim().is_empty() {
+                    state.passes_layout = "1, 2".into();
+                }
                 render(
                     sink,
                     [Field::text("passes_layout", tr!("ui.weld.passes_layout"), &mut state.passes_layout, tr!("ui.weld.passes_layout.hint"))],

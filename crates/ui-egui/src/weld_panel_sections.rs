@@ -98,7 +98,7 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
         // one sets the process number that makes it
         let kinds: &[(&str, &str)] = match state.weld_type {
             WeldType::Spot => &[("Resistance spot", "21"), ("Projection weld", "23"), ("Fusion lap spot (arc)", "141"), ("Fusion lap spot (beam)", "52")],
-            WeldType::Seam => &[("Resistance seam", "22"), ("Fusion lap seam or stake weld (arc)", "141"), ("Fusion lap seam or stake weld (beam)", "52")],
+            WeldType::Seam => &[("Resistance seam", "22"), ("Fusion lap seam", "141"), ("Stake weld (beam seam over a web)", "52")],
             _ => &[],
         };
         if !kinds.is_empty() {
@@ -210,11 +210,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             state.picks_expanded = !expanded;
         }
         render(sink, [Field::hint("where_hint", help)]);
-        if groove {
-            let shape = solidcraft_engine::doc::weld::GROOVES.get(state.groove).copied().unwrap_or("v");
-            let label = tr!("ui.weld.groove.detected", shape = solidcraft_ui_text::tr_by_id(&format!("ui.weld.groove.{shape}")));
-            render(sink, [Field::hint("detected_groove", &label)]);
-        } else if kind == WhereKind::Line {
+        // (no "Detected: V groove" line: the shape was the panel's default, not read from the parts)
+        if !groove && kind == WhereKind::Line {
             render(sink, [Field::toggle("tangent_chain", tr!("ui.weld.tangent_chain"), &mut state.tangent_chain)]);
         } else if state.weld_type == WeldType::Spot {
             render(sink, [Field::hint("spot_pattern_tip", tr!("ui.weld.spot.pattern_tip"))]);
@@ -296,18 +293,13 @@ fn extent(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         grey(host, "extent", solidcraft_ui_text::tr_by_id(&id));
         return;
     }
-    // a groove weld: no spans (the builder makes none); both sides only for a double groove (X, K)
-    if state.weld_type == WeldType::Butt {
+    // weld playground: the bead builder makes no spans and no second side for any weld yet, so
+    // neither is offered (a control that changes nothing, or stops the bead building, is worse)
+    const SPANS_BUILT: bool = false;
+    if !SPANS_BUILT {
         state.spans = false;
-        let double = solidcraft_engine::doc::weld::GROOVES.get(state.groove).is_some_and(|g| matches!(*g, "x" | "k"));
-        if !double {
-            state.both_sides = false;
-            grey(host, "extent", tr!("ui.weld.extent.whole_hint"));
-            return;
-        }
-        group(host, "extent", |sink| {
-            render(sink, [Field::toggle("both_sides", tr!("ui.weld.both_sides"), &mut state.both_sides)]);
-        });
+        state.both_sides = false;
+        grey(host, "extent", tr!("ui.weld.extent.whole_hint"));
         return;
     }
     group(host, "extent", |sink| {
@@ -528,11 +520,17 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         );
         render(sink, [Field::hint("no_mass_hint", tr!("ui.weld.no_mass_hint"))]);
     }
+    // only a fillet's bead takes end shapes
+    if state.weld_type == WeldType::Fillet {
+        render(
+            sink,
+            [Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")])],
+        );
+    }
     if state.where_kind() == WhereKind::Line {
         render(
             sink,
             [
-                Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")]),
                 Field::choice("reference_plane", tr!("ui.weld.reference_plane"), &mut state.reference_plane, &[tr!("ui.weld.sketch_plane_off")]),
                 Field::hint("floating_hint", tr!("ui.weld.floating_hint")),
             ],

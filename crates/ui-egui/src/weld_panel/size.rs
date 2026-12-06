@@ -27,7 +27,15 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         if state.weld_type == WeldType::Butt {
             let keys: Vec<_> = solidcraft_engine::doc::weld::GROOVES.iter().map(|shape| format!("ui.weld.groove.{shape}")).collect();
             let labels: Vec<_> = keys.iter().map(|key| tr(key)).collect();
-            render(sink, [Field::choice("groove", tr!("ui.weld.groove"), &mut state.groove, &labels)]);
+            // Playground: the bead fills the gap as modelled, so the shape is not a choice here.
+            const SHAPE_CHOSEN: bool = false;
+            if SHAPE_CHOSEN {
+                render(sink, [Field::choice("groove", tr!("ui.weld.groove"), &mut state.groove, &labels)]);
+            }
+            render(
+                sink,
+                [Field::hint("groove_from_parts", "The bead fills the groove as the plates are modelled: bevel the plates to change its shape.")],
+            );
             let mut selected = usize::from(state.partial_penetration);
             let options = [tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")];
             let shape_notice = [Report::Note("ui.weld.symbol.shape_unavailable".into(), tr!("ui.weld.symbol.shape_unavailable").into())];
@@ -37,6 +45,12 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             }
             render(sink, fields);
             state.partial_penetration = selected == 1;
+        }
+        if state.weld_type == WeldType::Stud {
+            render(
+                sink,
+                [Field::hint("stud_size_from_part", "d is used only for a stud placed by a point on the plate. A picked stud part keeps its own size.")],
+            );
         }
         let figure_state = crate::weld_figures::from_panel(state);
         let mut rows = Vec::new();
