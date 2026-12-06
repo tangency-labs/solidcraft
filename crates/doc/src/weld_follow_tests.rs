@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::{WeldStatus, follow_picks, follow_weld, size_that_fits};
+use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fits};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::WeldBuildRefusal;
 use crate::weld_fusion::FusionRefusal;
@@ -350,4 +350,91 @@ fn a_seam_refused_at_a_joint_names_the_width_that_fits() {
     // a joint's refusal that names no size
     let none = SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::FaceNotSingleValued { sheet: 0, face: 3, diameter: 5.0, fits: None } };
     assert_eq!(size_that_fits(&WeldBuildRefusal::Seam(none)), None);
+}
+
+/// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
+/// read as saved, and its model at the end of its timeline.
+fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>) -> (crate::Document, std::sync::Arc<ModelState>) {
+    let welds = welds.into_iter().zip(1u32..).map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None }).collect();
+    let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
+    let doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    (doc, state)
+}
+
+#[test]
+fn a_weld_on_a_suppressed_or_rolled_back_part_is_suppressed_and_comes_back_with_it() {
+    let st = evaluated(tee(-4.0, 60.0)).state();
+    let (named, _) = built(&fillet(&st, -4.0), &st);
+    let named = saved(named);
+    let web = |suppressed: bool| {
+        let mut features = tee(-4.0, 60.0);
+        features[1]["suppressed"] = json!(suppressed);
+        features
+    };
+    // the web's feature suppressed, then rolled back: the weld is suppressed, not lost
+    for (features, marker, why) in [(web(true), None, "suppressed"), (web(false), Some(1), "rolled back")] {
+        let (mut doc, st) = design(features, marker, vec![named.clone()]);
+        let followed = follow_document(&mut doc, &st);
+        let status = &followed[0].status;
+        assert!(matches!(status, WeldStatus::Suppressed(by) if by.contains("Box2") && by.contains(why)), "{status:?}");
+        // nothing built, nothing saved: the weld keeps what it had
+        assert!(followed[0].built.is_none() && !followed[0].saved);
+        assert_eq!(doc.welds[0].settings, named);
+    }
+    // the web back: the weld builds again
+    let (mut doc, st) = design(web(false), None, vec![named]);
+    let followed = follow_document(&mut doc, &st);
+    assert_eq!(followed[0].status, WeldStatus::Built);
+    assert!(followed[0].built.is_some());
+}
+
+#[test]
+fn every_weld_of_a_design_is_followed_and_its_picks_saved_back() {
+    // the tee and, 200 mm beside it, two sheets (features 3 and 4) with a 5 mm spot 5 mm in from
+    // the upper sheet's end
+    let sheets = |upper: f64| [boxed(3, [180.0, -20.0, 0.0], [40.0, 40.0, 1.5]), boxed(4, [180.0, -20.0, 1.5], [upper, 40.0, 1.0])];
+    let features = |web: f64, plate: f64, upper: f64| tee(web, plate).into_iter().chain(sheets(upper)).collect::<Vec<_>>();
+    let before = evaluated(features(-4.0, 60.0, 40.0)).state();
+    let (lower, top) = (part(&before, 3), part(&before, 4));
+    let (p, under) = ([215.0, 0.0, 2.5], [200.0, 0.0, 0.0]);
+    let spot = WeldSettings {
+        weld_type: "spot".into(),
+        size: [("d".to_owned(), 5.0)].into_iter().collect(),
+        picks: [
+            ("point".to_owned(), vec![face(top, face_at(&top.body, UP, p), p)]),
+            ("area".to_owned(), vec![face(lower, face_at(&lower.body, UP, under), under)]),
+        ]
+        .into_iter()
+        .collect(),
+        ..WeldSettings::default()
+    };
+    let (fillet_named, _) = built(&fillet(&before, -4.0), &before);
+    let (spot_named, _) = built(&spot, &before);
+    // a weld saved before names whose plate pick's face index is past the plate's faces
+    let mut gone = fillet(&before, -4.0);
+    if let Some(p) = gone.picks.get_mut("line").and_then(|l| l.get_mut(1)) {
+        p.index = Some(999);
+    }
+    let gone = saved(gone);
+
+    // the web moved 10 mm on a plate grown 20 mm; the upper sheet cut back to end 1.5 mm past the spot
+    let (mut doc, after) = design(features(6.0, 80.0, 36.5), None, vec![saved(fillet_named), saved(spot_named), gone.clone()]);
+    let followed = follow_document(&mut doc, &after);
+    assert_eq!(followed.iter().map(|w| w.id).collect::<Vec<_>>(), [1, 2, 3]);
+    // the fillet follows its web, and saves where its web pick is now
+    assert_eq!(followed[0].status, WeldStatus::Built);
+    assert!(followed[0].saved && followed[0].built.is_some());
+    let web = doc.welds[0].settings.picks["line"][0].face.unwrap();
+    assert!((web[0] - 6.0).abs() < 1e-6, "{web:?}");
+    // the spot no longer fits; a 3 mm one does
+    let status = &followed[1].status;
+    assert!(matches!(status, WeldStatus::NoLongerFits { size, fits, .. } if *size == "d" && (*fits - 3.0).abs() < 1e-6), "{status:?}");
+    assert!(followed[1].built.is_none());
+    // the weld whose face is gone is lost, and keeps what it saved
+    assert!(matches!(&followed[2].status, WeldStatus::Lost(_)), "{:?}", followed[2].status);
+    assert!(followed[2].built.is_none() && !followed[2].saved);
+    assert_eq!(doc.welds[2].settings, gone);
 }

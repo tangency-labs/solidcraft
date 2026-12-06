@@ -3,7 +3,9 @@
 //! name again, moves the pick onto the face or edge it finds and builds the weld there through
 //! [`build_weld`], the one place that dispatches on the weld type. What comes out is the weld's
 //! [`WeldStatus`]: built, no longer fitting (with the size that fits), lost, or ambiguous (a face
-//! split into pieces, offered to pick from).
+//! split into pieces, offered to pick from). [`follow_document`] does it for every weld of a
+//! design on its final model, saves the followed picks back, and tells a weld whose part or face
+//! a suppressed or rolled back feature makes ([`WeldStatus::Suppressed`]) from a lost one.
 //!
 //! A pick saved without a name (a design from before names were saved) is named from its part as
 //! it is now, where its saved point still lies on the face or edge its index names, so it follows
@@ -13,9 +15,12 @@
 //! notice until its picks are made again (Q24); the caller keeps that shape, this module builds
 //! nothing for it.
 
+use std::collections::BTreeMap;
+
 use solidcraft_kernel::api::record::Vec3;
 
-use crate::ModelBody;
+use crate::persistent_name::{EdgeName, FaceName, FeatureId};
+use crate::{Document, Feature, ModelBody, ModelState};
 use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::weld::{WeldPick, WeldSettings};
@@ -42,6 +47,10 @@ pub enum WeldStatus {
     Ambiguous { why: String, part: String, faces: Vec<usize> },
     /// Its picks' names are all found, but it does not build there: the builder's refusal.
     Failed(String),
+    /// A part, face or edge it was picked on is made by a feature the design leaves out now
+    /// (suppressed, or rolled back): why. It comes back when the feature does; like a lost weld,
+    /// it keeps its last good shape and builds nothing ([`follow_document`]).
+    Suppressed(String),
 }
 
 /// A weld followed onto its parts as they are now.
@@ -73,6 +82,91 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
             FollowedWeld { settings: now, status, built: None }
         }
     }
+}
+
+/// A weld of a design followed onto its model ([`follow_document`]).
+pub struct DocumentWeld {
+    /// The weld's [`WeldRecord::id`](crate::weld::WeldRecord::id).
+    pub id: u64,
+    /// Where it stands; worked out on every evaluation, never saved.
+    pub status: WeldStatus,
+    /// The weld built ([`WeldStatus::Built`] only).
+    pub built: Option<BuiltWeld>,
+    /// Its saved settings changed: its picks were named or moved where their names are now.
+    pub saved: bool,
+}
+
+/// Follows every weld of `doc` onto `state`, its model at the end of its timeline (welds are
+/// built on the final model, Q283), and saves each weld's followed picks back into `doc`. A weld
+/// that would be lost because a feature it was picked on is suppressed or rolled back is
+/// [`WeldStatus::Suppressed`] instead. A lost, ambiguous or suppressed weld keeps what it saved.
+/// Returns each weld's status and bodies, in the order of `doc.welds`.
+pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWeld> {
+    let parts: Vec<&ModelBody> = state.bodies.iter().collect();
+    let out = left_out(&doc.features, doc.marker);
+    let mut followed = Vec::with_capacity(doc.welds.len());
+    for record in &mut doc.welds {
+        let f = follow_weld(&record.settings, &parts);
+        let status = match f.status {
+            WeldStatus::Lost(why) => match left_out_by(&record.settings, &out) {
+                Some(by) => WeldStatus::Suppressed(by),
+                None => WeldStatus::Lost(why),
+            },
+            other => other,
+        };
+        let saved = f.settings != record.settings;
+        if saved {
+            record.settings = f.settings;
+        }
+        followed.push(DocumentWeld { id: record.id, status, built: f.built, saved });
+    }
+    followed
+}
+
+/// The features `features` leaves out of its model, by id: each with why (suppressed, or rolled
+/// back by the timeline `marker`).
+fn left_out(features: &[Feature], marker: Option<usize>) -> BTreeMap<u64, (&Feature, &'static str)> {
+    let rolled_back = |i: usize| marker.is_some_and(|m| i >= m);
+    features
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let why = if f.suppressed {
+                "suppressed"
+            } else if rolled_back(i) {
+                "rolled back"
+            } else {
+                return None;
+            };
+            Some((f.id, (f, why)))
+        })
+        .collect()
+}
+
+/// Why a weld of `settings` is left out with a feature in `out`: the first pick whose part a left
+/// out feature makes (by the body names it keeps), or whose face or edge name a left out feature
+/// is in.
+fn left_out_by(settings: &WeldSettings, out: &BTreeMap<u64, (&Feature, &'static str)>) -> Option<String> {
+    if out.is_empty() {
+        return None;
+    }
+    for pick in settings.picks.values().flatten() {
+        let maker = pick.body.as_deref().and_then(|part| Some((part, out.values().find(|(f, _)| f.body_names.iter().any(|n| n == part))?)));
+        if let Some((part, (f, why))) = maker {
+            return Some(format!("part `{part}` is made by `{}`, which is {why}", f.name));
+        }
+        let Some(name) = pick.name.as_deref() else { continue };
+        let features: Vec<FeatureId> = if pick.edge.is_some() {
+            EdgeName::parse(name).map(|e| e.faces.iter().flat_map(FaceName::features).collect()).unwrap_or_default()
+        } else {
+            FaceName::parse(name).map(|f| f.features()).unwrap_or_default()
+        };
+        if let Some((f, why)) = features.iter().find_map(|id| out.get(&id.0)) {
+            let what = if pick.edge.is_some() { "edge" } else { "face" };
+            return Some(format!("{what} `{name}` is made by `{}`, which is {why}", f.name));
+        }
+    }
+    None
 }
 
 /// The weld's settings with every face and edge pick found again on `parts` by its saved name
