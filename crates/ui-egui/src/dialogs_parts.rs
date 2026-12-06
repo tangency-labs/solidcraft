@@ -97,6 +97,9 @@ pub struct Pt {
     pub flip: bool,
     /// The part's thread is cut into its body, not cosmetic.
     pub modeled: bool,
+    /// The gallery picked the family (`crate::parts_gallery`): its Type and Unit system lists
+    /// would be a second way to the same choice, so the dialog shows the size and the rest only.
+    pub from_gallery: bool,
 }
 
 /// The dialog for Insert Part. Started from the gallery (`crate::parts_gallery`) it opens on the
@@ -105,8 +108,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if !matches!(id, "parts.fastener" | "parts.insert" | "parts.library") {
         return None;
     }
-    let mut pt = Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false };
+    let mut pt = Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false };
     if let Some(pick) = &app.parts_pick {
+        pt.from_gallery = true;
         let lib = library_read(app);
         if let Some(index) = lib.iter().position(|f| f.id == pick.family)
             && let Some(f) = lib.get(index)
@@ -260,11 +264,14 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let current_length = selected_length(f, k.size, k.length);
     let mut length = current_length.unwrap_or(0);
     let systems = SYSTEMS.map(|s| s.1);
-    let mut fields = vec![
-        Field::choice("pt_system", "Unit system", &mut system, &systems),
-        Field::choice("pt_family", "Type", &mut family, &refs),
-        Field::choice("pt_size", "Size", &mut size, &sizes),
-    ];
+    // Picked in the gallery, the family is chosen already: its Type and Unit system lists would be
+    // a second way to the same choice, so only what is left to say is asked for.
+    let mut fields = Vec::new();
+    if !k.from_gallery {
+        fields.push(Field::choice("pt_system", "Unit system", &mut system, &systems));
+        fields.push(Field::choice("pt_family", "Type", &mut family, &refs));
+    }
+    fields.push(Field::choice("pt_size", "Size", &mut size, &sizes));
     if current_length.is_some() {
         fields.push(Field::choice("pt_len", "Length", &mut length, &length_names));
     }
@@ -568,7 +575,7 @@ mod tests {
     #[test]
     fn insert_params_for_picks() {
         let l = lib();
-        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: false, modeled: false };
+        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0]}));
@@ -576,7 +583,7 @@ mod tests {
         let p = insert_params(&l, &k, &[hole, rim]).unwrap();
         assert_eq!(p["at"], json!([[5.0, 0.0, 10.0], [25.0, 0.0, 10.0]]));
         assert!(p.get("point").is_none());
-        let k = Pt { family: 1, size: 0, length: None, name: "Front bearing".into(), lib: None, flip: false, modeled: false };
+        let k = Pt { family: 1, size: 0, length: None, name: "Front bearing".into(), lib: None, flip: false, modeled: false, from_gallery: false };
         let p = insert_params(&l, &k, &[]).unwrap();
         assert_eq!(p["point"], json!([0.0, 0.0, 0.0]));
         assert_eq!(p["name"], "Front bearing");
@@ -590,7 +597,7 @@ mod tests {
     fn flip_turns_the_part_over_where_it_sits() {
         let l = lib();
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
-        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: true, modeled: false };
+        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: true, modeled: false, from_gallery: false };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0], "flip": true}));
         let p = insert_params(&l, &k, &[]).unwrap();
@@ -638,7 +645,7 @@ mod tests {
         // A washer has no thread: no checkbox, and nothing sent.
         let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
         let washer = l.iter().position(|f| f.id == "washer").unwrap();
-        let k = Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true };
+        let k = Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true, from_gallery: false };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
     }
 

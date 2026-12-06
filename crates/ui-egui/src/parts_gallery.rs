@@ -8,6 +8,12 @@
 //! length, thread, flip and hole picks. The commands, their parameters and the engine are
 //! unchanged; the search only chooses where the dialog starts.
 //!
+//! It is the same side card the Insert Part dialog itself is (`ui_kit::Panel`), at the right of the
+//! view: the search and the unit system filter stay fixed at the top and only the cards scroll,
+//! in a body no taller than [`BODY_SHARE`] of the free viewport. The unit system opens on the
+//! design's own (an inch or foot design lists the inch families), and is the user's to change
+//! until the design's units change.
+//!
 //! The pictures are drawn once per family, from the same recipe the dialog's own picture uses
 //! (the family's default size at its default length), off the window thread on the desktop.
 
@@ -27,6 +33,13 @@ pub struct Pick {
     pub size: Option<String>,
 }
 
+/// How much of the free viewport the card's scrolling body may take: the bound `docs/ui-kit.md`
+/// gives a popup that keeps its caption and actions around a scrolling body (Details, 60%).
+const BODY_SHARE: f32 = 0.6;
+
+/// The card's title-band drag, remembered with the other cards' offsets.
+const DRAG_KEY: &str = "PARTS_GALLERY";
+
 /// The gallery, kept with the app so its pictures stay drawn once they are there.
 #[derive(Default)]
 pub struct Gallery {
@@ -36,6 +49,9 @@ pub struct Gallery {
     pub search: String,
     /// Which families the grid lists: 0 all of them, 1 the metric ones, 2 the inch ones.
     pub system: usize,
+    /// The design's units the filter was last set from, so it opens on the design's own system
+    /// until the design changes or the user picks another.
+    units: String,
     /// The library, read once.
     lib: Option<Vec<Family>>,
     /// Each family's picture, once drawn (a family with no picture is not queued again).
@@ -47,13 +63,24 @@ pub struct Gallery {
     drawing: Option<std::sync::mpsc::Receiver<(String, Option<ui_kit::PreviewImage>)>>,
 }
 
-/// Open the gallery, reading the library the first time it is asked for.
+/// Open the gallery, reading the library the first time it is asked for and starting the unit
+/// system filter on the design's own.
 pub fn open(app: &mut SolveApp) {
     if app.parts_gallery.lib.is_none() {
         app.parts_gallery.lib = Some(dialogs_parts::library_read(app));
     }
+    let units = app.session.doc.units.clone();
+    if app.parts_gallery.units != units {
+        app.parts_gallery.units = units.clone();
+        app.parts_gallery.system = system_of(&units);
+    }
     app.parts_gallery.queue();
     app.parts_gallery.open = true;
+}
+
+/// The filter position a design's units ask for: metric, or inch for an inch or foot design.
+fn system_of(units: &str) -> usize {
+    if matches!(crate::prefs::unit_scale(units).1, "in" | "ft") { 2 } else { 1 }
 }
 
 impl Gallery {
@@ -153,13 +180,8 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
             size = Some(name.clone());
             continue;
         }
-        let text = format!(
-            "{} {} {} {}",
-            folded(&family.id),
-            folded(&family.name),
-            folded(&dialogs_parts::family_name(family)),
-            folded(&family.standard)
-        );
+        let text =
+            format!("{} {} {} {}", folded(&family.id), folded(&family.name), folded(&dialogs_parts::family_name(family)), folded(&family.standard));
         if !text.contains(&word) {
             return None;
         }
@@ -174,35 +196,44 @@ fn pill_standard(standard: &str) -> &str {
     first.split(" (").next().unwrap_or(first).trim()
 }
 
-/// Draw the search row, the unit system filter and the grid of cards; the card clicked is handed
-/// back as the dialog's starting point.
+/// Draw the search row and the unit system filter, which stay where they are, then the cards
+/// under them, which scroll; the card clicked is handed back as the dialog's starting point.
+/// `body` is the room the card's body may take, so the rows it keeps leave the cards the rest.
 fn grid(
     ui: &mut egui::Ui,
     gallery: &mut Gallery,
     words: &GridWords<'_>,
     systems: &[&str; 3],
     accent: solidcraft_theme::TabAccent,
+    body: f32,
     chosen: &mut Option<Pick>,
 ) {
+    let t = solidcraft_theme::Tokens::get();
+    let top = ui.cursor().top();
     let (_, search) = ui_kit::text_field_reserving(ui, &mut gallery.search, words.hint, 0.0);
     crate::scenario::publish_handle("parts_gallery:search", search.rect.center());
     ui_kit::segmented(ui, &mut gallery.system, systems, ui_kit::Segments::default());
-    let t = solidcraft_theme::Tokens::get();
     ui.add_space(t.space_4);
-    let shown: Vec<&Family> = gallery
-        .lib
-        .iter()
-        .flatten()
-        .filter(|family| in_system(family, gallery.system) && match_family(family, &gallery.search).is_some())
-        .collect();
+    // The rows above keep their place: the cards scroll in the room the body leaves them.
+    let kept = ui.cursor().top() - top;
+    let cards = (body - kept).max(t.control_height * 2.0);
+    egui::ScrollArea::vertical()
+        .id_salt("parts_gallery_cards")
+        .max_height(cards)
+        .auto_shrink([false, true])
+        .show(ui, |ui| cards_list(ui, gallery, words, accent, chosen));
+}
+
+/// The cards themselves, in a grid as wide as the card, three across where they fit.
+fn cards_list(ui: &mut egui::Ui, gallery: &mut Gallery, words: &GridWords<'_>, accent: solidcraft_theme::TabAccent, chosen: &mut Option<Pick>) {
+    let shown: Vec<&Family> =
+        gallery.lib.iter().flatten().filter(|family| in_system(family, gallery.system) && match_family(family, &gallery.search).is_some()).collect();
     if shown.is_empty() {
         ui_kit::text(ui, words.no_match, ui_kit::Text::Note(words.no_match));
         return;
     }
-    let pictures: Vec<Option<ui_kit::PreviewArt>> = shown
-        .iter()
-        .map(|family| gallery.pictures.get(&family.id).and_then(Option::as_ref).map(ui_kit::PreviewTextures::art))
-        .collect();
+    let pictures: Vec<Option<ui_kit::PreviewArt>> =
+        shown.iter().map(|family| gallery.pictures.get(&family.id).and_then(Option::as_ref).map(ui_kit::PreviewTextures::art)).collect();
     let size = ui_kit::PartCardSize::Medium;
     let room = ui.available_width();
     let gap = ui_kit::PartCardSize::gap();
@@ -224,15 +255,7 @@ fn grid(
                     picture: pictures.get(row * columns + column).copied().flatten(),
                     badge: (!standard.is_empty()).then_some(standard),
                 };
-                let card = ui_kit::PartCard {
-                    name: &name,
-                    face,
-                    size,
-                    width,
-                    selected: false,
-                    dragging: false,
-                    accent,
-                };
+                let card = ui_kit::PartCard { name: &name, face, size, width, selected: false, dragging: false, accent };
                 let response = crate::ui_kit::part_card(ui, card);
                 crate::scenario::publish_handle(&format!("parts_gallery:{}", family.id), response.rect.center());
                 if response.clicked() {
@@ -257,17 +280,54 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     install(app, ctx);
     let mut gallery = std::mem::take(&mut app.parts_gallery);
     gallery.start_drawing();
+    let title = tr!(app, "cmd.parts_insert");
+    let cancel = tr!(app, "ui.cancel");
+    let icon = solidcraft_engine::find_command("parts.fastener").map_or("fastener", |c| c.icon);
     let words = GridWords { hint: tr!(app, "parts.gallery.search"), no_match: tr!(app, "parts.gallery.no_match") };
     let systems = [tr!(app, "ui.all"), tr!(app, "parts.system.metric"), tr!(app, "parts.system.inch")];
-    let accent = crate::workspace::tab_accent(&solidcraft_theme::Tokens::get(), "MODEL");
+    let t = solidcraft_theme::Tokens::get();
+    let accent = crate::workspace::tab_accent(&t, "MODEL");
+    // The card sits where the Insert Part dialog sits, so a pick hands the view straight to it.
+    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
+    if !vp.is_finite() || !vp.is_positive() {
+        app.parts_gallery = gallery;
+        return;
+    }
+    let placement = crate::shell::editor_space(app, vp);
+    let side = crate::frame::Side::Right;
+    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
+    let moved = crate::frame::dock_offset(ctx, DRAG_KEY);
+    let docked = egui::pos2(side.anchor_x(placement), top);
+    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
+    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
+    // Two form cards wide, three Medium cards across.
+    let width = (t.form_card_width * 2.0).min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W));
+    // The body is bounded, so the card keeps its size while the search narrows the list; the rows
+    // it keeps and the card's own insets come off the cards' room.
+    let body = (vp.height() * BODY_SHARE).max(t.control_height * 4.0);
+    let panel = ui_kit::Panel::new(
+        title,
+        egui::Id::unique("sc_parts_gallery"),
+        anchor,
+        drag_bounds,
+        side,
+        ui_kit::Panel::feature_frame(ctx, app.ui.layout, side),
+    )
+    .actions("", cancel)
+    .width(width)
+    .body_height(Some(body));
     let mut chosen = None;
-    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_parts_gallery"), "fastener", tr!(app, "cmd.parts_insert"))
-        .actions("", tr!(app, "ui.cancel"), None)
-        .cards(2.0)
-        // Three columns of Medium cards, a little wider than a form card.
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, true, |ui| grid(ui, &mut gallery, &words, &systems, accent, &mut chosen));
-    if closed || matches!(action, ui_kit::Action::Cancel) {
+    let mut closed = false;
+    panel.window(ctx).show(ctx, |ui| {
+        let heading = ui_kit::FeatureOptions { icon, title, drag_key: DRAG_KEY, moved, docked, apply_label: None };
+        let (shut, action) = panel.feature(ui, heading, false, true, |ui| {
+            grid(ui, &mut gallery, &words, &systems, accent, body - 2.0 * t.space_12, &mut chosen);
+            ui_kit::ComputeStatus { text: None, busy: false, applying: false }
+        });
+        closed = shut || matches!(action, ui_kit::Action::Cancel);
+    });
+    // A card picked closes the gallery: the dialog that opens on it is the only card left.
+    if closed || chosen.is_some() {
         gallery.open = false;
     }
     let drawing = gallery.drawing();
