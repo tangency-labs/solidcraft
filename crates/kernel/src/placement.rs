@@ -49,13 +49,64 @@ impl Rigid {
         ((det - 1.0).abs() <= ORTHONORMAL).then_some(Rigid { rotation, translation: [m[3][0], m[3][1], m[3][2]] })
     }
 
-    fn direction(&self, d: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn direction(&self, d: [f64; 3]) -> [f64; 3] {
         self.rotation.map(|row| row[0] * d[0] + row[1] * d[1] + row[2] * d[2])
     }
 
-    fn point(&self, p: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn point(&self, p: [f64; 3]) -> [f64; 3] {
         let r = self.direction(p);
         [r[0] + self.translation[0], r[1] + self.translation[1], r[2] + self.translation[2]]
+    }
+
+    /// Whether the rotation part is a signed permutation of the coordinate axes (pure translation
+    /// or 90°/180°/270° turns about coordinate axes), so transforming an exact AABB yields the
+    /// exact AABB of the moved body with no rotational expansion.
+    pub(crate) fn is_axis_aligned(&self) -> bool {
+        const TOL: f64 = 1e-15;
+        let mut col_used = [false; 3];
+        for row in self.rotation {
+            let mut pivot = None;
+            for (j, v) in row.iter().enumerate() {
+                if (v.abs() - 1.0).abs() <= TOL {
+                    if pivot.is_some() || col_used[j] {
+                        return false;
+                    }
+                    pivot = Some(j);
+                } else if v.abs() > TOL {
+                    return false;
+                }
+            }
+            let Some(j) = pivot else { return false };
+            col_used[j] = true;
+        }
+        true
+    }
+
+    /// The tight AABB of `bb` moved by this rigid motion (Arvo's method): exact when
+    /// [`Self::is_axis_aligned`], and a conservative enclosing AABB for arbitrary rotations.
+    pub(crate) fn transform_aabb(&self, bb: solidcraft_geom::Aabb3) -> Option<solidcraft_geom::Aabb3> {
+        let lo = [bb.min.x, bb.min.y, bb.min.z];
+        let hi = [bb.max.x, bb.max.y, bb.max.z];
+        if bb.is_empty() || !lo.into_iter().chain(hi).all(f64::is_finite) {
+            return None;
+        }
+        let mut out_min = self.translation;
+        let mut out_max = self.translation;
+        for i in 0..3 {
+            for j in 0..3 {
+                let a = self.rotation[i][j] * lo[j];
+                let b = self.rotation[i][j] * hi[j];
+                out_min[i] += a.min(b);
+                out_max[i] += a.max(b);
+            }
+        }
+        if !out_min.into_iter().chain(out_max).all(f64::is_finite) {
+            return None;
+        }
+        Some(solidcraft_geom::Aabb3 {
+            min: solidcore_record::Vec3::new(out_min[0], out_min[1], out_min[2]),
+            max: solidcore_record::Vec3::new(out_max[0], out_max[1], out_max[2]),
+        })
     }
 
     /// A homogeneous control point `[x w, y w, z w, w]`: the point moves, its weight stays.

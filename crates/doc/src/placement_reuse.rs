@@ -1099,6 +1099,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         requested_body_names: _, // Naming provenance never changes evaluated geometry.
         param_names,
         component,
+        started_component,
         edge_refs,
         edge_names,
         face_names,
@@ -1122,6 +1123,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *body_names == b.body_names
         && *param_names == b.param_names
         && *component == b.component
+        && *started_component == b.started_component
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
         && *face_names == b.face_names
