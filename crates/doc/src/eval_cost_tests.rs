@@ -533,6 +533,35 @@ fn placed_imports(parts: usize) -> Document {
     doc
 }
 
+/// Every placement of a part is measured from the part's one measure, moved (#27247: measuring
+/// 1,936 placements of one plate integrated it 1,936 times, 14 s): volume, area and counts the
+/// part's, the centre of mass moved by the placement, the box the placement's own. The figures
+/// are those of each placed copy integrated on its own.
+#[test]
+fn placements_of_a_part_are_measured_from_its_one_measure() {
+    let mut doc = placed_imports(1);
+    let comp = doc.occurrences[0].component;
+    for k in 1..6 {
+        let turn = rigid(Vec3::new(40.0 * k as f64, -15.0, 3.0), Vec3::ZERO, Vec3::new(0.3, 0.2, 1.0), 0.4 * k as f64);
+        doc.add_occurrence(comp, 0, turn).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    let world = world_state(&doc, &model.state()).unwrap();
+    assert_eq!(world.bodies.len(), 12, "two bodies, six placements");
+    let (measured, work) = measure(|| world.bodies.iter().map(|b| b.measure().unwrap()).collect::<Vec<_>>());
+    assert_eq!(work.measures, 2, "each of the part's two bodies is integrated once");
+    for (b, m) in world.bodies.iter().zip(&measured) {
+        let own = kernel::measure(&b.body).unwrap();
+        assert!((m.volume - own.volume).abs() <= 1e-9 * own.volume, "{}: {} vs {}", b.name, m.volume, own.volume);
+        assert!((m.area - own.area).abs() <= 1e-9 * own.area, "{}: {} vs {}", b.name, m.area, own.area);
+        assert!(m.centroid.dist(own.centroid) <= 1e-9, "{}: {:?} vs {:?}", b.name, m.centroid, own.centroid);
+        assert_eq!((m.bbox.min, m.bbox.max), (own.bbox.min, own.bbox.max), "{}", b.name);
+        assert_eq!((m.faces, m.edges, m.vertices, m.shells, &m.merged), (own.faces, own.edges, own.vertices, own.shells, &own.merged));
+    }
+}
+
 #[test]
 fn deleting_an_imported_component_reuses_only_matching_pinned_slots() {
     let mut doc = placed_imports(1);
