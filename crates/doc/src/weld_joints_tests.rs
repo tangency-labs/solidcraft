@@ -2,11 +2,12 @@
 //! checked by hand; a gap and an overlap measured, the reach honoured; the joints moving and
 //! turning with the parts (T216); plates edge to edge at a box corner, each corner once; a plate
 //! standing in a wall's corner on a base cutting the wall's run and taking a run of its own away;
-//! welds on every found joint, their picks on their faces, each finding its own joint again.
+//! welds on every found joint, their picks on their faces, each finding its own joint again; a tab
+//! through a slot, no corner found in the clearance.
 
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{affine, box_solid, transform_matrix};
+use solidcraft_kernel::{BoolOp, affine, boolean, box_solid, transform_matrix};
 
 use super::*;
 
@@ -392,5 +393,28 @@ fn a_weld_on_one_of_two_contacts_of_the_same_faces_finds_its_own_again() {
         let [place, _] = saved.contact.unwrap();
         let shifted = WeldSettings { contact: Some([place, 3]), ..saved };
         assert_eq!(joint_of(&shifted, [&base, &wall], DEFAULT_REACH_MM).unwrap(), None);
+    }
+}
+
+#[test]
+fn a_tab_through_a_slot_has_its_sides_on_both_faces_and_no_corner_in_the_clearance() {
+    // A 20 × 6 tab through a 6 mm plate, sticking out 3 mm on top, the slot `c` wider all round
+    // (T264): the tab's four sides on the top and on the bottom face, each across the clearance;
+    // the tab's upright edges in the slot face its ends across the clearance, no room for a weld.
+    for c in [0.0, 0.3, 1.0] {
+        let plate = cuboid([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]);
+        let slot = cuboid([-10.0 - c, -3.0 - c, -7.0], [10.0 + c, 3.0 + c, 1.0]);
+        let plate = boolean(&plate, &slot, BoolOp::Cut).unwrap().unwrap();
+        let tab = cuboid([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+        let joints = find_joints([&plate, &tab], DEFAULT_REACH_MM).unwrap();
+        assert!(joints.iter().all(|j| j.kind == JointKind::InsideCorner), "clearance {c}: {joints:?}");
+        for z in [0.0, -6.0] {
+            let mut l: Vec<f64> = joints.iter().filter(|j| j.path.iter().all(|p| (p[2] - z).abs() < 1e-6)).map(length).collect();
+            l.sort_by(f64::total_cmp);
+            assert_eq!(l.len(), 4, "clearance {c}, face at {z}: {joints:?}");
+            l.iter().zip([6.0, 6.0, 20.0, 20.0]).for_each(|(&got, want)| close(got, want));
+        }
+        assert_eq!(joints.len(), 8, "clearance {c}: {joints:?}");
+        joints.iter().flat_map(|j| j.gap).for_each(|g| close(g, c));
     }
 }
