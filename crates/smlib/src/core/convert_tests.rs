@@ -838,3 +838,63 @@ fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
         rec = next;
     }
 }
+
+/// #27284: `validate` reports the exact failing face/edge and invariant inside `"flat arrays: ..."`
+/// so callers (including STEP's `name_record_face`) can pinpoint the rejected entity.
+#[test]
+fn validate_reports_exact_face_and_edge_failure_reasons() {
+    use crate::Error;
+    use crate::flat::{EDGE_LINE_DIRECTION, EDGE_RANGE, FACE_NURBS_FORM, FACE_RANGE};
+    use crate::import::Unsupported;
+
+    // Analytic torus face with v bounds past 4π names face 0 and torus v bounds.
+    let mut torus = to_arrays(&case("torus").body).unwrap();
+    torus.ints.remove(&FACE_NURBS_FORM);
+    let tr = torus.reals.get_mut(&FACE_RANGE).unwrap();
+    tr[0] = 0.0;
+    tr[2] = PI;
+    tr[1] = 4.5 * PI;
+    tr[3] = 5.0 * PI;
+    let err = from_arrays(&torus).unwrap_err();
+    assert!(matches!(err, Error::Record(Unsupported::Invalid(_))), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("invalid B-rep record: flat arrays: face 0: torus v bounds out of range"), "{msg}");
+
+    // Analytic torus face with v span past 2π names face 0 and torus v span.
+    let tr = torus.reals.get_mut(&FACE_RANGE).unwrap();
+    tr[1] = 0.0;
+    tr[3] = 3.0 * PI;
+    let msg = from_arrays(&torus).unwrap_err().to_string();
+    assert!(msg.contains("flat arrays: face 0: torus v span exceeds 2*pi"), "{msg}");
+
+    // Reversed face UV range on face 2 names face 2.
+    let mut bx = to_arrays(&case("box").body).unwrap();
+    {
+        let r = bx.reals.get_mut(&FACE_RANGE).unwrap();
+        r[4 * 2] = 10.0;
+        r[4 * 2 + 2] = 0.0;
+    }
+    let msg = from_arrays(&bx).unwrap_err().to_string();
+    assert!(msg.contains("flat arrays: face 2: empty or reversed UV range"), "{msg}");
+
+    // Degenerate straight line direction on edge 0 names edge 0.
+    let mut bx = to_arrays(&case("box").body).unwrap();
+    {
+        let d = bx.reals.get_mut(&EDGE_LINE_DIRECTION).unwrap();
+        d[0] = 0.0;
+        d[1] = 0.0;
+        d[2] = 0.0;
+    }
+    let msg = from_arrays(&bx).unwrap_err().to_string();
+    assert!(msg.contains("flat arrays: edge 0: line direction length <= 1e-12"), "{msg}");
+
+    // Line range past SM_INFINITE_PARAMETER on edge 0 names edge 0.
+    let mut bx = to_arrays(&case("box").body).unwrap();
+    {
+        let er = bx.reals.get_mut(&EDGE_RANGE).unwrap();
+        er[0] = 0.0;
+        er[1] = 2_000_000.0;
+    }
+    let msg = from_arrays(&bx).unwrap_err().to_string();
+    assert!(msg.contains("flat arrays: edge 0: line range exceeds infinite parameter"), "{msg}");
+}

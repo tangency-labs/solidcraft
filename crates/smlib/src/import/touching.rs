@@ -43,7 +43,7 @@ pub(super) struct Glued {
 }
 
 fn idx(i: usize) -> R<u32> {
-    u32::try_from(i).map_err(|_| Unsupported::Invalid("index"))
+    u32::try_from(i).map_err(|_| Unsupported::invalid("index"))
 }
 
 /// Whether two vertices of `brep` lie at the very same point: the cheap test that comes before
@@ -160,7 +160,7 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     if joined.is_empty() {
         return Ok(None);
     }
-    let glued_vertex = |v: u32| vertex_rep.get(v as usize).copied().ok_or(Unsupported::Invalid("edge vertex"));
+    let glued_vertex = |v: u32| vertex_rep.get(v as usize).copied().ok_or_else(|| Unsupported::invalid("edge vertex"));
 
     // Edges of different shells between the same glued vertices, on the same curve and interval:
     // one edge.
@@ -182,7 +182,7 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
             between.entry([glued_vertex(p)?, glued_vertex(q)?]).or_default().push(idx(e)?);
         }
     }
-    let edge_at = |e: u32| brep.edges.get(e as usize).ok_or(Unsupported::Invalid("edge"));
+    let edge_at = |e: u32| brep.edges.get(e as usize).ok_or_else(|| Unsupported::invalid("edge"));
     let same_copy = |x: &b::Edge, y: &b::Edge| x.curve == y.curve && x.nurbs == y.nurbs && x.interval == y.interval;
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     for edges in between.values() {
@@ -220,7 +220,7 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
 
     // Each copy's uses ordered [into the material, out of it] (see the module's notes).
     let after = |u: &b::EdgeUseRef| -> R<bool> {
-        let (_, forward) = face_shell.get(u.face as usize).copied().flatten().ok_or(Unsupported::Invalid("edge use"))?;
+        let (_, forward) = face_shell.get(u.face as usize).copied().flatten().ok_or_else(|| Unsupported::invalid("edge use"))?;
         Ok(forward == u.upper)
     };
     let wedge = |e: u32| -> R<Option<[b::EdgeUseRef; 2]>> {
@@ -250,7 +250,7 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
             .map(|(i, &r)| {
                 if r as usize == i {
                     let n = next;
-                    next = next.checked_add(1).ok_or(Unsupported::Invalid("index"))?;
+                    next = next.checked_add(1).ok_or_else(|| Unsupported::invalid("index"))?;
                     Ok(Some(n))
                 } else {
                     Ok(None)
@@ -260,9 +260,11 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     };
     let vertex_new = renumber(&vertex_rep)?;
     let edge_new = renumber(&edge_rep)?;
-    let new_vertex =
-        |v: u32| vertex_rep.get(v as usize).and_then(|&r| vertex_new.get(r as usize).copied().flatten()).ok_or(Unsupported::Invalid("vertex"));
-    let new_edge = |e: u32| edge_rep.get(e as usize).and_then(|&r| edge_new.get(r as usize).copied().flatten()).ok_or(Unsupported::Invalid("edge"));
+    let new_vertex = |v: u32| {
+        vertex_rep.get(v as usize).and_then(|&r| vertex_new.get(r as usize).copied().flatten()).ok_or_else(|| Unsupported::invalid("vertex"))
+    };
+    let new_edge =
+        |e: u32| edge_rep.get(e as usize).and_then(|&r| edge_new.get(r as usize).copied().flatten()).ok_or_else(|| Unsupported::invalid("edge"));
 
     let mut vertices: Vec<b::Vertex> = Vec::new();
     for (v, vertex) in brep.vertices.iter().enumerate() {
