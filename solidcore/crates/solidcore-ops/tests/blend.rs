@@ -16567,6 +16567,42 @@ fn a_flat_touching_a_cone_s_rim_rounds_with_it_at_large_radii() {
     }
 }
 
+/// The cut ahead of the rounds takes nothing but the wedge between the two faces. The body
+/// of [`cone_with_a_flat_touching_its_rim`] with a block beside it (x from 92, clear of the
+/// flat and the top by 0.1) and a bar from the block towards the touching point, from
+/// x = 95 back to x = 89, of section y 49 to 49.8, z 99 to 99.8: inside the corner the
+/// flat's plane and the top's plane make, outside the round of radius 5 between them. At
+/// radius 5 the cut runs to x = 91.6 (the flat's outline reaches 86.6, and a radius more), so
+/// the bar enters it through its end and through nothing else. The fillet is refused, naming
+/// the corner, and the body is left as it was: the bar is not cut away.
+#[test]
+fn a_flat_touching_a_cone_s_rim_is_refused_where_the_cut_would_take_other_material() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let (body, _) = cone_with_a_flat_touching_its_rim();
+    let block = make_box([92.0, 0.0, 0.0], [48.0, 49.9, 99.9]).unwrap();
+    let body = boolean(body, block, BooleanOp::Union).unwrap().unwrap();
+    let bar = make_box([89.0, 49.0, 99.0], [6.0, 0.8, 0.8]).unwrap();
+    let body = boolean(body, bar, BooleanOp::Union).unwrap().unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let pick = edge_at(&body, [3125.0_f64.sqrt(), 50.0, 50.0]);
+    let chain = tangent_chain(&body, None, &[pick], &[], PI / 360.0)
+        .unwrap()
+        .members;
+    let (faces, before) = (body.counts().unwrap()[0], volume(&body));
+    let refused = blend(&body, Blend::Round, &chain, &[5.0], &[], Corners::Filled);
+    match refused {
+        Err(Error::CornerUnsupported { at: Some(at), .. }) => {
+            assert!(
+                at[0].abs() < 1e-6 && (at[1] - 50.0).abs() < 1e-6 && (at[2] - 100.0).abs() < 1e-6
+            );
+        }
+        other => panic!("expected the corner refused, got {other:?}"),
+    }
+    assert_eq!(body.counts().unwrap()[0], faces);
+    assert!((volume(&body) - before).abs() < 1e-9);
+}
+
 /// Mixed-convexity valence-3 corners between planes (`2 convex + 1 concave` V-notch and
 /// the dual `2 concave + 1 convex` boss on a plate) must produce the exact ring torus of
 /// major radius `R + r` and minor radius `r` across all wedge angles and vertical radii

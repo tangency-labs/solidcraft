@@ -3240,10 +3240,8 @@ fn touching_faces_first(
         edge_turns,
     } = asked;
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
-    let places = match native_places(body, order, edges) {
-        Ok(Some(places)) => places,
-        Err(e) if stop(&e) => return Err(e),
-        Ok(None) | Err(_) => return Ok(None),
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
     };
     // the copy keeps the order: an edge's place in it is its place in the body
     let planned = measure_body("blend_touching_faces", body, |k, b| {
@@ -3254,21 +3252,22 @@ fn touching_faces_first(
         };
         Ok(Ok(touching_plan(k, b, &picked, each, TURN_OVER_ANGLE)?))
     });
-    let rounds: Vec<TouchingRound> = match planned.and_then(|r| r) {
-        Ok(rounds) if !rounds.is_empty() => rounds,
-        Err(e) if stop(&e) => return Err(e),
-        Ok(_) | Err(_) => return Ok(None),
-    };
-    // past the plan, the cylinder is cut or the corner is refused where it stands
-    let not_cut = |round: &TouchingRound| {
-        let at = round.corner + round.axis * (0.5 * round.length);
+    let rounds: Vec<TouchingRound> = planned??;
+    // past the plan, the cylinder is cut or the corner is refused where it stands, with
+    // what stopped the cut where a routine's error did
+    let not_cut = |round: &TouchingRound, cause: Option<&Error>| {
+        let mut why = String::from(
+            "two flat faces only touch at this corner, and the round between them, which \
+             the edges' rounds end on, could not be cut ahead of them",
+        );
+        if let Some(cause) = cause {
+            why.push_str(" (");
+            why.push_str(&cause.to_string());
+            why.push(')');
+        }
         Error::CornerUnsupported {
-            why: Some(
-                "two flat faces only touch at this corner, and the round between them, which \
-                 the edges' rounds end on, could not be cut ahead of them"
-                    .into(),
-            ),
-            at: Some([at.x, at.y, at.z]),
+            why: Some(why),
+            at: Some([round.at.x, round.at.y, round.at.z]),
         }
     };
     let Some(first_round) = rounds.first() else {
@@ -3288,7 +3287,22 @@ fn touching_faces_first(
         }
         Ok(Ok(()))
     })??;
-    for round in &rounds {
+    // the faces of `body` that carry the mark of a face a cut made
+    let marked = |body: &Body| -> Result<usize> {
+        with_body("blend_touching_faces", body, |_, b| {
+            let mut n = 0_usize;
+            for &f in b.face_list() {
+                if b.entity_attributes(EntityRef::Face(f))
+                    .iter()
+                    .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                {
+                    n = n.saturating_add(1);
+                }
+            }
+            Ok(Ok::<_, Error>(n))
+        })?
+    };
+    for (nth, round) in rounds.iter().enumerate() {
         let xyz = |v: Vec3| [v.x, v.y, v.z];
         let [first, second] = round.tangent_points;
         let section = [
@@ -3317,6 +3331,19 @@ fn touching_faces_first(
             crate::sweep::DraftCorner::default(),
             true,
         );
+        // every face of the sliver marked: what the cut leaves of them carries the mark
+        let sliver = sliver.and_then(|sliver| {
+            with_body("blend_touching_faces", &sliver, |_, b| {
+                for f in b.face_list().to_vec() {
+                    b.add_attribute(
+                        EntityRef::Face(f),
+                        Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+                    )?;
+                }
+                Ok(Ok::<_, Error>(()))
+            })??;
+            Ok(sliver)
+        });
         let cut = sliver.and_then(|sliver| {
             crate::boolean::boolean_with(
                 out,
@@ -3327,14 +3354,23 @@ fn touching_faces_first(
         });
         out = match cut {
             Ok(Some(cut)) => cut,
+            Ok(None) => return Err(not_cut(round, None)),
             Err(e) if stop(&e) => return Err(e),
-            Ok(None) | Err(_) => return Err(not_cut(round)),
+            Err(e) => return Err(not_cut(round, Some(&e))),
         };
+        // the sliver holds nothing but the wedge between the two faces: of its faces the cut
+        // leaves the cylinder's and no other. Material of the body that enters the sliver
+        // elsewhere (through an end of it, on a body that is not convex there) would be cut
+        // away with it, and leaves a piece of the sliver's end or of its flat sides behind
+        if marked(&out)? != nth.saturating_add(1) {
+            return Err(not_cut(round, None));
+        }
     }
     // the chain on the cut body: what is left of each asked edge, and each cylinder's ends
     let found = with_body("blend_touching_faces", &out, |_, b| {
         let native = b.edge_list().to_vec();
         let (mut at, mut sizes, mut turns) = (Vec::new(), Vec::new(), Vec::new());
+        let mut of: Vec<usize> = Vec::new();
         for i in 0..places.len() {
             let mut left = false;
             for (place, &e) in native.iter().enumerate() {
@@ -3342,6 +3378,7 @@ fn touching_faces_first(
                     continue;
                 }
                 at.push(place);
+                of.push(i);
                 sizes.push(each.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
                     turns.push(et);
@@ -3370,16 +3407,22 @@ fn touching_faces_first(
                     turns.push(et);
                 }
             }
-            b.add_attribute(
-                EntityRef::Face(face),
-                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
-            )?;
+            // the cylinder's face is the one the cut left of the sliver's
+            if !b
+                .entity_attributes(EntityRef::Face(face))
+                .iter()
+                .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+            {
+                return Ok(Ok(Err(round)));
+            }
         }
-        Ok(Ok(Ok((at, sizes, turns))))
+        // the marks of the asked edges off: the chain's blend marks its own picks
+        untagged(b)?;
+        Ok(Ok(Ok((at, of, sizes, turns))))
     })??;
-    let (at, sizes, turns) = match found {
+    let (at, of, sizes, turns) = match found {
         Ok(found) => found,
-        Err(round) => return Err(not_cut(round)),
+        Err(round) => return Err(not_cut(round, None)),
     };
     let rounded = blend_impl_in(
         &out,
@@ -3395,7 +3438,6 @@ fn touching_faces_first(
     )?;
     // the marks off; the faces the rounds made and the cylinders', by index
     let made = with_body("blend_touching_faces", &out, |_, b| {
-        untagged(b)?;
         let mut made = rounded.made.clone();
         for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
             let marks: Vec<AttributeHandle> = b
@@ -3415,8 +3457,17 @@ fn touching_faces_first(
         Ok(Ok::<_, Error>(made))
     })??;
     body.take_from(&out);
+    // an asked edge is dropped where a larger round took all that the cut left of it
+    let dropped = (0..edges.len())
+        .map(|i| {
+            of.iter()
+                .zip(&rounded.dropped)
+                .filter(|&(&o, _)| o == i)
+                .all(|(_, &d)| d)
+        })
+        .collect();
     Ok(Some(Blended {
-        dropped: vec![false; edges.len()],
+        dropped,
         holes: Vec::new(),
         made,
     }))

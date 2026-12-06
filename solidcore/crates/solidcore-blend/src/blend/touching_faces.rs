@@ -70,6 +70,8 @@ pub const MIN_WEDGE: f64 = 0.087_266_462_599_716_47;
 pub struct TouchingRound {
     /// The vertex the faces touch at.
     pub vertex: VertexId,
+    /// The vertex's point: the middle of the sweep, on the line the planes cross in.
+    pub at: Point3,
     /// The two plane faces.
     pub faces: [FaceId; 2],
     /// The picked edges at the vertex, the first two on the first face.
@@ -247,6 +249,7 @@ fn round_at(
     let corner = at - axis * half;
     Ok(Some(TouchingRound {
         vertex: v,
+        at,
         faces: [fa, fb],
         edges,
         radius,
