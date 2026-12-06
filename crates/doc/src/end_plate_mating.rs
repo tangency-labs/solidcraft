@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 
 /// The farthest a plate stands off its mating face and still finds it, mm.
 pub const MAX_GAP: f64 = 10.0;
+/// The most loops [`beside`] gives (the editor draws at most as many).
+const MAX_LOOPS: usize = 256;
 /// How far the editor's scan lines reach past the plate, mm.
 const MARGIN: f64 = 30.0;
 /// The closest the editor's scan lines lie, mm.
@@ -158,8 +160,18 @@ pub fn mating_face(
     // frame isn't mapped); map them when a frame bolts across components.
     let candidates =
         st.bodies.iter().filter(|b| b.name != fr.body && doc.model_body_component(b) == f.component && doc.model_body_offset(b).is_none());
+    let (lo, hi) = outline
+        .iter()
+        .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
     for b in candidates {
-        let tol = tolerance(b);
+        let bounds = b.body.exact_bounds().ok();
+        let tol = tolerance_for(bounds.as_ref());
+        // A body whose box misses the plate's prism, from `into` behind its outer face to
+        // `max_gap` in front, has no face to find: skipped before any face is read.
+        let prism = [(n, -into, max_gap), (outer.x, lo[0], hi[0]), (outer.y, lo[1], hi[1])];
+        if bounds.is_some_and(|bb| prism.iter().any(|&(d, from, to)| misses(&bb, outer.origin, d, from - tol, to + tol))) {
+            continue;
+        }
         let own = b.feature == f.id;
         let mut back: Option<Found> = None;
         for i in 0..b.body.face_count() {
@@ -261,7 +273,7 @@ pub fn beside(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer
     let tol = tolerance(b);
     let corners: Vec<Vec2> = rect(reach).iter().map(|q| Vec2::new(q[0], q[1])).collect();
     let window = [Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }];
-    let mut out = Vec::new();
+    let mut faces: Vec<(f64, Vec<Region2>)> = Vec::new();
     for i in 0..b.body.face_count() {
         let Some(p) = b.body.planar_face(i) else { continue };
         let gap = along(outer.origin, n, p.origin);
@@ -271,9 +283,29 @@ pub fn beside(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer
         let Ok(regions) = face_regions(b, i, &outer, n, gap, tol) else { continue };
         let near = kernel::planar_regions_boolean(&regions, &window, BoolOp::Intersect, tol).is_ok_and(|o| o.iter().map(area).sum::<f64>() > tol);
         if near {
-            out.extend(loops(&regions));
+            faces.push((gap, regions));
         }
     }
+    // Nearest first, each only where no nearer face hides it: a far flange's inside behind the
+    // flange the plate sits on is not an edge on it.
+    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut out, mut covered): (Vec<Vec<[f64; 2]>>, Vec<Region2>) = (Vec::new(), Vec::new());
+    for (_, regions) in faces {
+        let shown = if covered.is_empty() { Ok(regions.clone()) } else { kernel::planar_regions_boolean(&regions, &covered, BoolOp::Cut, tol) };
+        let Ok(shown) = shown else { continue };
+        if shown.iter().map(area).sum::<f64>() > tol {
+            out.extend(loops(&shown));
+        }
+        covered = if covered.is_empty() {
+            regions
+        } else {
+            kernel::planar_regions_boolean(&covered, &regions, BoolOp::Union, tol).unwrap_or_else(|_| [covered, regions].concat())
+        };
+        if out.len() >= MAX_LOOPS {
+            break;
+        }
+    }
+    out.truncate(MAX_LOOPS);
     out
 }
 
@@ -284,8 +316,26 @@ fn loops(regions: &[Region2]) -> Vec<Vec<[f64; 2]>> {
 
 /// The kernel's zone tolerance for a body of `b`'s size.
 fn tolerance(b: &ModelBody) -> f64 {
-    let size = b.body.exact_bounds().map_or(1000.0, |bb| (bb.max - bb.min).len());
+    tolerance_for(b.body.exact_bounds().ok().as_ref())
+}
+
+/// The kernel's zone tolerance for a body with box `bounds` (1000 mm when none).
+fn tolerance_for(bounds: Option<&solidcraft_geom::Aabb3>) -> f64 {
+    let size = bounds.map_or(1000.0, |bb| (bb.max - bb.min).len());
     kernel::affine::zone_tolerance_for_size(if size.is_finite() { size } else { 1000.0 })
+}
+
+/// Whether box `bb` lies wholly outside `from..=to` along `d` from `origin`: its corners all
+/// before `from` or all past `to`. Never for a box with a non-finite corner.
+fn misses(bb: &solidcraft_geom::Aabb3, origin: Vec3, d: Vec3, from: f64, to: f64) -> bool {
+    let (mut a, mut z) = (f64::INFINITY, f64::NEG_INFINITY);
+    for k in 0..8 {
+        let pick = |bit: usize, lo: f64, hi: f64| if k & bit == 0 { lo } else { hi };
+        let c = Vec3::new(pick(1, bb.min.x, bb.max.x), pick(2, bb.min.y, bb.max.y), pick(4, bb.min.z, bb.max.z));
+        let t = along(origin, d, c);
+        (a, z) = (a.min(t), z.max(t));
+    }
+    a.is_finite() && z.is_finite() && (z < from || a > to)
 }
 
 fn area(r: &Region2) -> f64 {

@@ -240,14 +240,15 @@ fn shown_answer(k: &EndPlate) -> Option<&Value> {
     mating_view(k).then(|| shown_face(k)).flatten()
 }
 
-/// The loops the End Plate and Face Plate sides draw of what the plate faces: the mating face's
-/// while the Mating Surface is ticked and found one, else the faces beside the plate inspect found.
-fn member_outline(k: &EndPlate) -> Option<&Value> {
+/// The loops the End Plate and Face Plate sides draw of what the plate faces, in drawing order:
+/// the faces beside the plate inspect found, then the mating face's over them while the Mating
+/// Surface is ticked.
+fn member_outline(k: &EndPlate) -> [Option<&Value>; 2] {
     if mating_view(k) {
-        return None;
+        return [None, None];
     }
     let mating = crate::dialogs_end_plate::mating_on(&k.params).then(|| shown_face(k)).flatten().map(|kind| &kind["outline"]);
-    mating.or_else(|| k.inspect.as_ref()?.get("beside"))
+    [k.inspect.as_ref().and_then(|i| i.get("beside")), mating]
 }
 
 /// The Mating Surface's holes: radius, slot centre to centre, top and bottom chamfers (mm). Its
@@ -355,8 +356,9 @@ fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t:
 /// Loops of a member's faces, in the mating face's colour.
 fn paint_outline(painter: &egui::Painter, view: &View, loops: &Value, t: &Tokens) {
     for lp in loops.as_array().into_iter().flatten().take(MAX_RUNS) {
-        let pts: Vec<Pos2> = lp.as_array().into_iter().flatten().take(4 * MAX_RUNS).filter_map(point).map(|q| view.screen(q)).collect();
-        if pts.len() > 1 {
+        // A loop longer than the cap is left out: cut short, its closing line would be no edge.
+        let pts: Vec<Pos2> = lp.as_array().into_iter().flatten().take(4 * MAX_RUNS + 1).filter_map(point).map(|q| view.screen(q)).collect();
+        if (2..=4 * MAX_RUNS).contains(&pts.len()) {
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, t.end_plate_mating)));
         }
     }
@@ -772,8 +774,8 @@ struct Guide {
 /// The parameters drawn: `params`, the plate `face`, read with the design's `vals`; `vertical` is
 /// the slot direction a new hole takes while the type has none; `marks`: the centrelines, the hole
 /// numbers and centre marks (not in the dialog's preview); `mating`: the kind of mating face
-/// shown, drawing the Mating Surface over it (its holes, the end plate dashed); `member`: that
-/// kind's outline alone, under the end plate (its own side, the Mating Surface ticked).
+/// shown, drawing the Mating Surface over it (its holes, the end plate dashed); `member`: loops of
+/// what the plate faces, drawn in order under the end plate on its own sides ([`member_outline`]).
 struct Drawn<'a> {
     params: &'a Value,
     face: bool,
@@ -781,7 +783,7 @@ struct Drawn<'a> {
     vertical: bool,
     marks: bool,
     mating: Option<&'a Value>,
-    member: Option<&'a Value>,
+    member: [Option<&'a Value>; 2],
 }
 
 /// Draw the sketch of `drawn` in `rect`: the selected hole `sel` with its dimensions `shown`, the
@@ -811,8 +813,10 @@ fn paint(
     }
     if let Some(kind) = mating {
         paint_face(painter, rect, view, kind, &t);
-    } else if let Some(loops) = member {
-        paint_outline(painter, view, loops, &t);
+    } else {
+        for loops in member.into_iter().flatten() {
+            paint_outline(painter, view, loops, &t);
+        }
     }
     // The other plate under this one: its outline dashed.
     let other = plate(params, !face, vals).filter(|_| params.get("face_plate").is_some());
@@ -1271,7 +1275,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         dims(&k.params, k.face, &section, &vals, None, f64::from(view.scale)).into_iter().filter(|d| matches!(d.key, "w" | "h")).collect();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
-    let drawn = Drawn { params: &k.params, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: false, mating: None, member: None };
+    let drawn = Drawn { params: &k.params, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: false, mating: None, member: [None, None] };
     paint(&painter, rect, &view, &drawn, &section, &shown, None, None);
     if let Some(label) = hole_label(k, &vals) {
         let at = rect.left_top() + vec2(t.space_8, t.space_8);

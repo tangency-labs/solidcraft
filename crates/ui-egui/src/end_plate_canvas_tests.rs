@@ -476,7 +476,7 @@ fn end_plate_sketch_draws_the_other_plates_holes_over_this_plates() {
     for (face, r, slot) in [(false, 9.0, 0.0), (true, 9.0, 20.0)] {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None, member: None };
+            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None, member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         // This shape-only test has no renderer to consume the frame's font texture delta.
@@ -1678,7 +1678,7 @@ fn end_plate_mating_holes_in_conflict_paint_red() {
                           "holes": [{"state": state, "clearance": null}], "plate": ["flat"], "conflicts": 0});
         let ctx = egui::Context::default();
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind), member: None };
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind), member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         // The hole's outline at the Mating Surface's Ø22, in the error red.
@@ -1901,7 +1901,7 @@ fn end_plate_mating_side_draws_the_end_plate_dashed() {
     let solid = |mating: Option<&Value>| {
         let ctx = egui::Context::default();
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: None };
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         out.shapes
@@ -1960,7 +1960,7 @@ fn member_outlines(k: &mut EndPlate) -> usize {
 
 /// A face plate with no Mating Surface: both sides draw what the plate faces (inspect's `beside`,
 /// here a web 96 behind and the two flange tips beside the plate); with nothing beside, nothing.
-/// With the Mating Surface ticked its face is drawn instead, never both.
+/// With the Mating Surface ticked its face is drawn over them.
 #[test]
 fn end_plate_and_face_plate_sides_draw_the_faces_beside_the_plate() {
     let mut p = params();
@@ -1974,11 +1974,11 @@ fn end_plate_and_face_plate_sides_draw_the_faces_beside_the_plate() {
     }
     k.inspect = Some(json!({"mark": "EP-1", "variant": "", "beside": [], "mating": []}));
     assert_eq!(member_outlines(&mut k), 0, "nothing beside");
-    // The Mating Surface's face (one loop) instead of the three beside.
+    // The three beside, and the Mating Surface's face (one loop) over them.
     let mut inspect = mating_inspect();
     inspect["beside"] = beside;
     k = EndPlate { params: params(), inspect: Some(inspect), ..EndPlate::default() };
     crate::dialogs_end_plate::set_mating(&mut k.params, true);
     let mating = k.inspect.as_ref().unwrap()["mating"][0]["outline"].as_array().unwrap().len();
-    assert_eq!(member_outlines(&mut k), mating, "the mating face's loops only");
+    assert_eq!(member_outlines(&mut k), 3 + mating, "beside, then the mating face's loops");
 }
