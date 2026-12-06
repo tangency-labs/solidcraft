@@ -2255,7 +2255,7 @@ fn offset_field_stays_by_its_base_when_the_tip_leaves_the_view() {
     // the base stays on-screen.
     let view = h.app.viewport.rect.expect("viewport rect");
     let proj = crate::viewport::projection(&h.app, view);
-    let v3 = |x: f64, y: f64, z: f64| solidcore_record::Vec3::new(x, y, z);
+    let v3 = |x: f64, y: f64, z: f64| solidcraft_engine::kernel::api::Vec3::new(x, y, z);
     let base = proj.to_screen(v3(0.0, -0.185, 0.0)).expect("base projects");
     assert!(view.contains(base), "the repro needs the arrow base on-screen, got {base:?} in {view:?}");
     for side in [-2.0, 2.0] {
