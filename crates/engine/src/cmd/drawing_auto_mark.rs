@@ -5,14 +5,17 @@ use std::sync::Arc;
 use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use crate::params::bad;
-use crate::schema::drawing_auto_mark::{ExcludeParams, ExclusionResult, IncludeParams, RuleResult, SetParams, ViewParams};
+use crate::schema::drawing_auto_mark::{
+    BoltCircleResult, ExcludeParams, ExclusionResult, IncludeParams, NoBoltCircleResult, RuleResult, SetParams, ViewParams,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
-use solidcraft_doc::drawing::auto_marks::resolve_exclusions;
+use solidcraft_doc::drawing::auto_marks::{bolt_circles, resolve_exclusions};
 use solidcraft_doc::drawing::dimension::ModelEdge;
 use solidcraft_doc::drawing::view::AutoMarks;
 use solidcraft_doc::ids;
+use solidcraft_geom::PlaneGeom;
 
 const SET: &str = "drawing.auto_center_mark.set";
 const INSPECT: &str = "drawing.auto_center_mark.inspect";
@@ -30,7 +33,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&SET_CONTRACT)
         .output(output_schema_for::<RuleResult>)
-        .params("view: id; enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another configuration or position (not supported yet); disabling is always allowed."),
+        .params(concat!(
+            "view: id; enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another ",
+            "configuration or position (not supported yet); disabling is always allowed. With the rule on, the view also draws a chain-dashed bolt circle ",
+            "through each body's holes that lie evenly round one circle (three to 64 of them, of any sizes); it stays while any of its holes keeps its mark. ",
+            "The answer is inspect's."
+        )),
     CommandSpec::new(INSPECT, "Inspect Automatic Center Marks", crate::checked!("drawing.auto_center_mark.inspect", inspect))
         .icon("inspect")
         .in_drawing()
@@ -39,8 +47,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_CONTRACT)
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
-            "view: id → {view, enabled, exclusions: [{reference, status, why?, exact, candidates?}], changed, reason?}: the saved exclusions and their ",
-            "reference statuses, and, when automatic marks are on, why the current model cannot be scanned for them. Both are read from the model and ",
+            "view: id → {view, enabled, exclusions: [{reference, status, why?, exact, candidates?}], changed, reason?, bolt_circles?: [{centre, diameter, ",
+            "marks}], no_bolt_circle?: [{body?, path?, holes, why}]}: the saved exclusions and their reference statuses, and, when automatic marks are ",
+            "on, why the current model cannot be scanned for them, the bolt circles the view's holes make (model millimetres; read before exclusions, ",
+            "each drawn while any of its marks is) and, for each placed body with none, why (fewer than three hole centres, not on one circle, not ",
+            "evenly round it, or more than 64). All are read from the model and ",
             "the view's settings as they are now. A deferred drawing's sheet keeps showing the marks and failures it last drew until drawing.update, and ",
             "drawing.scene lists that view in out_of_date meanwhile."
         )),
@@ -131,6 +142,7 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
     let view = d.view(id).ok_or_else(|| bad(cmd, "the drawing has no such view"))?;
     let mut exclusions = Vec::new();
     let mut reason = None;
+    let (mut circles, mut absent) = (Vec::new(), Vec::new());
     if let Some(rule) = &view.centre_marks {
         if crate::drawing_view::centre_on_another_design(d, id) {
             // Saved references belong to the host design. Keep them available for cleanup, but
@@ -158,12 +170,34 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
                     candidates,
                 });
             }
-            if let Err(e) = crate::drawing_scene::automatic_mark_candidates(s, id) {
-                let msg = match &e {
-                    EngineError::BadParams { msg, .. } => msg.clone(),
-                    _ => e.to_string(),
-                };
-                reason = Some(msg);
+            let found = crate::drawing_scene::automatic_mark_candidates(s, id).and_then(|candidates| {
+                let basis = d.resolve_view(id).map_err(|e| bad(cmd, e.to_string()))?.basis;
+                bolt_circles(&candidates, &basis).map(|found| (found, basis)).map_err(|e| bad(cmd, e.to_string()))
+            });
+            match found {
+                Ok((found, basis)) => {
+                    circles = found
+                        .circles
+                        .iter()
+                        .map(|c| BoltCircleResult { centre: basis.to_world(c.center).into(), diameter: c.diameter, marks: c.holes.len() })
+                        .collect();
+                    absent = found
+                        .absent
+                        .into_iter()
+                        .map(|a| {
+                            let (body, path) =
+                                a.body.map_or((None, Vec::new()), |(name, path)| (Some(name), path.into_iter().map(ids::encode).collect()));
+                            NoBoltCircleResult { body, path, holes: a.holes, why: a.why.into() }
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    let msg = match &e {
+                        EngineError::BadParams { msg, .. } => msg.clone(),
+                        _ => e.to_string(),
+                    };
+                    reason = Some(msg);
+                }
             }
         }
     }
@@ -173,6 +207,8 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
         exclusions,
         changed,
         reason,
+        bolt_circles: circles,
+        no_bolt_circle: absent,
         param_warnings: Vec::new(),
     })
     .map_err(|e| EngineError::Other(e.to_string()))

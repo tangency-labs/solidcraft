@@ -222,6 +222,19 @@ pub struct VertexOffset {
 /// kernels' namespaces, which share no attribute store with an offset executive.
 const DELETE_FACES_NAMESPACE: u32 = 0x00f5_e700;
 
+/// Not upstream (solidcraft#19904): a band a local operation's move closes
+/// ([`OffsetExecutive::set_eliminated_bands`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EliminatedBand {
+    /// The band's face.
+    pub face: FaceId,
+    /// Its two neighbours, which meet directly once it is gone.
+    pub beside: [FaceId; 2],
+    /// Its rails in opposite pairs: an arc on the first neighbour, the arc over the same
+    /// angles on the second.
+    pub pairs: Vec<(EdgeId, EdgeId)>,
+}
+
 /// Topological offset state. Original ids and result ids belong to separate B-reps.
 /// Geometry-creator parameters are an immutable scalar snapshot; this executive does
 /// not retain a creator reference or implement its offset-geometry algorithms.
@@ -270,11 +283,6 @@ pub struct OffsetExecutive {
     /// Not upstream: the original face uses of a local operation whose face keeps its
     /// surface and every edge and vertex unchanged ([`Self::keep_unmoved_edges`]).
     pub(super) kept_faceuses: BTreeSet<FaceuseId>,
-    /// Not upstream (#22806): the kept offset faces of a local operation whose
-    /// `extend_result_faces_prefix` extension exceeded the extended domain and restored
-    /// the original surface (with UV trims removed), so `resolve_crossing_loops_of_face`
-    /// skips them until `restore_kept_edges` puts the original edges and trims back.
-    pub(super) kept_extension_restored: BTreeSet<FaceId>,
     /// Not upstream: the uses of the original edges of a local operation where the two new
     /// surfaces cross ([`super::reach::LocalReach::crossing`]), tangent in the input or not,
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
@@ -292,6 +300,14 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#19904): in a local operation, the bands the move closes
+    /// (`set_eliminated_bands`), each with its two neighbours, also among
+    /// [`Self::collapsed_faces`].
+    pub(super) eliminated_bands: Vec<(FaceId, [FaceId; 2])>,
+    /// Not upstream (solidcraft#19904): each rail of those bands and the rail opposite it,
+    /// over the same angles on the band's other side: the edges the neighbours' new surfaces
+    /// are mated across.
+    pub(super) band_opposites: BTreeMap<EdgeId, EdgeId>,
     /// Not upstream (solidcraft#16983): the offset faces with an edge whose offset is
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
@@ -405,11 +421,12 @@ impl OffsetExecutive {
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
-            kept_extension_restored: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            eliminated_bands: Vec::new(),
+            band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
@@ -561,6 +578,25 @@ impl OffsetExecutive {
         self.edge_bounds.clear();
     }
 
+    /// Not upstream (solidcraft#19904): in a local operation, the faces the move closes
+    /// between their two neighbours (a ring between a countersink's cone and its well,
+    /// `closing_band` in `topology/brep/local_operation.rs`), each with its two neighbours and
+    /// its rails in opposite pairs (an arc on one neighbour, the arc over the same angles on
+    /// the other): they join [`Self::collapsed_faces`], get no offset face, and their
+    /// neighbours' new surfaces are mated across them, as across a strip a shell eliminates.
+    pub fn set_eliminated_bands(&mut self, bands: &[EliminatedBand]) {
+        for band in bands {
+            if !self.collapsed_faces.contains(&band.face) {
+                self.collapsed_faces.push(band.face);
+            }
+            self.eliminated_bands.push((band.face, band.beside));
+            for &(a, b) in &band.pairs {
+                self.band_opposites.insert(a, b);
+                self.band_opposites.insert(b, a);
+            }
+        }
+    }
+
     /// Not upstream: in a local operation, records the edges of `original` that keep their
     /// geometry: each whose faces, and every face at its vertices, keep their surfaces
     /// (each is given a copy of its own by [`Self::set_local_surfaces`], none is among
@@ -580,13 +616,17 @@ impl OffsetExecutive {
         self.kept_edges.clear();
         self.kept_edgeuses.clear();
         self.kept_faceuses.clear();
-        self.kept_extension_restored.clear();
         if self.operation != OffsetOperation::LocalOperation {
             return Ok(());
         }
         let local_faces = &self.local_faces;
         let moved_faces = &self.moved_faces;
-        let keeps_surface = |f: &FaceId| local_faces.contains(f) && !moved_faces.contains(f);
+        // (solidcraft#19904) a band the move closes keeps nothing: its faces' neighbours
+        // are mated across it
+        let collapsed = &self.collapsed_faces;
+        let keeps_surface = |f: &FaceId| {
+            local_faces.contains(f) && !moved_faces.contains(f) && !collapsed.contains(f)
+        };
         for e in bp1::edges(original, None)? {
             let mut faces = edge::faces(original, e, None)?;
             let (start, end) = vertex::edge_vertex_pair(original, e)?;
@@ -662,9 +702,9 @@ impl OffsetExecutive {
     }
 
     /// Not upstream: whether offset face `face` came wholly from original faces that keep
-    /// their surfaces and every edge and vertex unchanged ([`Self::keep_unmoved_edges`]),
-    /// so its original surface and edges are restored if extension fails with
-    /// [`OffsetFailure::TrimPastExtension`].
+    /// their surfaces and every edge and vertex unchanged ([`Self::keep_unmoved_edges`]).
+    /// Such a face lies on its own surface within its own trims, so it is neither extended
+    /// nor searched for gaps or crossing loops (#22806, #27064).
     pub(super) fn is_kept_offset_face(&self, face: FaceId) -> bool {
         if self.operation != OffsetOperation::LocalOperation || self.inverted_faces.contains(&face)
         {
@@ -672,12 +712,6 @@ impl OffsetExecutive {
         }
         let sources = self.faceuse_to_faces.firsts(face);
         !sources.is_empty() && sources.iter().all(|fu| self.kept_faceuses.contains(fu))
-    }
-
-    /// Not upstream (#22806): whether `extend_result_faces_prefix` restored kept offset
-    /// face `face` to its original surface after [`OffsetFailure::TrimPastExtension`].
-    pub(super) fn is_kept_extension_restored(&self, face: FaceId) -> bool {
-        self.kept_extension_restored.contains(&face)
     }
 
     /// Not upstream: whether the new surfaces of a local operation cross along the edge of
@@ -755,6 +789,9 @@ impl OffsetExecutive {
         original: &mut Brep,
         edgeuse: EdgeuseId,
     ) -> Result<bool> {
+        if eu::edge(original, edgeuse)?.is_some_and(|e| self.band_opposites.contains_key(&e)) {
+            return Ok(true);
+        }
         if let Some(rails) =
             eu::face(original, edgeuse)?.and_then(|f| self.eliminated_strips.get(&f))
         {
@@ -768,6 +805,31 @@ impl OffsetExecutive {
             false,
             true,
         )
+    }
+
+    /// Not upstream (solidcraft#19904): where original edge use `edgeuse` is a rail of a band
+    /// the move closes ([`Self::band_opposites`]), the opposite rail's use on the same face
+    /// use; `None` for any other edge use.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn other_band_rail(
+        &self,
+        original: &Brep,
+        edgeuse: EdgeuseId,
+    ) -> Result<Option<EdgeuseId>> {
+        let Some(&other) = eu::edge(original, edgeuse)?.and_then(|e| self.band_opposites.get(&e))
+        else {
+            return Ok(None);
+        };
+        let faceuse = eu::faceuse(original, edgeuse)?;
+        for u in edge::edgeuses(original, other, None, None)? {
+            if eu::faceuse(original, u)? == faceuse {
+                return Ok(Some(u));
+            }
+        }
+        Ok(None)
     }
 
     /// Not upstream (WR-346, `GetEdgeuseAcrossCollapsedFace`): the original edge use
@@ -798,7 +860,10 @@ impl OffsetExecutive {
             Some(face) if self.is_collapsed_face(face) => {}
             _ => return Ok(None),
         }
-        let next = if self.is_collapsed_rail(kernel, original, edgeuse)? {
+        let next = if let Some(other) = self.other_band_rail(original, edgeuse)? {
+            // a band's rails lie on its two loops
+            Some(other)
+        } else if self.is_collapsed_rail(kernel, original, edgeuse)? {
             let loopuse = present(eu::loopuse(original, edgeuse)?, EU_NO_LOOPUSE)?;
             let uses = eu::loopuse_edgeuses(original, loopuse)?;
             if uses.len() == 4 {
@@ -910,7 +975,6 @@ impl OffsetExecutive {
         self.closed_edgeuses.clear();
         self.unreached_edgeuses.clear();
         self.wall_extensions.clear();
-        self.kept_extension_restored.clear();
     }
 
     /// Records how far the surface of original face `face` must be extended for its
@@ -965,12 +1029,15 @@ impl OffsetExecutive {
                     kept.push((*f, surface));
                 }
             }
-            let found = super::reach::local_extension_reach(
+            // (solidcraft#19904) the bands the move leaves out, each with its two neighbours
+            let bands = self.eliminated_bands.clone();
+            let found = super::reach::local_extension_reach_across(
                 kernel,
                 original,
                 faceuse,
                 &moved,
                 &kept,
+                &bands,
                 self.tangency_tol_radians,
                 &mut self.edge_bounds,
             )?;
