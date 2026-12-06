@@ -20,7 +20,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::bom::{self, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
 use solidcraft_doc::drawing::table::{Corner, Kind, Place, SheetTable};
@@ -222,7 +222,8 @@ fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result
     let reading = d.balloons_by_list();
     let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
     names_in(&d.language, &mut listed.rows);
-    let mut rows = list.rows(&listed, s.doc.drawing_units(d));
+    let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
+    let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), &hardware);
     for row in &mut rows {
         let count = row.fields.get("item").and_then(|item| counts.get(item)).copied().unwrap_or(0);
         row.fields.insert(BALLOONED.to_string(), count.to_string());

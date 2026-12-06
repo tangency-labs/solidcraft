@@ -241,9 +241,9 @@ pub struct SphereStepInversion {
 #[derive(Debug, Clone)]
 pub struct Sphere {
     /// The `SmSurfOfRevolution` base object.
-    pub(crate) base: SurfOfRevolution,
+    pub base: SurfOfRevolution,
     /// `m_dRadius`.
-    pub(crate) radius: f64,
+    pub radius: f64,
     /// `m_bInsideOut`.
     pub(crate) inside_out: bool,
 }

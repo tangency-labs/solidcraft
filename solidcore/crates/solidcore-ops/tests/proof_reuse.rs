@@ -21,10 +21,10 @@
 #![cfg(feature = "profile")]
 #![allow(clippy::unwrap_used)]
 
+use solidcore_ops::bead::{beads, Joint};
 use solidcore_ops::boolean::boolean_with;
 use solidcore_ops::session::{self, CallProfile};
 use solidcore_ops::{make_box, make_cylinder, Body, BooleanOp, Contract};
-use solidcraft_features_weld::ops::bead::{beads, Joint};
 
 /// The volume-sign decisions in `calls`.
 fn decisions(calls: &[CallProfile]) -> u64 {

@@ -1,7 +1,7 @@
 use crate::dialogs::{Dialog, Kind, apply_commands};
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{AxisRef, FeatureKind};
 use solidcraft_engine::geom::prelude::*;
@@ -65,11 +65,11 @@ fn to_object_noop_preserves_cut_targets_and_untargeted_body() {
     assert!((before_a - (2000.0 - removed)).abs() < 0.2, "cut results {:?}: {before_a}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
     let in_cut_stock =
         |p| state.bodies.iter().filter(|b| b.name != "B").any(|b| b.body.classify_point(p).unwrap() == solidcraft_engine::kernel::PointClass::Inside);
-    assert!(in_cut_stock(solidcore_record::Vec3::new(2.0, 2.0, 2.0)));
-    assert!(in_cut_stock(solidcore_record::Vec3::new(18.0, 2.0, 18.0)));
-    assert!(!in_cut_stock(solidcore_record::Vec3::new(9.0, 2.0, 9.0)));
+    assert!(in_cut_stock(cad_values::Vec3::new(2.0, 2.0, 2.0)));
+    assert!(in_cut_stock(cad_values::Vec3::new(18.0, 2.0, 18.0)));
+    assert!(!in_cut_stock(cad_values::Vec3::new(9.0, 2.0, 9.0)));
     assert_eq!(
-        state.body("B").unwrap().body.classify_point(solidcore_record::Vec3::new(9.0, 2.0, 9.0)).unwrap(),
+        state.body("B").unwrap().body.classify_point(cad_values::Vec3::new(9.0, 2.0, 9.0)).unwrap(),
         solidcraft_engine::kernel::PointClass::Inside
     );
     let before_bounds: Vec<_> = state.bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect();
@@ -124,7 +124,7 @@ fn second_active_occurrence_noop_preserves_definition_axis_target_and_instances(
     h.app.run("component.activate", json!({"component":owner["component"],"occurrence":second,"path":[second]})).unwrap();
     let original = serde_json::to_value(&h.app.session.doc.find_feature("Turn").unwrap().kind).unwrap();
     let frame = h.app.session.active_component_frame();
-    let expected_origin = solidcraft_engine::doc::apply_point(&frame, solidcore_record::Vec3::ZERO);
+    let expected_origin = solidcraft_engine::doc::apply_point(&frame, cad_values::Vec3::ZERO);
     let before: Vec<_> = h.app.session.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect();
     open(&mut h);
     let (origin, _) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
@@ -641,4 +641,159 @@ fn dialog_axis_from_another_sketch_keeps_its_sketch() {
     let volume: f64 = state.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum();
     let expected = std::f64::consts::PI * 300.0 * 10.0;
     assert!((volume - expected).abs() / expected < 1e-4, "{volume} != {expected}");
+}
+
+/// The bodies the open window's Target Bodies hold.
+fn target_bodies(h: &Harness) -> Option<Vec<String>> {
+    crate::dialogs::targets::bodies(h.app.dialog.as_ref()?)
+}
+
+/// Start a Revolve of `sketch`'s first profile about `axis`, its operation Join picked by hand.
+fn start_join(h: &mut Harness, sketch: u64, axis: &str) {
+    h.app.start("solid.revolve");
+    h.frames(4);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::Axis { name: axis.into() }];
+    let Kind::Revolve { operation, .. } = &mut d.kind else { panic!("revolve") };
+    *operation = 1;
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(2);
+}
+
+/// The Revolve window shows the bodies a Join joins, and joins the body picked there (#17895).
+/// With none picked (All), a Join takes every body the material meets.
+#[test]
+fn revolve_join_joins_the_target_bodies_picked_in_the_dialog() {
+    for picked in [vec![], vec!["Left"]] {
+        let mut h = Harness::new();
+        // Two slabs the revolved ring passes through: All joins both of them.
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,-10,-10],"body_name":"Left"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[30,-10,-10],"body_name":"Right"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Ring"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[40,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        start_join(&mut h, sketch, "Y");
+        assert_eq!(target_bodies(&h), Some(vec![]), "a sketch on no body: All");
+        if !picked.is_empty() {
+            crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
+            h.frames(2);
+            assert_eq!(target_bodies(&h), Some(picked.iter().map(|n| n.to_string()).collect()));
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let FeatureKind::Revolve { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("revolve") };
+        let targets: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+        let bodies = crate::open_meshing::session_world(&h.app.session).bodies.len();
+        if picked.is_empty() {
+            assert!(targets.is_empty(), "All stores no targets");
+            assert_eq!(bodies, 1, "the ring joins both slabs");
+        } else {
+            assert_eq!(targets, picked, "the picked bodies");
+            assert_eq!(bodies, 2, "the slab that was not picked stays apart");
+        }
+    }
+}
+
+/// A Revolve from a profile sketched on a body's face starts with that body in Target Bodies, as
+/// an Extrude does, and OK stores it; the edit shows it again. Cleared, the box is All: the
+/// feature then stores no targets and no participants, and joins every body it meets.
+#[test]
+fn a_revolve_from_a_bodys_face_shows_that_body_in_target_bodies() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+    // Crossed by the ring on the other side of the Z axis, apart from Base.
+    h.app.run("solid.box", json!({"length":4,"width":4,"height":4,"corner":[-12,-2,3],"body_name":"Under"})).unwrap();
+    // On Base's side face in the XZ plane, which holds the Z axis: a ring of radii 5 to 10 about Z.
+    let sketch = h.app.run("sketch.create", json!({"plane":{"face":[10,0,5]},"name":"Side"})).unwrap()["sketch"].as_u64().unwrap();
+    let plane = h.app.session.model.state().sketch(sketch).unwrap().plane;
+    let at = |x: f64, z: f64| {
+        let p = plane.to_local(Vec3::new(x, 0.0, z));
+        json!([p.x, p.y])
+    };
+    h.app.run("sketch.rectangle.two_point", json!({"p0": at(5.0, 2.0), "p1": at(10.0, 8.0)})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    start_join(&mut h, sketch, "Z");
+    assert_eq!(target_bodies(&h), Some(vec!["Base".to_string()]), "the body the sketch is on");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let FeatureKind::Revolve { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("revolve") };
+    assert_eq!(targets, &["Base"]);
+    assert!(crate::open_meshing::session_world(&h.app.session).body("Under").is_some(), "Under stays apart");
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert_eq!(target_bodies(&h), Some(vec!["Base".to_string()]), "the edit shows the stored body");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        if let Some(input) = d.inputs.iter_mut().find(|i| i.label == "Target Bodies") {
+            input.items.clear();
+        }
+    }
+    h.frames(2);
+    assert_eq!(target_bodies(&h), Some(vec![]), "cleared, it stays All");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let f = h.app.session.doc.find_feature(&name).unwrap();
+    let FeatureKind::Revolve { targets, .. } = &f.kind else { panic!("revolve") };
+    assert!(targets.is_empty() && f.participants.is_empty(), "All: {targets:?}, {:?}", f.participants);
+    assert!(crate::open_meshing::session_world(&h.app.session).body("Under").is_none(), "All joins Under too");
+}
+
+fn choose_operation(h: &mut Harness, chosen: usize) {
+    let Some(Kind::Revolve { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Revolve") };
+    *operation = chosen;
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(4);
+}
+
+fn operation_shown(h: &Harness) -> usize {
+    let Some(Kind::Revolve { operation, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Revolve") };
+    *operation
+}
+
+fn shows_component_name(h: &Harness) -> bool {
+    let label = tr!("ui.component_name");
+    h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label))
+}
+
+fn component_of(h: &Harness, body: &str) -> u64 {
+    let state = h.app.session.model.state();
+    h.app.session.doc.model_body_component(state.body(body).unwrap())
+}
+
+#[test]
+fn editing_a_revolve_moves_it_into_a_new_component_and_back() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = make(Harness::new(), json!("Y"));
+    open(&mut h);
+    assert_eq!(operation_shown(&h), 0);
+    assert!(!shows_component_name(&h));
+    choose_operation(&mut h, NEW_COMPONENT);
+    assert!(shows_component_name(&h));
+    h.app.dialog.as_mut().unwrap().extra.insert("component_name".into(), json!(" Washer "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let component = h.app.session.doc.find_component("Washer").unwrap();
+    assert_eq!(component_of(&h, "Main"), component);
+    assert_eq!(h.app.session.active_component, 0);
+
+    // Edited again, the window opens on New Component with the component's name.
+    open(&mut h);
+    assert_eq!(operation_shown(&h), NEW_COMPONENT);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("component_name").and_then(Value::as_str), Some("Washer"));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(component_of(&h, "Main"), component, "OK without a change keeps the component");
+    assert!(h.app.dialog.is_none(), "unchanged OK left the window open");
+    open(&mut h);
+    choose_operation(&mut h, 0);
+    assert!(!shows_component_name(&h));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(component_of(&h, "Main"), 0);
+    assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
 }

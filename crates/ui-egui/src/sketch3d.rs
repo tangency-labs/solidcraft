@@ -19,9 +19,9 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::tools::Tool;
@@ -135,6 +135,27 @@ fn drawn_points(app: &SolveApp) -> Vec<(String, usize, Vec3)> {
     ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()).flat_map(|w| w.fit.iter().enumerate().map(|(i, p)| (w.id.clone(), i, *p))).collect()
 }
 
+/// Included 3D reference points in the active sketch: (point, link is lost).
+fn linked_points(app: &SolveApp) -> Vec<(Vec3, bool)> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
+    let sk = &ss.sketch;
+    if sk.view.hide_points || sk.view.hide_projected {
+        return Vec::new();
+    }
+    sk.wires
+        .iter()
+        .filter(|w| w.ink_diameter.is_none() && w.fit.is_empty() && w.pts.len() == 1 && w.link.is_some())
+        .filter_map(|w| {
+            let link = w.link.as_deref().and_then(|l| sk.link(l));
+            if link.is_some_and(|l| l.hidden) {
+                return None;
+            }
+            w.pts.first().copied().map(|p| (p, link.is_some_and(|l| l.lost)))
+        })
+        .collect()
+}
+
 /// The control polygons of the control point splines drawn in 3D: each one's control points in
 /// order.
 pub fn control_polygons(app: &SolveApp) -> Vec<Vec<Vec3>> {
@@ -158,6 +179,11 @@ fn seg_ray_closest(a: Vec3, b: Vec3, o: Vec3, d: Vec3) -> Vec3 {
 /// point on a model edge or face, a sketch point, or the sketch plane.
 pub fn point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
     for (_, _, p) in drawn_points(app) {
+        if proj.to_screen(p).is_some_and(|s| s.distance(pos) < 8.0) {
+            return Some((p, "Pt"));
+        }
+    }
+    for (p, _) in linked_points(app) {
         if proj.to_screen(p).is_some_and(|s| s.distance(pos) < 8.0) {
             return Some((p, "Pt"));
         }
@@ -686,6 +712,16 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         if let Some(s) = proj.to_screen(p) {
             let on = sel.as_ref().is_some_and(|(sw, si)| *sw == w && *si == i);
             painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, if on { tk.accent } else { tk.sketch_point_free });
+            // The selected point wears the ring a planar sketch point's selection wears (#26634),
+            // so a click on it reads as selected from any distance.
+            if on {
+                painter.circle_stroke(s, 6.0, Stroke::new(2.0, tk.sel_edge));
+            }
+        }
+    }
+    for (p, lost) in linked_points(app) {
+        if let Some(s) = proj.to_screen(p) {
+            painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, if lost { tk.sketch_lost } else { tk.sketch_projected });
         }
     }
     if !active(app) {

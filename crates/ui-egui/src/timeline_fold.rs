@@ -121,12 +121,24 @@ impl View {
     /// The features of the components in `within`, or all of them, leaving out those of the
     /// components marked out of the History bar unless `show_hidden` asks for them (#10393).
     pub(crate) fn of(doc: &solidcraft_engine::doc::Document, within: Option<&HashSet<u64>>, show_hidden: bool) -> Self {
+        Self::showing(doc, within, show_hidden, None)
+    }
+
+    /// [`Self::of`], also listing `shared`: features owned outside `within` that changed a body
+    /// one of those components owns (#25288). A feature of a component marked out of the bar
+    /// stays out unless `show_hidden` asks for it.
+    pub(crate) fn showing(
+        doc: &solidcraft_engine::doc::Document,
+        within: Option<&HashSet<u64>>,
+        show_hidden: bool,
+        shared: Option<&HashSet<u64>>,
+    ) -> Self {
         let hides = !show_hidden && doc.components.iter().any(|c| c.history_hidden);
         let shown = (within.is_some() || hides).then(|| {
             doc.features
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| within.is_none_or(|w| w.contains(&f.component)))
+                .filter(|(_, f)| within.is_none_or(|w| w.contains(&f.component) || shared.is_some_and(|ids| ids.contains(&f.id))))
                 .filter(|(_, f)| !hides || !doc.component_history_hidden(f.component))
                 .map(|(i, _)| i)
                 .collect()
@@ -334,6 +346,24 @@ fn set_open(app: &mut SolveApp, key: &str, open: bool) {
     crate::history_folds::set_open(app, key, open);
 }
 
+/// The History bar's features for the component it shows: that component, the components inside
+/// it, and a feature owned elsewhere that changed one of their bodies (#25288). The whole design
+/// when the bar is not narrowed to one component.
+pub(crate) fn component_view(app: &SolveApp) -> View {
+    let doc = &app.session.doc;
+    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
+    let shared = within.as_ref().map(|components| crate::timeline_scope::shared_feature_ids(app, components));
+    View::showing(doc, within.as_ref(), app.tree.history_show_hidden, shared.as_ref())
+}
+
+/// [`component_view`] without the features owned elsewhere: what Clear History and Delete after
+/// marker act on. A cut another component owns shows in this component's bar, but only its own
+/// component deletes it (#25288).
+pub(crate) fn owned_view(app: &SolveApp) -> View {
+    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
+    View::of(&app.session.doc, within.as_ref(), app.tree.history_show_hidden)
+}
+
 /// What tells the bar that its grouped entry structure (`entries`, `folders`, `view`, `within`)
 /// may have changed since it was last built. Steady-state frames (camera movement, idling,
 /// viewport hover changes) keep the exact same key and skip regrouping completely.
@@ -530,7 +560,7 @@ fn build_plan(app: &SolveApp, marker: usize) -> HistoryPlan {
     HISTORY_PLAN_BUILT.with(|built| built.set(built.get() + 1));
     let doc = &app.session.doc;
     let within = crate::timeline_scope::shown(app);
-    let view = View::of(doc, within.map(|c| crate::timeline_scope::components_within(app, c)).as_ref(), app.tree.history_show_hidden);
+    let view = component_view(app);
     let n = view.len();
     // Off, the bar shows each feature and starts folders open, as it did before (Preferences >
     // Layout, "Fold the History bar into groups").
@@ -753,10 +783,11 @@ pub(crate) fn group_chip(
     strip: &Strip,
 ) -> f32 {
     let name = name(app, group.component);
+    let display_name = crate::i18n::tr_name(&name);
     let state = history.inside(group.start, group.end, group.open);
     let chip = HistoryGroupChip {
         icon: "component",
-        name: &name,
+        name: &display_name,
         count: group.end - group.start,
         open: group.open,
         selected: state.selected,
@@ -777,7 +808,7 @@ pub(crate) fn group_chip(
     };
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .backing_on_hover_text(format!("{name}: {} features, {tip}", group.end - group.start));
+        .backing_on_hover_text(format!("{display_name}: {} features, {tip}", group.end - group.start));
     if response.clicked() {
         fold(app, group, &history.view);
     }

@@ -195,8 +195,10 @@ pub struct SphereBound {
 /// `PartialEq` compares the corner points exactly (not upstream `operator==`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Extent3d {
-    pub(crate) min: Point3,
-    pub(crate) max: Point3,
+    /// The corner of least coordinates.
+    pub min: Point3,
+    /// The corner of greatest coordinates.
+    pub max: Point3,
 }
 
 impl Default for Extent3d {

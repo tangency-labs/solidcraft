@@ -20,7 +20,8 @@
 //! the UV domain's centre and the middles of the UV trim curves of the face's edge uses that
 //! the surface puts inside the ball; where the uv came from does not matter, only that its
 //! surface point is checked to lie in the ball. A plane's normal is the same everywhere, so a
-//! plane needs no ball and any point of it decides the sense.
+//! plane needs no ball and any point of it decides the sense. A cylindrical face whose ball
+//! reaches its axis can still be bounded by its exact surface net over the proved UV box.
 //!
 //! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
 //! the generator's net translated by the extrusion vector times the extrusion range's ends,
@@ -41,8 +42,8 @@
 //! definition's), an extrusion of another generator, a net whose normal vanishes on the box
 //! (a pole, a collapsed side: no cone holds a zero normal) or is not held in a cone below a
 //! quarter turn by the last split, a face whose box is not proved (no loop, a trim without a
-//! certified box, a periodic trim past the seam), a cone a quarter turn or wider (a ball that
-//! reaches the axis, centre or apex height: a whole tube, a large cap), a ball patch whose net
+//! certified box, a periodic trim past the seam), a closed-form cone a quarter turn or wider
+//! with no tighter net bound (for example, a large spherical cap), a ball patch whose net
 //! is not certified on its sphere, no candidate point with a normal, a faceuse of another face
 //! or of unknown orientation, a direction of no length, or a construction the kernel refuses
 //! on the way (a refusal is not an error here).
@@ -121,6 +122,10 @@ fn interval(
         SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => {
             net_interval(k, b, f, fu, surface, d)
         }
+        // a revolution's cone holds its normal lines, not one sense: its generator can turn
+        // back inside a ball, so the surface there can be two sheets facing apart, and one
+        // point's outward normal does not decide the sense of the rest
+        SurfaceKind::SurfOfRevolution(_) => Ok(None),
         _ => closed_form_interval(k, b, f, fu, surface, d),
     }
 }
@@ -154,6 +159,10 @@ fn closed_form_interval(
         (centre, bx.max_distance_to_point(centre) * (1.0 + gamma(4)))
     };
     let Some(cone) = surface.normal_cone_in_ball(centre, radius) else {
+        if matches!(surface.kind(), SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0) {
+            let range = net_interval(k, b, f, fu, surface, d)?;
+            return Ok(range.filter(|&[lo, hi]| lo > 0.0 || hi < core::f64::consts::PI));
+        }
         return Ok(None);
     };
     // the sense: the outward normal at a point of the surface inside the ball (anywhere on
@@ -176,7 +185,7 @@ fn closed_form_interval(
     Ok(None)
 }
 
-/// [`interval`] of a face on a B-spline net or an extrusion (module docs, "Nets").
+/// [`interval`] of a face whose normals are given by its exact control net (module docs).
 fn net_interval(
     k: &Kernel,
     b: &Brep,
@@ -188,6 +197,9 @@ fn net_interval(
     if surface.net_is_fitted() || surface.kept_sweep().is_some() {
         return Ok(None);
     }
+    let Some(domain) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
     let normals = match surface.kind() {
         SurfaceKind::BSpline(net) => match net.gw_nurb() {
             Some(nurb) if net.form() != BSplineSurfaceForm::Polynomial => {
@@ -195,13 +207,29 @@ fn net_interval(
             }
             _ => None,
         },
+        // On a cylinder the normal turns only around its axis. The net is the one
+        // the kernel differentiates, including when the angular parameter is v.
+        SurfaceKind::Cone(c) => {
+            let rev = c.rev();
+            let natural = surface.natural_uv_domain_with_nurb(k)?;
+            let full_angle = if rev.swap_uv() {
+                domain.v_interval() == natural.v_interval()
+            } else {
+                domain.u_interval() == natural.u_interval()
+            };
+            // A full turn offers no trim-specific bound. Avoid subdividing the entire barrel.
+            if full_angle && rev.end_angle_deg() - rev.start_angle_deg() >= 360.0 {
+                return Ok(None);
+            }
+            match surface.analytic_base_with_nurb(k)?.gw_nurb() {
+                Some(nurb) => NetNormals::of(nurb, 0.0, rev.swap_uv())?,
+                None => None,
+            }
+        }
         SurfaceKind::SurfOfExtrusion(e) => extrusion_normals(k, e)?,
         _ => None,
     };
     let Some(normals) = normals else {
-        return Ok(None);
-    };
-    let Some(domain) = proved_uv_box(k, b, f, &mut None)? else {
         return Ok(None);
     };
     // the sense: the outward normal at a point of the box against the net's `Du x Dv` there
