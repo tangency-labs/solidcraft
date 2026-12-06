@@ -549,8 +549,8 @@ mod tests {
     #[test]
     fn displaced_plate_union_has_the_nine_analytic_boundary_faces() {
         use crate::boolean::api_brep::boolean_union_constrained;
+        use crate::geom::tol::USE_DEFAULT;
         use crate::mass::integrator::properties::brep_volume_default;
-        use crate::math::USE_DEFAULT;
         use crate::primitive::api_curves::create_line_segment;
         use crate::primitive::primitive_creation::p1::PrimitiveCreation;
         use crate::topology::brep::{p1, p2::is_manifold_solid, p3::new_brep};
