@@ -2143,7 +2143,22 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std
     step_import_selection_with_workers(text, workers, None)
 }
 
+/// The STEP text with the header's volatile timestamps pinned to a fixed sentinel, so a file
+/// re-exported with only the time changed keys the import caches identically. Borrows the input
+/// when nothing needs pinning (a header already pinned, or no header at all).
+fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
+    match solidcraft_geom::step_text::normalize_header_timestamps(text.as_bytes()) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
+        std::borrow::Cow::Owned(bytes) => match String::from_utf8(bytes) {
+            Ok(pinned) => std::borrow::Cow::Owned(pinned),
+            Err(_) => std::borrow::Cow::Borrowed(text),
+        },
+    }
+}
+
 fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
+    let text = pinned_text(text);
+    let text = text.as_ref();
     let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
         return Ok(imp);
@@ -2341,6 +2356,8 @@ impl StepReading {
         if crate::watch::cancelled() {
             return Err(crate::watch::cancelled_error("STEP import"));
         }
+        let pinned = pinned_text(text);
+        let text = pinned.as_ref();
         let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
         if let Some(imp) = recent(key, heal) {
             return Ok(StepReading { state: ReadingState::Cached(imp) });

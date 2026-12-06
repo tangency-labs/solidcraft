@@ -10148,6 +10148,58 @@ fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
     assert_ne!(import_fingerprint(&changed), checked);
 }
 
+/// The header timestamp of a rewritten STEP file is not part of what the file means, so a kept
+/// import is found again after a re-export even though the bytes differ.
+#[test]
+fn a_store_gives_back_the_import_across_a_header_timestamp_change() {
+    use std::sync::atomic::Ordering;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 5.0)).unwrap();
+    let text = step_export(&[&block], "stored").unwrap();
+    // Rewrite only the FILE_NAME time stamp, as a re-export from another tool would do each run.
+    let stamp = |text: &str, stamp: &str| {
+        let start = text.find("FILE_NAME(").expect("the export carries FILE_NAME");
+        let bytes = text.as_bytes();
+        let mut quotes = Vec::new();
+        let mut i = start;
+        let mut in_string = false;
+        while quotes.len() < 4 && i < bytes.len() {
+            match bytes[i] {
+                b'\'' => {
+                    if in_string && bytes.get(i + 1) == Some(&b'\'') {
+                        i += 1;
+                    } else if in_string {
+                        in_string = false;
+                        quotes.push(i);
+                    } else {
+                        in_string = true;
+                        quotes.push(i);
+                    }
+                }
+                b')' if !in_string => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        assert_eq!(quotes.len(), 4, "name and time stamp are plain strings: {quotes:?}");
+        let (ts_open, ts_close) = (quotes[2], quotes[3]);
+        let mut out = text.as_bytes().to_vec();
+        out.splice(ts_open + 1..ts_close, stamp.as_bytes().iter().copied());
+        String::from_utf8(out).unwrap()
+    };
+    let first_text = stamp(&text, "2026-01-02T03:04:05");
+    let second_text = stamp(&text, "2027-05-06T07:08:09");
+    assert_ne!(first_text, second_text);
+
+    let store = Arc::new(MemoryStore::default());
+    let first = super::with_import_store(store.clone(), || step_import_shared(&first_text)).unwrap();
+    first.report.checks.wait();
+    store.wait_for(1);
+    drop(first);
+    super::forget_recent_step_imports();
+    let _again = super::with_import_store(store.clone(), || step_import_shared(&second_text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1, "a re-export with a new header timestamp is a cache hit");
+}
+
 /// A kept STEP import carries each body's exact mass properties and tight bounding box across
 /// validation modes, `StepReading`, and synchronous `step_import`; stale identities miss and
 /// corrupt or non-finite entries fall back cleanly to a fresh import.
