@@ -116,19 +116,26 @@ fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() 
 /// #22792's split sphere: a ball r 1200 cut to `-240 <= z <= 720`, with a notch r 115 from
 /// `z = -240` up through the top, its axis 960 from the ball's (at (953.12, 114.73)), so the
 /// notch crosses the sphere's seam (`y = 0`) and has its own seam on its outer side.
-/// `notch` gives the notch's base and height.
+/// `notch` gives the notch's base and height. `kept_above` cuts the ball at `z = -240` the way
+/// the app's Split Body does, keeping its intersection with a box above that plane, rather
+/// than subtracting a box below it.
 #[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
-fn split_sphere(notch: (f64, f64)) -> Body {
+fn split_sphere(notch: (f64, f64), kept_above: bool) -> Body {
     let (base, height) = notch;
     let ball = make_sphere([0.0; 3], 1200.0).unwrap();
     let top = make_box([-1300.0, -1300.0, 720.0], [2600.0, 2600.0, 600.0]).unwrap();
-    let below = make_box([-1300.0, -1300.0, -1300.0], [2600.0, 2600.0, 1060.0]).unwrap();
     let cut = crate::boolean::boolean(ball, top, crate::BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let cut = crate::boolean::boolean(cut, below, crate::BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
+    let cut = if kept_above {
+        let above = make_box([-1300.0, -1300.0, -240.0], [2600.0, 2600.0, 1600.0]).unwrap();
+        crate::boolean::boolean(cut, above, crate::BooleanOp::Intersect)
+    } else {
+        let below = make_box([-1300.0, -1300.0, -1300.0], [2600.0, 2600.0, 1060.0]).unwrap();
+        crate::boolean::boolean(cut, below, crate::BooleanOp::Subtract)
+    }
+    .unwrap()
+    .unwrap();
     let notch = make_cylinder(
         [953.120_200_226_940_8, 114.725_254_060_978_67, base],
         115.0,
@@ -159,7 +166,7 @@ fn split_sphere(notch: (f64, f64)) -> Body {
 #[test]
 fn a_split_sphere_notched_across_its_seam_shells_closed() {
     all_fixes();
-    let b = split_sphere((-240.0, 960.0));
+    let b = split_sphere((-240.0, 960.0), false);
     assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9);
     let o = order(&b);
     shell(&b, &o, &[], -120.0).unwrap();
@@ -172,6 +179,116 @@ fn a_split_sphere_notched_across_its_seam_shells_closed() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
     assert_eq!(b.solid_count().unwrap(), 1);
     assert_eq!(b.counts().unwrap(), [8, 17, 12]);
+}
+
+/// #22792's split sphere as the app builds it. Split Body keeps the part above `z = -240` as
+/// its intersection with a box, and the rim where the ball meets that plane comes out as two
+/// arcs joined at (-1175.76, 0, -240), opposite the sphere's seam: a closed chain of two
+/// edges, the seam's foot between them, where the subtraction above leaves one closed edge.
+/// The shell was refused ("the offset of face 0 loses its surface's seam, which meets the
+/// face's boundary at 1 end on 2 rims"). The body and the shell are those of
+/// [`a_split_sphere_notched_across_its_seam_shells_closed`], with the hand values there. The
+/// joint stays a vertex on both floor rims, the body's and the cavity's: one edge and one
+/// vertex more on each side, so the counts are [4, 11, 8] and [8, 19, 14].
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs() {
+    all_fixes();
+    let b = split_sphere((-240.0, 960.0), true);
+    assert_eq!(b.counts().unwrap(), [4, 11, 8]);
+    assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9);
+    let o = order(&b);
+    shell(&b, &o, &[], -120.0).unwrap();
+    assert!(
+        rel(volume(&b), 1_571_977_505.580_737_1) < 1e-9,
+        "{}",
+        volume(&b)
+    );
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert_eq!(b.counts().unwrap(), [8, 19, 14]);
+}
+
+/// Splits the first `arcs` of the two floor-rim arcs of [`split_sphere`]'s app-built body
+/// (the edges with both ends at (±1175.76, 0, -240)) at the middle of their intervals, so the
+/// rim becomes a closed chain of `2 + arcs` edges.
+fn split_floor_rim(b: &Body, arcs: usize) {
+    use solidcore::geom::object::ObjectRef;
+    use solidcore::topology::brep::{p3, p9};
+    use solidcore::topology::vertex;
+    use solidcore::EntityRef;
+    session::with_body("MakeVertexSplitEdge", b, |k, brep| {
+        let rim: Vec<_> = brep
+            .edge_list()
+            .iter()
+            .copied()
+            .filter(|&e| {
+                let v = brep.edge(e).unwrap().vertices.clone();
+                v.len() == 2
+                    && v[0] != v[1]
+                    && v.iter().all(|&x| {
+                        let p = vertex::point(brep, x).unwrap();
+                        (p.z + 240.0).abs() < 1e-6 && p.x.abs() > 1100.0
+                    })
+            })
+            .collect();
+        assert_eq!(rim.len(), 2);
+        let editing = brep.editing_enabled();
+        brep.set_editing_enabled(true);
+        let mut at = Vec::new();
+        for &e in rim.iter().take(arcs) {
+            let interval = brep.edge(e)?.interval;
+            let middle = 0.5 * (interval.min() + interval.max());
+            let out = p3::with_kernel_callbacks(k, brep, |k, b, env| {
+                let serial = b.notify_serial().expect("serial");
+                p9::make_vertex_split_edge(k, b, e, middle, env, &|edge, kind| ObjectRef {
+                    key: p3::topology_ref(serial, EntityRef::Edge(edge)).key,
+                    type_code: kind,
+                })
+            })?;
+            assert!(out.split);
+            at.push(middle);
+        }
+        brep.set_editing_enabled(editing);
+        Ok(at)
+    })
+    .unwrap();
+}
+
+/// The app-built split sphere of
+/// [`a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs`] with one
+/// or both floor-rim arcs split at their middles, at (0, ±1175.76, -240): a rim of three or
+/// four edges. The extra vertices change no geometry, so the volumes are the same hand values;
+/// each lies on the kept arc of the cavity's rim, far from the notch, so each split adds one
+/// edge and one vertex to the body and one more of each to the cavity.
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_three_or_four_arcs() {
+    all_fixes();
+    for arcs in 1..=2 {
+        let b = split_sphere((-240.0, 960.0), true);
+        split_floor_rim(&b, arcs);
+        assert_eq!(b.counts().unwrap(), [4, 11 + arcs, 8 + arcs], "{arcs}");
+        assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9, "{arcs}");
+        let o = order(&b);
+        shell(&b, &o, &[], -120.0).unwrap();
+        assert!(
+            rel(volume(&b), 1_571_977_505.580_737_1) < 1e-9,
+            "{arcs}: {}",
+            volume(&b)
+        );
+        assert!(b.is_manifold_solid().unwrap(), "{arcs}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{arcs}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{arcs}");
+        assert_eq!(
+            b.counts().unwrap(),
+            [8, 19 + 2 * arcs, 14 + 2 * arcs],
+            "{arcs}"
+        );
+    }
 }
 
 /// The same with the notch blind, from `z = 0`: the notch's seam now runs up from its own
@@ -188,7 +305,7 @@ fn a_split_sphere_notched_across_its_seam_shells_closed() {
 #[test]
 fn a_split_sphere_with_a_blind_notch_across_its_seam_shells_closed() {
     all_fixes();
-    let b = split_sphere((0.0, 720.0));
+    let b = split_sphere((0.0, 720.0), false);
     assert!(rel(volume(&b), 3_909_245_488.789_178) < 1e-9);
     let o = order(&b);
     shell(&b, &o, &[], -120.0).unwrap();
