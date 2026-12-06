@@ -13761,11 +13761,6 @@ fn blend_raw(
 ) -> Result<(kernel::Body, Traced, Option<Vec<f64>>, Tapered)> {
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
-    if let FeatureKind::Fillet { turn: crate::FilletTurn::Swept, style, fit, corner, setbacks, .. } = &f.kind
-        && (!style.is_constant() || *fit == crate::FilletFit::Taper || !corner.is_rolling() || !setbacks.is_empty())
-    {
-        return Err(DocError::Invalid(crate::SWEPT_TAKES.into()));
-    }
     // The blended body, and the lineage of what the last blend started from.
     let (nb, from) = match &f.kind {
         FeatureKind::Fillet { style: crate::FilletStyle::TwoDistance { distance2, flip }, fit, corner, setbacks, .. } => {
@@ -26903,7 +26898,7 @@ fn eval_feature_kind(
             // Each picked edge at its own radius: one value per pick, for the blend that supports it.
             let each_r: Option<Vec<f64>> = match &f.kind {
                 FeatureKind::Fillet { edge_radii, style, fit, corner, setbacks, turn, tangent_chain, .. } if !edge_radii.is_empty() => {
-                    if !style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.is_mitre() || *tangent_chain {
+                    if !style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || *tangent_chain {
                         return Err(DocError::Invalid(crate::EDGE_RADII_TAKE.into()));
                     }
                     if edge_radii.len() != edges.len() {

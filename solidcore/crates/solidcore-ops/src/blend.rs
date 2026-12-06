@@ -231,6 +231,12 @@ pub enum Turn {
     /// blend is mitred, so it is never refused where the mitre would have been made. Chamfers,
     /// which have no swept turn, are mitred.
     Auto,
+    /// Every turn [`Turn::Mitre`]; only where that blend does not build (its rounds' mitre is
+    /// refused or fails, for a reason other than a size too large, which no turn changes) is it
+    /// built again with [`Turn::Auto`]'s turns, the mitre's refusal the answer where that does not
+    /// build either. Where the mitre builds this is the mitre, as fast. Blends other than
+    /// [`Blend::Round`], which have no swept turn, are mitred.
+    MitreFirst,
 }
 
 /// Per-edge turn rule when one blend re-runs edges from several earlier operations together
@@ -270,8 +276,9 @@ impl EdgeEndTurns {
     fn max_turn(self) -> EdgeTurn {
         let rank = |t: Turn| match t {
             Turn::Mitre => 0_u8,
-            Turn::Auto => 1,
-            Turn::Swept => 2,
+            Turn::MitreFirst => 1,
+            Turn::Auto => 2,
+            Turn::Swept => 3,
         };
         if (self.end.group, rank(self.end.turn)) > (self.start.group, rank(self.start.turn)) {
             self.end
@@ -287,6 +294,29 @@ fn any_swept(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
     } else {
         edge_turns.iter().any(|t| t.turn == Turn::Swept)
     }
+}
+
+fn any_mitre_first(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
+    if edge_turns.is_empty() {
+        turn == Turn::MitreFirst
+    } else {
+        edge_turns.iter().any(|t| t.turn == Turn::MitreFirst)
+    }
+}
+
+/// `turn` and `edge_turns` with each [`Turn::MitreFirst`] made `to`.
+fn mitre_first_as(turn: Turn, edge_turns: &[EdgeTurn], to: Turn) -> (Turn, Vec<EdgeTurn>) {
+    let swap = |t: Turn| if t == Turn::MitreFirst { to } else { t };
+    (
+        swap(turn),
+        edge_turns
+            .iter()
+            .map(|&et| EdgeTurn {
+                turn: swap(et.turn),
+                group: et.group,
+            })
+            .collect(),
+    )
 }
 
 fn any_auto(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
@@ -1397,14 +1427,15 @@ fn pass_on(
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made
         s.set_turns(match p.turn {
-            Turn::Mitre => TurnChoice::Mitre,
+            // (`MitreFirst` is made Mitre or Auto before a pass: see `blend_impl_in`)
+            Turn::Mitre | Turn::MitreFirst => TurnChoice::Mitre,
             Turn::Swept => TurnChoice::Swept,
             Turn::Auto if p.section.chamfer() => TurnChoice::Mitre,
             Turn::Auto => TurnChoice::Auto,
         });
         if !p.edge_turns.is_empty() && !p.section.chamfer() {
             let to_choice = |t: Turn| match t {
-                Turn::Mitre => TurnChoice::Mitre,
+                Turn::Mitre | Turn::MitreFirst => TurnChoice::Mitre,
                 Turn::Swept => TurnChoice::Swept,
                 Turn::Auto => TurnChoice::Auto,
             };
@@ -2758,6 +2789,56 @@ fn blend_impl_in(
         return Err(Error::Unsupported(
             "a chamfer's corners are bevelled: they take no setback",
         ));
+    }
+    // MitreFirst: the mitre; only where it does not build, Auto's turns (rounds only)
+    if any_mitre_first(turn, edge_turns) {
+        let (mitre, mitre_edges) = mitre_first_as(turn, edge_turns, Turn::Mitre);
+        let mitred = blend_impl_in(
+            body,
+            order,
+            kind,
+            edges,
+            sizes,
+            &mitre_edges,
+            setbacks,
+            corners,
+            BlendOptions {
+                turn: mitre,
+                ..options
+            },
+            in_turn,
+        );
+        return match mitred {
+            Err(e)
+                if kind == Blend::Round
+                    && !matches!(
+                        e,
+                        Error::Cancelled
+                            | Error::OutOfFuel { .. }
+                            | Error::Argument
+                            | Error::TooLarge { .. }
+                    ) =>
+            {
+                let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
+                blend_impl_in(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    sizes,
+                    &auto_edges,
+                    setbacks,
+                    corners,
+                    BlendOptions {
+                        turn: auto,
+                        ..options
+                    },
+                    in_turn,
+                )
+                .map_err(|_| e)
+            }
+            other => other,
+        };
     }
     let each: Vec<f64> = (0..edges.len())
         .map(|i| {
