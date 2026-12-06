@@ -798,6 +798,19 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
     Ok((b, map))
 }
 
+/// [`split_faces_with_map`], except that a listed face the tool misses is left whole rather than
+/// refusing the split: the third value lists those faces (#15583). A tool that misses every
+/// listed face is still refused.
+pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    let _span = solidcraft_profile::span("kernel", "split_faces_where_crossed");
+    let (b, map, made) = split(body, faces, tool)?;
+    let missed: Vec<usize> = faces.iter().zip(&made).filter(|(_, m)| **m == 0).map(|(f, _)| *f).collect();
+    if missed.len() == faces.len() {
+        return Err(invalid("the tool does not cross the selected faces"));
+    }
+    Ok((b, map, missed))
+}
+
 /// Split where the tool meets the listed faces (missing some is fine; missing all is an error,
 /// and so is stopping inside them without cutting any through), with the body face each face of
 /// the result came from.
@@ -867,7 +880,8 @@ fn stops_short(tool: &SplitTool) -> KernelError {
 /// The edges of `split` that no edge of the body was before (its split lines), as polylines
 /// through their exact points.
 fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
-    let record = split.record();
+    // The split's own record (solidcore's form of the body it made).
+    let record = split.kernel_record();
     let mut out = Vec::new();
     for (e, prov) in record.edges.iter().zip(&h.edges) {
         if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {

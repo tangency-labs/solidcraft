@@ -369,3 +369,55 @@ fn a_sheet_round_wider_than_its_faces_is_refused_naming_their_width() {
         assert_eq!(p1::faces(&body, None).unwrap().len(), 3, "r {r}");
     }
 }
+
+/// #19189 (the CAD acid test acid-10, stage 5, cut down): a 50 mm block with a ball r 15
+/// joined to its +X face, dipping `dip` into it, then the block's four vertical edges rounded
+/// r 5. The ball meets the +X face in a small circle (r about 5.4 at a dip of 1, 0.024 at
+/// 2e-5), an inner loop of that face centred 25 from its vertical edges; keeping the rounds'
+/// features asks for an internal point of the ball's face, whose first UV line is the
+/// ball's pole row. Each builds, at
+/// every depth of the dip, removing the four rounds' sections `25 (1 - pi/4)` along the
+/// block's height 50 and nothing of the ball, and the body passes the full check.
+#[test]
+fn rounds_beside_a_ball_joined_to_their_face_build() {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_sphere};
+    use solidcore::query::api_queries::edge_closest_point;
+    for dip in [2e-5, 1.0] {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(65.0 - dip, 25.0, 25.0), 15.0).unwrap();
+        let mut b = boolean_union(&mut k, b, ball).unwrap();
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        let before = brep_volume(&k, &mut b, 1e-9, &attrs).unwrap();
+        let edges: Vec<_> = [[0.0, 0.0], [0.0, 50.0], [50.0, 0.0], [50.0, 50.0]]
+            .iter()
+            .map(|&[x, y]| {
+                let q = Point3::new(x, y, 25.0);
+                *b.edge_list()
+                    .iter()
+                    .find(|&&e| {
+                        edge_closest_point(&k, &b, e, q).is_ok_and(|c| c.closest.distance < 1e-9)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        fillet_edges(&mut k, &mut b, &edges, 5.0, 1, 1, 1.0)
+            .unwrap_or_else(|e| panic!("dip {dip}: {e:?}"));
+        let after = brep_volume(&k, &mut b, 1e-9, &attrs).unwrap();
+        let want = before - 4.0 * 25.0 * (1.0 - std::f64::consts::PI / 4.0) * 50.0;
+        assert!(
+            (after - want).abs() < 1e-6 * want,
+            "dip {dip}: volume {after}, want {want}"
+        );
+        let c = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let fails: Vec<String> = c.failures().map(|r| format!("{r:?}")).collect();
+        assert!(fails.is_empty(), "dip {dip}: {fails:?}");
+    }
+}

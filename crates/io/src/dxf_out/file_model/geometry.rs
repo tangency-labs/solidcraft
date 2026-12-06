@@ -13,7 +13,7 @@
 //! array scans/copies using MAX_DRAWING_BYTES. Neither bound promises peak RAM,
 //! final encoded file size, callback cost or exact floating-point equivalence.
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 use super::super::{DxfShape, DxfVertex};
 use super::DxfFile;
@@ -1091,7 +1091,7 @@ mod tests {
             DxfEntityWeight as Weight, DxfLinetype as LineType, DxfShape as Shape, DxfStandardWeight as Standard, DxfTextHorizontalAlignment as H,
             DxfTextVerticalAlignment as V, DxfVertex as Vertex, read_dxf_file,
         };
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::record::Vec2;
 
         let modes = [
             (0, 0, H::Left, V::Baseline),
@@ -1180,7 +1180,7 @@ mod tests {
             DxfStandardWeight as Standard, DxfTextHorizontalAlignment as H, DxfTextVerticalAlignment as V, DxfVertex as Vertex, write_dxf_file,
             write_dxf_file_with_text_bounds,
         };
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::record::Vec2;
 
         fn records<'a>(pairs: &'a [(i32, &'a str)], kind: &str) -> Vec<&'a [(i32, &'a str)]> {
             pairs
@@ -1338,7 +1338,7 @@ mod tests {
             DxfEntityWeight as Weight, DxfLinetype as LineType, DxfShape as Shape, DxfStandardWeight as Standard, DxfTextHorizontalAlignment as H,
             DxfTextVerticalAlignment as V, DxfVertex as Vertex,
         };
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::record::Vec2;
 
         let modes = [
             (0, 0, H::Left, V::Baseline),

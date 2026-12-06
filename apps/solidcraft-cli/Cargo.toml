@@ -4,6 +4,8 @@ description = "SolidCraft headless CLI: run command scripts, measure, export, re
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The integration tests are listed below ([[test]]): most share one binary.
+autotests = false
 default-run = "solidcraft-cli"
 
 [lints]
@@ -29,6 +31,9 @@ path = "src/bundle_stub.rs"
 default = ["raytrace-cpu", "profile"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
+# The probe kernel (crates/kernel-probe) compiled in, chosen with SOLIDCRAFT_KERNEL=probe: for
+# testing the kernel layer's seam only, never in a release build.
+kernel-probe = ["dep:solidcraft-kernel-probe"]
 # The profiler, compiled in so any build can say where its time goes (`--profile`,
 # SOLIDCRAFT_PROFILE=1); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
@@ -38,11 +43,11 @@ solidcore-profile = ["solidcraft-engine/solidcore-profile"]
 [dependencies]
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
+solidcraft-kernel-probe = { workspace = true, optional = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -58,3 +63,20 @@ image = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
 wat = "1"
+
+# Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
+# a module: every test binary links this crate and everything below it, which took minutes and about
+# a gigabyte of disk a binary. `action_matrix` and `naming_corpus` stay on their own: CI,
+# .config/nextest.toml, the docs and tests/KNOWN_FAILING_TESTS name them (`--test action_matrix`,
+# `binary(naming_corpus)`).
+[[test]]
+name = "action_matrix"
+path = "tests/action_matrix.rs"
+
+[[test]]
+name = "naming_corpus"
+path = "tests/naming_corpus.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

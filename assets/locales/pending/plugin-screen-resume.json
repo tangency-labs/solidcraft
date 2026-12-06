@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.screen_paused_resume": "{title} paused · click the screen or choose {title} on Face to go on"
+  },
+  "ar": {
+    "ui.screen_paused_resume": "{title} متوقف مؤقتاً · انقر على الشاشة أو اختر {title} على الوجه للمتابعة"
+  },
+  "de": {
+    "ui.screen_paused_resume": "{title} pausiert · auf den Bildschirm klicken oder {title} auf Fläche wählen, um fortzusetzen"
+  },
+  "he": {
+    "ui.screen_paused_resume": "{title} מושהה · לחצו על המסך או בחרו {title} על פאה כדי להמשיך"
+  },
+  "ja": {
+    "ui.screen_paused_resume": "{title} 一時停止中 · 画面をクリックするか「面に{title}」を選ぶと続きから再開します"
+  },
+  "vi": {
+    "ui.screen_paused_resume": "{title} đã tạm dừng · nhấp vào màn hình hoặc chọn {title} trên mặt để tiếp tục"
+  },
+  "zh": {
+    "ui.screen_paused_resume": "{title} 已暂停 · 点击屏幕或选择“在面上{title}”继续"
+  }
+}

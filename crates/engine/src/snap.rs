@@ -12,11 +12,11 @@
 //! outward normal and the edge, so a tool can keep the point by name and turn a frame to the face.
 
 use serde::Serialize;
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve, Loop};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop};
 use solidcraft_kernel::{Body, EdgeCircle};
 
 use crate::cmd::Shape;

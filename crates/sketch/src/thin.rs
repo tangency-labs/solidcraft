@@ -31,7 +31,7 @@ use solidcraft_geom::{Aabb2, regions_apart};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_kernel::api::record::{Loop2, Region2, Seg2, Vec2};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
 use crate::profiles::{find_profiles, merge_regions};

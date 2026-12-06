@@ -16,3 +16,4 @@ A Draft is discussed in the pull request that adds it. Once accepted, the work i
 | [0019](0019-global-search.md) | One global search, and declarations that make plugins findable before they are installed | Draft |
 | [0021](0021-cadmpeg-boundary.md) | cadmpeg behind one boundary, STEP ours | Draft |
 | [0022](0022-pdm-requirements.md) | PDM requirements: what people need from data management in and around SolidCraft | Draft |
+| [0024](0024-error-model.md) | solidcore's error model: typed causes, stable kinds, a remedy, one public ops error | Draft |

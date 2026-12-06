@@ -11,7 +11,7 @@ names the file it was checked in; paths are relative to `crates/`.
 
 The boolean today is the port: SMLib's `SmMerge` and `SmTopologyIntersector` carried over unit by
 unit (`solidcore/src/boolean/`), with the fork's fixes and solidcore's own behind `Kernel::fixes`
-flags, all off by default. Its units are checked against their goldens (`plan/units/boolean.*.toml`).
+flags, all off by default. Its units are checked against their goldens (`crates/goldens/expected/boolean.*.jsonl`).
 What the boolean takes from surface/surface intersection is in [ssi.md](ssi.md); this page starts
 where its §4.6 stops.
 
@@ -98,6 +98,18 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 4 select | keep or delete each face from its class and the operation | `region_keep`, `coincident_keep`, `repair_lists` (`merge/p4.rs`) | kernel |
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
+
+**Operands that touch themselves.** Before step 1, each operand that touches itself along a line
+has the copies of that line glued into one edge of four faces, the form the merge handles
+(`glue_self_touching_edges`, `boolean/api_brep.rs`; WR-754). The record format writes such a line
+as one copy per face pair, and a solid whose two shells touch along it with vertices of each
+shell's own at its ends; those end vertices are glued first, only where two copies need them
+(every two vertices one glue joins within both their tolerances, the copies' curves proved within
+the body's tolerance). The end-vertex glues are all or nothing: when the copies they were for are
+not all glued into one edge, the operand goes back to its state before them, and only the copies
+that already shared both vertices are glued. Left as copies, the other operand's edge along the
+line is related to one copy only, the face sets flood across the other, and a union filling a
+notch beside the line lost a solid to the outside (refused by the leak check of §8).
 
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
@@ -227,6 +239,20 @@ both were, difference if A's was and B's was not. A region with no record of its
 B was copied into it, because B's faces all lie on its boundary, as when a union fills a void
 exactly) that a deleted face joins to another such region takes the class a deleted face has on both
 sides: solid for a union, void for an intersection or a difference (`deleted_face_sides`).
+
+A slice of A by an oriented sheet B keeps the faces of A on one side of B: the side its `SM_OT_SAME`
+face uses bound. A sheet lies in void on both sides, so the sector's region does not tell the side;
+the orientation of the sector's face use does. One case differs from upstream. At a lamina edge of
+the sheet (an edge of B lying in a face or on an edge of A) the one sector is the whole turn round
+the edge, from one side of the sheet to the other: the faces of A on both sides are found in it,
+and read from its face use both got one class, so neither part of a body cut through was closed.
+There the side is the one the face of A leaves the edge on, from the binormals at the edge
+(`edge::lamina_side_at_edge`, `topology/edge.rs`), for a flood set that holds A's faces on one side
+of the edge only (`on_one_side`, `merge/p4.rs`). Two cases have no side of the sheet to read and
+keep upstream's reading, so their results are what they were: a face leaving the edge within 10° of
+the sheet (lying back on it, or running on in its plane past the edge), and a flood set that holds
+A's faces on both sides of the edge, where the sheet touches A and parts nothing. A reading that
+fails at every point of the edge fails the slice.
 
 ## 5. Coincident and near-coincident faces
 
@@ -385,9 +411,15 @@ than the tolerance there, and a vertex of the other operand lying on that stretc
 Each face pair through the vertex gives its proto vertex a definition, and each definition imprints
 its own vertex in the thin operand, the two a few tolerances apart. `set_relationships`
 (`topology_intersector/p2.rs`, `combine_images_of_one_vertex`) combines the second image into the
-first (`CombineCoincidentVertices`) when each relation would hold on its own and the two images
-share no edge, so the mate maps stay one-to-one; upstream dropped the second relation and left its
-vertex without a mate. A face of the other operand lying in that stretch can then be coincident,
+first (`CombineCoincidentVertices`) when each relation would hold on its own, so the mate maps stay
+one-to-one; upstream dropped the second relation and left its vertex without a mate. An edge the two
+images share is squeezed away with them only for a proto vertex that straddles a seam (below), where
+an edge's crossing and the seam's definition of the one proto vertex imprint two vertices that close
+on that edge, and only when the whole of the edge (a bounding box of its curve) lies within the
+largest of the three vertices' tolerances of the shared vertex: it is then a piece of the one point,
+as a proto edge between two combined proto vertices is a self-loop dropped within its ends' reach.
+Any other shared edge keeps the two images apart and `Relate` refuses. A face of the other operand
+lying in that stretch can then be coincident,
 within the tolerance, with a face of the thin operand that was already classified at another edge,
 or that the coincidence repair (`FixFoundFaceCoincidence`) will not pair with it. When the two
 surfaces are of different analytic kinds, they coincide only over such a tangent patch, whose
@@ -660,6 +692,26 @@ vertex lies at the lower one (1.2e-5 in the union), and the circle's two halves 
 (Level2 "Edge/Vertex gap", twice). The corner now has 2.0e-5 and the seam vertex 4.3e-5, 7.5e-5
 from its neighbours.
 
+A curve that runs beside a seam within the band can share both its vertices with the seam piece.
+#19680's part is a 2 mm extrusion of a closed spline that leans about 7° at its seam, cut by a
+hole of radius 0.145 whose wall passes 5e-6 to 1.5e-5 inside the seam. The hole's wall meets the
+spline wall in a line L1, 7.86e-5 from the seam at 1e-5. The hole's rims cross the spline's
+outline at the same 7°, so each crossing is known along its rim only to about 2e-5 / sin 7° =
+7.9e-5 ("One point or two"). That takes L1's end into the seam's corner vertex, at the top and at
+the bottom. L1 then runs between the same two vertices as the seam piece, 7.86e-5 from it, past
+the band of 2e-5 that the edge proof below holds the two to, and the face kept both as edges: a
+sliver between them ("Face has Coincident Edges"). The strip between L1 and the seam is proved
+where the seam piece lies within the band of the hole's wall and the two walls' normal cones prove
+them to cross along L1 (the spline wall's an extrusion's, from its generator's tangent cone:
+`surface/normal_cone.rs`). Its width is then the band over the sine of the least angle the cones
+allow (`seam_strip_width`). Its two ends are declared contacts, L1's end and its foot on the seam
+(`seam_strip_contacts`, `coincident_strip.rs`), and the edge proof takes the seam piece as L1's
+edge within that width (`find_edge_proved_along`, `geom/tools.rs`). No other seam widens. Only
+this proof reads a linear sweep's normal cone (`sweep_intersection_reach`): building it walks the
+generator at every ball, some 40 ms for a pipe crossing a plane, so every other proof leaves a
+sweep without one, as upstream. At 1.5e-5 the cut is still refused, by name: the intersection
+loop is left open across the cut (`LoopLeftOpen`).
+
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
 are proved one curve: every point of each within the sum of their tolerances (the larger of the
@@ -728,6 +780,22 @@ other side is the face itself. Such a run, proved within the intersection tolera
 known to its tolerance, not a crossing of the seam (`runs_along_seam`,
 `proto_topology/p3.rs`): a drill whose wall passed within the tolerance of a cut ball's rim
 vertex on the seam was left open there (tangency-labs/solidcore#3339).
+
+A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
+known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
+can take in two points on one face of an operand, one just after its seam and one just before it,
+their parameters more than half the face's span apart (`params_across_seam`,
+`proto_topology/p2.rs`). On the same two objects they make one vertex definition, at the first;
+the manager notes the second (`note_seam_straddle`). The point both stand for is on both sides of
+the seam, so on the seam edge: the proto vertex gets a definition there, the seam's point nearest
+it paired with the other operand's object at that point, when that point is within the proto
+vertex's reach (`seam_straddle.rs`, `topology_intersector`). Before, whether the seam got a
+definition hung on accidents of the surface intersection: a short curve of the touch split at the
+seam, or an isolated tangent point. Without either, the vertex was imprinted inside the face at
+one of the two points and the face's loop through it jumped a whole period. A ball-ended hole whose
+ball crossed a circular edge of the body by 2e-10, 5e-5 either side of its seam, failed so (its
+face's loop had a gap); by 1e-10, relating the operands' entities failed; at the touch and by 1e-9
+it built (`a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch`).
 
 The region depends on what fixes the curve. An edge's curve is given: it is known to its
 tolerance. An intersection curve of two surfaces is known across itself only to
@@ -1132,7 +1200,7 @@ A reviewer can check each of these on a change to the boolean.
 **Built.**
 - The port of `SmMerge` and `SmTopologyIntersector`: units `boolean.api_brep`, `boolean.merge_p1` to
   `_p5`, `boolean.topology_intersector_p1` to `_p3`, `query.brep` and `intersect.point_class`, each
-  checked against its golden (`plan/units/`).
+  checked against its golden.
 - Point solves on S with ε-grown cache boxes (§4.3).
 - Definitions carried through face splits and copies (§7), tested on a round.
 - The ops entry points with the result contract (`solidcore-ops/src/boolean.rs`).

@@ -5,7 +5,7 @@
 //! edge; a click on a picked hole drops it. Esc drops the picks, then leaves the tool, through the
 //! workspace's own Esc. The tool stays in hand after OK, for the next holes.
 use serde_json::json;
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_engine::doc::{Document, expr::Kind, ids};
 use solidcraft_ui_text::tr;
 
@@ -53,7 +53,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         draft.picks = None;
     }
     if clicked {
-        match dimension::pick(app, sheet, point, band) {
+        match dimension::pick(app, sheet, point, band, true) {
             Ok(Some((view, hole))) if is_hole(&hole) => toggle(app, &mut draft, (sheet, revision, view), hole),
             Ok(_) => {}
             Err(error) => app.set_status(error, true),

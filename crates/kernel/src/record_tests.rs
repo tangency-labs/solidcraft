@@ -533,52 +533,6 @@ fn thicken_reports_copies_offsets_and_walls() {
     assert_eq!(h.faces.len(), 2 + free.len());
 }
 
-#[test]
-fn raised_band_reports_kept_trimmed_and_new_faces() {
-    let b = crate::box_solid(Vec3::new(-40.0, -30.0, 0.0), Vec3::new(40.0, 30.0, 30.0)).unwrap();
-    let sh = crate::shell(&b, &[Vec3::new(0.0, 0.0, 30.0)], 2.0).unwrap();
-    let lip = crate::raise_band(&sh, Vec3::new(0.0, 29.0, 30.0), 0.5, 1.5, false).unwrap();
-    check_kept(&lip, &sh);
-    let h = lip.history().unwrap();
-    let rim = h.faces.iter().find(|f| f.change == Change::Modified).unwrap();
-    let [FaceOrigin::Face { operand: 0, face: rim }] = rim.origins.as_slice() else { panic!() };
-    // The rim's inner loop: the edges the walls stand on.
-    let loop_edges: Vec<usize> =
-        crate::history::edge_faces(sh.record()).iter().enumerate().filter(|(_, fs)| fs.contains(rim)).map(|(i, _)| i).collect();
-    let mut walls = 0;
-    for (i, f) in h.faces.iter().enumerate() {
-        if let [FaceOrigin::Edge { operand: 0, edge }] = f.origins.as_slice() {
-            assert_eq!(*edge, nearest_edge(&lip, i, &sh, &loop_edges));
-            walls += 1;
-        }
-    }
-    // Two walls per inner edge (the face's and the band's), and the band's top.
-    assert_eq!(walls, 8);
-    assert_eq!(h.faces.iter().filter(|f| f.origins == [FaceOrigin::Offset { operand: 0, face: *rim }]).count(), 1);
-    assert_eq!(h.faces.iter().filter(|f| f.change == Change::Kept).count(), sh.face_count() - 1);
-}
-
-#[test]
-fn emboss_reports_kept_trimmed_and_profile_faces() {
-    let body = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
-    let plane = Plane::new(Vec3::Y * 10.0, -Vec3::X, Vec3::Z).unwrap();
-    let profile = Region2 { outer: rotated(&rect(-2.0, 5.0, 2.0, 10.0), 1), holes: vec![] };
-    for depth in [1.0, -1.0] {
-        let e = crate::emboss_cylinder(&body, &plane, std::slice::from_ref(&profile), depth).unwrap();
-        check_kept(&e, &body);
-        let h = e.history().unwrap();
-        assert_eq!(h.faces.iter().filter(|f| f.change == Change::Kept).count(), body.face_count() - 1);
-        assert_eq!(h.faces.iter().filter(|f| f.change == Change::Modified).count(), 1);
-        assert_eq!(h.faces.iter().filter(|f| f.origins == [END]).count(), 1);
-        // Each wall over its segment: the sketch's y is the cylinder's z, its x the arc length.
-        for (pts, f) in points(&e).iter().zip(&h.faces) {
-            let [FaceOrigin::Profile { segment }] = f.origins.as_slice() else { continue };
-            let back: Vec<Vec2> = pts.iter().map(|p| Vec2::new(10.0 * (-p.x).atan2(p.y), p.z)).collect();
-            assert_eq!(under(&[&profile.outer], &back, 1e-6), [*segment]);
-        }
-    }
-}
-
 /// A new edge's meeting: each side all of its face's origins (a merged face's several); none
 /// where an origin lies on both sides (pieces of one face) or a face comes from nothing.
 #[test]

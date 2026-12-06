@@ -22,10 +22,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_engine::geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::SolveApp;
 use crate::gpu::{MotionRows, Motions, UNMOVED_SLOT};

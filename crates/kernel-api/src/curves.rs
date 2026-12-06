@@ -4,11 +4,11 @@
 //! values are the record's (`solidcore_record::brep`, `solidcore_record::curve_query`,
 //! `solidcore_record::projection`), so the application holds no kernel type.
 
+use cad_values::{Plane, Seg2, Vec2};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
-use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
+use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
-use solidcore_record::{Plane, Seg2, Vec2};
 
 use crate::Backend;
 
@@ -52,12 +52,31 @@ pub trait Curves: Backend {
     /// The point of `curve` nearest the ray from `origin` along `direction`, within `tolerance`.
     fn closest_to_ray(&self, curve: &Curve, origin: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<Option<CurveRayPoint>, CurveRefused>;
     /// Exact arc length of `curve` over `interval` (or its natural range when `None`).
+    /// The interval of an edge on its own curve: `interval` is the edge's on `nurbs`, its NURBS
+    /// form, where it has one, and the answer is the same span in `curve`'s own parameter (a
+    /// circle's angles, a line's fraction). `None` where the two forms cannot be matched.
+    fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]>;
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused>;
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;
     /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused>;
+    /// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their
+    /// common domain: a certified bound, every rounding counted. For a caller that fits a curve
+    /// of its own and must know it lies within a tolerance of what it fits.
+    fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused>;
+    /// `curve` (a clamped spline) refitted as a clamped spline of `degree` on `[0, 1]` within
+    /// `tolerance` of it at every parameter, through its ends (leaving along `start`, reaching
+    /// along `end`, where given), with the certified bound of how far it is from `curve`.
+    fn rebuild_within(
+        &self,
+        curve: &Curve,
+        degree: usize,
+        tolerance: f64,
+        start: Option<[f64; 3]>,
+        end: Option<[f64; 3]>,
+    ) -> Result<(Curve, f64), CurveRefused>;
     /// Splines through `p` (closed when `periodic`), each at most `limit` points.
     fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused>;
     /// Whether `n` control points of `degree` with explicit clamped `knots` and positive `weights`
@@ -77,13 +96,68 @@ pub trait Curves: Backend {
     fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused>;
     /// The natural fit's Hermite pieces through `p`, keeping its chord-length parameters.
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused>;
+    /// Exact closest point on a non-rational planar B-spline, including active basis weights and
+    /// unit left normal; `None` for rational splines or invalid inputs.
+    fn bspline_closest(
+        &self,
+        ctrl: &[Vec2],
+        degree: u8,
+        periodic: bool,
+        knots: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        q: Vec2,
+    ) -> Option<PlanarBsplineClosest>;
+    /// Exact squared distance from `q` to the axis-aligned bounding box of `seg`'s control points
+    /// (a guaranteed lower bound on `min_t |q - seg(t)|^2` for convex-hull segments).
+    fn seg_ctrl_aabb_dist2(&self, seg: &Seg2, q: Vec2) -> f64;
     /// Whether `new` are `old` in order, each within `within`, spending at most `work` steps. False
     /// includes an ambiguous match and exhausted work; it never means the two are equal.
     fn ordered_nearby_points(&self, old: &[Vec2], new: &[Vec2], within: f64, work: usize) -> Result<bool, CurveRefused>;
     /// The point of pcurve `c` at `t`; `None` outside its interval or for a malformed record.
     fn pcurve_eval(&self, c: &Curve2, t: f64) -> Option<[f64; 2]>;
+    /// The points of `curve` at each of the parameters `ts`, exactly, on the curve's own
+    /// parameter (a traced intersection curve's included); `None` in a place whose parameter is
+    /// not finite or where the curve gives no point, and `None` altogether for a curve the kernel
+    /// cannot evaluate.
+    fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>>;
     /// Sketch segment `seg` placed in space on `plane` (sketch x, y and zero) as the record's
     /// curve; `None` for a zero-sweep arc, a conic whose weight is not finite and positive, or a
     /// Bézier of a degree the record does not hold.
     fn seg_curve(&self, seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused>;
+
+    /// A planar B-spline in the kernel's own form, held for repeated calls.
+    type Spline: Clone + std::fmt::Debug;
+    /// The highest degree the kernel holds a spline of.
+    fn spline_max_degree(&self) -> usize;
+    /// The planar spline of `degree`, `knots` and `control` points (unweighted); the kernel's own
+    /// checks only.
+    fn spline(&self, degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Result<Self::Spline, CurveRefused>;
+    /// The spline's degree.
+    fn spline_degree(&self, spline: &Self::Spline) -> usize;
+    /// The spline's knots.
+    fn spline_knots(&self, spline: &Self::Spline) -> Vec<f64>;
+    /// The spline's control points.
+    fn spline_control(&self, spline: &Self::Spline) -> Vec<[f64; 2]>;
+    /// The spline's point at `u` (`from_left`: at a knot, the span that starts there rather than
+    /// the one that ends there); refused for `u` outside the knot range.
+    fn spline_point(&self, spline: &Self::Spline, u: f64, from_left: bool) -> Result<[f64; 2], CurveRefused>;
+    /// The derivatives of the spline at `u`, orders 0 (the point) to `order`.
+    fn spline_derivatives(&self, spline: &Self::Spline, u: f64, order: usize, from_left: bool) -> Result<Vec<[f64; 2]>, CurveRefused>;
+    /// The knot span of `degree` that `knots` hold `u` in (the end spans for a parameter at or
+    /// past an end); `None` where the knots are not a knot vector or too few for the degree.
+    fn knot_span(&self, degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<usize>;
+    /// The knot span of `u` and the `degree + 1` basis functions not zero on it; `None` where the
+    /// kernel refuses.
+    fn basis_functions(&self, degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<(usize, Vec<f64>)>;
+    /// How far apart two splines of the same domain are at the same parameter, at most: a
+    /// certified bound, every rounding counted.
+    fn spline_distance_bound(&self, a: &Self::Spline, b: &Self::Spline) -> Result<f64, CurveRefused>;
+    /// The spline's polynomial pieces between knots, each a Bezier spline, in order.
+    fn spline_bezier_pieces(&self, spline: &Self::Spline) -> Result<Vec<Self::Spline>, CurveRefused>;
+    /// The spline over `range` only, each end held `degree + 1` times by the knots.
+    fn spline_clamped(&self, spline: &Self::Spline, range: [f64; 2]) -> Result<Self::Spline, CurveRefused>;
+    /// The spline cut at `u` into the part before and the part after.
+    fn spline_split(&self, spline: &Self::Spline, u: f64) -> Result<(Self::Spline, Self::Spline), CurveRefused>;
+    /// The spline reduced by one degree, whatever it moves; `None` where the kernel gives none.
+    fn spline_degree_reduced(&self, spline: &Self::Spline) -> Option<Self::Spline>;
 }

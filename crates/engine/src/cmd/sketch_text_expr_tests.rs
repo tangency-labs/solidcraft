@@ -1,8 +1,9 @@
 //! A sketch text's height, place, angle and spacing can be expressions of the design's parameters: the
 //! text keeps the expression, follows the parameters, and a number typed instead replaces it.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::LinkSource;
 
@@ -627,6 +628,39 @@ fn a_texts_words_show_a_number_parameter_and_follow_it() {
     assert!(e.contains("Text"), "{e}");
     no_trouble(&s);
     assert_eq!(words(&s, &link), "90.0 / 30°");
+}
+
+/// #26038: a text's words can read a text parameter built from a count (`code` is
+/// `"STRIP-" + k`): a change of the count relabels the text, and its cut follows in the same
+/// rebuild, also after a save, as if the words had been typed.
+#[test]
+fn a_texts_words_follow_a_text_parameter_built_from_a_count() {
+    let typed = |words: &str| {
+        let mut s = Session::default();
+        block_with_text(&mut s, json!({"text": words}));
+        no_trouble(&s);
+        volume(&mut s)
+    };
+    let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6, "{what}: {a} against {b} typed");
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "code", "expression": "\"STRIP-\" + k", "unit": "text"}));
+    let r = block_with_text(&mut s, json!({"text_expression": "code"}));
+    let link = r["link"].as_str().unwrap().to_string();
+    no_trouble(&s);
+    assert_eq!(words(&s, &link), "STRIP-4");
+    let four = typed("STRIP-4");
+    same(volume(&mut s), four, "STRIP-4");
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "7"}));
+    no_trouble(&s);
+    assert_eq!(words(&s, &link), "STRIP-7");
+    let seven = typed("STRIP-7");
+    assert!((four - seven).abs() > 1e-3, "the two codes cut different volumes: {four} and {seven}");
+    same(volume(&mut s), seven, "STRIP-7");
+    let mut again = reopened(&s);
+    no_trouble(&again);
+    same(volume(&mut again), seven, "STRIP-7 reopened");
 }
 
 #[test]

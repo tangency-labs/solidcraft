@@ -12,9 +12,9 @@
 //! With Create Hole › Several holes on one face (#12480), each hole on a face has its own marker:
 //! a drag moves that hole only (onto a face with other holes too) and a click takes that one out.
 
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, len, vec3_of};
 use crate::SolveApp;

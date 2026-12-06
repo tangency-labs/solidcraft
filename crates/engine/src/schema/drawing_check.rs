@@ -19,7 +19,7 @@ pub struct CheckParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
-    /// A dimension, balloon or note whose reference isn't found.
+    /// A dimension, balloon, note or placed symbol whose reference isn't found.
     Lost,
     /// One whose reference is found more than once.
     Ambiguous,
@@ -35,13 +35,21 @@ pub enum FindingKind {
     OutOfDate,
     /// A view with nothing to measure.
     NothingShown,
-    /// A title block field with no value.
+    /// A title block's field with no value, or a placed symbol's.
     EmptyField,
     /// A parts list row no balloon points at.
     NotBallooned,
     /// A view outside its sheet's drawing space or over its title block, or another object off the
     /// paper.
     OutsideSheet,
+    /// A view whose boundary shares paper area with another view on its sheet.
+    OverlappingViews,
+    /// A feature control frame naming a datum letter no datum feature on the drawing has.
+    MissingDatum,
+    /// A feature control frame whose grammar the drawing's standard or its pick refuses.
+    InvalidFrame,
+    /// A datum feature whose letters another datum feature has too.
+    DuplicateDatum,
 }
 
 impl FindingKind {
@@ -58,6 +66,10 @@ impl FindingKind {
         FindingKind::EmptyField,
         FindingKind::NotBallooned,
         FindingKind::OutsideSheet,
+        FindingKind::OverlappingViews,
+        FindingKind::MissingDatum,
+        FindingKind::InvalidFrame,
+        FindingKind::DuplicateDatum,
     ];
 }
 
@@ -73,6 +85,8 @@ pub enum CheckedKind {
     CentreMark,
     Balloon,
     Note,
+    /// A placed symbol: its id is the placement's.
+    Symbol,
     Table,
     Image,
     /// A sheet's title block: its id is the sheet's.
@@ -80,6 +94,8 @@ pub enum CheckedKind {
     /// A view's label: its id is the view's.
     ViewLabel,
     RevisionTag,
+    FeatureFrame,
+    DatumFeature,
 }
 
 /// The record a finding names.

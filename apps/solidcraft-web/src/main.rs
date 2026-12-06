@@ -30,6 +30,8 @@ mod linked;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
+mod pen_detection;
+#[cfg(any(target_arch = "wasm32", test))]
 mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
@@ -1692,6 +1694,7 @@ mod web {
                     canvas,
                     options,
                     Box::new(move |cc| {
+                        solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
@@ -1702,18 +1705,24 @@ mod web {
                             // browser's files window. A command that reads another kind of file
                             // (Insert DXF or SVG, an image, a mesh, settings) gets a file dialog
                             // offering that kind, and runs on the picked file.
-                            pick_open: Some(Box::new(move |exts: &[&str]| match disk::open_route(disk::supported(), exts) {
-                                disk::OpenRoute::Disk => Box::pin(disk::pick_open(&opener)),
-                                disk::OpenRoute::Upload => Box::pin(files::pick_upload(&opener, exts)),
-                                disk::OpenRoute::Panel => {
-                                    panel.panel.set(true);
-                                    Box::pin(std::future::ready(None))
+                            pick_open: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+                                // The browser offers the files of every group the command names: its
+                                // dialog has one list of types, not a filter per kind of file.
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
+                                let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
+                                match disk::open_route(disk::supported(), &exts) {
+                                    disk::OpenRoute::Disk => Box::pin(disk::pick_open(&opener)),
+                                    disk::OpenRoute::Upload => Box::pin(files::pick_upload(&opener, &exts)),
+                                    disk::OpenRoute::Panel => {
+                                        panel.panel.set(true);
+                                        Box::pin(std::future::ready(None))
+                                    }
                                 }
                             })),
                             // A design is saved to a file the user picks, or kept in the browser
                             // where the browser can't pick one; everything else is downloaded.
                             pick_save: Some(Box::new(move |name: &str, exts: &[&str]| {
-                                let design = exts.contains(&solidcraft_engine::io::DESIGN_EXT);
+                                let design = exts.contains(&solidcraft_engine::io::DESIGN_EXT) || exts.contains(&solidcraft_engine::io::DRAWING_EXT);
                                 match disk::save_target(disk::supported(), design) {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
@@ -1795,6 +1804,7 @@ mod web {
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
+                        crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
@@ -1865,6 +1875,9 @@ mod web {
 fn main() {
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
     // The same wasm runs the Forms compute worker (`compute-worker.js` starts it in a worker): there
     // it answers the page's checks, previews and transforms, with no window, UI or GPU.
     if compute_worker::start() {

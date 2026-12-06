@@ -165,7 +165,7 @@ mod tests {
     /// ([`solidcraft_kernel::Body::keeping_plans`]). A tolerance a bit off would plan it again.
     #[test]
     fn normal_and_the_reference_mesh_take_the_kernels_display_tolerance() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         for size in [0.2, 1.0, 37.5, 1200.0] {
             let n = DisplayQuality::Normal;
             let normal = solidcraft_kernel::MeshTolerance { chord: n.chord(size), angle: Some(n.angle()) };
@@ -181,7 +181,7 @@ mod tests {
     /// closer to the surface, and the reference mesh the model reads never changes.
     #[test]
     fn each_level_has_its_own_plan_and_the_reference_mesh_stays() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 50.0).unwrap();
         let mb = crate::ModelBody::new("Body1".into(), body, 1);
         let reference = mb.mesh();

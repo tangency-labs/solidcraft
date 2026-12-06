@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -80,6 +81,124 @@ fn mm(boxes: &[[i64; 6]]) -> Vec<[i64; 6]> {
     let mut out: Vec<[i64; 6]> = boxes.iter().map(|b| b.map(|v| v * 1000)).collect();
     out.sort_unstable();
     out
+}
+
+/// The same wrapper file and occurrence IDs can read different bodies from a dependency it
+/// left out. A coordinate saved on the old linked part must not appear healthy after that read.
+#[test]
+fn a_route_anchor_refuses_replacement_through_an_unchanged_link_file() {
+    let dir = scratch("route-transitive");
+    let leaf = dir.join("Leaf.sc");
+    let wrapper = dir.join("Wrapper.sc");
+    let make_leaf = |x: i32, width: i32| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"corner": [x, 0, 0], "length": width, "width": 4, "height": 6}));
+        run(&mut source, "file.save", json!({"path": leaf}));
+    };
+    make_leaf(0, 20);
+    let mut source = Session::default();
+    run(&mut source, "component.insert_design", json!({"path": leaf, "name": "Leaf"}));
+    run(&mut source, "file.save", json!({"path": wrapper, "linked_bodies": false}));
+
+    let mut host = Session::default();
+    let linked = run(&mut host, "component.insert_design", json!({"path": wrapper, "name": "Wrapper", "structure": true}));
+    let link = linked["component"].as_u64().unwrap();
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "Leaf:1", "point": [20, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    let before = host.doc.cable_routes[0].anchors[0].clone();
+    let digest = host.doc.links[&link].file_sha256.clone();
+    assert_eq!(boxes(&host), mm(&[[0, 0, 0, 20, 4, 6]]));
+    run(&mut host, "component.relink", json!({"component": link, "path": wrapper}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at", "a no-op read does not break the route");
+
+    make_leaf(50, 30);
+    let reread = run(&mut host, "component.relink", json!({"component": link, "path": wrapper}));
+    assert_eq!(reread["geometry_changed"], true, "{reread}");
+    assert_eq!(boxes(&host), mm(&[[50, 0, 0, 80, 4, 6]]));
+    assert_eq!(host.doc.links[&link].file_sha256, digest);
+    assert_eq!(host.occurrence_placement(&before.occurrence).unwrap().component, before.component);
+    let after = run(&mut host, "route.list", json!({}));
+    assert_eq!(after["routes"][0]["anchors"][0]["reason"], "source", "{after}");
+    run(&mut host, "edit.undo", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+}
+
+/// Switching the selected source configuration is a rebind, even if the two rows happen
+/// to produce identical bodies. Ordinary reopening must leave that binding intact.
+#[test]
+fn a_route_anchor_pins_the_selected_link_configuration() {
+    let dir = scratch("route-configuration");
+    let part = dir.join("Part.sc");
+    let assembly = dir.join("Assembly.sc");
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
+    run(&mut source, "solid.box", json!({"length": "L", "width": 4, "height": 6}));
+    run(&mut source, "config.configure", json!({"params": ["L"]}));
+    run(&mut source, "config.row", json!({"name": "Alternative", "values": {"L": "20 mm"}}));
+    run(&mut source, "file.save", json!({"path": part}));
+
+    let mut host = Session::default();
+    let linked = run(&mut host, "component.insert_design", json!({"path": part, "configuration": "Default"}));
+    let component = linked["component"].as_u64().unwrap();
+    let occurrence = linked["occurrence"].as_u64().unwrap();
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": [occurrence], "point": [20, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    run(&mut host, "file.save", json!({"path": assembly}));
+    let mut host = open(&assembly);
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+    let changed = run(&mut host, "component.relink", json!({"component": component, "path": part, "configuration": "Alternative"}));
+    assert_eq!(changed["geometry_changed"], false, "the rows have identical bodies: {changed}");
+    let listed = run(&mut host, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][0]["reason"], "source", "{listed}");
+}
+
+/// A STEP file linked by Insert STEP keeps its payload as the link's own text: the file's
+/// fingerprint pins source and payload together, so an anchor on it is made, kept and broken
+/// like any other linked source, instead of being refused for a records digest it cannot have.
+#[test]
+fn a_route_anchor_pins_a_directly_linked_step_file_by_its_own_fingerprint() {
+    let dir = scratch("route-step");
+    let step = dir.join("bracket.step");
+    let make_bracket = |corner: i32| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"corner": [corner, 0, 0], "length": 20, "width": 4, "height": 6}));
+        run(&mut source, "file.export", json!({"path": step}));
+    };
+    make_bracket(0);
+    let mut host = Session::default();
+    let linked = run(&mut host, "file.insert_step", json!({"path": step}));
+    let component = linked["component"].as_u64().unwrap();
+    let occurrence = linked["occurrence"].as_u64().unwrap();
+    assert!(host.doc.links[&component].file_sha256.is_some(), "the STEP link keeps its file fingerprint");
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": [occurrence], "point": [10, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+    run(&mut host, "component.update_links", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at", "an unchanged read keeps the route");
+
+    // The same file path with other contents: a re-sourced link, and the anchor breaks
+    // rather than standing on a part the anchor was not made against.
+    make_bracket(50);
+    run(&mut host, "component.update_links", json!({}));
+    let after = run(&mut host, "route.list", json!({}));
+    assert_eq!(after["routes"][0]["anchors"][0]["reason"], "source", "{after}");
+    run(&mut host, "edit.undo", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
 }
 
 /// A bill of materials as (part number, count), in its order.
@@ -2367,5 +2486,236 @@ fn a_side_whose_origin_is_lost_on_a_moving_copy_is_left_out_and_says_so() {
     let solved = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
     let id = s.doc.assembly.joints[at].id;
     assert!(solved.errors.iter().any(|(j, _, why)| *j == id && why.contains("can't be found")), "{:?}", solved.errors);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #25326: Insert Design with `structure: true` keeps a mesh body on its own subcomponent with
+/// its component-frame offset so every placement of that subcomponent shows its mesh at the right
+/// position, and `update_links` / `link_mode` keep the mesh ownership in sync.
+#[test]
+fn insert_design_with_structure_keeps_mesh_bodies_on_their_subcomponents_and_placements() {
+    fn cube_stl() -> String {
+        let tris = [
+            // z = 0, z = 10
+            ([0, 0, 0], [10, 10, 0], [10, 0, 0]),
+            ([0, 0, 0], [0, 10, 0], [10, 10, 0]),
+            ([0, 0, 10], [10, 0, 10], [10, 10, 10]),
+            ([0, 0, 10], [10, 10, 10], [0, 10, 10]),
+            // y = 0, y = 10
+            ([0, 0, 0], [10, 0, 0], [10, 0, 10]),
+            ([0, 0, 0], [10, 0, 10], [0, 0, 10]),
+            ([0, 10, 0], [10, 10, 10], [10, 10, 0]),
+            ([0, 10, 0], [0, 10, 10], [10, 10, 10]),
+            // x = 0, x = 10
+            ([0, 0, 0], [0, 0, 10], [0, 10, 10]),
+            ([0, 0, 0], [0, 10, 10], [0, 10, 0]),
+            ([10, 0, 0], [10, 10, 10], [10, 0, 10]),
+            ([10, 0, 0], [10, 10, 0], [10, 10, 10]),
+        ];
+        let mut s = String::from("solid cube\n");
+        for (a, b, c) in tris {
+            s.push_str(&format!(
+                "facet normal 0 0 0\nouter loop\nvertex {} {} {}\nvertex {} {} {}\nvertex {} {} {}\nendloop\nendfacet\n",
+                a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+            ));
+        }
+        s.push_str("endsolid cube\n");
+        s
+    }
+
+    let dir = scratch("mesh-structure");
+    let stl = dir.join("cube.stl");
+    let source_path = dir.join("meshpart.sc");
+    std::fs::write(&stl, cube_stl()).unwrap();
+
+    let mut src = Session::default();
+    src.doc_mut().name = "meshpart".into();
+    run(&mut src, "file.insert_mesh", json!({"path": stl}));
+    let cube_occ = src.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+    run(&mut src, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, -20], "body_name": "Anchor"}));
+    run(&mut src, "occurrence.copy", json!({"occurrence": cube_occ, "translate": [30, 0, 0]}));
+    run(&mut src, "file.save_as", json!({"path": source_path}));
+
+    let mut asm = Session::default();
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": source_path, "structure": true}));
+    let top = inserted["component"].as_u64().unwrap();
+    let cube_comp = component(&asm, "cube");
+
+    let mesh_boxes = |s: &Session| -> Vec<[i64; 6]> {
+        let world = s.world_state().unwrap();
+        let mut boxes: Vec<[i64; 6]> = world
+            .bodies
+            .iter()
+            .filter(|b| b.body.is_mesh())
+            .map(|b| {
+                let bb = b.mesh_bounds();
+                [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(|v| v.round() as i64)
+            })
+            .collect();
+        boxes.sort();
+        boxes
+    };
+
+    // Exact #25326 expectation: 3 bodies total, both cube mesh placements at [0..10] and [30..40],
+    // and the mesh body belongs to the `cube` subcomponent rather than `meshpart`'s root.
+    assert_eq!(asm.world_state().unwrap().bodies.len(), 3);
+    assert_eq!(mesh_boxes(&asm), vec![[0, 0, 0, 10, 10, 10], [30, 0, 0, 40, 10, 10]]);
+    let state = asm.model.state();
+    let base_mesh = state.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
+    assert_eq!(asm.doc.model_body_component(base_mesh), cube_comp, "mesh body sits on the cube subcomponent");
+    let base_solid = state.bodies.iter().find(|b| !b.body.is_mesh()).unwrap();
+    assert_eq!(asm.doc.model_body_component(base_solid), top, "Anchor stays on meshpart root");
+
+    // Non-origin first placement + Update Links: moving cube:1 to [10,0,0] and cube:2 to [40,0,0]
+    // updates the mesh body's component-frame offset and both placements cleanly.
+    let mut src2 = Session::default();
+    src2.doc_mut().name = "meshpart".into();
+    run(&mut src2, "file.insert_mesh", json!({"path": stl}));
+    let first_occ = src2.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+    run(&mut src2, "occurrence.ground", json!({"occurrence": first_occ, "grounded": false}));
+    run(&mut src2, "occurrence.move", json!({"occurrence": first_occ, "translate": [10, 0, 0]}));
+    run(&mut src2, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, -20], "body_name": "Anchor"}));
+    run(&mut src2, "occurrence.copy", json!({"occurrence": first_occ, "translate": [30, 0, 0]}));
+    run(&mut src2, "file.save_as", json!({"path": source_path}));
+
+    run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(mesh_boxes(&asm), vec![[10, 0, 0, 20, 10, 10], [40, 0, 0, 50, 10, 10]]);
+
+    // Toggling structure: false -> true keeps both placements and cleans up / restores ownership.
+    run(&mut asm, "component.link_mode", json!({"component": top, "structure": false}));
+    assert_eq!(asm.world_state().unwrap().bodies.len(), 3);
+    assert_eq!(mesh_boxes(&asm), vec![[10, 0, 0, 20, 10, 10], [40, 0, 0, 50, 10, 10]]);
+    assert!(asm.doc.body_components.is_empty() && asm.doc.body_offsets.is_empty());
+
+    run(&mut asm, "component.link_mode", json!({"component": top, "structure": true}));
+    assert_eq!(asm.world_state().unwrap().bodies.len(), 3);
+    assert_eq!(mesh_boxes(&asm), vec![[10, 0, 0, 20, 10, 10], [40, 0, 0, 50, 10, 10]]);
+    let cube_comp = component(&asm, "cube");
+    let state = asm.model.state();
+    let base_mesh = state.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
+    assert_eq!(asm.doc.model_body_component(base_mesh), cube_comp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn insert_design_carries_body_groups_through_save_collisions_updates_and_structure() {
+    let dir = scratch("body-groups");
+    let house_path = dir.join("house.sc");
+    let asm_path = dir.join("assembly.sc");
+
+    // 1. Exact #26207 scenario plus nested subgroup, group name containing '/', and an ungrouped body.
+    let mut house = Session::default();
+    house.doc_mut().name = "house".into();
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Wall"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [20, 0, 5], "operation": "new", "body_name": "Floor"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [40, 0, 5], "operation": "new", "body_name": "Rafter"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [60, 0, 5], "operation": "new", "body_name": "Trim"}));
+    run(&mut house, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [80, 0, 5], "operation": "new", "body_name": "Yard"}));
+    let structure_id =
+        run(&mut house, "browser.group", json!({"folder": "bodies", "name": "Structure", "items": ["Wall", "Floor"]}))["group"].as_u64().unwrap();
+    run(&mut house, "browser.group", json!({"folder": "bodies", "name": "Roof", "parent": structure_id, "items": ["Rafter"]}));
+    run(&mut house, "browser.group", json!({"folder": "bodies", "name": "Walls/Trim", "items": ["Trim"]}));
+    run(&mut house, "file.save_as", json!({"path": house_path}));
+
+    let mut asm = Session::default();
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": house_path}));
+    let comp = inserted["component"].as_u64().unwrap();
+
+    fn groups_of(s: &Session, c: u64) -> Vec<&solidcraft_doc::BrowserGroup> {
+        s.doc.browser_groups.iter().filter(|g| g.component == c && g.folder == "bodies").collect()
+    }
+    let groups = groups_of(&asm, comp);
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    let structure = groups.iter().find(|g| g.name == "Structure").expect("Structure group");
+    let roof = groups.iter().find(|g| g.name == "Roof").expect("Roof subgroup");
+    let slash_group = groups.iter().find(|g| g.name == "Walls/Trim").expect("group name with / preserved literally");
+    assert_eq!(structure.parent, None);
+    assert_eq!(roof.parent, Some(structure.id));
+    assert_eq!(slash_group.parent, None);
+    let structure_items: Vec<&str> = structure.item_keys().collect();
+    assert_eq!(structure_items, vec!["Wall", "Floor"]);
+    assert_eq!(roof.item_keys().collect::<Vec<_>>(), vec!["Rafter"]);
+    assert_eq!(slash_group.item_keys().collect::<Vec<_>>(), vec!["Trim"]);
+    assert!(asm.doc.group_of_item(comp, "bodies", "Yard").is_none(), "ungrouped body stays loose");
+
+    // Save and reload the assembly: groups persist verbatim.
+    run(&mut asm, "file.save_as", json!({"path": asm_path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": asm_path}));
+    let reloaded = groups_of(&reopened, comp);
+    assert_eq!(reloaded.len(), 3, "{reloaded:?}");
+    assert_eq!(reloaded.iter().find(|g| g.name == "Structure").unwrap().item_keys().collect::<Vec<_>>(), vec!["Wall", "Floor"]);
+
+    // 2. Unchanged Update Links is a no-op (no duplicate groups or items).
+    let before_groups = asm.doc.browser_groups.clone();
+    let unchanged = run(&mut asm, "component.update_links", json!({}));
+    assert!(unchanged["updated"].as_array().unwrap().is_empty(), "unchanged link should not report updated: {unchanged}");
+    assert_eq!(asm.doc.browser_groups, before_groups);
+
+    // 3. Removing a body from an inherited group in the assembly persists across save/reopen and
+    //    Update Links, while adding a new grouped body, grouping a previously loose source body
+    //    (Yard), and deleting an old one in house.sc updates the group.
+    run(&mut asm, "browser.move", json!({"component": comp, "folder": "bodies", "items": ["Wall"], "group": null}));
+    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall was ungrouped locally");
+    let unchanged_after_ungroup = run(&mut asm, "component.update_links", json!({}));
+    assert!(
+        unchanged_after_ungroup["updated"].as_array().unwrap().is_empty(),
+        "local ungroup should not be overwritten by unchanged Update Links: {unchanged_after_ungroup}"
+    );
+    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall stays ungrouped after Update Links");
+
+    // Reopen after local ungrouping so the persisted `group_path` baseline is exercised too.
+    run(&mut asm, "file.save_as", json!({"path": asm_path}));
+    let mut asm = Session::default();
+    run(&mut asm, "doc.open", json!({"path": asm_path}));
+
+    run(&mut house, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [100, 0, 5], "operation": "new", "body_name": "Chimney"}));
+    run(&mut house, "browser.move", json!({"folder": "bodies", "items": ["Chimney", "Yard"], "group": structure_id}));
+    run(&mut house, "selection.delete", json!({"items": [{"type": "body", "name": "Floor"}]}));
+    run(&mut house, "file.save_as", json!({"path": house_path}));
+
+    let updated = run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().unwrap().len(), 1, "{updated}");
+    let structure = groups_of(&asm, comp).into_iter().find(|g| g.name == "Structure").unwrap();
+    let mut structure_names: Vec<&str> = structure.item_keys().collect();
+    structure_names.sort_unstable();
+    assert_eq!(structure_names, vec!["Chimney", "Yard"], "both newly added Chimney and newly grouped Yard join Structure");
+    assert!(asm.doc.group_of_item(comp, "bodies", "Wall").is_none(), "Wall stays ungrouped when Yard and Chimney join Structure");
+
+    // 4. Body-name collision in the host assembly puts the disambiguated body name into Structure.
+    let mut collided = Session::default();
+    run(&mut collided, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [-30, 0, 5], "operation": "new", "body_name": "Wall"}));
+    let comp2 = run(&mut collided, "component.insert_design", json!({"path": house_path}))["component"].as_u64().unwrap();
+    let structure2 = groups_of(&collided, comp2).into_iter().find(|g| g.name == "Structure").unwrap();
+    let names2: Vec<&str> = structure2.item_keys().collect();
+    assert_eq!(names2.len(), 3, "{names2:?}");
+    assert!(names2.iter().any(|n| *n != "Wall" && n.starts_with("Wall")), "disambiguated Wall name in group: {names2:?}");
+    assert!(names2.contains(&"Yard"));
+    assert!(names2.contains(&"Chimney"));
+    let st2 = collided.model.state();
+    for item in &names2 {
+        assert!(st2.body(item).is_some(), "group item {item} must match a live body in the assembly");
+    }
+
+    // 5. Subcomponent structure (`structure: true`) places each body's group on its own subcomponent.
+    let sub_path = dir.join("subhouse.sc");
+    let mut sub_src = Session::default();
+    sub_src.doc_mut().name = "subhouse".into();
+    run(&mut sub_src, "component.create", json!({"name": "Wing"}));
+    let wing = component(&sub_src, "Wing");
+    run(&mut sub_src, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Beam"}));
+    run(&mut sub_src, "browser.group", json!({"component": wing, "folder": "bodies", "name": "Framing", "items": ["Beam"]}));
+    run(&mut sub_src, "file.save_as", json!({"path": sub_path}));
+
+    let mut sub_asm = Session::default();
+    let top = run(&mut sub_asm, "component.insert_design", json!({"path": sub_path, "structure": true}))["component"].as_u64().unwrap();
+    let wing_in_asm = component(&sub_asm, "Wing");
+    assert!(groups_of(&sub_asm, top).is_empty(), "root component should not own subcomponent's group");
+    let wing_groups = groups_of(&sub_asm, wing_in_asm);
+    assert_eq!(wing_groups.len(), 1, "{wing_groups:?}");
+    assert_eq!(wing_groups[0].name, "Framing");
+    assert_eq!(wing_groups[0].item_keys().collect::<Vec<_>>(), vec!["Beam"]);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

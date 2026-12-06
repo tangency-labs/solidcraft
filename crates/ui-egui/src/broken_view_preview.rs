@@ -1,12 +1,12 @@
 //! W36's runnable interaction harness, backed by the real read-only engine command.
 //! Temporary sample geometry only: this is not a Drawing workspace or a file format.
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use solidcore_record::Vec2;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::drawing_break::{Band, BreakMap};
 use solidcraft_engine::geom::drawing_view::Scale;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::schema::drawing_break::{BreakBand, PreviewParams, PreviewResult};
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_text::tr_label as tr;
 

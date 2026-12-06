@@ -193,4 +193,83 @@ mod tests {
         // (3, 1) and (3, 2) in a 4-wide image.
         assert_eq!(white, vec![7, 11]);
     }
+
+    #[test]
+    fn surface_configuration_rejects_validation_errors() {
+        use crate::painter::surface_configuration_succeeded;
+
+        assert!(surface_configuration_succeeded(None));
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!surface_configuration_succeeded(Some(error)));
+        assert!(surface_configuration_succeeded(None), "a later successful configure can draw again");
+    }
+
+    /// #25281: a refused configure sets the surface's flag and keeps frames from being taken;
+    /// the next successful configure clears it and drawing resumes.
+    #[test]
+    fn a_refused_configure_skips_frames_until_one_succeeds() {
+        use crate::painter::{record_configure, surface_configuration_succeeded};
+
+        let mut config_failed = false;
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!record_configure(&mut config_failed, surface_configuration_succeeded(Some(error))), "no frame after a refusal");
+        assert!(config_failed, "the refusal is remembered, so the next frame configures again first");
+        assert!(record_configure(&mut config_failed, surface_configuration_succeeded(None)), "a frame after success");
+        assert!(!config_failed, "success clears the flag");
+    }
+
+    /// #25217: the UI's frame uploaded on a lost device skips the frame instead of ending the app
+    /// with egui-wgpu's "Failed to create staging buffer". Needs a graphics adapter; skipped
+    /// without one.
+    #[test]
+    fn the_ui_frame_uploaded_on_a_lost_device_is_skipped_without_a_panic() {
+        use crate::wgpu;
+        use egui::epaint::{ClippedPrimitive, Mesh, Primitive, Rect, pos2};
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            eprintln!("no graphics device: skipped");
+            return;
+        };
+        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), Color32::RED);
+        let primitives = vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh) }; 4];
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(
+            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_some(),
+            "a working device uploads"
+        );
+        device.destroy();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // egui-wgpu gets no staging buffer on it and panics (renderer.rs, as reported): caught.
+        assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_none());
+    }
+
+    /// #14544: a driver reset during a frame is met by a texture upload or the present, where
+    /// wgpu-core unwraps the driver's `Lost` (`PendingWrites::activate`), which ended the app. The
+    /// frame is skipped instead; any other panic still carries on. A driver reset can't be made in
+    /// a test (`destroy` loses the device inside wgpu, which then refuses the write without the
+    /// unwrap), so the frame panics as wgpu-core does.
+    #[test]
+    fn a_frame_that_meets_a_driver_reset_is_skipped_and_other_panics_carry_on() {
+        use crate::painter::survive_device_loss;
+        #[derive(Debug)]
+        struct Lost;
+        #[derive(Debug)]
+        struct OutOfMemory;
+        assert_eq!(survive_device_loss(|| 0.5), Some(0.5));
+        let reset = || -> f32 { std::hint::black_box(Err::<f32, _>(Lost)).unwrap() };
+        assert_eq!(survive_device_loss(reset), None, "the driver reset skips the frame");
+        let other = || -> f32 { std::hint::black_box(Err::<f32, _>(OutOfMemory)).unwrap() };
+        assert!(std::panic::catch_unwind(|| survive_device_loss(other)).is_err(), "another panic carries on");
+        let bug = || -> f32 { panic!("a bug: Lost") };
+        assert!(std::panic::catch_unwind(|| survive_device_loss(bug)).is_err(), "only wgpu's unwrap of Lost is the loss");
+    }
 }

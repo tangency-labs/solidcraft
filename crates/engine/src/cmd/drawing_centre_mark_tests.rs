@@ -1,6 +1,6 @@
 use super::*;
-use serde_json::json;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::{drawing_view::NamedView, prelude::*};
@@ -34,6 +34,7 @@ fn fixture() -> (Session, u64, usize) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -308,6 +309,7 @@ fn placed_hole() -> (Session, u64, u64, usize) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -627,7 +629,7 @@ fn a_pitch_circle_needs_its_holes_face_on_and_sound_input() {
 
 #[test]
 fn a_pitch_circle_draws_one_chain_circle_and_a_radial_line_per_hole() {
-    use solidcore_record::Seg2;
+    use solidcraft_kernel::api::record::Seg2;
     use solidcraft_geom::paper::{Item, ObjectKind};
     let (mut s, view, rims) = plate(&bolt_circle(4, 45.0));
     let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();

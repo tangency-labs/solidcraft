@@ -115,6 +115,7 @@ fn listed(on: &OnSheet) -> String {
         kind("centre circle", &on.centre_circles),
         kind("sheet sketch", &on.sketches),
         kind("sheet fill", &on.fills),
+        kind("placed symbol", &on.placed_symbols),
     ]
     .into_iter()
     .flatten()

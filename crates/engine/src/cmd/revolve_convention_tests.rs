@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, RevolveConvention};
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
@@ -630,4 +631,111 @@ fn a_translated_split_half_disc_revolves_to_a_sphere() {
         assert!((b["bbox"]["max"][i].as_f64().unwrap() - hi).abs() < 1e-6, "{b}");
         assert!((b["center_of_mass"][i].as_f64().unwrap() - c).abs() < 1e-6, "{b}");
     }
+}
+
+/// The volume of a body from its exact faces.
+fn exact_volume(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(body).unwrap_or_else(|| panic!("no body {body}")).body).unwrap().volume
+}
+
+/// #10627: a rectangle revolved a full turn about one of its own edges came out with the flat
+/// faces square to the axis in three 120° pieces each (one could not be extruded). A 3 x 2
+/// rectangle turned about its 2 mm edge is a cylinder of radius 3 and height 2: one cylindrical
+/// face and two whole flat discs, 3 faces in all, volume π 3² 2 = 18π.
+#[test]
+fn a_rectangle_revolved_about_its_own_edge_has_whole_flat_ends() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Profile", "plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [3, 2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": "360 deg", "body_name": "Disc"}),
+    );
+    let body = s.model.state().body("Disc").unwrap().body.clone();
+    assert_eq!(body.face_count(), 3, "a cylinder and two whole discs");
+    let flat = (0..body.face_count()).filter(|&f| body.planar_face(f).is_some()).count();
+    assert_eq!(flat, 2);
+    let v = exact_volume(&s, "Disc");
+    assert!((v - 18.0 * PI).abs() < 1e-6 * 18.0 * PI, "{v}");
+}
+
+/// #11395: a profile of a 10-point control spline closed by three lines on XY, revolved 30°
+/// about the line x = 22 along Y, was refused by the kernel's check on one side (+30°) and built
+/// on the other (-30°). Both build now, and they are mirror images across the sketch plane: the
+/// same volume, one from z = 0 to 16.5 and the other from -16.5 to 0. 16.5 = 33 sin 30°, where
+/// 33 is the profile's farthest reach from the axis (its edge at x = 55).
+#[test]
+fn a_spline_profile_revolves_30_degrees_either_way() {
+    let points = json!([
+        [35.46267, 3.209898],
+        [35.885974082, 3.697465559],
+        [36.737959123, 4.668090923],
+        [38.034343336, 6.107401074],
+        [39.35003709, 7.529420389],
+        [40.687112843, 8.930859476],
+        [42.04410801, 10.313833994],
+        [43.419693491, 11.676921993],
+        [44.793190613, 13.044276759],
+        [46.113582154, 14.461190922]
+    ]);
+    let mut volumes = Vec::new();
+    for angle in ["30", "-30"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": [[46.113582154, 14.461190922], [55, 14.461190922], [55, 3.209898], [35.46267, 3.209898]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": {"origin": [22, 0, 0], "dir": [0, 1, 0]}, "angle": angle, "body_name": "R"}));
+        let st = s.model.state();
+        let body = &st.body("R").unwrap().body;
+        assert!(body.validity().is_empty(), "{angle}: {:?}", body.validity());
+        let bounds = s.world_state().unwrap().body("R").unwrap().mesh().bounds();
+        let (low, high) = if angle == "30" { (0.0, 16.5) } else { (-16.5, 0.0) };
+        assert!((bounds.min.z - low).abs() < 1e-6 && (bounds.max.z - high).abs() < 1e-6, "{angle}: z {}..{}", bounds.min.z, bounds.max.z);
+        volumes.push(exact_volume(&s, "R"));
+    }
+    assert!((volumes[0] - volumes[1]).abs() < 1e-6 * volumes[1], "mirror images: {volumes:?}");
+}
+
+/// #11830: a 90° revolve about X of a closed profile made of a 12-point fit spline on an ellipse
+/// quadrant (a = 100 along X, b = 80) and two lines was refused by the kernel's check ("Bad
+/// NonMonotonic CPts") when the second fit point stood out of line (y 33.8 instead of 11.4). It
+/// builds now. The exact ellipse quadrant turned 90° about X is a quarter of a half spheroid:
+/// (π/2) / (2π) · (2/3) π a b² = (π/6) · 100 · 80² = 335103.2 mm³. The control (all points on the
+/// ellipse) is that within 0.1 %; the out-of-line point only adds a bump near x = 99, so that
+/// body is a little larger than the control and still within 1 % of the spheroid's quarter.
+#[test]
+fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
+    let spheroid = PI / 6.0 * 100.0 * 80.0 * 80.0;
+    let tail = json!([
+        [95.9493, 22.5386],
+        [90.9632, 33.2332],
+        [84.1254, 43.2513],
+        [75.575, 52.3889],
+        [65.4861, 60.46],
+        [54.0641, 67.3003],
+        [41.5415, 72.7706],
+        [28.1733, 76.7594],
+        [14.2315, 79.1857],
+        [0.0, 80.0]
+    ]);
+    let mut volumes = Vec::new();
+    for second in [11.3852, 33.8079] {
+        let mut points = vec![json!([100.0, 0.0]), json!([98.9821, second])];
+        points.extend(tail.as_array().unwrap().iter().cloned());
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": [[0.0, 80.0], [0, 0], [100.0, 0.0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "X", "operation": "new", "name": "F", "body_name": "A", "angle": "90 deg"}));
+        let body = s.model.state().body("A").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "second point y {second}: {:?}", body.validity());
+        volumes.push(exact_volume(&s, "A"));
+    }
+    let (control, bumped) = (volumes[0], volumes[1]);
+    assert!((control - spheroid).abs() < 1e-3 * spheroid, "control {control} vs {spheroid}");
+    assert!(bumped > control && (bumped - spheroid).abs() < 1e-2 * spheroid, "{bumped} vs control {control}");
 }
