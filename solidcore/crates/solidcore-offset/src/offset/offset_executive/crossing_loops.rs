@@ -1180,12 +1180,12 @@ impl OffsetExecutive {
         f: FaceId,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
-        // (not upstream, #22806) in a local operation, when `extend_result_faces_prefix`
-        // restored a kept offset face to its original surface after `TrimPastExtension`,
-        // its UV trims were removed and its loops are unchanged from the input, so skip
-        // crossing-loop resolution until `restore_kept_edges` restores the original edges
-        // and trims.
-        if self.is_kept_extension_restored(f) {
+        // (not upstream, #22806, #27064) in a local operation, a kept offset face keeps its
+        // surface, edges and vertices, and `extend_result_faces_prefix` leaves it as it is:
+        // its loops are the input's own and cannot cross. Its copied UV trims may not span
+        // their edges' intervals exactly until `restore_kept_edges` puts the original edges
+        // and trims back, so it is not read here.
+        if self.is_kept_offset_face(f) {
             return Ok(());
         }
         // (the face's tolerance model: SmTol::GetZoneTol3d reads the surface's face)
@@ -3589,12 +3589,12 @@ mod tests {
         assert_eq!(strip_result(Ok(7_u8)).ok(), Some(Some(7)));
     }
 
-    /// #22806: in a local operation, `resolve_crossing_loops_of_face` skips a kept offset
-    /// face only when `extend_result_faces_prefix` restored its original surface after
-    /// `TrimPastExtension` (leaving it without UV trims until `restore_kept_edges` restores
-    /// the original edges and trims). Kept faces whose extension succeeded run normally.
+    /// #22806, #27064: in a local operation, `resolve_crossing_loops_of_face` passes over a
+    /// kept offset face (its loops are the input's own, and `extend_result_faces_prefix` left
+    /// it as it is until `restore_kept_edges` restores the original edges and trims). A face
+    /// that is not kept is read.
     #[test]
-    fn crossing_loops_skip_only_kept_faces_restored_after_trim_past_extension() {
+    fn crossing_loops_skip_kept_faces_of_a_local_operation() {
         use crate::geom::attribute::{AttributeStore, ObjectKey};
         use crate::geom::object::ObjectRef;
         use crate::topology::{FaceuseId, RegionId};
@@ -3627,9 +3627,8 @@ mod tests {
         let source_fu = FaceuseId::from_index(0);
         let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
         exec.relate_faceuse(source_fu, face_id);
-        exec.kept_faceuses.insert(source_fu);
 
-        // A kept face whose extension succeeded is not skipped.
+        // A face that is not kept is read (here: it is not there).
         assert!(matches!(
             exec.resolve_crossing_loops_of_face(
                 &mut kernel,
@@ -3644,8 +3643,8 @@ mod tests {
             }) if id == face_id
         ));
 
-        // Once recorded in `kept_extension_restored`, crossing-loop resolution skips it.
-        exec.kept_extension_restored.insert(face_id);
+        // A kept face is passed over.
+        exec.kept_faceuses.insert(source_fu);
         assert_eq!(
             exec.resolve_crossing_loops_of_face(
                 &mut kernel,

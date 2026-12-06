@@ -626,6 +626,11 @@ impl OffsetExecutive {
         segments: &mut Vec<GapSegment>,
     ) -> Result<()> {
         for f in bp1::faces(b, None)? {
+            // (not upstream, #27064) a kept face of a local operation has the input's loops,
+            // its edges and vertices unmoved and none shared with a moved face: no gap.
+            if self.is_kept_offset_face(f) {
+                continue;
+            }
             // Each gap closed changes the loop: look again until none is left (each gap
             // is closed once).
             let mut passes = 0;
