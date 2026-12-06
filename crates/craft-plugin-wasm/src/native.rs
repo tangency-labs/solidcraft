@@ -626,41 +626,85 @@ impl<H: PluginHost> State<H> {
         }
     }
 }
-impl<H: PluginHost> files::Host for State<H> {
-    fn read_file(&mut self, grant: String, path: String) -> std::result::Result<Vec<u8>, PluginError> {
-        self.file_path(&grant, &path, false)?;
-        // `None`: the path is allowed and nothing is there (and no write of this call is staged for it).
-        let read = (|| -> std::io::Result<Option<Vec<u8>>> {
-            let folder = self.folders.get(&grant).ok_or_else(|| std::io::Error::other("grant disappeared"))?;
-            let staged = self.staged.get(&(grant.clone(), Path::new(&path).components().collect()));
+impl<H: PluginHost> State<H> {
+    fn open_granted_read(&mut self, grant: &str, path: &str) -> std::result::Result<(cap_std::fs::File, u64), PluginError> {
+        let opened = (|| -> std::io::Result<Option<(cap_std::fs::File, u64)>> {
+            let folder = self.folders.get(grant).ok_or_else(|| std::io::Error::other("grant disappeared"))?;
+            let staged = self.staged.get(&(grant.to_owned(), Path::new(path).components().collect()));
             // Reject named pipes without waiting for a writer before checking the opened handle.
             let mut options = OpenOptions::new();
             options.read(true);
             #[cfg(unix)]
             options.custom_flags(O_NONBLOCK);
-            let file = match folder.dir.open_with(staged.map(|pending| pending.temporary.as_path()).unwrap_or(Path::new(&path)), &options) {
+            let file = match folder.dir.open_with(staged.map(|pending| pending.temporary.as_path()).unwrap_or(Path::new(path)), &options) {
                 Err(error) if staged.is_none() && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 opened => opened?,
             };
-            if !file.metadata()?.is_file() {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
                 return Err(std::io::Error::other("only regular files are supported"));
             }
-            let mut bytes = Vec::new();
-            file.take(MAX_JSON_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
+            Ok(Some((file, metadata.len())))
         })();
-        let bytes = read.map_err(|e| self.fail(HostError::PermissionDenied { permission: format!("files.read:{grant}: {e}") }))?;
+        let opened = opened.map_err(|e| self.fail(HostError::PermissionDenied { permission: format!("files.read:{grant}: {e}") }))?;
         // A file that is not there yet is an answer, not a failed run (#17899): the entry gets the
         // error and goes on, so a plugin can make its own file on its first run.
-        let Some(bytes) = bytes else {
-            return Err(wit_error(HostError::InvalidInput { field: "path".into(), reason: "no such file".into() }));
-        };
+        opened.ok_or_else(|| wit_error(HostError::InvalidInput { field: "path".into(), reason: "no such file".into() }))
+    }
+}
+impl<H: PluginHost> files::Host for State<H> {
+    fn read_file(&mut self, grant: String, path: String) -> std::result::Result<Vec<u8>, PluginError> {
+        self.file_path(&grant, &path, false)?;
+        let (file, _) = self.open_granted_read(&grant, &path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.fail(HostError::PermissionDenied { permission: format!("files.read:{grant}: {e}") }))?;
         if bytes.len() > MAX_JSON_BYTES {
             // The read above stops one byte past the limit, so this says the file is over it rather
             // than its full size.
             return Err(self.fail(size_limit("file read size", MAX_JSON_BYTES, bytes.len())));
         }
         Ok(bytes)
+    }
+    fn read_file_range(&mut self, grant: String, path: String, offset: u64, len: u32) -> std::result::Result<Vec<u8>, PluginError> {
+        self.file_path(&grant, &path, false)?;
+        if len == 0 {
+            return Err(self.fail(HostError::InvalidInput { field: "len".into(), reason: "read length must be 1 byte to 1 MiB".into() }));
+        }
+        if len as usize > MAX_JSON_BYTES {
+            return Err(self.fail(size_limit("file read size", MAX_JSON_BYTES, len as usize)));
+        }
+        let (mut file, file_len) = self.open_granted_read(&grant, &path)?;
+        if offset >= file_len {
+            return Ok(Vec::new());
+        }
+        let want = usize::try_from((file_len - offset).min(u64::from(len))).unwrap_or(MAX_JSON_BYTES);
+        let read = (|| -> std::io::Result<Vec<u8>> {
+            use std::io::{Seek, SeekFrom};
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = Vec::with_capacity(want);
+            file.take(u64::from(len)).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })();
+        read.map_err(|e| self.fail(HostError::PermissionDenied { permission: format!("files.read:{grant}: {e}") }))
+    }
+    fn file_size(&mut self, grant: String, path: String) -> std::result::Result<Option<u64>, PluginError> {
+        self.file_path(&grant, &path, false)?;
+        let staged_path = self.staged.get(&(grant.clone(), Path::new(&path).components().collect())).map(|pending| pending.temporary.clone());
+        let staged_absent = staged_path.is_none();
+        let target = staged_path.as_deref().unwrap_or_else(|| Path::new(&path));
+        let meta = {
+            let Some(folder) = self.folders.get(&grant) else {
+                return Err(self.fail(HostError::PermissionDenied { permission: format!("files.read:{grant}: grant disappeared") }));
+            };
+            folder.dir.symlink_metadata(target)
+        };
+        match meta {
+            Ok(metadata) => Ok(metadata.is_file().then_some(metadata.len())),
+            Err(error) if staged_absent && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(self.fail(HostError::PermissionDenied { permission: format!("files.read:{grant}: {error}") })),
+        }
     }
     fn write_file(&mut self, grant: String, path: String, data: Vec<u8>) -> std::result::Result<(), PluginError> {
         // A read entry stays read-only in every way: no file write, whatever folders are granted.
