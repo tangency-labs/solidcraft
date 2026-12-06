@@ -126,7 +126,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name? (the feature's and the component's); ",
             "up?: z|y (default z: the file's axes are kept; y: the file has Y up, so the import's component is turned a quarter turn about X, Y becoming Z → stand_up: its occurrence); ",
             "names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); ",
-            "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"); ",
+            "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"; a file with no solid or surface, only sketches, brings its sketches alone in the new component, with no bodies and a warning that it has no solids → features_added, history: \"sketches\"; with solids, such a file is refused, saying so); ",
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
             "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
             "matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it, its translation column (entries 4, 8 and 12) numbers or length expressions: one that names a parameter is kept, and the import follows the parameter when it changes (a grounded one stays); a scale, shear or mirror is refused before the file is read); ",
@@ -801,8 +801,14 @@ fn add_step_bytes(
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
     }
-    let mut sf = solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index)
-        .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let mut sf = match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index) {
+        Ok(sf) => sf,
+        // A FreeCAD file with no solid or surface to import, only sketches (#26882).
+        Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
+            Some(sketches) => return add_sketches_alone(s, path, name, options, sketches, bytes),
+            None => return Err(EngineError::Other(format!("{path}: {e}"))),
+        },
+    };
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
@@ -1077,6 +1083,81 @@ fn add_rebuilt(
         features_added: Some(ids),
         // A rebuilt history has no restated STEP header to take it from: name the program the
         // file was read from.
+        system: "FreeCAD".to_string(),
+        content_sha256: {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(bytes))
+        },
+        exporter: None,
+        exporter_up: None,
+        component: placed.component,
+        component_name: placed.name.clone(),
+        occurrence: placed.occurrence,
+        subcomponents: None,
+        rigid_members: None,
+        stand_up: turned,
+        group: None,
+        transform: None,
+        envelope: None,
+        profile: None,
+        param_warnings: Vec::new(),
+        split_root: None,
+        split_files: None,
+        surface_bodies: Vec::new(),
+        step_import: None,
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// A FreeCAD file with no solid or surface to import, only sketches (#26882): with the history
+/// asked for, its sketches (`sketches`, or why none can be read) come in alone, editable, in a new
+/// component named after the file, as [`add_freecad_sketches`] brings them beside a file's solids
+/// → `history: "sketches"`, their ids in `features_added`, no bodies, and a warning that the file
+/// has no solids. With `history: solids`, or when no sketch can be read, the file is refused with
+/// a message that says what it holds. If adding the sketches fails, the design stays as it was.
+fn add_sketches_alone(
+    s: &mut Session,
+    path: &str,
+    name: Option<&str>,
+    options: &StepOptions,
+    sketches: std::result::Result<solidcraft_io::NativeDesign, String>,
+    bytes: &[u8],
+) -> Result<Value> {
+    let design = match sketches {
+        Err(why) => return Err(EngineError::Other(format!("{path}: this FreeCAD file has no solid and no sketch that can be read ({why})"))),
+        Ok(_) if !options.history => {
+            return Err(EngineError::Other(format!(
+                "{path}: this FreeCAD file has no solids, only sketches, and history: solids leaves its sketches out"
+            )));
+        }
+        Ok(design) => design,
+    };
+    let before = DesignSnapshot::of(s);
+    let cname = import::component_name(path, name);
+    let added = import::add_design(s, &design, &cname).and_then(|(ids, placed)| {
+        let turned = if options.y_up { turn_up(s, &placed)? } else { None };
+        Ok((ids, placed, turned))
+    });
+    let (ids, placed, turned) = match added {
+        Ok(added) => added,
+        Err(e) => {
+            before.restore(s);
+            return Err(EngineError::Other(format!("{path}: the file has no solids, and its sketches could not be imported: {e}")));
+        }
+    };
+    let feature = *ids.first().ok_or_else(|| EngineError::Other(format!("{path}: the file's sketches made no feature")))?;
+    let mut warnings = vec!["the file has no solids, so only its sketches were imported".to_string()];
+    warnings.extend(design.warnings.iter().cloned());
+    let reply = StepInserted {
+        path: path.to_string(),
+        feature,
+        name: placed.name.clone(),
+        bodies: Vec::new(),
+        created_bodies: Vec::new(),
+        warnings,
+        history: Some("sketches".to_string()),
+        features_added: Some(ids),
+        // No STEP text was read: name the program the file was read from.
         system: "FreeCAD".to_string(),
         content_sha256: {
             use sha2::{Digest, Sha256};

@@ -8436,6 +8436,216 @@ fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
     assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
 }
 
+/// #24636: a concave-neck rod and its coaxial washer share the bore and a cap.
+/// The washer touches the rod only at z=-2.5, so volumes add. Green's theorem
+/// gives the outline area: each line contributes cross(a,b)/2; each circular
+/// arc contributes (cross(center,b-a) + radius²*sweep)/2.
+#[test]
+#[allow(clippy::disallowed_methods)] // analytic construction and area in a test
+fn a_turned_concave_neck_rod_joins_its_bored_ring() {
+    all_fixes();
+    let v = |x, y| Vec2 { x, y };
+    let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+    let mut counts = Vec::new();
+    for degrees in [5.0_f64, 30.0] {
+        let t = (degrees - 5.0).to_radians();
+        let at = |x: f64, y: f64| {
+            v(
+                (35.0 + (x - 35.0) * det::cos(t) - y * det::sin(t))
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+                ((x - 35.0) * det::sin(t) + y * det::cos(t))
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+            )
+        };
+        let a = at(30.954185, -4.430732);
+        let b = at(30.246262, 3.660871);
+        let c = at(26.015459, 1.344574);
+        let d = at(-0.051804, -0.936016);
+        let e = at(0.318175, -5.164886);
+        let f = at(26.385437, -2.884296);
+        // The arc through a, m and b, from the kernel's three-point circle.
+        let arc = |a: Vec2, m: Vec2, b: Vec2| {
+            let p = |q: Vec2| solidcore::geom::vector3d::Vec3::new(q.x, q.y, 0.0);
+            let circle =
+                solidcore::geom::geom_utility::p1::circle_from_3_points(p(a), p(m), p(b), 2, false)
+                    .unwrap();
+            let (x, y) = (circle.x_axis, circle.y_axis);
+            let turn = if x.x * y.y - x.y * y.x > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let center = v(circle.center.x, circle.center.y);
+            let radius = circle.radius;
+            let start = det::atan2(x.y, x.x);
+            let sweep = turn * (circle.domain.max() - circle.domain.min()).to_radians();
+            let area = (cross(center, v(b.x - a.x, b.y - a.y)) + radius * radius * sweep) / 2.0;
+            (
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                },
+                area,
+            )
+        };
+        let (ab, sab) = arc(a, at(40.977168, 0.522934), b);
+        let (bc, sbc) = arc(b, at(28.373866, 2.058865), c);
+        let (fa, sfa) = arc(f, at(28.83205, -3.178202), a);
+        // The neck arcs' centers, where their faces' axes must be.
+        let necks: Vec<Vec2> = [&bc, &fa]
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg2::Arc { center, .. } => Some(*center),
+                _ => None,
+            })
+            .collect();
+        let area = sab + sbc + sfa + (cross(c, d) + cross(d, e) + cross(e, f)) / 2.0;
+        let center = v(35.0, 0.0);
+        let rod = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    ab,
+                    bc,
+                    Seg2::Line { a: c, b: d },
+                    Seg2::Line { a: d, b: e },
+                    Seg2::Line { a: e, b: f },
+                    fa,
+                ],
+            },
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let ring = Region2 {
+            outer: Loop2::circle(center, 6.0),
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let rod = extrude_planar_regions(&Plane::XY, &[rod], -2.5, 2.5).unwrap();
+        let ring = extrude_planar_regions(&Plane::XY, &[ring], -3.175, -2.5).unwrap();
+        let joined = boolean(round_tripped(&rod), round_tripped(&ring), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{degrees} degrees: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{degrees} degrees: {}", report.text);
+        assert!(joined.is_manifold_solid().unwrap());
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let want = 5.0 * (area - 16.0 * PI) + 0.675 * 20.0 * PI;
+        let got = volume(&joined);
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{degrees} degrees: {got} vs {want}"
+        );
+        // Every vertex lies on the rod's top or bottom plane or the ring's bottom plane, and
+        // outside the shared 4 mm bore.
+        let (_, brep) = common::kernel_copy(&joined);
+        for id in brep.vertices().ids() {
+            let p = brep.vertex(id).unwrap().point;
+            let plane = [2.5, -2.5, -3.175]
+                .iter()
+                .map(|z| (p.z - z).abs())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                plane < 1e-9,
+                "{degrees} degrees: vertex {p:?} is off the planes"
+            );
+            let from_axis = det::hypot(p.x - 35.0, p.y);
+            assert!(
+                from_axis > 4.0 - 1e-9,
+                "{degrees} degrees: vertex {p:?} is inside the bore"
+            );
+        }
+        // Faces (13): planes for the rod's top and bottom, the ring's bottom and the three
+        // straight sides; cylinders for the two R6 neck arcs, the R6 end round above the ring,
+        // the ring's outside in two halves (split at x = 29 and x = 41), and the 4 mm bore,
+        // through rod and ring, in two halves (split at x = 31 and x = 39). Nothing of the
+        // ring's top is left: the ring is the end round's own circle, under the rod.
+        // Loops (15): one per face, plus the bore's hole in the rod's top and the ring's bottom.
+        // Vertices (20): the outline's six corners at z = 2.5 and at z = -2.5, the bore's two
+        // split points at z = 2.5 and z = -3.175, and the ring's two split points at z = -2.5 and
+        // z = -3.175. Edges (31): eight at the top (six outline, two bore halves); nine at
+        // z = -2.5 (three lines, two neck arcs, the end round's arc split at x = 41, the ring's
+        // circle under the neck split at x = 29); four at the bottom (two halves each of the
+        // ring's outside and the bore); and ten upright (six at the corners, two bore seams, two
+        // ring seams). One shell with one through hole (genus 1), so Euler-Poincare gives
+        // V - E + F - (L - F) = 2 (shells - genus) = 0.
+        let record = joined.to_record().unwrap().0;
+        let loops: usize = record.faces.iter().map(|f| f.loops.len()).sum();
+        let [faces, edges, vertices] = joined.counts().unwrap();
+        assert_eq!(faces, 13, "{degrees} degrees: faces");
+        assert_eq!(loops, 15, "{degrees} degrees: loops");
+        assert_eq!(
+            vertices + 2 * faces,
+            edges + loops,
+            "{degrees} degrees: V - E + 2F - L must be 0"
+        );
+        assert_eq!(
+            [edges, vertices],
+            [31, 20],
+            "{degrees} degrees: edges and vertices"
+        );
+        // Where the curved faces are: every cylinder is upright; the bore's two halves (r = 4),
+        // the end round and the ring's two halves (r = 6) are on the bore's axis; the two R6
+        // neck arcs touch the end round from outside, so their axes are 12 mm from it (the
+        // points are kept to 1e-6 mm, so the arcs are within 1e-5 of that).
+        let mut cylinders = Vec::new();
+        let mut planes = 0;
+        for face in &record.faces {
+            match &face.surface {
+                Surface::Cylinder { frame, radius } => {
+                    let [x, y] = [frame.x_axis, frame.y_axis];
+                    let axis_z = x[0] * y[1] - x[1] * y[0];
+                    assert!(
+                        (axis_z.abs() - 1.0).abs() < 1e-9,
+                        "{degrees} degrees: a cylinder is not vertical"
+                    );
+                    let from_bore = det::hypot(frame.origin[0] - 35.0, frame.origin[1]);
+                    if from_bore > 1.0 {
+                        let on_a_neck = necks.iter().any(|n| {
+                            det::hypot(frame.origin[0] - n.x, frame.origin[1] - n.y) < 1e-4
+                        });
+                        assert!(
+                            on_a_neck,
+                            "{degrees} degrees: a cylinder's axis at {:?} is on neither neck arc's center",
+                            frame.origin
+                        );
+                    }
+                    cylinders.push([
+                        (radius * 1e4).round() / 1e4,
+                        (from_bore * 1e4).round() / 1e4,
+                    ]);
+                }
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => planes += 1,
+                other => panic!("{degrees} degrees: unexpected surface {other:?}"),
+            }
+        }
+        cylinders.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            cylinders,
+            [
+                [4.0, 0.0],
+                [4.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 12.0],
+                [6.0, 12.0],
+            ],
+            "{degrees} degrees: cylinders as [radius, distance of the axis from the bore's]"
+        );
+        assert_eq!(planes, 6, "{degrees} degrees: planes");
+        counts.push([faces, edges, vertices]);
+    }
+    // Turning the outline about the bore's axis changes no face, edge or vertex.
+    assert_eq!(
+        counts[0], counts[1],
+        "faces, edges and vertices at 5 and 30 degrees"
+    );
+}
+
 /// The arc of a sketch through `p`, `m` and `q` (in that order) in the plane through `o`
 /// with axes `ex`, `ey`: the circle through the three points, counter-clockwise about
 /// `ex × ey` when the turn p, m, q is, else about its opposite.
