@@ -516,7 +516,28 @@ fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
         )
         .unwrap();
         shaped.check_solid().unwrap();
-        assert!(shaped.volume(1e-12).unwrap() > 0.0, "{ends:?}");
+        let v = shaped.volume(1e-12).unwrap();
+        assert!(v > 0.0, "{ends:?}");
+        // the end zones' faces are sampled, not proved: listed, and no proof is made
+        let unchecked = shaped.unchecked_faces().unwrap();
+        assert_eq!(unchecked.len(), 4, "{ends:?}: two spans' two ends");
+        let proofs = shaped.prove_unchecked(None).unwrap();
+        assert!(
+            proofs
+                .iter()
+                .all(|(_, p)| *p == solidcore_ops::blend_definition::FaceProof::NotProved),
+            "{ends:?}: {proofs:?}"
+        );
+        // and the bead still unites with the tee: their volumes add up
+        let tee_volume = t.volume(1e-12).unwrap();
+        let joined = union_all(vec![t.copy().unwrap(), shaped]).unwrap();
+        joined.check_solid().unwrap();
+        let both = joined.volume(1e-9).unwrap();
+        assert!(
+            (both - (tee_volume + v)).abs() <= 1e-6 * both,
+            "{ends:?}: {both} against {}",
+            tee_volume + v
+        );
     }
     for (runs, sagitta, spans) in [
         (vec![], 0.0, vec![]),

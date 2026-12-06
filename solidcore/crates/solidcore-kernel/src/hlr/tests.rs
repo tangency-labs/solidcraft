@@ -5208,6 +5208,27 @@ fn a_prepared_bodys_heap_counts_its_curves_and_surfaces() {
     assert!(def.heap_bytes() >= face.trim.heap_bytes() + surface);
 }
 
+/// A perforated plate's prepared body holds each point of its boundary in the chart about once
+/// (SolidCraft B27: a plate of 1 mm holes at a 2 mm pitch took about 2 MB of memory a hole to
+/// draw). Each hole's two rims are sampled at 16 breaks of `trim_samples` points in the chart of
+/// the plate's top or bottom. A chart segment is one point (16 bytes) and about one entry in the
+/// parity index (8): about 24 bytes and some for the vertical crossings. Holding it as a pair of
+/// points (32), once more as a shifted copy in the index (32 and the list's slack) and its bucket
+/// entries took about 100. The bound sits between.
+#[test]
+fn a_perforated_plates_prepared_body_holds_each_chart_point_about_once() {
+    let def = prepare(&holed_plate(5, 2., 0.5, 1.), &Options::default()).unwrap();
+    let segments: usize = def.faces.iter().map(|f| f.trim.segment_count()).sum();
+    // 25 holes, each with a rim in the top's chart and one in the bottom's.
+    let rims = 25 * 2 * 16 * Options::default().trim_samples;
+    assert!(segments >= rims, "{segments}");
+    let bytes = def.heap_bytes();
+    assert!(
+        bytes < 48 * segments,
+        "{bytes} bytes for {segments} chart segments"
+    );
+}
+
 /// A straight edge is one segment in the chart and one chord in space, not `trim_samples` of each,
 /// and so is a cylinder's rim on its side, straight in the side's chart; the points along it a
 /// silhouette search starts from are still every sample's, on the boundary. Circles on a plate
