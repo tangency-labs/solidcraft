@@ -89,7 +89,7 @@ pub const MAX_EDGES: usize = 1 << 20;
 /// How far a curve may lie from a face it bounds, as a share of its edge's tolerance: SMLib
 /// holds an edge's tolerance to at least twice that gap (`SmEdgeuse::SetUVTrimCurve` raises it
 /// to twice the gap it is given).
-const GAP_SHARE: f64 = 0.5;
+pub(super) const GAP_SHARE: f64 = 0.5;
 
 /// Why an edit was not made: the proof it needs was not found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,6 +180,31 @@ pub struct Healed {
     pub refused_edges: Vec<(EdgeId, Refusal)>,
     /// Two-edge faces that were left, with why.
     pub refused_faces: Vec<(FaceId, Refusal)>,
+    /// Partially coincident or equal-endpoint hairpin edge pairs folded on multi-edge faces.
+    pub folded_hairpins: usize,
+    /// Pinched sliver vertices merged or snapped to close partially coincident loops.
+    pub collapsed_sliver_vertices: usize,
+    /// Degenerate 2D trim curves rebuilt cleanly without growing edge tolerances.
+    pub rebuilt_trims: usize,
+    /// Largest certified curve or gap bound accepted by partial-coincidence healing, mm.
+    pub largest_partial_bound: f64,
+    /// Whether oversized imported tolerances were tightened using certified gap bounds.
+    pub tightened_tolerances: bool,
+}
+
+impl Healed {
+    /// Whether any certified heal edit was applied.
+    pub fn any_edit(&self) -> bool {
+        self.tightened_edges > 0
+            || self.tightened_vertices > 0
+            || !self.squeezed.is_empty()
+            || !self.collapsed.is_empty()
+            || !self.cut_pieces.is_empty()
+            || self.folded_hairpins > 0
+            || self.collapsed_sliver_vertices > 0
+            || self.rebuilt_trims > 0
+            || self.tightened_tolerances
+    }
 }
 
 impl Refusal {
@@ -193,11 +218,11 @@ impl Refusal {
     }
 }
 
-fn invalid(what: &'static str) -> SolidError {
+pub(super) fn invalid(what: &'static str) -> SolidError {
     SolidError::invalid_input(OP, what)
 }
 
-fn curve_of(b: &Brep, e: EdgeId) -> Result<&Curve> {
+pub(super) fn curve_of(b: &Brep, e: EdgeId) -> Result<&Curve> {
     edge::curve(b, e)?.ok_or_else(|| invalid("an edge without a curve"))
 }
 
@@ -221,17 +246,17 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
 }
 
 /// `x <= bound`, false for a NaN.
-fn within(x: f64, bound: f64) -> bool {
+pub(super) fn within(x: f64, bound: f64) -> bool {
     x <= bound
 }
 
 /// `x > 0`, false for a NaN.
-fn positive(x: f64) -> bool {
+pub(super) fn positive(x: f64) -> bool {
     x > 0.0
 }
 
 /// The midpoint of two points.
-fn midpoint(a: Point3, c: Point3) -> Point3 {
+pub(super) fn midpoint(a: Point3, c: Point3) -> Point3 {
     Point3::new(0.5 * (a.x + c.x), 0.5 * (a.y + c.y), 0.5 * (a.z + c.z))
 }
 
@@ -359,7 +384,7 @@ pub fn squeeze_targets(k: &Kernel, b: &Brep) -> Result<Vec<(VertexId, Point3)>> 
 
 /// The B-spline that [`curve_face_gap_bound`] encloses for `c`: a line's own B-spline part, a
 /// B-spline curve itself.
-fn b_spline_of(c: &Curve) -> Option<&BSplineCurve> {
+pub(super) fn b_spline_of(c: &Curve) -> Option<&BSplineCurve> {
     match c.kind() {
         CurveKind::BSpline(s) => Some(s),
         CurveKind::Line(l) => Some(&l.base),
@@ -523,7 +548,7 @@ fn certified_neighbours(
 /// The plane of `surface` over `domain` as an affine map: its point at the domain's lower
 /// corner and its two parameter derivatives; `None` for a surface that is not a plane, or
 /// whose points at the domain's corners are not that map's (to a relative 1e-12).
-fn plane_map(
+pub(super) fn plane_map(
     k: &Kernel,
     surface: &Surface,
     domain: &Extent2d,
@@ -557,7 +582,7 @@ fn plane_map(
 /// The trim of curve `c` on a plane given as an affine map ([`plane_map`]): its control points
 /// mapped into the plane's parameters, on its own knots and weights, so the trim's points are
 /// the curve's points projected onto the plane.
-fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<Curve>> {
+pub(super) fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<Curve>> {
     let Some(s) = b_spline_of(c) else {
         return Ok(None);
     };
@@ -1224,6 +1249,7 @@ pub fn heal_short_edges_and_slivers(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Healed> {
+    let initial_snap = b.snapshot()?;
     let mut healed = Healed::default();
     cut_degenerate_pieces(k, b, env, &mut healed)?;
     let targets = squeeze_targets(k, b)?;
@@ -1232,12 +1258,25 @@ pub fn heal_short_edges_and_slivers(
         let squeezed = collapse_short_edges(k, b, env, &targets, &mut healed)?;
         healed.refused_faces.clear();
         let collapsed = collapse_coincident_two_edge_faces(k, b, env, &mut healed)?;
-        if !squeezed && !collapsed {
+        let folded =
+            super::partial_coincidence::heal_partial_coincidence_and_loops(k, b, env, &mut healed)?;
+        if folded {
+            healed.refused_faces.retain(|(f, _)| b.face(*f).is_ok());
+        }
+        if !squeezed && !collapsed && !folded {
             break;
         }
     }
     (healed.tightened_edges, healed.tightened_vertices) =
         super::bad_gaps::tighten_wide_tolerances(k, b)?;
+    let prior_snap = healed.any_edit().then_some(initial_snap);
+    if super::partial_coincidence::tighten_oversized_tolerances_for_partial_and_loop(
+        k, b, prior_snap,
+    )?
+    .is_some()
+    {
+        healed.tightened_tolerances = true;
+    }
     Ok(healed)
 }
 
