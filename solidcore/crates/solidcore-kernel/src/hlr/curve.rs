@@ -350,7 +350,7 @@ impl C3 {
     }
 }
 
-fn spline(knots: &[f64], points: Vec<[f64; 4]>) -> Result<C3, HlrError> {
+pub(crate) fn spline(knots: &[f64], points: Vec<[f64; 4]>) -> Result<C3, HlrError> {
     let degree = knots
         .len()
         .checked_sub(points.len() + 1)

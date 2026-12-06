@@ -499,6 +499,16 @@ fn prepare_until(
                 surface = chart;
             }
         }
+        // A free-form patch that is a revolution (a revolved spline) is charted as one: its
+        // silhouettes are then traced along its profile, not on a grid (#27331). It stays
+        // free-form: drawn only when the options ask for free-form faces.
+        if matches!(analytic, Analytic::Other) {
+            if let S3::Nurbs(n) = &surface {
+                if let Some(rev) = n.revolution(1e-9) {
+                    surface = S3::Rev(Box::new(rev));
+                }
+            }
+        }
         *report
             .surfaces
             .entry(analytic_name(&analytic).to_string())

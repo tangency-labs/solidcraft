@@ -1833,6 +1833,14 @@ impl Nurbs {
         if !(bound <= tol * size) {
             return Analytic::Other;
         }
+        // A sphere so large that rounding in a point's distance from it (a few ulps of `r`)
+        // passes the tolerance tells nothing: four nearly coplanar grid points (a patch closed
+        // around an axis, its seam and its poles) give one, and every point then lies "on" it.
+        if let Analytic::Sphere { r, .. } = an {
+            if !(64. * f64::EPSILON * r <= tol * size) {
+                return Analytic::Other;
+            }
+        }
         if let Analytic::Cone { apex, a, .. } = an {
             // Reflecting a point of negative height onto the opening side moves it
             // twice its depth. Charge that distance to the remaining fit tolerance.
@@ -1841,6 +1849,136 @@ impl Nurbs {
             }
         }
         an
+    }
+
+    /// The patch as a surface of revolution, when it is one: each row of its control net one
+    /// way (a row across the profile's direction) the net of a circle about one axis, as a
+    /// revolve makes it (rows of rational arcs, a row on the axis where the profile meets it).
+    /// Its profile is then the patch's boundary at the start of the turning direction, read
+    /// exactly from the net, and its silhouettes are traced along that profile
+    /// ([`Rev::silhouette`]) rather than on a grid, which misses one that runs along the seam or
+    /// along a grid line (a revolved spline seen square to its axis, #27331). Every grid point
+    /// must lie on the revolution to `tol` of the patch's size. `None` otherwise.
+    pub(crate) fn revolution(&self, tol: f64) -> Option<Rev> {
+        let ctrl = self.s.homogeneous();
+        let pts: Vec<Vec3> = ctrl.iter().filter_map(project).collect();
+        if pts.len() != ctrl.len() {
+            return None;
+        }
+        let (lo, hi) = pts
+            .iter()
+            .skip(1)
+            .fold(pts.first().map(|p| (*p, *p))?, |(lo, hi), p| {
+                (lo.min(*p), hi.max(*p))
+            });
+        let size = (hi - lo).len().max(1e-9);
+        let [pu, pv] = self.s.degree();
+        let knots = self.s.knots();
+        let nu = knots.first()?.len().checked_sub(pu + 1)?;
+        let nv = knots.get(1)?.len().checked_sub(pv + 1)?;
+        let at = |i: usize, j: usize| ctrl.get(j * nu + i).copied();
+        for k in [0usize, 1] {
+            let (nk, nm, pk) = if k == 0 { (nu, nv, pu) } else { (nv, nu, pv) };
+            // The boundary at the start of the turning direction is a curve of the net only
+            // where the knots are clamped there.
+            let kk = knots.get(k)?;
+            if kk.iter().take(pk + 1).any(|x| *x != kk[0]) {
+                continue;
+            }
+            let row = |m: usize| -> Option<Vec<[f64; 4]>> {
+                (0..nk)
+                    .map(|t| if k == 0 { at(t, m) } else { at(m, t) })
+                    .collect()
+            };
+            // Every row a circle about one axis, or a point (a pole) on it.
+            let mut axis: Option<(Vec3, Vec3, C3)> = None;
+            let mut poles = Vec::new();
+            let mut ok = true;
+            for m in 0..nm {
+                let Some(r) = row(m) else {
+                    ok = false;
+                    break;
+                };
+                let cart: Vec<Vec3> = r.iter().filter_map(project).collect();
+                let Some(&first) = cart.first() else {
+                    ok = false;
+                    break;
+                };
+                if cart.iter().all(|p| p.dist(first) <= tol * size) {
+                    poles.push(first);
+                    continue;
+                }
+                let Ok(curve) = super::curve::spline(kk, r) else {
+                    ok = false;
+                    break;
+                };
+                let Some((o, n, _)) = as_circle(&curve, tol) else {
+                    ok = false;
+                    break;
+                };
+                match &axis {
+                    None => axis = Some((o, n, curve)),
+                    Some((o0, a0, _)) => {
+                        let w = o - *o0;
+                        if n.cross(*a0).len() > 1e-9 || (w - *a0 * w.dot(*a0)).len() > tol * size {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((o, mut a, circle)) = axis.filter(|_| ok) else {
+                continue;
+            };
+            if poles.iter().any(|p| {
+                let w = *p - o;
+                (w - a * w.dot(a)).len() > tol * size
+            }) {
+                continue;
+            }
+            // The profile: the boundary at the start of the turn, exactly.
+            let column: Option<Vec<[f64; 4]>> = (0..nm)
+                .map(|m| if k == 0 { at(0, m) } else { at(m, 0) })
+                .collect();
+            let profile = super::curve::spline(knots.get(1 - k)?, column?).ok()?;
+            // The angle, from the start of a circle row: turning about +a, unwrapped.
+            let [t0, t1] = circle.domain();
+            let start = circle.at(t0) - o;
+            let e1 = (start - a * start.dot(a)).normalized()?;
+            let angle = |p: Vec3, a: Vec3| {
+                let w = p - o;
+                det::atan2(w.dot(a.cross(e1)), w.dot(e1))
+            };
+            if angle(circle.at(t0 + (t1 - t0) / 64.), a) < 0. {
+                a = -a;
+            }
+            let mut turned = 0f64;
+            let mut last = 0f64;
+            for i in 1..=256 {
+                let t = angle(circle.at(t0 + (t1 - t0) * i as f64 / 256.), a);
+                let step = unwrapped(t, last) - last;
+                if step < -1e-9 {
+                    turned = f64::NAN;
+                    break;
+                }
+                turned += step;
+                last = unwrapped(t, last);
+            }
+            if !(turned > 0. && turned <= TAU + 1e-9) {
+                continue;
+            }
+            let Ok(rev) = Rev::new(o, a, Some(e1), profile, [0., turned.min(TAU)]) else {
+                continue;
+            };
+            let on = self.grid.iter().all(|p| {
+                rev.inverse(*p, None)
+                    .is_some_and(|uv| rev.point(uv).dist(*p) <= tol * size)
+            });
+            if on {
+                return Some(rev);
+            }
+        }
+        None
     }
 
     /// Cylinder/cone/sphere/torus candidates from iso-curves and grid samples.

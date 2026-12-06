@@ -3951,6 +3951,59 @@ fn as_spline(pts: &[Vec2], tol: f64) -> Option<LinkGeom> {
             return Some(LinkGeom::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None });
         }
     }
+    refined_spline(pts, tol)
+}
+
+/// A spline through some of `pts` within `tol` of all of them, its points added where it
+/// strays: a span that misses a point between its ends gets the point halfway along them, until
+/// every span fits or the spline reaches the sketch's point limit. A long free-form silhouette
+/// (a revolved spline's, #27331) needs more points than an even spread of 64, and more where it
+/// bends than where it runs straight. `None` when a span with no point between its ends misses.
+fn refined_spline(pts: &[Vec2], tol: f64) -> Option<LinkGeom> {
+    let n = pts.len();
+    let last = n.checked_sub(1)?;
+    let mut idx: Vec<usize> = (0..=64).map(|i| ((i * last) as f64 / 64.0).round() as usize).collect();
+    idx.dedup();
+    let near = |q: Vec2, chain: &[Vec2]| {
+        chain
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                let d = b - a;
+                let t = if d.len2() > 0.0 { ((q - a).dot(d) / d.len2()).clamp(0.0, 1.0) } else { 0.0 };
+                q.dist(a + d * t)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    while idx.len() <= solidcraft_sketch::MAX_SPLINE_POINTS {
+        let fit: Vec<Vec2> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
+        if fit.windows(2).any(|w| w[0].dist(w[1]) < 1e-12) {
+            return None;
+        }
+        let poly = solidcraft_sketch::spline_polyline(&fit, false, 3);
+        let spans = fit.len().checked_sub(1).filter(|s| *s > 0)?;
+        let per = poly.len().checked_sub(1)? / spans;
+        if per == 0 || per * spans + 1 != poly.len() {
+            return None;
+        }
+        let mut add = Vec::new();
+        for (s, w) in idx.windows(2).enumerate() {
+            let chain = poly.get(s * per..=(s + 1) * per)?;
+            let misses = pts.get(w[0]..=w[1])?.iter().any(|q| near(*q, chain) > tol);
+            if misses {
+                if w[1] - w[0] < 2 {
+                    return None;
+                }
+                add.push((w[0] + w[1]) / 2);
+            }
+        }
+        if add.is_empty() {
+            return Some(LinkGeom::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None });
+        }
+        idx.extend(add);
+        idx.sort_unstable();
+        idx.dedup();
+    }
     None
 }
 
