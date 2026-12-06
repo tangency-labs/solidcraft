@@ -3043,6 +3043,38 @@ fn fair_surface_tolerance_is_a_length_in_the_design_unit() {
     assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 1);
 }
 
+/// Surface Fillet's radius and Surface Chamfer's distances are lengths: a bare value follows the
+/// design unit on OK, as Fair's tolerance does; the chamfer's angle is not one.
+#[test]
+fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
+    use crate::dialogs_surface::Surf;
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
+    ]));
+    app.session.execute("document.units", &json!({"units":"in"})).unwrap();
+    let faces = vec![
+        Sel::Face { body: "A".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) },
+        Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 5.0, 5.0) },
+    ];
+    let mm = |app: &SolveApp, p: &serde_json::Value, key: &str| app.session.doc.eval(p[key].as_str().unwrap_or_default(), ValueKind::Length).unwrap();
+
+    let mut d = start(&mut app, faces.clone(), "surface.fillet");
+    let Kind::Surface(Surf::Fillet { radius, .. }) = &mut d.kind else { panic!("expected the Surface Fillet dialog") };
+    *radius = "3".into();
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!((mm(&app, &p, "radius") - 76.2).abs() < 1e-9, "{p}");
+
+    let mut d = start(&mut app, faces, "surface.chamfer");
+    let Kind::Surface(Surf::Chamfer { distance, ctype, distance2, .. }) = &mut d.kind else { panic!("expected the Surface Chamfer dialog") };
+    (*distance, *ctype, *distance2) = ("1".into(), 1, "2".into());
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!((mm(&app, &p, "distance") - 25.4).abs() < 1e-9, "{p}");
+    assert!((mm(&app, &p, "distance2") - 50.8).abs() < 1e-9, "{p}");
+    let mut k = d.kind.clone();
+    assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 2);
+}
+
 /// Surface Fillet and Surface Chamfer open a dialog that picks a face on each side (#24974): the
 /// ribbon sent them without `a` and `b`, so they always failed. Two selected faces fill the two
 /// picks, each sent as its body and point, and an edit brings both back.

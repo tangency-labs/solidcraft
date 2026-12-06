@@ -56,6 +56,7 @@ pub(super) fn face_miss(m: Miss) -> Error {
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
 /// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
 /// why), and the rest as [`refused`] words them.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     if e.not_solid_test().is_some() && detail.is_none() {

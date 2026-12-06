@@ -8,6 +8,7 @@
 //! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
 //! what its view draws ([`ViewShape`]).
 
+use std::cell::OnceCell;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use solidcore_record::{Seg2, Vec2};
@@ -62,7 +63,9 @@ pub struct ViewShape<'a> {
     pub boundary: Option<Aabb2>,
     /// Its lines, as the view draws them: the solid ones are its visible outline.
     pub lines: Option<&'a Group>,
-    /// The boxes of the other views on its sheet, on paper from this view's centre (not turned).
+    /// The boxes of the other views on its sheet, and round its paper, on paper from this view's centre
+    /// (not turned): what a set moved off its place keeps off, so it never lands over another view or
+    /// off the paper.
     pub neighbours: &'a [Aabb2],
 }
 
@@ -247,7 +250,12 @@ pub fn paper_group(
     for (tip, dir) in &arrows {
         items.extend(ARROW.place(*tip, *tip - *dir, line_mm).ok()?.0);
     }
-    items.extend(texts);
+    items.extend(texts.into_iter().map(|mut item| {
+        if let Item::Text(run) = &mut item {
+            run.compact_clusters();
+        }
+        item
+    }));
     Some(OnPaper { group: Group { object: dimension.id, kind: ObjectKind::Dimension, items }, fonts, why, pending, layout: laid })
 }
 
@@ -540,7 +548,7 @@ fn baseline(
     nearest_first.into_iter().enumerate().map(member).collect()
 }
 
-/// An ordinate set: the origin (the first of `points`), shown as 0, and each target, each with a
+/// An ordinate set: the origin (the first of `points`), shown as 0, and each nonzero target, each with a
 /// leader out to one line `offset` past the outermost point on its side, or past its view's
 /// `outline` there when that reaches further (at least [`SHORTEST_SET_MM`]: an offset under it, 0
 /// included, draws the line there), and its number past the leader's end, reading along it.
@@ -550,10 +558,11 @@ fn baseline(
 /// ([`spread_along`]); the leader of one that moved runs straight to [`JOG_MM`] short of the line, then
 /// on a slant to its number.
 ///
-/// A set drawn so over another view of its sheet (`outline`'s neighbours) goes where it keeps off them
-/// all: the same distance out on the other side, else nearer its own outline, a [`SET_STEP_MM`] at a
-/// time down to [`NEAREST_SET_MM`], on its side and then on the other. Where none does, it stays where
-/// it was, and Check Drawing lists it over the view it overlaps.
+/// A set drawn so over another view of its sheet or off its paper (`outline`'s neighbours) goes where it
+/// keeps off them all: the same distance out on the other side, else nearer its own outline, a
+/// [`SET_STEP_MM`] at a time down to [`NEAREST_SET_MM`], on its side and then on the other. Where none
+/// does, it stays where it was, and Check Drawing lists it over the view it overlaps or off the paper:
+/// a move never takes it off the paper.
 fn ordinate(
     points: &[Vec2],
     direction: LinearDirection,
@@ -565,8 +574,15 @@ fn ordinate(
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
     let coords = LineCoords::forward(direction, *targets.last()? - *origin)?;
-    let numbers = std::iter::once(Some("0")).chain((0..targets.len()).map(|i| resolved.members.get(i).map(|m| m.text.as_str())));
-    let mut places: Vec<(Vec2, Text)> = points.iter().copied().zip(numbers.map(set)).collect();
+    let mut places = vec![(*origin, set(Some("0")))];
+    // The origin's 0 also covers targets at the same distance along the measured axis.
+    places.extend(
+        targets
+            .iter()
+            .zip(&resolved.members)
+            .filter(|(_, member)| member.measured.value > EPS)
+            .map(|(&target, member)| (target, set(Some(&member.text)))),
+    );
     places.sort_by(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));
     // Each number's height lies along the set's line: the tallest one's, and a gap, apart.
     let pitch = places.iter().map(|(_, text)| text.half.y * 2.0).fold(0.0, f64::max) + SIZES.gap;
@@ -576,50 +592,61 @@ fn ordinate(
     let reading = LineCoords::forward(LinearDirection::Aligned, coords.normal)?.unit;
     let at = |along: f64, across: f64| coords.unit * along + coords.normal * across;
     let reach = [points, &outline.corners].concat();
-    // Each leader and its number's centre with the set's line `distance` past the outline on `side`,
-    // never nearer than [`SHORTEST_SET_MM`].
-    let lay = |side: f64, distance: f64| -> Vec<(Vec<Vec2>, Vec2)> {
-        let end = coords.reach(&reach, side) + side * distance.max(SHORTEST_SET_MM);
-        // The way each leader runs from its point, and how far: to the line, or to where it turns.
-        let outward = coords.normal * side;
-        let pieces = places.iter().zip(ideal.iter().zip(&spread));
-        pieces
-            .map(|((p, text), (&want, &got))| {
-                let leader = if (got - want).abs() <= SAME_POINT_MM {
-                    vec![clear_start(*p, outward, side * (end - coords.across(*p)), &outline.lines), at(want, end)]
-                } else {
-                    let knee = end - side * JOG_MM;
-                    vec![clear_start(*p, outward, side * (knee - coords.across(*p)), &outline.lines), at(want, knee), at(got, end)]
-                };
-                (leader, at(got, end + side * (SIZES.gap + text.half.x)))
-            })
-            .collect()
-    };
-    // Whether a layout keeps off every other view: its leaders and its numbers' boxes, on paper.
-    let turn = out.turn;
+    let (positive, negative) = (coords.reach(&reach, 1.0), coords.reach(&reach, -1.0));
+    let (positive_starts, negative_starts) = (OnceCell::new(), OnceCell::new());
     let halves: Vec<Vec2> = places.iter().map(|(_, text)| text.half).collect();
-    let keeps_off = |laid: &[(Vec<Vec2>, Vec2)]| {
-        laid.iter().zip(&halves).all(|((leader, centre), half)| {
-            let leader: Vec<Vec2> = leader.iter().map(|p| turn.on(*p)).collect();
-            let number: Aabb2 = text_box(turn.on(*centre), turn.reading(reading), *half).into_iter().collect();
-            outline
-                .neighbours
+    // Even the nearest knee is at least a gap past the outline along the leader. Moving the
+    // knee farther out leaves the first clear point in place. Find the starts once per side.
+    let lay = |side: f64, distance: f64| {
+        let (outer, starts) = if side > 0.0 { (positive, &positive_starts) } else { (negative, &negative_starts) };
+        let starts: &Vec<Vec2> = starts.get_or_init(|| {
+            let near = outer + side * SHORTEST_SET_MM;
+            places
                 .iter()
-                .all(|other| !leader.windows(2).any(|piece| crosses_inside(piece[0], piece[1], other)) && !shares_area(&number, other))
+                .zip(ideal.iter().zip(&spread))
+                .map(|((p, _), (&want, &got))| {
+                    let knee = if (got - want).abs() <= SAME_POINT_MM { near } else { near - side * JOG_MM };
+                    clear_start(*p, coords.normal * side, side * (knee - coords.across(*p)), &outline.lines)
+                })
+                .collect()
+        });
+        let end = outer + side * distance.max(SHORTEST_SET_MM);
+        starts.iter().zip(ideal.iter().zip(&spread)).zip(&halves).map(move |((&start, (&want, &got)), half)| {
+            let knee = ((got - want).abs() > SAME_POINT_MM).then(|| at(want, end - side * JOG_MM));
+            let tip = if knee.is_some() { got } else { want };
+            (start, knee, at(tip, end), at(got, end + side * (SIZES.gap + half.x)))
+        })
+    };
+    // Check one member at a time so a blocked candidate needs no allocated polylines.
+    let turn = out.turn;
+    let keeps_off = |(side, distance)| {
+        lay(side, distance).zip(&halves).all(|((start, knee, end, centre), half)| {
+            let (start, end) = (turn.on(start), turn.on(end));
+            let knee = knee.map(|p| turn.on(p));
+            let number: Aabb2 = text_box(turn.on(centre), turn.reading(reading), *half).into_iter().collect();
+            outline.neighbours.iter().all(|other| {
+                !shares_area(&number, other)
+                    && !crosses_inside(start, knee.unwrap_or(end), other)
+                    && !knee.is_some_and(|knee| crosses_inside(knee, end, other))
+            })
         })
     };
     let side = if offset < 0.0 { -1.0 } else { 1.0 };
-    let wanted = lay(side, offset.abs());
-    let laid = if outline.neighbours.is_empty() || keeps_off(&wanted) {
+    let wanted = (side, offset.abs());
+    let chosen = if outline.neighbours.is_empty() || keeps_off(wanted) {
         wanted
     } else {
-        let nearer = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > NEAREST_SET_MM);
-        let nearer: Vec<f64> = nearer.chain((offset.abs() > NEAREST_SET_MM).then_some(NEAREST_SET_MM)).collect();
-        let tries = std::iter::once((-side, offset.abs())).chain(nearer.iter().map(|d| (side, *d))).chain(nearer.iter().map(|d| (-side, *d)));
-        tries.map(|(side, distance)| lay(side, distance)).find(|laid| keeps_off(laid)).unwrap_or(wanted)
+        let nearer = || {
+            let steps = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > NEAREST_SET_MM);
+            steps.chain((offset.abs() > NEAREST_SET_MM).then_some(NEAREST_SET_MM))
+        };
+        let mut tries = std::iter::once((-side, offset.abs())).chain(nearer().map(|d| (side, d))).chain(nearer().map(|d| (-side, d)));
+        tries.find(|&candidate| keeps_off(candidate)).unwrap_or(wanted)
     };
-    for ((leader, centre), (_, text)) in laid.into_iter().zip(places) {
+    let laid: Vec<_> = lay(chosen.0, chosen.1).collect();
+    for ((start, knee, end, centre), (_, text)) in laid.into_iter().zip(places) {
         // Each leader projects its point out to the line, as an extension line does.
+        let leader = knee.map_or_else(|| vec![start, end], |knee| vec![start, knee, end]);
         out.line(LineRole::Extension, leader);
         out.text(text, centre, reading);
     }
@@ -713,10 +740,12 @@ fn across(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, offset: f64, p
 }
 
 /// The ends a line across two silhouettes or faces (each from one end to the other) runs between: on
-/// the side a `positive` offset is on, or a negative one. With the line's coordinates.
+/// the side a `positive` offset is on, or a negative one. With the line's coordinates. A cylinder's
+/// tangent the view sees end-on is one point on paper, the tangent of its arc: the line is then
+/// square to the other's, or runs between the two when both are points.
 fn across_ends(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, positive: bool) -> Option<(Vec2, Vec2, LineCoords)> {
-    let [a0, a1] = a;
-    let square = (a1 - a0).normalized()?.perp();
+    let ([a0, a1], [b0, b1]) = (a, b);
+    let square = (a1 - a0).normalized().or_else(|| (b1 - b0).normalized()).map_or(b0 - a0, Vec2::perp);
     let coords = LineCoords::forward(direction, square)?;
     let end = |[p, q]: [Vec2; 2]| if (coords.across(p) >= coords.across(q)) == positive { p } else { q };
     Some((end(a), end(b), coords))
