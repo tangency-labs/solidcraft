@@ -220,6 +220,7 @@ mod smlib {
         if crate::validation::inherited(&detail, &checks) || crate::validation::inherited_untouched_curve_cusps(body, &detail, &checks) {
             return Ok(());
         }
+        let detail = crate::validation::with_fold_note(&detail, &checks);
         Err(failed(&crate::validation::refuses(checks.into_iter()), detail))
     }
 

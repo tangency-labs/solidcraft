@@ -8541,6 +8541,28 @@ fn a_run_of_deferred_edits_evaluates_the_design_once() {
     assert!((s.model.state().body("A").unwrap().mesh().bounds().max.z - 15.0).abs() < 1e-9);
 }
 
+/// A hole's `direction: null` in a run of deferred edits (#26506) looks for the face at its
+/// position in the design with the edits before it, as one by one: a plate raised past the
+/// hole's position leaves no face there, not the face the design had before the run.
+#[test]
+fn a_null_hole_direction_in_a_deferred_run_reads_the_design_after_the_edits_before_it() {
+    for deferred in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let plate = s.doc.features[0].id;
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+        );
+        s.set_defer_edit_refreshes(deferred);
+        run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"height": "20"}}));
+        let r = s.execute("timeline.edit", &json!({"feature": "Tilted", "set": {"direction": null}}));
+        s.set_defer_edit_refreshes(false);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("no face at the hole's position")), "deferred {deferred}: {r:?}");
+    }
+}
+
 #[test]
 fn adopting_a_computed_component_keeps_its_warm_world_geometry() {
     let mut s = Session::default();
@@ -10969,4 +10991,21 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
         let v = volume(&mut s);
         assert!((v - want).abs() < 0.2, "notch {with_notch}: volume {v}, want {want}");
     }
+}
+
+/// Shared W23 assembly fixture (#11773): run the same command script for BOM,
+/// balloon, drawing-view and table tests. Each `as` name maps to the occurrence
+/// returned by that step, so all four suites use one set of names and results.
+pub(crate) fn w23_assembly_sheet() -> (Session, std::collections::BTreeMap<String, u64>) {
+    let script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
+    let mut session = Session::default();
+    let results = session.run_script(&script).unwrap();
+    let mut occurrences = std::collections::BTreeMap::new();
+    for (command, reply) in script["commands"].as_array().unwrap().iter().zip(results.iter()) {
+        if let Some(name) = command["as"].as_str() {
+            let id = reply["occurrence"].as_u64().unwrap_or_else(|| panic!("assembly step {name} did not return an occurrence"));
+            assert!(occurrences.insert(name.to_owned(), id).is_none(), "duplicate assembly fixture name: {name}");
+        }
+    }
+    (session, occurrences)
 }
