@@ -527,7 +527,6 @@ pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::curves;
 pub use route::cylinder;
-pub use route::developables;
 pub use route::draft;
 pub use route::dxf;
 pub use route::extrude;
@@ -539,7 +538,6 @@ pub use route::fillet;
 pub use route::fillet_each;
 pub use route::fillet_removing;
 pub use route::fillet_setback;
-pub use route::hatch;
 #[cfg(any(test, feature = "backend-loopback"))]
 pub(crate) use route::held_kernel;
 pub use route::loft;
@@ -555,11 +553,9 @@ pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
-pub use route::nets;
 pub use route::offset_faces;
 pub use route::planar;
 pub use route::points;
-pub use route::probe;
 pub use route::profiles;
 pub use route::projection;
 pub use route::query;
@@ -567,8 +563,6 @@ pub use route::revolve;
 pub use route::revolve_joining_arcs;
 pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
-pub use route::runtime;
-pub use route::sections;
 pub use route::shell;
 pub use route::sphere;
 pub use route::step_brep_with_forms;
@@ -623,7 +617,6 @@ pub use solidcraft_smlib::stop::Stop;
 /// same on every machine): for work that may go nowhere, stopped rather than left to run.
 pub use solidcraft_smlib::stop::within_polls;
 
-pub use route::runtime::stop_token;
 pub use solidcraft_smlib::trace as smlib_trace;
 /// Solidcore's own profiler, written as JSON Lines (feature `solidcore-profile`): the kernel's
 /// scopes and counted work of the calls this process made.
