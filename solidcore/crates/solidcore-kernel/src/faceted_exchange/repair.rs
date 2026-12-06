@@ -2869,23 +2869,34 @@ fn by_nesting(
         }
         return Ok(work);
     }
-    // Each shell's facets in the order its probes take them (#26939), made only now that some
-    // shell is to be placed: by their corners' places,
+    // Each shell's facets in the order its probes take them (#26939): by their corners' places,
     // each facet's corners sorted, so neither the order the facets come in nor where each
     // facet starts changes which probe decides. For shells that do not cross, any probe that
     // decides gives the same answer, so this changes no result; for crossing shells (a
-    // self-intersecting mesh) it makes the answer the same whatever the facet order.
-    let probe_tris: Vec<Vec<Tri>> = shell_tris
-        .iter()
-        .map(|(_, mine)| {
-            let mut keyed: Vec<([V3; 3], Tri)> = mine
-                .iter()
-                .map(|t| (corners_in_order(points, *t), *t))
-                .collect();
-            keyed.sort_by(|(a, _), (b, _)| cmp_corners(a, b));
-            keyed.into_iter().map(|(_, t)| t).collect()
-        })
-        .collect();
+    // self-intersecting mesh) it makes the answer the same whatever the facet order. Made for a
+    // shell the first time it is probed, and kept: most shells (given looking out) never are.
+    // Each facet keyed, and each one sorted, is charged to the work, and so polled.
+    let probe_order: std::cell::RefCell<HashMap<usize, Vec<Tri>>> =
+        std::cell::RefCell::new(HashMap::new());
+    let probes_of = |me: usize, work: &mut u64| -> Result<(), RepairError> {
+        if probe_order.borrow().contains_key(&me) {
+            return Ok(());
+        }
+        let Some((_, mine)) = shell_tris.get(me) else {
+            return Ok(());
+        };
+        let mut keyed: Vec<([V3; 3], Tri)> = Vec::new();
+        for t in mine {
+            charge(work, 1, cancelled)?;
+            keyed.push((corners_in_order(points, *t), *t));
+        }
+        keyed.sort_by(|(a, _), (b, _)| cmp_corners(a, b));
+        charge(work, keyed.len() as u64, cancelled)?;
+        probe_order
+            .borrow_mut()
+            .insert(me, keyed.into_iter().map(|(_, t)| t).collect());
+        Ok(())
+    };
     let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
     // Grids of each shell's facets seen along the axes, made the first time a point is read
@@ -2909,8 +2920,10 @@ fn by_nesting(
      -> Result<Option<bool>, RepairError> {
         // `mine` in the probes' order picks the probes; every reading of a shell takes its
         // facets as `shell_tris` holds them, since the grids kept for it index those
+        probes_of(me, work)?;
+        let order = probe_order.borrow();
         let (Some(mine), Some((_, my_own)), Some(my_bounds), Some((_, theirs))) = (
-            probe_tris.get(me),
+            order.get(&me),
             shell_tris.get(me),
             bounds.get(me),
             shell_tris.get(other),
