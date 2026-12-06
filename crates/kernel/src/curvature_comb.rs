@@ -108,11 +108,19 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
     })
 }
 
-/// How far the middle of edge `edge` of `body` ([`edge_middle`]) lies from `other`: the exact
-/// distance to `other`'s nearest face. `None` for an edge with no middle, or an `other` with no
-/// exact faces (a mesh or an empty body).
+/// How far the middle of edge `edge` of `body` lies from `other`: the exact distance to `other`'s
+/// nearest face, as solidcore-ops measures it ([`solidcore_ops::Body::edge_middle_distance`]),
+/// within the reach [`Body::nearest_face`] uses. `None` for an edge that is not there, or a mesh
+/// body on either side.
 pub fn edge_middle_offset(body: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
-    Ok(edge_middle(body, edge)?.and_then(|m| other.nearest_face(m)).map(|(d, _)| d))
+    let (Some(form), Some(other_form)) = (body.ops_body(), other.ops_body()) else { return Ok(None) };
+    let ((ops, order), (other_ops, other_order)) = (&*form, &*other_form);
+    let reach = other.size().max(1.0) * 100.0;
+    match ops.edge_middle_distance(order, edge, other_ops, other_order, reach) {
+        Ok(d) => Ok(d),
+        Err(solidcore_ops::Error::Argument) => Ok(None),
+        Err(e) => Err(KernelError::Failed(format!("edge middle offset: {e}"))),
+    }
 }
 
 /// Edge `edge`'s curve, and its nearest of [`PICK_SAMPLES`] + 1 even samples to `at` (how far, and
@@ -210,29 +218,4 @@ pub fn iso_comb(body: &Body, face: usize, line: &IsoLine, density: usize) -> Res
         }
         Ok(out)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Each edge of a box is as far from a box beside it as its middle is: the gap, plus the box's
-    /// width for the edges on its far side; an edge the box does not have has no offset.
-    #[test]
-    fn an_edge_middle_offset_is_the_exact_distance_from_its_middle() {
-        let near = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        let beside = crate::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 10.0)).unwrap();
-        let edges = near.topology().edge_count();
-        assert_eq!(edges, 12);
-        let mut offsets = Vec::new();
-        for e in 0..edges {
-            let middle = edge_middle(&near, e).unwrap().unwrap();
-            let offset = edge_middle_offset(&near, e, &beside).unwrap().unwrap();
-            assert!((offset - (20.0 - middle.x)).abs() < 1e-9, "edge {e}: {offset} from {middle:?}");
-            offsets.push(offset);
-        }
-        offsets.sort_by(f64::total_cmp);
-        assert!((offsets[0] - 10.0).abs() < 1e-9 && (offsets[11] - 20.0).abs() < 1e-9, "{offsets:?}");
-        assert_eq!(edge_middle_offset(&near, edges + 5, &beside).unwrap(), None);
-    }
 }

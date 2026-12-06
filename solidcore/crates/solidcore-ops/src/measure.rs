@@ -2659,6 +2659,32 @@ impl Body {
         Ok(p)
     }
 
+    /// How far the middle of record edge `edge` ([`Body::edge_middle`]) lies from `other`: the
+    /// least distance from that point to `other`'s record faces as they are trimmed
+    /// ([`Body::face_distances_within`]). `None` where no face of `other` comes within `reach` of
+    /// it. For a caller that tells edges apart by how near they lie to another body. Both bodies
+    /// are only read.
+    ///
+    /// # Errors
+    /// As [`Body::edge_middle`] on `self` and [`Body::face_distances_within`] on `other`.
+    pub fn edge_middle_distance(
+        &self,
+        order: &Order,
+        edge: usize,
+        other: &Body,
+        other_order: &Order,
+        reach: f64,
+    ) -> Result<Option<f64>> {
+        let middle = self.edge_middle(order, edge)?;
+        let rows = other.face_distances_within(other_order, &[middle], reach)?;
+        let nearest = rows
+            .iter()
+            .filter_map(|row| row.first().copied().flatten())
+            .filter(|d| *d <= reach)
+            .min_by(f64::total_cmp);
+        Ok(nearest)
+    }
+
     /// `count` points of record edge `edge`'s curve inside the edge, never at its ends: the
     /// kernel's evaluation of the curve at the fractions k / (count + 1), k = 1 … count, of the
     /// edge's parameter interval. They are spaced evenly in parameter, not in length: on a
@@ -4773,6 +4799,39 @@ pub(crate) mod tests {
         assert_eq!(b.face_plane_normal(&o, 6), Err(Error::Argument));
         assert_eq!(b.edge_length(&o, 12, 1e-8), Err(Error::Argument));
         assert_eq!(b.edge_middle(&o, 12), Err(Error::Argument));
+    }
+
+    /// Each edge of a box is as far from a box beside it as its middle is: the gap, plus the box's
+    /// width for the edges on its far side. Nothing within a reach shorter than the gap; an edge
+    /// past the list is the caller's error.
+    #[test]
+    fn an_edge_middle_distance_is_the_exact_distance_from_its_middle() {
+        all_fixes();
+        let near = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let beside = make_box([20.0, 0.0, 0.0], [30.0, 10.0, 10.0]).unwrap();
+        let (o, bo) = (kernel_order(&near), kernel_order(&beside));
+        assert_eq!(o.edges.len(), 12);
+        let mut distances = Vec::new();
+        for e in 0..12 {
+            let m = near.edge_middle(&o, e).unwrap();
+            let d = near
+                .edge_middle_distance(&o, e, &beside, &bo, 100.0)
+                .unwrap()
+                .unwrap();
+            assert!((d - (20.0 - m[0])).abs() < 1e-9, "edge {e}: {d} from {m:?}");
+            distances.push(d);
+        }
+        distances.sort_by(f64::total_cmp);
+        assert!((distances[0] - 10.0).abs() < 1e-9, "{distances:?}");
+        assert!((distances[11] - 20.0).abs() < 1e-9, "{distances:?}");
+        for e in 0..12 {
+            assert_eq!(
+                near.edge_middle_distance(&o, e, &beside, &bo, 5.0),
+                Ok(None)
+            );
+        }
+        let past = near.edge_middle_distance(&o, 12, &beside, &bo, 100.0);
+        assert_eq!(past, Err(Error::Argument));
     }
 
     /// An L-block (the boxes [0,2]×[0,1]×[0,1] and [0,1]×[1,2]×[0,1]): volume 3, centroid
