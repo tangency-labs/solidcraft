@@ -6257,6 +6257,8 @@ fn a_bodys_material_goes_out_and_comes_back() {
     let pin_brass = pin.clone().with_material(Some(brass));
     let text = step_export(&[&block_steel, &pin_brass], "materials").unwrap();
     let imp = step_import(&text).unwrap();
+    // The material properties are the bodies' materials, not text properties of their parts.
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     let got: Vec<(f64, Option<FileMaterial>)> =
         imp.bodies.iter().map(|b| (measure(&b.body).unwrap().bbox.min.x.round(), b.material.clone())).collect();
     let file = |name: &str, density: f64| Some(FileMaterial { name: Some(name.into()), density: Some(density) });
@@ -10210,6 +10212,21 @@ fn a_kept_import_reads_back_as_the_checked_import() {
     // Bytes cut short, or of another format, are no import.
     assert!(super::store::decode(&bytes[..bytes.len() - 1]).is_err());
     assert!(super::store::decode(b"SCSTEPI0").is_err());
+}
+
+/// A kept import keeps the material the file states for each body (#25169), so a design opened
+/// from it gives its bodies their materials as after a fresh read; a body with none keeps none.
+#[test]
+fn a_kept_import_keeps_each_bodys_material() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))
+        .unwrap()
+        .with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }));
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let read = step_import(&step_export(&[&block, &pin], "kept materials").unwrap()).unwrap();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let materials = |imp: &StepImport| imp.bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>();
+    assert_eq!(materials(&kept), vec![file_material("Steel", 7.85), None]);
+    assert_eq!(materials(&kept), materials(&read));
 }
 
 /// What an import's check found and healed is kept with it, and comes back as the check's run,

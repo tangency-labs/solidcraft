@@ -93,7 +93,7 @@ pub struct ImportedBody {
 }
 
 /// A physical material as a STEP file states it: its name, its density, or both.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileMaterial {
     /// The material's name.
     pub name: Option<String>,
@@ -886,6 +886,11 @@ impl Reader {
         // A property's value is the text of its representation's descriptive item; its product
         // is the definition its `PRODUCT_DEFINITION_SHAPE` (or `SHAPE_ASPECT`) names.
         for (property, (name, description, definition)) in property_defs {
+            // A material property (its name and density, the CAx-IF practice) is the body's
+            // physical material, read by `solidcore_step::material`, not a text property.
+            if name.eq_ignore_ascii_case("material property") {
+                continue;
+            }
             let Some(representation) = property_reps.get(&property).copied() else { continue };
             let Some(value) = self.property_value(representation) else {
                 if !name.eq_ignore_ascii_case("geometric validation property") {
