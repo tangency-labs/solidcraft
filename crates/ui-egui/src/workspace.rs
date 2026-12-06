@@ -224,6 +224,7 @@ pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
     use serde_json::json;
     let mut items = Vec::new();
     if let Ok(view) = crate::panel_runtime::layout_preferences_view(app) {
+        let current = json!(view.entries.iter().find(|entry| entry.selected).map(|entry| &entry.name));
         let layouts: Vec<Item> = view
             .entries
             .iter()
@@ -233,8 +234,8 @@ pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
                     .then(|| view.workspaces.iter().find(|workspace| workspace.id == entry.layout.workspace))
                     .flatten()
                     .map_or(entry.name.as_str(), |workspace| app.tr_by_id(&workspace.title_key));
-                let item = cmd(app, "layout.apply", label).with(json!({ "name": entry.name }));
-                if entry.selected { item.key("current") } else { item.key("") }
+                let item = cmd(app, "layout.apply", label).with(json!({ "name": entry.name })).key("");
+                crate::context_menu::checked_choice(app, item, &current)
             })
             .collect();
         let mut group =
@@ -877,10 +878,16 @@ pub const SECTIONS: &[Section] = &[
         tab: "INSERT",
         panel: "LIBRARY",
         promoted: 3,
-        ids: &["parts.fastener", "parts.library", "parts.resize", "parts.insert", "pulley.insert", "generator.insert"],
+        ids: &["parts.fastener", "parts.library", "parts.resize", "gear.insert", "parts.insert", "gear.edit", "pulley.insert", "generator.insert"],
     },
     Section { tab: "INSERT", panel: "LINKS", promoted: 2, ids: &["component.update_links", "component.break_link"] },
-    Section { tab: "INSPECT", panel: "MEASURE", promoted: 3, ids: &["inspect.measure", "inspect.center_of_mass", "component.properties"] },
+    // Notes (#1631) sit with Measure: both mark up the model where you point, for review.
+    Section {
+        tab: "INSPECT",
+        panel: "MEASURE",
+        promoted: 4,
+        ids: &["inspect.measure", "note.add", "inspect.center_of_mass", "component.properties"],
+    },
     Section { tab: "INSPECT", panel: "SECTION", promoted: 1, ids: &["inspect.section"] },
     Section {
         tab: "INSPECT",

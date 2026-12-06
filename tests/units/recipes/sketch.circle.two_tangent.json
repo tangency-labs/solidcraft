@@ -1,0 +1,169 @@
+[
+  {
+    "call": {
+      "command": "sketch.circle.two_tangent",
+      "params": {
+        "curves": [
+          "h",
+          "v"
+        ],
+        "near": [
+          "$V",
+          0
+        ],
+        "radius": "0.25 in"
+      }
+    },
+    "field": ".near",
+    "note": "a pick of which solution: the reading does not scale with it",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 8.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.circle.two_tangent): invalid parameters for `sketch.circle.two_tangent`: `near` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "h"
+          ],
+          "infer": false,
+          "points": [
+            [
+              20,
+              30
+            ],
+            [
+              200,
+              30
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "v"
+          ],
+          "infer": false,
+          "points": [
+            [
+              30,
+              20
+            ],
+            [
+              30,
+              200
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.circle.two_tangent",
+      "params": {
+        "curves": [
+          "h",
+          "v"
+        ],
+        "near": [
+          40,
+          40
+        ],
+        "radius": "$V"
+      }
+    },
+    "field": ".radius",
+    "read": {
+      "path": "curves.2.radius",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "h"
+          ],
+          "infer": false,
+          "points": [
+            [
+              20,
+              30
+            ],
+            [
+              200,
+              30
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "v"
+          ],
+          "infer": false,
+          "points": [
+            [
+              30,
+              20
+            ],
+            [
+              30,
+              200
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

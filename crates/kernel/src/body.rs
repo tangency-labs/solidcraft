@@ -99,14 +99,26 @@ impl Placing {
 #[derive(Debug)]
 pub(crate) struct LazyMove {
     source: std::sync::Arc<Brep>,
+    /// Exact tight bounds of `source`, shared with the unmoved body and all its lazy copies so
+    /// pattern copies reuse one template measurement instead of re-measuring SMLib bounds per copy.
+    source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+    /// Weak handle to `source`'s SMLib form so the first copy measuring `source_bounds` reuses it
+    /// if alive without pinning it past [`Body::release_kernel_form`].
+    source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
     motion: crate::placement::Rigid,
     matrix: [[f64; 4]; 4],
     made: std::sync::OnceLock<std::sync::Arc<Brep>>,
 }
 
 impl LazyMove {
-    pub(crate) fn new(source: std::sync::Arc<Brep>, motion: crate::placement::Rigid, matrix: [[f64; 4]; 4]) -> LazyMove {
-        LazyMove { source, motion, matrix, made: std::sync::OnceLock::new() }
+    pub(crate) fn new(
+        source: std::sync::Arc<Brep>,
+        source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+        source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
+        motion: crate::placement::Rigid,
+        matrix: [[f64; 4]; 4],
+    ) -> LazyMove {
+        LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new() }
     }
 
     fn record(&self) -> &std::sync::Arc<Brep> {
@@ -128,6 +140,18 @@ impl LazyMove {
     /// its counts, its size.
     pub(crate) fn source(&self) -> &std::sync::Arc<Brep> {
         &self.source
+    }
+
+    pub(crate) fn source_bounds(&self) -> &std::sync::Arc<std::sync::Mutex<Option<Aabb3>>> {
+        &self.source_bounds
+    }
+
+    pub(crate) fn source_smlib(&self) -> &std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>> {
+        &self.source_smlib
+    }
+
+    pub(crate) fn motion(&self) -> &crate::placement::Rigid {
+        &self.motion
     }
 }
 
@@ -680,6 +704,18 @@ pub fn display_tolerance(size: f64) -> MeshTolerance {
 ///   (solidcore's `planar_edges_tolerance` uses the same factor).
 pub(crate) fn planar_edges_tolerance_at(size: f64) -> f64 {
     (size * 1e-7).max(1e-9) * 10.0
+}
+
+/// How far an edge held as a spline may keep from a circle and still be read as round, on a part
+/// of size `size` (mm): `(size * 1e-7).max(1e-9) * 100`, ten times [`planar_edges_tolerance_at`].
+/// [`crate::edge_circle`] takes a curve whose points lie this near the circle through its start,
+/// middle and end as that circle, and [`Body::end_tangent_circle_projection`] takes an edge that
+/// keeps this near the circle its ends and end directions give as that one. Only the tolerance is
+/// shared: on a variable round's end, which bulges off the ball it ends on, the two are different
+/// circles (R2.998451 and R3 on the R3 end of a round along 80 mm that holds 5 to halfway, then
+/// shrinks to 3).
+pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
+    (size * 1e-7).max(1e-9) * 100.0
 }
 
 /// Box diagonal of a record's vertices and points along its edges (0 when it has none or no
@@ -1383,7 +1419,8 @@ impl Body {
                 Some(t) => t,
                 None => h.record(std::panic::Location::caller()).tolerance,
             },
-            RecordCell::Ready(_) | RecordCell::Moved(_) => self.record.arc().tolerance,
+            RecordCell::Ready(r) => r.tolerance,
+            RecordCell::Moved(m) => m.source().tolerance,
         }
     }
 
@@ -2415,9 +2452,14 @@ impl Body {
             Some((shared, t)) => Some(std::sync::Arc::new((shared.clone(), solidcore_ops::affine::then(t, &matrix).ok()?))),
             None => None,
         };
-        let (source, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
-            Some(inner) => (inner.source().clone(), solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?),
-            None => (self.record.arc().clone(), matrix),
+        let (source, source_bounds, source_smlib, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
+            Some(inner) => (
+                inner.source().clone(),
+                inner.source_bounds().clone(),
+                inner.source_smlib().clone(),
+                solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?,
+            ),
+            None => (self.record.arc().clone(), self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix),
         };
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
@@ -2426,7 +2468,7 @@ impl Body {
             return None;
         }
         Some(Body {
-            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, motion, matrix))),
+            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, source_bounds, source_smlib, motion, matrix))),
             placing: self.placing.clone(),
             smlib: std::sync::Arc::default(),
             ops: std::sync::Arc::default(),
@@ -2632,9 +2674,184 @@ impl Body {
         Some(*self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(b))
     }
 
-    /// Whether [`Body::exact_bounds`] is already cached for this body.
+    /// Whether [`Body::exact_bounds`] is already cached for this body (directly or via an
+    /// axis-aligned lazy move of a template whose bounds are already cached).
     pub(crate) fn has_cached_bounds(&self) -> bool {
-        self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some())
+        self.is_mesh()
+            || self.bounds.lock().ok().is_some_and(|g| g.is_some())
+            || self.record.lazy().is_some_and(|l| l.motion().is_axis_aligned() && l.source_bounds().lock().ok().is_some_and(|g| g.is_some()))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling SMLib.
+    pub(crate) fn cold_bounds_key(&self) -> Option<usize> {
+        if self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some()) {
+            return None;
+        }
+        if let Some(lazy) = self.record.lazy() {
+            if lazy.source_bounds().lock().ok().is_some_and(|g| g.is_some()) {
+                return None;
+            }
+            return Some(std::sync::Arc::as_ptr(lazy.source_bounds()) as usize);
+        }
+        Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
+    }
+
+    /// Measure (once) and return the exact tight bounds of `lazy.source()`, reusing the source
+    /// body's cached SMLib form if still alive and caching the result in `lazy.source_bounds` so
+    /// every rigidly placed copy of the same template shares one measurement.
+    fn lazy_source_bounds(&self, lazy: &LazyMove) -> Result<Aabb3> {
+        let mut src_slot = lazy.source_bounds().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(b) = *src_slot {
+            return Ok(b);
+        }
+        let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
+            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+        } else {
+            let fast = self.unchecked_faces();
+            let brep = solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
+                .map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+        };
+        let b = Aabb3 { min: v3(lo), max: v3(hi) };
+        *src_slot = Some(b);
+        Ok(b)
+    }
+
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact
+    /// (`true`: [`Body::exact_bounds`]; `false`: the template's exact tight box rigidly rotated
+    /// into place, a conservative enclosing box that avoids re-measuring SMLib bounds per copy).
+    pub(crate) fn conservative_bounds(&self) -> Result<(Aabb3, bool)> {
+        if let Some(held) = self.held_bounds() {
+            return Ok((held, true));
+        }
+        if self.is_mesh() {
+            return Ok((self.outline_bounds(), true));
+        }
+        if let Some(b) = self.bounds.lock().ok().and_then(|g| *g) {
+            return Ok((b, true));
+        }
+        if let Some(lazy) = self.record.lazy() {
+            let src_bb = self.lazy_source_bounds(lazy)?;
+            if let Some(moved_bb) = lazy.motion().transform_aabb(src_bb) {
+                if lazy.motion().is_axis_aligned() {
+                    *self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moved_bb);
+                    return Ok((moved_bb, true));
+                }
+                return Ok((moved_bb, false));
+            }
+        }
+        Ok((self.exact_bounds()?, true))
+    }
+
+    /// Whether [`Body::exact_bounds`] has a populated tight bounding box cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_exact_bounds(&self) -> bool {
+        self.bounds.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_mass(&self) -> bool {
+        self.mass.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.
+    pub(crate) fn cached_mass(&self) -> Option<(f64, f64, Vec3)> {
+        self.mass.lock().ok().and_then(|g| *g)
+    }
+
+    /// Cached tight bounding box ([`Body::exact_bounds`]) if already measured on this record.
+    pub(crate) fn cached_bounds(&self) -> Option<Aabb3> {
+        self.bounds.lock().ok().and_then(|g| *g)
+    }
+
+    /// Whether this body's cached SMLib mass properties are authoritative for [`crate::measure_mass`].
+    pub(crate) fn caches_smlib_mass(&self) -> bool {
+        !self.is_mesh() && (self.own().is_some() || self.held_body().is_none())
+    }
+
+    /// Pre-populate this body's cached mass properties and/or exact bounds from a trusted local
+    /// cache entry. Only populates empty slots and ignores non-applicable bodies (mesh or external
+    /// held kernels that measure themselves).
+    pub(crate) fn seed_cached_measure(&self, mass: Option<(f64, f64, Vec3)>, bounds: Option<Aabb3>) {
+        if self.is_mesh() {
+            return;
+        }
+        if let Some(b) = bounds
+            && b.min.is_finite()
+            && b.max.is_finite()
+            && !b.is_empty()
+        {
+            let mut slot = self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert(b);
+        }
+        if let Some((volume, area, centroid)) = mass
+            && self.caches_smlib_mass()
+            && volume.is_finite()
+            && area.is_finite()
+            && area >= 0.0
+            && centroid.is_finite()
+        {
+            let mut slot = self.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert((volume, area, centroid));
+            if let Some(cell) = &self.volume
+                && let Ok(mut vslot) = cell.lock()
+            {
+                vslot.get_or_insert((0, volume));
+            }
+        }
+    }
+
+    /// Cached SMLib mass properties and tight bounds as exact IEEE-754 bit patterns, for local
+    /// persistent caches (`[volume, area, cx, cy, cz]` and `[min_x, min_y, min_z, max_x, max_y, max_z]`).
+    #[doc(hidden)]
+    pub fn cached_measure_bits(&self) -> (Option<[u64; 5]>, Option<[u64; 6]>) {
+        if self.is_mesh() {
+            return (None, None);
+        }
+        let mass = self
+            .caches_smlib_mass()
+            .then(|| self.cached_mass())
+            .flatten()
+            .map(|(v, a, c)| [v.to_bits(), a.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
+        let bounds = self
+            .cached_bounds()
+            .map(|b| [b.min.x.to_bits(), b.min.y.to_bits(), b.min.z.to_bits(), b.max.x.to_bits(), b.max.y.to_bits(), b.max.z.to_bits()]);
+        (mass, bounds)
+    }
+
+    /// Validate and seed cached mass properties and tight bounds from exact IEEE-754 bit patterns.
+    /// Returns `false` if any supplied bit pattern is non-finite, has negative area, or forms an
+    /// inverted bounding box.
+    #[doc(hidden)]
+    pub fn seed_cached_measure_bits(&self, mass_bits: Option<[u64; 5]>, bounds_bits: Option<[u64; 6]>) -> bool {
+        let mass = match mass_bits {
+            Some([v, a, cx, cy, cz]) => {
+                let (volume, area, centroid) =
+                    (f64::from_bits(v), f64::from_bits(a), Vec3::new(f64::from_bits(cx), f64::from_bits(cy), f64::from_bits(cz)));
+                if !(volume.is_finite() && area.is_finite() && area >= 0.0 && centroid.is_finite()) {
+                    return false;
+                }
+                Some((volume, area, centroid))
+            }
+            None => None,
+        };
+        let bounds = match bounds_bits {
+            Some([lx, ly, lz, hx, hy, hz]) => {
+                let (min, max) = (
+                    Vec3::new(f64::from_bits(lx), f64::from_bits(ly), f64::from_bits(lz)),
+                    Vec3::new(f64::from_bits(hx), f64::from_bits(hy), f64::from_bits(hz)),
+                );
+                if !(min.is_finite() && max.is_finite() && min.x <= max.x && min.y <= max.y && min.z <= max.z) {
+                    return false;
+                }
+                Some(Aabb3 { min, max })
+            }
+            None => None,
+        };
+        self.seed_cached_measure(mass, bounds);
+        true
     }
 
     /// The exact box of the body's faces, edges and vertices (SMLib's tight box); a mesh body's
@@ -2653,6 +2870,17 @@ impl Body {
         }
         let b = if self.is_mesh() {
             self.outline_bounds()
+        } else if let Some(lazy) = self.record.lazy()
+            && lazy.motion().is_axis_aligned()
+        {
+            let src_bb = self.lazy_source_bounds(lazy)?;
+            match lazy.motion().transform_aabb(src_bb) {
+                Some(moved_bb) => moved_bb,
+                None => {
+                    let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+                    Aabb3 { min: v3(lo), max: v3(hi) }
+                }
+            }
         } else {
             let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
             Aabb3 { min: v3(lo), max: v3(hi) }
@@ -3242,6 +3470,27 @@ impl Body {
         // A planar rim readable in the view: the kernel's certified circular reading of the
         // complete native curve, which finds a shelled wall's marched rim as its circle (#20280).
         solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
+    }
+
+    /// Edge `edge` (canonical index), lying in a plane parallel to `plane` and held as a spline, as
+    /// the arc of the circle its ends and the directions it leaves them in give
+    /// (`solidcore_ops::spline_projection::end_tangent_circle_projection`), certified to keep to
+    /// that circle within ten times [`Body::planar_edges_tolerance`], the tolerance
+    /// [`crate::edge_circle`] reads an edge held as a spline round with: the end of a variable
+    /// round, read as the circle of the ball it ends on, whose radius is the round's there. `None`
+    /// for a mesh body, an edge not in a plane parallel to `plane` (within
+    /// [`Body::planar_edges_tolerance`]), an analytic curve, a closed edge, an edge that leaves its
+    /// end off square to that circle or stands off its chord within the tolerance, and an edge
+    /// further off the circle.
+    pub fn end_tangent_circle_projection(&self, plane: &solidcore_record::Plane, edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        if self.is_mesh() {
+            return None;
+        }
+        let (record, index) = self.projection_record(edge);
+        if !solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, self.planar_edges_tolerance()) {
+            return None;
+        }
+        solidcore_ops::spline_projection::end_tangent_circle_projection(&record, plane, index, round_edge_tolerance_at(self.size()))
     }
 
     /// Edge `index` of `record` ([`Body::projection_record`]), which is not read in a plane

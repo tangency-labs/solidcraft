@@ -184,7 +184,9 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Part { .. }
         | Kind::PartSize { .. }
         | Kind::Pulley { .. }
+        | Kind::Gear(_)
         | Kind::Generator(_)
+        | Kind::Note(_)
         | Kind::Text { .. }
         | Kind::TextMove { .. }
         | Kind::SketchModify { .. }

@@ -200,13 +200,14 @@ Each cell is named "{column}, {row key}" for accessibility and publishes `grid:{
 ## Stage bars
 
 `StageBar` composes two clipped, horizontally scrollable rows inside the shell's
-shared floating `Container` (`Surface::Chrome`). Its 36 pt first row contains numbered
+shared `Container` (`Surface::Chrome`). Its 36 pt first row contains numbered
 stage chips with the current workspace accent, shared primary/normal buttons and
 the existing command-search editor. The second row fills the remaining card height.
 The feature supplies labels, enabled reasons and command dispatch; the kit owns
 chip geometry, row spacing, typography and colour. Stage selection is navigation;
-the kit never invents completion badges. The shared compact workspace card is 104 × 88 pt; its icon, label and caption are
-centred vertically. The stage bar is 88 pt high with an 8 pt gap from that card.
+the kit never invents completion badges. The workspace selector is 104 × 88 pt,
+with its icon, label and caption centred vertically. The 88 pt stage bar is
+separated from the selector by 8 pt in Floating and joins it in Compact.
 Its 36 pt header and 52 pt tools band share a 1 pt divider. Tools use 8 pt side
 padding, icon-text segments, icon-label actions and an information chip, all with
 `theme::Tokens` colours in both themes. Render retains its Inspector controls
@@ -426,6 +427,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `text_field`, `focused_text_field` | Plain name editor, optionally retaining focus | field tokens |
 | `scrollable_text_field` | Single-line plain-text field with horizontal wheel and trackpad scrolling | field tokens |
 | `multiline_text_field` | Vertically scrollable three-line plain-text row with stable focus ID | field/row tokens |
+| `note_field` | Plain text typed in place on the canvas (a model note at its callout): wraps at a given width and grows with its lines up to a given height, then scrolls; Shift+Enter starts a new line and a plain Enter is returned for the caller to commit | field tokens, `font_small`, `space_4` |
 | `password_field` | Stable secret editor; excludes the secret from scenario/accessibility metadata | field tokens |
 | `message_field` | Growing message editor; owner retains scroll and Enter routing | field tokens |
 | `cell_editor`, `bounded_cell_editor`, `search_field`, `library_cell` | Stable-ID inline/search editors; bounded variant caps Unicode characters; `library_cell` attaches a Library dropdown inside the editor border | field tokens, `text/error` |
