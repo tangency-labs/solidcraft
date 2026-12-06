@@ -6,6 +6,7 @@
 //! are merged, edges between merged faces disappear, and chains of edges through vertices that
 //! only join two pieces of one edge are counted once.
 
+use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -206,6 +207,22 @@ impl<'a> Faces<'a> {
         }
     }
 
+    /// The unit normal of face `f`'s exact surface at `p` (a point within the tolerance of it),
+    /// either way round: no side is asked. `None` where the face has no surface the kernel gives,
+    /// `p` is off it, or the normal is undefined there (a pole).
+    fn normal_line(&self, f: usize, p: Vec3) -> Option<Vec3> {
+        let eval = match &self.shape {
+            Shape::Record(r) => SurfaceEval::new(r.faces.get(f)?.parameters()).ok()?,
+            Shape::Held(h) => {
+                let x = h.exact(f)?;
+                SurfaceEval::new(x.form.as_ref().unwrap_or(&x.surface)).ok()?
+            }
+        };
+        let uv = eval.project(p, None, self.tol)?;
+        let (_, su, sv) = eval.derivs(uv[0], uv[1])?;
+        su.cross(sv).normalized().filter(|n| n.is_finite())
+    }
+
     fn surf(&self, f: usize) -> Option<&Surf> {
         self.surfs
             .get(f)?
@@ -321,7 +338,9 @@ const MAX_PIECES: usize = 4096;
 /// on into the other there, their exact curves' tangents within [`crate::smooth_edges::ANGLE`]
 /// of one line. A real corner, two tangent arcs of different radii and an authored split (a
 /// line Split Face made, even across a curved face) leave a non-seam edge or a turn at the
-/// vertex, so they stay apart. Just `edge` for a seam, an index out of range or a mesh body.
+/// vertex, so they stay apart. So do the pieces on either side of a point where the two faces
+/// touch but cross along the pieces (a mitre's ellipse between two tubes, where the tubes are
+/// tangent): a blend takes each side on its own. Just `edge` for a seam, an index out of range or a mesh body.
 /// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
 /// mesh; each step scans the body's edges once.
 pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
@@ -449,7 +468,30 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
     // between two pieces of one face pair needs the surfaces to touch there (or a record whose
     // curves leave their surfaces); no body the kernel builds reaches it.
     let (da, db) = (faces.leaving(a, v)?, faces.leaving(b, v)?);
-    (da.dot(db) <= -crate::smooth_edges::ANGLE.cos()).then_some(b)
+    if da.dot(db) > -crate::smooth_edges::ANGLE.cos() {
+        return None;
+    }
+    // Two faces that touch at `v` but cross along the pieces, as two tubes meeting at a mitre are
+    // tangent at the ends of its ellipse's minor axis, change there from a convex edge to a
+    // concave one (or the crease closes up there): each side is an edge of its own to blend.
+    (!touches_only_at(faces, v, (a, fa.as_slice()), (b, fb.as_slice()))).then_some(b)
+}
+
+/// Do the faces at vertex `v` touch there (their exact normals within
+/// [`crate::smooth_edges::ANGLE`] of one line) while crossing at the middle of edge `a` or of `b`,
+/// each between the two faces given with it? No where a normal cannot be found.
+fn touches_only_at(faces: &Faces, v: u32, (a, fa): (usize, &[usize]), (b, fb): (usize, &[usize])) -> bool {
+    let cos = crate::smooth_edges::ANGLE.cos();
+    let parallel = |fs: &[usize], p: Vec3| match *fs {
+        [f0, f1] => Some(faces.normal_line(f0, p)?.dot(faces.normal_line(f1, p)?).abs() >= cos),
+        _ => None,
+    };
+    let Some(p) = faces.point(v) else { return false };
+    if parallel(fa, p) != Some(true) {
+        return false;
+    }
+    let crosses = |e: usize, fs: &[usize]| faces.edge_points(e).get(2).and_then(|&m| parallel(fs, m)) == Some(false);
+    crosses(a, fa) || crosses(b, fb)
 }
 
 /// Do two edges' faces (two each) lie on the same two faces: each the same face, or a piece of

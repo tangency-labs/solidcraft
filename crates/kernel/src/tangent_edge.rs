@@ -354,6 +354,110 @@ pub(crate) fn least_angle_along(rec: &Brep, sign: impl Fn(usize) -> Option<f64>,
     Ok(defined.filter(|d| *d).map(|_| least))
 }
 
+/// Samples on each piece of an edge (between [`Use::breaks`]) where [`crease_flips`] looks for
+/// a change of the crease's side.
+const FLIP_SAMPLES: usize = 16;
+
+/// Bisections that find where the crease turns over, to rounding.
+const FLIP_BISECTIONS: usize = 64;
+
+/// The parameters strictly inside edge `e` (on its own parameter) where its two faces touch
+/// and the crease between them turns over, from convex to concave: the sign of
+/// `(na × nb) · T` changes there, `na` and `nb` the faces' outward normals (`sign(f)` turning
+/// face `f`'s natural normal outward) and `T` the edge's tangent. Both normals are square to
+/// the edge, so their cross product runs along it and that sign is the crease's side; where it
+/// changes, the normals are parallel: two tubes mitred, tangent where the mitre's ellipse
+/// crosses the plane of their axes. Each piece of the edge where both normals are polynomials
+/// ([`Use::breaks`]) is sampled at [`FLIP_SAMPLES`] points and each change of sign between
+/// two samples bisected to rounding. Empty for an edge with other than two uses, between two
+/// planes, of a face that is no plane and has no NURBS form, or that stays on one side; points
+/// where a normal is undefined (a pole) are passed over.
+pub(crate) fn crease_flips(rec: &Brep, sign: impl Fn(usize) -> Option<f64>, e: usize) -> Result<Vec<f64>> {
+    let Some(edge) = rec.edges.get(e) else { return Ok(Vec::new()) };
+    let [ua, ub] = edge.uses.as_slice() else { return Ok(Vec::new()) };
+    if ua.face == ub.face {
+        return Ok(Vec::new());
+    }
+    let use_of = |u: &solidcore_record::brep::EdgeUseRef| -> Option<Use<'_>> {
+        let face = rec.faces.get(u.face as usize)?;
+        let oriented = match face.loops.get(u.r#loop as usize) {
+            Some(solidcore_record::brep::Loop::Edges { edges }) => edges.get(u.position as usize),
+            _ => None,
+        }?;
+        Use::new(face, sign(u.face as usize)?, &oriented.pcurve).ok()
+    };
+    let (Some(a), Some(b)) = (use_of(ua), use_of(ub)) else { return Ok(Vec::new()) };
+    // two planes meet along a line at one angle
+    if a.degree == 0 && b.degree == 0 {
+        return Ok(Vec::new());
+    }
+    let curve = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).map_err(|err| failed(format!("edge {e}'s curve: {err}")))?;
+    // the crease's side at `t`: `None` where a normal or the tangent is undefined
+    let side = |t: f64| -> Result<Option<f64>> {
+        let (Some(na), Some(nb)) = (a.normal(t)?, b.normal(t)?) else { return Ok(None) };
+        let Some((_, d)) = curve.derivs(t) else { return Ok(None) };
+        Ok(Some(na.cross(nb).dot(d)))
+    };
+    let interval = edge.interval;
+    let mut breaks = Vec::new();
+    a.breaks(interval, &mut breaks)?;
+    b.breaks(interval, &mut breaks)?;
+    breaks.retain(|t| *t >= interval[0] && *t <= interval[1]);
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    if breaks.len().saturating_mul(FLIP_SAMPLES) > MAX_POINTS {
+        return Err(failed(format!("crease flips along edge {e}: {} pieces", breaks.len())));
+    }
+    // Only where the crease is open (the faces apart by more than the shaded view's smooth
+    // angle, [`crate::smooth_edges::ANGLE`]) does its side count: along a smooth edge (a round's
+    // side, its faces tangent all along) the side is rounding, and changes anywhere.
+    let open = crate::smooth_edges::ANGLE.sin();
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    for w in breaks.windows(2) {
+        let &[t0, t1] = w else { continue };
+        if !(t1 > t0) {
+            continue;
+        }
+        for j in 0..=FLIP_SAMPLES {
+            let t = t0 + (t1 - t0) * j as f64 / FLIP_SAMPLES as f64;
+            if let Some(s) = side(t)?
+                && s.abs() > open * curve.derivs(t).map_or(0.0, |(_, d)| d.len())
+            {
+                samples.push((t, s));
+            }
+        }
+    }
+    // away from the edge's ends: a crease that closes at a vertex is no flip inside the edge
+    let margin = (interval[1] - interval[0]).abs() * 1e-6;
+    let mut out: Vec<f64> = Vec::new();
+    for w in samples.windows(2) {
+        let &[(t0, s0), (t1, s1)] = w else { continue };
+        if !(s0 * s1 < 0.0) {
+            continue;
+        }
+        let (mut lo, mut hi, mut s_lo) = (t0, t1, s0);
+        for _ in 0..FLIP_BISECTIONS {
+            let m = 0.5 * (lo + hi);
+            if !(m > lo && m < hi) {
+                break;
+            }
+            match side(m)? {
+                Some(s) if (s > 0.0) == (s_lo > 0.0) => {
+                    lo = m;
+                    s_lo = s;
+                }
+                Some(_) => hi = m,
+                None => break,
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        if t > interval[0] + margin && t < interval[1] - margin && out.last().is_none_or(|p| t - p > margin) {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
