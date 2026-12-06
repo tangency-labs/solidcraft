@@ -4256,35 +4256,26 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // over, its outline is its edges, which the stretches above already hold. Falling back to the
     // mesh for it fitted arcs that missed each other by thousandths of a millimetre, so a
     // letter's outline made no profile and could not be offset (#14987).
+    // Any other free-form face (a revolved or lofted spline) has its silhouette contoured by
+    // the kernel and fitted with splines here. The mesh's outline was lines between its
+    // vertices: a revolved spline's outline came out as hundreds of short lines (#27331).
     let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(rec, *f, n));
-    if freeform_matters || !def.report.unsupported_trims.is_empty() {
+    if !def.report.unsupported_trims.is_empty() {
         return None;
     }
+    let opts = hlr::Options { freeform: freeform_matters, ..opts };
     let view = hlr::View { x: plane.x, y: plane.y, d: n };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let mut sils = Vec::new();
     for s in hlr::silhouettes(def, &placed, &view, &opts).ok()? {
-        match s.accuracy {
-            solidcraft_geom::section::CurveAccuracy::Analytic => {
-                let pieces: Vec<LinkGeom> = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<_>>()?;
-                sils.extend(solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect()));
-            }
-            _ => {
-                let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
-                // A traced silhouette along an edge already in the outline (a round's end, where
-                // the view grazes the round) is that edge.
-                if pts.iter().all(|p| edges.iter().any(|g| solidcraft_kernel::projection::near(g, *p, size * 1e-6))) {
-                    continue;
-                }
-                let tol = size * 1e-5;
-                let mut fitted = Vec::new();
-                match as_spline(&pts, tol) {
-                    Some(sp) => fitted.push(sp),
-                    None => fit_chain(&pts, Some(tol), &mut fitted),
-                }
-                sils.extend(fitted.into_iter().map(outline_piece));
-            }
+        // A traced silhouette along an edge already in the outline (a round's end, where the
+        // view grazes the round) is that edge.
+        if !matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic)
+            && s.points.iter().all(|p| edges.iter().any(|g| solidcraft_kernel::projection::near(g, Vec2::new(p[0], p[1]), size * 1e-6)))
+        {
+            continue;
         }
+        sils.extend(silhouette_pieces(&s, size)?);
     }
     // A silhouette ends where it meets an edge, on the face's trim: within its chords of the
     // edge's own end there. Edges come first, so their exact ends are the ones kept.
@@ -4292,6 +4283,25 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     out.extend(sils);
     let out = solidcraft_kernel::projection::meet_at_shared_ends(out, 8.0 * def.report.max_trim_chord + size * 1e-7);
     Some(solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect())
+}
+
+/// The pieces of silhouette `s` of a body of size `size`, as outline pieces: an analytic one
+/// as its lines and conic arcs, tidied by the kernel; a contoured one (a free-form face's)
+/// fitted through its points, one spline where they allow it. `None` when an analytic piece is
+/// not a sketch curve.
+fn silhouette_pieces(s: &solidcraft_kernel::hlr::Silhouette, size: f64) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+    if matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
+        let pieces: Vec<LinkGeom> = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<_>>()?;
+        return Some(solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect()));
+    }
+    let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let tol = size * 1e-5;
+    let mut fitted = Vec::new();
+    match as_spline(&pts, tol) {
+        Some(sp) => fitted.push(sp),
+        None => fit_chain(&pts, Some(tol), &mut fitted),
+    }
+    Some(fitted.into_iter().map(outline_piece).collect())
 }
 
 /// The ends of `g` (none for a closed curve or a point).
@@ -4316,23 +4326,33 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
     let tol = size * 1e-6;
     let ends: Vec<Vec2> = geom.iter().filter_map(piece_ends).flatten().collect();
     let open: Vec<Vec2> = ends.iter().copied().filter(|p| ends.iter().filter(|q| q.dist(*p) <= tol).count() == 1).collect();
-    if open.is_empty() || body.body.is_mesh() || body.body.planar_face(face).is_some() {
+    // A face bounded by seams alone (a sphere, a whole revolved spline) projects no edge: its
+    // outline is its silhouettes, every one of them (#27331).
+    let whole = geom.is_empty();
+    if (open.is_empty() && !whole) || body.body.is_mesh() || body.body.planar_face(face).is_some() {
         return geom;
     }
     let Some(def) = body.body.outline_prepared() else { return geom };
-    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
+    // A free-form face's silhouette is contoured, its ends within the trim's chords of the edges.
+    let freeform = def.report.freeform_faces.contains(&face);
+    let opts =
+        hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, freeform, ..hlr::Options::default() };
+    let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return geom };
-    let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= tol);
+    let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
-        if s.face != face || !matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
+        if s.face != face {
             continue;
         }
-        let Some(pieces) = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<Vec<_>>>() else { continue };
-        let pieces = solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect());
+        let Some(pieces) = silhouette_pieces(&s, size) else { continue };
         let pieces: Vec<LinkGeom> = pieces.into_iter().map(link_of_piece).collect();
+        if whole {
+            sides.extend(pieces);
+            continue;
+        }
         let (Some(first), Some(last)) = (pieces.first().and_then(piece_ends), pieces.last().and_then(piece_ends)) else { continue };
         if closes(first[0]) && closes(last[1]) {
             sides.extend(pieces);
@@ -4343,7 +4363,7 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
     }
     let mut out: Vec<_> = geom.into_iter().map(outline_piece).collect();
     out.extend(sides.into_iter().map(outline_piece));
-    let out = solidcraft_kernel::projection::meet_at_shared_ends(out, tol);
+    let out = solidcraft_kernel::projection::meet_at_shared_ends(out, reach);
     solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect()
 }
 
