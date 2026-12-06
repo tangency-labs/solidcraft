@@ -35,8 +35,10 @@
 //! carrying the profile onto the first, middle and last sections.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces`] skins sections on
 //! parallel planes at their planes' distances (`SectionPlanes`) where the chord-length
-//! skin's control points leave the slab between the first and last planes, so the skin
-//! stays between them; every other skin keeps the chord-length parameters.
+//! skin's control points leave the slab between the first and last planes and the
+//! plane-distance skin bounds the departure more tightly. Subdivision can prove the
+//! plane-distance skin stays in the slab and reaches less far than a chord-length skin
+//! that actually leaves it, even when the unrefined control nets suggest otherwise.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
 //! joining. Parallel sections with coherent winding retain their correspondence.
@@ -58,6 +60,7 @@ use super::{
     geometry::{prepare_curve_sweep, GeometryHandle, PreparedCurveSweep},
     PrimitiveAccess,
 };
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CurvePropertyType;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
@@ -66,6 +69,7 @@ use crate::error::primitive::PrimitiveFailure;
 use crate::error::sweep::SweepFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -307,7 +311,9 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// with that cap fails. [`SectionPlanes::leaves`] finds that on the chord-length skin's
 /// control points; only then is the skin built again at [`SectionPlanes::params`], and that
 /// skin is kept only where it reaches less far out of the slab and the sections' box than the
-/// chord-length one ([`SectionPlanes::reach`]). Plane distances make each section's height
+/// chord-length one. [`SectionPlanes::reach`] compares the original control nets. A tighter
+/// enclosure ([`SectionPlanes::certified_closer`]) can prove that a plane-distance skin with a
+/// wide control net still fits closer to the sections. Plane distances make each section's height
 /// exact but can swing its other coordinates far out: a small section half a millimetre
 /// before the next and a few millimetres off its centre line (#15863) took the skin many
 /// millimetres past every section, where the chord-length skin dips a few hundredths behind
@@ -429,12 +435,111 @@ impl SectionPlanes {
         }))
     }
 
+    /// Bounds for how far `point` lies beyond either end plane. The intervals include rounding
+    /// in the point, the projection onto the section normal, and the distance from the slab.
+    fn outside_slab(&self, point: [Ivl; 3]) -> Ivl {
+        let origin = [self.origin.x, self.origin.y, self.origin.z];
+        let unit = [self.unit.x, self.unit.y, self.unit.z];
+        let height = point
+            .into_iter()
+            .zip(origin)
+            .zip(unit)
+            .fold(Ivl::from(0.0), |h, ((p, o), n)| {
+                h.add_ulp(p.sub_ulp(Ivl::from(o)).mul_ulp(Ivl::from(n)))
+            });
+        outside_interval(height, 0.0_f64.min(self.last), 0.0_f64.max(self.last))
+    }
+
+    /// Prove the plane-distance skin stays in the slab and that its maximum reach outside
+    /// the slab and section box is smaller than the chord-length skin's departure from the slab.
+    /// This keeps the check for sideways bulges such as #15863 while distinguishing a bulge on
+    /// the surface from one on its unrefined control polygon (#27243).
+    fn certified_closer<'a>(
+        &self,
+        k: &crate::kernel::Kernel,
+        chord: impl Iterator<Item = &'a BSplineSurface>,
+        plane: impl Iterator<Item = &'a BSplineSurface>,
+        within: (Point3, Point3),
+        tol: f64,
+    ) -> Result<bool> {
+        if !tol.is_finite() {
+            return Ok(false);
+        }
+        let mut upper = 0.0_f64;
+        let (lo, hi) = within;
+        for surface in plane {
+            k.check_cancelled(OP)?;
+            for strip in skin_strips(surface) {
+                let Some((rows, slack)) = surface.piece_points(&strip) else {
+                    return Ok(false);
+                };
+                for p in rows.into_iter().flatten() {
+                    let [x, y, z] = skin_point_bounds(p, slack);
+                    let slab = self.outside_slab([x, y, z]).hi;
+                    if slab > tol {
+                        return Ok(false);
+                    }
+                    upper = upper
+                        .max(slab)
+                        .max(outside_interval(x, lo.x, hi.x).hi)
+                        .max(outside_interval(y, lo.y, hi.y).hi)
+                        .max(outside_interval(z, lo.z, hi.z).hi);
+                }
+            }
+        }
+        for surface in chord {
+            k.check_cancelled(OP)?;
+            for strip in skin_strips(surface) {
+                let Some((rows, slack)) = surface.piece_points(&strip) else {
+                    continue;
+                };
+                // The four corner controls of a clamped strip are points on the surface.
+                // One corner beyond the bound on the entire other skin proves the ordering.
+                for row in [rows.first(), rows.last()].into_iter().flatten() {
+                    for &p in [row.first(), row.last()].into_iter().flatten() {
+                        if self.outside_slab(skin_point_bounds(p, slack)).lo > upper.max(tol) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Plane-distance parameters (each section's height is then one linear function of
     /// its parameter, which the interpolation reproduces exactly: the control rows lie
     /// on the planes at their Greville abscissae's heights and the skin in the slab).
     fn params(&self) -> &[f64] {
         &self.params
     }
+}
+
+/// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
+fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
+    let below = Ivl::from(lo).sub_ulp(p);
+    let above = p.sub_ulp(Ivl::from(hi));
+    Ivl::new(
+        below.lo.max(above.lo).max(0.0),
+        below.hi.max(above.hi).max(0.0),
+    )
+}
+
+fn skin_point_bounds(p: Point3, slack: f64) -> [Ivl; 3] {
+    [p.x, p.y, p.z].map(|x| Ivl::from(x).add_ulp(Ivl::new(-slack, slack)))
+}
+
+/// Two bisections across the sections of the skin. A fixed budget keeps the extra check
+/// bounded. Boehm knot insertion bounds each strip by its local hull of positive-weight
+/// control points without changing its shape.
+fn skin_strips(surface: &BSplineSurface) -> [Extent2d; 4] {
+    let domain = surface.natural_uv_domain();
+    let (a, b) = (domain.min(), domain.max());
+    let mid = a.x.midpoint(b.x);
+    let left = a.x.midpoint(mid);
+    let right = mid.midpoint(b.x);
+    [(a.x, left), (left, mid), (mid, right), (right, b.x)]
+        .map(|(start, end)| Extent2d::from_bounds(start, a.y, end, b.y))
 }
 
 /// Parameters for `CreateBlendPrimitive`.
@@ -815,7 +920,15 @@ impl PrimitiveCreation {
             for (s, _) in &again {
                 plane = plane.max(planes.reach(s, (lo, hi))?);
             }
-            Ok((plane < chord).then(|| (again, planes.params().to_vec())))
+            let closer = plane < chord
+                || planes.certified_closer(
+                    a.kernel(brep)?,
+                    surfaces.iter().map(|(s, _)| s),
+                    again.iter().map(|(s, _)| s),
+                    (lo, hi),
+                    tol,
+                )?;
+            Ok(closer.then(|| (again, planes.params().to_vec())))
         })();
         // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
         let mut made_at: Option<Vec<f64>> = None;
