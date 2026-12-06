@@ -1587,6 +1587,46 @@ mod tests {
     }
 
     #[test]
+    fn extract_step_subassembly_keeps_its_imported_parent() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+        let dir = folder("inserted-step-subassembly");
+        let at = |x| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+        let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
+        let products = [
+            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, at(10.0), "Arm-1".into())] },
+            ExportProduct { name: "Arm".into(), bodies: Vec::new(), children: vec![(2, at(0.0), "Beam-1".into()), (2, at(25.0), "Beam-2".into())] },
+            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+        ];
+        let step = dir.join("rig.step");
+        std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let rig = run(&mut s, "file.insert_step", json!({"path": step, "link": false}))["component"].as_u64().unwrap();
+        let arm = s.doc.find_component("Arm").unwrap();
+        let rig_placement = s.doc.occurrence_of(rig).unwrap().clone();
+        let arm_placement = s.doc.occurrence_of(arm).unwrap().clone();
+        assert_eq!(arm_placement.parent, rig);
+        assert_eq!(s.doc.rigid_group_of(rig).unwrap().members.len(), 3);
+        let expected = [[320, 2000, 200, 200], [320, 4500, 200, 200]];
+        assert_eq!(shapes(&s), expected);
+
+        let file = dir.join("arm.sc");
+        let out = run(&mut s, "component.extract", json!({"component": arm, "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!(s.doc.links.contains_key(&arm));
+        assert_eq!(s.doc.occurrence_of(rig), Some(&rig_placement));
+        assert_eq!(s.doc.occurrence_of(arm), Some(&arm_placement));
+        assert_eq!(s.doc.rigid_group_of(rig).unwrap().members, [arm_placement.id]);
+        assert_eq!(shapes(&s), expected);
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert_eq!(shapes(&part), [[320, 1000, 200, 200], [320, 3500, 200, 200]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extracting_a_body_pattern_rebases_active_and_dormant_skip_identities_with_their_sources() {
         let mut s = Session::default();
         let holder = run(&mut s, "component.create", json!({"name":"Holder"}));
