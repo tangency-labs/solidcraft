@@ -9,6 +9,21 @@
 # folder stopped taking cases (tests/kernel-cases/CASES) is listed here too, its reason naming
 # where it is tested: its kernel case in solidcore's corpus, or its test in its area's test file.
 
+annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.list                   model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -590,6 +605,7 @@ sketch.cut                        2D sketch only (the sketch solver and engine t
 sketch.delete                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.detach_point               2D sketch only (crates/engine/src/cmd/sketch_constraints_tests.rs: detach_point_uses_real_curve_arc_length_and_propagates_mirror_symmetry and detach_point_on_circle_centre_respects_distance_and_explicit_offset); no kernel operation
 sketch.dimension_text             2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.dimension_tolerance        a sketch dimension's tolerance: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 sketch.drag                       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.drag_end                   2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.draw.dimensioned           2D sketch only (the sketch solver and engine tests); no kernel operation

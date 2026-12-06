@@ -11,7 +11,7 @@
 //! layout, which `drawing.note.inspect` answers with. A view's label is set the same way, without
 //! a leader ([`label_group`]).
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::note::{Note, Resolved};
