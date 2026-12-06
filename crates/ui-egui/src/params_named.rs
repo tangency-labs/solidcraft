@@ -272,7 +272,9 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
                 };
                 let key = if ext.is_empty() { "params:import".to_owned() } else { format!("params:export_{ext}") };
                 crate::scenario::publish_target(&key, response.rect);
-                if response.backing_on_hover_text(label).clicked() {
+                // The icon-only button brings its own tooltip: a second one would stack (#26709).
+                let response = if icons_only { response } else { response.backing_on_hover_text(label) };
+                if response.clicked() {
                     if ext.is_empty() {
                         app.pick_open_command("parameters.import", json!({}), IMPORT_TYPES);
                     } else {

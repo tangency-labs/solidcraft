@@ -16,6 +16,7 @@ pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: 
 
 pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &mut PickOutcome) {
     let t = solidcraft_theme::Tokens::get();
+    out.shown = true;
     kit::row(ui, pick.label, |ui| {
         ui.horizontal(|ui| {
             let chip = selection_chip(ui, pick.label, pick.prompt, kit::Selection { active: pick.active, filled: pick.filled }, pick.available)

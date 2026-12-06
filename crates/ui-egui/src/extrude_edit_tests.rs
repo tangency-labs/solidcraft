@@ -793,6 +793,96 @@ fn the_extrude_arrow_drags_from_its_stem() {
     assert!((bounds.max.z - 15.0).abs() < 1e-7, "{bounds:?}");
 }
 
+/// A finger or a pen drags the arrow from its stem too. A touch has no hover before the press, so
+/// the stem must take the press where it lands: pressed 4 mm along a 10 mm arrow with no pointer
+/// over the view before, and moved to 9 mm, the distance grows by 5 mm.
+#[test]
+fn a_touch_press_on_the_extrude_arrow_stem_drags_it() {
+    let mut h = make(json!({"distance":10}));
+    open(&mut h);
+    let screen = |h: &mut Harness, at: f64| {
+        let world = on_arrow(h, at);
+        let p = h.at(&world).unwrap();
+        egui::pos2(p[0] as f32, p[1] as f32)
+    };
+    let (from, to) = (screen(&mut h, 4.0), screen(&mut h, 9.0));
+    // The finger lifted somewhere else: egui knows no pointer over the view.
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.frame();
+    // What a browser's touch gives egui: a press and a touch at the same point, no hover before.
+    let press = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let touch = |phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: Some(0.5),
+    };
+    h.app.synthetic.extend([press(true, from), touch(egui::TouchPhase::Start, from)]);
+    h.frame();
+    for i in 1..=6 {
+        let at = from + (to - from) * (i as f32 / 6.0);
+        h.app.synthetic.extend([egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)]);
+        h.frame();
+    }
+    h.app.synthetic.extend([press(false, to), egui::Event::PointerGone, touch(egui::TouchPhase::End, to)]);
+    h.frame();
+    assert!((dialog_distance(&h) - 15.0).abs() < 1e-6, "{}", dialog_distance(&h));
+}
+
+/// A finger, or a pen that can't hover, drags the arrow from its stem too (#14565): its press is
+/// the first the view hears of it, with no hover before it to put the stem's grab under it.
+#[test]
+fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
+    let mut h = make(json!({"distance":10.3}));
+    open(&mut h);
+    let screen = |h: &mut Harness, at: Value| {
+        let p = h.at(&at).unwrap();
+        egui::pos2(p[0] as f32, p[1] as f32)
+    };
+    let (four, nine) = (on_arrow(&h, 4.0), on_arrow(&h, 9.0));
+    let (from, to) = (screen(&mut h, four), screen(&mut h, nine));
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.frames(2);
+    let camera = h.app.cam;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.app.synthetic.push(button(from, true));
+    h.frames(3);
+    assert_eq!(dialog_distance(&h), 10.3, "pressing the stem keeps the grab offset");
+    for k in 1..=4 {
+        h.app.synthetic.push(egui::Event::PointerMoved(from.lerp(to, k as f32 / 4.0)));
+        h.frame();
+    }
+    h.app.synthetic.extend([button(to, false), egui::Event::PointerGone]);
+    h.frames(2);
+    assert_eq!(h.app.cam, camera, "the press drags the arrow rather than the camera");
+    assert!((dialog_distance(&h) - 15.0).abs() < 1e-6, "{}", dialog_distance(&h));
+}
+
+#[test]
+fn a_press_outside_the_stem_cannot_claim_it_by_moving_in_the_same_frame() {
+    let mut h = make(json!({"distance":10.3}));
+    open(&mut h);
+    let world = on_arrow(&h, 4.0);
+    let at = h.at(&world).unwrap();
+    let stem = egui::pos2(at[0] as f32, at[1] as f32);
+    let origin = stem + egui::vec2(30.0, 0.0);
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.frames(2);
+    h.app.synthetic.extend([
+        egui::Event::PointerButton { pos: origin, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(stem),
+    ]);
+    h.frame();
+    assert!(!h.ctx.is_being_dragged(egui::Id::unique("sc_manipulator")));
+    assert_eq!(dialog_distance(&h), 10.3);
+}
+
 /// A click on the arrow's stem is the arrow's (#1740): a new extrude of a square sketched on a
 /// block keeps its profile picked and its distance. Before, the click went through to the square
 /// under the stem and unpicked it.
@@ -2421,4 +2511,81 @@ fn editing_refuses_a_name_that_differs_from_another_only_in_case() {
     h.app.dialog.as_mut().expect("the box window").extra.insert("feature_edit_name".into(), json!(taken));
     let said = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(said.starts_with("another feature is called"), "{said}");
+}
+
+fn choose_operation(h: &mut Harness, chosen: usize) {
+    let Some(crate::dialogs::Kind::Extrude { operation, auto_op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Extrude") };
+    *operation = chosen;
+    *auto_op = false;
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(4);
+}
+
+fn operation_shown(h: &Harness) -> usize {
+    let Some(crate::dialogs::Kind::Extrude { operation, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Extrude") };
+    *operation
+}
+
+fn shows_component_name(h: &Harness) -> bool {
+    let label = tr!("ui.component_name");
+    h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label))
+}
+
+fn component_of(h: &Harness, body: &str) -> u64 {
+    let state = h.app.session.model.state();
+    h.app.session.doc.model_body_component(state.body(body).unwrap())
+}
+
+#[test]
+fn a_new_extrude_offers_new_component_and_names_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = new_extrude_over_a_box();
+    assert!(!shows_component_name(&h));
+    choose_operation(&mut h, NEW_COMPONENT);
+    assert!(shows_component_name(&h));
+    h.app.dialog.as_mut().unwrap().extra.insert("component_name".into(), json!(" Bracket "));
+    h.frames(2);
+    let components = h.app.session.doc.components.len();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.components.len(), components + 1);
+    let component = h.app.session.doc.find_component("Bracket").unwrap();
+    let extrude = h.app.session.doc.features.last().unwrap();
+    assert_eq!(extrude.component, component);
+    assert_eq!(h.app.session.active_component, 0);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn editing_an_extrude_moves_it_into_a_new_component_and_back() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = make(json!({}));
+    open(&mut h);
+    assert_eq!(operation_shown(&h), 0);
+    choose_operation(&mut h, NEW_COMPONENT);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let component = component_of(&h, "Main");
+    assert_ne!(component, 0);
+
+    // Edited again, the window opens on New Component with the component's name.
+    open(&mut h);
+    assert_eq!(operation_shown(&h), NEW_COMPONENT);
+    let name = h.app.session.doc.components.iter().find(|c| c.id == component).unwrap().name.clone();
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("component_name").and_then(Value::as_str), Some(name.as_str()));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(component_of(&h, "Main"), component, "OK without a change keeps the component");
+
+    open(&mut h);
+    choose_operation(&mut h, 0);
+    assert!(!shows_component_name(&h));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(component_of(&h, "Main"), 0);
+    assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
 }

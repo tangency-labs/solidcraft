@@ -1,7 +1,10 @@
 //! Reports an agent asks for (`diagnostics.report_issue`, `solidcraft_engine::report_issue`): the
 //! app gathers what the report dialog would and sends it as a draft that opens in the person's
-//! browser. An agent cannot agree to send the person's design or crash dump: asking for them opens
-//! the report dialog, filled in, for the person to tick them and send it themselves.
+//! browser. An agent cannot agree to send the person's design or crash dump. The design goes with
+//! an agent's report when the person left the report dialog's model box ticked on their last report
+//! (their saved choice) and the agent did not ask to leave it out. Otherwise, asking for it, or for
+//! the crash dump, opens the report dialog, filled in, for the person to tick them and send it
+//! themselves.
 
 use serde_json::{Value, json};
 use solidcraft_engine::report_issue::{self as mailbox, Request};
@@ -22,7 +25,9 @@ fn flag(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
-fn ask_of(r: &Request) -> Ask {
+/// The agent's request. `saved`: the person's saved choice for the model box, which the design
+/// follows when the agent does not say.
+fn ask_of(r: &Request, saved: bool) -> Ask {
     let p = &r.params;
     let kind = match p.get("type").and_then(Value::as_str) {
         Some("feature") => payload::Kind::Feature,
@@ -36,7 +41,7 @@ fn ask_of(r: &Request) -> Ask {
             repro: flag(p, "repro", true),
             log: flag(p, "log", true),
             screenshot: flag(p, "screenshot", true),
-            design: flag(p, "design", false),
+            design: flag(p, "design", saved),
             crash: flag(p, "crash", false),
         },
         kind,
@@ -73,7 +78,9 @@ fn failure(app: &SolveApp) -> Option<String> {
 }
 
 fn start(app: &mut SolveApp, ctx: &egui::Context, r: &Request) {
-    let ask = ask_of(r);
+    // The person's own choice from their last report: their model goes with reports.
+    let saved = app.preferences.report_include_design;
+    let ask = ask_of(r, saved);
     if !app.policy.allows("problem_reports") {
         status(&ask.id, "failed", "The organization's policy turns problem reports off on this computer: nothing was sent.", json!({}));
         return;
@@ -83,9 +90,9 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, r: &Request) {
         r.params.get("description").and_then(Value::as_str).unwrap_or_default().chars().take(payload::MAX_DESCRIPTION).collect();
     let dialog = app.dialog.clone();
     let error = failure(app);
-    if ask.ticks.design || ask.ticks.crash {
-        // The person decides: the report dialog opens filled in, the design and crash boxes
-        // unticked, for them to tick and send.
+    if (ask.ticks.design && !saved) || ask.ticks.crash {
+        // The person decides: the report dialog opens filled in, the crash box unticked and the
+        // model box as they left it, for them to tick and send.
         crate::issue_report::begin(app, ctx, dialog.as_ref(), error.as_deref());
         if let Some(d) = app.issue_report.draft.as_mut() {
             d.title.clone_from(&title);
@@ -110,7 +117,9 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, r: &Request) {
     }
     ticket.form.kind = ask.kind;
     ticket.form.app.clone_from(&ask.app);
-    let ticks = payload::Ticks { design: false, crash: false, ..ask.ticks };
+    // The design only on the person's saved choice, recorded as theirs.
+    let design = ask.ticks.design && saved;
+    let ticks = payload::Ticks { design, crash: false, ..ask.ticks };
     if ticks.screenshot {
         ticket.evidence.screenshot = crate::control::view_png(app, 1280, 720).ok();
     }
@@ -119,7 +128,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, r: &Request) {
         ticks,
         &ticket.evidence,
         &format!("solidcraft {}", crate::help::VERSION),
-        &payload::Via::Agent { confirmed_by: None },
+        &payload::Via::Agent { confirmed_by: design.then(|| "saved_choice".to_string()) },
     );
     app.tickets.agent = Some(ask.id.clone());
     super::send(app, report);
