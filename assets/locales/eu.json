@@ -1,4 +1,6 @@
 {
+  "render.quick_resolution": "Bereizmena",
+
   "cmd.body_rename": "Aldatu gorputzaren izena",
   "cmd.browser_collapse_all": "Tolestu guztiak",
   "cmd.browser_expand_all": "Zabaldu guztiak",

@@ -3205,6 +3205,31 @@ mod quality_button_contract {
     }
 
     #[test]
+    fn quick_setup_resolution_changes_only_dimensions_and_keeps_quality() {
+        let mut h = gpu_fixture();
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        h.app.render_workspace.view.draft.exposure_ev = 0.42;
+        h.app.render_workspace.view.studio.intensity = 0.5;
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        prepare_quality_choices(&mut h.app);
+        choose_quality_with_size(&mut h.app, 2, false).unwrap();
+        h.frames(3);
+        let before = setups::snapshot(&h.app).unwrap();
+        let target = "render:quick:resolution";
+        reveal_inspector_target(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"render:quick:resolution:1080"}})).unwrap();
+        h.frames(3);
+        let mut after = setups::snapshot(&h.app).unwrap();
+        assert_eq!((after.width, after.height), (1920, 1080));
+        (after.width, after.height) = (before.width, before.height);
+        assert_eq!(after, before);
+        assert_eq!(quality_selection_with_size(&h.app, false), 2);
+        assert!(h.app.render_workspace.view.job.is_none());
+    }
+
+    #[test]
     fn quality_buttons_apply_canonical_catalog_budgets_within_ui_limit() {
         for (index, id, width, height, samples, depth, denoise) in
             [(0, "Q-001", 960, 540, 64, 4, false), (1, "Q-002", 1600, 900, 512, 8, true), (2, "Q-003", 2560, 1440, 2048, 12, true)]
