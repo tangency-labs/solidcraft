@@ -1124,8 +1124,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
         }
         let read_result = if let Some(step_res) = prefetched_steps.remove(&link_idx) {
             step_res.map_err(EngineError::Other).map(|(n, kind, body_names, invisible, w, import, digest)| {
-                let resolved = resolve(from, &link.path);
-                let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest_matches_link(&digest, kept, &resolved, from, false));
+                let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
                 (
                     solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import },
                     Vec::new(),
@@ -1136,8 +1135,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             })
         } else if let Some(design_res) = prefetched_designs.remove(&link_idx) {
             design_res.map_err(EngineError::Other).map(|(n, kind, body_names, invisible, w, import, faces, digest, meshes, repair_notes)| {
-                let resolved = resolve(from, &link.path);
-                let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest_matches_link(&digest, kept, &resolved, from, false));
+                let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
                 (solidcraft_io::StepFeature { name: n, kind, body_names, invisible, warnings: w, import }, faces, changed, meshes, repair_notes)
             })
         } else {
@@ -1309,7 +1307,7 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, mode: StepImportMode, 
         }
     };
     let (name, kind, body_names, invisible, warnings, import, faces, digest, meshes, repair_notes) = read.map_err(EngineError::Other)?;
-    let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest_matches_link(&digest, kept, &file, from, false));
+    let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
     Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, faces, changed, meshes, repair_notes))
 }
 
@@ -1325,7 +1323,7 @@ fn read_step_once(
     let probe = DesignLink { step_names: Some(step_names.to_string()), ..Default::default() };
     let ((_, feature, ..), _, _) = source_bodies(file, &bytes, &probe, mode, validation, false, false).map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, FileDigests::of(&bytes, false)))
+    Ok((name, kind, body_names, invisible, warnings, import, FileDigests::of_with_whole(&bytes, false, true)))
 }
 
 /// [`left_out_bodies`] for a linked STEP file at `file`: read again as Update Links reads it
@@ -1348,7 +1346,7 @@ fn left_out_step(
         }
     };
     let (name, kind, body_names, invisible, warnings, import, digest) = read.map_err(EngineError::Other)?;
-    let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest_matches_link(&digest, kept, file, from, false));
+    let changed = link.file_sha256.as_deref().is_some_and(|kept| !digest.matches(kept));
     Ok((solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import }, Vec::new(), changed, Vec::new(), Vec::new()))
 }
 
@@ -1369,7 +1367,7 @@ fn read_once(
         design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, false, true)
             .map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, faces, FileDigests::of(&bytes, false), meshes, repair_notes))
+    Ok((name, kind, body_names, invisible, warnings, import, faces, FileDigests::of_with_whole(&bytes, false, true), meshes, repair_notes))
 }
 
 /// The bodies of a linked design: its name, the Import feature that holds its solids and the
@@ -1529,7 +1527,7 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
 /// of its face names, and that read's warnings and source properties. Update Links evaluates
 /// a file again only when its bytes or the linked bodies changed since (#5606). Bounded LRU.
 static READS: std::sync::OnceLock<Mutex<LruCache<LinkReadKey, LinkRead>>> = std::sync::OnceLock::new();
-const READS_SIZE: usize = 2048;
+const READS_SIZE: usize = 256;
 
 fn reads_cache() -> &'static Mutex<LruCache<LinkReadKey, LinkRead>> {
     READS.get_or_init(|| Mutex::new(LruCache::new(READS_SIZE)))
@@ -1822,19 +1820,21 @@ type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests,
 /// skips whole-file SHA-256 unless `need_whole` or non-design bytes require it, and runs cycle
 /// detection through the shared [`CycleWalkCache`].
 fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool, cycle_cache: &CycleWalkCache) -> FileReadResult {
+    let abs = absolute(file);
+    let pre_generation = digests_cache().lock().ok().map(|cache| cache.generation);
+    let pre_stamp = solidcraft_io::vfs::design_path_stamp(&abs.to_string_lossy(), own);
     let bytes = read_link(file, own, false).map_err(link_failure)?;
     let bytes_hash = digest(bytes.as_slice());
-    let abs = absolute(file);
-    let (link_paths, sha256) = match lookup_cached_for_bytes(&abs, own, false, bytes_hash, need_whole) {
-        Some(DigestBytesLookup::Hit { digests, link_paths: Some(paths), .. }) => (paths, digests),
+    let (link_paths, sha256) = match lookup_cached_for_bytes(&abs, own, false, bytes_hash, need_whole, pre_generation, pre_stamp) {
+        Some(DigestBytesLookup::Hit { digests, link_paths: Some(paths), .. }) => (Some(paths), digests),
         Some(DigestBytesLookup::Hit { digests, link_paths: None, generation, stamp }) => {
             let paths = solidcraft_io::read_design_link_paths_bytes(&bytes).ok();
-            if let Some(stamp) = stamp {
+            if let Some(parsed) = paths.as_ref() {
                 store_cached_entry(
                     abs,
                     false,
                     generation,
-                    DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: Some(paths.clone()) },
+                    DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: Some(parsed.clone()) },
                 );
             }
             (paths, digests)
@@ -1844,13 +1844,10 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             let paths = paths_res.ok();
             let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
             let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
-            if let Some(stamp) = stamp {
-                store_cached_entry(
-                    abs,
-                    false,
-                    generation,
-                    DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: Some(paths.clone()) },
-                );
+            if let Some(stamp) = stamp
+                && (paths.is_some() || digests.content.is_some() || !solidcraft_io::is_design_path(&abs.to_string_lossy()))
+            {
+                store_cached_entry(abs, false, generation, DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: paths.clone() });
             }
             (paths, digests)
         }
@@ -1951,18 +1948,15 @@ impl FileDigests {
         if kept.starts_with(CONTENT_DIGEST_PREFIX) { Some(self.current()) } else { self.whole.as_deref() }
     }
 
+    fn matches(&self, kept: &str) -> bool {
+        self.against(kept) == Some(kept)
+    }
+
     fn matches_with_bytes(&self, kept: &str, bytes: &[u8]) -> bool {
         match self.against(kept) {
             Some(now) => now == kept,
             None => DesignLink::file_digest(bytes) == kept,
         }
-    }
-}
-
-fn digest_matches_link(digest: &FileDigests, kept: &str, file: &Path, from: Option<&str>, any: bool) -> bool {
-    match digest.against(kept) {
-        Some(now) => now == kept,
-        None => file_sha256_against(file, from, any, kept).as_deref() == Some(kept),
     }
 }
 
@@ -2066,9 +2060,9 @@ struct DigestEntry {
     stamp: (std::time::SystemTime, u64),
     bytes_hash: u64,
     digests: FileDigests,
-    /// Cached [`solidcraft_io::read_design_link_paths_bytes`] result (`None`: not yet parsed;
-    /// `Some(None)`: not a design / unreadable link list; `Some(Some(paths))`: parsed paths).
-    link_paths: Option<Option<Vec<String>>>,
+    /// Cached [`solidcraft_io::read_design_link_paths_bytes`] result (`Some(paths)` only when
+    /// parsing succeeded; `None` when not yet parsed or when inspection failed).
+    link_paths: Option<Vec<String>>,
 }
 
 struct DigestCache {
@@ -2089,7 +2083,7 @@ enum DigestLookup {
 }
 
 enum DigestBytesLookup {
-    Hit { digests: FileDigests, link_paths: Option<Option<Vec<String>>>, generation: u64, stamp: Option<(std::time::SystemTime, u64)> },
+    Hit { digests: FileDigests, link_paths: Option<Vec<String>>, generation: u64, stamp: (std::time::SystemTime, u64) },
     Miss { generation: u64, stamp: Option<(std::time::SystemTime, u64)> },
 }
 
@@ -2107,19 +2101,31 @@ fn lookup_cached_sha256(file: &Path, own: Option<&str>, any: bool, need_whole: b
     Some(DigestLookup::Miss { generation, stamp })
 }
 
-fn lookup_cached_for_bytes(file: &Path, own: Option<&str>, any: bool, bytes_hash: u64, need_whole: bool) -> Option<DigestBytesLookup> {
+fn lookup_cached_for_bytes(
+    file: &Path,
+    own: Option<&str>,
+    any: bool,
+    bytes_hash: u64,
+    need_whole: bool,
+    pre_generation: Option<u64>,
+    pre_stamp: Option<(std::time::SystemTime, u64)>,
+) -> Option<DigestBytesLookup> {
     let mut cache = digests_cache().lock().ok()?;
     let generation = cache.generation;
-    let stamp = solidcraft_io::vfs::design_path_stamp(&file.to_string_lossy(), own);
-    if let Some(stamp) = stamp
+    let post_stamp = solidcraft_io::vfs::design_path_stamp(&file.to_string_lossy(), own);
+    let publish_stamp = match (pre_generation, pre_stamp, post_stamp) {
+        (Some(pre_gen), Some(before), Some(after)) if pre_gen == generation && before == after => Some(before),
+        _ => None,
+    };
+    if let Some(stamp) = publish_stamp
         && let Some(entry) = cache.entries.get(&(file.to_path_buf(), any))
         && entry.stamp == stamp
         && entry.bytes_hash == bytes_hash
         && (!need_whole || entry.digests.has_whole())
     {
-        return Some(DigestBytesLookup::Hit { digests: entry.digests.clone(), link_paths: entry.link_paths.clone(), generation, stamp: Some(stamp) });
+        return Some(DigestBytesLookup::Hit { digests: entry.digests.clone(), link_paths: entry.link_paths.clone(), generation, stamp });
     }
-    Some(DigestBytesLookup::Miss { generation, stamp })
+    Some(DigestBytesLookup::Miss { generation, stamp: publish_stamp })
 }
 
 fn store_cached_entry(file: PathBuf, any: bool, generation: u64, mut entry: DigestEntry) {
@@ -10595,12 +10601,26 @@ mod tests {
         assert_eq!(one.peek(&1usize), None);
         assert_eq!(one.get(&2usize), Some(&30));
 
-        // Verify >256 entries remain resident in both READS and DIGESTS (previously capped at 256).
-        const { assert!(READS_SIZE >= 2048 && DIGESTS_SIZE >= 2048) };
+        // Verify READS stays bounded at 256 entries with O(1) LRU eviction while DIGESTS keeps >= 2048 entries.
+        const { assert!(READS_SIZE == 256 && DIGESTS_SIZE >= 2048) };
         let dir = std::env::temp_dir().join(format!("solidcraft-lru-over-256-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let entry_count = 320usize;
+
+        // Deterministic capacity-256 O(1) LRU eviction and promotion check.
+        let mut bounded = LruCache::new(READS_SIZE);
+        for i in 0..entry_count {
+            bounded.insert(i, i);
+        }
+        assert_eq!(bounded.len(), READS_SIZE);
+        let oldest_kept = entry_count - READS_SIZE;
+        assert_eq!(bounded.peek(&0), None, "entries older than READS_SIZE must be evicted");
+        assert_eq!(bounded.get(&oldest_kept), Some(&oldest_kept), "promote oldest surviving entry");
+        bounded.insert(entry_count, entry_count);
+        assert_eq!(bounded.peek(&oldest_kept), Some(&oldest_kept), "promoted entry must survive eviction");
+        assert_eq!(bounded.peek(&(oldest_kept + 1)), None, "next LRU entry must be evicted");
+
         let step_kind = FeatureKind::Import {
             file: "part.step".into(),
             step: "ISO-10303-21;\nEND-ISO-10303-21;".into(),
@@ -10629,12 +10649,14 @@ mod tests {
                 &[],
             );
         }
-        // Entry 0 (oldest of 320 > 256) must still hit READS.
+        // Entry 0 (oldest of 320 > READS_SIZE) must be evicted; newest entry must hit READS.
         let first_read = dir.join("read_0.sc");
-        assert!(read_was_remembered(&first_read, None, None, StepImportMode::default(), 1));
+        let last_read = dir.join(format!("read_{}.sc", entry_count - 1));
+        assert!(!read_was_remembered(&first_read, None, None, StepImportMode::default(), 1), "entry 0 must be evicted beyond READS_SIZE=256");
+        assert!(read_was_remembered(&last_read, None, None, StepImportMode::default(), entry_count as u64));
         assert!(
-            unchanged_read(&first_read, None, None, StepImportMode::default(), 1, step_digest, empty_faces, &[]).is_some(),
-            "entry 0 must remain cached in READS beyond 256 entries"
+            unchanged_read(&last_read, None, None, StepImportMode::default(), entry_count as u64, step_digest, empty_faces, &[]).is_some(),
+            "newest entry must hit READS"
         );
 
         // Exercise DIGESTS >256 entries + lazy whole-file SHA-256 + Phase 2A population.
@@ -10658,7 +10680,7 @@ mod tests {
                 p,
                 false,
                 generation,
-                DigestEntry { stamp: fake_stamp, bytes_hash: i as u64, digests: lazy.clone(), link_paths: Some(Some(Vec::new())) },
+                DigestEntry { stamp: fake_stamp, bytes_hash: i as u64, digests: lazy.clone(), link_paths: Some(Vec::new()) },
             );
         }
         {
@@ -10681,6 +10703,127 @@ mod tests {
         assert_eq!(file_sha256_against(&sample, None, false, &legacy_digest).as_deref(), Some(legacy_digest.as_str()));
         drop(_digest_guard);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_link_inspection_is_not_cached_as_empty_and_retries_cycle_check() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-failed-inspect-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+
+        // 1. A corrupt `.sc` file whose inspection fails must NOT be cached as known-empty `link_paths`.
+        let corrupt = dir.join("corrupt.sc");
+        std::fs::write(&corrupt, b"{not a valid design").unwrap();
+        let cycle_cache = CycleWalkCache::default();
+        let _ = read_and_inspect_native_link(&corrupt, None, false, &cycle_cache).unwrap();
+        {
+            let cache = digests_cache().lock().unwrap();
+            let entry = cache.entries.peek(&(absolute(&corrupt), false));
+            assert!(entry.is_none_or(|e| e.link_paths.is_none()), "failed inspection must never cache link_paths");
+        }
+
+        // 2. When DIGESTS holds an entry with `link_paths: None` (e.g. from `file_digests` or a
+        // prior failed inspection), `read_and_inspect_native_link` must re-parse link paths and
+        // still catch a cycle back to `root.sc`.
+        let root = dir.join("root.sc");
+        let part = dir.join("part.sc");
+        let mut root_doc = Document::new("Root");
+        root_doc.links.insert(1, DesignLink { path: "part.sc".into(), ..Default::default() });
+        std::fs::write(&root, solidcraft_io::write_design_container(&root_doc).unwrap()).unwrap();
+        let mut part_doc = Document::new("Part");
+        part_doc.links.insert(1, DesignLink { path: "root.sc".into(), ..Default::default() });
+        std::fs::write(&part, solidcraft_io::write_design_container(&part_doc).unwrap()).unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+        let part_abs = absolute(&part);
+        let part_bytes = std::fs::read(&part).unwrap();
+        let part_hash = digest(part_bytes.as_slice());
+
+        assert!(file_digests(&part, Some(&root_str), false, false).is_some());
+        {
+            let cache = digests_cache().lock().unwrap();
+            let entry = cache.entries.peek(&(part_abs.clone(), false)).unwrap();
+            assert!(entry.link_paths.is_none());
+        }
+        let err = read_and_inspect_native_link(&part, Some(&root_str), false, &CycleWalkCache::default()).unwrap_err();
+        assert!(err.1.is_some(), "expected LinkCycle after re-parsing uncached link_paths, got {err:?}");
+        {
+            let cache = digests_cache().lock().unwrap();
+            let entry = cache.entries.peek(&(part_abs.clone(), false)).unwrap();
+            assert_eq!(entry.link_paths.as_deref(), Some(&["root.sc".to_string()][..]));
+        }
+
+        // 3. Mismatched pre-read generation or stamp must prevent publishing to DIGESTS.
+        let current_gen = digests_cache().lock().unwrap().generation;
+        let current_stamp = solidcraft_io::vfs::design_path_stamp(&part_abs.to_string_lossy(), Some(&root_str));
+        assert!(current_stamp.is_some());
+        assert!(matches!(
+            lookup_cached_for_bytes(&part_abs, Some(&root_str), false, part_hash, false, Some(current_gen.wrapping_sub(1)), current_stamp),
+            Some(DigestBytesLookup::Miss { stamp: None, .. })
+        ));
+        assert!(matches!(
+            lookup_cached_for_bytes(&part_abs, Some(&root_str), false, part_hash, false, Some(current_gen), Some((std::time::UNIX_EPOCH, 0))),
+            Some(DigestBytesLookup::Miss { stamp: None, .. })
+        ));
+
+        drop(_digest_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_whole_file_digest_uses_read_buffer_without_second_disk_read() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-legacy-digest-buffer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part = dir.join("part.sc");
+        let asm = dir.join("asm.sc");
+        save_box(&part, 10.0);
+        let part_bytes = std::fs::read(&part).unwrap();
+        let legacy_digest = DesignLink::file_digest(&part_bytes);
+        assert!(!legacy_digest.starts_with(CONTENT_DIGEST_PREFIX));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": &part, "name": "Part0"}));
+        run(&mut s, "component.insert_design", json!({"path": &part, "name": "Part1", "translate": [40, 0, 0]}));
+        for link in s.doc_mut().links.values_mut() {
+            link.file_sha256 = Some(legacy_digest.clone());
+        }
+        run(&mut s, "file.save", json!({"path": &asm, "linked_bodies": false}));
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. Opening a design with left-out bodies and legacy whole-file digests must compare
+        // against the original read buffer without falling back to `file_sha256_against`.
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": &asm}));
+        assert_eq!(reply["errors"], 0, "{reply}");
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "left-out open must not re-read disk for legacy digests");
+        let changed_warnings = reply["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w.as_str().is_some_and(|text| text.contains("changed since this design was saved")))
+            .count();
+        assert_eq!(changed_warnings, 0, "matching legacy digest should not warn as changed: {reply}");
+
+        // 2. `update_links` Phase 2A with a legacy whole-file digest must compute `whole` from the
+        // buffer it already read (0 `FILE_HASH_COMPUTED`) and warm `DIGESTS` with `whole: Some`.
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let updated = run(&mut opened, "component.update_links", json!({}));
+        assert_eq!(updated["failed"], json!([]), "{updated}");
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "update_links must not re-read disk for legacy digests");
+        assert_eq!(file_sha256_against(&part, None, false, &legacy_digest).as_deref(), Some(legacy_digest.as_str()));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "Phase 2A should warm DIGESTS with whole-file SHA-256");
+
+        drop(_digest_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
