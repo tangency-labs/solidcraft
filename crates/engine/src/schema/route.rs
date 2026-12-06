@@ -1,5 +1,5 @@
-//! Contracts and result types for the commands in `cmd/route.rs`: `route.create`, `route.edit`,
-//! `route.move_point`, `route.delete`, `route.get`, `route.list` and `route.fittings`.
+//! Contracts and result types for the commands in `cmd/route.rs`: `pipe_route.create`, `pipe_route.edit`,
+//! `pipe_route.move_point`, `pipe_route.delete`, `pipe_route.get`, `pipe_route.list` and `pipe_route.fittings`.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it. A route spec's nested points, segments, fittings and valves are the planner's own
@@ -126,7 +126,7 @@ pub struct RouteNameParams {
     pub route: String,
 }
 
-/// `route.list` and `route.fittings` take no parameters.
+/// `pipe_route.list` and `pipe_route.fittings` take no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RouteListParams {}
@@ -194,7 +194,7 @@ pub struct RouteCut {
     pub length: Option<f64>,
 }
 
-/// What `route.create` and `route.edit` return.
+/// What `pipe_route.create` and `pipe_route.edit` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteBuildResult {
     /// The route's name.
@@ -218,7 +218,7 @@ pub struct RouteBuildResult {
     pub param_warnings: Vec<String>,
 }
 
-/// What `route.move_point` returns: the rebuilt route and how many points moved.
+/// What `pipe_route.move_point` returns: the rebuilt route and how many points moved.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteMoveResult {
     /// The route's name.
@@ -244,7 +244,7 @@ pub struct RouteMoveResult {
     pub param_warnings: Vec<String>,
 }
 
-/// What `route.get` returns.
+/// What `pipe_route.get` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteGetResult {
     /// The route's name.
@@ -266,7 +266,7 @@ pub struct RouteGetResult {
     pub param_warnings: Vec<String>,
 }
 
-/// One route in `route.list`.
+/// One route in `pipe_route.list`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteSummary {
     /// The route's name.
@@ -287,7 +287,7 @@ pub struct RouteSummary {
     pub pipe_length: f64,
 }
 
-/// What `route.list` returns.
+/// What `pipe_route.list` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteListResult {
     /// Every route in the design.
@@ -297,7 +297,7 @@ pub struct RouteListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// What `route.delete` returns.
+/// What `pipe_route.delete` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteDeleteResult {
     /// The route's name.
@@ -374,7 +374,7 @@ pub struct ReducerSize {
     pub h: f64,
 }
 
-/// What `route.fittings` returns: the size tables routes are built from.
+/// What `pipe_route.fittings` returns: the size tables routes are built from.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteFittingsResult {
     /// Every pipe size.

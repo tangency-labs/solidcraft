@@ -320,9 +320,24 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "parameter.list",
     "material.list",
     "joint.list",
+    "joint.inspect",
     "configuration.list",
     "view.list",
+    "inspect.measure",
+    "model.edges",
+    "model.faces",
+    "sketch.inspect",
 ];
+
+/// Metadata/status/catalog commands whose replies do not depend on the active design's evaluated
+/// geometry, so they still answer immediately while an in-place reload (`UpdateLinks` /
+/// `ReloadCloud`) updates the active tab.
+const METADATA_ONLY_COMMANDS: &[&str] = &["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
+
+fn is_in_command_list(command: &str, list: &[&str]) -> bool {
+    let trimmed = command.trim();
+    list.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed)) || spec_id(trimmed).is_some_and(|id| list.contains(&id))
+}
 
 /// Pure read-only control/engine requests that do not mutate design state and must not stall
 /// behind a loading document (`doc.open new_tab`) or queued edit.
@@ -334,8 +349,20 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
             // Read-only commands match by name first: some (`body.list`) are not engine specs.
             // Anything else the engine does not know, such as a namespaced plugin command that
             // later runs as `plugin.run`, may change the design, so it waits like any change.
-            READ_ONLY_COMMANDS.contains(&command) || spec_id(command).is_some_and(|id| READ_ONLY_COMMANDS.contains(&id))
+            is_in_command_list(command, READ_ONLY_COMMANDS)
         }),
+        _ => false,
+    }
+}
+
+/// Whether a read-only request inspects the active design's contents or geometry (as opposed to
+/// tab/status/catalog metadata) and should wait for an in-place link or cloud reload on the active
+/// tab before reading.
+pub(crate) fn reads_design_contents(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" => true,
+        "engine.execute" | "command" => executed(&req.params)
+            .is_some_and(|(command, _)| is_in_command_list(command, READ_ONLY_COMMANDS) && !is_in_command_list(command, METADATA_ONLY_COMMANDS)),
         _ => false,
     }
 }
@@ -470,6 +497,10 @@ impl ControlJob {
     }
 
     /// Stop the worker and refuse the request when its owning tab closes or is replaced.
+    pub(crate) fn is_chat(&self) -> bool {
+        self.req.chat_turn.is_some()
+    }
+
     pub(crate) fn cancel_for_close(self) {
         self.req.ticket.stop();
         if let Some(steps) = &self.steps {
@@ -478,7 +509,12 @@ impl ControlJob {
         if let Work::Plugin { progress, .. } = &self.work {
             progress.cancel();
         }
-        let _ = self.req.reply.send(crate::control::cancelled_chat_response());
+        let reply = if self.req.chat_turn.is_some() {
+            crate::control::cancelled_chat_response()
+        } else {
+            json!({"ok": false, "error": "the design tab was closed"})
+        };
+        let _ = self.req.reply.send(reply);
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
@@ -1219,6 +1255,10 @@ impl SolveApp {
         {
             return self.answer_on_a_copy_into(req, id, params, target);
         }
+        // Read-only queries never evaluate ahead onto `control_job` (which could overwrite an in-flight job).
+        if is_read_only_request(&req) {
+            return Some(req);
+        }
         let commands = ahead_commands(&req.method, &req.params);
         let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
         let Some((work, rx, steps)) = begin_ahead(self, &req, commands, 0) else { return Some(req) };
@@ -1686,7 +1726,7 @@ impl SolveApp {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
-                                let chat = shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat);
+                                let chat = shared_chat.as_deref_mut().filter(|_| chat_turn.is_some()).unwrap_or(&mut slot.agent_chat);
                                 let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
                                     session.accept_commands(prepared)
                                 });
@@ -1758,7 +1798,12 @@ impl SolveApp {
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 slot.session.model.keep(Some(kept));
-                let reply = crate::control::handle_background_slot(slot, &mut bg, shared_chat.as_deref_mut(), &job.req);
+                let reply = crate::control::handle_background_slot(
+                    slot,
+                    &mut bg,
+                    shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some()),
+                    &job.req,
+                );
                 slot.session.model.keep(None);
                 let _ = job.req.reply.send(reply);
             }
@@ -1779,6 +1824,29 @@ impl SolveApp {
         const PER_FRAME: usize = 64;
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
+        }
+        // Snapshot which background tabs are held by `file_load` or linked-hierarchy reservations
+        // before mutably borrowing `self.docs`.
+        let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut reserved_reasons: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        for idx in 0..self.docs.count() {
+            if idx == self.docs.active {
+                continue;
+            }
+            let Some(slot) = self.docs.slot(idx) else {
+                continue;
+            };
+            if slot.jobs.chat_jobs.held.is_empty() {
+                continue;
+            }
+            if self.file_load.holds_tab(slot.tab, slot.session.path.as_deref()) {
+                held_tabs.insert(slot.tab);
+            } else if let Some(front) = slot.jobs.chat_jobs.held.front()
+                && !is_read_only_request(front)
+                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, front.chat_turn.as_ref())
+            {
+                reserved_reasons.insert(slot.tab, reason);
+            }
         }
         let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
@@ -1817,6 +1885,9 @@ impl SolveApp {
                 revoked_plugins: Vec::new(),
             };
             for slot in docs.background_mut() {
+                if held_tabs.contains(&slot.tab) {
+                    continue;
+                }
                 for _ in 0..PER_FRAME {
                     while slot.jobs.chat_jobs.held.front().is_some_and(|r| crate::control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
@@ -1825,6 +1896,15 @@ impl SolveApp {
                     }
                     if slot.jobs.chat_jobs.job.is_some() {
                         break;
+                    }
+                    if let Some(front) = slot.jobs.chat_jobs.held.front()
+                        && !is_read_only_request(front)
+                        && let Some(reason) = reserved_reasons.get(&slot.tab)
+                    {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            let _ = req.reply.send(json!({"ok": false, "error": reason}));
+                        }
+                        continue;
                     }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
                     if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
@@ -1840,10 +1920,11 @@ impl SolveApp {
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
                         &mut bg,
-                        shared_chat.as_deref_mut(),
+                        req_shared,
                         req,
                         apply_off_thread,
                         quality,
@@ -1852,7 +1933,8 @@ impl SolveApp {
                     ) else {
                         continue;
                     };
-                    let reply = crate::control::handle_background_slot(slot, &mut bg, shared_chat.as_deref_mut(), &req);
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
+                    let reply = crate::control::handle_background_slot(slot, &mut bg, req_shared, &req);
                     let _ = req.reply.send(reply);
                 }
             }
@@ -1862,6 +1944,81 @@ impl SolveApp {
         if need_repaint {
             ctx.request_repaint();
         }
+    }
+
+    /// Execute a single non-mutating control request directly against background `tab_id` without
+    /// switching the active tab or waiting behind unrelated foreground work.
+    pub(crate) fn run_background_control_request(&mut self, ctx: &egui::Context, tab_id: u64, mut req: ControlRequest) {
+        if req.refuse_cancelled_chat() {
+            return;
+        }
+        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let viewport_dark = self.viewport_dark();
+        let show_grid = self.ui.show_grid;
+        let view_fov = self.view_fov();
+        let has_gpu = self.viewport.gpu.is_some();
+        let custom_titlebar = self.custom_titlebar;
+        let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
+        let quality = crate::prefs::drawn_quality(self);
+        let apply_off_thread = self.apply_off_thread;
+        #[cfg(test)]
+        let apply_gate = self.apply_gate.clone();
+        let (saved_events, saved_recent_paths, revoked_plugins) = {
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
+                let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
+                return;
+            };
+            if crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
+                return;
+            }
+            if let Err(error) = crate::plugins::normalize_request(&slot.session, &req.method, &mut req.params) {
+                let _ = req.reply.send(json!({"ok": false, "error": error}));
+                return;
+            }
+            if !req.ticket.take() {
+                let _ = req.reply.send(cancelled_reply(&req.method));
+                return;
+            }
+            req.started.store(true, Ordering::Relaxed);
+            let mut bg = crate::control::BackgroundContext {
+                preferences,
+                policy,
+                keymap,
+                viewport_dark,
+                show_grid,
+                view_fov,
+                has_gpu,
+                help_gpu: help.gpu.as_deref(),
+                custom_titlebar,
+                persist_design_present,
+                open_documents,
+                active_document_id,
+                start_page,
+                open_paths,
+                inspection_versions: &mut plugins.inspection_versions,
+                saved_events: Vec::new(),
+                saved_recent_paths: Vec::new(),
+                revoked_plugins: Vec::new(),
+            };
+            if let Some(req) = offload_background_chat_control(
+                slot,
+                &mut bg,
+                None,
+                req,
+                apply_off_thread,
+                quality,
+                #[cfg(test)]
+                &apply_gate,
+            ) {
+                let reply = crate::control::handle_background_slot(slot, &mut bg, None, &req);
+                let _ = req.reply.send(reply);
+            }
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+        };
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        ctx.request_repaint();
     }
 
     /// Pass the replies of agents' commands that computed off the window thread on to the agent,
@@ -2192,6 +2349,9 @@ fn offload_background_chat_control(
             #[cfg(test)]
             apply_gate,
         );
+    }
+    if is_read_only_request(&req) {
+        return Some(req);
     }
     let commands = ahead_commands(&req.method, &req.params);
     let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };

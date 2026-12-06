@@ -1,7 +1,7 @@
 //! The Pipe Routes window: the UI side of the `route.*` commands (`cmd/route.rs` in the engine).
 //! New Route takes a name, the pipe spec (size, schedule, elbow) and the centreline points, one
-//! `x, y, z` per line, and runs `route.create`; picking a route shows its pieces and cut list, and
-//! moves one of its points (`route.move_point`), changes its spec (`route.edit`) or deletes it.
+//! `x, y, z` per line, and runs `pipe_route.create`; picking a route shows its pieces and cut list, and
+//! moves one of its points (`pipe_route.move_point`), changes its spec (`pipe_route.edit`) or deletes it.
 //! Starting any `route.*` command from the toolbar or the command search opens it.
 
 use egui::RichText;
@@ -11,7 +11,7 @@ use crate::SolveApp;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
 
-/// The sizes, schedules and elbows the window offers (`route.fittings` has them all).
+/// The sizes, schedules and elbows the window offers (`pipe_route.fittings` has them all).
 const SIZES: &[&str] = &["1/2 in", "3/4 in", "1 in", "1 1/4 in", "1 1/2 in", "2 in", "2 1/2 in", "3 in", "4 in"];
 const NPS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
 const SCHEDULES: &[&str] = &["Sch 10S", "Sch 40", "Sch 80"];
@@ -114,14 +114,14 @@ impl RoutePanel {
         {
             return (list.clone(), got.clone());
         }
-        let list = app.session.execute("route.list", &json!({})).unwrap_or_else(|_| json!({"routes": []}));
+        let list = app.session.execute("pipe_route.list", &json!({})).unwrap_or_else(|_| json!({"routes": []}));
         let known = |n: &str| list["routes"].as_array().is_some_and(|a| a.iter().any(|r| r["name"] == n));
         if self.picked.as_deref().is_some_and(|n| !known(n)) {
             self.picked = None;
             self.status = None;
         }
         let got = match &self.picked {
-            Some(n) => app.session.execute("route.get", &json!({"route": n})).unwrap_or(Value::Null),
+            Some(n) => app.session.execute("pipe_route.get", &json!({"route": n})).unwrap_or(Value::Null),
             None => Value::Null,
         };
         self.cache = Some((revision, list.clone(), got.clone()));
@@ -165,7 +165,7 @@ fn build(app: &mut SolveApp, d: &mut RoutePanel) {
     let nps = NPS.get(d.size).copied().unwrap_or(1.0);
     let p = json!({"name": d.name.trim(), "nps": nps, "schedule": SCHEDULE_IDS.get(d.schedule).copied().unwrap_or("40"),
                    "elbow": ELBOW_IDS.get(d.elbow).copied().unwrap_or("long_radius"), "points": points});
-    let r = app.run("route.create", p);
+    let r = app.run("pipe_route.create", p);
     if r.is_ok() {
         d.picked = Some(d.name.trim().to_string());
         d.point = 0;
@@ -184,7 +184,7 @@ fn move_point(app: &mut SolveApp, d: &mut RoutePanel, route: &str, at: &Value) {
         d.status = Some((solidcraft_ui_text::tr("ui.route_bad_move").to_string(), true));
         return;
     };
-    let r = app.run("route.move_point", json!({"route": route, "at": at, "delta": delta, "carry": d.carry}));
+    let r = app.run("pipe_route.move_point", json!({"route": route, "at": at, "delta": delta, "carry": d.carry}));
     d.done(r, solidcraft_ui_text::tr("ui.route_moved"));
 }
 
@@ -196,7 +196,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let routes: Vec<Value> = list["routes"].as_array().cloned().unwrap_or_default();
     let (mut do_build, mut do_move, mut do_edit, mut do_delete) = (false, false, false, false);
     let closed =
-        ui_kit::Window::new(egui::Id::unique("sc_routes"), "pipe", solidcraft_ui_text::tr("cmd.route.list")).cards(2.0).show_body(ctx, |ui| {
+        ui_kit::Window::new(egui::Id::unique("sc_routes"), "pipe", solidcraft_ui_text::tr("cmd.pipe_route.list")).cards(2.0).show_body(ctx, |ui| {
             ui.label(RichText::new(solidcraft_ui_text::tr("ui.route_new")).strong());
             ui_kit::row(ui, "Name", |ui| ui_kit::text_field(ui, &mut d.name, "Route1"));
             ui_kit::row(ui, "Size", |ui| ui_kit::dropdown(ui, "sc_route_size", &mut d.size, SIZES));
@@ -310,11 +310,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if do_edit {
                 let p = json!({"route": name, "nps": NPS.get(d.size).copied().unwrap_or(1.0), "schedule": SCHEDULE_IDS.get(d.schedule).copied().unwrap_or("40"),
                                "elbow": ELBOW_IDS.get(d.elbow).copied().unwrap_or("long_radius")});
-                let r = app.run("route.edit", p);
+                let r = app.run("pipe_route.edit", p);
                 d.done(r, solidcraft_ui_text::tr("ui.route_rebuilt"));
             }
             if do_delete {
-                let r = app.run("route.delete", json!({"route": name}));
+                let r = app.run("pipe_route.delete", json!({"route": name}));
                 d.cache = None;
                 d.status = Some(match r {
                     Ok(_) => (solidcraft_ui_text::format("ui.route_deleted", &[("route", &name)]), false),
@@ -353,7 +353,7 @@ mod tests {
         let mut d = RoutePanel::default();
         build(&mut h.app, &mut d);
         assert!(d.status.as_ref().is_some_and(|(_, error)| *error), "{:?}", d.status);
-        assert_eq!(h.app.run("route.list", json!({})).unwrap()["routes"], json!([]), "nothing was built");
+        assert_eq!(h.app.run("pipe_route.list", json!({})).unwrap()["routes"], json!([]), "nothing was built");
     }
 
     #[test]
@@ -365,14 +365,14 @@ mod tests {
         let b = h.widget("Build Route").expect("Build Route");
         h.call("ui.click", json!({"x": b[0], "y": b[1]}));
         h.frames(3);
-        let list = h.app.run("route.list", json!({})).unwrap();
+        let list = h.app.run("pipe_route.list", json!({})).unwrap();
         assert_eq!(list["routes"][0]["name"], "Route1");
         assert_eq!(h.app.routes.as_ref().and_then(|d| d.picked.clone()).as_deref(), Some("Route1"));
         assert!(h.widget("Move Point").is_some(), "the picked route's point move");
         let m = h.widget("Move Point").expect("Move Point");
         h.call("ui.click", json!({"x": m[0], "y": m[1]}));
         h.frames(3);
-        let got = h.app.run("route.get", json!({"route": "Route1"})).unwrap();
+        let got = h.app.run("pipe_route.get", json!({"route": "Route1"})).unwrap();
         assert_eq!(got["points"][0], json!([100.0, 0.0, 0.0]), "the first point moved 100 mm along X");
         h.app.run("file.new", json!({})).unwrap();
         h.frames(3);

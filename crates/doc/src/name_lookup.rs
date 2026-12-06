@@ -22,6 +22,9 @@
 //! again that 0.30.1 saved as a numbered piece (`F2:side#2`) or under a later index
 //! (`F4:bore:side:1`): see [`locate_thread_face_on_body`] (#16602).
 
+use std::borrow::{Borrow, Cow};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use solidcore_record::Vec3;
@@ -741,7 +744,7 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
             continue;
         }
         let Some(level) =
-            vertex_match(fs, &wanted_parsed, |face, (part, parsed)| crate::history_names::matches_read(&faces, face, part, parsed.clone()))
+            vertex_match(fs, &wanted_parsed, |face, (part, parsed)| crate::history_names::matches_read(&faces, face, part, parsed.as_ref()))
         else {
             continue;
         };
@@ -916,7 +919,7 @@ fn resuffixed_vertex(
         return None;
     }
     let side = |f: usize, (x, x_parsed): &(String, Option<crate::persistent_name::FaceName>)| -> Option<bool> {
-        let level = crate::history_names::matches_read(faces, f, x, x_parsed.clone())?;
+        let level = crate::history_names::matches_read(faces, f, x, x_parsed.as_ref())?;
         if exactly(level) {
             let resuffixed = level == Match::Piece && qualified(x) && faces.faces.get(f).is_some_and(|n| !crate::history_names::descends(n, x));
             return Some(resuffixed);
@@ -2241,17 +2244,22 @@ pub(crate) fn unique_resuffixed_on_body(names: &Names, name: &str) -> Option<usi
     if legacy_name(name).is_some() || !name.contains("#[") {
         return None;
     }
+    let wanted = crate::persistent_name::holds_a_name(name).then(|| crate::persistent_name::FaceName::parse(name).ok()).flatten();
     let mut stems: Vec<usize> = Vec::new();
     for face in 0..names.faces.len() {
-        match crate::history_names::matches(names, face, name) {
+        match crate::history_names::matches_read(names, face, name, wanted.as_ref()) {
             Some(level) if exactly(level) => return None,
             Some(Match::Stem) => stems.push(face),
             _ => {}
         }
     }
+    unique_resuffixed_from_stems(names, name, &stems)
+}
+
+fn unique_resuffixed_from_stems(names: &Names, name: &str, stems: &[usize]) -> Option<usize> {
     let is_split = stems.len() > 1;
     let mut found: Option<(usize, usize, usize)> = None;
-    for face in stems {
+    for &face in stems {
         let overlap = if is_split {
             crate::history_names::qualifier_status(names, face, name, "")
                 .filter(|s| !s.missing.iter().any(|m| crate::history_names::is_piece_role(m)))
@@ -2512,10 +2520,267 @@ pub fn is_split_piece_match(b: &ModelBody, name: &str, named: &[usize]) -> bool 
         return false;
     }
     let names = naming::names(b);
+    is_split_piece_match_in(&names, name, named)
+}
+
+fn is_split_piece_match_in(names: &Names, name: &str, named: &[usize]) -> bool {
+    if crate::history_names::names_split_piece(name) {
+        return true;
+    }
+    if named.is_empty() {
+        return false;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if crate::piece_names::piece_parts(core).is_none() {
+        return false;
+    }
     named.iter().all(|&i| {
         names.faces.get(i).is_some_and(|live| crate::history_names::names_split_piece(live))
             && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name))
     })
+}
+
+trait StemKey {
+    fn as_pair(&self) -> (&str, &str);
+}
+
+impl PartialEq for dyn StemKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for dyn StemKey + '_ {}
+
+impl Hash for dyn StemKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_pair().hash(state);
+    }
+}
+
+struct OwnedStemKey<'a>(Cow<'a, str>, Cow<'a, str>);
+
+impl StemKey for OwnedStemKey<'_> {
+    fn as_pair(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl StemKey for (&str, &str) {
+    fn as_pair(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl PartialEq for OwnedStemKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for OwnedStemKey<'_> {}
+
+impl Hash for OwnedStemKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_pair().hash(state);
+    }
+}
+
+impl<'a, 'b> Borrow<dyn StemKey + 'b> for OwnedStemKey<'a>
+where
+    'a: 'b,
+{
+    fn borrow(&self) -> &(dyn StemKey + 'b) {
+        self
+    }
+}
+
+fn push_unique(bucket: &mut Vec<usize>, face: usize) {
+    if bucket.last() != Some(&face) {
+        bucket.push(face);
+    }
+}
+
+fn extend_opt(out: &mut Vec<usize>, slice: Option<&[usize]>) {
+    if let Some(s) = slice {
+        out.extend_from_slice(s);
+    }
+}
+
+/// Per-body face name index built in one `O(F)` pass over `Names` to answer
+/// [`face_has_name`], [`is_split_piece_match`], and [`faces_with_stem`] without rescanning
+/// every face per appearance override.
+pub(crate) struct FaceNameLookup<'a> {
+    names: &'a Names,
+    /// Faces indexed by raw name, canonical parsed name (for nested blend/inner forms),
+    /// `former` name, and `synonyms`, in ascending face order.
+    by_exact: HashMap<Cow<'a, str>, Vec<usize>>,
+    /// Faces indexed by `(strip_piece(current_core), instance_suffix)` of `written_now(face)`,
+    /// in ascending face order.
+    by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
+    /// Faces indexed by `(blend_stem(current_core), instance_suffix)` when the blend's first
+    /// side is unqualified, in ascending face order.
+    by_blend_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
+    /// Faces indexed by raw `strip_piece` of face name, synonyms, and aliases, in ascending
+    /// face order (answers [`faces_with_stem`] in `O(1)`).
+    by_raw_stem: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> FaceNameLookup<'a> {
+    pub(crate) fn new(names: &'a Names) -> Self {
+        let count = names.faces.len();
+        let mut by_exact: HashMap<Cow<'a, str>, Vec<usize>> = HashMap::with_capacity(count);
+        let mut by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::with_capacity(count);
+        let mut by_blend_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::new();
+        let mut by_raw_stem: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(count);
+
+        for (i, face) in names.faces.iter().enumerate() {
+            let face_str = face.as_str();
+            push_unique(by_exact.entry(Cow::Borrowed(face_str)).or_default(), i);
+            push_unique(by_raw_stem.entry(strip_piece(face_str)).or_default(), i);
+
+            let today: Cow<'a, str> = if crate::persistent_name::holds_a_name(face_str) {
+                match crate::persistent_name::FaceName::parse(face_str) {
+                    Ok(parsed) => {
+                        let canonical = parsed.to_string();
+                        if canonical != face_str {
+                            push_unique(by_exact.entry(Cow::Owned(canonical.clone())).or_default(), i);
+                        }
+                        if crate::persistent_name::in_old_form(face_str) { Cow::Owned(canonical) } else { Cow::Borrowed(face_str) }
+                    }
+                    Err(_) => Cow::Borrowed(face_str),
+                }
+            } else {
+                Cow::Borrowed(face_str)
+            };
+
+            match today {
+                Cow::Borrowed(current) => {
+                    let (current_core, here) = crate::history_names::instance_suffix(current);
+                    let current_root = strip_piece(current_core);
+                    push_unique(by_core_stem.entry(OwnedStemKey(Cow::Borrowed(current_root), Cow::Borrowed(here))).or_default(), i);
+                    if (current_core.contains(":blend(") || current_core.contains(":blend:"))
+                        && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
+                        && let Some(bs) = naming::blend_stem(current_core)
+                    {
+                        push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Borrowed(here))).or_default(), i);
+                    }
+                }
+                Cow::Owned(current) => {
+                    let (current_core, here) = crate::history_names::instance_suffix(&current);
+                    let current_root = strip_piece(current_core);
+                    push_unique(by_core_stem.entry(OwnedStemKey(Cow::Owned(current_root.to_string()), Cow::Owned(here.to_string()))).or_default(), i);
+                    if (current_core.contains(":blend(") || current_core.contains(":blend:"))
+                        && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
+                        && let Some(bs) = naming::blend_stem(current_core)
+                    {
+                        push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Owned(here.to_string()))).or_default(), i);
+                    }
+                }
+            }
+
+            if let Some(info) = names.info.get(i) {
+                if let Some(former) = info.former.as_deref() {
+                    push_unique(by_exact.entry(Cow::Borrowed(former)).or_default(), i);
+                }
+                for synonym in &info.synonyms {
+                    push_unique(by_exact.entry(Cow::Borrowed(synonym.as_str())).or_default(), i);
+                    push_unique(by_raw_stem.entry(strip_piece(synonym)).or_default(), i);
+                }
+                for alias in &info.aliases {
+                    push_unique(by_raw_stem.entry(strip_piece(alias)).or_default(), i);
+                }
+            }
+        }
+
+        Self { names, by_exact, by_core_stem, by_blend_stem, by_raw_stem }
+    }
+
+    fn get_stem<'q>(&'q self, root: &'q str, at: &'q str) -> Option<&'q [usize]> {
+        let key = (root, at);
+        self.by_core_stem.get(&key as &(dyn StemKey + 'q)).map(Vec::as_slice)
+    }
+
+    fn get_blend_stem<'q>(&'q self, name_core: &'q str, at: &'q str) -> Option<&'q [usize]> {
+        let key = (name_core, at);
+        self.by_blend_stem.get(&key as &(dyn StemKey + 'q)).map(Vec::as_slice)
+    }
+
+    /// Every face index in `0..max_faces` for which [`face_has_name`] returns `true`, in
+    /// ascending order.
+    pub(crate) fn matching_faces(&self, raw_name: &str, max_faces: usize) -> Vec<usize> {
+        if legacy_name(raw_name).is_some() {
+            return Vec::new();
+        }
+        let wanted = crate::persistent_name::holds_a_name(raw_name).then(|| crate::persistent_name::FaceName::parse(raw_name).ok()).flatten();
+        let canonical = wanted.as_ref().filter(|_| crate::persistent_name::in_old_form(raw_name)).map(|w| w.to_string());
+        let name = canonical.as_deref().unwrap_or(raw_name);
+        let (name_core, at) = crate::history_names::instance_suffix(name);
+        let root = strip_piece(name_core);
+
+        let mut candidates: Vec<usize> = Vec::new();
+        extend_opt(&mut candidates, self.by_exact.get(raw_name).map(Vec::as_slice));
+        if name != raw_name {
+            extend_opt(&mut candidates, self.by_exact.get(name).map(Vec::as_slice));
+        } else if let Some(w) = wanted.as_ref() {
+            let parsed_str = w.to_string();
+            if parsed_str != raw_name {
+                extend_opt(&mut candidates, self.by_exact.get(parsed_str.as_str()).map(Vec::as_slice));
+            }
+        }
+        extend_opt(&mut candidates, self.get_stem(root, at));
+        if !self.by_blend_stem.is_empty() {
+            extend_opt(&mut candidates, self.get_blend_stem(name_core, at));
+        }
+        if (name_core.contains(":blend(") || name_core.contains(":blend:"))
+            && let Some(bs) = naming::blend_stem(name_core)
+        {
+            let bs_root = strip_piece(&bs);
+            if bs_root != root {
+                extend_opt(&mut candidates, self.get_stem(bs_root, at));
+            }
+        }
+        if candidates.len() > 1 {
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut exact = Vec::new();
+        let mut stems = Vec::new();
+        for face in candidates {
+            match crate::history_names::matches_read(self.names, face, raw_name, wanted.as_ref()) {
+                Some(level) if exactly(level) => exact.push(face),
+                Some(Match::Stem) => stems.push(face),
+                _ => {}
+            }
+        }
+        if !exact.is_empty() {
+            exact.retain(|&i| i < max_faces);
+            return exact;
+        }
+        if !stems.is_empty()
+            && raw_name.contains("#[")
+            && let Some(face) = unique_resuffixed_from_stems(self.names, raw_name, &stems)
+            && face < max_faces
+        {
+            return vec![face];
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn is_split_piece_match(&self, name: &str, named: &[usize]) -> bool {
+        is_split_piece_match_in(self.names, name, named)
+    }
+
+    pub(crate) fn faces_with_stem_slice(&self, name: &str) -> &[usize] {
+        if legacy_name(name).is_some() {
+            return &[];
+        }
+        self.by_raw_stem.get(strip_piece(name)).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The faces of a body that are the stored name's face or pieces of it (by stem). A name saved
@@ -2565,15 +2830,16 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
     // A changed body may keep the same face name while the face absorbs a smaller piece.
     // Projecting that larger face could silently grow a downstream feature's material.
     let producer = stem.strip_prefix('F')?.split_once(':')?.0.parse::<u64>().ok()?;
-    let live_construction = body.names.origin.as_ref().is_some_and(|origin| {
-        producer == origin.feature.id
-            && matches!(
-                &origin.feature.kind,
-                FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-            )
-            && origin.before.body(&body.name).is_none()
-    });
-    if producer != body.feature || !(live_construction || body.names.cached_construction == Some(producer)) {
+    let live_construction = body.names.cached_construction == Some(producer)
+        || body.names.origin.as_ref().is_some_and(|origin| {
+            producer == origin.feature.id
+                && matches!(
+                    &origin.feature.kind,
+                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                )
+                && origin.before.body(&body.name).is_none()
+        });
+    if producer != body.feature || !live_construction {
         return None;
     }
     on_face(body, face, pick)

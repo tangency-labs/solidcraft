@@ -196,7 +196,7 @@ fn a_sloped_corner_takes_a_bend_of_its_own_angle() {
     let corner = [500.0, 0.0, 0.0];
     let end = [corner[0] + 400.0 * a.cos(), 400.0 * a.sin(), 0.0];
     let mut s = Session::default();
-    let r = run(&mut s, "route.create", json!({"name": "B", "nps": 1.0, "schedule": "40", "points": [[0, 0, 0], corner, end]}));
+    let r = run(&mut s, "pipe_route.create", json!({"name": "B", "nps": 1.0, "schedule": "40", "points": [[0, 0, 0], corner, end]}));
     let t = 38.1 * (a / 2.0).tan();
     let cut: Vec<f64> = r["cut_list"].as_array().unwrap().iter().map(|c| f(&c["length"])).collect();
     assert!((cut[0] - (500.0 - t)).abs() < 1e-4, "{cut:?}");
@@ -204,7 +204,7 @@ fn a_sloped_corner_takes_a_bend_of_its_own_angle() {
     // The bend is a ring swept through its own angle on the 38.1 mm radius (Pappus).
     let ring = ring_area(33.401, 33.401 - 2.0 * 3.378);
     assert!(rel(volume(&mut s, "B_elbow_1"), ring * a * 38.1) < 2e-3);
-    let got = run(&mut s, "route.get", json!({"route": "B"}));
+    let got = run(&mut s, "pipe_route.get", json!({"route": "B"}));
     let e = got["pieces"].as_array().unwrap().iter().find(|p| p["kind"] == "elbow").unwrap();
     assert!((f(&e["angle"]) - 92.86).abs() < 1e-4, "{e}");
     let ports = e["ports"].as_array().unwrap();
@@ -216,7 +216,7 @@ fn a_sloped_corner_takes_a_bend_of_its_own_angle() {
 fn a_copper_acr_route_builds_its_own_tube_and_bend() {
     // ASTM B280 ACR 1-1/8 in: 28.575 mm OD, 1.0 mm wall; EN 1254 bend R 17.0 mm.
     let mut s = Session::default();
-    let r = run(&mut s, "route.create", json!({"name": "C", "nps": 1.125, "schedule": "ACR", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
+    let r = run(&mut s, "pipe_route.create", json!({"name": "C", "nps": 1.125, "schedule": "ACR", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
     let cut: Vec<f64> = r["cut_list"].as_array().unwrap().iter().map(|c| f(&c["length"])).collect();
     assert_eq!(cut, vec![500.0 - 17.0, 400.0 - 17.0]);
     let ring = ring_area(28.575, 28.575 - 2.0);
@@ -270,7 +270,7 @@ fn volume(s: &mut Session, body: &str) -> f64 {
 #[test]
 fn create_builds_pipes_and_elbows_welded_and_held_and_keeps_the_route() {
     let mut s = Session::default();
-    let r = run(&mut s, "route.create", l_route());
+    let r = run(&mut s, "pipe_route.create", l_route());
     assert_eq!(r["pieces"].as_array().unwrap().len(), 3);
     let cut: Vec<f64> = r["cut_list"].as_array().unwrap().iter().map(|c| f(&c["length"])).collect();
     assert_eq!(cut, vec![500.0 - 38.1, 400.0 - 38.1]);
@@ -289,18 +289,18 @@ fn create_builds_pipes_and_elbows_welded_and_held_and_keeps_the_route() {
     let (lo, hi) = (&e["bbox"]["min"], &e["bbox"]["max"]);
     assert!((f(&lo[0]) - 461.9).abs() < 1e-3 && (f(&hi[0]) - (500.0 + 33.401 / 2.0)).abs() < 1e-3, "{e}");
     assert!((f(&lo[1]) + 33.401 / 2.0).abs() < 1e-3 && (f(&hi[1]) - 38.1).abs() < 1e-3, "{e}");
-    let routes = run(&mut s, "route.list", json!({}));
+    let routes = run(&mut s, "pipe_route.list", json!({}));
     assert_eq!(routes["routes"][0]["name"], "L");
     assert_eq!(routes["routes"][0]["pieces"], 3);
     // One undo step takes the whole route away.
     run(&mut s, "edit.undo", json!({}));
-    assert_eq!(run(&mut s, "route.list", json!({}))["routes"], json!([]));
+    assert_eq!(run(&mut s, "pipe_route.list", json!({}))["routes"], json!([]));
 }
 
 #[test]
 fn a_sch_10s_route_reports_its_schedule_and_its_b36_19_wall() {
     let mut s = Session::default();
-    let r = run(&mut s, "route.create", json!({"name": "S", "nps": 1.5, "schedule": "10S", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
+    let r = run(&mut s, "pipe_route.create", json!({"name": "S", "nps": 1.5, "schedule": "10S", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
     assert_eq!(r["cut_list"][0]["schedule"], "10S");
     let m = run(&mut s, "inspect.measure", json!({}));
     let pipe = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "S_pipe_1_5_1").unwrap();
@@ -312,15 +312,15 @@ fn a_sch_10s_route_reports_its_schedule_and_its_b36_19_wall() {
 #[test]
 fn moving_a_point_rebuilds_the_route_with_the_new_cut_lengths() {
     let mut s = Session::default();
-    run(&mut s, "route.create", l_route());
-    let r = run(&mut s, "route.move_point", json!({"route": "L", "at": [500, 400, 0], "delta": [0, 100, 0]}));
+    run(&mut s, "pipe_route.create", l_route());
+    let r = run(&mut s, "pipe_route.move_point", json!({"route": "L", "at": [500, 400, 0], "delta": [0, 100, 0]}));
     assert_eq!(r["moved_points"], 1);
     let cut: Vec<f64> = r["cut_list"].as_array().unwrap().iter().map(|c| f(&c["length"])).collect();
     assert_eq!(cut, vec![461.9, 461.9]);
     // The corner, carrying the leg beyond it.
-    let r = run(&mut s, "route.move_point", json!({"route": "L", "at": [500, 0, 0], "to": [700, 0, 0]}));
+    let r = run(&mut s, "pipe_route.move_point", json!({"route": "L", "at": [500, 0, 0], "to": [700, 0, 0]}));
     assert_eq!(r["moved_points"], 2);
-    let got = run(&mut s, "route.get", json!({"route": "L"}));
+    let got = run(&mut s, "pipe_route.get", json!({"route": "L"}));
     assert_eq!(got["points"], json!([[0.0, 0.0, 0.0], [700.0, 0.0, 0.0], [700.0, 500.0, 0.0]]));
     assert!(rel(volume(&mut s, "L_pipe_1_1"), ring_area(33.401, 26.645) * 661.9) < 1e-3);
     assert_eq!(r["free_dof"], json!([]));
@@ -331,16 +331,16 @@ fn moving_a_point_rebuilds_the_route_with_the_new_cut_lengths() {
 #[test]
 fn a_renamed_route_keeps_its_component_name_in_the_list_and_after_an_edit() {
     let mut s = Session::default();
-    run(&mut s, "route.create", l_route());
-    let listed = run(&mut s, "route.list", json!({}));
+    run(&mut s, "pipe_route.create", l_route());
+    let listed = run(&mut s, "pipe_route.list", json!({}));
     let component = listed["routes"][0]["component"].clone();
     run(&mut s, "component.rename", json!({"component": component, "name": "M"}));
     // The component is the route's identity: the list and the details report it, not the stale
     // name stored in the spec.
-    assert_eq!(run(&mut s, "route.list", json!({}))["routes"][0]["name"], "M");
-    assert_eq!(run(&mut s, "route.get", json!({"route": "M"}))["route"], "M");
-    run(&mut s, "route.edit", json!({"route": "M", "schedule": "80"}));
-    assert_eq!(run(&mut s, "route.list", json!({}))["routes"][0]["name"], "M", "an edit keeps the component's name");
+    assert_eq!(run(&mut s, "pipe_route.list", json!({}))["routes"][0]["name"], "M");
+    assert_eq!(run(&mut s, "pipe_route.get", json!({"route": "M"}))["route"], "M");
+    run(&mut s, "pipe_route.edit", json!({"route": "M", "schedule": "80"}));
+    assert_eq!(run(&mut s, "pipe_route.list", json!({}))["routes"][0]["name"], "M", "an edit keeps the component's name");
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn a_schedule_en_cap_takes_the_pipe_tube_diameter() {
     let mut s = Session::default();
     run(
         &mut s,
-        "route.create",
+        "pipe_route.create",
         json!({"name": "E", "nps": 2.5, "schedule": "EN", "points": [[0, 0, 0], [500, 0, 0]],
                                        "fittings": [{"kind": "cap", "at": [500, 0, 0]}]}),
     );
@@ -364,33 +364,33 @@ fn a_schedule_en_cap_takes_the_pipe_tube_diameter() {
 #[test]
 fn edit_changes_the_schedule_and_elbow_and_delete_removes_the_route() {
     let mut s = Session::default();
-    run(&mut s, "route.create", l_route());
-    run(&mut s, "route.edit", json!({"route": "L", "schedule": "80", "elbow": "short_radius"}));
+    run(&mut s, "pipe_route.create", l_route());
+    run(&mut s, "pipe_route.edit", json!({"route": "L", "schedule": "80", "elbow": "short_radius"}));
     let ring80 = ring_area(33.401, 33.401 - 2.0 * 4.55);
     assert!(rel(volume(&mut s, "L_pipe_1_1"), ring80 * (500.0 - 25.4)) < 1e-3);
-    let got = run(&mut s, "route.get", json!({"route": "L"}));
+    let got = run(&mut s, "pipe_route.get", json!({"route": "L"}));
     assert_eq!(got["spec"]["schedule"], "80");
     assert_eq!(got["cut_list"][0]["schedule"], "80");
-    let r = run(&mut s, "route.delete", json!({"route": "L"}));
+    let r = run(&mut s, "pipe_route.delete", json!({"route": "L"}));
     assert_eq!(r["deleted"].as_array().unwrap().len(), 4);
-    assert_eq!(run(&mut s, "route.list", json!({}))["routes"], json!([]));
+    assert_eq!(run(&mut s, "pipe_route.list", json!({}))["routes"], json!([]));
 }
 
 #[test]
 fn bad_calls_leave_the_design_as_it_was() {
     let mut s = Session::default();
-    run(&mut s, "route.create", l_route());
+    run(&mut s, "pipe_route.create", l_route());
     let before = s.doc.clone();
     for (id, p) in [
-        ("route.create", l_route()),
-        ("route.create", json!({"name": "X", "nps": 1.0, "points": [[0, 0, 0], [500, 0, 0]], "frame": [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]})),
-        ("route.move_point", json!({"route": "L", "at": [1, 2, 3], "delta": [0, 1, 0]})),
-        ("route.move_point", json!({"route": "L", "at": [500, 0, 0], "delta": [0, 0, 0]})),
-        ("route.move_point", json!({"route": "L", "at": [500, 400, 0], "delta": [0, -390, 0]})),
-        ("route.edit", json!({"route": "L", "nps": 9})),
-        ("route.edit", json!({"route": "nope"})),
-        ("route.get", json!({})),
-        ("route.create", json!({"name": "Y", "nps": 1.0, "points": "no"})),
+        ("pipe_route.create", l_route()),
+        ("pipe_route.create", json!({"name": "X", "nps": 1.0, "points": [[0, 0, 0], [500, 0, 0]], "frame": [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]})),
+        ("pipe_route.move_point", json!({"route": "L", "at": [1, 2, 3], "delta": [0, 1, 0]})),
+        ("pipe_route.move_point", json!({"route": "L", "at": [500, 0, 0], "delta": [0, 0, 0]})),
+        ("pipe_route.move_point", json!({"route": "L", "at": [500, 400, 0], "delta": [0, -390, 0]})),
+        ("pipe_route.edit", json!({"route": "L", "nps": 9})),
+        ("pipe_route.edit", json!({"route": "nope"})),
+        ("pipe_route.get", json!({})),
+        ("pipe_route.create", json!({"name": "Y", "nps": 1.0, "points": "no"})),
     ] {
         assert!(s.execute(id, &p).is_err(), "{id} {p}");
         assert_eq!(s.doc, before, "{id} {p} changed the design");
@@ -403,15 +403,15 @@ fn a_framed_route_is_built_where_the_frame_puts_it() {
     let mut p = l_route();
     // A quarter turn about Z, then 1000 mm along X.
     p["frame"] = json!([0, -1, 0, 1000, 1, 0, 0, 0, 0, 0, 1, 0]);
-    run(&mut s, "route.create", p);
-    let got = run(&mut s, "route.get", json!({"route": "L"}));
+    run(&mut s, "pipe_route.create", p);
+    let got = run(&mut s, "pipe_route.get", json!({"route": "L"}));
     assert_eq!(got["points"][2], json!([600.0, 500.0, 0.0]));
 }
 
 #[test]
 fn the_library_lists_every_size_with_its_fittings() {
     let mut s = Session::default();
-    let lib = run(&mut s, "route.fittings", json!({}));
+    let lib = run(&mut s, "pipe_route.fittings", json!({}));
     let p2 = lib["pipes"].as_array().unwrap().iter().find(|p| p["nps"] == 2.0).unwrap();
     assert_eq!((f(&p2["od"]), f(&p2["elbow_long_radius"]), f(&p2["elbow_short_radius"])), (60.325, 76.2, 50.8));
     assert_eq!(f(&p2["wall"]["10S"]), 2.77);

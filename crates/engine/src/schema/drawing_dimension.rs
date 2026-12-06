@@ -381,7 +381,8 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
-    /// The distance between two flat, parallel faces, on a view that sees both edge-on.
+    /// The distance between two flat, parallel faces seen edge-on, or to the tangent of an outside
+    /// cylinder or sphere.
     Faces {
         a: FaceParam,
         b: FaceParam,
@@ -390,9 +391,9 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
-    /// A body's overall width or height in the view, rounded corners included: between the two
-    /// flat faces that bound it along the view's horizontal or vertical (saved as a `faces`
-    /// dimension).
+    /// A body's full width or height in the view, saved as a `faces` dimension between the flat
+    /// faces or cylinder or sphere tangents that bound it. If one whole cylinder or circle bounds
+    /// both sides, its diameter gives the overall size.
     Overall {
         /// The body's name.
         body: String,
@@ -440,6 +441,44 @@ pub enum KindParam {
     },
 }
 
+/// Symmetric or asymmetric deviations from the nominal, in the drawing's units (degrees for an angle).
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct PlusMinusToleranceParam {
+    /// Upper deviation above nominal (`+plus`).
+    pub plus: f64,
+    /// Lower deviation below nominal (`-minus`, e.g. `0.1` for `±0.1`).
+    pub minus: f64,
+}
+
+/// Absolute upper and lower limits, in the drawing's units (degrees for an angle).
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LimitsToleranceParam {
+    pub upper: f64,
+    pub lower: f64,
+}
+
+/// An ISO 286 fit code, e.g. `"H7"`.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct FitToleranceParam {
+    pub fit: String,
+}
+
+/// Tolerance or fit code on a single drawing dimension: `{plus, minus}` deviations,
+/// `{upper, lower}` limits, or `{fit: "H7"}`.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ToleranceParam {
+    PlusMinus(PlusMinusToleranceParam),
+    Limits(LimitsToleranceParam),
+    Fit(FitToleranceParam),
+}
+
 /// What `drawing.dimension.add` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -465,6 +504,11 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub override_text: Option<String>,
+    /// Tolerance or ISO 286 fit code: `{plus, minus}` deviations, `{upper, lower}` limits (in the
+    /// drawing's units, or degrees for an angle), or `{fit: "H7"}`.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ToleranceParam")]
+    pub tolerance: Option<ToleranceParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
     /// pointer is.
@@ -518,6 +562,10 @@ pub struct DimensionSet {
     /// Text shown instead of the number, or `null` to show the number again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub override_text: Option<Option<String>>,
+    /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
+    /// `null` to remove it.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<Option<ToleranceParam>>,
     /// A linear, length, chain or set dimension's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]

@@ -184,12 +184,13 @@ fn a_refused_inline_rename_keeps_the_editor_and_shows_the_error() {
     h.step(&json!({"click":{"handle":"row:B"}})).unwrap();
     h.frames(30);
     assert!(h.app.menu.rename.as_ref().is_some_and(|r| r.inline), "B's row is being renamed");
-    h.step(&json!({"text":"A"})).unwrap();
+    // A taken name is numbered (#25147); a name over 128 characters is still refused.
+    h.step(&json!({"text":"x".repeat(129)})).unwrap();
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
     assert!(h.app.menu.rename.is_some(), "the editor stays open after a refused rename");
     let (text, _, error) = h.app.status.clone().expect("the refusal is shown");
-    assert!(error && text.contains("another body is called"), "{text}");
+    assert!(error && text.contains("128 characters"), "{text}");
     assert!(h.app.session.world_state().unwrap().body("B").is_some(), "the body keeps its name");
     h.step(&json!({"text":"C"})).unwrap();
     h.step(&json!({"key":"Enter"})).unwrap();
@@ -2673,6 +2674,53 @@ fn the_hide_folder_options_are_rows_of_the_browser_menu() {
     assert!(crate::browser::menu_toggles(&h.app).contains(&("hide-construction-folder", "prefs.browser_hide_construction_folder", true)), "ticked");
     crate::browser::menu_action(&mut h.app, "hide-construction-folder").unwrap();
     assert!(!h.app.preferences.browser_hide_construction_folder, "a second click turns it off");
+    assert!(!h.app.preferences.browser_hide_features_folder, "off by default");
+    assert!(
+        crate::browser::menu_toggles(&h.app).contains(&("hide-features-folder", "prefs.browser_hide_features_folder", false)),
+        "a row of the menu, unticked"
+    );
+    crate::browser::menu_action(&mut h.app, "hide-features-folder").unwrap();
+    assert!(h.app.preferences.browser_hide_features_folder, "a click turns it on");
+    assert!(crate::browser::menu_toggles(&h.app).contains(&("hide-features-folder", "prefs.browser_hide_features_folder", true)), "ticked");
+    crate::browser::menu_action(&mut h.app, "hide-features-folder").unwrap();
+    assert!(!h.app.preferences.browser_hide_features_folder, "a second click turns it off");
+}
+
+/// "Hide the Features folder": the History panel lists the features, so the Browser leaves its
+/// Features folder out, except while searching.
+#[test]
+fn the_features_folder_hides_when_the_preference_is_on() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Features").is_some(), "off by default: the folder is there");
+    h.app.preferences.browser_hide_features_folder = true;
+    h.settle();
+    assert!(handle_at("row:Features").is_none(), "on: no Features folder");
+    assert!(handle_at("row:Bodies").is_some() || handle_at("row:Origin").is_some(), "the rest of the tree still draws");
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Box".to_string();
+    h.frames(2);
+    assert!(handle_at("row:Features").is_some(), "a search still finds features in their folder");
+}
+
+/// With the Features folder hidden, Find in Browser on a feature goes to its row in the History
+/// panel instead of waiting for a folder that is not drawn, with the History at the side or below.
+#[test]
+fn a_hidden_features_folder_sends_find_to_the_history_panel() {
+    let mut h = Harness::new();
+    let made = h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.preferences.browser_hide_features_folder = true;
+    for dock in ["left", "bottom"] {
+        h.app.run("view.history_layout", json!({ "dock": dock })).unwrap();
+        h.settle();
+        crate::browser::reveal_feature(&mut h.app, made, "Plate");
+        assert!(h.app.tree.reveal_feature.is_none(), "{dock}: no request left waiting for the hidden folder");
+        assert!(!h.app.tree.expanded.contains("c0/features"), "{dock}: the hidden folder is not opened");
+        assert!(h.app.ui.show_timeline, "{dock}: the History panel is shown");
+        h.frames(8);
+        assert!(h.app.tree.timeline_reveal.is_none(), "{dock}: the feature's History row was reached");
+    }
 }
 
 /// "Hide the Sketches folder": the History lists the sketches, so the Browser leaves its Sketches
@@ -2797,6 +2845,34 @@ fn activating_a_component_folds_the_others_when_the_preference_is_on() {
     open_both(&mut h);
     h.frames(3);
     assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
+}
+
+/// Hidden Origin planes remain selectable as sketch supports from the Browser (#23316).
+#[test]
+fn origin_rows_pick_hidden_planes_for_create_sketch() {
+    use solidcraft_engine::doc::{FeatureKind, PlaneRef};
+
+    for plane in ["XY", "XZ", "YZ"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.tree.expanded.insert("origin".into());
+        h.app.start("sketch.create");
+        h.frames(4);
+        assert!(!h.app.origin_shown(), "the support is picked while the Origin is hidden");
+        h.step(&json!({"click":{"handle":format!("row:{plane}")}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{plane}: the plane pick starts the sketch");
+        let sketch = h.app.session.active_sketch.expect("the Browser pick creates a sketch");
+        let FeatureKind::Sketch { plane: support, .. } = &h.app.session.doc.feature(sketch).unwrap().kind else {
+            panic!("not a sketch");
+        };
+        let support = match support {
+            PlaneRef::Flipped { base, .. } => base.as_ref(),
+            support => support,
+        };
+        assert_eq!(support, &PlaneRef::Origin { name: plane.into() }, "{plane}: uses its origin plane");
+    }
 }
 
 /// A pointer of `source` pressed at `at`, held still for `frames` frames, then lifted.

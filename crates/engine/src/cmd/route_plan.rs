@@ -251,7 +251,7 @@ pub fn nps_s(n: f64) -> String {
     t.replace('.', "_")
 }
 
-/// The size tables, as `route.fittings` lists them.
+/// The size tables, as `pipe_route.fittings` lists them.
 pub fn library() -> Value {
     let pipes: Vec<Value> = PIPE
         .iter()
@@ -499,7 +499,7 @@ impl Spec {
         }
         for (_, _, n) in self.all_segments()? {
             if od(n, self.schedule).is_none() {
-                return Err(format!("NPS {n} is not in the pipe table (route.fittings lists the sizes)"));
+                return Err(format!("NPS {n} is not in the pipe table (pipe_route.fittings lists the sizes)"));
             }
         }
         if let Some(c) = &self.colours

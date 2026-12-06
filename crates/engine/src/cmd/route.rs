@@ -1,12 +1,12 @@
-//! Pipe routes. `route.create` builds a butt-welded pipe line from its centreline points and a
+//! Pipe routes. `pipe_route.create` builds a butt-welded pipe line from its centreline points and a
 //! pipe spec (NPS, schedule, elbow type): an elbow at every square corner, a tee where three
 //! segments meet, and the reducers, valves, caps and welds the route names, each piece a
 //! component of the route's own sub-assembly, placed by its ports and held to its neighbour by a
 //! rigid joint at the weld, the first pipe grounded. The route keeps its spec in its component's
-//! metadata (`io.tangencylabs.solidcraft.route`), so `route.move_point` and `route.edit` change
+//! metadata (`io.tangencylabs.solidcraft.route`), so `pipe_route.move_point` and `pipe_route.edit` change
 //! the centreline or the spec and build the route again: pipes take their new cut lengths and the
-//! fittings their new places. `route.get` and `route.list` read routes back (the pieces, the cut
-//! list), `route.fittings` lists the sizes. The planner is `route_plan.rs`.
+//! fittings their new places. `pipe_route.get` and `pipe_route.list` read routes back (the pieces, the cut
+//! list), `pipe_route.fittings` lists the sizes. The planner is `route_plan.rs`.
 
 use serde_json::{Map, Value, json};
 use solidcraft_doc::metadata::{DESCRIPTION, Owner};
@@ -53,7 +53,7 @@ const LIST_CONTRACT: TypedContract<RouteListParams> = TypedContract::new();
 const FITTINGS_CONTRACT: TypedContract<RouteListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("route.create", "Pipe Route", crate::checked!("route.create", create))
+    CommandSpec::new("pipe_route.create", "Pipe Route", crate::checked!("pipe_route.create", create))
         .at("WELDMENTS", "CREATE")
         .icon("pipe")
         .enabled(not_in_sketch)
@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          first pipe grounded → route, component, pieces [{name, kind, lib?, nps, length?, ports, matrix?, occurrence, bodies}], cut_list \
          [{piece, nps, schedule, length}], welds, free_dof, unjoined. One undo step"
         )),
-    CommandSpec::new("route.edit", "Edit Pipe Route", crate::checked!("route.edit", edit))
+    CommandSpec::new("pipe_route.edit", "Edit Pipe Route", crate::checked!("pipe_route.edit", edit))
         .icon("edit")
         .enabled(not_in_sketch)
         .contract(&EDIT_CONTRACT)
@@ -74,9 +74,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "route: its name; then any spec field to change (",
             spec_doc!(),
-            "; the name stays): the route is built again from the changed spec → as route.create"
+            "; the name stays): the route is built again from the changed spec → as pipe_route.create"
         )),
-    CommandSpec::new("route.move_point", "Move Route Point", crate::checked!("route.move_point", move_point))
+    CommandSpec::new("pipe_route.move_point", "Move Route Point", crate::checked!("pipe_route.move_point", move_point))
         .icon("move")
         .enabled(not_in_sketch)
         .contract(&MOVE_CONTRACT)
@@ -85,14 +85,14 @@ pub static COMMANDS: &[CommandSpec] = &[
             "route: its name; at: [x,y,z] (a route point: a corner, a branch, an end, a weld or a fitting port); delta: [dx,dy,dz] or to: [x,y,z]; \
          carry?: bool (default true: the points beyond it, away from the route's start, move with it, as a dragged leg; false: only that \
          point). The route is built again: pipes take their new cut lengths, fittings their new places, a new pipe where a fitting moved \
-         off its neighbour → as route.create, with moved_points. Joints from outside the route to its pieces do not survive the rebuild",
+         off its neighbour → as pipe_route.create, with moved_points. Joints from outside the route to its pieces do not survive the rebuild",
         ),
-    CommandSpec::new("route.delete", "Delete Pipe Route", crate::checked!("route.delete", delete))
+    CommandSpec::new("pipe_route.delete", "Delete Pipe Route", crate::checked!("pipe_route.delete", delete))
         .icon("delete")
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<RouteDeleteResult>)
         .params("route: its name → deleted: the components removed"),
-    CommandSpec::new("route.get", "Pipe Route Details", crate::checked!("route.get", get))
+    CommandSpec::new("pipe_route.get", "Pipe Route Details", crate::checked!("pipe_route.get", get))
         .icon("list")
         .noundo()
         .read_only()
@@ -100,7 +100,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GET_CONTRACT)
         .output(output_schema_for::<RouteGetResult>)
         .params("route: its name → route, component, spec (as stored), points (the route's nodes), pieces, cut_list, bodies"),
-    CommandSpec::new("route.list", "Pipe Routes", crate::checked!("route.list", list))
+    CommandSpec::new("pipe_route.list", "Pipe Routes", crate::checked!("pipe_route.list", list))
         .icon("list")
         .noundo()
         .read_only()
@@ -108,7 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<RouteListResult>)
         .params("→ routes [{name, component, nps, schedule, elbow, pieces, pipes, pipe_length}]"),
-    CommandSpec::new("route.fittings", "Pipe Fitting Library", crate::checked!("route.fittings", fittings))
+    CommandSpec::new("pipe_route.fittings", "Pipe Fitting Library", crate::checked!("pipe_route.fittings", fittings))
         .icon("library")
         .noundo()
         .read_only()
@@ -155,7 +155,7 @@ fn route_component(s: &Session, name: &str) -> Option<u64> {
 }
 
 fn stored(s: &Session, cmd: &str, name: &str) -> Result<(u64, Value)> {
-    let id = route_component(s, name).ok_or_else(|| bad(cmd, format!("no pipe route `{name}` (route.list lists them)")))?;
+    let id = route_component(s, name).ok_or_else(|| bad(cmd, format!("no pipe route `{name}` (pipe_route.list lists them)")))?;
     let rec = s.doc.components.iter().find(|c| c.id == id).and_then(|c| c.metadata.get(KEY)).cloned().unwrap_or(Value::Null);
     Ok((id, rec))
 }
@@ -361,13 +361,13 @@ fn rebuild(s: &mut Session, cmd: &str, comp: u64, spec: &Spec) -> Result<Value> 
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "route.create";
+    let cmd = "pipe_route.create";
     let mut spec = spec_of(cmd, p)?;
     if let Some(f) = p.get("frame").filter(|v| !v.is_null()) {
         spec = spec.transformed(&matrix(cmd, f)?);
     }
     if route_component(s, &spec.name).is_some() {
-        return Err(bad(cmd, format!("pipe route `{}` is already in the design: route.edit or route.move_point change it", spec.name)));
+        return Err(bad(cmd, format!("pipe route `{}` is already in the design: pipe_route.edit or pipe_route.move_point change it", spec.name)));
     }
     if s.doc.find_component(&spec.name).is_some() {
         return Err(bad(cmd, format!("a component `{}` is already in the design: name the route differently", spec.name)));
@@ -376,7 +376,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "route.edit";
+    let cmd = "pipe_route.edit";
     let name = route_name(cmd, p)?;
     let (comp, spec, _) = stored_spec(s, cmd, name)?;
     let mut v = serde_json::to_value(&spec).map_err(|e| bad(cmd, e.to_string()))?;
@@ -405,7 +405,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "route.move_point";
+    let cmd = "pipe_route.move_point";
     let name = route_name(cmd, p)?;
     let (comp, spec, _) = stored_spec(s, cmd, name)?;
     let at = p.get("at").and_then(vec3).ok_or_else(|| bad(cmd, "`at` must be a route point [x, y, z] in mm"))?;
@@ -431,7 +431,7 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "route.delete";
+    let cmd = "pipe_route.delete";
     let name = route_name(cmd, p)?;
     let (comp, _) = stored(s, cmd, name)?;
     let r = nested(s, "component.delete", json!({"component": comp}))?;
@@ -439,7 +439,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "route.get";
+    let cmd = "pipe_route.get";
     let name = route_name(cmd, p)?;
     let (comp, spec, rec) = stored_spec(s, cmd, name)?;
     let pieces = rp::plan(&spec).map_err(|e| bad(cmd, e))?;
