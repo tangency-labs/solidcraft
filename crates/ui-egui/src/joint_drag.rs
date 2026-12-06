@@ -895,6 +895,15 @@ mod tests {
         h.call("ui.key", json!({"key": "Escape"}));
         assert!(read_pose(&mut h)["pose"].is_null());
 
+        let fixed = [0.0_f32, -20.0, 12.0];
+        run(
+            &mut h,
+            "route.create",
+            json!({"anchors": [
+                {"occurrence": "Base", "point": fixed},
+                {"occurrence": "Arm", "point": [end.x, end.y, end.z]}
+            ]}),
+        );
         let client = std::sync::Arc::new(());
         let drive = |h: &mut Harness, params: Value| {
             let (mut request, reply) = crate::control::ControlRequest::new("control.joint_drive", params);
@@ -912,8 +921,25 @@ mod tests {
         assert_eq!(controlled["pose"]["source"], "control.joint_drive");
         let control_generation = controlled["pose"]["generation"].as_u64().unwrap();
         assert!(control_generation > dialog);
+        let drawn_end = |h: &Harness| {
+            let scene = crate::viewport::build_highlight(&h.app);
+            scene
+                .overlay
+                .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+                .0
+                .iter()
+                .find_map(|line| {
+                    let read = |i: usize| f32::from_le_bytes(line[4 * i..4 * i + 4].try_into().unwrap());
+                    ([read(0), read(1), read(2)] == fixed).then(|| Vec3::new(read(3).into(), read(4).into(), read(5).into()))
+                })
+                .expect("the viewport draws the route")
+        };
+        let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+        assert!(drawn_end(&h).dist(Vec3::new(end.x * cos, end.x * sin, end.z)) < 1e-4);
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "a control preview has not moved the saved arm");
         drive(&mut h, json!({"action": "cancel", "movement": movement}));
         assert!(read_pose(&mut h)["pose"].is_null());
+        assert!(drawn_end(&h).dist(end) < 1e-6, "the cable returns with the arm");
 
         let (a, b) = (screen(&mut h, end), screen(&mut h, Vec3::new(0.0, 55.0, 10.0)));
         press_and_move(&mut h, a, b);
@@ -979,6 +1005,43 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1);
         run(&mut h, "edit.undo", json!({}));
         assert!(arm_at(&h, end).dist(end) < 1e-9);
+    }
+
+    #[test]
+    fn saved_route_follows_uncommitted_joint_drag_frames() {
+        let (mut h, end, a, b) = hinged_arm();
+        let fixed = [0.0_f32, -20.0, 12.0];
+        run(
+            &mut h,
+            "route.create",
+            json!({"anchors": [
+                {"occurrence": "Base", "point": fixed},
+                {"occurrence": "Arm", "point": [end.x, end.y, end.z]}
+            ]}),
+        );
+        let drawn_end = |h: &Harness| {
+            let scene = crate::viewport::build_highlight(&h.app);
+            scene
+                .overlay
+                .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+                .0
+                .iter()
+                .find_map(|line| {
+                    let read = |i: usize| f32::from_le_bytes(line[4 * i..4 * i + 4].try_into().unwrap());
+                    ([read(0), read(1), read(2)] == fixed).then(|| Vec3::new(read(3).into(), read(4).into(), read(5).into()))
+                })
+                .expect("the viewport draws the cable from its fixed anchor")
+        };
+        assert!(drawn_end(&h).dist(end) < 1e-6);
+        let key = crate::viewport::highlight_key(&h.app);
+        let doc = h.app.session.doc.clone();
+        press_and_move(&mut h, a, b);
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "the frame is shown, not installed in the document");
+        assert!(drawn_end(&h).dist(Vec3::new(0.0, 55.0, 10.0)) < 0.5);
+        assert_ne!(crate::viewport::highlight_key(&h.app), key, "the viewport must not reuse the old line");
+        escape(&mut h);
+        assert!(drawn_end(&h).dist(end) < 1e-6, "cancelling the drag restores the line too");
+        release(&mut h, b);
     }
 
     /// #6325: Escape in a drag leaves the design as it was, with no undo step.

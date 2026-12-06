@@ -1,8 +1,8 @@
 //! Projection welds: the display bodies of one projection weld, one or several projections
 //! through a stack of lapped sheets ([`projection_weld`]), where the projections picked on a
-//! sheet's outer face sit ([`projection_site`]), both in one step from the picks, round
-//! projections also on curved sheets ([`projection_weld_on`]), and the projection size ISO 8167
-//! proposes ([`proposed_projection`]).
+//! sheet's outer face sit ([`projection_site`]), both in one step from the picks, also on curved
+//! sheets ([`projection_weld_on`]), and the projection size ISO 8167 proposes
+//! ([`proposed_projection`]).
 //!
 //! SolidCraft's own, as [`crate::weld_spot`] and [`crate::weld_seam`] are: every measurement and
 //! every body is a kernel call; this module adds the weld's rules and sizes. The `weld.projection`
@@ -25,7 +25,15 @@
 //! straight part, revolved a whole turn round each of its ends and cut in half by a box, or revolved
 //! a whole turn round the ring's axis, all in a local frame (the projection at the origin, its normal along +Z, an oval
 //! along +X), then placed. A dished top is the arc through its rims and its middle
-//! ([`curve::arc_through`]), cut where each zone ends ([`curve::closest_to_ray`]).
+//! ([`curve::arc_through`]), cut where each zone ends ([`curve::closest_to_ray`]). On curved
+//! sheets each zone's flat profile runs along the normal through the stack and cuts the outer
+//! face's footprint thickened by the marks' thickness, so the marks follow the face.
+//!
+//! # Not covered
+//!
+//! The dimple of an oval or a ring on curved sheets ([`ProjectionRefusal::DimpleNotBuilt`]): its
+//! dish would have to follow the face along the oval or round the ring, where a round
+//! projection's dish is the spot's, placed where its line crosses the face.
 //!
 //! The drawn weld is the projection's own size. shortcut: the real weld can be larger or smaller
 //! than the projection, set by the process; ISO 16432 §8.2.1 gives the weld diameter, and its rule
@@ -41,8 +49,8 @@ use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_
 
 use crate::weld_seam::{SeamPiece, SeamRefusal, seam_site};
 use crate::weld_spot::{
-    MARKS, MarkFaces, MarkTop, SpotLook, SpotMarks, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotStyle, SpotWeld, SpotZone, check_sheets,
-    positive, spot_site, spot_site_curved, spot_weld, spot_weld_on,
+    MARKS, MarkFaces, MarkTop, SpotLook, SpotMarks, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotStyle, SpotWeld, SpotZone, along,
+    check_sheets, face_sheet, fold_fit, mark_slab, positive, reach, spot_site, spot_site_curved, spot_weld, spot_weld_on,
 };
 
 /// Why a projection weld is refused.
@@ -61,6 +69,9 @@ pub enum ProjectionRefusal {
     /// Projection `projection` lies on other sheets or faces than the first.
     #[error("projection {projection} lies on other sheets or faces than the first")]
     OnOtherSheets { projection: usize },
+    /// Projection `projection`, an oval or a ring on curved sheets, has a dimple: not built yet.
+    #[error("projection {projection}: the dimple of an oval or a ring on curved sheets is not built yet; build the weld without the dimple")]
+    DimpleNotBuilt { projection: usize },
     /// The kernel refused a profile's body, in its words.
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
@@ -221,7 +232,7 @@ fn laid(shape: ProjectionShape, at: [f64; 3], t_u: f64, t_l: f64, dimple: Option
             (d, rc)
         }
     };
-    let laid = Laid { d, at, t_u, t_l, dimple, tol };
+    let laid = Laid { d, edge: MARKS.edge, at, t_u, t_l, dimple, tol };
     laid.check(extent)?;
     Ok(Some((laid, extent)))
 }
@@ -246,9 +257,11 @@ enum Top {
 }
 
 /// An oval's or a ring's sizes, local frame: the faying face `z = 0`, the upper outer face
-/// `z = t_u`, the lower `z = -t_l`; `d` the width the zones are fractions of.
+/// `z = t_u`, the lower `z = -t_l`; `d` the width the zones are fractions of, `edge` the edge
+/// zone's ([`MARKS`]'s, or held to the room on curved sheets).
 struct Laid {
     d: f64,
+    edge: f64,
     at: [f64; 3],
     t_u: f64,
     t_l: f64,
@@ -273,7 +286,7 @@ impl Plane {
 impl Laid {
     /// The zones' radii: 0, core, band, edge.
     fn radii(&self) -> [f64; 4] {
-        [0.0, MARKS.core * self.d / 2.0, MARKS.band * self.d / 2.0, MARKS.edge * self.d / 2.0]
+        [0.0, MARKS.core * self.d / 2.0, MARKS.band * self.d / 2.0, self.edge * self.d / 2.0]
     }
 
     /// Refuses sizes the model cannot hold: the marks reach `extent` (an oval's half length, a
@@ -308,38 +321,12 @@ impl Laid {
     /// marks are), less a box over the straight part. The pieces of a zone touch, never overlap, and
     /// stay separate bodies, as a spot's pieces do.
     fn oval(&self, c: f64, frame: &affine::Matrix) -> Result<Vec<SpotPiece>> {
-        let r = self.radii();
-        let strip = Plane { base: [-c, 0.0, 0.0], side: [0.0, 1.0, 0.0] };
-        // the box reaches past the marks on both faces, and across the widest zone
-        let (span, low) = (2.0 * r[3], -(self.t_l + self.d + 1.0));
-        let height = self.t_u + self.t_l + 2.0 * (self.d + 1.0);
-        // each end's profile starts pointing away from the straight part, so the revolve's seam lies
-        // in the half that stays, square to the cut
-        let ends = [(c, 1.0, [c - span, -span, low]), (-c, -1.0, [-c, -span, low])];
+        // the end boxes reach past the marks on both faces
+        let heights = [-(self.t_l + self.d), self.t_u + self.d];
         let mut pieces = Vec::new();
         for (side, face, sense, top) in self.faces()? {
-            for (k, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
-                let mut bodies = Vec::new();
-                for (a, b) in across(r, k) {
-                    bodies.push(profiles::extrude_curves(&self.profile(strip, a, b, face, sense, top)?, [1.0, 0.0, 0.0], 2.0 * c, true)?);
-                }
-                for (x, out, corner) in ends {
-                    let end = Plane { base: [x, 0.0, 0.0], side: [out, 0.0, 0.0] };
-                    let disc = profiles::revolve_curves(
-                        &self.profile(end, r[k], r[k + 1], face, sense, top)?,
-                        [x, 0.0, 0.0],
-                        [0.0, 0.0, 1.0],
-                        TAU,
-                        true,
-                        None,
-                    )?;
-                    let lo = Vec3::from(corner);
-                    let straight = box_solid(lo, lo + Vec3::new(span, 2.0 * span, height))?;
-                    bodies.push(
-                        solidcraft_kernel::boolean(&disc, &straight, BoolOp::Cut)?.ok_or(ProjectionRefusal::Invalid("an oval's end left empty"))?,
-                    );
-                }
-                for body in bodies {
+            for (k, zone) in ZONES.into_iter().enumerate() {
+                for body in self.oval_zone(c, k, heights, &|plane, a, b| self.profile(plane, a, b, face, sense, top))? {
                     let body = transform_matrix(&body, *frame)?;
                     pieces.push(SpotPiece { body, zone, side });
                 }
@@ -348,29 +335,54 @@ impl Laid {
         Ok(pieces)
     }
 
+    /// Zone `k` of an oval with the centre line from `x = -c` to `c`, local frame: its strips along
+    /// the straight part and a half disc at each end, each from `profile` across the centre line
+    /// (the profile within `heights` along Z).
+    fn oval_zone(&self, c: f64, k: usize, heights: [f64; 2], profile: &dyn Fn(Plane, f64, f64) -> Result<Vec<Curve>>) -> Result<Vec<Body>> {
+        let r = self.radii();
+        let strip = Plane { base: [-c, 0.0, 0.0], side: [0.0, 1.0, 0.0] };
+        // the box reaches past the profiles' heights, and across the widest zone
+        let (span, low) = (2.0 * r[3], heights[0] - 1.0);
+        let height = heights[1] - heights[0] + 2.0;
+        // each end's profile starts pointing away from the straight part, so the revolve's seam lies
+        // in the half that stays, square to the cut
+        let ends = [(c, 1.0, [c - span, -span, low]), (-c, -1.0, [-c, -span, low])];
+        let mut bodies = Vec::new();
+        for (a, b) in across(r, k) {
+            bodies.push(profiles::extrude_curves(&profile(strip, a, b)?, [1.0, 0.0, 0.0], 2.0 * c, true)?);
+        }
+        for (x, out, corner) in ends {
+            let end = Plane { base: [x, 0.0, 0.0], side: [out, 0.0, 0.0] };
+            let disc = profiles::revolve_curves(&profile(end, r[k], r[k + 1])?, [x, 0.0, 0.0], [0.0, 0.0, 1.0], TAU, true, None)?;
+            let lo = Vec3::from(corner);
+            let straight = box_solid(lo, lo + Vec3::new(span, 2.0 * span, height))?;
+            bodies.push(solidcraft_kernel::boolean(&disc, &straight, BoolOp::Cut)?.ok_or(ProjectionRefusal::Invalid("an oval's end left empty"))?);
+        }
+        Ok(bodies)
+    }
+
     /// A ring round the centre circle of radius `rc` about Z: each zone its profiles across the
     /// circle turned a whole turn.
     fn ring(&self, rc: f64, frame: &affine::Matrix) -> Result<Vec<SpotPiece>> {
-        let r = self.radii();
-        let across_ring = Plane { base: [rc, 0.0, 0.0], side: [1.0, 0.0, 0.0] };
         let mut pieces = Vec::new();
         for (side, face, sense, top) in self.faces()? {
-            for (k, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
-                let mut bodies = Vec::new();
-                for (a, b) in across(r, k) {
-                    bodies.push(profiles::revolve_curves(
-                        &self.profile(across_ring, a, b, face, sense, top)?,
-                        [0.0; 3],
-                        [0.0, 0.0, 1.0],
-                        TAU,
-                        true,
-                        None,
-                    )?);
-                }
+            for (k, zone) in ZONES.into_iter().enumerate() {
+                let bodies = self.ring_zone(rc, k, &|plane, a, b| self.profile(plane, a, b, face, sense, top))?;
                 pieces.push(self.placed(bodies, frame, zone, side)?);
             }
         }
         Ok(pieces)
+    }
+
+    /// Zone `k` of a ring round the centre circle of radius `rc` about Z, local frame: each profile
+    /// across the circle from `profile`, turned a whole turn.
+    fn ring_zone(&self, rc: f64, k: usize, profile: &dyn Fn(Plane, f64, f64) -> Result<Vec<Curve>>) -> Result<Vec<Body>> {
+        let across_ring = Plane { base: [rc, 0.0, 0.0], side: [1.0, 0.0, 0.0] };
+        let mut bodies = Vec::new();
+        for (a, b) in across(self.radii(), k) {
+            bodies.push(profiles::revolve_curves(&profile(across_ring, a, b)?, [0.0; 3], [0.0, 0.0, 1.0], TAU, true, None)?);
+        }
+        Ok(bodies)
     }
 
     /// One zone's bodies united and placed.
@@ -404,6 +416,9 @@ impl Laid {
         Ok(curves)
     }
 }
+
+/// The mark zones, `k` from the centre line out.
+const ZONES: [SpotZone; 3] = [SpotZone::Core, SpotZone::Band, SpotZone::Edge];
 
 /// Zone `k`'s spans across the centre line: the core one span through it, the band and the edge
 /// one on each side.
@@ -487,18 +502,24 @@ pub fn projection_site(sheets: &[&Body], picked: usize, face: usize, projections
 /// `picked` (each centre on that face), the sheets of the stack listed in `sheets`, projection by
 /// projection, with the dimple on `dimple`'s face, if any.
 ///
-/// Round projections may sit on curved sheets: each is a spot of its diameter at its own site on
-/// the stack ([`spot_site_curved`], the line along the picked face's normal at its centre) built
-/// there ([`spot_weld_on`]: look A marks, the dimple's face dished as look F, the marks' edge zone
-/// held to the site's room). A weld with a ring or an elongated projection takes flat sheets only,
-/// as [`projection_site`] and [`projection_weld`] build it (their marks are drawn flat). On flat,
-/// square sheets the bodies are [`projection_weld`]'s. The sheets are read, never changed.
+/// Projections may sit on curved sheets, each at its own site on the stack ([`spot_site_curved`]:
+/// the line along the picked face's normal at its centre, the faces single-valued over the
+/// projection's overall size, a ring's outer diameter or an oval's length). A round projection is
+/// a spot of its diameter built there ([`spot_weld_on`]: look A marks, the dimple's face dished as
+/// look F, the marks' edge zone held to the site's room). An oval's or a ring's marks are built as
+/// [`spot_weld_on`] builds a spot's: each zone the flat zone's profile run along the line through
+/// the stack, cut from the outer face's footprint thickened by the marks' thickness, so they
+/// follow the face; the edge zone held to the site's room. Where every projection's stack is flat
+/// and square (a weld with an oval or a ring), the bodies are [`projection_weld`]'s, at
+/// [`projection_site`]'s site. The sheets are read, never changed.
 ///
 /// # Errors
 /// [`ProjectionRefusal::Invalid`] for no projections or a dimple on no outer face;
 /// [`ProjectionRefusal::AtProjection`] with the spot's refusal;
-/// [`ProjectionRefusal::OnOtherSheets`]; those of [`projection_site`] and [`projection_weld`] for a
-/// weld with a ring or an elongated projection. The errors of the kernel calls otherwise.
+/// [`ProjectionRefusal::OnOtherSheets`]; [`ProjectionRefusal::DimpleNotBuilt`] for an oval or a
+/// ring with a dimple on curved sheets; those of [`projection_site`] and [`projection_weld`] for a
+/// weld with a ring or an elongated projection on flat sheets. The errors of the kernel calls
+/// otherwise.
 pub fn projection_weld_on(
     sheets: &[&Body],
     picked: usize,
@@ -513,10 +534,17 @@ pub fn projection_weld_on(
         return bad("a dimple on no outer face");
     }
     if !projections.iter().all(|p| matches!(p.shape, ProjectionShape::Round { .. })) {
-        let site = projection_site(sheets, picked, face, projections)?;
-        let thicknesses = site.sheets.iter().map(|s| s.thickness).collect();
-        return projection_weld(&ProjectionWeld { projections: site.projections, normal: site.normal, thicknesses, dimple });
+        match projection_site(sheets, picked, face, projections) {
+            Ok(site) => {
+                let thicknesses = site.sheets.iter().map(|s| s.thickness).collect();
+                return projection_weld(&ProjectionWeld { projections: site.projections, normal: site.normal, thicknesses, dimple });
+            }
+            // a face not flat or not square to the line: each projection at its own site below
+            Err(ProjectionRefusal::AtProjection { why: SpotRefusal::FaceNotFlat { .. } | SpotRefusal::FaceNotSquare { .. }, .. }) => {}
+            Err(e) => return Err(e),
+        }
     }
+    let tol = profiles::zone_tolerance()?;
     let dent = SpotLook::Dent.style().marks.unwrap_or(MARKS);
     let faces = match dimple {
         Some(SpotSide::Upper) => vec![SpotMarks { faces: MarkFaces::Upper, ..dent }, SpotMarks { faces: MarkFaces::Lower, ..MARKS }],
@@ -527,10 +555,11 @@ pub fn projection_weld_on(
     let mut out = Vec::new();
     for (i, p) in projections.iter().enumerate() {
         let at = |why| ProjectionRefusal::AtProjection { projection: i, why };
-        let ProjectionShape::Round { d1 } = p.shape else {
-            return bad("an oval or a ring projection among round ones");
+        let size = match p.shape {
+            ProjectionShape::Round { d1 } | ProjectionShape::Ring { d1, .. } => d1,
+            ProjectionShape::Elongated { l1, .. } => l1,
         };
-        let site = spot_site_curved(sheets, picked, face, p.at, d1).map_err(at)?;
+        let site = spot_site_curved(sheets, picked, face, p.at, size).map_err(at)?;
         match &first {
             None => first = Some(site.sheets.clone()),
             Some(first) => {
@@ -541,6 +570,16 @@ pub fn projection_weld_on(
                 }
             }
         }
+        let ProjectionShape::Round { d1 } = p.shape else {
+            if dimple.is_some() {
+                return Err(ProjectionRefusal::DimpleNotBuilt { projection: i });
+            }
+            out.push(curved(sheets, &site, *p, size, tol).map_err(|e| match e {
+                ProjectionRefusal::AtProjection { why, .. } => at(why),
+                e => e,
+            })?);
+            continue;
+        };
         let mut pieces = Vec::new();
         for &marks in &faces {
             let style = SpotStyle { marks: Some(marks), ball: None, pin: None }.within(d1, site.room);
@@ -549,6 +588,65 @@ pub fn projection_weld_on(
         out.push(pieces);
     }
     Ok(out)
+}
+
+/// The look A marks of oval or ring projection `p` of overall size `size` at `site` on curved
+/// sheets ([`projection_weld_on`]): on each outer face, each zone is the flat zone's profile run
+/// along the line through the stack, cut from the face's footprint thickened by the marks'
+/// thickness ([`mark_slab`]); an edge zone held to the band by the room is not drawn. The spot's
+/// refusals come as [`ProjectionRefusal::AtProjection`] of projection 0.
+fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64) -> Result<Vec<SpotPiece>> {
+    let at = |why| ProjectionRefusal::AtProjection { projection: 0, why };
+    let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
+        return bad("fewer than two sheets");
+    };
+    let t_l = lower.thickness;
+    let t_u: f64 = site.sheets.iter().skip(1).map(|s| s.thickness).sum();
+    let Some((mut laid, extent)) = laid(p.shape, site.at, t_u, t_l, None, tol)? else {
+        return bad("an oval or a ring projection without its sizes");
+    };
+    // the edge zone held to the room past the centre line's end or circle, as a spot's is
+    laid.edge = MARKS.edge.min(2.0 * (site.room - extent) / laid.d).max(MARKS.band);
+    let frame = match p.shape {
+        ProjectionShape::Elongated { along, .. } => placement(site.at, site.normal, in_face(site.normal, along)?)?,
+        _ => placement(site.at, site.normal, [1.0, 0.0, 0.0])?,
+    };
+    let sheet = |s: usize| sheets.get(s).copied().ok_or(ProjectionRefusal::Invalid("a sheet of the site not in the list"));
+    let (b_low, b_up) = (sheet(lower.sheet)?, sheet(upper.sheet)?);
+    let reach = reach(b_low, size).map_err(at)? + reach(b_up, size).map_err(at)? + t_u + t_l;
+    // every zone's prism: its flat profile from `-reach` to `reach` along the normal
+    let prism = |plane: Plane, a: f64, b: f64| laid.profile(plane, a, b, -reach, 1.0, Top::Flat(2.0 * reach));
+    let r = laid.radii();
+    let mut pieces = Vec::new();
+    for (side, level, sense, top) in laid.faces()? {
+        let Top::Flat(h) = top else {
+            return bad("curved projection marks that are not flat");
+        };
+        let (sheet, face, b) = if side == SpotSide::Upper { (upper.sheet, upper.far, b_up) } else { (lower.sheet, lower.near, b_low) };
+        let (on, out) = (along(site.at, site.normal, level), site.normal.map(|v| sense * v));
+        let face_sheet = face_sheet(b, face, tol).map_err(at)?;
+        let slab = match mark_slab(&face_sheet, on, out, extent + r[3] + h, h, reach).map_err(at)? {
+            Ok(slab) => slab,
+            Err(e) => return Err(at(fold_fit(e, &face_sheet, on, out, size, extent + r[3], h, reach, sheet, face).map_err(at)?)),
+        };
+        for (k, zone) in ZONES.into_iter().enumerate() {
+            // an edge zone held to the band's width (no room past it) is not drawn
+            if r[k + 1] <= r[k] {
+                continue;
+            }
+            let columns = match p.shape {
+                ProjectionShape::Elongated { .. } => laid.oval_zone(extent, k, [-reach, reach], &prism)?,
+                _ => vec![solidcraft_kernel::union_all(&laid.ring_zone(extent, k, &prism)?.iter().collect::<Vec<_>>())?],
+            };
+            for column in columns {
+                let Some(body) = solidcraft_kernel::boolean(&slab, &transform_matrix(&column, frame)?, BoolOp::Intersect)? else {
+                    return bad("a projection mark zone that came out empty");
+                };
+                pieces.push(SpotPiece { body, zone, side });
+            }
+        }
+    }
+    Ok(pieces)
 }
 
 /// What kind of projection a size is proposed for.

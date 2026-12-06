@@ -91,6 +91,11 @@ Files from different systems differ in which way is up and in what they call the
   part that is not an assembly stays one file. Open then opens the top assembly; Insert links it
   into the current design. Mutually exclusive with `flatten`. An existing target file is refused
   unless **`overwrite`: true**. The reply names `split_root` and `split_files`.
+- **`structure`**: with `split_to_files` only (refused without it). Default **true**: each linked
+  assembly keeps its components, as Insert Design's **Keep its components**. `false` puts every
+  body of a linked assembly into that one component. An assembly `.sc` has its children and any
+  bodies of its own on the design itself, not inside an extra component named after the file; a
+  part file still has one Import component.
 
 ```json
 {"command": "file.insert_step", "params": {"path": "machine.step", "split_to_files": true, "split_folder": "/path/to/out"}}

@@ -79,8 +79,10 @@ pub fn open_in_new_window(design: &Path, view: Option<&str>) -> Result<(), Strin
             command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         }
         let mut child = command.spawn().map_err(|e| e.to_string())?;
-        // Reap it when it ends, so it never lingers as a zombie while this window lives.
-        std::thread::spawn(move || {
+        // Reap it when it ends, so it never lingers as a zombie while this window lives. Reaped on a
+        // thread only when the system gives one: the new window is open by then, and a child nobody
+        // waits for costs less than an app that crashed on a busy machine.
+        let _ = std::thread::Builder::new().name("new window reaper".into()).spawn(move || {
             let _ = child.wait();
         });
         Ok(())

@@ -73,7 +73,6 @@
         ],
         "curve": "circle",
         "curve2": "c2",
-        "length": "1 in",
         "offset": "$V"
       }
     },

@@ -402,8 +402,8 @@ pub fn hidden_lines_on(
     })
 }
 
-/// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`
-/// ([`k::silhouettes`]).
+/// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`, on the calling
+/// thread ([`k::silhouettes`]).
 ///
 /// # Errors
 /// The kernel's refusal: an invalid placement or view, a budget exceeded.
@@ -413,8 +413,22 @@ pub fn silhouettes(
     view: &View,
     opts: &Options,
 ) -> Result<Vec<Silhouette>, HlrError> {
+    silhouettes_on(def, p, view, opts, &Serial)
+}
+
+/// [`silhouettes`] on the threads `workers` runs ([`k::silhouettes_on`]).
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn silhouettes_on(
+    def: &Prepared,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
     Ok(
-        k::silhouettes(def, &kernel_placement(p), &kernel_view(view), opts)?
+        k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), opts, workers)?
             .into_iter()
             .map(|s| Silhouette {
                 face: s.face,
