@@ -1440,19 +1440,47 @@ fn piece(
     a: f64,
     b: f64,
 ) -> Result<Option<PieceBound>> {
-    let mut ends = 0.0_f64;
+    piece_with_ends(cn, wn, s, a, b, &mut std::collections::HashMap::new())
+}
+
+/// The distance, rounded up, between the curve's point at `t` and the surface's at the
+/// correspondence's: a piece's end value. `None` where either is not enclosed.
+fn end_value(cn: &NurbsCurve, wn: &NurbsCurve, s: &NetSurface, t: f64) -> Result<Option<f64>> {
+    let at = Ivl::from(t);
+    let c = curve_derivs_over(cn, at, 0, None)?;
+    let w = curve_derivs_over(wn, at, 0, None)?;
+    let (Some(c0), Some(_)) = (c.first().copied(), w.first()) else {
+        return Ok(None);
+    };
+    let surf = s.partials(&w, 0, 0)?.0.at(0, 0);
+    Ok(norm_upper(minus(c0, surf)))
+}
+
+/// [`piece`], the end values taken from `ends` (the value at a parameter, by its bits) where
+/// the piece before or after this one has evaluated it, and kept there: a bisection cuts a
+/// piece at its middle, and the two halves, like two pieces side by side, evaluate the same
+/// end value at the parameter they share, which is the same number each time.
+fn piece_with_ends(
+    cn: &NurbsCurve,
+    wn: &NurbsCurve,
+    s: &NetSurface,
+    a: f64,
+    b: f64,
+    ends: &mut std::collections::HashMap<u64, Option<f64>>,
+) -> Result<Option<PieceBound>> {
+    let mut largest = 0.0_f64;
     for t in [a, b] {
-        let at = Ivl::from(t);
-        let c = curve_derivs_over(cn, at, 0, None)?;
-        let w = curve_derivs_over(wn, at, 0, None)?;
-        let (Some(c0), Some(_)) = (c.first().copied(), w.first()) else {
+        let g = if let Some(g) = ends.get(&t.to_bits()) {
+            *g
+        } else {
+            let g = end_value(cn, wn, s, t)?;
+            ends.insert(t.to_bits(), g);
+            g
+        };
+        let Some(g) = g else {
             return Ok(None);
         };
-        let surf = s.partials(&w, 0, 0)?.0.at(0, 0);
-        let Some(g) = norm_upper(minus(c0, surf)) else {
-            return Ok(None);
-        };
-        ends = ends.max(g);
+        largest = largest.max(g);
     }
     let span = Ivl::new(a, b);
     let cd = curve_derivs_over(cn, span, 2, None)?;
@@ -1462,7 +1490,7 @@ fn piece(
     };
     let h = Ivl::from(b) - Ivl::from(a);
     let term = second_term(s, &wd, *c1, *c2, h, false)?;
-    Ok(term.and_then(|(term, slack)| PieceBound::with(ends, term, slack)))
+    Ok(term.and_then(|(term, slack)| PieceBound::with(largest, term, slack)))
 }
 
 /// `ψ`'s value and derivatives up to `ld` over `t`, its value clamped to `range`: `ψ` is a
@@ -1756,9 +1784,42 @@ fn certified_gap(
     curve: &BSplineCurve,
     uv: &BSplineCurve,
     surface: &NetSurface,
+    range: [f64; 2],
+    first_pieces: usize,
+    floor: f64,
+) -> Result<Option<f64>> {
+    certified_gap_within(
+        k,
+        curve,
+        uv,
+        surface,
+        range,
+        first_pieces,
+        floor,
+        f64::NEG_INFINITY,
+        None,
+    )
+}
+
+/// [`certified_gap`] for a caller that only needs the bound where it is above `enough`: a piece
+/// whose bound is at most `enough` closes as it stands ([`bisect`]), so the bound is `None`
+/// where [`certified_gap`]'s is (but for the pieces it did not cut), at most `enough` where
+/// every piece's is, and otherwise the bound of the pieces as they closed. An `enough` of
+/// `f64::NEG_INFINITY` is [`certified_gap`].
+///
+/// With `unbounded`, the flag is set when some piece the bisection evaluated had no bound (and
+/// was cut further): the caller can tell a bound from pieces that all had one.
+#[allow(clippy::too_many_arguments)]
+fn certified_gap_within(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    uv: &BSplineCurve,
+    surface: &NetSurface,
     [lo, hi]: [f64; 2],
     first_pieces: usize,
     floor: f64,
+    enough: f64,
+    unbounded: Option<&Cell<bool>>,
 ) -> Result<Option<f64>> {
     let (Ok(cn), Ok(wn)) = (NurbsCurve::of(curve), NurbsCurve::of(uv)) else {
         return Ok(None);
@@ -1773,17 +1834,25 @@ fn certified_gap(
     corners.extend(kinks(&wn, lo, hi));
     corners.sort_by(f64::total_cmp);
     corners.dedup();
+    // (the end value at a parameter, which the pieces on either side of it both evaluate)
+    let mut ends: std::collections::HashMap<u64, Option<f64>> = std::collections::HashMap::new();
     bisect(
         [lo, hi],
         first_pieces,
         &corners,
         CLOSE_RELATIVE,
         floor,
-        [f64::NEG_INFINITY, f64::INFINITY],
+        [enough, f64::INFINITY],
         None,
         |a, b| {
             k.check_cancelled(OP)?;
-            piece(&cn, &wn, surface, a, b)
+            let bound = piece_with_ends(&cn, &wn, surface, a, b, &mut ends);
+            if let Some(flag) = unbounded {
+                if !matches!(bound, Ok(Some(_))) {
+                    flag.set(true);
+                }
+            }
+            bound
         },
     )
 }
@@ -2268,6 +2337,43 @@ pub fn curve_face_gap_bound(
     range: [f64; 2],
     floor: f64,
 ) -> Result<Option<f64>> {
+    curve_face_gap_bound_capped(k, brep, face, curve, range, floor, None)
+}
+
+/// [`curve_face_gap_bound`] for a caller that takes the bound only through a maximum with `cap`
+/// (a width the caller needs for other reasons). `None` is the bound exactly. With a `cap`
+/// the answer is `None` where [`curve_face_gap_bound`]'s is and the same bound where that is
+/// above `cap`; otherwise it is a bound at most `cap`, not always the smallest one, so the
+/// maximum with `cap` is the same either way. It is found in less work, in three steps:
+///
+/// - A bound at most half of `cap` over the correspondence, the bisection closing each piece
+///   as soon as its own bound is at most that ([`certified_gap_within`]), the slid
+///   correspondence ([`slid_ends`]) first. It answers only where every piece the bisection
+///   evaluated had a bound: a piece with none (cut further, so that [`curve_face_gap_bound`]
+///   could end on `None` below it) sends the call on to the exact steps. The halves of a
+///   piece that closed are not evaluated, which is the margin: they lie in the box the piece
+///   was bounded over, so a failure there would be a failure to evaluate inside a box the
+///   piece already enclosed: not proved, and not met by the fixtures or the tests. The bound [`curve_face_gap_bound`] cuts the pieces
+///   to is under the gap by no more than the closing rule leaves (a thousandth of the end
+///   values and `floor`, a hundredth of the tolerance `cap` is under) and the pieces it
+///   closes at are inside the ones this closes, so a bound at most half of `cap` is far from
+///   the one that is above it.
+/// - Else the bound over the slid correspondence, as [`curve_face_gap_bound`]'s, and where
+///   that is at most `cap` it is the answer: the smaller of the two bounds is no larger.
+/// - Else both bounds, as [`curve_face_gap_bound`]'s.
+///
+/// # Errors
+///
+/// As [`curve_face_gap_bound`].
+pub fn curve_face_gap_bound_capped(
+    k: &Kernel,
+    brep: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+    cap: Option<f64>,
+) -> Result<Option<f64>> {
     let [lo, hi] = range;
     if !(lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0) {
         return Ok(None);
@@ -2281,13 +2387,54 @@ pub fn curve_face_gap_bound(
     else {
         return Ok(None);
     };
-    let gap = gap_over_samples(k, &surface, curve, &params, &uvs, range, floor)?;
-    // an end on a collapsed side, slid back to its neighbour's parameter: either correspondence
-    // is a witness, so the smaller bound holds ([`slid_ends`])
-    let Some(slid) = slid_ends(k, &surface, &uvs, floor)? else {
-        return Ok(gap);
+    let bound_over =
+        |uvs: &[Point2]| gap_over_samples(k, &surface, curve, &params, uvs, range, floor);
+    let Some(cap) = cap else {
+        let gap = bound_over(&uvs)?;
+        // an end on a collapsed side, slid back to its neighbour's parameter: either
+        // correspondence is a witness, so the smaller bound holds ([`slid_ends`])
+        let Some(slid) = slid_ends(k, &surface, &uvs, floor)? else {
+            return Ok(gap);
+        };
+        let other = bound_over(&slid)?;
+        return Ok(match (gap, other) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        });
     };
-    let other = gap_over_samples(k, &surface, curve, &params, &slid, range, floor)?;
+    let slid = slid_ends(k, &surface, &uvs, floor)?;
+    let enough = 0.5 * cap;
+    if enough.is_finite() && enough > 0.0 {
+        for uvs in slid.iter().chain(std::iter::once(&uvs)) {
+            let unbounded = Cell::new(false);
+            let g = gap_over_samples_within(
+                k,
+                &surface,
+                curve,
+                &params,
+                uvs,
+                range,
+                floor,
+                enough,
+                Some(&unbounded),
+            )?;
+            // (a piece with no bound, cut further, may be one the bound below it would not
+            // enclose either: only a bisection whose pieces all had one answers)
+            if let Some(g) = g.filter(|g| *g <= enough && !unbounded.get()) {
+                return Ok(Some(g));
+            }
+        }
+    }
+    let Some(slid) = slid else {
+        return bound_over(&uvs);
+    };
+    // (on a face with a collapsed side the bound over the ends as dropped is often the looser
+    // by orders of magnitude and the costlier: the slid one first)
+    let other = bound_over(&slid)?;
+    if let Some(g) = other.filter(|g| *g <= cap) {
+        return Ok(Some(g));
+    }
+    let gap = bound_over(&uvs)?;
     Ok(match (gap, other) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -2310,6 +2457,37 @@ fn gap_over_samples(
     range: [f64; 2],
     floor: f64,
 ) -> Result<Option<f64>> {
+    gap_over_samples_within(
+        k,
+        surface,
+        curve,
+        params,
+        uvs,
+        range,
+        floor,
+        f64::NEG_INFINITY,
+        None,
+    )
+}
+
+/// [`gap_over_samples`] with the bisection closing a piece whose bound is at most `enough`
+/// ([`certified_gap_within`], which sets `unbounded` when a piece it evaluated had no bound).
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+#[allow(clippy::too_many_arguments)]
+fn gap_over_samples_within(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &BSplineCurve,
+    params: &[f64],
+    uvs: &[Point2],
+    range: [f64; 2],
+    floor: f64,
+    enough: f64,
+    unbounded: Option<&Cell<bool>>,
+) -> Result<Option<f64>> {
     let Some(net) = NetSurface::of(k, surface, uvs)? else {
         return Ok(None);
     };
@@ -2320,7 +2498,17 @@ fn gap_over_samples(
     let Some(off) = cone_net_offset(k, surface, &net, Some(&correspondence))? else {
         return Ok(None);
     };
-    let gap = certified_gap(k, curve, &correspondence, &net, range, FIRST_PIECES, floor)?;
+    let gap = certified_gap_within(
+        k,
+        curve,
+        &correspondence,
+        &net,
+        range,
+        FIRST_PIECES,
+        floor,
+        enough,
+        unbounded,
+    )?;
     Ok(gap.and_then(|g| plus_net_offset(g, off)))
 }
 
@@ -7978,6 +8166,197 @@ mod tests {
                 .unwrap()
                 .is_none()
         }));
+    }
+
+    /// [`curve_face_gap_bound_capped`] answers as [`curve_face_gap_bound`] does wherever the full
+    /// bound is above the cap (the same bits), has a bound where it has one, and gives one at
+    /// most the cap where the full bound is: a maximum with the cap is the same either way.
+    #[test]
+    fn a_capped_face_gap_bound_is_the_full_bound_above_its_cap() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        let lift = 6.8e-5;
+        let z = 3.0 + lift;
+        let line = NurbCurve::new(
+            vec![CPoint::new(0.2, 0.3, z, NOW), CPoint::new(0.7, 1.6, z, NOW)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let line = BSplineCurve::from_nurb(line, 3, false);
+        let mut with_bound = 0;
+        for f in crate::query::api_queries::get_faces(&b).unwrap() {
+            let full = curve_face_gap_bound(&k, &b, f, &line, [0.0, 1.0], 1e-7).unwrap();
+            let none =
+                curve_face_gap_bound_capped(&k, &b, f, &line, [0.0, 1.0], 1e-7, None).unwrap();
+            assert_eq!(full.map(f64::to_bits), none.map(f64::to_bits));
+            for cap in [
+                1e-6,
+                lift,
+                2.0 * lift,
+                1e-3,
+                1.0,
+                100.0,
+                f64::INFINITY,
+                f64::NAN,
+                -1.0,
+            ] {
+                let capped =
+                    curve_face_gap_bound_capped(&k, &b, f, &line, [0.0, 1.0], 1e-7, Some(cap))
+                        .unwrap();
+                assert_eq!(full.is_some(), capped.is_some(), "face {f:?}, cap {cap:e}");
+                if let (Some(full), Some(capped)) = (full, capped) {
+                    if full > cap || cap.is_nan() {
+                        assert_eq!(full.to_bits(), capped.to_bits(), "face {f:?}, cap {cap:e}");
+                    } else {
+                        assert!(capped <= cap, "face {f:?}, cap {cap:e}: {capped:e}");
+                    }
+                }
+            }
+            with_bound += usize::from(full.is_some());
+        }
+        assert!(with_bound > 0);
+    }
+
+    /// The pieces of a bisection that share a parameter share the end value there: a piece
+    /// bounded with the end values the pieces before it kept is the piece bounded alone, to
+    /// the bit, whichever order the pieces come in.
+    #[test]
+    fn a_piece_with_kept_end_values_is_the_piece_alone() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        let line = NurbCurve::new(
+            vec![
+                CPoint::new(0.2, 0.3, 3.0, NOW),
+                CPoint::new(0.7, 1.6, 3.0, NOW),
+            ],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let line = BSplineCurve::from_nurb(line, 3, false);
+        let mut checked = 0;
+        for f in crate::query::api_queries::get_faces(&b).unwrap() {
+            let rec = b.face(f).unwrap();
+            let Some(s) = rec.surface.as_ref() else {
+                continue;
+            };
+            let s = s.clone_for_evaluation().unwrap();
+            let Some((net, w)) = correspondence(&k, &s, &rec.uv_domain, &line, [0.0, 1.0]).unwrap()
+            else {
+                continue;
+            };
+            let (cn, wn) = (NurbsCurve::of(&line).unwrap(), NurbsCurve::of(&w).unwrap());
+            let mut kept = std::collections::HashMap::new();
+            let bits = |p: Option<PieceBound>| {
+                p.map(|p| [p.ends, p.term, p.slack, p.with_slack].map(f64::to_bits))
+            };
+            // the halves of a piece, the piece, and the pieces either side, in turn
+            for (a, c) in [
+                (0.0, 0.5),
+                (0.5, 1.0),
+                (0.0, 1.0),
+                (0.25, 0.75),
+                (0.5, 0.75),
+                (0.25, 0.5),
+            ] {
+                let alone = piece(&cn, &wn, &net, a, c).unwrap();
+                let shared = piece_with_ends(&cn, &wn, &net, a, c, &mut kept).unwrap();
+                assert_eq!(bits(alone), bits(shared), "face {f:?}, piece {a}..{c}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    /// A bisection that closes its pieces at `enough` keeps the flag of unbounded pieces clear
+    /// where every piece it evaluated had a bound, answers at most `enough` where the full
+    /// bound is, and is the full bound to the bit where that is above `enough`.
+    #[test]
+    fn a_bisection_closed_at_enough_flags_no_unbounded_piece_where_all_are_bounded() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        let lift = 6.8e-5;
+        let z = 3.0 + lift;
+        let line = NurbCurve::new(
+            vec![CPoint::new(0.2, 0.3, z, NOW), CPoint::new(0.7, 1.6, z, NOW)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let line = BSplineCurve::from_nurb(line, 3, false);
+        let mut checked = 0;
+        for f in crate::query::api_queries::get_faces(&b).unwrap() {
+            let rec = b.face(f).unwrap();
+            let Some(s) = rec.surface.as_ref() else {
+                continue;
+            };
+            let s = s.clone_for_evaluation().unwrap();
+            let Some((net, w)) = correspondence(&k, &s, &rec.uv_domain, &line, [0.0, 1.0]).unwrap()
+            else {
+                continue;
+            };
+            let full = certified_gap(&k, &line, &w, &net, [0.0, 1.0], FIRST_PIECES, 1e-7).unwrap();
+            for enough in [1e-6, lift, 1e-3, 1.0] {
+                let unbounded = Cell::new(false);
+                let within = certified_gap_within(
+                    &k,
+                    &line,
+                    &w,
+                    &net,
+                    [0.0, 1.0],
+                    FIRST_PIECES,
+                    1e-7,
+                    enough,
+                    Some(&unbounded),
+                )
+                .unwrap();
+                assert_eq!(
+                    full.is_some(),
+                    within.is_some(),
+                    "face {f:?}, enough {enough:e}"
+                );
+                assert!(!unbounded.get(), "face {f:?}, enough {enough:e}");
+                if let (Some(full), Some(within)) = (full, within) {
+                    if full > enough {
+                        assert_eq!(full.to_bits(), within.to_bits(), "face {f:?}");
+                    } else {
+                        assert!(within <= full.max(enough), "face {f:?}");
+                    }
+                }
+                checked += 1;
+            }
+            // a curve whose end values overflow has no piece with a bound: the flag is set and
+            // nothing is answered
+            let far = NurbCurve::new(
+                vec![
+                    CPoint::new(1e200, 1e200, 1e200, NOW),
+                    CPoint::new(-1e200, 1e200, 1e200, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let far = BSplineCurve::from_nurb(far, 3, false);
+            let unbounded = Cell::new(false);
+            let none = certified_gap_within(
+                &k,
+                &far,
+                &w,
+                &net,
+                [0.0, 1.0],
+                FIRST_PIECES,
+                1e-7,
+                1.0,
+                Some(&unbounded),
+            )
+            .unwrap();
+            assert!(none.is_none() && unbounded.get(), "face {f:?}: {none:?}");
+        }
+        assert!(checked > 0);
     }
 
     /// A cylinder face's bound counts the cone's distance off its net (#20643 review): each
