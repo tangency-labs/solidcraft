@@ -324,9 +324,9 @@ pub(crate) fn tables() -> Tables {
 /// the first time a queue is at hand ([`Environment::upload`]).
 #[derive(Clone)]
 pub(crate) struct Environment {
-    specular_t: wgpu::Texture,
-    diffuse_t: wgpu::Texture,
-    dfg_t: wgpu::Texture,
+    specular_t: crate::GpuTex,
+    diffuse_t: crate::GpuTex,
+    dfg_t: crate::GpuTex,
     pub specular: wgpu::TextureView,
     pub diffuse: wgpu::TextureView,
     pub dfg: wgpu::TextureView,
@@ -338,7 +338,7 @@ pub(crate) struct Environment {
 impl Environment {
     pub fn new(device: &wgpu::Device) -> Environment {
         let texture = |label, width: usize, height: usize, mips: u32| {
-            device.create_texture(&wgpu::TextureDescriptor {
+            crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 },
                 mip_level_count: mips,
@@ -347,7 +347,7 @@ impl Environment {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            })
+            }))
         };
         let specular_t = texture("sc_studio_specular", SPECULAR_WIDTH, SPECULAR_WIDTH / 2, SPECULAR_LEVELS);
         let diffuse_t = texture("sc_studio_diffuse", IRRADIANCE_WIDTH, IRRADIANCE_WIDTH / 2, 1);

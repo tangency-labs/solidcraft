@@ -85,17 +85,22 @@ impl Projection {
 pub(super) struct Resources {
     #[cfg(test)]
     generation: u64,
+    _textures: [crate::GpuTex; 3],
     mask: wgpu::TextureView,
     horizontal: wgpu::TextureView,
     output: wgpu::TextureView,
     mask_bind: wgpu::BindGroup,
     horizontal_bind: wgpu::BindGroup,
     pub bind: wgpu::BindGroup,
-    mask_uniform: wgpu::Buffer,
+    mask_uniform: crate::GpuBuf,
     mask_uniform_bind: wgpu::BindGroup,
-    moving_uniform: wgpu::Buffer,
+    moving_uniform: crate::GpuBuf,
     moving_uniform_bind: wgpu::BindGroup,
+    _direction_uniforms: [crate::GpuBuf; 2],
     directions: [wgpu::BindGroup; 2],
+    /// Instance buffers uploaded for the most recent shadow pass; retained here until the next
+    /// `prepare` (or drop) so they are never `.destroy()`ed before the frame's encoder submits.
+    shadow_instances: Vec<crate::GpuBuf>,
     mask_pipeline: wgpu::RenderPipeline,
     planned_pipeline: wgpu::RenderPipeline,
     instanced_pipeline: wgpu::RenderPipeline,
@@ -119,11 +124,11 @@ impl Resources {
             }],
         });
         let uniform = |bytes: &[u8]| {
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let buffer = crate::GpuBuf::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("sc_shadow_uniform"),
                 contents: bytes,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+            }));
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sc_shadow_uniform"),
                 layout: &uniform_layout,
@@ -133,8 +138,10 @@ impl Resources {
         };
         let (mask_uniform, mask_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES]);
         let (moving_uniform, moving_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES]);
-        let directions = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
-            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).1);
+        let [(dir_u0, dir_b0), (dir_u1, dir_b1)] = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
+            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()));
+        let directions = [dir_b0, dir_b1];
+        let _direction_uniforms = [dir_u0, dir_u1];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_shadow_linear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -142,7 +149,7 @@ impl Resources {
             ..Default::default()
         });
         let image = || {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sc_shadow_mask"),
                 size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
                 mip_level_count: 1,
@@ -153,7 +160,7 @@ impl Resources {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
                 view_formats: &[],
-            });
+            }));
             let view = texture.create_view(&Default::default());
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sc_shadow_image"),
@@ -163,11 +170,11 @@ impl Resources {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
                 ],
             });
-            (view, bind)
+            (texture, view, bind)
         };
-        let (mask, mask_bind) = image();
-        let (horizontal, horizontal_bind) = image();
-        let (output, bind) = image();
+        let (mask_t, mask, mask_bind) = image();
+        let (horizontal_t, horizontal, horizontal_bind) = image();
+        let (output_t, output, bind) = image();
         let mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_shadow_mask"),
             source: wgpu::ShaderSource::Wgsl(MASK_SHADER.replace("CLIP_PLANES", &super::MAX_SECTION_PLANES.to_string()).into()),
@@ -225,6 +232,7 @@ impl Resources {
         Some(Self {
             #[cfg(test)]
             generation: 0,
+            _textures: [mask_t, horizontal_t, output_t],
             mask,
             horizontal,
             output,
@@ -235,7 +243,9 @@ impl Resources {
             mask_uniform_bind,
             moving_uniform,
             moving_uniform_bind,
+            _direction_uniforms,
             directions,
+            shadow_instances: Vec::new(),
             mask_pipeline,
             planned_pipeline,
             instanced_pipeline,
@@ -286,6 +296,9 @@ impl Resources {
             .collect();
         // Shadow coverage uses every placement, independent of the viewing camera's culling
         // and LOD. Only the small placement records are copied; triangle buffers stay shared.
+        // Keep the uploaded buffers in `self.shadow_instances` until the next `prepare` so they
+        // are never `.destroy()`ed before `encoder` is submitted.
+        self.shadow_instances.clear();
         let placements: Vec<Vec<LevelDraw>> = batches
             .iter()
             .map(|(batch, _, _)| {
@@ -295,6 +308,7 @@ impl Resources {
                     .filter_map(|draw| {
                         let level = draw.levels.first()?;
                         let instances = buffer_init(device, "sc_shadow_instances", &draw.placements, wgpu::BufferUsages::VERTEX)?;
+                        self.shadow_instances.push(instances.clone());
                         Some(LevelDraw {
                             tris: level.tris.clone(),
                             src: level.src.clone(),
