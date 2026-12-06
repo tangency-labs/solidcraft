@@ -388,17 +388,22 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             let last = f64::from(steps);
             state.cursor = state.cursor.min(last);
+            let mut model_keys = Vec::new();
             let tracks: Vec<KeyTrack<'_>> = match state.selected {
-                Some(Clip::Study(id)) => app
-                    .session
-                    .doc
-                    .assembly
-                    .studies
-                    .iter()
-                    .find(|study| study.id == id)
-                    .into_iter()
-                    .flat_map(|study| study.keys.iter().map(|track| track.points.as_slice()))
-                    .collect(),
+                Some(Clip::Study(id)) => {
+                    let study = app.session.doc.assembly.studies.iter().find(|study| study.id == id);
+                    if let Some(study) = study {
+                        model_keys.extend(study.configs.iter().map(|key| (f64::from(key.step), 0.0)));
+                        model_keys.extend(study.params.iter().map(|key| (f64::from(key.step), 0.0)));
+                        model_keys.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        model_keys.dedup_by_key(|key| key.0 as u32);
+                        let mut tracks: Vec<KeyTrack<'_>> = study.keys.iter().map(|track| track.points.as_slice()).collect();
+                        tracks.push(&model_keys);
+                        tracks
+                    } else {
+                        Vec::new()
+                    }
+                }
                 Some(Clip::Exploded(_)) if state.back => vec![EXPLODED_KEYS],
                 Some(Clip::Exploded(_)) => vec![&EXPLODED_KEYS[..2]],
                 None => Vec::new(),
