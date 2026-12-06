@@ -437,6 +437,31 @@ fn a_kept_parameter_keeps_the_linked_designs_own_value() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `component.set_link_parameters` gives plain values (#23175). It is refused for a parameter the
+/// link works out, naming the expression or the match by name, and the values the link last gave
+/// stay with it.
+#[test]
+fn a_plain_value_is_refused_for_a_parameter_the_link_works_out() {
+    let dir = folder("plain-refused");
+    let part = dir.join("block.sc");
+    save_block(&part);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "12 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": "lift"}}));
+    let before = s.doc.clone();
+    let own = fails(&mut s, "component.set_link_parameters", json!({"component": "Block", "parameters": {"h": "9 mm"}}));
+    assert!(own.contains("the link works `h` out from `lift`"), "{own}");
+    let merged = fails(&mut s, "component.set_link_parameters", json!({"component": "Block", "parameters": {"h": "9 mm"}, "merge": true}));
+    assert!(merged.contains("the link works `h` out from `lift`"), "{merged}");
+    assert_eq!(*s.doc, *before, "a refusal changes nothing");
+
+    run(&mut s, "component.link_parameters", json!({"component": "Block", "by_name": true}));
+    let named = fails(&mut s, "component.set_link_parameters", json!({"component": "Block", "parameters": {"w": "40 mm"}}));
+    assert!(named.contains("sets its design's parameters by name: keep `w`"), "{named}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn insert_design_sets_the_values_its_link_passes() {
     let dir = folder("insert");

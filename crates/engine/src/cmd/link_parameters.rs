@@ -108,10 +108,17 @@ pub(super) fn set_link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`parameters` is required (an object, or null to clear them)"));
     }
     let mut values = link_parameters(p, &BTreeMap::new(), cmd)?;
+    // A value the link works out is not set here; the ones it last gave stay with it.
+    if let Some(why) = values.keys().find_map(|name| super::parameters::works_out(&link, name)) {
+        return Err(bad(cmd, why));
+    }
+    let worked_out = |name: &String| super::parameters::works_out(&link, name).is_some();
     if p.get("merge").and_then(Value::as_bool).unwrap_or(false) {
         let mut merged = link.parameters.clone();
         merged.extend(values);
         values = merged;
+    } else {
+        values.extend(link.parameters.iter().filter(|(name, _)| worked_out(name)).map(|(name, value)| (name.clone(), value.clone())));
     }
     if let Some(stored) = s.doc_mut().links.get_mut(&component) {
         stored.parameters = values.clone();

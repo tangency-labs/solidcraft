@@ -535,6 +535,17 @@ pub(super) fn drives(link: &DesignLink) -> bool {
     link.parameters_by_name || !link.parameter_expressions.is_empty()
 }
 
+/// Why `name` can't be given a plain value on `link` (`component.set_link_parameters`): the link
+/// works its value out, from an expression or from this design's parameter of the same name.
+pub(super) fn works_out(link: &DesignLink, name: &str) -> Option<String> {
+    if let Some(e) = link.parameter_expressions.get(name) {
+        return Some(format!("the link works `{name}` out from `{e}`: change that with component.link_parameters"));
+    }
+    (link.parameters_by_name && !link.parameters_kept.contains(name)).then(|| {
+        format!("the link sets its design's parameters by name: keep `{name}` (component.link_parameters, `keep`) to give it a value of its own")
+    })
+}
+
 /// The bodies `link` gives in `s` from the file's `bytes`: driven by its parameters when it sets
 /// any, with the values given, else the design's own. `strict` (the link's settings are being
 /// set): its kept parameters are checked against the design too.
