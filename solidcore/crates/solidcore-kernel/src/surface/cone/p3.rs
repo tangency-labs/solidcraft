@@ -1165,9 +1165,19 @@ impl Cone {
                 // ranges (to the tolerance); the inversions below decide the rest.
                 let test_point = line_point + 0.5 * (max - min) * axis;
                 let other_test_point = point + ((min - param) + 0.5 * (max - min)) * other_along;
+                // `ParallelCrossingOnBoth` (#27195): `point` is a crossing of the two
+                // cylinders' circles in the plane through `bottom` normal to `axis`, and
+                // each test point runs from it along its own cylinder's axis, so each
+                // lies on its cylinder by construction (up to the branch's own angle x
+                // length, `angle < EFF_ZERO_SQRT`). The inversions give the parameters
+                // only; a membership test at `zero` here dropped both lines of two
+                // cylinders far from the origin, whose turned points miss their
+                // generators by the coordinates' rounding (1.5e-11 and 1.9e-11 against
+                // 1.1e-11), and the bodies were never cut. The sweep and the face domains
+                // below still decide whether a line is kept.
                 let zero = EFF_ZERO * (1.0 + line_point.max_dimension());
-                let inv = intersection_inversion(self, k, test_point, zero)?;
-                let other_inv = intersection_inversion(other, k, other_test_point, zero)?;
+                let inv = self.step_parameters_built_on(k, test_point, zero)?;
+                let other_inv = other.step_parameters_built_on(k, other_test_point, zero)?;
                 let (Some(inv), Some(other_inv)) = (inv, other_inv) else {
                     continue;
                 };
