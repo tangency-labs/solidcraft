@@ -396,6 +396,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
+    s.trim_undo_history();
     s.trim_step_evaluations();
     reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
 }

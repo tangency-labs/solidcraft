@@ -37,7 +37,7 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
-mod component_clone;
+pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
 mod construct_auto;
