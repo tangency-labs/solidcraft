@@ -72,7 +72,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              direction?: as a linear one's, aligned being square to a flat one (two cylinders take a direction)}}, \
              {overall: {body: a body's name, path?, direction?: horizontal (its width, default) or vertical (its height): its size in the view with rounded corners included, \
              between the two flat faces that bound it, else to a cylinder's tangent where a round bounds it (an arc seen end-on, or a silhouette), saved as a faces dimension; \
-             a body bounded by one whole cylinder, or with a bulge of another shape, is refused}} or \
+             a body one whole cylinder or circle bounds on both sides takes its diameter (a cylinder or a radial diameter dimension); a bulge of another shape is refused}} or \
              {chain: {points: [3 to 64 corners, in order along one line], direction?: as a linear one's, aligned being first to \
              last}} or {baseline: {origin: a corner, targets: [2 to 64 corners, in any order], direction?: as a linear one's, aligned \
              being from the origin to the last target, the others running toward the target farthest from it}: a dimension from the origin to each target, stacked 7 mm apart on paper, the \
@@ -234,7 +234,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
 }
 
 /// The kind of an overall width or height of `body` on view `view` of `record`: its two bounding
-/// faces, flat or round ([`solidcraft_doc::Document::overall_kind`]), found on the session the view draws from.
+/// faces, flat or round, or the diameter of the one round that bounds it
+/// ([`solidcraft_doc::Document::overall_kind`]), found on the session the view draws from.
 fn overall_kind(s: &mut Session, record: &Drawing, view: u64, body: &str, path: &[u64], vertical: bool) -> Result<DimensionKind> {
     let basis = record.resolve_view(view).map_err(|why| bad(ADD, why.to_string()))?.basis;
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
@@ -928,7 +929,7 @@ pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centr
 /// made. What a Dimension tool previews while the dimension follows the pointer.
 pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
     let request: AddParams = crate::schema::read(ADD, params)?;
-    let mut copy = s.scratch();
+    let mut copy = s.scratch_for_preview();
     let reply = added(&mut copy, request)?;
     let id = reply["dimension"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
     let d = copy.drawing(ADD)?.clone();

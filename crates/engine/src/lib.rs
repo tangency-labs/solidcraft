@@ -4975,6 +4975,13 @@ impl Session {
         Session { drawing_scenes: self.drawing_scenes.shown_copy(self.open_drawing), ..self.scratch() }
     }
 
+    /// [`Session::scratch`], with the open drawing's view boxes as its page last drew them, those it would
+    /// draw so now ([`drawing_scene::preview_cache`]): the copy a dimension's preview is added on, so it keeps
+    /// off the other views as its sheet will.
+    pub(crate) fn scratch_for_preview(&self) -> Session {
+        Session { drawing_scenes: drawing_scene::preview_cache(self), ..self.scratch() }
+    }
+
     /// Evaluate a feature dialog's complete transaction, including the dependent timeline.
     /// `marker` restores an editor's original marker before recording its undo snapshot.
     /// The source remains untouched, including its history and recovery journal.

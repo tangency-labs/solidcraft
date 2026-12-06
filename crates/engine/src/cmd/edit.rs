@@ -2053,9 +2053,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_doc::validate_body_transfer(&s.doc, &solidcraft_doc::plain(bodies), *from, *to, transform)?;
         nf.component = *to;
     }
+    // Cell Grid refuses what its command refuses: a voronoi field on another shape would be stored
+    // and ignored. A design that already holds one can still have its other fields edited.
+    super::cell_grid::check_edit(&f.kind, &mut nf.kind, set)?;
     // Tab and Slot refuses, before evaluation, what its command refuses (design 11.1), against
     // the model the feature is added to.
     if matches!(nf.kind, FeatureKind::TabSlot { .. }) {
+        s.flush_deferred_edits();
         super::tab_slot::check(s, &s.model.state_before(id), &nf.kind)?;
     }
     // A plate the edit adds gets its key here, as the command gives one: from `next_plate_key`,
@@ -2119,6 +2123,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "the face the hole starts on"));
         }
+        s.flush_deferred_edits();
         let spot = match at {
             Some(exprs) => {
                 let mut v = [0.0; 3];
@@ -2369,6 +2374,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
+        if input_names_read_model(&f) || input_names_read_model(&nf) {
+            s.flush_deferred_edits();
+        }
         nf.param_names = matching_input_names(s, &f, &nf);
         if nf.param_names.iter().any(String::is_empty) {
             for (slot, fresh) in nf.param_names.iter_mut().filter(|name| name.is_empty()).zip(s.doc.free_d_names()) {
@@ -3533,6 +3541,17 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
         }
     }
     keys
+}
+
+/// Whether [`matching_input_names`] resolves missing edge names of `f` against the model before
+/// it, which in a deferred batch run must first evaluate the edits before it.
+fn input_names_read_model(f: &Feature) -> bool {
+    let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+    match &f.kind {
+        FeatureKind::SheetFlange { .. } => f.edge_names.is_empty(),
+        FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => missing(references),
+        _ => false,
+    }
 }
 
 /// Carry names to the same inputs through a timeline edit or redefine. Empty slots need fresh names.

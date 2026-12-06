@@ -2775,13 +2775,13 @@ impl SolveApp {
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }
-                // A template asked for as .json is saved as .scdwg beside it: say so.
+                // A template asked for as .json or .scdwg is saved as .scdwgt beside it: say so.
                 if id == "drawing.template.save"
                     && v.get("renamed_from").is_some_and(|from| !from.is_null())
                     && let Some(path) = v.get("path").and_then(Value::as_str)
                 {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwg", name = &name), false);
+                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwgt", name = &name), false);
                 }
                 if matches!(id, "joint.create" | "joint.as_built" | "joint.edit" | "assembly.constraint.create" | "assembly.constraint.edit") {
                     joint_conflict_status(self, language, v);
@@ -6023,6 +6023,11 @@ impl SolveApp {
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
         shot_waits
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
+            // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
+            // after `component.finish_edit`), so follow-up design inspections wait for it to land
+            // rather than reading stale geometry.
+            || (control_job::reads_design_contents(req)
+                && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
