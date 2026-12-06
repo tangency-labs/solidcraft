@@ -6256,17 +6256,18 @@ pub struct DesignLink {
     pub file_sha256: Option<String>,
     /// User parameters of the linked design that this design sets, by name: each an expression
     /// over this design's parameters (`component.link_parameters`). The linked bodies are the
-    /// design's with these values, worked out again when one of the expressions changes value.
-    /// Empty: the design's own values.
+    /// design's with these values, worked out again when one of the expressions changes value;
+    /// what they last gave is kept in [`Self::parameters`], as plain values with their units.
+    /// Empty: no parameter is worked out.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parameter_expressions: std::collections::BTreeMap<String, String>,
     /// Also set every user parameter of the linked design that has the name of one of this
-    /// design's user parameters to that parameter (one of [`Self::parameters`] wins over it).
+    /// design's user parameters to that parameter (one of [`Self::parameter_expressions`] wins over it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parameters_by_name: bool,
     /// User parameters of the linked design that keep their own value although this design has
     /// one with the same name: [`Self::parameters_by_name`] leaves them out. A name in
-    /// [`Self::parameters`] is never kept.
+    /// [`Self::parameter_expressions`] is never kept.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub parameters_kept: std::collections::BTreeSet<String>,
     /// The linked design's number user parameters, by name, with each one's unit, as this design

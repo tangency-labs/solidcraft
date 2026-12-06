@@ -1451,7 +1451,8 @@ fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
     // The plain values alone: one the link works out is what it last gave, worked out again by
     // its drive (`parameters::link_bodies`), not a value to open the design with.
     let parameters = if parameters::drives(link) {
-        let plain = link.parameters.iter().filter(|(name, _)| parameters::works_out(link, name).is_none()).map(|(n, v)| (n.clone(), v.clone())).collect();
+        let plain =
+            link.parameters.iter().filter(|(name, _)| parameters::works_out(link, name).is_none()).map(|(n, v)| (n.clone(), v.clone())).collect();
         LinkParameters::intern(&plain)
     } else {
         LinkParameters::intern(&link.parameters)
@@ -2164,10 +2165,21 @@ struct KeptPart {
 static KEPT_PARTS: std::sync::Mutex<Vec<KeptPart>> = std::sync::Mutex::new(Vec::new());
 const KEPT_PARTS_SIZE: usize = 6;
 
-fn take_kept_part(file: &Path, bytes: u64, selected: SelectedConfiguration, validation: solidcraft_kernel::Validation, outside: usize) -> Option<KeptPart> {
+fn take_kept_part(
+    file: &Path,
+    bytes: u64,
+    selected: SelectedConfiguration,
+    validation: solidcraft_kernel::Validation,
+    outside: usize,
+) -> Option<KeptPart> {
     let mut kept = KEPT_PARTS.lock().ok()?;
     let at = kept.iter().position(|k| {
-        k.file == file && k.bytes == bytes && k.row == selected.row && k.identity == selected.identity && k.validation == validation && k.outside == outside
+        k.file == file
+            && k.bytes == bytes
+            && k.row == selected.row
+            && k.identity == selected.identity
+            && k.validation == validation
+            && k.outside == outside
     })?;
     Some(kept.remove(at))
 }

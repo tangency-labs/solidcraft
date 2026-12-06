@@ -1,28 +1,25 @@
 //! Linked designs driven by this design's parameters (`component.link_parameters`).
 //!
-//! A link can set user parameters of its design, each an expression over this design's
-//! parameters (`DesignLink::parameters`). The linked bodies are the design's with those values,
-//! and the link keeps the values it last gave (`DesignLink::parameters`, each as text in the
-//! parameter's own unit). After any value edit ([`Session::settle_value_edit`]), and after any
-//! other edit that changes what a link is passed ([`follow_command`]: a feature input an
-//! expression reads, a rename), [`drive_links`] works each expression out again; a link whose
-//! values changed takes the design's bodies with the new ones, and their materials and looks, in
-//! the same undo step. A value edit never takes in a newer version of the linked file:
-//! when the file changed since this design last read it, the link keeps its bodies and says why
-//! (Update Links is the one step that takes in a change to the file).
+//! A link can work user parameters of its design out from this design's parameters, each an
+//! expression over them (`DesignLink::parameter_expressions`), or every one that shares a name
+//! (`parameters_by_name`). What they give is written, as plain values in each parameter's own
+//! unit, where a link keeps the values it gives its design (`DesignLink::parameters`), beside
+//! any plain value set there directly (`component.set_link_parameters`, refused for a parameter
+//! the link works out: [`works_out`]). The linked bodies are the design's with those values,
+//! built and placed as any link's are ([`driven_bodies`], `update_links`).
 //!
-//! Each value has to rebuild the linked design. So that dragging a value stays quick, the linked
-//! designs evaluated last stay open ([`SOURCES`]): a new value then rebuilds only the features
-//! that use it. A design whose rules switch features' suppression, or whose own links are driven,
-//! goes back to the design its file holds before each drive ([`reset_source`]), so it gives what
-//! a new read gives. An open
-//! design is taken out of the list while it is used, so a linked design that
-//! links another one (its own links driven by the values it was given) takes that one in turn.
+//! After any value edit ([`Session::settle_value_edit`]), and after any other edit that changes
+//! what a link is passed ([`follow_command`]: a feature input an expression reads, a rename),
+//! [`drive_links`] works each expression out again; a link whose values changed takes the
+//! design's bodies with the new ones, and their materials and looks, in the same undo step. A
+//! value edit never takes in a newer version of the linked file: when the file changed since
+//! this design last read it, the link keeps its bodies and says why (Update Links is the one
+//! step that takes in a change to the file).
 //!
-//! A linked design's evaluated bodies go to this design as B-rep records, with no STEP text
-//! written or read (`session_bodies`, [`live_bodies`]): the Import feature keeps the records
-//! (`FeatureKind::Import::records`), so the bodies a drive gives are the ones the design reopens
-//! with.
+//! Each value has to rebuild the linked design. So that dragging a value stays quick, a design a
+//! link built with values stays open (`KeptPart`): new values then rebuild only the features
+//! that use them. A linked design's own links that work their values out follow once it has its
+//! values ([`follow_inside`]).
 //!
 //! A linked design's own value edit reports only its own links ([`with_own_report`]). A design
 //! that links one that links it back (by file, at any depth) is a loop: the link that closes it
@@ -380,7 +377,10 @@ fn driven_bodies(
             Err(why) => return Err(EngineError::Other(format!("`{name}` = `{e}`: {why}"))),
         }
     }
-    let selected = super::link_parameters::with_parameters(configuration.filter(|c| c.row.is_some()).map(|c| SelectedConfiguration { parameters: None, ..c }), &applied);
+    let selected = super::link_parameters::with_parameters(
+        configuration.filter(|c| c.row.is_some()).map(|c| SelectedConfiguration { parameters: None, ..c }),
+        &applied,
+    );
     INSIDE_KEPT.with(|k| k.borrow_mut().clear());
     INSIDE_SAID.with(|k| k.borrow_mut().clear());
     FOLLOWING.with(|f| f.set(true));
@@ -545,7 +545,9 @@ fn link_inputs(doc: &solidcraft_doc::Document) -> u64 {
     let links: Vec<_> = doc
         .links
         .iter()
-        .map(|(c, l)| (*c, &l.path, &l.file_sha256, l.configuration, &l.parameter_expressions, l.parameters_by_name, &l.parameters_kept, &l.parameters))
+        .map(|(c, l)| {
+            (*c, &l.path, &l.file_sha256, l.configuration, &l.parameter_expressions, l.parameters_by_name, &l.parameters_kept, &l.parameters)
+        })
         .collect();
     digest(&(doc.units.as_str(), params, links))
 }
@@ -765,7 +767,8 @@ fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
         if let Err(e) = updated {
             // A design that leads back to this one is a loop, found before any of it is read.
             if let EngineError::LinkCycle { paths } = &e {
-                let chain: Vec<String> = paths.iter().map(|p| Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).collect();
+                let chain: Vec<String> =
+                    paths.iter().map(|p| Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).collect();
                 note_kept(format!("{cname} keeps its bodies: its design links back to this one ({})", chain.join(" → ")));
                 continue;
             }
@@ -826,7 +829,10 @@ pub(crate) fn follow_command(s: &mut Session) -> Result<(Vec<String>, Vec<String
 /// What `link` sets, for a reply: its own expressions, and the parameters it set by name.
 pub(super) fn listed(link: &DesignLink) -> BTreeMap<String, LinkedParameter> {
     let value = |name: &str| link.parameters.get(name).and_then(|t| reported(t));
-    let own = link.parameter_expressions.iter().map(|(name, e)| (name.clone(), LinkedParameter { expression: e.clone(), value: value(name), by_name: false }));
+    let own = link
+        .parameter_expressions
+        .iter()
+        .map(|(name, e)| (name.clone(), LinkedParameter { expression: e.clone(), value: value(name), by_name: false }));
     let named = link
         .parameters
         .keys()
@@ -896,7 +902,8 @@ pub(super) fn requested(cmd: &str, p: &Value) -> Result<DesignLink> {
                 if name.is_empty() {
                     return Err(bad(cmd, "a parameter name in `parameter_expressions` is blank"));
                 }
-                let e = expression_of(cmd, "parameter_expressions", name, e)?.ok_or_else(|| bad(cmd, format!("`parameter_expressions.{name}` must be an expression")))?;
+                let e = expression_of(cmd, "parameter_expressions", name, e)?
+                    .ok_or_else(|| bad(cmd, format!("`parameter_expressions.{name}` must be an expression")))?;
                 parameters.insert(name.to_string(), e);
             }
         }
@@ -904,7 +911,12 @@ pub(super) fn requested(cmd: &str, p: &Value) -> Result<DesignLink> {
     }
     let parameters_kept = kept_of(cmd, p)?.unwrap_or_default();
     check_kept(cmd, &parameters, &parameters_kept)?;
-    Ok(DesignLink { parameter_expressions: parameters, parameters_by_name: by_name_of(cmd, p)?.unwrap_or(false), parameters_kept, ..Default::default() })
+    Ok(DesignLink {
+        parameter_expressions: parameters,
+        parameters_by_name: by_name_of(cmd, p)?.unwrap_or(false),
+        parameters_kept,
+        ..Default::default()
+    })
 }
 
 /// Whether `a` and `b` pass their design the same values.
@@ -999,7 +1011,8 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // The plain values the link gives stay; a value it worked out so far and no longer does goes.
-    let plain = link.parameters.iter().filter(|(name, _)| works_out(&link, name).is_none()).map(|(name, value)| (name.clone(), value.clone())).collect();
+    let plain =
+        link.parameters.iter().filter(|(name, _)| works_out(&link, name).is_none()).map(|(name, value)| (name.clone(), value.clone())).collect();
     let next = DesignLink {
         parameter_expressions: parameters,
         parameters_by_name: by_name.unwrap_or(link.parameters_by_name),

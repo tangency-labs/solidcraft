@@ -110,7 +110,8 @@ fn a_link_refuses_what_it_cannot_set() {
     // design's components passes none: each is refused where it is asked, and nothing changes.
     let kept = fails(&mut s, "component.link_mode", json!({"component": "Plate", "structure": true}));
     assert!(kept.contains("passes parameter values"), "{kept}");
-    let both = fails(&mut s, "component.insert_design", json!({"path": part, "name": "Other", "structure": true, "parameter_expressions": {"h": "lift"}}));
+    let both =
+        fails(&mut s, "component.insert_design", json!({"path": part, "name": "Other", "structure": true, "parameter_expressions": {"h": "lift"}}));
     assert!(both.contains("linked as one component"), "{both}");
     assert!((volume(&mut s) - 2400.0).abs() < 1e-6);
     run(&mut s, "component.insert_design", json!({"path": part, "name": "Tree", "structure": true}));
@@ -451,7 +452,9 @@ fn a_value_edit_that_adds_a_body_keeps_the_names_given_here() {
     run(&mut posts, "solid.pattern.rectangular", json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 12, "name": "Posts"}));
     run(&mut posts, "file.save", json!({"path": part}));
 
-    let names = |s: &Session| -> Vec<String> { s.doc.links.values().next().and_then(|l| s.doc.feature(l.feature)).map(|f| f.body_names.clone()).unwrap_or_default() };
+    let names = |s: &Session| -> Vec<String> {
+        s.doc.links.values().next().and_then(|l| s.doc.feature(l.feature)).map(|f| f.body_names.clone()).unwrap_or_default()
+    };
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "count", "expression": "2", "unit": ""}));
     run(&mut s, "component.insert_design", json!({"path": part, "name": "Posts", "parameter_expressions": {"n": "count"}}));
@@ -528,7 +531,8 @@ fn insert_design_sets_the_values_its_link_passes() {
     assert!(s.doc.links.is_empty() && s.doc.components.iter().all(|c| c.name != "Block"));
 
     // By expression and by name from the start: h = lift, w by its name.
-    let made = run(&mut s, "component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": "lift"}, "by_name": true}));
+    let made =
+        run(&mut s, "component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": "lift"}, "by_name": true}));
     assert_eq!(made["parameters"]["h"], json!({"expression": "lift", "value": 12.0}));
     assert_eq!(made["parameters"]["w"], json!({"expression": "w", "value": 30.0, "by_name": true}));
     assert!((volume(&mut s) - 10.0 * 30.0 * 12.0).abs() < 1e-6);
@@ -558,7 +562,8 @@ fn a_plain_value_needs_no_parameter_here_and_each_link_keeps_its_own() {
     let mut s = Session::default();
     let short = run(&mut s, "component.insert_design", json!({"path": part, "name": "Short", "parameter_expressions": {"h": "270 mm"}}));
     assert_eq!(short["parameters"]["h"], json!({"expression": "270 mm", "value": 270.0}));
-    let long = run(&mut s, "component.insert_design", json!({"path": part, "name": "Long", "parameter_expressions": {"h": "510 mm"}, "reuse": false}));
+    let long =
+        run(&mut s, "component.insert_design", json!({"path": part, "name": "Long", "parameter_expressions": {"h": "510 mm"}, "reuse": false}));
     assert_eq!(long["parameters"]["h"], json!({"expression": "510 mm", "value": 510.0}));
     assert!(s.doc.params.iter().all(|p| p.model), "the assembly still has no user parameter");
     assert_eq!(s.doc.links.len(), 2);
@@ -726,7 +731,11 @@ fn design_parameters_lists_what_a_link_could_set_and_what_this_design_would_give
     assert!(s.doc.links.is_empty(), "reading a design changes nothing");
 
     // For a linked component, also what the link passes.
-    run(&mut s, "component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"w": "40 mm"}, "by_name": true, "keep": ["h"]}));
+    run(
+        &mut s,
+        "component.insert_design",
+        json!({"path": part, "name": "Block", "parameter_expressions": {"w": "40 mm"}, "by_name": true, "keep": ["h"]}),
+    );
     let linked = run(&mut s, "component.design_parameters", json!({"component": "Block"}));
     assert_eq!(linked["set"], json!({"w": "40 mm"}));
     assert_eq!((linked["by_name"].clone(), linked["keep"].clone()), (json!(true), json!(["h"])));
@@ -1356,8 +1365,16 @@ fn a_configured_placement_never_takes_what_the_open_design_was_activated_with() 
         let mut s = Session::default();
         run(&mut s, "parameters.add", json!({"name": "a", "expression": "10 mm"}));
         run(&mut s, "parameters.add", json!({"name": "b", "expression": "12 mm"}));
-        run(&mut s, "component.insert_design", json!({"path": middle, "name": "First", "configuration": "Eight", "parameter_expressions": {"h": "a"}}));
-        run(&mut s, "component.insert_design", json!({"path": middle, "name": "Second", "configuration": "Eight", "parameter_expressions": {"h": "b"}}));
+        run(
+            &mut s,
+            "component.insert_design",
+            json!({"path": middle, "name": "First", "configuration": "Eight", "parameter_expressions": {"h": "a"}}),
+        );
+        run(
+            &mut s,
+            "component.insert_design",
+            json!({"path": middle, "name": "Second", "configuration": "Eight", "parameter_expressions": {"h": "b"}}),
+        );
         let before = placements(&s);
         assert_eq!((before["First"]["volume"].clone(), before["Second"]["volume"].clone()), (json!(2000.0), json!(2400.0)), "{before}");
         if case == "gone" {
