@@ -63,7 +63,7 @@
     "ui.generator.template": "テンプレート",
     "ui.generator.title": "注文コードから挿入",
     "ui.generator.type_a_code": "注文コードを入力すると、作成される部品が表示されます。",
-    "ui.generator.written_as": "出力形式"
+    "ui.generator.written_as": "表記"
   },
   "ko": {
     "Ordering Code": "주문 코드",

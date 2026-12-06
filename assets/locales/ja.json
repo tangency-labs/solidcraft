@@ -9469,7 +9469,7 @@
   "ui.weld.from_parts": "部品から",
   "ui.weld.from_process": "溶接法から",
   "ui.weld.groove": "開先形状",
-  "ui.weld.groove.bevel": "片開先",
+  "ui.weld.groove.bevel": "レ形",
   "ui.weld.groove.detected": "検出：{shape}開先",
   "ui.weld.groove.hy": "HY",
   "ui.weld.groove.j": "J",
