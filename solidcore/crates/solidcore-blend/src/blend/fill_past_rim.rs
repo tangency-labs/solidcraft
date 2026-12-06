@@ -623,7 +623,7 @@ fn floor_profile(
     else {
         return Ok(None);
     };
-    let mut out = Vec::with_capacity(loops.len());
+    let mut out = Vec::new();
     let oriented = |(area, pieces): &(f64, Vec<Piece>), ccw: bool| -> Vec<Piece> {
         if (*area > 0.0) == ccw {
             pieces.clone()
@@ -687,7 +687,7 @@ fn plan_with_floor(
                 .push(evaluate_binormal(k, b, wall_use, interval.evaluate(t), false, &opts)?.point);
         }
     }
-    let mut rulings = Vec::with_capacity(walls.len());
+    let mut rulings = Vec::new();
     for &w in &walls {
         match ruling(b, w)? {
             Some(r) => rulings.push(r),
