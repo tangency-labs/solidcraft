@@ -434,9 +434,19 @@ fn join_ahead(app: &mut SolveApp, d: &mut Dialog, op: usize) {
 /// Where a pick in an Operation row is noted for the next [`update`]. A Join, Cut or Intersect
 /// shows Target Bodies right under the row.
 pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
+    labelled_row(host, id, &crate::dialogs::OP_LABELS, operation, auto)
+}
+
+/// Extrude's Operation row, which also offers New Component. The window never chooses that one
+/// by itself.
+pub fn extrude_op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
+    labelled_row(host, id, &crate::dialogs_new_component::LABELS, operation, auto)
+}
+
+fn labelled_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, labels: &[&str], operation: &mut usize, auto: &mut OpAuto) -> bool {
     let mut picked = false;
     let reveals = [crate::dialogs::targets::TARGETS];
-    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked).reveals(&reveals)]);
+    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, labels, &mut picked).reveals(&reveals)]);
     auto.picked |= picked;
     picked
 }

@@ -929,21 +929,22 @@ pub(crate) enum Match {
 
 /// How the stored name `name` matches face `index` (`None`: not at all).
 pub(crate) fn matches(names: &Names, index: usize, name: &str) -> Option<Match> {
-    matches_read(names, index, name, crate::persistent_name::FaceName::parse(name).ok())
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    matches_read(names, index, name, wanted.as_ref())
 }
 
 /// [`matches`], with the wanted name already read: a name of many faces is compared with each of
 /// them, and reading it once keeps that cheap.
-pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<crate::persistent_name::FaceName>) -> Option<Match> {
+pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
     let face = names.faces.get(index)?;
     let info = names.info.get(index);
-    if face == name || wanted.as_ref().is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
+    if face == name || wanted.is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
         return Some(Match::Exact);
     }
     // A name in the older form reads as the name it was, and is compared in today's form: the
     // checks below compare names as they are written now. The face's own name is written in
     // today's form too, unless it too was written in the older one.
-    let canonical = wanted.as_ref().filter(|_| crate::persistent_name::in_old_form(name)).map(|w| w.to_string());
+    let canonical = wanted.filter(|_| crate::persistent_name::in_old_form(name)).map(|w| w.to_string());
     let name = canonical.as_deref().unwrap_or(name);
     let today = crate::persistent_name::written_now(face);
     let current: &str = &today;

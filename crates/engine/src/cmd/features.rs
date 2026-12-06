@@ -94,7 +94,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
             "to_body_apart?: bool (kept for older designs: a Join To Object joins the bodies `to` and the second side's `to2` lie on only when they are among the targets; false, which designs saved before that keep, joins them whatever the targets say; an edit that leaves it out keeps the extrude's own); ",
             "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or construction point, as for `to`; ",
-            "operation?: new|join|cut|intersect|auto (cut into a body, otherwise join existing solids; new in an empty component); ",
+            "operation?: new|join|cut|intersect|auto|new_component (auto: cut into a body, otherwise join existing solids; new in an empty component. new_component: new bodies in a new component under the active one, which stays active; the feature belongs to that component); ",
+            "component_name?: string (with new_component: the component's name; default Component1, Component2…); ",
+            "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override); ",
             "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
@@ -1394,6 +1396,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     }
     s.active_sketch = None;
     s.sketching_view = None;
+    if s.construct_only {
+        // `timeline.redefine` builds the edited feature itself (`Session::construct_only`).
+        return Ok(json!({ "feature": id }));
+    }
     s.refresh();
     // A feature that makes more bodies than it was given names (a multi-profile extrude with one
     // `body_name`) has the rest numbered after the first by the evaluator: `Ribs`, `Ribs (2)`,
@@ -1487,6 +1493,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         changed_bodies: owned(changed),
         removed_bodies: owned(removed),
         warning,
+        component: None,
         notice,
         note: r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note),
         ms: r.map(|r| r.ms),
@@ -1527,6 +1534,11 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, extrude_profiles)
+}
+
+/// The extrusions `p` asks for, in the active component.
+fn extrude_profiles(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.extrude";
     let grouped = if let Some(value) = p.get("faces") {
         if p.get("face").is_some() || p.get("sketch").is_some() || p.get("profiles").is_some() {
@@ -6474,12 +6486,21 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             ),
         ));
     }
+    // Drill tip angle: accepted on (0.115°, 180°], with 180° producing a flat bottom (#9088).
+    let tip_angle = match p.get("tip_angle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        Some(_) => Some(req_expr(cmd, p, "tip_angle")?),
+    };
+    if let Some(t) = &tip_angle {
+        check_hole_tip_angle(s, t, cmd)?;
+    }
     let kind = match str_(p, "type").unwrap_or(head_type.unwrap_or("simple")) {
-        "simple" => match expr(p, "tip_angle") {
+        "simple" => match tip_angle {
             Some(t) if depth.is_some() => solidcraft_doc::HoleKind::Drilled { tip_angle: t },
             _ => solidcraft_doc::HoleKind::Simple,
         },
-        "drilled" => solidcraft_doc::HoleKind::Drilled { tip_angle: expr(p, "tip_angle").unwrap_or_else(|| "118 deg".into()) },
+        "drilled" => solidcraft_doc::HoleKind::Drilled { tip_angle: tip_angle.unwrap_or_else(|| "118 deg".into()) },
         "counterbore" => {
             // Sized to the screw's head unless given; a value given, even a bad one, is checked.
             let given = |k: &str| !matches!(p.get(k), None | Some(Value::Null));
@@ -6489,7 +6510,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 }
                 _ => (get("cb_diameter")?, get("cb_depth")?),
             };
-            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: expr(p, "tip_angle"), bridge: bridge.clone() }
+            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge: bridge.clone() }
         }
         "countersink" => solidcraft_doc::HoleKind::Countersink {
             // Sized to the screw's head unless given; a value given, even a bad one, is checked.
@@ -6503,7 +6524,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 Some(Value::String(t)) if t.trim().is_empty() => "90 deg".into(),
                 Some(_) => req_expr(cmd, p, "cs_angle")?,
             },
-            tip_angle: expr(p, "tip_angle"),
+            tip_angle,
             head_clearance: head_clearance.clone(),
         },
         other => return Err(bad(cmd, format!("unknown hole type `{other}`"))),
@@ -6576,6 +6597,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
         }
     }
+    let before = s.model.state();
     let reply = add_feature(
         s,
         &p,
@@ -6615,7 +6637,64 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
+    if let Some(id) = reply.get("feature").and_then(Value::as_u64)
+        && let Some(f) = s.doc.feature(id)
+        && hole_needs_through_recess_check(&f.kind)
+    {
+        check_hole_through_recess(s, &before, f, cmd)?;
+    }
     Ok(reply)
+}
+
+const MIN_TIP_ANGLE_DEG: f64 = 0.115;
+
+/// Validate a drill tip angle on new input (`solid.hole` and hole edits, #9088).
+/// Accepted range is `(0.115°, 180°]`; `180°` produces a flat-bottomed hole.
+fn check_hole_tip_angle(s: &Session, angle: &Expr, cmd: &str) -> Result<()> {
+    let rad = s.doc.eval(angle, Kind::Angle).map_err(|err| bad(cmd, format!("tip_angle: {err}")))?;
+    if !(rad.is_finite() && rad > MIN_TIP_ANGLE_DEG.to_radians() && rad <= std::f64::consts::PI) {
+        return Err(bad(
+            cmd,
+            format!("the drill tip angle must be more than {MIN_TIP_ANGLE_DEG}° and at most 180°, not {}°", (rad.to_degrees() * 1e6).round() / 1e6),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate any drill `tip_angle` stored on a `FeatureKind::Hole` (used by `timeline.edit`).
+pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str) -> Result<()> {
+    let FeatureKind::Hole { hole, .. } = kind else { return Ok(()) };
+    match hole {
+        solidcraft_doc::HoleKind::Drilled { tip_angle } => check_hole_tip_angle(s, tip_angle, cmd),
+        solidcraft_doc::HoleKind::Counterbore { tip_angle: Some(t), .. } | solidcraft_doc::HoleKind::Countersink { tip_angle: Some(t), .. } => {
+            check_hole_tip_angle(s, t, cmd)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a hole feature needs the through-all counterbore / head-clearance exit depth check.
+pub(super) fn hole_needs_through_recess_check(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Hole {
+            depth: None,
+            to: None,
+            hole: solidcraft_doc::HoleKind::Counterbore { .. } | solidcraft_doc::HoleKind::Countersink { head_clearance: Some(_), .. },
+            ..
+        }
+    )
+}
+
+/// Refuse a through-all counterbore or countersink head clearance that reaches or passes the far
+/// exit face of the material it cuts (#9088).
+pub(super) fn check_hole_through_recess(
+    s: &Session,
+    before: &solidcraft_doc::ModelState,
+    feature: &solidcraft_doc::Feature,
+    cmd: &str,
+) -> Result<()> {
+    solidcraft_doc::hole_through_recess_check(&s.doc, before, feature).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A hole's seat on its far side, where it comes out of the part (#17908): `far` as

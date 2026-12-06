@@ -1614,7 +1614,7 @@
   "cmd.file_copy": "პროექტის ფაილის კოპირება",
   "cmd.file_export": "ექსპორტირება",
   "cmd.file_gerber_files": "ბეჭდური დაფის ფაილები",
-  "cmd.file_insert_gerber": "ბეჭდური დაფის ჩასმა (Gerber)",
+  "cmd.file_insert_gerber": "ბეჭდური დაფის ჩასმა",
   "cmd.file_insert_mesh": "პოლიგონური ბადის ჩასმა",
   "cmd.file_insert_step": "STEP-ის ჩასმა",
   "cmd.file_move": "პროექტის ფაილის გადატანა",

@@ -6,7 +6,7 @@ use crate::schema::tests::assert_keys;
 fn route_check_params_list_their_keys() {
     assert_keys(
         input_schema_for::<RouteCheckParams>(),
-        &["against", "anchors", "budget_s", "cut_length", "from", "index", "joint", "od", "radius", "samples", "study", "to"],
+        &["against", "anchors", "budget_s", "cut_length", "from", "index", "joint", "od", "radius", "route", "samples", "study", "to"],
     );
 }
 

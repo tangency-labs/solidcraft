@@ -5863,9 +5863,11 @@ fn press_pull_on_curved_faces() {
     let v1 = volume(&mut s);
     assert!(rel(v1 - v0, PI * (25.0 - 16.0) * 20.0) < 1e-3, "{v0} {v1}");
     // A shell's inner wall behind a fillet (`F3:inner(F2:blend(…))`) only names the fillet: it is
-    // offset like any curved face, not taken for the shell's fillet. Pulled 0.5 into the cavity
-    // (radius 3 to 2.5), the wall alone moves, stepping in from its tangent neighbours: the
-    // quarter ring between the radii, 18 high, is added.
+    // an Offset Face, not taken for the shell's fillet. The wall is a round of 3 in the cavity's
+    // corner, tangent to the inner walls x = 38 and y = 38, its normals pointing at its axis (a
+    // fillet in a concave edge of the body): pulled 0.5 into the cavity it goes back at
+    // 3 + 0.5 = 3.5, still tangent to them (solidcraft#23043). The corner's area between the
+    // walls and the round, (1 - pi/4) r², grows from r = 3 to 3.5, 18 high.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 40, 10]], "radius": 5}));
@@ -5874,9 +5876,9 @@ fn press_pull_on_curved_faces() {
     let v0 = volume(&mut s);
     let out = run(&mut s, "solid.press_pull", json!({"face": [on.x, on.y, on.z], "distance": 0.5}));
     assert!(out["name"].as_str().is_some_and(|n| n.starts_with("OffsetFace")) && out.get("edited").is_none(), "{out}");
-    let ring = PI / 4.0 * (3.0 * 3.0 - 2.5 * 2.5) * 18.0;
+    let grown = (1.0 - PI / 4.0) * (3.5 * 3.5 - 3.0 * 3.0) * 18.0;
     // Each volume to the measure's 2e-7.
-    assert!((volume(&mut s) - v0 - ring).abs() < 4e-7 * v0, "{} vs {ring}", volume(&mut s) - v0);
+    assert!((volume(&mut s) - v0 - grown).abs() < 4e-7 * v0, "{} vs {grown}", volume(&mut s) - v0);
 }
 
 /// #4986: Press Pull on a chamfer's flat face changes the chamfer's distance, as on a fillet's
@@ -7224,6 +7226,55 @@ fn shell_invalid_pick_keeps_the_selection_error() {
         s.execute("solid.shell", &json!({"faces": [[10, 0, 0], [100, 0, 0]], "thickness": 1, "tangent_chain": false})).unwrap_err().to_string();
     assert!(error.contains("no face"), "{error}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// #25895: shelling a slot-to-circle loft must not fail with a cusp or collapsed control
+/// polygon on the bottom edge of the offset loft faces.
+#[test]
+fn shell_loft_slot_to_circle_builds_across_thicknesses() {
+    let make_loft = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+        run(&mut s, "sketch.slot.center_to_center", json!({"p0": [-20, 0], "p1": [20, 0], "width": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "TopPlane"}));
+        run(&mut s, "sketch.create", json!({"plane": "TopPlane", "name": "Top"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}]}));
+        s
+    };
+
+    // Independently integrated (Gauss-Legendre divergence theorem over exact NURBS surfaces
+    // and their analytical inward offset S - t n) shell volumes for bottom cap removed.
+    let expected: [(f64, f64); 3] = [(2.0, 4182.252655), (1.0, 2226.593454), (0.5, 1148.229002)];
+    let mut bottom_2mm = 0.0;
+    for (thickness, want) in expected {
+        let mut s = make_loft();
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0]], "thickness": thickness}));
+        assert_eq!(s.model.state().bodies.len(), 1, "t={thickness}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "t={thickness}: {m}");
+        let v = body["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-5, "t={thickness}: got {v}, want {want}");
+        if (thickness - 2.0).abs() < 1e-9 {
+            bottom_2mm = v;
+        }
+    }
+
+    // Both end caps removed at 2 mm and 1 mm: removing the top 2 mm disk (~241 mm³) leaves a
+    // closed open-ended duct strictly smaller than the bottom-only shell.
+    for thickness in [2.0, 1.0] {
+        let mut s = make_loft();
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0], [0, 0, 20]], "thickness": thickness}));
+        assert_eq!(s.model.state().bodies.len(), 1, "both caps t={thickness}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "both caps t={thickness}: {m}");
+        let v = body["volume_mm3"].as_f64().unwrap();
+        assert!(v > 0.0 && v < bottom_2mm, "both caps t={thickness}: v={v}");
+    }
 }
 
 /// Hole To Object (a face it meets, or a point) and holes at every point of a sketch.

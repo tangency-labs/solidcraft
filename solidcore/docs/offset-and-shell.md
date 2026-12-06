@@ -194,7 +194,7 @@ job (§5.1).
 | `OffsetFailure::WallsMeetAcross` | an inset's two opposite planar walls meet: their faces are exactly twice the distance apart across material, capped by a protrusion (a square boss inset by half its width), while the body keeps a cavity; or, in an unmerged inset (the merge alone changes topology, keeping the cavity's regions), a point of an offset face is closer than the distance to an opposite planar face, so the two insets crossed (a floor under a blind hole thinner than two walls); the points tested, both ways round, are each face's interior point, its vertices and the middles of its edges cut where, seen along the normal, they meet the other face's boundary, classified on the exact trims, within a budget past which nothing is refused | the face, the distance and `largest`, half the narrowest such gap | in the extended inset but the local operation: the meeting before the faces are offset, the crossing on the built faces before the stitch | `offset_executive/p2.rs`, `refuse_meeting_planar_insets`, `refuse_crossing_planar_insets` |
 | `OffsetFailure::WallsTouch`, `LoopsCross` | an offset face's loops touch or cross | the face | per their flags | `error/offset.rs` |
 | `OffsetFailure::EdgeVanishes` | a vertex moves to or past its edge's end and the edge cannot be squeezed out | the original edge, or the face when available | during loop-gap closure | `offset_executive/step_gaps.rs` |
-| `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
+| `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
 
 The loop-gap search's own failures are defects, not refusals (class `stage_failed`, status `SM_ERR`): the gaps are in the offset loops the kernel built, so the input is not what fails (#21059).
@@ -385,6 +385,24 @@ the edge they would have had without the chamfer
 `solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
 edge, and that event is the walls meeting across the rib.
 
+The third shape is a band a local operation closes, a face between two faces whose three
+surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
+the well below it): in the half-plane through the axis each is a line, a moved face's line moves
+parallel to itself, and the band's length is linear in the move, so it closes at the fraction of
+the move found in closed form before the executive runs (`closing_band`,
+`topology/brep/local_operation.rs`, the same event as [14] in that section). A band that does
+not move itself is handed to the executive (`set_eliminated_bands`). Its edges on each
+neighbour are arcs of circles about the axis; each side is first split where the other has a
+vertex (each neighbour's seam meets the band at its own angle), so the arcs come in opposite
+pairs over the same angles (`band_pairs`). The band joins the collapsed faces with those arcs as
+its rails (across a rail is the opposite rail's use on the same face use, `other_band_rail`),
+none of its edges is kept, and a neighbour is extended as far as the other neighbour's new
+surface meets it across the band (`local_extension_reach_across`, `reach.rs`). The neighbours
+then meet directly, as if the band had never been there
+(`a_ring_beside_a_countersinks_cone_that_the_move_closes_is_left_out`). A moved face that closes
+itself, sides that do not come out in matching arcs, and a second event once a band is gone are
+still refused as `FaceCloses`.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -551,17 +569,45 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
-blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
-face" is decided face by face against the new surfaces. A new surface is bounded to the extent
-of the face it was offset from, and a face the move grew reaches past it. An analytic one is
+blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A named
+face that is itself a clean round (a fillet of circular section and constant radius between two
+faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
+moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
+from its section's centre (a round on a convex edge) and `r + d` where they point at it (a fillet in
+a concave one), so it stays tangent to the two faces and its axis moves (`picked_rounds`). The face
+moves the way it is dragged: moving it out never takes material off. Moved onto its offset surface
+instead it would keep its axis and reach neither face moved in, and pass through both moved out. The
+rounds that meet it at its ends come off and go back with it at their own sizes, as a mitred group
+does (`with_rounds_at_their_ends`). Every other named face moves as a face, a blend that is no clean
+round too (of constant chord, a variable radius, a section of higher continuity or no circle, rails
+in pieces, too small to put back, or one `IdentifyFillet` cannot read). So does a clean round named
+with both faces it rolls on, as an outside shell names every wall: the offsets of the two faces and of
+the round are tangent again, the round's on its own axis at the radius `r ± d`.
+
+![Left: a section across a convex edge with the sharp corner C. A round of radius r about its axis is tangent to the top and the side; the round of radius r − d, for a move d out of the body, about an axis nearer C along the bisector is tangent to both too; the offset by d about the old axis, dashed, crosses the top and the side. The middles M and M' of the two rounds lie on the bisector, M' nearer C, moved out of the body. Right: one end of the round seen from above. The edge where the picked round meets the round beside it, a mitre before, is redrawn after the radius changes, the top's edge moves out towards the side, and between the heights where the two rounds leave their sides the side under the picked round meets the round beside it.](offset-and-shell/round-radius.svg)
+
+*Figure 5. Look at the axis: the round of radius r − d is tangent to the top and the side only
+because its axis moves along the bisector; and at the end, the edge both rounds share changes,
+which is why the round beside it comes off and goes back too.*
+
+On a right-angled edge the round of radius `ρ` has its axis `ρ√2` from the sharp corner along the
+bisector and its middle `(√2 − 1) ρ` from it, so the new radius moves the axis by `d√2` and the
+middle by `(√2 − 1) d`. For `d > 0` the middle of a convex round (`ρ = r − d`) moves towards the
+corner and that of a concave one (`ρ = r + d`) away from it: out of the material both times, with
+the direction of the move, as the offset surface would move it, by `(√2 − 1) d` where the offset
+surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
+moves `(1 / sin(α/2) − 1) d`.
+
+"Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
+extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
 measured by its implicit equation at nine points of the face, and any other kind but an implicit
 offset by dropping those nine points onto it: sampled tests. An implicit offset is decided by a
-proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same
-distance (the definition it keeps), and over the box its domain shares with the offset's base
-the net must be within the tolerance of `S + d n` at every parameter, by the certificate the
-sheet's stored bound is proved with (§3.1). The net stands on the base's exact extension, which
-keeps the base's parameters, so its part over the base's own domain is a net of the new surface
-itself; past that domain the new surface does not exist and nothing is compared.
+proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same distance
+(the definition it keeps), and over the box its domain shares with the offset's base the net must be
+within the tolerance of `S + d n` at every parameter, by the certificate the sheet's stored bound is
+proved with (§3.1). The net stands on the base's exact extension, which keeps the base's parameters,
+so its part over the base's own domain is a net of the new surface itself; past that domain the new
+surface does not exist and nothing is compared.
 Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
 vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
 edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the
@@ -672,7 +718,8 @@ face keeps the turned seam. Where that shell
 is refused, the shell is made again with more seams turned (#18285). A notch cut into such a
 band's rim then counts as a hole: the rim's pieces are the loop's edges on one parallel (a circle
 about the axis), and the seam is turned clear of every other edge of the loop and its vertices
-(the notch), so that the seam's end stays on the rim. It does not move onto the notch's offset
+(the notch), and of a point where two of the rim's pieces meet off the seam (a boss touching
+the rim there), so that the seam's end stays on the rim. It does not move onto the notch's offset
 floor, and it is not a vertex of the notch's edge, whose offset, on a frustum whose notch floor
 lies inside it, ends just above the offset floor and breaks the merge of the offset faces. A
 notch edge whose angles span half a turn or more about the face's axis (a frustum's side cutting
