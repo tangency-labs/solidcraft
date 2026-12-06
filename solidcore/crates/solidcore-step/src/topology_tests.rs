@@ -1267,6 +1267,81 @@ fn a_dome_whose_rim_runs_through_both_poles_of_its_sphere() {
     }
 }
 
+/// A ball octant of radius 5: one spherical triangle (a quarter of the equator and two meridians
+/// meeting at a vertex on the north pole) and three planar quarter disks, the sphere's frame
+/// turned 15° from the first meridian, so the triangle's u range on the sphere's form does not
+/// start on a quarter line. The pole vertex is moved `hair` off the pole, away from the triangle
+/// (at 2 rad from the first meridian), well inside its tolerance, as a file's rounding leaves it.
+/// At a pole every u is the same point: the vertex's foot on the sphere there is at the u of the
+/// direction it is off the pole, outside the triangle's u range, where the face cannot classify
+/// it. Its trims end on the triangle, at the two corners of its range on the pole side. The full
+/// check refused the body as read (Face test 12, "Every Face->Vertex must classify back to the
+/// face") for any hair from 1e-11 up; the vertex's point on the face is now its edge use's own
+/// trim end.
+#[test]
+fn a_vertex_a_hair_off_its_spheres_pole_classifies_on_its_face() {
+    let r = 5.0_f64;
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let (c, z, u0) = ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let u1 = cross(z, u0);
+    let at = |d: V| [c[0] + r * d[0], c[1] + r * d[1], c[2] + r * d[2]];
+    let (e0, e1, pole) = (at(u0), at(u1), at(z));
+    let skew = 15.0_f64.to_radians();
+    let xs: V = std::array::from_fn(|i| u0[i] * det::cos(skew) - u1[i] * det::sin(skew));
+    let mut w = W::default();
+    let (vc, v0, v1, vp) = (w.vertex(c), w.vertex(e0), w.vertex(e1), w.vertex(pole));
+    let l0 = w.line_edge((vc, c), (v0, e0), true, r);
+    let l1 = w.line_edge((vc, c), (v1, e1), true, r);
+    let lz = w.line_edge((vc, c), (vp, pole), true, r);
+    let eq = w.circle(c, z, u0, r);
+    let a = w.add(format!("EDGE_CURVE('',#{v0},#{v1},#{eq},.T.)"));
+    let m0c = w.circle(c, cross(u0, z), u0, r);
+    let m0 = w.add(format!("EDGE_CURVE('',#{v0},#{vp},#{m0c},.T.)"));
+    let m1c = w.circle(c, cross(u1, z), u1, r);
+    let m1 = w.add(format!("EDGE_CURVE('',#{v1},#{vp},#{m1c},.T.)"));
+    let sa = w.axis(c, z, xs);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{sa},{})", real(r)));
+    let uses = [w.oe(a, true), w.oe(m1, true), w.oe(m0, false)];
+    let bx = w.bound(&uses, true, true);
+    let triangle = w.face(&[bx], sphere, true);
+    let p = w.plane(c, neg(z), u0);
+    let uses = [w.oe(l1, true), w.oe(a, false), w.oe(l0, false)];
+    let bx = w.bound(&uses, true, true);
+    let base = w.face(&[bx], p, true);
+    let p = w.plane(c, neg(u1), u0);
+    let uses = [w.oe(l0, true), w.oe(m0, true), w.oe(lz, false)];
+    let bx = w.bound(&uses, true, true);
+    let side0 = w.face(&[bx], p, true);
+    let p = w.plane(c, neg(u0), u1);
+    let uses = [w.oe(lz, true), w.oe(m1, false), w.oe(l1, false)];
+    let bx = w.bound(&uses, true, true);
+    let side1 = w.face(&[bx], p, true);
+    let shell = closed_shell(&mut w, &[triangle, base, side0, side1]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('octant',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(counts(&s.brep), [2, 1, 4, 6, 4]);
+    let at_pole = s.brep.vertices.iter().position(|v| len3(sub3(v.point, pole)) < 1e-9).unwrap();
+    let away: V = std::array::from_fn(|i| det::cos(2.0) * u0[i] + det::sin(2.0) * u1[i]);
+    for hair in [1e-11, 1e-9, 1e-8] {
+        let mut rec = s.brep.clone();
+        rec.vertices[at_pole].point = std::array::from_fn(|i| pole[i] + hair * away[i]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&rec, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "hair {hair:e}: {}", report.text);
+    }
+    // Moved past its tolerance (from 1.5 times it up), the vertex is off its edges' ends: the
+    // pointer check refuses the body (Brep test 61, the edges' geometry) before the face tests
+    // run, and the trim end is not taken for the vertex, which is not within its tolerance there.
+    for times in [1.5, 1000.0] {
+        let far = times * s.brep.vertices[at_pole].tolerance;
+        let mut rec = s.brep.clone();
+        rec.vertices[at_pole].point = std::array::from_fn(|i| pole[i] + far * away[i]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&rec, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(!report.is_valid() && report.text.lines().any(|l| l.contains("SmBrep::Test #61")), "{far:e} off the pole: {}", report.text);
+    }
+}
+
 /// A rod along x capped at its far end by a half sphere whose sphere has another axis (#19570).
 /// With the sphere's axis z and its reference direction x, the cap is centred on the sphere's
 /// seam and its rim runs through both poles. The cap must read with the file's sense, so the
