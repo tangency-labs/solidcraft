@@ -834,7 +834,8 @@ pub struct Constraint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec2>,
     /// For dimensions: its tolerance (RFC 0025, §4.3), in internal units (mm, or radians for an
-    /// angle). A drawing that shows this dimension shows this tolerance; nothing else keeps one.
+    /// angle), the same record a drawing dimension keeps. Drawings that bring the dimension in
+    /// show it from RFC 0025's S2 on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<crate::DimensionTolerance>,
     /// For dimensions: normal, auxiliary (in parentheses) or exact (basic, in a box).

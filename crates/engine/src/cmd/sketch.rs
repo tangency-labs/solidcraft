@@ -468,7 +468,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&DIMENSION_TOLERANCE_CONTRACT)
         .output(output_schema_for::<DimensionToleranceResult>)
-        .params("sketch?: id|name (default active); dimension: constraint id or parameter name; tolerance?: {plus, minus} | {upper, lower} (design units, degrees for an angle) | {fit: \"H7\"} | null (none); role?: normal|auxiliary|exact; count?: 2..10000 | null → the tolerance as saved (mm or radians), role, count, changed. Sets a dimension's tolerance without typing its value again; a drawing that shows the dimension shows the same tolerance (RFC 0025). One undo step"),
+        .params("sketch?: id|name (default active); dimension: constraint id or parameter name; tolerance?: {plus, minus} | {upper, lower} (design units, degrees for an angle) | {fit: \"H7\"} | null (none); role?: normal|auxiliary|exact; count?: 2..10000 | null → the tolerance as saved (mm or radians), role, count, changed. Sets a dimension's tolerance without typing its value again (RFC 0025). One undo step"),
     CommandSpec::new("sketch.options", "Sketch Palette Options", crate::checked!("sketch.options", sketch_options))
         .in_sketch_part()
         .icon("sketch")
@@ -5007,6 +5007,13 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let text_at = p.get("text_at").and_then(vec2);
     let mut driven = bool_(p, "driven").unwrap_or(false);
     let driven_name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    // On an annotation plane every dimension measures the model and never drives it (RFC 0025).
+    if !s.sheet_sketching() && sketch_store::target(s, p, cmd).is_ok_and(|id| sketch_store::is_annotation(s, id)) {
+        if value.is_some() || driven_name.is_some() {
+            return Err(bad(cmd, "a dimension on an annotation plane measures the model: it takes no value and defines no parameter"));
+        }
+        driven = true;
+    }
     // Sheet dimensions have their own authored paper expression and never define
     // a parameter on the source model. Reference dimensions remain value-less.
     let on_sheet = s.sheet_sketching();
