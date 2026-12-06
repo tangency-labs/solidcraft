@@ -12,7 +12,7 @@
 //! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
 //! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
 use crate::geom::certified::{distance, UNDERFLOW_ROOT};
@@ -81,9 +81,7 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
                 let mut feet: Vec<(Point3, f64, f64, f64)> = Vec::new();
                 for e in vertex::edges(body, id, Some(f))? {
                     let ed = body.edge(e)?;
-                    let Some(CurveKind::Line(support)) =
-                        ed.curve.as_ref().map(|curve| curve.kind())
-                    else {
+                    let Some(CurveKind::Line(support)) = ed.curve.as_ref().map(Curve::kind) else {
                         continue;
                     };
                     // Evaluate both ends about q, retaining the line's native parameterisation.
@@ -551,7 +549,6 @@ mod tests {
     #[test]
     fn displaced_plate_union_has_the_nine_analytic_boundary_faces() {
         use crate::boolean::api_brep::boolean_union_constrained;
-        use crate::curve::curve::Curve;
         use crate::mass::integrator::properties::brep_volume_default;
         use crate::math::USE_DEFAULT;
         use crate::primitive::api_curves::create_line_segment;
@@ -619,7 +616,8 @@ mod tests {
             &[1, 2, 5, 6, 9],
             &[2, 3, 6, 7, 11],
         ];
-        let mut expected: BTreeSet<Vec<usize>> = borders.iter().map(|b| b.to_vec()).collect();
+        let mut expected: BTreeSet<Vec<usize>> =
+            borders.into_iter().map(<[usize]>::to_vec).collect();
         let faces = p1::faces(&joined, None).unwrap();
         assert_eq!(
             (
