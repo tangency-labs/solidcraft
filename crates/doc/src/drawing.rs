@@ -29,7 +29,7 @@
 //! - **Images** on its sheets, each file kept once however many places it sits ([`image`]).
 //! - **Tables** on its sheets: parts lists and revision tables ([`table`]).
 //! - **Centre marks and lines** on views, attached to named model references ([`centre_mark`],
-//!   [`centre_line`]).
+//!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]).
 //! - **Revisions**: one revision record for the whole drawing ([`RevisionRecord`]), its rows in the
 //!   order they were added, the newest last.
 //!
@@ -62,7 +62,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
 use solidcraft_geom::paper::line::LineGroup;
-use solidcraft_geom::revision::RevisionRecord;
+use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
 use crate::format::{CheckNumbers as _, DRAWING};
@@ -72,6 +72,7 @@ use crate::{DocError, Metadata, Result, expr};
 pub mod auto_marks;
 pub mod balloon;
 pub mod by_id;
+pub mod centre_circle;
 pub mod centre_line;
 pub mod centre_mark;
 pub mod coverage;
@@ -108,6 +109,7 @@ pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SolvedSheetSketch};
 
 use balloon::Balloon;
 use by_id::ById;
+use centre_circle::CentreCircle;
 use centre_line::CentreLine;
 use centre_mark::CentreMark;
 use dimension::Dimension;
@@ -227,6 +229,9 @@ pub struct Drawing {
     /// Manual centre lines, by id.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub centre_lines: ById<CentreLine>,
+    /// Pitch circles through several holes, by id.
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub centre_circles: ById<CentreCircle>,
     /// The symbols of its own it places: each made once, however many places it sits.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub symbols: ById<Symbol>,
@@ -292,6 +297,7 @@ const RECORD_FIELDS: &[&str] = &[
     "notes",
     "centre_marks",
     "centre_lines",
+    "centre_circles",
     "symbols",
     "placed_symbols",
     "gdt_standard",
@@ -451,6 +457,8 @@ pub struct OnSheet {
     pub centre_marks: Vec<u64>,
     /// The manual centre lines in its views.
     pub centre_lines: Vec<u64>,
+    /// The pitch circles in its views.
+    pub centre_circles: Vec<u64>,
     /// The sketches on it and in its views, each in its owner's frame: paper millimetres for the
     /// sheet's own, model millimetres in the view's plane for a view's.
     pub sketches: Vec<u64>,
@@ -475,6 +483,7 @@ impl OnSheet {
             && self.notes.is_empty()
             && self.centre_marks.is_empty()
             && self.centre_lines.is_empty()
+            && self.centre_circles.is_empty()
             && self.sketches.is_empty()
             && self.fills.is_empty()
             && self.placed_symbols.is_empty()
@@ -540,6 +549,7 @@ impl Drawing {
             notes: ById::default(),
             centre_marks: ById::default(),
             centre_lines: ById::default(),
+            centre_circles: ById::default(),
             symbols: ById::default(),
             placed_symbols: ById::default(),
             gdt_standard: None,
@@ -712,6 +722,7 @@ impl Drawing {
         d.notes.put_in_order();
         d.centre_marks.put_in_order();
         d.centre_lines.put_in_order();
+        d.centre_circles.put_in_order();
         d.sketches.sort_by_key(|record| record.id);
         d.fills.sort_by_key(|record| record.id);
         d.patterns.sort_by_key(|record| record.id);
@@ -803,11 +814,18 @@ impl Drawing {
             || self.balloons.by_id(id).is_some()
             || self.centre_mark(id).is_some()
             || self.centre_line(id).is_some()
+            || self.centre_circle(id).is_some()
             || self.notes.by_id(id).is_some()
             || self.placed_symbols.by_id(id).is_some()
             || self.sheet_images.by_id(id).is_some()
+            || self.revision_tag(id).is_some()
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
+    }
+
+    /// Revision tag `id`. The drawing's record keeps its tags in the order they were added.
+    pub fn revision_tag(&self, id: u64) -> Option<&Tag> {
+        self.revisions.tags().iter().find(|tag| tag.id == id)
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.
@@ -838,6 +856,7 @@ impl Drawing {
         let placed_symbols = self.placed_symbols.iter().filter(|p| p.anchor.within(None, &views)).map(|p| p.id).collect();
         let centre_marks = self.centre_marks.iter().filter(|m| views.binary_search(&m.view).is_ok()).map(|m| m.id).collect();
         let centre_lines = self.centre_lines.iter().filter(|line| views.binary_search(&line.view).is_ok()).map(|line| line.id).collect();
+        let centre_circles = self.centre_circles.iter().filter(|circle| views.binary_search(&circle.view).is_ok()).map(|circle| circle.id).collect();
         let in_views = |record: &&Arc<SheetSketch>| record.owner.view().is_some_and(|view| views.binary_search(&view).is_ok());
         let mut sketches: Vec<u64> = self.sketches.iter().filter(in_views).map(|record| record.id).collect();
         sketches.sort_unstable();
@@ -850,6 +869,7 @@ impl Drawing {
             dimensions,
             centre_marks,
             centre_lines,
+            centre_circles,
             balloons,
             images: Vec::new(),
             tags: Vec::new(),
@@ -882,6 +902,7 @@ impl Drawing {
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
         self.centre_lines.retain(|line| objects.centre_lines.binary_search(&line.id).is_err());
+        self.centre_circles.retain(|circle| objects.centre_circles.binary_search(&circle.id).is_err());
         self.sheet_images.retain(|i| objects.images.binary_search(&i.id).is_err());
         self.drop_unused_images();
         self.tables.retain(|t| objects.tables.binary_search(&t.id).is_err());
@@ -936,6 +957,7 @@ impl Drawing {
             .chain(self.notes.iter().map(|n| n.id))
             .chain(self.centre_marks.iter().map(|m| m.id))
             .chain(self.centre_lines.iter().map(|line| line.id))
+            .chain(self.centre_circles.iter().map(|circle| circle.id))
             .chain(self.symbols.iter().map(|s| s.id))
             .chain(self.placed_symbols.iter().map(|p| p.id))
             .chain(self.feature_frames.iter().map(|f| f.id))
@@ -994,6 +1016,7 @@ impl Drawing {
         self.check_balloons()?;
         self.check_centre_marks()?;
         self.check_centre_lines()?;
+        self.check_centre_circles()?;
         self.check_images()?;
         self.check_notes()?;
         self.check_symbols()?;
@@ -1301,6 +1324,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     centre_lines: ById<CentreLine>,
     #[serde(default)]
+    centre_circles: ById<CentreCircle>,
+    #[serde(default)]
     symbols: ById<Symbol>,
     #[serde(default)]
     placed_symbols: ById<PlacedSymbol>,
@@ -1354,6 +1379,7 @@ impl DrawingWire<'_> {
             notes: self.notes,
             centre_marks: self.centre_marks,
             centre_lines: self.centre_lines,
+            centre_circles: self.centre_circles,
             symbols: self.symbols,
             placed_symbols: self.placed_symbols,
             gdt_standard: self.gdt_standard,

@@ -49,6 +49,7 @@ mod drawing;
 mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
+mod drawing_centre_circle;
 mod drawing_centre_line;
 mod drawing_centre_mark;
 mod drawing_check;
@@ -875,6 +876,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
+    v.extend(drawing_centre_circle::COMMANDS.iter());
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());

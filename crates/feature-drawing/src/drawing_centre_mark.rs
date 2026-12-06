@@ -53,6 +53,40 @@ pub fn centre_line(a: Vec2, b: Vec2, overshoot_mm: f64) -> Result<Seg2, Invalid>
     Ok(Seg2::Line { a: start, b: end })
 }
 
+/// A pitch circle through hole centres, on paper: two half circles of `radius_mm` about
+/// `centre_mm`, split a quarter turn either side of the first hole, so a dash centred on each half
+/// sits on the first hole and opposite it. Also a radial centre line through each hole, running
+/// `overshoot_mm` past its rim. `holes` are each hole's projected centre and radius, in paper mm.
+pub fn pitch_circle(centre_mm: Vec2, radius_mm: f64, holes: &[(Vec2, f64)], overshoot_mm: f64) -> Result<([Seg2; 2], Vec<Seg2>), Invalid> {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if !centre_mm.is_finite() {
+        return Err(Invalid("the centre must be finite"));
+    }
+    if !radius_mm.is_finite() || radius_mm <= 0.0 || [centre_mm.x, centre_mm.y].iter().any(|v| v.abs() + radius_mm > MAX_COORDINATE_MM) {
+        return Err(Invalid("the paper radius must be above zero and the circle within the paper scene's coordinate limit"));
+    }
+    let radial = |at: Vec2| {
+        let out = at - centre_mm;
+        let len = out.len();
+        (at.is_finite() && len.is_finite() && len > 0.0)
+            .then(|| out * (1.0 / len))
+            .ok_or(Invalid("a hole must be finite and away from the circle's centre"))
+    };
+    let first = holes.first().ok_or(Invalid("a pitch circle needs at least one hole"))?.0;
+    let toward = radial(first)?;
+    let at_first = toward.y.atan2(toward.x);
+    let halves = [at_first - FRAC_PI_2, at_first + FRAC_PI_2].map(|start| Seg2::Arc { center: centre_mm, radius: radius_mm, start, sweep: PI });
+    let mut lines = Vec::with_capacity(holes.len());
+    for &(at, hole_mm) in holes {
+        if !hole_mm.is_finite() || hole_mm <= 0.0 {
+            return Err(Invalid("a hole's paper radius must be finite and above zero"));
+        }
+        let out = radial(at)? * hole_mm;
+        lines.push(centre_line(at - out, at + out, overshoot_mm)?);
+    }
+    Ok((halves, lines))
+}
+
 #[cfg(test)]
 #[path = "drawing_centre_mark_tests.rs"]
 mod tests;
