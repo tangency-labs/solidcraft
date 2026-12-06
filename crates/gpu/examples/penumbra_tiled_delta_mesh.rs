@@ -185,6 +185,52 @@ fn inspect_size(exr: &[u8], width: usize, height: usize) -> ([f64; 3], usize) {
     (sum.map(|n| n / (width * height) as f64), positives)
 }
 
+// A subdivision of the same four-millimetre receiver, not four extra
+// overlapping surfaces. Powers of two keep the partition exactly tiled.
+fn receiver_partition_count(probe: &serde_json::Value) -> R<u32> {
+    let legacy = probe.get("split_receivers");
+    if probe.get("receiver_partitions").is_some() && legacy.is_some() {
+        return Err("specify receiver_partitions or split_receivers, not both".into());
+    }
+    match probe.get("receiver_partitions") {
+        Some(value) => match value.as_u64() {
+            Some(1) => Ok(1),
+            Some(2) => Ok(2),
+            Some(4) => Ok(4),
+            _ => Err("receiver_partitions must be 1, 2 or 4".into()),
+        },
+        None => match legacy {
+            None => Ok(1),
+            Some(value) => match value.as_bool() {
+                Some(true) => Ok(2),
+                Some(false) => Ok(1),
+                None => Err("split_receivers must be a boolean".into()),
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_receiver_partition_contract() {
+    for (settings, count) in [
+        (json!({}), 1),
+        (json!({"split_receivers":false}), 1),
+        (json!({"split_receivers":true}), 2),
+        (json!({"receiver_partitions":4}), 4),
+    ] {
+        assert_eq!(receiver_partition_count(&settings).unwrap(), count);
+    }
+    for settings in [
+        json!({"receiver_partitions":3}),
+        json!({"receiver_partitions":"4"}),
+        json!({"receiver_partitions":2,"split_receivers":true}),
+        json!({"split_receivers":2}),
+    ] {
+        assert!(receiver_partition_count(&settings).is_err());
+    }
+}
+
 fn retained_faces(path: &Path) -> R<Vec<[Vec3; 3]>> {
     if !(44..=8 + 8192 * 36).contains(&fs::metadata(path)?.len()) {
         return Err("unbounded retained mesh".into());
@@ -233,11 +279,8 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
     let mut metal = body("Retained metal support", mfaces, [158, 160, 169]);
     let finish = OpaqueSurface::new(Vec3::new(0.52, 0.53, 0.55), 1., 0.53, 1.5)?;
     metal.surface = Some(finish);
-    let split = probe
-        .get("split_receivers")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let matte = |name, scale, shift| {
+    let partitions = receiver_partition_count(&probe)?;
+    let matte = |name: &str, scale, shift| {
         body(
             name,
             plane(0., 2.).map(|row| row.map(|p| Vec3::new(p.x * scale + shift, p.y, p.z) + center)),
@@ -265,17 +308,15 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         )?,
     };
     let mut meshes = vec![glass, metal];
-    let receiver_names = if split {
-        meshes.push(matte("Left retained receiver", 0.5, -1.0));
-        meshes.push(matte("Right retained receiver", 0.5, 1.0));
-        vec![
-            "Left retained receiver".into(),
-            "Right retained receiver".into(),
-        ]
-    } else {
-        meshes.push(matte("Measured receiver", 1.0, 0.0));
-        vec!["Measured receiver".into()]
-    };
+    let receiver_names: Vec<_> = (0..partitions)
+        .map(|index| {
+            let name = format!("Retained receiver {}", index + 1);
+            let scale = 1.0 / f64::from(partitions);
+            let shift = 2.0 * (2.0 * f64::from(index) + 1.0 - f64::from(partitions)) * scale;
+            meshes.push(matte(&name, scale, shift));
+            name
+        })
+        .collect();
     let bounds = meshes
         .iter()
         .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
@@ -337,14 +378,20 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         );
         return Ok(());
     }
+    let scout = probe["scout"]
+        .as_array()
+        .map(|_| serde_json::from_value::<[f64; 3]>(probe["scout"].clone()))
+        .transpose()?
+        .map(|[x, y, z]| Vec3::new(x, y, z));
     let host = wavefront::tiled_delta_mesh_receivers_host(
-        receiver_names,
+        receiver_names.clone(),
+        Some(pair.clone()),
+        scout,
+    )?;
+    let reverse_host = wavefront::tiled_delta_mesh_receivers_host(
+        receiver_names.into_iter().rev().collect(),
         Some(pair),
-        probe["scout"]
-            .as_array()
-            .map(|_| serde_json::from_value::<[f64; 3]>(probe["scout"].clone()))
-            .transpose()?
-            .map(|[x, y, z]| Vec3::new(x, y, z)),
+        scout,
     )?;
     let master = submit(&host, out, "retained-authored-point", 1, s.clone(), &r, o)?;
     let (rgb, visible) = inspect_size(&master, width, height);
@@ -358,7 +405,7 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
     let mut reversed = s;
     reversed.meshes.reverse();
     let reverse = submit(
-        &host,
+        &reverse_host,
         out,
         "retained-authored-point-reversed",
         2,
