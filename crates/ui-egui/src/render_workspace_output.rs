@@ -1,6 +1,6 @@
-use crate::render_quick_catalog::{QUICK_ENVIRONMENTS, QUICK_QUALITIES, QUALITY_IDS, SIZE_PRESETS};
 //! Output, sampling, checks and shared Render editor adapters.
 //! Unsupported backend capabilities remain visible with a reason.
+use crate::render_quick_catalog::{QUICK_ENVIRONMENTS, QUICK_QUALITIES, QUALITY_IDS, SIZE_PRESETS};
 use super::{ImageMethod, cpu, library, materials, setups, studio};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
