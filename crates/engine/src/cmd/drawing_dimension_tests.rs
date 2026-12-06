@@ -457,9 +457,9 @@ fn a_radial_dimension_reads_a_hole_and_an_edit_makes_it_a_diameter() {
 }
 
 /// A radial dimension on the circle where a countersink meets its bore reads the bore's diameter
-/// from above (#22308), as the bore's rim on the bottom face does: the kernel holds that edge only
-/// as a spline, split in two, and each of the two pieces, picked by its index, reads as the bore's
-/// circle. The issue's point on it reads its diameter by default.
+/// from above (#22308), as the bore's rim on the bottom face does: the kernel holds that edge as a
+/// spline, one closed edge since its bore starts on the cone's seam (#14424), and picked by its
+/// index it reads as the bore's circle. The issue's point on it reads its diameter by default.
 #[test]
 fn a_radial_dimension_reads_where_a_countersink_meets_its_bore() {
     let mut s = Session::default();
@@ -468,20 +468,20 @@ fn a_radial_dimension_reads_where_a_countersink_meets_its_bore() {
     run(&mut s, "solid.hole", hole);
     let (mut s, view) = drawn_from(s, NamedView::Top);
     // The countersink's 90° cone meets the 2.25 mm bore 2.25 mm below the 4.5 mm rim.
-    // Its two pieces, by their name: the edge between the bore's side and the countersink's.
+    // The one piece, by its name: the edge between the bore's side and the countersink's.
     let pieces: Vec<usize> = {
         let state = s.model.state();
         let names = solidcraft_doc::naming::edge_names(state.body("Box").unwrap());
         names.iter().enumerate().filter(|(_, name)| name.starts_with("F2:bore:side:0|F2:csink:side:0")).map(|(i, _)| i).collect()
     };
-    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
     let mut named = BTreeSet::new();
     for index in pieces {
         let across = add(&mut s, view, json!({"radial": {"edge": {"body": "Box", "index": index}, "diameter": true}}));
         reads(&across, 4.5, "Ø4.50");
         named.insert(across["record"]["kind"]["radial"]["edge"]["name"].as_str().unwrap().to_string());
     }
-    assert_eq!(named.len(), 2, "{named:?}");
+    assert_eq!(named.len(), 1, "{named:?}");
     for at in [[17.25, 20.0, 7.75], [17.25, 20.0, 0.0]] {
         let across = add(&mut s, view, json!({"radial": {"edge": at}}));
         reads(&across, 4.5, "Ø4.50");
@@ -1227,6 +1227,23 @@ fn an_ordinate_set_keeps_off_the_view_beside_its_own() {
     let check = run(&mut s, "drawing.check", json!({}));
     let findings = check["findings"].as_array().cloned().unwrap_or_default();
     assert!(findings.iter().all(|f| f["kind"] != "overlapping_views"), "{check}");
+}
+
+/// A Dimension tool's preview of an ordinate set keeps off the view beside its own as the sheet will: laid
+/// out on a copy of the session that draws no views, it reads their boxes as the page last drew them. The
+/// block and its top view 15 mm above, as above: the preview draws the set 10 below, where the sheet does.
+#[test]
+fn an_ordinate_sets_preview_keeps_off_the_view_beside_its_own_as_the_sheet_will() {
+    let (mut s, front, _) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0});
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    let preview = preview_scene(&s, &params).unwrap_or_else(|e| panic!("preview_scene: {e}"));
+    let set = run(&mut s, ADD, params);
+    let drawn = drawn_box(&sheet_now(&s), &set);
+    let previewed = crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts);
+    assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
 }
 
 /// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
