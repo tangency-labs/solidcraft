@@ -564,6 +564,19 @@ impl FileLoad {
                     && r.request.design.as_deref().is_none_or(|d| design_path.is_some_and(|p| crate::documents::same_path(p, d)))
             })
     }
+    /// Whether an in-place reload (`UpdateLinks` or `ReloadCloud`) is running, queued, or waiting
+    /// to land on `tab`, so reading the active design's geometry waits for the updated design
+    /// instead of answering with stale geometry.
+    pub(crate) fn updating_tab(&self, tab: u64, design_path: Option<&str>) -> bool {
+        let targets_tab = |req: &Request| {
+            req.reads_again()
+                && req.tab.is_none_or(|t| t == tab)
+                && req.design.as_deref().is_none_or(|d| design_path.is_some_and(|p| crate::documents::same_path(p, d)))
+        };
+        self.running.as_ref().is_some_and(|r| !r.cancelled() && targets_tab(&r.request))
+            || self.queued.iter().any(|r| !r.request_cancelled() && !crate::control::chat_turn_cancelled(r.chat_turn.as_deref()) && targets_tab(r))
+            || self.waiting.iter().any(|r| !r.cancelled() && targets_tab(&r.request))
+    }
     /// The running load's progress: (features rebuilt, timeline length).
     pub fn features(&self) -> Option<(usize, usize)> {
         self.running.as_ref().map(Running::features)
@@ -648,6 +661,7 @@ impl FileLoad {
             steps: None,
             importer_status: None,
             percent: false,
+            text: None,
             queued: true,
             cancelled: false,
             waiting: false,
@@ -656,6 +670,7 @@ impl FileLoad {
             steps: steps(r),
             importer_status: if r.cancelled() { None } else { importer_status(&r.progress) },
             percent: r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
+            text: open_text(r),
             queued: false,
             cancelled: r.cancelled(),
             waiting: r.ready.as_ref().is_some_and(Result::is_ok),
@@ -682,6 +697,8 @@ pub(crate) struct FileOperation {
     pub importer_status: Option<String>,
     /// The steps are bytes (the file being read).
     pub percent: bool,
+    /// The count over the bar, when it says more than the steps ([`open_text`]).
+    pub text: Option<String>,
     pub queued: bool,
     pub cancelled: bool,
     /// Done, and waiting to land ([`Land::Wait`]).
@@ -705,11 +722,26 @@ fn steps(r: &Running) -> Option<(usize, usize)> {
     // As the card reads them: in the web app a design opened a few features a frame counts them
     // itself ([`Running::features`], [`Running::work`]).
     let phase = r.phase.load(Ordering::Relaxed);
-    if let Some((_, d, t)) = work(r) {
-        return Some((d, t));
-    }
     let (done, total) = r.features();
-    (total > 0).then_some(if phase == 0 { (done, total) } else { (total, total) })
+    if phase != 0 {
+        return (total > 0).then_some((total, total));
+    }
+    // An export counts its own work. An open or an import counts its features and the share of
+    // the one it is on, so its bar only moves forward ([`crate::operations::overall_steps`]).
+    if r.request.kind.exports() {
+        return work(r).map(|(_, d, t)| (d, t)).or((total > 0).then_some((done, total)));
+    }
+    crate::operations::overall_steps((done, total), work(r))
+}
+
+/// The count an open or an import shows over its bar: the feature it rebuilds of how many and
+/// how far it is through the STEP file it reads ([`crate::operations::overall_text`]). Exports,
+/// Update Links and the steps after the rebuild say theirs as before.
+fn open_text(r: &Running) -> Option<String> {
+    if r.cancelled() || r.request.kind.exports() || r.request.kind == Kind::UpdateLinks || r.phase.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    crate::operations::overall_text(r.features(), work(r))
 }
 
 impl SolveApp {
@@ -937,7 +969,16 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
         if !request.options.is_empty() && !only_auto_verify {
             return Ok(false);
         }
-        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &request.path))
+        // A drawing file whose design is open already opens on that design's tab.
+        let design = if solidcraft_engine::io::is_drawing_path(&request.path) {
+            match solidcraft_engine::cmd::drawing_file::design_of(&request.path) {
+                Some(design) => design,
+                None => return Ok(false),
+            }
+        } else {
+            request.path.clone()
+        };
+        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))
     });
     match reused {
         Ok(false) => false,
@@ -947,9 +988,31 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
             if request.auto_verify {
                 crate::verify_job::start_after_reuse(app);
             }
+            let drawing_file = if solidcraft_engine::io::is_drawing_path(&request.path) {
+                match app.run("drawing.open_file", json!({"path": request.path})) {
+                    Ok(joined) => {
+                        if let Some(id) = joined["drawing"].as_str().and_then(solidcraft_engine::doc::ids::decode) {
+                            crate::drawing_workspace::show_drawing_file(app, id);
+                        }
+                        app.home.add_recent(&request.path);
+                        Some(joined)
+                    }
+                    Err(e) => {
+                        app.set_status(e.clone(), true);
+                        request.answer(Err(e));
+                        return true;
+                    }
+                }
+            } else {
+                None
+            };
             let s = &app.session;
-            request.answer(Ok(json!({"path": request.path, "features": s.doc.features.len(),
-                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name})));
+            let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
+                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+            if let Some(joined) = drawing_file {
+                reply["drawing_file"] = joined;
+            }
+            request.answer(Ok(reply));
             true
         }
         Err(e) => {
@@ -2457,6 +2520,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                    // A drawing file opens the design it draws on the drawing.
+                    if let Some(id) =
+                        made.result.pointer("/drawing_file/drawing").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
+                    {
+                        crate::drawing_workspace::show_drawing_file(app, id);
+                    }
                 }
                 if !request.insert() {
                     app.say_link_open_warning(&made.result);
@@ -2556,12 +2625,15 @@ fn load_steps(
     let percent = |d: usize, t: usize| Some(tr!("file_load.step_percent", percent = &(d * 100 / t.max(1)).to_string()));
     let (current, detail) = match (phase, work) {
         (1.., _) => (2, None),
-        (_, Some(("reading", d, t))) if cad => (0, percent(d, t)),
+        (_, Some(("reading", d, t))) if cad => {
+            (0, percent(d, t).map(|p| format!("{} / {} MB · {p}", crate::operations::mb(d), crate::operations::mb(t))))
+        }
         (_, Some((_, d, t))) if cad && d < t => (1, count("file_load.step_part", d, t)),
         (_, Some(_)) if cad => (2, None),
         _ if total == 0 => (0, None),
         _ if cad => (1, None),
-        _ => (1, count("file_load.step_feature", done, total)),
+        // With the STEP file a feature is reading, if any: `Feature 3 of 5 · 1.0 / 4.0 MB`.
+        _ => (1, crate::operations::overall_text((done, total), work).or_else(|| count("file_load.step_feature", done, total))),
     };
     (labels, current, detail)
 }
@@ -2708,6 +2780,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // Always there, so the card keeps its height as the phases change.
             let fraction = if cancelled {
                 0.0
+            } else if let Some((d, t)) = (!export && r.request.kind != Kind::UpdateLinks && phase == 0)
+                .then(|| crate::operations::overall_steps((done, total), work))
+                .flatten()
+            {
+                // An open or an import: the features rebuilt and the share of the one it is on (a
+                // STEP file's bytes, then its parts), so the bar only moves forward.
+                d as f32 / t.max(1) as f32
             } else if let Some((_, d, t)) = work {
                 d as f32 / t.max(1) as f32
             } else if total == 0 {
@@ -2878,12 +2957,14 @@ mod tests {
             (current, detail)
         };
         assert_eq!(step(0, None, (0, 0)), (0, None));
-        assert_eq!(step(0, Some(("reading", 40, 80)), (0, 0)), (0, Some("50%".into())));
+        assert_eq!(step(0, Some(("reading", 40 << 20, 80 << 20)), (0, 0)), (0, Some("40.0 / 80.0 MB · 50%".into())));
         assert_eq!(step(0, Some(("converting", 11, 140)), (0, 1)), (1, Some("Part 12 of 140".into())));
         assert_eq!(step(0, Some(("converting", 140, 140)), (0, 1)), (2, None));
         assert_eq!(step(1, Some(("converting", 140, 140)), (1, 1)), (2, None));
         let (labels, current, detail) = load_steps(false, 0, None, (2, 5));
         assert_eq!((labels[1], current, detail.as_deref()), ("file_load.step_rebuild", 1, Some("Feature 3 of 5")));
+        let (_, _, detail) = load_steps(false, 0, Some(("reading", 1 << 20, 4 << 20)), (2, 5));
+        assert_eq!(detail.as_deref(), Some("Feature 3 of 5 · 1.0 / 4.0 MB"), "a design's feature with the file it reads");
     }
 
     fn completed_open(app: &mut SolveApp, request: Request, session: Session) {
@@ -4478,6 +4559,38 @@ M30
         assert!(matches!(landing(&app, &r), Land::Again));
         r.request.tries = MAX_TRIES;
         assert!(matches!(landing(&app, &r), Land::Now));
+    }
+
+    #[test]
+    fn update_links_holds_design_reads_but_not_metadata_queries() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let origin_tab = app.docs.active_tab();
+
+        let (measure_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+        let (inspect_req, _) = crate::control::ControlRequest::new("document.inspect", json!({}));
+        let (links_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.links", "params": {}}));
+        let (doc_list_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
+        let (rev_req, _) = crate::control::ControlRequest::new("document.revision", json!({}));
+
+        // Without an active tab reload, read-only design inspections bypass hold.
+        assert!(!app.file_load.updating_tab(origin_tab, None));
+        assert!(!app.request_must_hold(&measure_req, true, false));
+        assert!(!app.request_must_hold(&inspect_req, true, false));
+        assert!(!app.request_must_hold(&links_req, true, false));
+
+        // With UpdateLinks pending on the active tab, design-content reads hold until it lands,
+        // while metadata/status queries still pass.
+        let mut req = Request::new("", Kind::UpdateLinks);
+        req.tab = Some(origin_tab);
+        app.file_load.queued.push_back(req);
+        assert!(app.file_load.updating_tab(origin_tab, None));
+        assert!(!app.file_load.updating_tab(origin_tab + 1, None));
+        assert!(app.request_must_hold(&measure_req, true, false));
+        assert!(app.request_must_hold(&inspect_req, true, false));
+        assert!(app.request_must_hold(&links_req, true, false));
+        assert!(!app.request_must_hold(&doc_list_req, true, false));
+        assert!(!app.request_must_hold(&rev_req, true, false));
+        app.file_load.queued.clear();
     }
 
     #[test]
