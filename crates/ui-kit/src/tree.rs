@@ -213,8 +213,7 @@ pub const ROW_BACKING_OPACITY: f32 = 0.55;
 /// The fill of a row's own backing: the panel's colour at [`ROW_BACKING_OPACITY`], whatever the
 /// theme's own panel opacity.
 pub fn row_backing_fill() -> Color32 {
-    let [r, g, b, _] = Tokens::get().toolbar.to_srgba_unmultiplied();
-    Color32::from_rgba_unmultiplied(r, g, b, (255.0 * ROW_BACKING_OPACITY).round() as u8)
+    Tokens::get().toolbar.to_opaque().gamma_multiply(ROW_BACKING_OPACITY)
 }
 
 /// What the rows drawn on one layer gathered while their host had them draw their own backings.
