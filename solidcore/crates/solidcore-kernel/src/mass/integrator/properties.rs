@@ -3453,7 +3453,7 @@ fn estimate_moved(
         &attributes,
         false,
     )?;
-    r.centroid = r.centroid + mid;
+    r.centroid += mid;
     Ok(r)
 }
 
