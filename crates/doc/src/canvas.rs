@@ -85,6 +85,15 @@ fn yes() -> bool {
 }
 
 impl Canvas {
+    /// Whether the canvas lies on a face itself, turned over or not (a decal), rather than on a
+    /// plane offset, turned or passed through a point from one (#25562).
+    pub fn on_face(&self) -> bool {
+        let mut plane = &self.plane;
+        while let PlaneRef::Flipped { base, .. } = plane {
+            plane = base;
+        }
+        matches!(plane, PlaneRef::Face { .. })
+    }
     pub fn height(&self) -> f64 {
         let [w, h] = self.pixels;
         if w == 0 { self.width } else { self.width * f64::from(h) / f64::from(w) }
@@ -203,6 +212,9 @@ impl crate::Document {
     /// piece of it) or, on an older design, by its name at the picked point. `None` for a canvas
     /// on any other plane, or when the face is gone.
     fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
+        if !c.on_face() {
+            return None;
+        }
         let mut plane = &c.plane;
         while let PlaneRef::Flipped { base, .. } = plane {
             plane = base;

@@ -134,7 +134,9 @@ fn drawn(app: &SolveApp, c: &Canvas) -> bool {
     let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
     edited
         || match face_body(app, c) {
-            Some(body) => !faces_hidden(app) && app.session.body_visible(&body),
+            Some(body) if c.on_face() => !faces_hidden(app) && app.session.body_visible(&body),
+            // A picture on a plane offset from a face is a reference: only an Isolate hides it.
+            Some(body) => !isolated || app.session.body_visible(&body),
             None => !isolated,
         }
 }
@@ -200,10 +202,14 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         let Ok((owner, local)) = doc.canvas_local_corners(&vals, c, &state) else { continue };
         let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
         let face_own = face_body(app, c);
-        if face_own.is_some() && faces_hidden(app) && !edited {
+        // On the face itself, not on a plane offset from it, the picture is part of the body's look.
+        let decal = face_own.is_some() && c.on_face();
+        if decal && faces_hidden(app) && !edited {
             continue;
         }
-        let shown = if face_own.is_some() { cover(app, c, &state) } else { None };
+        let shown = if decal { cover(app, c, &state) } else { None };
+        // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
+        let face_own = face_own.filter(|_| decal || isolated);
 
         for (comp, path, m) in &placements {
             if *comp != owner {
@@ -645,7 +651,8 @@ mod codec_tests {
     }
 
     /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,
-    /// which draws no faces. A canvas on an origin plane is a reference and stays in both.
+    /// which draws no faces. A canvas on an origin plane, or on a plane offset from a face, is a
+    /// reference and stays in both.
     #[test]
     fn a_decal_hides_with_its_body_and_in_wireframe_but_a_canvas_stays() {
         use serde_json::json;
@@ -658,24 +665,29 @@ mod codec_tests {
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 20, "name": "Decal"})).unwrap();
         h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 60, "name": "Reference"})).unwrap();
+        // On a plane 2 mm above the face, not on the face: a reference too.
+        h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [20, 15, 10]}, "offset": 2, "width": 20, "name": "Offset"})).unwrap();
         let body = h.app.session.model.state().bodies[0].name.clone();
         let drawn = |app: &crate::SolveApp| -> Vec<String> {
             let mut names: Vec<String> = app.session.doc.canvases.iter().filter(|c| super::drawn(app, c)).map(|c| c.name.clone()).collect();
             names.sort();
-            assert_eq!(super::gpu_images(app).len(), names.len(), "{names:?}");
+            let images = super::gpu_images(app);
+            assert_eq!(images.len(), names.len(), "{names:?}");
+            let clipped = images.iter().filter(|i| i.region.is_some()).count();
+            assert_eq!(clipped, usize::from(names.iter().any(|n| n == "Decal")), "only the decal is clipped to its face");
             names
         };
-        assert_eq!(drawn(&h.app), ["Decal", "Reference"]);
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
 
         h.app.run("browser.visibility", json!({"visible": false, "items": [body]})).unwrap();
-        assert_eq!(drawn(&h.app), ["Reference"], "the hidden body's decal goes with it");
+        assert_eq!(drawn(&h.app), ["Offset", "Reference"], "the hidden body's decal goes with it");
         h.app.run("browser.visibility", json!({"visible": true, "items": [body]})).unwrap();
-        assert_eq!(drawn(&h.app), ["Decal", "Reference"]);
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
 
         h.app.ui.visual_style = VisualStyle::Wireframe.index();
-        assert_eq!(drawn(&h.app), ["Reference"], "Wireframe draws no faces, so no decal");
+        assert_eq!(drawn(&h.app), ["Offset", "Reference"], "Wireframe draws no faces, so no decal");
         h.app.ui.visual_style = VisualStyle::ShadedWithEdges.index();
-        assert_eq!(drawn(&h.app), ["Decal", "Reference"]);
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
     }
 
     #[test]
