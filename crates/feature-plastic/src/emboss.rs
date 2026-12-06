@@ -994,9 +994,9 @@ fn wall_segments(plane: &Plane, regions: &[Region2], s0: f64, z0: f64, tangent: 
 /// overlaps the face's angles and is narrower than the face, the body's record turned about the
 /// axis so the face's angles centre on the span, with the face's angles read again from it (on
 /// the span's turn). `None` when the profiles keep clear of the seam, lie off the face's angles
-/// or cannot fit between them, or when a face of the turned record is not that of `rec` to
-/// `tol` (a cap off square or a wall off the axis by more, or faces numbered afresh): the wrap
-/// then goes on, or refuses, as before.
+/// or cannot fit between them, when a cylinder of the body is in more than one face, or when a
+/// face of the turned record is not that of `rec` to `tol` (a cap off square or a wall off the
+/// axis by more, or faces numbered afresh): the wrap then goes on, or refuses, as before.
 fn turned_clear(
     body: &Body,
     rec: &Brep,
@@ -1010,6 +1010,18 @@ fn turned_clear(
     let (alo, ahi) = angles;
     let (lo, hi) = (Vec2::new(alo * r + tol, f64::NEG_INFINITY), Vec2::new(ahi * r - tol, f64::INFINITY));
     if segs.iter().all(|s| clear_within(*s, lo, hi, tol, &mut 256)) {
+        return Ok(None);
+    }
+    // The turn moves only seams where each cylinder of the body is one face. A cylinder in
+    // several faces (a wall split along its axis) has edges of the design's own between them,
+    // which the turn would carry round, and the other pieces with them.
+    let cylinders: Vec<(f64, bool)> = (0..rec.faces.len())
+        .filter_map(|f| match surf_of(rec, f) {
+            Some(Surf::Cylinder { r, convex, .. }) => Some((r, convex)),
+            _ => None,
+        })
+        .collect();
+    if cylinders.iter().enumerate().any(|(i, (r, convex))| cylinders[..i].iter().any(|(s, c)| c == convex && (r - s).abs() <= tol)) {
         return Ok(None);
     }
     let (xlo, xhi) = segs.iter().map(seg_box).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l.x), b.max(h.x)));
