@@ -46,6 +46,7 @@ mod trace2d;
 pub use densify::densify;
 pub use intersect::intersect_bodies;
 pub use intersect::Curve;
+pub use intersect::CurveKind;
 pub use intersect::CurvePoint;
 pub use intersect::Intersection;
 pub use intersect::Options;

@@ -1253,6 +1253,42 @@ fn a_default_linear_dimension_keeps_clear_of_the_title_block() {
     assert_eq!(manual["record"]["offset_mm"], json!(-10.0));
 }
 
+/// A chain can flip above its points. The taller block's baseline needs both a flip and a
+/// shorter offset to bring its outer row inside the border.
+#[test]
+fn default_chain_and_baseline_sets_fit_inside_the_drawing_space() {
+    for (baseline, height, bottom, fitted_offset) in [(false, 30.0, 11.0, 10.0), (true, 251.0, 17.0, 7.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": height, "body_name": "Block"}));
+        run(&mut s, "solid.chamfer", json!({"body": "Block", "edges": [[80, 20, height]], "distance": 10}));
+        run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+        let view = run(
+            &mut s,
+            "drawing.view.base",
+            json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200.0, bottom + height * 0.5]}),
+        )["view"]
+            .clone();
+        let middle = [70.0, 0.0, height];
+        let kind = if baseline {
+            json!({"baseline": {"origin": [0, 0, 0], "targets": [middle, [80.0, 0.0, 0.0]], "direction": "horizontal"}})
+        } else {
+            json!({"chain": {"points": [[0.0, 0.0, 0.0], middle, [80.0, 0.0, 0.0]], "direction": "horizontal"}})
+        };
+        let automatic = run(&mut s, ADD, json!({"view": view, "kind": kind}));
+        let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": -10.0}));
+        let opposite = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": 10.0}));
+        let sheet = sheet_now(&s);
+        let space = s.drawing("test").unwrap().sheets[0].drawing_space().unwrap();
+        let fits = |bounds: Aabb2| space.contains(bounds.min) && space.contains(bounds.max);
+        let bounds = drawn_box(&sheet, &automatic);
+        assert!(fits(bounds), "default set {kind} draws at {bounds:?}, outside {space:?}");
+        assert_eq!(automatic["record"]["offset_mm"], json!(fitted_offset));
+        assert_eq!(manual["record"]["offset_mm"], json!(-10.0));
+        assert!(drawn_box(&sheet, &manual).min.y < 0.0);
+        assert_eq!(fits(drawn_box(&sheet, &opposite)), !baseline);
+    }
+}
+
 /// An ordinate set moved out past its view's outline keeps off the next view. The block from the front,
 /// and from the top 15 mm above it, as standard views stand about 20 mm apart: a set along the block's
 /// top corners, 10 above, would put its 60.00 over the top view. It goes 10 below instead, where
