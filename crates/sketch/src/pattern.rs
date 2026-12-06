@@ -1,8 +1,8 @@
 //! Stored parameters and stable entity ids for editing an existing sketch pattern.
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::{ConstraintKind, Curve, CurveKind, Sketch, SketchError};
 
