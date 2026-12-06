@@ -83,3 +83,15 @@ order. SHA-256 `3db2a6cfc9cc997dc0e5302f160b62ed079b3e2aa15bd91cee51b2a7feae6d6b
 It is still a stated material-proxy render. The separate
 [finite refractive fold](REFRACTIVE_FOLD_REFERENCE.md) tests total flux in
 a bounded path family against the native Radeon forward kernel.
+
+See the [pinned Cycles source comparison](CYCLES_CAUSTIC_COMPARISON.md)
+for hybrid scheduling and direct-light weighting. The bounded receipt
+gate is executable as:
+
+```sh
+python3 tools/penumbra/reference/check_mesh_energy_gate.py --tail .000002 \
+  --require-first-through retained_receipt.txt
+```
+
+This reports the known angular miss independently of ledger closure and
+of the light still pending at the depth limit.
