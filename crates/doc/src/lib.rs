@@ -77,6 +77,7 @@ pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
 mod lineage;
+pub mod material_templates;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;

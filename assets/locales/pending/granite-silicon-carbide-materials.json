@@ -1,0 +1,34 @@
+{
+  "en": {
+    "material.editor.reference_name_taken": "This name already exists in your personal materials. Choose a different name.",
+    "material.editor.reference_presets": "Material presets"
+  },
+  "ar": {
+    "material.editor.reference_name_taken": "هذا الاسم موجود بالفعل في موادك الشخصية. اختر اسمًا مختلفًا.",
+    "material.editor.reference_presets": "إعدادات المواد المسبقة"
+  },
+  "ca": {
+    "material.editor.reference_name_taken": "Aquest nom ja existeix als teus materials personals. Tria'n un altre.",
+    "material.editor.reference_presets": "Predefinicions de material"
+  },
+  "es": {
+    "material.editor.reference_name_taken": "Este nombre ya existe en tus materiales personales. Elige otro.",
+    "material.editor.reference_presets": "Preajustes de material"
+  },
+  "he": {
+    "material.editor.reference_name_taken": "השם הזה כבר קיים בחומרים האישיים שלך. יש לבחור שם אחר.",
+    "material.editor.reference_presets": "הגדרות חומר מוכנות מראש"
+  },
+  "ja": {
+    "material.editor.reference_name_taken": "この名前は個人用の材料にすでに存在します。別の名前を選んでください。",
+    "material.editor.reference_presets": "材料プリセット"
+  },
+  "vi": {
+    "material.editor.reference_name_taken": "Tên này đã có trong vật liệu cá nhân của bạn. Hãy chọn tên khác.",
+    "material.editor.reference_presets": "Thiết lập sẵn cho vật liệu"
+  },
+  "zh": {
+    "material.editor.reference_name_taken": "你的个人材料库中已有此名称。请选择其他名称。",
+    "material.editor.reference_presets": "材料预设"
+  }
+}

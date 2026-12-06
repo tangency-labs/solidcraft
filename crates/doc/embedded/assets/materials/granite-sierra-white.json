@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "designation": "Granite (Sierra White)",
+  "family": "other",
+  "sources": [
+    {
+      "id": "precision-granite-sierra-white",
+      "title": "Precision Granite, Physical Property Values: Sierra White",
+      "kind": "public_reference",
+      "reference": "https://precisiongraniteusa.com/images/physicalproperty_values.pdf"
+    }
+  ],
+  "properties": [
+    {
+      "data": {
+        "kind": "density",
+        "kg_m3": 2680.0
+      },
+      "source_id": "precision-granite-sierra-white",
+      "conditions": {
+        "state": "Sierra White; ASTM C97, 167.3 lb/ft³ converted and rounded."
+      }
+    },
+    {
+      "data": {
+        "kind": "compressive_strength",
+        "pa": 118450000.0
+      },
+      "source_id": "precision-granite-sierra-white",
+      "conditions": {
+        "state": "Sierra White; ASTM C170, 17,180 psi converted and rounded."
+      }
+    }
+  ]
+}

@@ -510,6 +510,17 @@ fn built_in() -> Library {
         }
         Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())) },
     }));
+    entries.extend(solidcraft_doc::material_templates::MATERIAL_TEMPLATES.iter().map(|template| {
+        let definition = (|| {
+            Ok(Definition::Material(LibraryMaterial {
+                name: template.name.into(),
+                density_g_cm3: template.density_g_cm3,
+                appearance: Some(LibraryLook::from_look(&template.look()?)?),
+                physical_card: Some(template.card()?),
+            }))
+        })();
+        listed(template.name, Kind::Material, template.id.into(), definition, from("crates/doc/src/material_templates.rs"))
+    }));
     refuse_duplicate_entries(&mut entries);
     let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };
     Library {
