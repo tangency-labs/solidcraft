@@ -458,3 +458,16 @@ fn a_revolve_that_joins_becomes_a_new_body_in_a_new_component() {
     assert_eq!(s.doc.component_started_by(s.doc.find_feature("J").unwrap().id), Some(component));
     assert_eq!(errors(&s), Vec::<String>::new());
 }
+
+#[test]
+fn a_new_component_made_behind_the_history_marker_still_reopens_as_new_component() {
+    let mut s = one_profile();
+    run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new", "body_name": "Later"}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let component = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let id = s.doc.find_feature("E").unwrap().id;
+    assert_eq!(s.doc.component_started_by(id), Some(component));
+    redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(s.doc.find_feature("E").unwrap().component, 0);
+}
