@@ -690,7 +690,8 @@ face keeps the turned seam. Where that shell
 is refused, the shell is made again with more seams turned (#18285). A notch cut into such a
 band's rim then counts as a hole: the rim's pieces are the loop's edges on one parallel (a circle
 about the axis), and the seam is turned clear of every other edge of the loop and its vertices
-(the notch), so that the seam's end stays on the rim. It does not move onto the notch's offset
+(the notch), and of a point where two of the rim's pieces meet off the seam (a boss touching
+the rim there), so that the seam's end stays on the rim. It does not move onto the notch's offset
 floor, and it is not a vertex of the notch's edge, whose offset, on a frustum whose notch floor
 lies inside it, ends just above the offset floor and breaks the merge of the offset faces. A
 notch edge whose angles span half a turn or more about the face's axis (a frustum's side cutting

@@ -1377,6 +1377,48 @@ fn a_frustum_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
     }
 }
 
+/// solidcraft#26777 (stress corpus S9972): the frustum r 25 at z = 0 to r 10 at z = 50 (its
+/// seam on +X, as SolidCraft's) joined to a boss r 1.2 x 2.4 standing on its top at x = `at`
+/// (its seam turned as SolidCraft's are), its side 0.00001 inside the top rim, on it or
+/// 0.00001 past it, shelled 1 in with the top open. The boss touches the rim at one point,
+/// which splits the rim into two pieces, both on the rim's circle. Since #24728 such pieces
+/// counted as no feature at all, so the seam was turned clear of nothing and the shell was
+/// refused as no manifold solid; the point where they meet is now a window the seam keeps
+/// clear of, as a feature's vertex is (0.53.0 built these).
+///
+/// Closed form: the frustum, 16250π, less its cavity, the frustum moved in by 1 (its side by
+/// √1.09 across) from z = 1 up to the open top, plus the boss less its bore, π 1.2² 2.4 −
+/// π 0.2² 1.4 (1 mm walls and top), wherever the boss stands on the top: 7359.762977507.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_frustum_with_a_boss_touching_its_top_rim_shells_open_at_the_top() {
+    crate::test_corpus::rig_fixes();
+    let inner = |z: f64| 25.0 - 0.3 * z - 1.09_f64.sqrt();
+    let (r1, r50) = (inner(1.0), inner(50.0));
+    let cavity = PI * 49.0 / 3.0 * (r1 * r1 + r1 * r50 + r50 * r50);
+    let boss = PI * 1.44 * 2.4 - PI * 0.04 * 1.4;
+    let want = PI * 16250.0 - cavity + boss;
+    assert!(
+        rel(want, 7_359.762_977_507) < 1e-12,
+        "the closed form {want}"
+    );
+    for at in [8.7, 8.79999, 8.8, 8.80001] {
+        let frustum = crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+        let body = crate::boolean::boolean(
+            frustum,
+            turned_cylinder([at, 0.0, 50.0], 1.2, 2.4),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-5 && (bx.max().z - 50.0).abs() < 1e-5 && bx.min().x < 0.0
+        });
+        shells_to(&body, &[top], 1.0, want, &format!("boss at x = {at}"));
+    }
+}
+
 /// A frustum on the z axis, r 10 at z = 0 to r 4 at z = 20 (its side falls 0.3 per mm), with
 /// everything at y > 6.8 cut away from below up to z = 10: a slot whose wall, the plane
 /// y = 6.8, runs along the frustum's side. The slot's ceiling, z = 10, is a lens of two edges
