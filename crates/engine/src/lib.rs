@@ -92,6 +92,7 @@ pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
 pub use cmd::OpenSteps;
+pub use cmd::ThicknessJob;
 pub use cmd::addition;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
@@ -779,7 +780,8 @@ pub struct Preview {
     /// are as the solver placed them, after motion links and limits, as `joint.inspect` and
     /// `joint.drive` give them. Empty when the commands posed no joint.
     pub joints: Vec<crate::schema::joints::ReachedJoint>,
-    /// Routes resolved in the same solved pose as the parts, for a preview that posed joints.
+    /// Routes resolved in the same solved pose as the parts, for a preview whose result has
+    /// cable routes: a joint it posed, or a placement it moved without posing any joint.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The document after the commands: for what a front end works out of a previewed feature
     /// (Frame Member's centrelines).
@@ -793,7 +795,7 @@ impl Preview {
         let shown_sketches = after.sketches.iter().filter(|sketch| view::sketch_shown(result, sketch.feature)).map(|sketch| sketch.feature).collect();
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
-        let routes = (!joints.is_empty() && !result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
+        let routes = (!result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
         Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
     }
 
@@ -1005,6 +1007,10 @@ pub struct Session {
     redo_watch: Option<RedoWatch>,
     /// Only a constructor running inside timeline.redefine may retain the old pattern exclusions.
     pattern_edit: Option<u64>,
+    /// A blend constructor running inside timeline.redefine only makes its feature: the trial
+    /// builds the edited feature itself at its own place right after, so building the
+    /// constructor's temporary copy too would build the same round twice.
+    pub(crate) construct_only: bool,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1159,6 +1165,10 @@ pub struct Session {
     /// brought up to date by that frame, so the gesture's next frame needn't project them again
     /// while nothing else has run (#3222).
     pub(crate) live_links: Option<(u64, Arc<Document>, u64)>,
+    /// A live sketch edit (a drag) is open: a live frame changed the design, and neither
+    /// `sketch.drag_end` nor another change to the design has come since. The features after the
+    /// sketch are as last evaluated until then (#25965).
+    pub(crate) live_drag: bool,
     /// The component new sketches and features go into (0 = the root).
     pub active_component: u64,
     /// The placement used when authoring shared component geometry.
@@ -1300,7 +1310,13 @@ pub struct Session {
     pub comb: Option<CombView>,
     /// What a Thickness analysis measured, one map a body's display mesh, kept while that mesh
     /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
-    pub(crate) thickness: std::sync::Mutex<Vec<Arc<ThicknessMap>>>,
+    /// Shared with the worker that measures them in the desktop app ([`Session::start_thickness_job`]).
+    pub(crate) thickness: Arc<std::sync::Mutex<Vec<Arc<ThicknessMap>>>>,
+    /// How many times a Thickness measurement was kept ([`Session::thickness_generation`]).
+    pub(crate) thickness_kept_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Counts the times `inspect.thickness` was run: a measurement a stopped worker keeps for an
+    /// earlier run no longer stands for one ([`ThicknessMap::request`]).
+    pub(crate) thickness_request: u64,
     /// A Thickness analysis's minimum and maximum as given when they were expressions (text), so
     /// they follow the parameters they name ([`Session::follow_thickness_limits`]); `None` for a
     /// number or no limit.
@@ -1444,9 +1460,9 @@ pub enum SurfaceAnalysis {
     /// elsewhere.
     Access { dir: Vec3 },
     /// Colour each solid body by the thickness of material behind its faces, measured into the
-    /// body along each face's inward normal to the face across ([`Session::thickness_map`]):
-    /// red at `min` mm and thinner, through green, to blue at `max` mm and thicker (twice `min`
-    /// without a `max`).
+    /// body along each face's inward normal to the face across ([`Session::thickness_map`]), on
+    /// the curvature colours' ramp: its tight colour (yellow) at `min` mm and thinner, through its
+    /// middle (tan), to its flat colour (navy) at `max` mm and thicker (twice `min` without a `max`).
     Thickness { min: f64, max: Option<f64> },
 }
 
@@ -1564,11 +1580,62 @@ pub struct ThicknessMap {
     /// it); `u32::MAX` for a position no triangle uses.
     pub face: Vec<u32>,
     /// [`ThicknessMap::thickness`] negated, as the viewport colours by
-    /// ([`solidcraft_viewport::AnalysisMode::Values`]): NaN where none was measured.
+    /// ([`solidcraft_viewport::AnalysisMode::Values`]). A position not measured takes the value
+    /// of the measured one nearest it on its own face, so a face measured at a few points is
+    /// coloured whole (display only); NaN on a face with none measured.
     pub values: Arc<Vec<f32>>,
     /// Why the body has no thicknesses at all, if it has none: a surface body, a mesh body, too
     /// many positions.
     pub skipped: Option<&'static str>,
+    /// Positions left unmeasured because the analysis's work for the body was spent (a large or
+    /// blended body: the points measured are spread over every face).
+    pub over_budget: usize,
+    /// The work the measuring did: closed-form face tests, general ray fires and rays measured by
+    /// every hit along them (see `THICKNESS_FACE_TESTS` and the others).
+    pub spent: [usize; 3],
+    /// The measurement was stopped (Esc) before it was done: kept as far as it got, and measured
+    /// again when the analysis is run again.
+    pub stopped: bool,
+    /// The run of `inspect.thickness` a stopped measurement was made for: a later run measures
+    /// the body again.
+    pub request: u64,
+}
+
+impl ThicknessMap {
+    /// Why points were left unmeasured, in words, when some were for a reason other than having
+    /// no normal or no hit there.
+    #[must_use]
+    pub fn not_measured(&self) -> Option<String> {
+        if self.stopped {
+            return Some("stopped before it was done; run Thickness Analysis again to measure the rest".to_string());
+        }
+        (self.over_budget > 0).then(|| {
+            format!(
+                "{} points were not measured, to keep the analysis to about a second: the points measured are spread over every face, and each face is coloured from its own",
+                self.over_budget
+            )
+        })
+    }
+}
+
+thread_local! {
+    /// Set on the window's thread of the desktop app ([`mark_window_thread`]).
+    static WINDOW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark the calling thread as the window's: long work asked for on it (a Thickness analysis's
+/// measuring) is left to a worker, and only what is done is answered. The browser has no worker
+/// threads: there the work stays where it is asked for (bounded as everywhere).
+pub fn mark_window_thread() {
+    if cfg!(not(target_arch = "wasm32")) {
+        WINDOW_THREAD.with(|w| w.set(true));
+    }
+}
+
+/// Whether the calling thread is the window's ([`mark_window_thread`]).
+#[must_use]
+pub fn on_window_thread() -> bool {
+    WINDOW_THREAD.with(std::cell::Cell::get)
 }
 
 /// A face Isocurve Analysis shows: the body, the picked point on the face (its face is found
@@ -1676,7 +1743,7 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Environment => M::Environment,
             SurfaceAnalysis::Access { dir } => M::Access { dir },
             // The values are the thickness negated ([`Session::thickness_map`]), so the thinnest
-            // reads as the ramp's tight end (red) and the thickest as its flat end (blue).
+            // reads as the ramp's tight end (yellow) and the thickest as its flat end (navy).
             SurfaceAnalysis::Thickness { min, max } => M::Values { low: -thickness_far(min, max), high: -min },
         }
     }
@@ -1689,6 +1756,15 @@ pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
 }
 
 /// Why a [`Session::provisional`] design refuses a command that would change, save or export it.
+/// Whether the command `id` waits for the rebuild of a [`Session::provisional`] design (it is
+/// refused there with [`PROVISIONAL_REFUSAL`], and the app runs it once the rebuild is in): every
+/// command but the view's, what the document says of itself, and those that put another design
+/// in its place.
+pub fn waits_for_rebuild(id: &str) -> bool {
+    !(id.starts_with("view.")
+        || matches!(id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover"))
+}
+
 pub const PROVISIONAL_REFUSAL: &str = "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only (no edits, picks, measurements or exports), until the rebuild is done";
 
 const MAX_UNDO: usize = 200;
@@ -1805,9 +1881,7 @@ impl Session {
         if !self.provisional {
             return None;
         }
-        let looks = spec.id.starts_with("view.")
-            || matches!(spec.id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover");
-        (!looks).then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
+        waits_for_rebuild(spec.id).then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
     }
 
     /// The model `doc`'s file kept, when it is `doc`'s evaluation and the cache is not turned off.
@@ -1856,6 +1930,7 @@ impl Session {
             redo: Vec::new(),
             redo_watch: None,
             pattern_edit: None,
+            construct_only: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -1911,6 +1986,7 @@ impl Session {
             appearance_library: None,
             linked_bodies: true,
             live_links: None,
+            live_drag: false,
             active_component: 0,
             active_occurrence_path: None,
             pending_moves: Default::default(),
@@ -1958,7 +2034,9 @@ impl Session {
             continuity: Vec::new(),
             isocurves: Vec::new(),
             comb: None,
-            thickness: std::sync::Mutex::new(Vec::new()),
+            thickness: Default::default(),
+            thickness_kept_count: Default::default(),
+            thickness_request: 0,
             thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
@@ -3777,6 +3855,13 @@ impl Session {
         self.visibility_revision += 1;
     }
 
+    /// Whether a live sketch edit (a drag) is open: from its first live frame until
+    /// `sketch.drag_end`, or until another command changes the design. A program that follows the
+    /// design is told so (`in_progress` on `design.changed`, #25965).
+    pub fn live_drag_open(&self) -> bool {
+        self.live_drag
+    }
+
     /// Revision of the document and its evaluated model within this session. Selecting or
     /// hiding an item redraws the view without changing either input.
     pub fn model_revision(&self) -> u64 {
@@ -4507,6 +4592,8 @@ impl Session {
                         self.trim_step_evaluations();
                     }
                     let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty;
+                    // A live frame opens a drag or keeps it open; any other change to the design ends it.
+                    self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
                     match live_edit {
                         Some(edit) => {
                             let sketch = edit.sketch;
@@ -4898,6 +4985,7 @@ impl Session {
             redo: Vec::new(),
             redo_watch: Some(redo_watch),
             pattern_edit: None,
+            construct_only: false,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
@@ -4959,6 +5047,7 @@ impl Session {
             appearance_library: self.appearance_library.clone(),
             linked_bodies: self.linked_bodies,
             live_links: None,
+            live_drag: false,
             active_component: self.active_component,
             active_occurrence_path: self.active_occurrence_path.clone(),
             pending_moves: self.pending_moves.clone(),
@@ -5009,7 +5098,9 @@ impl Session {
             continuity: Vec::new(),
             isocurves: Vec::new(),
             comb: None,
-            thickness: std::sync::Mutex::new(Vec::new()),
+            thickness: Default::default(),
+            thickness_kept_count: Default::default(),
+            thickness_request: 0,
             thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),

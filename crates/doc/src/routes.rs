@@ -58,12 +58,20 @@ pub struct RouteSource {
     /// native import's digest is cached, and the payload does not move with the host's joints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub records_sha256: Option<String>,
+    /// The linked source is a STEP file linked directly, whose payload the Import feature
+    /// keeps as its text: the source file is the payload, so the fingerprint above pins both
+    /// and no separate payload digest exists. False for every other source, whose exact
+    /// payload `records_sha256` must pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payload_is_file: bool,
 }
 
 impl RouteSource {
-    /// The identity can be checked without relying on an unknown source or payload.
+    /// The identity can be checked without relying on an unknown source or payload: the
+    /// fingerprint plus the pinned payload, or — for a directly linked STEP file — the
+    /// fingerprint alone, because the file is the payload.
     pub fn is_known(&self) -> bool {
-        self.fingerprint.as_ref().is_some_and(|f| !f.is_empty()) && self.records_sha256.is_some()
+        self.fingerprint.as_ref().is_some_and(|f| !f.is_empty()) && (self.records_sha256.is_some() || self.payload_is_file)
     }
 }
 
@@ -104,9 +112,13 @@ impl Document {
                 continue;
             }
             let Some(source) = self.links.get(&link) else { continue };
-            let records_sha256 = self.feature(source.feature).and_then(|feature| match &feature.kind {
-                crate::FeatureKind::Import { records: Some(records), .. } => records.digest().ok().map(|digest| digest.sha256.clone()),
-                _ => None,
+            // The exact payload the link last read: the native import's records, or — for a
+            // directly linked STEP file, which the Import feature keeps as its text — the
+            // source file itself, which the fingerprint already pins.
+            let (records_sha256, payload_is_file) = self.feature(source.feature).map_or((None, false), |feature| match &feature.kind {
+                crate::FeatureKind::Import { records: Some(records), .. } => (records.digest().ok().map(|digest| digest.sha256.clone()), false),
+                crate::FeatureKind::Import { records: None, step, .. } if !step.is_empty() && source.step_names.is_some() => (None, true),
+                _ => (None, false),
             });
             out.push(RouteSource {
                 link,
@@ -114,8 +126,22 @@ impl Document {
                 configuration: source.configuration,
                 configuration_identity: source.configuration_identity,
                 records_sha256,
+                payload_is_file,
             });
         }
         out
+    }
+
+    /// Whether `self` and `other` differ only in the saved cable routes and the shared id
+    /// counter: a route-only edit. Motion playback keeps its pre-study baseline across such
+    /// an edit (with the edit carried in); any other difference still discards it.
+    pub fn differs_only_in_routes(&self, other: &Document) -> bool {
+        if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
+            return false; // Nothing differs: the pointer check in the caller covers this.
+        }
+        let mut normalized = other.clone();
+        normalized.cable_routes.clone_from(&self.cable_routes);
+        normalized.next_id = self.next_id;
+        normalized == *self
     }
 }

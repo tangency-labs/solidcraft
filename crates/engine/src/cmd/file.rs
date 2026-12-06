@@ -1659,7 +1659,7 @@ fn import_envelope(s: &mut Session, out: &Value) -> Result<String> {
 }
 
 /// The KiCad import options a command's parameters name.
-fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
+pub(super) fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
     let mut options = solidcraft_io::KicadOptions::default();
     if let Some(v) = p.get("thickness").filter(|v| !v.is_null()) {
         let value = v.as_f64().ok_or_else(|| bad(cmd, "`thickness` must be a finite number"))?;
@@ -1802,7 +1802,7 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
     Ok(KicadRead { imported, board_path, bytes, refused: refused_folders.take() })
 }
 
-fn add_kicad(s: &mut Session, path: &str, name: Option<&str>, options: &solidcraft_io::KicadOptions, keep_link: bool) -> Result<Value> {
+pub(super) fn add_kicad(s: &mut Session, path: &str, name: Option<&str>, options: &solidcraft_io::KicadOptions, keep_link: bool) -> Result<Value> {
     add_kicad_with(s, path, name, options, keep_link, &KicadPaths::current())
 }
 
@@ -1968,10 +1968,21 @@ impl KicadPaths {
 
     /// These paths with the variables of the project beside `board_path`. A project that is
     /// missing, refused or malformed defines none.
+    ///
+    /// The project is looked for in the case the board's own extension is written in, then the
+    /// other one: a case-sensitive filesystem has `DEMO.KICAD_PRO` beside `DEMO.KICAD_PCB` only.
     fn for_board(&self, board_path: &str) -> Self {
-        let project = std::path::Path::new(board_path).with_extension("kicad_pro").to_string_lossy().into_owned();
-        let bytes = solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20));
-        Self { project: bytes.map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
+        let board = std::path::Path::new(board_path);
+        let upper = board.extension().is_some_and(|e| e.to_str().is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb") && e != "kicad_pcb"));
+        let names = if upper { ["KICAD_PRO", "kicad_pro"] } else { ["kicad_pro", "KICAD_PRO"] };
+        let project = names
+            .iter()
+            .map(|extension| board.with_extension(extension).to_string_lossy().into_owned())
+            .find(|path| solidcraft_io::vfs::is_file(path));
+        let bytes = project.map(|project| {
+            solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20))
+        });
+        Self { project: bytes.and_then(std::result::Result::ok).map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -2495,9 +2506,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         provisional.disk = disk;
         show(provisional);
     }
-    drop(file.stale);
     let opened = Session::opened_validating(doc, file.model.as_ref(), s.validation()).located_with(Some(path), checked.chain.clone());
-    opened_design(s, opened, path, read_only, disk, checked, linked)
+    opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref())
 }
 
 /// `doc.open` with a drawing file (`.scdwg`): the design it draws opens as `doc.open` opens it,
@@ -2625,6 +2635,7 @@ struct OpenChecks {
 
 /// `doc.open` of a design: `opened`, the design read from `path` and evaluated, takes `s`'s
 /// place, and the reply says what it is.
+#[allow(clippy::too_many_arguments)]
 fn opened_design(
     s: &mut Session,
     opened: Session,
@@ -2633,6 +2644,7 @@ fn opened_design(
     disk: Option<solidcraft_io::design_lock::FileStamp>,
     checked: OpenChecks,
     linked: Vec<String>,
+    saved: Option<&solidcraft_doc::SavedModel>,
 ) -> Result<Value> {
     s.replace_design(opened);
     s.disk = disk;
@@ -2648,6 +2660,8 @@ fn opened_design(
         s.doc_mut().print_faces.clear();
         s.mark_saved();
     }
+    // A saved model another build computed: a body the rebuild changed is kept as it was saved.
+    let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the
@@ -2676,7 +2690,7 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc.load_warnings.iter().cloned().chain(linked).collect(),
+            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).collect(),
             stale_lock,
         ),
         link_warning: checked.link_warning,
@@ -2726,9 +2740,9 @@ fn reply(result: OpenResult) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| EngineError::Other(format!("doc.open: {e}")))
 }
 
-/// What `doc.open` takes from the reply of the command that did the work (`from`).
-fn reply_from<T: serde::de::DeserializeOwned>(reply: Value, from: &str) -> Result<T> {
-    serde_json::from_value(reply).map_err(|e| EngineError::Other(format!("doc.open: the reply of {from}: {e}")))
+/// What a command takes from the reply of the command that did the work (`from`).
+pub(super) fn reply_from<T: serde::de::DeserializeOwned>(reply: Value, from: &str) -> Result<T> {
+    serde_json::from_value(reply).map_err(|e| EngineError::Other(format!("the reply of {from} cannot be read: {e}")))
 }
 
 /// What `sketch.insert_dxf` and `sketch.insert_svg` reply, as far as `doc.open` passes it on.
@@ -5650,6 +5664,35 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The project is looked for beside a board written in capitals too: a case-sensitive
+    /// filesystem has `BOARD.KICAD_PRO` there, not `BOARD.kicad_pro` (#26309).
+    #[test]
+    fn an_uppercase_project_supplies_its_variables_to_its_board() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-upper-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (project, library) = (base.join("hw"), base.join("hw").join("lib"));
+        for dir in [&project, &library] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(library.join("part.wrl"), b"#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }").unwrap();
+        let board = project.join("BOARD.KICAD_PCB");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\")
+    (model \"${SC_TEST_UPPER_LIB}/part.wrl\")))",
+        )
+        .unwrap();
+        std::fs::write(project.join("BOARD.KICAD_PRO"), r#"{"text_variables": {"SC_TEST_UPPER_LIB": "${KIPRJMOD}/lib"}}"#).unwrap();
+        let mut s = Session::default();
+        let options = solidcraft_io::KicadOptions::default();
+        let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_UPPER_LIB"), "{warnings}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The shell beats the project and the project beats KiCad's own table; variables that name
     /// each other, without end or many times over, are an error; a damaged project defines none.
     #[test]
@@ -7080,6 +7123,114 @@ Shape { geometry Box { size 2 2 2 } }",
         }
         assert!(!copy.exists() && !stl.exists());
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
+    }
+
+    /// The model a design file keeps, computed by another build, as `doc.open` reads it: the
+    /// bytes of `doc` saved with `saved` as its model cache, stamped as another build's.
+    fn with_stale_model(dir: &std::path::Path, name: &str, doc: &Document, saved: &solidcraft_doc::SavedModel) -> std::path::PathBuf {
+        use std::io::{Read as _, Write as _};
+        let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let entry_name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if entry_name == "cache/model.json" {
+                let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+                data = serde_json::to_vec(&manifest).unwrap();
+            }
+            zip.start_file(entry_name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.finish().unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, out.into_inner()).unwrap();
+        path
+    }
+
+    fn volumes(s: &Session) -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
+    }
+
+    /// A design opened from a model another build saved, whose rebuild here gives a body another
+    /// shape, keeps the body as it was saved (the model the user saw): a Remove feature and a base
+    /// feature holding the saved B-rep, one undo step that gives the rebuilt body back, an unsaved
+    /// design, and a warning naming the body and what differed. A rebuild that matches changes
+    /// nothing.
+    #[test]
+    fn a_rebuild_that_differs_from_the_saved_model_keeps_the_saved_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        let rebuilt = volumes(&s);
+        // The same timeline, built as the other build built it: 40 tall.
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+        other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
+        let as_saved = volumes(&other);
+        assert!((as_saved[0].1 - rebuilt[0].1).abs() > 1.0);
+
+        // The rebuild matches the saved model: the design opens as it is, nothing to undo.
+        let same = with_stale_model(dir.path(), "same.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": same})).unwrap();
+        assert_eq!(opened.doc.features.len(), 2, "{reply}");
+        assert!(opened.undo.is_empty() && !opened.is_dirty());
+        assert!(reply.get("warnings").is_none(), "{reply}");
+
+        // It differs: the saved model wins.
+        let differs = with_stale_model(dir.path(), "differs.sc", &s.doc, &other.model.saved(&other.doc).unwrap());
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": differs})).unwrap();
+        let names: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Fillet1", "Remove Block", "Block Saved Model"], "{reply}");
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+        let kept = volumes(&opened);
+        assert_eq!(kept.len(), 1);
+        assert!((kept[0].1 - as_saved[0].1).abs() < 1e-6, "{kept:?} {as_saved:?}");
+        let saved_state = other.model.state();
+        assert!(crate::cmd::open_saved_model::difference(saved_state.body("Block").unwrap(), opened.model.state().body("Block")).is_none());
+        let warning = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(warning.contains("Block") && warning.contains("Undo") && warning.contains("Block Saved Model"), "{warning}");
+        assert!(warning.contains("volume"), "says what differed: {warning}");
+        assert!(opened.is_dirty(), "keeping the saved model is a change to save");
+        assert_eq!(opened.undo.len(), 1, "one undo step");
+        // Editable at once, and Undo gives the rebuilt body.
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(opened.doc.features.len(), 2);
+        assert!((volumes(&opened)[0].1 - rebuilt[0].1).abs() < 1e-6);
+        opened.execute("edit.redo", &json!({})).unwrap();
+        assert!((volumes(&opened)[0].1 - as_saved[0].1).abs() < 1e-6);
+
+        // Saved and opened again (by this build), the kept body stays as it was saved.
+        let again = dir.path().join("again.sc");
+        opened.execute("file.save_as", &json!({"path": again})).unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path": again})).unwrap();
+        reopened.model = solidcraft_doc::Model::default();
+        reopened.refresh();
+        assert!((volumes(&reopened)[0].1 - as_saved[0].1).abs() < 1e-6);
+
+        // Hostile: a saved model with a body the timeline no longer builds at all, and one the
+        // design never had: each comes back as it was saved, nothing panics.
+        let mut extra = Session::default();
+        extra.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        extra.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        extra
+            .execute("solid.box", &json!({"body_name": "Ghost", "corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}))
+            .unwrap();
+        let hostile = with_stale_model(dir.path(), "hostile.sc", &s.doc, &extra.model.saved(&extra.doc).unwrap());
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": hostile})).unwrap();
+        let names: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Fillet1", "Ghost Saved Model"], "Block matches; Ghost is brought back: {reply}");
+        assert!(reply["warnings"].to_string().contains("Ghost"), "{reply}");
+        assert_eq!(opened.model.state().bodies.len(), 2);
     }
 
     #[test]
