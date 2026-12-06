@@ -850,6 +850,57 @@ fn saved_state_reentry_refuses_when_original_row_was_deleted() {
 }
 
 #[test]
+fn reentry_refuses_while_clean_part_has_pending_host_save() {
+    let mut f = assembly("config-reenter-clean-host-save");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    let short_comp = f.app.run("component.insert_design", json!({"path": f.plate_file, "configuration": "Short", "translate": [0, 100, 0]})).unwrap()
+        ["component"]
+        .as_u64()
+        .unwrap();
+    let saved_comp =
+        f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 200, 0]})).unwrap()["component"].as_u64().unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
+    let tx = std::sync::Mutex::new(tx);
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.lock().unwrap().send(done_tx).unwrap();
+        done_rx
+    }));
+
+    // Enter Long cleanly, start a host save on the clean Long part, then switch back to assembly.
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(!f.app.session.is_dirty());
+    crate::toolbar::save(&mut f.app);
+    let done_tx = rx.try_recv().expect("host save started");
+    crate::documents::switch(&mut f.app, 0);
+
+    // Re-entering via Saved-state or Short must refuse while the Long host save is in flight.
+    for target in [saved_comp, short_comp] {
+        let err = enter(&mut f.app, target, None, false).unwrap_err();
+        assert!(err.contains("Save or switch"), "{err}");
+    }
+
+    // Even if attach runs with a staged Saved-state context while the host save is pending, it
+    // rolls back cleanly and keeps the original Short restoration record intact.
+    let (mut ctx, _) = prepare(&mut f.app, f.plate, None, false).unwrap();
+    ctx.configuration = None;
+    f.app.edit_in_place.pending = Some(ctx);
+    assert!(crate::documents::reuse_path(&mut f.app, &f.plate_file.to_string_lossy()).unwrap());
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, is_err)| *is_err && s.contains("Save or switch")), "{:?}", f.app.status);
+
+    // Completing the Long host save preserves disk_needs_save on the background part tab.
+    done_tx.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    crate::documents::switch(&mut f.app, 1);
+    assert!(context(&f.app).restore.as_ref().is_some_and(|r| r.disk_needs_save));
+}
+
+#[test]
 fn a_linked_component_is_edited_in_place_and_finish_editing_updates_the_assembly() {
     let mut f = assembly("finish");
     double_click_component(&mut f.app, json!({"component": f.plate}));
