@@ -79,7 +79,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
     let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
     let secs = arg("--timeout").map(|t| t.parse::<u64>().map_err(|e| format!("--timeout: {e}"))).transpose()?.unwrap_or(DEFAULT_TIMEOUT_S);
     let jobs = arg("--jobs").map(|j| j.parse::<usize>().map_err(|e| format!("--jobs: {e}"))).transpose()?.unwrap_or(4).clamp(1, 32);
-    let kernel = arg("--kernel").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    let kernel = arg("--kernel").map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && !k.starts_with("--"));
     if rest.contains(&"--kernel") && kernel.is_none() {
         return Err("--kernel needs a kernel's name (SOLIDCRAFT_KERNEL's: loopback, probe, …)".into());
     }
