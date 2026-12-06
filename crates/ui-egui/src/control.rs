@@ -953,6 +953,16 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
             if req.method == "ui.intent" {
+                // A scoped caller is authorised against the active design only. An intent that
+                // switches or loads a design would let the rest of its batch run on another one.
+                if stored.is_some()
+                    && let Some(c) = app
+                        .intent_commands(&p)
+                        .iter()
+                        .find_map(|step| switches_design(step).or_else(|| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id))))
+                {
+                    return err(format!("ui.intent: an intent runs {c}, which changes the active design; send it through engine.execute"));
+                }
                 return match app.post_module_intents(ctx, &p, req.reply.clone()) {
                     Ok(()) => {
                         // A caller with folders is authorised against this design and scope only:
@@ -2933,6 +2943,29 @@ pub(crate) mod tests {
             );
             assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
         }
+    }
+
+    #[test]
+    fn control_scoped_intent_refuses_a_design_switch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frame();
+        let all = describe_before_paint(&h, true).to_string();
+        // Any catalog action that loads a file or switches designs will do.
+        let ids: Vec<String> = ["file.insert_step", "file.insert_mesh", "doc.open", "view.next_tab", "document.close"]
+            .iter()
+            .filter_map(|c| {
+                let needle = format!(r#""command":{{"id":"{c}""#);
+                let at = all.find(&needle)?;
+                let start = all[..at].rfind(r#""id":"catalog/"#)? + 6;
+                Some(all[start..start + all[start..].find('"')?].to_string())
+            })
+            .collect();
+        let Some(node) = ids.first() else { panic!("no design-changing catalog action") };
+        let intent = json!({"node":node,"instance":{"module":"catalog","instance":0},"act":"activate","phase":"commit",
+            "allow_paths":[std::env::temp_dir().to_string_lossy()]});
+        let reply = h.call("ui.intent", intent);
+        assert!(reply.to_string().contains("changes the active design"), "{reply}");
     }
 
     #[test]
