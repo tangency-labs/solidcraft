@@ -422,7 +422,9 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, format!("`max` must be more than `min` and less than {MAX_THICKNESS} mm")));
     }
-    // A measurement stopped before it was done (Esc) is measured again when asked for again.
+    // A measurement stopped before it was done (Esc) is measured again when asked for again,
+    // and one a stopped worker keeps after this no longer stands for a measurement.
+    s.thickness_request += 1;
     s.thickness.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|m| !m.stopped);
     // The bodies as the view shows them: a moved occurrence's where it stands.
     let st = s.world_state()?;
@@ -439,7 +441,8 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
     let mut measuring = Vec::new();
     for (k, b) in measured.iter().enumerate() {
         let budget = shares.get(k).copied().unwrap_or_else(|| ThicknessBudget::share(1));
-        let map = if window { s.thickness_kept(b) } else { Some(s.thickness_map_within(b, budget)) };
+        // A body with nothing to measure (not a closed solid) says so at once, on any thread.
+        let map = if window && measurable(b) { s.thickness_kept(b) } else { Some(s.thickness_map_within(b, budget)) };
         match map {
             Some(m) => bodies.push(body_thickness(&m, min, max)),
             None => measuring.push(b.name.clone()),
@@ -500,10 +503,10 @@ pub(crate) struct ThicknessBudget {
 
 impl ThicknessBudget {
     /// One body's share when the analysis measures `bodies` solid bodies: an even split. Over
-    /// all of them (at most [`MAX_BODIES`]) it never passes the analysis's own.
+    /// all of them it never passes the analysis's own.
     #[must_use]
     pub(crate) fn share(bodies: usize) -> ThicknessBudget {
-        let n = bodies.clamp(1, MAX_BODIES);
+        let n = bodies.max(1);
         ThicknessBudget { face_tests: THICKNESS_FACE_TESTS / n, general_rays: THICKNESS_GENERAL_RAYS / n, slow_rays: THICKNESS_SLOW_RAYS / n }
     }
 
@@ -531,14 +534,13 @@ impl ThicknessBudget {
     }
 }
 
-/// The share of a Thickness analysis's work each of `bodies` (the ones it measures, at most
-/// [`MAX_BODIES`]) may do ([`ThicknessBudget::shares`]): a body that is not a closed solid needs
+/// The share of a Thickness analysis's work each of `bodies` (the ones it measures) may do ([`ThicknessBudget::shares`]): a body that is not a closed solid needs
 /// none.
 fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody]) -> Vec<ThicknessBudget> {
     let needs: Vec<usize> = bodies
         .iter()
         .map(|b| {
-            if b.body.is_mesh() || !b.is_closed() {
+            if !measurable(b) {
                 return 0;
             }
             let faces = solidcraft_kernel::query::Query::of(&b.body).record().faces.len();
@@ -612,8 +614,15 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .find(|m| m.body == b.name && std::sync::Arc::ptr_eq(&m.mesh, &mesh))
+            .find(|m| m.body == b.name && std::sync::Arc::ptr_eq(&m.mesh, &mesh) && !(m.stopped && m.request != self.thickness_request))
             .cloned()
+    }
+
+    /// Changes whenever a Thickness analysis's measurement is kept for this session, here or on a
+    /// worker: a view that colours by them draws its scene again when it changes.
+    #[must_use]
+    pub fn thickness_generation(&self) -> u64 {
+        self.thickness_kept_count.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The thickness of material behind body `b` at points of its display mesh
@@ -627,9 +636,9 @@ impl Session {
             return self.thickness_kept(b);
         }
         let budget = self.world_state().ok().and_then(|st| {
-            let measured: Vec<&solidcraft_doc::ModelBody> = self.thickness_bodies(&st).into_iter().take(MAX_BODIES).collect();
-            let k = measured.iter().position(|m| m.name == b.name)?;
-            thickness_shares(&measured).get(k).copied()
+            let shown = self.thickness_bodies(&st);
+            let k = shown.iter().position(|m| m.name == b.name)?;
+            thickness_shares(&shown).get(k).copied()
         });
         let budget = budget.unwrap_or_else(|| ThicknessBudget::share(1));
         Some(self.thickness_map_within(b, budget))
@@ -645,7 +654,7 @@ impl Session {
         if solidcraft_doc::progress::cancelled() {
             return made;
         }
-        keep_thickness(&self.thickness, made.clone());
+        keep_thickness(&Kept { maps: self.thickness.clone(), count: self.thickness_kept_count.clone() }, made.clone());
         made
     }
 
@@ -679,7 +688,7 @@ impl Session {
             return false;
         }
         let Ok(st) = self.world_state() else { return false };
-        self.thickness_bodies(&st).iter().take(MAX_BODIES).any(|b| b.is_closed() && self.thickness_kept(b).is_none())
+        self.thickness_bodies(&st).iter().any(|b| measurable(b) && self.thickness_kept(b).is_none())
     }
 
     /// Measure the shown solid bodies a Thickness analysis has no measurement of yet on a worker
@@ -693,36 +702,36 @@ impl Session {
             return None;
         }
         let st = self.world_state().ok()?;
-        let measured: Vec<&solidcraft_doc::ModelBody> = self.thickness_bodies(&st).into_iter().take(MAX_BODIES).collect();
-        let shares = thickness_shares(&measured);
-        let wanted: Vec<(String, ThicknessBudget)> = measured
-            .iter()
-            .zip(shares)
-            .filter(|(b, _)| b.is_closed() && self.thickness_kept(b).is_none())
-            .map(|(b, share)| (b.name.clone(), share))
-            .collect();
-        ThicknessJob::start(st, wanted, self.thickness.clone())
+        // Every shown solid is coloured, past the 64 a report names too; the work is shared
+        // over all of them (on the worker: it reads their faces).
+        let shown = self.thickness_bodies(&st);
+        let all: Vec<String> = shown.iter().map(|b| b.name.clone()).collect();
+        let wanted: Vec<String> = shown.iter().filter(|b| measurable(b) && self.thickness_kept(b).is_none()).map(|b| b.name.clone()).collect();
+        let kept = Kept { maps: self.thickness.clone(), count: self.thickness_kept_count.clone() };
+        ThicknessJob::start(st, all, wanted, self.thickness_request, kept)
     }
 }
 
 /// Keep `made` beside the measurements already kept. A map is kept while something else holds
 /// its mesh: the model, or an undo step (whose mesh is much larger than the map), so every body
 /// shown keeps its own however many.
-fn keep_thickness(kept: &std::sync::Mutex<Vec<std::sync::Arc<crate::ThicknessMap>>>, made: std::sync::Arc<crate::ThicknessMap>) {
-    let mut maps = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn keep_thickness(kept: &Kept, made: std::sync::Arc<crate::ThicknessMap>) {
+    let mut maps = kept.maps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     maps.retain(|m| std::sync::Arc::strong_count(&m.mesh) > 1 && !(m.body == made.body && std::sync::Arc::ptr_eq(&m.mesh, &made.mesh)));
     maps.push(made);
-    THICKNESS_KEPT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    kept.count.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-/// Bumped each time a Thickness analysis's measurement is kept ([`thickness_generation`]).
-static THICKNESS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A session's kept Thickness measurements and how many times one was kept
+/// ([`Session::thickness_generation`]), shared with the worker that measures for it.
+struct Kept {
+    maps: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<crate::ThicknessMap>>>>,
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
 
-/// Changes whenever a Thickness analysis's measurement is kept, here or on a worker: a view
-/// that colours by them draws its scene again when it changes.
-#[must_use]
-pub fn thickness_generation() -> u64 {
-    THICKNESS_KEPT.load(std::sync::atomic::Ordering::Acquire)
+/// Whether body `b` has exact faces with material behind them to measure: a closed solid.
+fn measurable(b: &solidcraft_doc::ModelBody) -> bool {
+    b.is_closed() && !b.body.is_mesh()
 }
 
 /// A Thickness analysis measuring bodies on a worker thread ([`Session::start_thickness_job`]).
@@ -738,31 +747,32 @@ pub struct ThicknessJob {
 
 impl ThicknessJob {
     #[cfg(not(target_arch = "wasm32"))]
-    fn start(
-        st: std::sync::Arc<solidcraft_doc::ModelState>,
-        names: Vec<(String, ThicknessBudget)>,
-        kept: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<crate::ThicknessMap>>>>,
-    ) -> Option<ThicknessJob> {
+    fn start(st: std::sync::Arc<solidcraft_doc::ModelState>, all: Vec<String>, names: Vec<String>, request: u64, kept: Kept) -> Option<ThicknessJob> {
         use std::sync::atomic::Ordering;
         let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = ThicknessJob { progress: progress.clone(), done: done.clone(), total: names.len(), finished: finished.clone() };
         let spawned = std::thread::Builder::new().name("thickness".into()).spawn(move || {
+            let body = |name: &String| st.bodies.iter().find(|b| &b.name == name);
+            let shown: Vec<&solidcraft_doc::ModelBody> = all.iter().filter_map(body).collect();
+            let shares = thickness_shares(&shown);
+            let share = |name: &String| shown.iter().position(|b| &b.name == name).and_then(|k| shares.get(k).copied());
             // The bodies are shared out over a few threads of their own, each taking the next.
             let workers = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, MAX_THICKNESS_WORKERS)).min(names.len().max(1));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let measure = || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     solidcraft_doc::progress::watch_nested(Some(progress.clone()), || {
-                        while let Some((name, budget)) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(b) = st.bodies.iter().find(|b| &b.name == name) else {
+                        while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let (Some(b), Some(budget)) = (body(name), share(name)) else {
                                 done.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-                            let mut map = if progress.is_cancelled() { stopped_map(b, b.mesh()) } else { measure_thickness(b, b.mesh(), *budget) };
+                            let mut map = if progress.is_cancelled() { stopped_map(b, b.mesh()) } else { measure_thickness(b, b.mesh(), budget) };
                             // Stopped part way: kept as far as it got, and measured again when asked.
                             map.stopped |= progress.is_cancelled();
+                            map.request = request;
                             keep_thickness(&kept, std::sync::Arc::new(map));
                             done.fetch_add(1, Ordering::Relaxed);
                         }
@@ -784,8 +794,10 @@ impl ThicknessJob {
     #[cfg(target_arch = "wasm32")]
     fn start(
         _st: std::sync::Arc<solidcraft_doc::ModelState>,
-        _names: Vec<(String, ThicknessBudget)>,
-        _kept: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<crate::ThicknessMap>>>>,
+        _all: Vec<String>,
+        _names: Vec<String>,
+        _request: u64,
+        _kept: Kept,
     ) -> Option<ThicknessJob> {
         None
     }
@@ -823,6 +835,7 @@ fn stopped_map(b: &solidcraft_doc::ModelBody, mesh: std::sync::Arc<solidcraft_ge
         over_budget: 0,
         spent: [0; 3],
         stopped: true,
+        request: 0,
     }
 }
 
@@ -1062,7 +1075,7 @@ fn measure_thickness(b: &solidcraft_doc::ModelBody, mesh: std::sync::Arc<solidcr
         }
     }
     let values = std::sync::Arc::new(display_values(&mesh, &thickness, &face));
-    crate::ThicknessMap { body: b.name.clone(), mesh, thickness, face, values, skipped, over_budget, spent, stopped: false }
+    crate::ThicknessMap { body: b.name.clone(), mesh, thickness, face, values, skipped, over_budget, spent, stopped: false, request: 0 }
 }
 
 /// The way into the material at each of `chosen`, positions of `positions` on face `face[i]` of
@@ -1389,7 +1402,7 @@ impl Summary {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{MAX_BODIES, THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, measuring_order, spread_order};
+    use super::{THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, measuring_order, spread_order};
     use crate::{Session, SurfaceAnalysis};
 
     fn boxed(s: &mut Session, size: f64) {
@@ -2457,7 +2470,7 @@ mod tests {
     fn a_thickness_budget_is_shared_over_the_bodies() {
         for n in [0, 1, 2, 7, 25, 64, 65, 10_000] {
             let share = ThicknessBudget::share(n);
-            let bodies = n.clamp(1, MAX_BODIES);
+            let bodies = n.max(1);
             assert!(share.face_tests * bodies <= THICKNESS_FACE_TESTS, "{n}");
             assert!(share.general_rays * bodies <= THICKNESS_GENERAL_RAYS, "{n}");
             assert!(share.slow_rays * bodies <= THICKNESS_SLOW_RAYS, "{n}");
@@ -2554,6 +2567,15 @@ mod tests {
             let out = s.execute("inspect.thickness", &json!({})).unwrap();
             assert_eq!(out["measuring"], json!(stopped), "{out}");
             assert!(s.thickness_wanted());
+            // Run again while a stopped worker is still finishing: what it keeps after the run
+            // is for the run before, so it does not stand for a measurement.
+            let job = s.start_thickness_job().expect("a worker measures the rest");
+            job.cancel();
+            s.execute("inspect.thickness", &json!({})).unwrap();
+            wait_for(&job);
+            let st = s.model.state();
+            assert!(st.bodies.iter().filter_map(|b| s.thickness_kept(b)).all(|m| !m.stopped), "a late stopped map is not taken");
+            assert_eq!(s.thickness_wanted(), st.bodies.iter().any(|b| s.thickness_kept(b).is_none()));
         });
     }
 

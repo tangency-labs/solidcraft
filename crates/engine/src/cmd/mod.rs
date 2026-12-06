@@ -392,7 +392,7 @@ mod split_files;
 pub mod state;
 mod surface;
 mod surface_analysis;
-pub use surface_analysis::{ThicknessJob, thickness_generation};
+pub use surface_analysis::ThicknessJob;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;

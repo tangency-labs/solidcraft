@@ -1337,7 +1337,7 @@ fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collec
     thickness.hash(&mut h);
     // Measured beside the window ([`crate::thickness_job`]): each body measured draws the scene again.
     if thickness {
-        solidcraft_engine::thickness_generation().hash(&mut h);
+        app.session.thickness_generation().hash(&mut h);
     }
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
@@ -1968,7 +1968,8 @@ fn thickness_of(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> Option
         return None;
     }
     // Measured beside the window ([`crate::thickness_job`]): only what is done is shown.
-    app.session.thickness_map(b).filter(|m| m.skipped.is_none())
+    // A body stopped before any point of it was measured draws as it is (from its plan).
+    app.session.thickness_map(b).filter(|m| m.skipped.is_none() && m.values.iter().any(|v| v.is_finite()))
 }
 
 /// The move a Move dialog's earlier types made to body `name`, if it is one they moved

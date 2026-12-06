@@ -115,7 +115,6 @@ pub use cmd::shown_scope_for;
 pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
-pub use cmd::thickness_generation;
 pub use cmd::use_import_cache_dir;
 pub use cmd::use_step_import_store;
 pub use edit_start::EditStart;
@@ -1304,6 +1303,11 @@ pub struct Session {
     /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
     /// Shared with the worker that measures them in the desktop app ([`Session::start_thickness_job`]).
     pub(crate) thickness: Arc<std::sync::Mutex<Vec<Arc<ThicknessMap>>>>,
+    /// How many times a Thickness measurement was kept ([`Session::thickness_generation`]).
+    pub(crate) thickness_kept_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Counts the times `inspect.thickness` was run: a measurement a stopped worker keeps for an
+    /// earlier run no longer stands for one ([`ThicknessMap::request`]).
+    pub(crate) thickness_request: u64,
     /// A Thickness analysis's minimum and maximum as given when they were expressions (text), so
     /// they follow the parameters they name ([`Session::follow_thickness_limits`]); `None` for a
     /// number or no limit.
@@ -1583,6 +1587,9 @@ pub struct ThicknessMap {
     /// The measurement was stopped (Esc) before it was done: kept as far as it got, and measured
     /// again when the analysis is run again.
     pub stopped: bool,
+    /// The run of `inspect.thickness` a stopped measurement was made for: a later run measures
+    /// the body again.
+    pub request: u64,
 }
 
 impl ThicknessMap {
@@ -2010,6 +2017,8 @@ impl Session {
             isocurves: Vec::new(),
             comb: None,
             thickness: Default::default(),
+            thickness_kept_count: Default::default(),
+            thickness_request: 0,
             thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
@@ -5061,6 +5070,8 @@ impl Session {
             isocurves: Vec::new(),
             comb: None,
             thickness: Default::default(),
+            thickness_kept_count: Default::default(),
+            thickness_request: 0,
             thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
