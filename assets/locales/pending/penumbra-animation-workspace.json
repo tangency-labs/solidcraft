@@ -13,7 +13,13 @@
     "animation.workspace.export_cad": "CAD viewport",
     "animation.workspace.export_scene": "Use scene lighting",
     "animation.workspace.export_mp4": "Export MP4…",
-    "animation.workspace.export_current_view": "Current camera (no saved shot)"
+    "animation.workspace.export_current_view": "Current camera (no saved shot)",
+    "animation.workspace.video_cancelling": "Cancelling…",
+    "animation.workspace.video_encoding": "Finishing the MP4…",
+    "animation.workspace.video_paused": "Paused",
+    "animation.workspace.video_pausing": "Pausing…",
+    "animation.workspace.video_remaining": "Time remaining",
+    "animation.workspace.video_resume": "Resume"
   },
   "ar": {
     "animation.workspace.empty": "لا يوجد مقطع محفوظ",
@@ -66,7 +72,13 @@
     "animation.workspace.export_cad": "Vista CAD",
     "animation.workspace.export_scene": "Fes servir la il·luminació de l’escena",
     "animation.workspace.export_mp4": "Exporta MP4…",
-    "animation.workspace.export_current_view": "Càmera actual (sense presa desada)"
+    "animation.workspace.export_current_view": "Càmera actual (sense presa desada)",
+    "animation.workspace.video_cancelling": "Cancel·lant…",
+    "animation.workspace.video_encoding": "Finalitzant l’MP4…",
+    "animation.workspace.video_paused": "En pausa",
+    "animation.workspace.video_pausing": "Posant en pausa…",
+    "animation.workspace.video_remaining": "Temps restant",
+    "animation.workspace.video_resume": "Reprèn"
   },
   "cs": {
     "animation.workspace.empty": "Žádný uložený klip",
@@ -135,7 +147,13 @@
     "animation.workspace.export_cad": "Vista CAD",
     "animation.workspace.export_scene": "Usar la iluminación de la escena",
     "animation.workspace.export_mp4": "Exportar MP4…",
-    "animation.workspace.export_current_view": "Cámara actual (sin toma guardada)"
+    "animation.workspace.export_current_view": "Cámara actual (sin toma guardada)",
+    "animation.workspace.video_cancelling": "Cancelando…",
+    "animation.workspace.video_encoding": "Finalizando el MP4…",
+    "animation.workspace.video_paused": "En pausa",
+    "animation.workspace.video_pausing": "Pausando…",
+    "animation.workspace.video_remaining": "Tiempo restante",
+    "animation.workspace.video_resume": "Reanudar"
   },
   "eu": {
     "animation.workspace.empty": "Ez dago gordetako klipik",

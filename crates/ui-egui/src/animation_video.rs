@@ -6,12 +6,13 @@ use solidcraft_engine::doc::render_settings::{GpuJob, RenderJob, RenderSetup};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const FPS: u32 = 24;
 const POLL: Duration = Duration::from_millis(40);
@@ -58,18 +59,86 @@ impl Drop for Workspace {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Telemetry {
+    done: usize,
+    frame: f32,
+    active_frame_s: f64,
+    parked: bool,
+    encoding: bool,
+}
+
+#[derive(Default)]
+struct JobControl {
+    cancelled: AtomicBool,
+    pause_requested: AtomicBool,
+    status: Mutex<Telemetry>,
+}
+
+impl JobControl {
+    fn record(&self, edit: impl FnOnce(&mut Telemetry)) {
+        edit(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn snapshot(&self) -> Telemetry {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn requested(&self) -> bool {
+        self.pause_requested.load(Ordering::Acquire)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn wait_at_boundary(&self) -> Result<()> {
+        check(&self.cancelled)?;
+        while self.requested() {
+            self.record(|s| s.parked = true);
+            check(&self.cancelled)?;
+            std::thread::sleep(POLL);
+        }
+        self.record(|s| s.parked = false);
+        check(&self.cancelled)
+    }
+
+    fn complete_frame(&self, index: usize, active_s: f64) {
+        self.record(|s| {
+            s.done = index + 1;
+            s.frame = 0.0;
+            s.active_frame_s = if index == 0 { active_s } else { 0.75 * s.active_frame_s + 0.25 * active_s };
+        });
+    }
+}
+
+pub(crate) struct Progress {
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    pub(crate) fraction: f32,
+    pub(crate) remaining: Option<Duration>,
+    pub(crate) pausing: bool,
+    pub(crate) paused: bool,
+    pub(crate) cancelling: bool,
+    pub(crate) encoding: bool,
+}
+
 pub(crate) struct Task {
-    cancel: Arc<AtomicBool>,
-    done: Arc<AtomicUsize>,
+    control: Arc<JobControl>,
     total: usize,
     rx: mpsc::Receiver<Result<String>>,
 }
 impl Task {
     pub(crate) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.control.cancelled.store(true, Ordering::Release);
     }
-    pub(crate) fn progress(&self) -> (usize, usize) {
-        (self.done.load(Ordering::Acquire), self.total)
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.control.pause_requested.store(paused, Ordering::Release);
+    }
+
+    pub(crate) fn progress(&self) -> Progress {
+        progress(&self.control, self.total)
     }
     pub(crate) fn poll(&self) -> Option<Result<String>> {
         match self.rx.try_recv() {
@@ -79,6 +148,28 @@ impl Task {
         }
     }
 }
+fn progress(control: &JobControl, total: usize) -> Progress {
+    let s = control.snapshot();
+    let pausing = control.requested();
+    let cancelling = control.cancelled();
+    let completed = (s.done as f64 + f64::from(s.frame)).min(total as f64);
+    // Wait for two whole frame costs. Preparation/GPU waits count; time
+    // parked does not. This is a forecast, not an encoding deadline.
+    let remaining = (s.done >= 2 && s.done < total && !pausing && !s.parked && !cancelling && !s.encoding)
+        .then(|| Duration::try_from_secs_f64((total as f64 - completed) * s.active_frame_s).ok())
+        .flatten();
+    Progress {
+        done: s.done,
+        total,
+        fraction: (completed / total.max(1) as f64) as f32,
+        remaining,
+        pausing,
+        paused: s.parked,
+        cancelling,
+        encoding: s.encoding,
+    }
+}
+
 impl Drop for Task {
     fn drop(&mut self) {
         self.cancel();
@@ -140,23 +231,22 @@ fn start(app: &SolveApp, selection: Value, path: String, frames: usize, options:
     let mut source = app.session.scratch();
     let shared = crate::render_workspace::animation_video_ready_host(app);
     let scope = solidcraft_engine::io::vfs::current_scope();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let done = Arc::new(AtomicUsize::new(0));
-    let (stop, progress) = (cancel.clone(), done.clone());
+    let control = Arc::new(JobControl::default());
+    let worker = control.clone();
     let (tx, rx) = mpsc::channel();
     solidcraft_engine::kernel::kernel_thread("penumbra-video")
         .spawn(move || {
             let outcome = solidcraft_engine::io::vfs::scoped(scope, || {
-                check(&stop)?;
+                worker.wait_at_boundary()?;
                 let host = shared.map_or_else(crate::render_workspace::animation_video_new_host, Ok)?;
                 source.register_render_job_host(host).map_err(|e| e.to_string())?;
-                encode(&mut source, &selection, Path::new(&path), frames, &options, camera, &stop, &progress)?;
+                encode(&mut source, &selection, Path::new(&path), frames, &options, camera, &worker)?;
                 Ok(path)
             });
             let _ = tx.send(outcome);
         })
         .map_err(|e| e.to_string())?;
-    Ok(Task { cancel, done, total: frames, rx })
+    Ok(Task { control, total: frames, rx })
 }
 
 fn check(stop: &AtomicBool) -> Result<()> {
@@ -209,26 +299,49 @@ fn plan(s: &mut solidcraft_engine::Session, options: &Options, camera: solidcraf
     Ok(json!({"settings":setup,"experimental_executor":"wavefront_v2"}))
 }
 
-fn png(pose: &solidcraft_engine::Session, request: &Value, stop: &AtomicBool) -> Result<Arc<solidcraft_engine::render::job::RenderFrame>> {
+fn png(pose: &solidcraft_engine::Session, request: &Value, control: &JobControl) -> Result<(Arc<solidcraft_engine::render::job::RenderFrame>, f64)> {
     use solidcraft_engine::render::job::Phase;
-    check(stop)?;
+    control.wait_at_boundary()?;
+    let mut tick = Instant::now();
+    let mut active_s = 0.0;
+    let mut was_parked = false;
     let mut owner = pose.scratch();
     let reply = command(&mut owner, "render.start", request)?;
     let id = serde_json::from_value(reply["job"].clone()).map_err(|e| e.to_string())?;
     let job = owner.render_job_handle(id).map_err(|e| e.to_string())?;
     let mut cancelling = false;
+    let mut requested_on_job = false;
     loop {
-        if stop.load(Ordering::Acquire) && !cancelling {
+        if control.cancelled() && !cancelling {
             let _ = job.cancel();
             cancelling = true;
         }
+        let requested = control.requested();
+        if job.can_pause() && !cancelling && requested != requested_on_job {
+            if requested { job.pause() } else { job.resume() }.map_err(|e| e.to_string())?;
+            requested_on_job = requested;
+        }
         let status = job.status().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        if !was_parked {
+            active_s += (now - tick).as_secs_f64();
+        }
+        tick = now;
+        was_parked = status.paused;
+        control.record(|s| {
+            s.parked = status.paused;
+            if status.progress.total > 0 {
+                let fraction = (status.progress.done as f64 / status.progress.total as f64).min(0.99) as f32;
+                s.frame = s.frame.max(fraction);
+            }
+        });
         if status.progress.phase.terminal() && job.work_released() {
-            check(stop)?;
+            check(&control.cancelled)?;
             if status.progress.phase != Phase::Completed {
                 return Err(status.error.map_or_else(|| "Penumbra did not complete the frame.".into(), |e| e.to_string()));
             }
-            return job.frame().map_err(|e| e.to_string())?.ok_or("Penumbra did not return a frame.".into());
+            let frame = job.frame().map_err(|e| e.to_string())?.ok_or("Penumbra did not return a frame.")?;
+            return Ok((frame, active_s));
         }
         std::thread::sleep(POLL);
     }
@@ -241,8 +354,7 @@ fn encode(
     frames: usize,
     options: &Options,
     camera: solidcraft_viewport::Camera,
-    stop: &AtomicBool,
-    done: &AtomicUsize,
+    control: &JobControl,
 ) -> Result<()> {
     validate(path, options.size, frames)?;
     let request = plan(source, options, camera)?;
@@ -287,21 +399,26 @@ fn encode(
         motion,
         frames + 1,
         0..frames,
-        || stop.load(Ordering::Acquire),
+        || control.cancelled(),
         |i, pose| {
-            let frame = png(pose, &request, stop).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1)))?;
+            let (frame, elapsed) =
+                png(pose, &request, control).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: {e}", i + 1)))?;
             input.write_all(frame.png()).map_err(|e| solidcraft_engine::EngineError::Other(format!("Frame {}: FFmpeg input: {e}", i + 1)))?;
-            done.store(i + 1, Ordering::Release);
+            control.complete_frame(i, elapsed);
+            // Also covers a host without in-frame pause support. Once a frame
+            // was handed to the encoder it is preserved on pause.
+            control.wait_at_boundary().map_err(solidcraft_engine::EngineError::Other)?;
             Ok(())
         },
     );
     drop(input);
-    check(stop)?;
+    check(&control.cancelled)?;
     if let Err(e) = rendered {
         return Err(e.to_string());
     }
+    control.record(|s| s.encoding = true);
     let result = loop {
-        check(stop)?;
+        check(&control.cancelled)?;
         match child.0.try_wait().map_err(|e| e.to_string())? {
             Some(result) => break result,
             None => std::thread::sleep(POLL),
@@ -315,10 +432,10 @@ fn encode(
         }
         return Err(format!("FFmpeg did not encode the video: {}", detail.trim()));
     }
-    if std::fs::metadata(&output).map_err(|e| e.to_string())?.len() == 0 || done.load(Ordering::Acquire) != frames {
+    if std::fs::metadata(&output).map_err(|e| e.to_string())?.len() == 0 || control.snapshot().done != frames {
         return Err("The video is incomplete.".into());
     }
-    check(stop)?;
+    check(&control.cancelled)?;
     // Hard link on the same filesystem: publish atomically, never overwrite a file
     // created since the picker opened. Drop then removes only the staging link.
     std::fs::hard_link(&output, path).map_err(|e| format!("Could not publish the video: {e}"))?;
@@ -335,6 +452,25 @@ mod tests {
         assert!(validate(&path, (1920, 1080), 3601).is_err());
         assert!(validate(&path, (1920, 1080), 1440).is_ok());
     }
+    #[test]
+    fn estimate_uses_completed_frames_and_disappears_on_pause() {
+        let c = JobControl::default();
+        assert_eq!(progress(&c, 8).remaining, None);
+        c.complete_frame(0, 3.0);
+        assert_eq!(progress(&c, 8).remaining, None);
+        c.complete_frame(1, 3.0);
+        c.record(|s| s.frame = 0.5);
+        let before = progress(&c, 8);
+        assert_eq!(before.fraction, 2.5 / 8.0);
+        assert_eq!(before.remaining, Some(Duration::from_millis(16_500)));
+        c.pause_requested.store(true, Ordering::Release);
+        let paused = progress(&c, 8);
+        assert_eq!(paused.remaining, None);
+        assert_eq!(paused.fraction, before.fraction);
+        c.cancelled.store(true, Ordering::Release);
+        assert!(c.wait_at_boundary().is_err());
+    }
+
     /// Opt in locally: requires FFmpeg/FFprobe and a working Penumbra adapter.
     #[test]
     #[ignore = "native Penumbra and FFmpeg integration"]
@@ -354,7 +490,7 @@ mod tests {
             serde_json::from_value(json!({"target":[20,5,5],"yaw":0.35,"pitch":0.32,"distance":95.0,"fov":0.55})).unwrap();
         let temp = Workspace::new(&std::env::temp_dir()).unwrap();
         let path = temp.0.join("movie.mp4");
-        let done = AtomicUsize::new(0);
+        let control = JobControl::default();
         let document = s.doc.clone();
         let mut sc = s.scratch();
         encode(
@@ -364,11 +500,10 @@ mod tests {
             6,
             &Options { size: (160, 90), quality: "Q-001", environment: None, shot: None },
             camera,
-            &AtomicBool::new(false),
-            &done,
+            &control,
         )
         .unwrap();
-        assert_eq!(done.load(Ordering::Acquire), 6);
+        assert_eq!(control.snapshot().done, 6);
         assert!(Arc::ptr_eq(&document, &s.doc));
         let probe = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,r_frame_rate,codec_name", "-of", "json"])
