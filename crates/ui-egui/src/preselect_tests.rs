@@ -5527,7 +5527,7 @@ fn editing_a_plane_along_an_edge_of_a_moved_part_picks_that_edge() {
     assert!(d.extra.contains_key("path"), "the saved edge is still what is sent");
 }
 
-fn mesh_conversion_harness() -> crate::scenario::Harness {
+pub(crate) fn mesh_conversion_harness() -> crate::scenario::Harness {
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
     let body = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
     let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();

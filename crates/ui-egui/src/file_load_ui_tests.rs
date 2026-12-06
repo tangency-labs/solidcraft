@@ -306,8 +306,15 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
         h.step(&json!({"choose_file": "plate.solidcraft"})).unwrap();
         h.app.start("component.insert_design");
         h.frames(2);
-        // OK in its options panel inserts it.
-        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        // OK in its options panel inserts it, clicked frame by frame as the overlay's Cancel is
+        // below. A control call's click settles, and settling waits up to 120 s for a file load
+        // to end: the held load ends only on Cancel, so that click took 120 s (#25666).
+        let at = crate::scenario::handle_at("dialog:ok").expect("the options panel's OK");
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for event in [Event::PointerMoved(at), button(true), button(false)] {
+            h.frame_with(vec![event]);
+        }
+        h.frames(2);
     };
 
     // Held before the plate's third feature: the window draws, saying what it reads.
