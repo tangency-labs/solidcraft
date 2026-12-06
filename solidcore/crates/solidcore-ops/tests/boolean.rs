@@ -9245,7 +9245,9 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
         let check = cut.check(CheckLevel::All).unwrap();
         let counts = cut.counts().unwrap();
         let got = before - volume(&cut);
-        if !check.is_valid() || counts != [6, 12, 8] || (got - removed).abs() >= 1e-5 {
+        // (written so that a NaN volume is wrong)
+        let near = (got - removed).abs() < 1e-5;
+        if !check.is_valid() || counts != [6, 12, 8] || !near {
             wrong.push(format!("radius {r}: {counts:?}, removed {got}, {check:?}"));
         }
     }
