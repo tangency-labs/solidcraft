@@ -1568,6 +1568,16 @@ pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::Path
     if path.is_empty() || path.len() > 1000 {
         return Err(invalid("the path needs 1…1000 segments"));
     }
+    if let Some(made) = crate::route::held_make_named("sweep sheet", |k| {
+        k.sweep_sheet(plane, chains, &crate::sweep_api::spans(path), &crate::sweep_api::options(ctl))
+    }) {
+        return made;
+    }
+    solidcore_sweep_sheet(plane, chains, path, ctl)
+}
+
+/// solidcore's [`sweep_sheet_with`] of checked input: what the loopback kernel runs on its own.
+pub(crate) fn solidcore_sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
     let runs = smooth_runs(path)?;
     let controlled = ctl.varies() || matches!(ctl.orientation, crate::SweepOrientation::Direction(_));
     if controlled && runs.len() > 1 {
@@ -1646,6 +1656,14 @@ pub fn loft_sheet(sections: &[(Plane, Vec<Seg2>)]) -> Result<Body> {
 /// The k-th segments of every section make a column: one skin runs through every column, so the
 /// walls share their seams (#14048), each wall named by its column's segments.
 pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+    if let Some(made) = crate::route::held_make_named("loft sheet", |k| k.loft_sheet(sections, rails, fit)) {
+        return made;
+    }
+    solidcore_loft_sheet(sections, rails, fit)
+}
+
+/// solidcore's [`loft_sheet_with_rails`]: what the loopback kernel runs on its own.
+pub(crate) fn solidcore_loft_sheet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
     lofted_sheet(sections, None, rails, fit, true, &LoftShape::default())
 }
 

@@ -329,6 +329,27 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::surfaces::solidcore_revolve_sheet(plane, chains, (axis.origin, axis.dir), start, sweep, faced))
     }
 
+    fn sweep_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        path: &[solidcraft_kernel_api::PathSpan],
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let made = crate::sweep_api::segs(path)
+            .and_then(|path| crate::surfaces::solidcore_sweep_sheet(plane, chains, &path, &crate::sweep_api::control(options)));
+        Self::held(made)
+    }
+
+    fn loft_sheet(
+        &self,
+        sections: &[(solidcore_record::Plane, Vec<solidcore_record::Seg2>)],
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::surfaces::solidcore_loft_sheet(sections, rails, fit))
+    }
+
     fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::copy_faces(Self::own(body)?, at))
     }
@@ -1182,6 +1203,16 @@ mod tests {
             vec![
                 ("extrude_sheet", crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 10.0).unwrap()),
                 ("revolve_sheet", crate::revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
+                (
+                    "sweep_sheet",
+                    crate::sweep_sheet(&Plane::XY, std::slice::from_ref(&line), &[crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }])
+                        .unwrap(),
+                ),
+                (
+                    "loft_sheet",
+                    crate::loft_sheet(&[(Plane::XY, line.clone()), (Plane::XY.offset(10.0), vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }])])
+                        .unwrap(),
+                ),
                 (
                     "revolve_sheet_legacy_sides",
                     crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU).unwrap(),

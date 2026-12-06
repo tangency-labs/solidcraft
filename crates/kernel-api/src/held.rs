@@ -730,6 +730,30 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A surface body of `chains` on `plane` swept along `path` with `options`, held by this
+    /// kernel, with its history over no operands. `None`: the router runs solidcore's.
+    fn sweep_sheet(
+        &self,
+        _plane: &crate::Plane,
+        _chains: &[Vec<crate::Seg2>],
+        _path: &[crate::PathSpan],
+        _options: &crate::SweepOptions,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A surface body lofted through the open or closed curve `sections` (each on its plane),
+    /// along the guide `rails` fitted as `fit` says; held by this kernel, with its history over
+    /// no operands. `None`: the router runs solidcore's.
+    fn loft_sheet(
+        &self,
+        _sections: &[(crate::Plane, Vec<crate::Seg2>)],
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The faces of `body` at the points `at` copied out as a surface body, held by this kernel,
     /// with its history over `[body]` (each face and edge the body's). `None`: the router runs
     /// solidcore's.
