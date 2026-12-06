@@ -1534,7 +1534,7 @@
   "cmd.file_copy": "Копирај датотеку дизајна",
   "cmd.file_export": "Извоз",
   "cmd.file_gerber_files": "PCB датотеке",
-  "cmd.file_insert_gerber": "Уметни PCB (Gerber)",
+  "cmd.file_insert_gerber": "Уметни PCB",
   "cmd.file_insert_mesh": "Уметни мрежу",
   "cmd.file_insert_step": "Уметни STEP",
   "cmd.file_move": "Премести датотеку дизајна",

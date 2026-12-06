@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ui.insert_pcb.filter_any": "All supported PCB files",
+    "ui.insert_pcb.filter_fabrication": "Gerber fabrication files",
+    "ui.insert_pcb.filter_kicad": "KiCad board",
+    "ui.insert_pcb.web_project": "Insert PCB on the web takes the board's own file (.kicad_pcb): a project file stands for a board beside it, which the browser cannot read"
+  },
+  "de": {
+    "ui.insert_pcb.filter_any": "Alle unterstützten PCB-Dateien",
+    "ui.insert_pcb.filter_fabrication": "Gerber-Fertigungsdateien",
+    "ui.insert_pcb.filter_kicad": "KiCad-Platine",
+    "ui.insert_pcb.web_project": "Insert PCB im Browser nimmt die Platine selbst (.kicad_pcb): eine Projektdatei steht für die Platine daneben, die der Browser nicht lesen kann"
+  },
+  "ar": {
+    "ui.insert_pcb.filter_any": "كل ملفات PCB المدعومة",
+    "ui.insert_pcb.filter_fabrication": "ملفات التصنيع بصيغة Gerber",
+    "ui.insert_pcb.filter_kicad": "لوحة KiCad"
+  },
+  "he": {
+    "ui.insert_pcb.filter_any": "כל קובצי ה-PCB הנתמכים",
+    "ui.insert_pcb.filter_fabrication": "קובצי ייצור Gerber",
+    "ui.insert_pcb.filter_kicad": "לוח KiCad"
+  },
+  "ja": {
+    "ui.insert_pcb.filter_any": "対応するすべての PCB ファイル",
+    "ui.insert_pcb.filter_fabrication": "Gerber 製作ファイル",
+    "ui.insert_pcb.filter_kicad": "KiCad 基板"
+  },
+  "vi": {
+    "ui.insert_pcb.filter_any": "Mọi tệp PCB được hỗ trợ",
+    "ui.insert_pcb.filter_fabrication": "Tệp chế tạo Gerber",
+    "ui.insert_pcb.filter_kicad": "Bo mạch KiCad"
+  },
+  "zh": {
+    "ui.insert_pcb.filter_any": "所有受支持的 PCB 文件",
+    "ui.insert_pcb.filter_fabrication": "Gerber 制造文件",
+    "ui.insert_pcb.filter_kicad": "KiCad 电路板"
+  },
+  "ko": {
+    "ui.insert_pcb.filter_any": "지원되는 모든 PCB 파일",
+    "ui.insert_pcb.filter_fabrication": "Gerber 제작 파일",
+    "ui.insert_pcb.filter_kicad": "KiCad 기판"
+  }
+}

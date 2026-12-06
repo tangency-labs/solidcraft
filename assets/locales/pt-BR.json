@@ -1624,7 +1624,7 @@
   "cmd.file_copy": "Copiar arquivo de projeto",
   "cmd.file_export": "Exportar",
   "cmd.file_gerber_files": "Arquivos PCB",
-  "cmd.file_insert_gerber": "Inserir PCB (Gerber)",
+  "cmd.file_insert_gerber": "Inserir PCB",
   "cmd.file_insert_mesh": "Inserir malha",
   "cmd.file_insert_step": "Inserir STEP",
   "cmd.file_move": "Mover arquivo de projeto",

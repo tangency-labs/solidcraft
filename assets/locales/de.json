@@ -1621,7 +1621,7 @@
   "cmd.file_copy": "Entwurfsdatei kopieren",
   "cmd.file_export": "Exportieren",
   "cmd.file_gerber_files": "Leiterplattendateien",
-  "cmd.file_insert_gerber": "Leiterplatte einfügen (Gerber)",
+  "cmd.file_insert_gerber": "Leiterplatte einfügen",
   "cmd.file_insert_mesh": "Netz einfügen",
   "cmd.file_insert_step": "STEP einfügen",
   "cmd.file_move": "Entwurfsdatei verschieben",

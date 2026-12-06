@@ -502,6 +502,8 @@ fn handles_escaped_model_paths_and_kicad_extensions_case_insensitively() {
 fn resolves_project_to_same_stem_board_and_keeps_direct_board() {
     assert_eq!(kicad_board_path(Path::new("folder/demo.kicad_pro")).unwrap(), Path::new("folder/demo.kicad_pcb"));
     assert_eq!(kicad_board_path(Path::new("folder/demo.kicad_pcb")).unwrap(), Path::new("folder/demo.kicad_pcb"));
+    // An uppercase project stands for an uppercase board, as a case-sensitive filesystem has it.
+    assert_eq!(kicad_board_path(Path::new("folder/DEMO.KICAD_PRO")).unwrap(), Path::new("folder/DEMO.KICAD_PCB"));
     assert!(kicad_board_path(Path::new("folder/demo.step")).is_err());
 }
 

@@ -1537,7 +1537,7 @@
   "cmd.file_copy": "Kopiuj plik projektu",
   "cmd.file_export": "Eksportuj",
   "cmd.file_gerber_files": "Pliki PCB",
-  "cmd.file_insert_gerber": "Wstaw płytkę PCB (Gerber)",
+  "cmd.file_insert_gerber": "Wstaw płytkę PCB",
   "cmd.file_insert_mesh": "Wstaw siatkę",
   "cmd.file_insert_step": "Wstaw STEP",
   "cmd.file_move": "Przenieś plik projektu",

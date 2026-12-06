@@ -1661,7 +1661,7 @@
   "cmd.file_copy": "复制设计文件",
   "cmd.file_export": "导出",
   "cmd.file_gerber_files": "电路板文件",
-  "cmd.file_insert_gerber": "插入电路板 (Gerber)",
+  "cmd.file_insert_gerber": "插入电路板",
   "cmd.file_insert_mesh": "插入网格",
   "cmd.file_insert_step": "插入 STEP",
   "cmd.file_move": "移动设计文件",

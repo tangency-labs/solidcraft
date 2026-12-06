@@ -1661,7 +1661,7 @@
   "cmd.file_copy": "نسخ ملف التصميم",
   "cmd.file_export": "تصدير",
   "cmd.file_gerber_files": "ملفات لوحة الدوائر",
-  "cmd.file_insert_gerber": "إدراج لوحة دوائر مطبوعة (Gerber)",
+  "cmd.file_insert_gerber": "إدراج لوحة دوائر مطبوعة",
   "cmd.file_insert_mesh": "إدراج شبكة",
   "cmd.file_insert_step": "إدراج STEP",
   "cmd.file_move": "نقل ملف التصميم",

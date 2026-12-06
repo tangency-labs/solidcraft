@@ -1661,7 +1661,7 @@
   "cmd.file_copy": "Sao chép tệp thiết kế",
   "cmd.file_export": "Xuất tệp",
   "cmd.file_gerber_files": "Tệp mạch in",
-  "cmd.file_insert_gerber": "Chèn mạch in (Gerber)",
+  "cmd.file_insert_gerber": "Chèn mạch in",
   "cmd.file_insert_mesh": "Chèn lưới đa giác (Mesh)",
   "cmd.file_insert_step": "Chèn tệp STEP",
   "cmd.file_move": "Di chuyển tệp thiết kế",

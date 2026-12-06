@@ -62,7 +62,7 @@ mod window_fit;
 mod winit_pointers;
 
 use solidcraft_engine::{Session, io};
-use solidcraft_ui_egui::{Services, SolveApp};
+use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
 /// (a gone monitor, another scale, a taskbar edge). Sizes are in points, the work area in pixels.
@@ -1168,15 +1168,22 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
     Services {
-        pick_open: Some(Box::new(move |first: &[&str]| {
+        pick_open: Some(Box::new(move |filters: &[OpenFilter]| {
             // The chooser that opens may not be the desktop's own (#10159).
             #[cfg(target_os = "linux")]
             desktop_chooser::note_opening(&chooser_ctx);
-            // The file type the command reads comes first, so the picker opens on it (#1801).
+            // The groups the command names come first, so the picker opens on the first of them:
+            // the file type it reads, named after its extensions, or the kinds of file a person
+            // picks one of (Insert PCB's boards) (#1801, #26309).
             let mut dialog = open_folder.start(DialogKind::Open, open_parent.clone());
-            if !first.is_empty() {
-                let label = first.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ");
-                dialog = dialog.add_filter(label, &case_variants(first));
+            for filter in filters {
+                let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+                let label = if filter.label.is_empty() {
+                    filter.extensions.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ")
+                } else {
+                    filter.label.clone()
+                };
+                dialog = dialog.add_filter(label, &case_variants(&extensions));
             }
             // The groups come from the format registry, so a new format joins this dialog by itself.
             // Installed importer plugins read more kinds of file: they join "everything" and add

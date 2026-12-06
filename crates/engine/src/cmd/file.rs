@@ -1578,7 +1578,7 @@ fn import_envelope(s: &mut Session, out: &Value) -> Result<String> {
 }
 
 /// The KiCad import options a command's parameters name.
-fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
+pub(super) fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::KicadOptions> {
     let mut options = solidcraft_io::KicadOptions::default();
     if let Some(v) = p.get("thickness").filter(|v| !v.is_null()) {
         let value = v.as_f64().ok_or_else(|| bad(cmd, "`thickness` must be a finite number"))?;
@@ -1721,7 +1721,7 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
     Ok(KicadRead { imported, board_path, bytes, refused: refused_folders.take() })
 }
 
-fn add_kicad(s: &mut Session, path: &str, name: Option<&str>, options: &solidcraft_io::KicadOptions, keep_link: bool) -> Result<Value> {
+pub(super) fn add_kicad(s: &mut Session, path: &str, name: Option<&str>, options: &solidcraft_io::KicadOptions, keep_link: bool) -> Result<Value> {
     add_kicad_with(s, path, name, options, keep_link, &KicadPaths::current())
 }
 
@@ -2618,9 +2618,9 @@ fn reply(result: OpenResult) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| EngineError::Other(format!("doc.open: {e}")))
 }
 
-/// What `doc.open` takes from the reply of the command that did the work (`from`).
-fn reply_from<T: serde::de::DeserializeOwned>(reply: Value, from: &str) -> Result<T> {
-    serde_json::from_value(reply).map_err(|e| EngineError::Other(format!("doc.open: the reply of {from}: {e}")))
+/// What a command takes from the reply of the command that did the work (`from`).
+pub(super) fn reply_from<T: serde::de::DeserializeOwned>(reply: Value, from: &str) -> Result<T> {
+    serde_json::from_value(reply).map_err(|e| EngineError::Other(format!("the reply of {from} cannot be read: {e}")))
 }
 
 /// What `sketch.insert_dxf` and `sketch.insert_svg` reply, as far as `doc.open` passes it on.

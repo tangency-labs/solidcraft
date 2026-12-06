@@ -1635,7 +1635,7 @@
   "cmd.file_copy": "Копировать файл дизайна",
   "cmd.file_export": "Экспорт",
   "cmd.file_gerber_files": "Файлы печатных плат",
-  "cmd.file_insert_gerber": "Вставить печатную плату (Gerber)",
+  "cmd.file_insert_gerber": "Вставить печатную плату",
   "cmd.file_insert_mesh": "Вставить меш",
   "cmd.file_insert_step": "Вставить STEP",
   "cmd.file_move": "Переместить файл дизайна",

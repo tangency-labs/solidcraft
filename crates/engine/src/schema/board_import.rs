@@ -8,8 +8,12 @@ use serde_json::Value;
 use super::check::whole;
 use super::types::StringList;
 
-/// Insert a printed circuit board from its fabrication files into a new component named after
-/// the board, in the active component: the board outline layer (Gerber, RS-274X) and any drill
+/// Insert a printed circuit board into a new component named after the board, in the active
+/// component: either from its fabrication files, or a KiCad board, which is read as `doc.open`
+/// reads it and linked to the board file (a `.kicad_pcb`, or a `.kicad_pro` standing for its
+/// board).
+///
+/// From a board's fabrication files: the board outline layer (Gerber, RS-274X) and any drill
 /// files (Excellon) become a sketch `Outline` on XY with the outline and every drilled hole and
 /// routed slot, and one extrude of the board by its thickness as the body `Board`. Closed loops
 /// inside the outline are cut-outs. A hole or slot that is not wholly inside the board is skipped
@@ -68,6 +72,27 @@ pub struct InsertGerberParams {
     #[serde(default, deserialize_with = "finish")]
     #[schemars(schema_with = "finish_schema")]
     pub finish: Option<String>,
+    /// A KiCad board only (ignored for a set of fabrication files): the components' 3D models.
+    /// Default: true.
+    #[serde(default)]
+    pub components: Option<bool>,
+    /// A KiCad board only: `none`, `overlay` (the default: flat copper just above the board) or
+    /// `mesh` (modelled with thickness); true means mesh, false none.
+    #[serde(default)]
+    pub copper: Option<Value>,
+    /// A KiCad board only: the silkscreen shapes and text. Default: true.
+    #[serde(default)]
+    pub silkscreen: Option<bool>,
+    /// A KiCad board only: which drilled holes come in: `mounting` (the default), `pads`, `all`
+    /// or `none`.
+    #[serde(default)]
+    pub holes: Option<String>,
+    /// A KiCad board only: the substrate's colour, `#rrggbb` or [r, g, b] with values 0-255.
+    #[serde(default)]
+    pub color: Option<Value>,
+    /// A KiCad board only: `brep` (the default: a solid board) or `mesh`.
+    #[serde(default)]
+    pub representation: Option<String>,
 }
 
 /// A board's image layers, each optional: a Gerber file's path (or text, in `layers_text`).
@@ -214,6 +239,55 @@ pub struct BoardImportResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `file.insert_gerber` returns for a KiCad board: the component the board was read into, and
+/// its link to the board file (as `doc.open` makes it when the board is opened as a design of its
+/// own).
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct KicadInserted {
+    /// The board file read: the path the import was given.
+    pub path: String,
+    /// The `.kicad_pcb` the board was read from: the file itself, or the board a `.kicad_pro`
+    /// stands for.
+    pub board_path: String,
+    /// The new component's id: the board's feature and its bodies are in it.
+    pub component: u64,
+    /// The new component's name: the board's, or `name`.
+    pub component_name: String,
+    /// The board import feature's id: its copper, silkscreen and models.
+    pub feature: u64,
+    /// The feature's name.
+    pub name: String,
+    /// The bodies the import made, by name.
+    pub bodies: Vec<String>,
+    /// The same names as `bodies`.
+    pub created_bodies: Vec<String>,
+    /// What the board reader and the import noticed, worded for a person (a model that could not
+    /// be read, a folder an agent may not use...).
+    pub warnings: Vec<String>,
+    /// The component's occurrence in the active component; null when it has none.
+    pub occurrence: Option<u64>,
+    /// How many components were made below it. Only when there are some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcomponents: Option<usize>,
+    /// How many occurrences its rigid group holds together. Only when `subcomponents` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_members: Option<usize>,
+    /// Whether the board's substrate is a solid of its own (a second feature), as it is by
+    /// default. Only when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_solid: Option<bool>,
+}
+
+/// What `file.insert_gerber` returns: a board built from its fabrication files, or a KiCad board.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PcbInserted {
+    /// A board built from its fabrication files: its sketch, the extrude and the layers' images.
+    Files(BoardImportResult),
+    /// A KiCad board, read and linked to its file.
+    Kicad(KicadInserted),
 }
 
 #[cfg(test)]

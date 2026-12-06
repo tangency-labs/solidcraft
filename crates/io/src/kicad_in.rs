@@ -478,11 +478,18 @@ pub fn kicad_file_thickness(path: &str) -> Option<f64> {
 }
 
 /// Resolve a selected KiCad project to its same-stem board, or keep a directly selected board.
+///
+/// The board keeps the case the project's own extension has (`DEMO.KICAD_PRO` stands for
+/// `DEMO.KICAD_PCB`): a case-sensitive filesystem has no other one.
 pub fn kicad_board_path(path: &Path) -> Result<PathBuf> {
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("kicad_pro") => Ok(path.with_extension("kicad_pcb")),
+    let extension = path.extension().and_then(|e| e.to_str());
+    match extension.map(str::to_ascii_lowercase).as_deref() {
+        Some("kicad_pro") => {
+            let board = if extension.is_some_and(|e| e.chars().all(char::is_uppercase)) { "KICAD_PCB" } else { "kicad_pcb" };
+            Ok(path.with_extension(board))
+        }
         Some("kicad_pcb") => Ok(path.to_path_buf()),
-        _ => Err(IoError::Format(path.extension().and_then(|e| e.to_str()).unwrap_or("unknown").to_string())),
+        _ => Err(IoError::Format(extension.unwrap_or("unknown").to_string())),
     }
 }
 

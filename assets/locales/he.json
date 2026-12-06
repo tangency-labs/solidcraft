@@ -1661,7 +1661,7 @@
   "cmd.file_copy": "העתקת קובץ תכנון",
   "cmd.file_export": "ייצוא",
   "cmd.file_gerber_files": "קובצי מעגל מודפס",
-  "cmd.file_insert_gerber": "הוספת מעגל מודפס (Gerber)",
+  "cmd.file_insert_gerber": "הוספת מעגל מודפס",
   "cmd.file_insert_mesh": "הוספת רשת משולשים",
   "cmd.file_insert_step": "הוספת STEP",
   "cmd.file_move": "העברת קובץ תכנון",

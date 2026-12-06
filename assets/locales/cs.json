@@ -1637,7 +1637,7 @@
   "cmd.file_copy": "Kopírovat soubor návrhu",
   "cmd.file_export": "Exportovat",
   "cmd.file_gerber_files": "Soubory DPS",
-  "cmd.file_insert_gerber": "Vložit DPS (Gerber)",
+  "cmd.file_insert_gerber": "Vložit DPS",
   "cmd.file_insert_mesh": "Vložit síť",
   "cmd.file_insert_step": "Vložit STEP",
   "cmd.file_move": "Přesunout soubor návrhu",

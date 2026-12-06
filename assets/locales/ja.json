@@ -1661,7 +1661,7 @@
   "cmd.file_copy": "設計ファイルをコピー",
   "cmd.file_export": "エクスポート",
   "cmd.file_gerber_files": "基板ファイル",
-  "cmd.file_insert_gerber": "基板を挿入 (Gerber)",
+  "cmd.file_insert_gerber": "基板を挿入",
   "cmd.file_insert_mesh": "メッシュを挿入",
   "cmd.file_insert_step": "STEP を挿入",
   "cmd.file_move": "設計ファイルを移動",
