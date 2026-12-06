@@ -3633,10 +3633,11 @@ fn chain_fingerprint(
     steps: &ImportDigests,
     st: Option<&ModelState>,
     constructions: &[usize],
+    components: &FeatureComponents,
 ) -> u64 {
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
-    let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st) };
+    let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
     let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions);
     // When a referenced sketch is absent from the state before this feature (e.g. reordered later
     // in the timeline), the diagnostic names that sketch; hash its current document name so
@@ -4629,7 +4630,7 @@ impl EvalKey {
     ) -> EvalKey {
         // A frame member is built turned by the Rotate steps after it.
         let local = fingerprint(doc, 0, f, vals, false, steps)
-            ^ placement_digest(doc, f, Some(st))
+            ^ placement_digest(doc, f, Some(st), &FeatureComponents::new(doc))
             ^ construct_digest(doc, vals, f, Some(st), constructions)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
@@ -6511,7 +6512,7 @@ fn hash_object_faces_pinned(
 /// relative to it (a sketch projecting a face of another part, To Object, a mirror of a placed
 /// body) is evaluated again. `st` is the model the feature starts from, which says what
 /// component a body it names belongs to (without it, every component is taken as read).
-fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
+fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     use crate::walk::Walk;
     if let FeatureKind::FrameGusset { supports, .. } = &f.kind {
         return gusset_placements_digest(doc, f, st, supports);
@@ -6916,7 +6917,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                     (Some(st), Some(inverse)) => {
                         let (_, targets, scope) = copy_targets(st, f, src);
                         each.targets(st, &scope, &targets);
-                        hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, &mut h);
+                        hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, components, &mut h);
                         copied |= !each.bodies.is_empty();
                     }
                     _ => each.all = true,
@@ -7252,7 +7253,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
             None => u8::MAX.hash(&mut h),
         }
     }
-    hash_placed_bodies(doc, st, &reads.bodies, &inverse, &mut h);
+    hash_placed_bodies(doc, st, &reads.bodies, &inverse, components, &mut h);
     if reads.unlisted {
         placements_hash(doc).hash(&mut h);
     }
@@ -7265,29 +7266,79 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     h.finish() | 1
 }
 
+/// The component of each feature of one document, for finding the component of a body
+/// ([`Document::model_body_component_with`]) while walking its timeline. The timeline is mapped
+/// the first time a body needs it, and once for the whole walk: mapped for each feature that read
+/// a body, a walk over a large assembly cost its features squared. Asked about another document
+/// (the copy a capture position steps), it searches that document's timeline.
+pub(crate) struct FeatureComponents<'a> {
+    doc: &'a Document,
+    map: std::cell::OnceCell<std::collections::HashMap<u64, u64>>,
+}
+
+impl<'a> FeatureComponents<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        FeatureComponents { doc, map: std::cell::OnceCell::new() }
+    }
+
+    /// The component of `doc`'s feature `feature`, as [`Document::feature`] finds it (the first
+    /// feature with that id).
+    fn component(&self, doc: &Document, feature: u64) -> Option<u64> {
+        if !std::ptr::eq(doc, self.doc) {
+            return doc.feature(feature).map(|f| f.component);
+        }
+        self.map
+            .get_or_init(|| {
+                #[cfg(test)]
+                cost_tests::count(|c| c.feature_maps += 1);
+                self.doc.features.iter().rev().map(|f| (f.id, f.component)).collect()
+            })
+            .get(&feature)
+            .copied()
+    }
+}
+
 /// The bodies part of [`placement_digest`]: each body read, in name order, and where it is placed
 /// relative to the reading frame `inverse` (`u8::MAX` for one not in `st`), as [`body_world`]
 /// places it. The bodies, their components and the components' frames are looked up once: a
 /// join or cut without targets reads every body of its component, and searching the model, the
 /// timeline and the placements again for each of them made every evaluation, even one served
 /// from the cache, quadratic in the bodies.
-fn hash_placed_bodies(doc: &Document, st: Option<&ModelState>, names: &std::collections::BTreeSet<String>, inverse: &Mat, h: &mut impl Hasher) {
+fn hash_placed_bodies(
+    doc: &Document,
+    st: Option<&ModelState>,
+    names: &std::collections::BTreeSet<String>,
+    inverse: &Mat,
+    components: &FeatureComponents,
+    h: &mut impl Hasher,
+) {
     let (Some(st), false) = (st, names.is_empty()) else {
         names.iter().for_each(|name| (name, u8::MAX).hash(h));
         return;
     };
-    // The first body of a name, as `ModelState::body` finds it.
-    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(st.bodies.len());
-    for (i, b) in st.bodies.iter().enumerate() {
-        index.entry(b.name.as_str()).or_insert(i);
+    // The first body of a name, as `ModelState::body` finds it. One name (a body transfer or a
+    // move reads one body) takes one pass over the bodies, as building the index would.
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    if names.len() > 1 {
+        index.reserve(st.bodies.len());
+        for (i, b) in st.bodies.iter().enumerate() {
+            index.entry(b.name.as_str()).or_insert(i);
+        }
     }
-    let components = doc.model_body_components(st);
+    // Each body's component as [`Document::model_body_component`] gives it, for the bodies read
+    // only, through the walk's map of the timeline (built for the first body that needs it: not
+    // transferred, not placed from a source, not in `body_components`). Mapping every feature and
+    // every body here, for each pose-only feature, made adding one feature to a large assembly
+    // cost its timeline times its bodies.
+    let component_of = |b: &ModelBody| doc.model_body_component_with(b, |id| components.component(doc, id));
     let mut frames: std::collections::HashMap<u64, Mat> = std::collections::HashMap::new();
     for name in names {
         name.hash(h);
-        let found = index.get(name.as_str()).and_then(|&i| Some((st.bodies.get(i)?, *components.get(i)?)));
+        let found =
+            if names.len() > 1 { index.get(name.as_str()).and_then(|&i| st.bodies.get(i)) } else { st.bodies.iter().find(|b| b.name == *name) };
         match found {
-            Some((b, component)) => {
+            Some(b) => {
+                let component = component_of(b);
                 let m = *frames.entry(component).or_insert_with(|| doc.component_transform(component));
                 let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
                 hash_placement(&crate::mat_mul(inverse, &world), h);
@@ -7927,6 +7978,7 @@ impl Model {
                 }
             }
         }
+        let components = FeatureComponents::new(doc);
         let mut prev_fp = first.checked_sub(1).and_then(|i| self.results.get(i)).map_or(0, |r| r.fingerprint);
         for (i, f) in doc.features.iter().enumerate().skip(first) {
             let before = self.state_before(f.id);
@@ -7936,7 +7988,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions);
+            prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
             if let Some(r) = self.results.get_mut(i).filter(|r| r.id == f.id) {
                 r.refingerprint(prev_fp, &mut self.import_layouts);
                 if i < marker && !f.suppressed && !r.skipped && r.error.is_none() {
@@ -7997,6 +8049,7 @@ impl Model {
             if has_driven { evaluation_values_for_state(doc, 0, &self.empty, &param_defs, &driven_meta).0 } else { evaluation_values(doc).0 };
         // as the next evaluation would fingerprint them: under the preference as it is now
         let steps = ImportDigests::of(doc, &self.import_digests, kernel::heals_tolerance_defects());
+        let components = FeatureComponents::new(doc);
         let constructions = construction_indices(doc);
         let marker = doc.marker.unwrap_or(usize::MAX);
         let mut prev = 0;
@@ -8011,8 +8064,8 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &state, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions);
-            let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state)));
+            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
+            let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state), &components));
             if !r.skipped {
                 let prev_state = state.clone();
                 state = r.state.clone();
@@ -8215,6 +8268,7 @@ impl Model {
         // The component envelopes' features: the bodies they made are marked after every feature.
         let envelopes: std::collections::HashSet<u64> =
             doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })).map(|f| f.id).collect();
+        let components = FeatureComponents::new(doc);
         let constructions = construction_indices(doc);
         let watched = crate::progress::begin(doc.features.len());
         let prefetch_limit = doc.features.len().min(marker).min(watched.hold_limit());
@@ -8380,9 +8434,10 @@ impl Model {
                 };
                 // Opening was cancelled: the rest is skipped and the result discarded.
                 let cancelled = watched.step(i);
-                let mut fp = chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions);
+                let mut fp =
+                    chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions, &components);
                 prev_fp = fp;
-                let pose = pose_only(f).then(|| placement_digest(eval_doc, f, Some(&state)));
+                let pose = pose_only(f).then(|| placement_digest(eval_doc, f, Some(&state), &components));
                 if let Some(pose) = pose {
                     poses.insert(f.id, pose);
                 }
@@ -8626,7 +8681,17 @@ impl Model {
                 // that digest so it evaluates unhealed and its check can heal and settle it anew.
                 if reused.is_none() && self.import_digests.has_digest_only_heal(f.id) {
                     self.import_digests.heals.remove(&f.id);
-                    fp = chain_fingerprint(eval_doc, vals, f, prev_fp_in, rolled_back, &self.import_digests, Some(&state), &constructions);
+                    fp = chain_fingerprint(
+                        eval_doc,
+                        vals,
+                        f,
+                        prev_fp_in,
+                        rolled_back,
+                        &self.import_digests,
+                        Some(&state),
+                        &constructions,
+                        &components,
+                    );
                     prev_fp = fp;
                     key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
                 }
@@ -9543,7 +9608,7 @@ impl CaptureStepper {
     }
 
     fn feature_reads_placements(&self, f: &Feature, st: &ModelState) -> bool {
-        if placement_digest(&self.doc, f, Some(st)) != 0 {
+        if placement_digest(&self.doc, f, Some(st), &FeatureComponents::new(&self.doc)) != 0 {
             return true;
         }
         // Kinds that can read placements during evaluation even when `placement_digest` returns 0.
@@ -9717,12 +9782,13 @@ impl Model {
         }
         // The results must be `previous`'s: each keeps the fingerprint evaluating `previous` gives
         // it ([`Model::refingerprint_from`]'s chain, over the states the results keep).
+        let components = FeatureComponents::new(previous);
         let constructions = construction_indices(previous);
         let marker = previous.marker.unwrap_or(usize::MAX);
         let (empty, mut prev) = (ModelState::default(), 0);
         let mut st = &empty;
         for (i, (r, f)) in self.results.iter().zip(&previous.features).enumerate() {
-            prev = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions);
+            prev = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions, &components);
             if r.fingerprint != prev {
                 return false;
             }
@@ -9871,6 +9937,7 @@ impl Model {
         let last = start.checked_sub(1).and_then(|i| self.results.get(i));
         let mut prev = last.map_or(0, |r| r.fingerprint);
         // Each feature's fingerprint reads the model it starts from, as evaluating does.
+        let components = FeatureComponents::new(doc);
         let mut before = last.map_or_else(|| Arc::new(ModelState::default()), |r| r.state.clone());
         for (i, (r, f)) in self.results.iter_mut().zip(&doc.features).enumerate().skip(start) {
             if let Some(s) = stepper.as_mut() {
@@ -9879,7 +9946,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions);
+            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
             r.refingerprint(prev, &mut self.import_layouts);
             let prev_state = before;
             before = r.state.clone();
@@ -10028,7 +10095,7 @@ mod largest_fit_tests {
 
     /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
     /// of refusing it as too large is refused naming the scale of its sizes that builds. The
-    /// chamfer is 6 mm along the plate and 12 mm along the boss at the boss's base edge of a plate
+    /// chamfer is 5 mm along the plate and 16 mm along the boss at the boss's base edge of a plate
     /// with a 16 mm round and a boss (the kernel's `boss_on_rounded_plate`): its contact on the
     /// boss reaches past the rails, and carrying the plate's face on does not change that.
     #[test]
@@ -10040,10 +10107,10 @@ mod largest_fit_tests {
         let cut = kernel::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
         let body = kernel::boolean(&body, &cut, kernel::BoolOp::Cut).unwrap().unwrap();
         let edge = Vec3::new(26.796894836538296, -10.5, -12.0);
-        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 6.0, kernel::ChamferSide::Distance(12.0), false).unwrap_err();
+        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 5.0, kernel::ChamferSide::Distance(16.0), false).unwrap_err();
         assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
-        let twelve = Some(crate::Expr::new("12 mm"));
-        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 6.0, &twelve, &None, false).unwrap_err().to_string();
+        let sixteen = Some(crate::Expr::new("16 mm"));
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
         let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
@@ -15346,6 +15413,71 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
         return FarExit::At(t);
     }
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
+}
+
+/// For a through-all counterbore or countersink with head clearance, check that the recess stops
+/// strictly before the far exit face of the material the hole cuts (#9088). Called only on new
+/// input (`solid.hole` and hole edits), never during document evaluation, so older saved designs
+/// keep building as before.
+pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -> Result<()> {
+    let FeatureKind::Hole { depth, hole, to, from_position, .. } = &f.kind else {
+        return Ok(());
+    };
+    if depth.is_some() || to.is_some() {
+        return Ok(());
+    }
+    if !matches!(hole, HoleKind::Counterbore { .. } | HoleKind::Countersink { head_clearance: Some(_), .. }) {
+        return Ok(());
+    }
+    let mut vals = doc.evaluation_values();
+    for (k, v) in st.driven_params() {
+        vals.entry(k).or_insert(v);
+    }
+    let shown = targets_as_shown(st, f, &[])?;
+    let st: &ModelState = &shown;
+    let (spots, dir, _) = hole_spots(doc, &vals, st, f)?;
+    if spots.is_empty() || spots.len() > 10_000 {
+        return Ok(());
+    }
+    let shifts = hole_measure_shifts(doc, &vals, st, f, &spots, dir)?;
+    let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+    if cut.is_empty() {
+        return Ok(());
+    }
+    for (i, spot) in spots.iter().enumerate() {
+        let shift = shifts.get(i).copied().unwrap_or(0.0);
+        let hole = hole_kind_shifted(&vals, hole, shift)?;
+        let (recess, msg) = match &hole {
+            HoleKind::Counterbore { cb_depth, .. } => {
+                let dc = val(&vals, cb_depth, Kind::Length)?;
+                if !(dc > 0.0) {
+                    continue;
+                }
+                (dc, "the counterbore must be wider than the hole and shallower than it")
+            }
+            HoleKind::Countersink { head_clearance: Some(hc), .. } => {
+                let hc = val(&vals, hc, Kind::Length)?;
+                if !(hc > 0.0) {
+                    continue;
+                }
+                (hc, "the countersink head clearance must be shallower than the hole")
+            }
+            _ => continue,
+        };
+        let reach = if *from_position {
+            let Some(plane) = Plane::from_normal(spot.at, -dir) else { continue };
+            let (ahead, _) = through_all_side_reaches(st, &plane, 0.0, &cut)?;
+            ahead * 1.02 + 1.0
+        } else {
+            hole_axis_size(st, &spot.at, dir) * 2.0 + 1.0
+        };
+        if let FarExit::At(exit) = hole_last_exit(st, &spot.at, dir, reach, &cut)
+            && !(recess < exit)
+        {
+            return Err(DocError::Invalid(msg.into()));
+        }
+    }
+    Ok(())
 }
 
 /// How far a planar or curved face the hole enters by at `position` rises above `plane` (the

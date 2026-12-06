@@ -186,9 +186,10 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
 }
 
 /// Read-only status/inspection `tools/call` answered apart from any in-flight tool call (#14007,
-/// #25) so `running` and `document.list` never stall behind a long or wedged `doc.open`.
+/// #25) so `running`, `measure`, `inspect_design`, `body_topology`, and read-only `execute` /
+/// `call_command` queries never stall behind a long or wedged call.
 #[cfg(not(target_arch = "wasm32"))]
-fn side_call(line: &str) -> Option<(Value, String, Value)> {
+pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
     let id = msg.get("id").filter(|id| !id.is_null())?.clone();
     if msg["method"] != "tools/call" {
@@ -203,11 +204,10 @@ fn side_call(line: &str) -> Option<(Value, String, Value)> {
     };
     let allow = match tool {
         "running" => args.as_object().is_some_and(|m| m.is_empty()),
-        "execute" => args
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|c| matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")),
         "documents" => args.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        "measure" | "inspect_design" | "body_topology" | "find_commands" | "list_commands" | "describe_command" => true,
+        "execute" => args.get("command").and_then(Value::as_str).is_some_and(crate::tools::is_read_only_command),
+        "call_command" => args.get("id").and_then(Value::as_str).is_some_and(crate::tools::is_read_only_command),
         _ => false,
     };
     allow.then(|| (id, tool.to_string(), args))

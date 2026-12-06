@@ -157,6 +157,7 @@ drawing.note.edit                 a drawing: its tests in crates/engine/src/cmd/
 drawing.note.inspect              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.object.move               a drawing: its tests in crates/engine/src/cmd/drawing_object_tests.rs
 drawing.open                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.open_file                 a drawing file (.scdwg): tested in crates/engine/src/cmd/drawing_tests.rs (a_drawing_file_opens_*)
 drawing.pattern.delete            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
 drawing.pattern.import            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs and crates/io/src/pat_tests.rs
 drawing.pattern.inspect           paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
@@ -171,6 +172,7 @@ drawing.revision.edit             a drawing: its tests in crates/engine/src/cmd/
 drawing.revision.tag.add          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.delete       a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.edit         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.save_file                 a drawing file (.scdwg): tested in crates/engine/src/cmd/drawing_tests.rs (a_drawing_file_opens_*)
 drawing.scene                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.scene.hit                 a drawing: its tests in crates/engine/src/drawing_scene_tests.rs
 drawing.scene.line                a drawing: its tests in crates/engine/src/drawing_scene_tests.rs

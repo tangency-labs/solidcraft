@@ -266,6 +266,7 @@ pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
 pub use eval::hole_on_surface;
 pub use eval::hole_start;
+pub use eval::hole_through_recess_check;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;

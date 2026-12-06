@@ -776,6 +776,18 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
 }
 
+/// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
+#[test]
+fn ansi_paper_keeps_the_template_line_group() {
+    let mut params = json!({
+        "template": "iso-a3-part",
+        "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"},
+    });
+    assert_eq!(run(&mut design(), "drawing.create", params.clone())["line_group"], "0.5");
+    params["line_group"] = json!("0.7");
+    assert_eq!(run(&mut design(), "drawing.create", params)["line_group"], "0.7");
+}
+
 /// A drawing chooses whether its views draw tangent edges: hide when nothing chooses, so an older
 /// drawing draws as before. `drawing.set` changes it as one undo step and every view that doesn't
 /// choose follows it; a view's own choice wins. A template keeps it, so every drawing made from the
@@ -5335,4 +5347,63 @@ fn sheet_circumscribed_polygon_keeps_a_parameter_named_size_as_a_sheet_expressio
             .expect("the support circle is dimensioned");
         assert_eq!(dim.param.as_deref(), Some(expr), "{key}: the authored expression stays on the dimension");
     }
+}
+
+/// A drawing kept in a drawing file of its own (`.scdwg`, a Linked design): `drawing.save_file`
+/// writes it beside the part it draws, which it names relative to its folder, and the part's own
+/// file leaves it out from its next save. `doc.open` of the drawing file opens the part with the
+/// drawing open and nothing to save; an edit of the drawing saved with the design goes back to the
+/// drawing file, and the part's file still holds no drawing.
+#[test]
+fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
+    let folder = Folder::new("drawing-file");
+    let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    let made = run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.len(), 1, "a Unified design keeps it");
+    assert!(refused(&mut s, "drawing.save_file", json!({"path": folder.path("bracket.sc")})).contains(".scdwg"));
+    let saved = run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert_eq!((&saved["drawing"], &saved["moved_out"]), (&made["id"], &json!(true)), "the part's file holds it until saved");
+    let on_disk = solidcraft_io::read_drawing_file(&file).unwrap();
+    let paths: Vec<Option<&str>> = on_disk.sources.iter().map(|source| source.path.as_deref()).collect();
+    assert_eq!(paths, [Some("bracket.scprt")], "the part, relative to the drawing file's folder");
+    run(&mut s, "file.save", json!({}));
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty(), "the part's file leaves it out");
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.path.as_deref(), Some(part.as_str()), "the design it draws opens");
+    assert_eq!((&reply["drawing_file"]["drawing"], &reply["drawing_file"]["name"]), (&made["id"], &json!("Bracket drawing")));
+    assert_eq!(opened.open_drawing.map(ids::encode), made["id"].as_str().map(str::to_string));
+    assert!(!opened.is_dirty(), "opening a drawing file is no change to save");
+    assert_eq!(open_one(&opened).sources[0].path, None, "it draws the design it is in");
+    run(&mut opened, "drawing.set", json!({"name": "Renamed"}));
+    assert!(opened.is_dirty());
+    run(&mut opened, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Renamed", "saved back to its own file");
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty());
+    // Opened again on the same design, the drawing is the one already there.
+    let again = run(&mut opened, "drawing.open_file", json!({"path": file}));
+    assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
+}
+
+/// A drawing file opens only on the design it draws, and only a saved design keeps one.
+#[test]
+fn a_drawing_file_opens_only_on_the_design_it_draws() {
+    let folder = Folder::new("drawing-file-other");
+    let (part, file) = (folder.path("plate.scprt"), folder.path("plate.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({}));
+    let saved = run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert!(saved.get("moved_out").is_none() && !s.is_dirty(), "a new drawing kept in its own file is saved: {saved}");
+    let mut other = design();
+    let why = refused(&mut other, "drawing.save_file", json!({"path": folder.path("other.scdwg")}));
+    assert!(why.contains("open a drawing") || why.contains("save the design first"), "{why}");
+    assert!(refused(&mut other, "drawing.open_file", json!({"path": file})).contains("save the design first"));
+    run(&mut other, "file.save_as", json!({"path": folder.path("other.scasm")}));
+    let why = refused(&mut other, "drawing.open_file", json!({"path": file}));
+    assert!(why.contains("not this design") && other.doc.drawings.is_empty(), "{why}");
 }

@@ -147,7 +147,7 @@ fn text<'a>(cmd: &str, p: &'a Value, key: &str) -> Result<Option<&'a str>> {
 /// The design's drawing `p.drawing` names, refused as `cmd`: by its id (drawing.list) first, else
 /// by a name only one drawing has, as a sheet is named. A name two drawings share is refused,
 /// naming their ids.
-fn named(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
+pub(super) fn named(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
     let given = str_(p, "drawing").ok_or_else(|| bad(cmd, "`drawing` must be a drawing's id or name (drawing.list)"))?;
     if let Some(d) = ids::decode(given).and_then(|id| s.doc.drawing(id)) {
         return Ok(d.id);
