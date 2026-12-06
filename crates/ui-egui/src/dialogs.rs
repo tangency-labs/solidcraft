@@ -10580,6 +10580,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
                 continue;
             }
+            // The Component name goes with New Component only (`dialogs_new_component::apply`).
+            if k == crate::dialogs_new_component::NAME {
+                continue;
+            }
             // Saved selection mode is editor state, not a command parameter.
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode" {
                 continue;

@@ -13,7 +13,10 @@ impl Document {
         let component = made.component;
         (component != 0
             && made.started_component == component
-            && matches!(made.kind, FeatureKind::Extrude { operation: Operation::NewBody, .. })
+            && matches!(
+                made.kind,
+                FeatureKind::Extrude { operation: Operation::NewBody, .. } | FeatureKind::Revolve { operation: Operation::NewBody, .. }
+            )
             && !self.links.contains_key(&component)
             && self.components.iter().any(|c| c.id == component))
         .then_some(component)
