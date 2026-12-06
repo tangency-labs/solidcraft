@@ -488,10 +488,20 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     // Every face moved 3 inward: the cavity repeats the solid's 5 faces, 7 edges and 4
     // vertices; open at the top, the top face is a ring from radius 12 to 15 instead of a disc
     // and a cap of the cavity.
+    //
+    // Volumes by the divergence theorem with F = (0, 0, z), piece by piece, from the blend's
+    // B-spline (Gauss-Legendre per knot span; orders 16 and 24 agree to 1e-6 mm3): the solid
+    // 20 pi 25^2 + 20 pi 15^2 + the region inside the blend, 104346.289514; the cavity, every
+    // face 3 inward (cylinders r 22 over [-17, 0] and r 12 over [40, 57], the blend's offset
+    // S - 3 n over the same parameters), 70165.942267, and 3 pi 12^2 more open at the top.
+    // The kernel's offset of the blend is a fitted surface: 1e-5 of the volume (0.34 mm3) is
+    // what a fit 3e-5 mm off would move over the cavity's area of about 10,000 mm2.
     let solid = blended_cylinders([Continuity::G1; 2], true);
     assert_eq!((solid.face_count(), solid.edge_count(), solid.vertex_count()), (5, 7, 4));
-    for (open, faces) in [(vec![], 10), (vec![Vec3::new(0.0, 0.0, 60.0)], 9)] {
+    for (open, faces, want) in [(vec![], 10, 34180.347247), (vec![Vec3::new(0.0, 0.0, 60.0)], 9, 32823.179221)] {
         let shelled = crate::shell(&solid, &open, 3.0).unwrap_or_else(|e| panic!("open at {open:?}: {e}"));
         assert_eq!((shelled.face_count(), shelled.edge_count(), shelled.vertex_count()), (faces, 14, 8), "open at {open:?}");
+        let volume = shelled.volume_at(1e-6).unwrap();
+        assert!((volume - want).abs() < 1e-5 * want, "open at {open:?}: volume {volume}, {want} by the divergence theorem");
     }
 }
