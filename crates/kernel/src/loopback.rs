@@ -306,6 +306,90 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::shell(Self::own(body)?, open, thickness))
     }
 
+    fn extrude_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        start: f64,
+        end: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::extrude_sheet(plane, chains, start, end)))
+    }
+
+    fn revolve_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        axis: solidcraft_kernel_api::Axis2,
+        start: f64,
+        sweep: f64,
+        faced: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| {
+            if faced {
+                crate::revolve_sheet(plane, chains, axis.origin, axis.dir, start, sweep)
+            } else {
+                crate::revolve_sheet_legacy_sides(plane, chains, axis.origin, axis.dir, start, sweep)
+            }
+        }))
+    }
+
+    fn sweep_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        path: &[solidcraft_kernel_api::PathSpan],
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let made = crate::sweep_api::segs(path)
+            .and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, &crate::sweep_api::control(options))));
+        Self::held(made)
+    }
+
+    fn loft_sheet(
+        &self,
+        sections: &[(solidcore_record::Plane, Vec<solidcore_record::Seg2>)],
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_with_rails(sections, rails, fit)))
+    }
+
+    fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::copy_faces(Self::own(body)?, at))
+    }
+
+    fn extend_edges(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::extend(Self::own(body)?, at, distance))
+    }
+
+    fn patch_edges(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::patch_edges(Self::own(body)?, at))
+    }
+
+    fn remove_faces(&self, body: &dyn HeldBody, faces: &[u64]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let faces = Self::indices(faces)?;
+        Self::held(crate::remove_faces(Self::own(body)?, &faces))
+    }
+
+    fn reverse_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::reverse_faces(Self::own(body)?, at))
+    }
+
+    fn unstitch(
+        &self,
+        body: &dyn HeldBody,
+        at: &[solidcore_record::Vec3],
+    ) -> Option<Result<(Vec<Arc<dyn HeldBody>>, Option<Arc<dyn HeldBody>>), BackendError>> {
+        let made = crate::surfaces::unstitch(Self::own(body)?, at);
+        Some(made.map(|(pieces, rest)| (pieces.into_iter().map(Self::hold_made).collect(), rest.map(Self::hold_made))).map_err(BackendError::from))
+    }
+
+    fn stitch(&self, bodies: &[&dyn HeldBody], tol: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Self::held(crate::stitch(&own, tol))
+    }
+
     fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::thicken(Self::own(body)?, thickness, symmetric))
     }
@@ -1079,6 +1163,87 @@ mod tests {
         let (offset, moved, drafted) = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&held));
         for (what, got, want) in [("offset_faces", &offset, &want_offset), ("transform_face", &moved, &want_moved), ("draft", &drafted, &want_draft)]
         {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, surface operations on bodies it holds (faces copied out,
+    /// taken apart, deleted, turned over, an edge extended, a hole patched, pieces sewn back) are
+    /// made by it, held by it, with solidcore's faces and history renumbered.
+    #[test]
+    fn a_registered_kernel_works_the_surfaces_it_holds() {
+        let solid = boxed();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let top = [Vec3::new(5.0, 10.0, 30.0)];
+        // The top face's edge at y = 0, and the edges around the top once it is deleted.
+        let top_edge = [Vec3::new(5.0, 0.0, 30.0)];
+        let rim = [Vec3::new(5.0, 0.0, 30.0), Vec3::new(10.0, 10.0, 30.0), Vec3::new(5.0, 20.0, 30.0), Vec3::new(0.0, 10.0, 30.0)];
+        let make = |b: &Body| {
+            let sheet = crate::copy_faces(b, &top).unwrap();
+            let (pieces, rest) = crate::unstitch(b, &top).unwrap();
+            let rest = rest.unwrap();
+            let opened = crate::remove_faces(b, &[b.face_at(top[0], 1e-6).unwrap()]).unwrap();
+            let patched = crate::patch_edges(&opened, &rim).unwrap();
+            let turned = crate::reverse_faces(&sheet, &[]).unwrap();
+            let wider = crate::extend(&sheet, &top_edge, 2.0).unwrap();
+            let sewn = crate::stitch(&[&pieces[0], &rest], 0.0).unwrap();
+            vec![
+                ("copy_faces", sheet),
+                ("unstitch piece", pieces.into_iter().next().unwrap()),
+                ("unstitch rest", rest),
+                ("patch_edges", patched),
+                ("remove_faces", opened),
+                ("reverse_faces", turned),
+                ("extend", wider),
+                ("stitch", sewn),
+            ]
+        };
+        // Sheets made from profiles: a line extruded, and turned a quarter and a whole turn.
+        let sheets = || {
+            use solidcore_record::{Plane, Seg2, Vec2};
+            let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 10.0) }];
+            vec![
+                ("extrude_sheet", crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 10.0).unwrap()),
+                ("revolve_sheet", crate::revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
+                (
+                    "sweep_sheet",
+                    crate::sweep_sheet(
+                        &Plane::XY,
+                        std::slice::from_ref(&line),
+                        &[crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }],
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "loft_sheet",
+                    crate::loft_sheet(&[
+                        (Plane::XY, line.clone()),
+                        (
+                            Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY },
+                            vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }],
+                        ),
+                    ])
+                    .unwrap(),
+                ),
+                (
+                    "revolve_sheet_legacy_sides",
+                    crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU)
+                        .unwrap(),
+                ),
+            ]
+        };
+        let mut want = make(&solid);
+        want.extend(sheets());
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let mut got = make(&held);
+            got.extend(sheets());
+            got
+        });
+        assert_eq!(got.len(), want.len());
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
