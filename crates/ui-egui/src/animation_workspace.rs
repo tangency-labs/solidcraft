@@ -129,7 +129,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         .chain(sources.exploded.iter().map(|v| (Clip::Exploded(v.id), v.name.clone())))
         .collect();
     let owner = (app.session.uid, app.docs.views.active().id);
-    let id = ui.id().with(("native_animation", owner));
+    let id = ui.scope_id().with(("native_animation", owner));
     let mut state = std::mem::take(&mut app.animation_workspace_state);
     if state.owner != Some(owner) {
         // Keep only an in-flight reply to drain the worker. Never show its pose in a different view.
