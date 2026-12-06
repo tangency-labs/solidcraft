@@ -3291,7 +3291,9 @@ fn estimate(
     };
     let mid = bbox.mid();
     if may_move && far_from_origin(&bbox) {
-        return estimate_moved(k, b, accuracy, request, mid);
+        if let Some(moved) = estimate_moved(k, b, accuracy, request, mid)? {
+            return Ok(moved);
+        }
     }
     if request.area_centroid_without_material && !has_material(b)? {
         return area_centroid(k, b, accuracy, mid);
@@ -3414,13 +3416,19 @@ fn far_from_origin(bbox: &Extent3d) -> bool {
 /// The source is read, never changed, on both the mutable and the read-only path, so the
 /// two give the same result. No entity has a mass of its own ([`estimate`] refused that
 /// before the move), so the copy is measured at the request's density alone.
+///
+/// `None` for a body that cannot be copied or moved: some curves and surfaces have no
+/// transform (a Hermite, conic, iso or offset curve refuses it, on a wire edge too, which the
+/// integration never reads). Such a body is integrated where it stands, as before the move
+/// existed: a body that measured must not start to fail. A stop (cancelled, out of fuel) is
+/// the caller's and is passed on.
 fn estimate_moved(
     k: &Kernel,
     b: &QueryTopology<'_>,
     accuracy: f64,
     request: &MassPropertyRequest,
     mid: Point3,
-) -> Result<EstimatedMassProperties> {
+) -> Result<Option<EstimatedMassProperties>> {
     let mut work = Kernel {
         tolerances: k.tolerances,
         seed: k.seed,
@@ -3430,9 +3438,18 @@ fn estimate_moved(
         cancel: k.cancel.clone(),
         ..Kernel::default()
     };
-    let mut copy = b.clone_standing_for_self_keeping_definitions()?;
     let to_origin = Axis2Placement::new(Point3::ZERO - mid, Vec3::X, Vec3::Y);
-    transform(&mut work, &mut copy, &to_origin, None, false)?;
+    let moved_copy = b
+        .clone_standing_for_self_keeping_definitions()
+        .and_then(|mut copy| {
+            transform(&mut work, &mut copy, &to_origin, None, false)?;
+            Ok(copy)
+        });
+    let mut copy = match moved_copy {
+        Ok(copy) => copy,
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let moved = MassPropertyRequest {
         moments_about: match request.moments_about {
             MomentsAbout::Point(origin) => MomentsAbout::Point(origin - mid),
@@ -3454,7 +3471,7 @@ fn estimate_moved(
         false,
     )?;
     r.centroid += mid;
-    Ok(r)
+    Ok(Some(r))
 }
 
 /// A body with no material: its faces' area and the area's centroid.
@@ -4107,6 +4124,51 @@ mod tests {
         assert!(near(p.inertia.x, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.y, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.z, along, 1e-6), "{p:?}");
+    }
+
+    /// #27205: a body far from the origin that cannot be moved is measured where it stands, as
+    /// it was before far bodies were moved to be measured. A 2 mm cube at (1e5, -2e5, 5e4),
+    /// 1e5 of its sizes out, with one edge's curve replaced by a Hermite curve along the same
+    /// segment (a kind with no transform; the faces' integration never reads an edge's 3D
+    /// curve): the move refuses, and the cube still has volume 8 and area 24, exactly, its
+    /// faces' integrands being constant, as the #15021 plate's.
+    #[test]
+    fn a_far_body_that_cannot_be_moved_is_measured_where_it_stands() {
+        use crate::curve::hermite_curve::HermiteCurve;
+        let corner = Point3::new(1.0e5, -2.0e5, 5.0e4);
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, corner, 2.0, 2.0, 2.0).unwrap();
+        let e = edges(&b).unwrap()[0];
+        let [v0, v1] = b.edge(e).unwrap().vertices;
+        let (p0, p1) = (b.vertex(v0).unwrap().point, b.vertex(v1).unwrap().point);
+        let owner = b.edge(e).unwrap().curve.as_ref().unwrap().owner();
+        let mut hermite = Curve::from(HermiteCurve::new(p0, p1 - p0, p1, p1 - p0, 3));
+        let _ = hermite.set_owner(owner, None);
+        b.edge_mut(e).unwrap().curve = Some(hermite);
+        // the move itself refuses this body
+        let to_origin = Axis2Placement::new(Point3::ZERO - corner, Vec3::X, Vec3::Y);
+        let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
+        assert!(transform(&mut k, &mut copy, &to_origin, None, false).is_err());
+        let store = no_attributes();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let m = brep_mass_properties_estimated(
+            &k,
+            &mut b,
+            1e-8,
+            &MassPropertyRequest::centroidal(),
+            &attrs,
+        )
+        .unwrap();
+        assert_eq!(m.volume, 8.0, "{m:?}");
+        assert_eq!(m.area, 24.0, "{m:?}");
+        assert!(
+            (m.centroid - (corner + Vec3::new(1.0, 1.0, 1.0))).length() <= 1e-9,
+            "{m:?}"
+        );
     }
 
     /// [`brep_properties_in_box_terms`] returns [`brep_properties_in_box`]'s total bit for
