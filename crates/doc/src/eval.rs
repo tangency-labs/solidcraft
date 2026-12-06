@@ -530,7 +530,10 @@ impl ModelBody {
             return Ok(m.clone());
         }
         // A placement: the measure of the body it places, moved (no integration of its own).
-        if let Some(m) = self.measure_placement.as_deref().and_then(|placed| placed.measure(&self.body)) {
+        // A placement that already carries its own measure (one opened from saved records) reads
+        // that instead, as before #27247: nothing to work out.
+        let saved = self.body.cached_measure_bits().0.is_some();
+        if !saved && let Some(m) = self.measure_placement.as_deref().and_then(|placed| placed.measure(&self.body)) {
             let m = m?;
             let _ = self.measured.set((self.body.clone(), m.clone()));
             return Ok(m);

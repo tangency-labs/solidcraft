@@ -359,7 +359,15 @@ impl PlacedMeasure {
             _ => {
                 #[cfg(test)]
                 super::cost_tests::count(|c| c.measures += 1);
-                match kernel::measure(&self.source) {
+                // Measured for its placements only: a kernel form the definition did not hold
+                // before is let go again (the measure stays on its record), so placing a body
+                // keeps no form of the definition that measuring the placement itself would not
+                // have kept. The definition's body can be shared with another session opened from
+                // the same records, which must not find a form there (#27248).
+                let before = self.source.kernel_forms_snapshot();
+                let measured = kernel::measure(&self.source);
+                self.source.release_kernel_forms_since(before);
+                match measured {
                     Ok(m) => {
                         let _ = self.measured.set((self.source.clone(), m.clone()));
                         m
