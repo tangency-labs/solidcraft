@@ -10351,7 +10351,7 @@ mod tests {
                 &[],
                 &[],
                 &Default::default(),
-                &[mesh.clone()],
+                std::slice::from_ref(&mesh),
             );
 
             // Identical mesh hits (including a separately allocated copy with -0.0 canonicalized to 0.0).
