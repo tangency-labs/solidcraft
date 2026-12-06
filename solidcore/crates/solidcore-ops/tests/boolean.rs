@@ -7962,7 +7962,7 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
         )
         .unwrap()
     };
-    for d in [1e-6, 5e-6, 1e-5, 2e-5, 5e-5] {
+    for d in [1e-6, 5e-6, 1e-5, 1.1e-5, 1.4e-5, 2e-5, 5e-5] {
         for side in [1.0, -1.0] {
             let (sin, cos) = det::sin_cos((r + d) / rim);
             let (x, y) = (rim * cos, rim * sin);
@@ -7982,6 +7982,83 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
                 (v - want).abs() <= 1e-8 * want,
                 "d {d} side {side}: {v} vs {want}"
             );
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#26776: a half torus (major 30, minor 8, flat at z = 0) and a notch of
+/// radius 0.95 on its outer rim whose wall stops `gap` short of the seam meridian's plane, on
+/// either side of it. The torus is symmetric about the plane the notch is turned about, so the
+/// same notch turned 40 degrees clear of the seam is the control: the same faces and volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn a_notch_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
+    all_fixes();
+    let (ring, tube, r) = (30.0, 8.0, 0.95);
+    let torus = || {
+        let profile = [
+            Curve::Arc {
+                center: [ring, 0.0, 0.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: tube,
+                start: 0.0,
+                end: PI,
+            },
+            Curve::Line {
+                start: [ring - tube, 0.0, 0.0],
+                end: [ring + tube, 0.0, 0.0],
+            },
+        ];
+        revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap()
+    };
+    let notch = |x: f64, y: f64| {
+        let circle = [Curve::Arc {
+            center: [x, y, -1.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            6.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let cut_at = |x: f64, y: f64, what: &str| {
+        let cut = boolean(
+            round_tripped(&torus()),
+            round_tripped(&notch(x, y)),
+            BooleanOp::Subtract,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+        .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{what}");
+        (cut.counts().unwrap()[0], volume(&cut))
+    };
+    let rim = ring + tube;
+    let place = |gap: f64| {
+        let y = r + gap;
+        ((rim * rim - y * y).sqrt(), y)
+    };
+    let (x, y) = place(1e-5);
+    let (sin, cos) = det::sin_cos(40f64.to_radians());
+    let (faces, want) = cut_at(x * cos - y * sin, x * sin + y * cos, "control");
+    for gap in [1e-7, 1.013_5e-6, 4e-6, 1e-5] {
+        for side in [1.0, -1.0] {
+            let (x, y) = place(gap);
+            let what = format!("gap {gap} side {side}");
+            let (f, v) = cut_at(x, side * y, &what);
+            assert_eq!(f, faces, "{what}");
+            assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
         }
     }
 }
