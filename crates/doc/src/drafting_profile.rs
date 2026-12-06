@@ -2,6 +2,8 @@
 //! copy of its profile, never only a name, so a later change to a built-in can't change how an
 //! old drawing reads; `differs_from_library` reports such a change and never applies it.
 
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::display_units::{DecimalMarker, DimensionStyle, MAX_DECIMALS, NumberFormat};
@@ -66,12 +68,25 @@ impl DraftingProfile {
     /// comma. ASME's zero rules (millimetres: a leading zero, no trailing zeros) and `4X` are
     /// general knowledge, not read from the standard: data, no claim of conformance.
     pub fn library() -> Vec<DraftingProfile> {
-        let point = NumberFormat::default();
-        vec![
-            DraftingProfile::default(),
-            DraftingProfile::new("iso_129_1", "ISO 129-1", "ISO 129-1:2018", NumberFormat { marker: DecimalMarker::Comma, ..point }, Repeat::Times),
-            DraftingProfile::new("asme_y14_5", "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X),
-        ]
+        Self::built_ins().to_vec()
+    }
+
+    pub(crate) fn built_ins() -> &'static [DraftingProfile; 3] {
+        static PROFILES: LazyLock<[DraftingProfile; 3]> = LazyLock::new(|| {
+            let point = NumberFormat::default();
+            [
+                DraftingProfile::default(),
+                DraftingProfile::new(
+                    "iso_129_1",
+                    "ISO 129-1",
+                    "ISO 129-1:2018",
+                    NumberFormat { marker: DecimalMarker::Comma, ..point },
+                    Repeat::Times,
+                ),
+                DraftingProfile::new("asme_y14_5", "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X),
+            ]
+        });
+        &PROFILES
     }
 
     /// A profile read from a file or a command: what each field may hold.
