@@ -691,7 +691,7 @@ mod tests {
     }
 
     /// The materials a family comes in are its own list, the first its default, and a family
-    /// bought as a unit has none (#26373). The material always reaches the command, so every part
+    /// bought as a unit has none (#24215). The material always reaches the command, so every part
     /// inserted from this dialog is named with what it is made of.
     #[test]
     fn the_material_reaches_the_insert() {
@@ -724,7 +724,7 @@ mod tests {
 
     /// A hole picked before the dialog opens sizes the part: the size whose tap drill it is, else
     /// the largest smaller one for a threaded part, and the part's own diameter for one that is not
-    /// threaded (#26373). A family the rule cannot answer for keeps its own size.
+    /// threaded (#24972). A family the rule cannot answer for keeps its own size.
     #[test]
     fn a_hole_sizes_the_part() {
         let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap_or_default());
@@ -870,7 +870,7 @@ mod tests {
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
     }
 
-    /// A Length picked after a hole sized the part stays picked (#26373): the sizing runs once, so
+    /// A Length picked after a hole sized the part stays picked (#24972): the sizing runs once, so
     /// a later frame no longer puts the length back to the size's default. The hole is the one
     /// that sizes to the family's own default, the case where the old rule never stopped.
     #[test]

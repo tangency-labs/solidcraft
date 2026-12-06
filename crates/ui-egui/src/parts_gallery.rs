@@ -458,7 +458,7 @@ mod tests {
         ]}))
     }
 
-    /// A material the search names opens the dialog on it and does not hide the card (#26373).
+    /// A material the search names opens the dialog on it and does not hide the card (#24215).
     #[test]
     fn the_search_names_the_material() {
         let lib = lib();

@@ -3576,7 +3576,7 @@ mod tests {
 
     /// The material a part is made in is part of the name the insert gives it and is saved beside
     /// its class; a family bought as a unit has none, and a material it does not come in is
-    /// refused (#26373).
+    /// refused (#24215).
     #[test]
     fn the_material_is_named_with_the_part() {
         let mut s = Session::default();
