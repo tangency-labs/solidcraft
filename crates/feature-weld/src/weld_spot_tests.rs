@@ -7,7 +7,7 @@
 
 use std::f64::consts::PI;
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{SmlibCheck, affine, box_solid, join_apart, transform_matrix, validity};
 
 use super::*;

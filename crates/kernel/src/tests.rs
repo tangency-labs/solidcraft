@@ -1473,6 +1473,29 @@ fn a_flat_scan_keeps_its_welded_source_and_rebuilds_the_same_winding() {
 }
 
 #[test]
+fn fan_diagonals_travel_with_their_vertices_through_welding_and_a_move() {
+    // A quad fan split as two triangles, with repeated corners in the file that no triangle
+    // needs and a pair that repeats one vertex: the diagonals mark the sides a split added
+    // inside a face (#26924).
+    let positions = [Vec3::ZERO, Vec3::X, Vec3::new(1., 1., 0.), Vec3::new(0., 1., 0.), Vec3::ZERO, Vec3::X];
+    let triangles = [[0, 1, 2], [0, 2, 3]];
+    let body = crate::mesh_body_with_fan_diagonals(&positions, &triangles, &[], &[[1, 3], [4, 3], [5, 5], [3, 1]]).unwrap();
+    // Welding merges the repeated corners; the diagonals follow their vertices onto the merged
+    // ones, and the pair that collapsed onto one vertex marks no side and is left out.
+    assert_eq!(body.fan_diagonals().unwrap(), &[[1, 3], [0, 3], [3, 1]]);
+    // A move keeps vertex identity, so the diagonals still name their vertices.
+    let moved = crate::transform_matrix(&body, [[1., 0., 0., 5.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).unwrap();
+    assert_eq!(moved.fan_diagonals().unwrap(), &[[1, 3], [0, 3], [3, 1]]);
+    // Reduction re-topologizes the mesh: the marks do not name sides of the result.
+    let (reduced, _) = crate::reduce_mesh(&body, 2).unwrap();
+    assert!(reduced.fan_diagonals().unwrap().is_empty());
+    // A diagonal that names a missing vertex is refused like a bad triangle index.
+    assert!(crate::mesh_body_with_fan_diagonals(&positions, &triangles, &[], &[[0, 99]]).is_err());
+    // A body whose source had no polygons marks nothing.
+    assert!(crate::mesh_body(&positions, &triangles).unwrap().fan_diagonals().unwrap().is_empty());
+}
+
+#[test]
 fn mesh_winding_cannot_close_a_nonorientable_surface() {
     // Six-vertex projective plane. Each side belongs to two triangles, but their
     // directions cannot all be made opposite in one consistent winding.
@@ -3964,6 +3987,32 @@ fn a_mitred_elbows_seam_is_two_edges_where_its_tubes_are_tangent() {
     // The tangent points stay vertices.
     let joins: Vec<Vec3> = running_on_vertices(&elbow).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
     assert!(joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
+}
+
+/// A boolean looks for creases that turn over ([`crate::blend::split_crease_flips`]) only on
+/// the edges it makes between faces that can touch there: a tee of unequal tubes and a rod with
+/// pins have none, so their joins build no form for the look; two equal tubes crossing, and a
+/// mitred elbow's ellipse, do.
+#[test]
+fn a_boolean_looks_for_crease_turns_only_where_its_faces_can_touch() {
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 60.0).unwrap();
+    let thin = cylinder(Vec3::new(-30.0, 0.0, 30.0), Vec3::X, 6.0, 60.0).unwrap();
+    let tee = boolean(&rod, &thin, BoolOp::Union).unwrap().unwrap();
+    assert!(crate::blend::crease_candidates(&tee).is_empty(), "{:?}", crate::blend::crease_candidates(&tee));
+    let mut pinned = rod.clone();
+    for i in 0..4 {
+        let a = f64::from(i) * PI / 2.0;
+        let d = Vec3::new(a.cos(), a.sin(), 0.0);
+        let pin = cylinder(d * 5.0 + Vec3::Z * (10.0 + 10.0 * f64::from(i)), d, 2.5, 20.0).unwrap();
+        pinned = boolean(&pinned, &pin, BoolOp::Union).unwrap().unwrap();
+        assert!(crate::blend::crease_candidates(&pinned).is_empty(), "pin {i}: {:?}", crate::blend::crease_candidates(&pinned));
+    }
+    let equal = cylinder(Vec3::new(-30.0, 0.0, 30.0), Vec3::X, 10.0, 60.0).unwrap();
+    let cross = boolean(&rod, &equal, BoolOp::Union).unwrap().unwrap();
+    assert!(!crate::blend::crease_candidates(&cross).is_empty());
+    let elbow =
+        mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap());
+    assert!(!crate::blend::crease_candidates(&elbow).is_empty());
 }
 
 /// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,

@@ -58,6 +58,7 @@ pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
+pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
 pub use design::read_container_bytes;
@@ -1034,6 +1035,7 @@ pub fn mesh_import_feature_in_prepared(
             triangles: object.triangles.into_iter().flatten().collect(),
             color: object.color,
             corner_normals: object.corner_normals.into_iter().flatten().flat_map(<[f64; 3]>::from).collect(),
+            fan_diagonals: object.fan_diagonals.into_iter().flatten().collect(),
         })
         .collect();
     // Check every mesh now, so the command fails rather than the timeline.
@@ -2241,6 +2243,8 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         tri_faces,
         faces,
         corner_normals: Vec::new(),
+        // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
+        fan_diagonals: Vec::new(),
     };
     Ok((object, notes))
 }

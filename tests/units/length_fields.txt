@@ -526,6 +526,8 @@ inspect.classify_points .face<FaceRef> Point3
 inspect.classify_points .face<FaceRef>.point Point3
 inspect.classify_points .points[] Point3
 inspect.continuity .edges[]<EdgePick> Point3
+inspect.control_net .faces[] Point3
+inspect.control_net_check .face Point3
 inspect.curvature_comb .edges[] Point3
 inspect.curvature_comb .faces[] Point3
 inspect.isocurve .faces[] Point3
@@ -554,6 +556,7 @@ mesh.section_stack .plane<SketchPlane>.origin<PointExpr3>.z LengthExpr
 mesh.section_stack .plane<SketchPlane>.origin<PointExpr3>[] LengthExpr
 mesh.section_stack .spacing LengthExpr
 mesh.section_stack .to LengthExpr
+model.control_net .face Point3
 note.add .anchor Point3
 note.update .anchor Point3
 occurrence.align .from<AlignPick> Point3
@@ -1463,6 +1466,18 @@ solid.vertex_chamfer .distance3 LengthExpr
 solid.vertex_chamfer .vertices<VertexPoints>[] Point3
 solid.web .depth LengthExpr
 solid.web .thickness LengthExpr
+solid.wedge .corner PointExpr3
+solid.wedge .corner<PointExpr3>.x LengthExpr
+solid.wedge .corner<PointExpr3>.y LengthExpr
+solid.wedge .corner<PointExpr3>.z LengthExpr
+solid.wedge .corner<PointExpr3>[] LengthExpr
+solid.wedge .height LengthExpr
+solid.wedge .length LengthExpr
+solid.wedge .top_x_max LengthExpr
+solid.wedge .top_x_min LengthExpr
+solid.wedge .top_z_max LengthExpr
+solid.wedge .top_z_min LengthExpr
+solid.wedge .width LengthExpr
 surface.blend .align[] Point3
 surface.blend .from<BlendSide>.edges[] Point3
 surface.blend .seam[] Point3

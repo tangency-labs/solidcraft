@@ -652,9 +652,10 @@ fn measure(
     // Every font takes the same em size.
     let own_em = f64::from(records[0].units_per_em);
     let scales: Vec<f64> = records.iter().map(|font| k * own_em / f64::from(font.units_per_em)).collect();
+    let lang = (!language.is_empty()).then_some(language);
     let lay = |line: &str| {
         if metrics.missing(line).is_empty() {
-            Ok(metrics.laid_out(line, k))
+            Ok(metrics.laid_out_with_language(line, k, lang))
         } else {
             mixed_line(line, &faces, &found, &scales, language, &family, dirs.is_empty())
         }
@@ -818,10 +819,29 @@ fn mixed_line(
             }
             for (piece, face) in pieces {
                 let (metrics, k) = (*faces.get(face).ok_or_else(invalid)?, *scales.get(face).ok_or_else(invalid)?);
-                // Runs in the text's own font stay as sketch text sets them.
-                let set = match (face, rtl) {
-                    (0, false) => metrics.plain_run(line, piece, k, face, &mut laying),
-                    (0, true) => metrics.shape_run(line, piece, true, None, k, face, &mut laying),
+                // Runs in the text's own font stay as sketch text sets them: unshaped for simple LTR, shaped for RTL or complex scripts.
+                let complex = line.get(piece.clone()).is_some_and(|s| s.chars().any(crate::text::is_complex_script));
+                let set = match (face, rtl, complex) {
+                    (0, false, false) => metrics.plain_run(line, piece, k, face, &mut laying),
+                    (0, true, _) => metrics.shape_run(line, piece, true, None, k, face, &mut laying),
+                    (0, false, true) => {
+                        let Some(piece_str) = line.get(piece.clone()) else {
+                            return Err(invalid());
+                        };
+                        let mut ok = Some(());
+                        for sub in crate::text::split_script_runs(piece_str, piece.start) {
+                            let sub_complex = line.get(sub.clone()).is_some_and(|s| s.chars().any(crate::text::is_complex_script));
+                            ok = if sub_complex {
+                                metrics.shape_run(line, sub, false, Some(language), k, face, &mut laying)
+                            } else {
+                                metrics.plain_run(line, sub, k, face, &mut laying)
+                            };
+                            if ok.is_none() {
+                                break;
+                            }
+                        }
+                        ok
+                    }
                     _ => metrics.shape_run(line, piece, rtl, Some(language), k, face, &mut laying),
                 };
                 set.ok_or_else(invalid)?;

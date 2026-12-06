@@ -2809,10 +2809,10 @@ fn read_surfaces(
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
         let n = opening_corners.len();
         let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        let (volume, less) = ((given_up * t).abs(), if given_up < 0.0 { "more" } else { "less" });
         notes.push(format!(
-            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {:.3} mm³ less",
-            at(p),
-            given_up * t
+            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {volume:.3} mm³ {less}",
+            at(p)
         ));
     }
     // Where the rule's tooling changes the body, say so.
@@ -3130,7 +3130,7 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
             // Each wall cut back along the slit's side facing it, carried on across its bend: what
             // lies on the corner's side of that line goes. A wall standing apart first runs on to
             // the corner, as walls meeting there do: the cut leaves it what its bend needs to run
-            // on to the slit's side, and it gives up only what it had.
+            // on to the slit's side.
             let shorts = apart.map(|(_, short)| short);
             for (j, on, side, w, an, wside, bend, at_end, short) in [
                 (j1, on1, side1, w1, an1, wside1, bend1, end1, shorts.map(|s| s.0)),
@@ -3187,7 +3187,9 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                 let ([trimmed], [torigins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
                     return err("not supported yet: a wall at a corner of an opening that cutting it on the corner's diagonal leaves in pieces");
                 };
-                given_up += (wall.area().abs() - trimmed.area().abs()).max(0.0);
+                // What the wall had less what it keeps: a wall standing apart may keep more of
+                // the strip it ran on with than the cut takes of its own.
+                given_up += wall.area().abs() - trimmed.area().abs();
                 if let Some(panel) = model.panels.get_mut(*w) {
                     panel.region = trimmed.clone();
                 }

@@ -33,6 +33,19 @@ Over the control channel or MCP: `diagnostics.profile {"reset": true, "enabled":
 work, then `diagnostics.profile {"top": 30, "trace": "trace.json"}`. A STEP or IGES import's
 reply carries its own profile while recording.
 
+# Keeping main fast: the speed and quality gate (2026-12-04, #26304)
+
+Every pull request that reaches a kernel rig area runs that area's cases, and the ladder, and
+compares them with what main recorded for the same cases on its own rig run (no second build). It
+fails on a case it makes more than 2× and 0.25 s slower (confirmed by 3 more runs of its build), on
+an output that opens up or gets twice as dense, and on twice the calls into the kernel with a
+slower case. See `tests/kernel-cases/README.md` ("The speed and
+quality gate") for the rules, and run `cargo xtask perf` before pushing to see the same comparison.
+The gate sees only what the cases exercise: on the release binaries it caught #25995 (7.5× and 129
+faces against 46), #24689 (3.1×) and #22596 (9.8×), and #25994 failed its checks; #23681 (28 ms a
+call on a small part) stayed under the 0.25 s floor. A case that scales with the model (holes,
+patterns, faces) catches that kind; such cases go to solidcore's corpus.
+
 # Design loading
 
 ## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
@@ -1848,3 +1861,19 @@ display on):
 
 A change with seven views costs up to about 0.4 s more, as part of the index is made again. The
 sheets the two builds export are the same.
+
+## A public assembly for drawing work (2026-12-06)
+
+The drawing work above was measured on private designs, which a pull request can't show.
+`examples/perf/large-assembly.json` builds a public stand-in: a 60 × 40 × 6 mm plate with a 6 × 4
+grid of 3 mm holes and a lofted spline bump (so its body is drawn from its mesh), made a component
+and placed 22 × 22 × 4 times, 1,936 bodies in all:
+
+```sh
+solidcraft-cli run examples/perf/large-assembly.json --save large-assembly.sc
+```
+
+It takes about 30 s and saves a 250 KB design. Its front, top and iso drawing views were refused
+before #26423 ("the lines take more work than the limit allows", after 2 to 4 s each). On main
+5806b40e63 they are drawn from the meshes in 3.3, 3.8 and 6.6 s (Apple M2 Max, `profiling`
+build). Change the counts in its two patterns to make it smaller or larger.
