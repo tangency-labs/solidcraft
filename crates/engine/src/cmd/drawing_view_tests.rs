@@ -716,14 +716,15 @@ fn a_side_view_copied_alone_is_a_base_view_looking_the_way_it_did() {
         visual_style: Some(VisualStyle::VisibleHidden),
         reference_style: Some(VisualStyle::Visible),
         reference_hides_model: Some(false),
-        tangent_edges: Some(Default::default()),
         ..ViewOverrides::default()
     };
     assert_eq!(made.settings, own);
     // A group its chain gave it is its own; one its sheet or drawing gave it, its new sheet gives.
-    edit_view(&mut s, front, json!({"line_group": "0.7"}));
+    // Tangent edges the same: its chain's choice is its own, else the drawing's choice reaches it.
+    edit_view(&mut s, front, json!({"line_group": "0.7", "tangent_edges": "show"}));
     let chained = copy(&mut s, right);
     assert_eq!(saved(&s, chained).settings.line_group, Some(LineGroup::Mm0_7));
+    assert_eq!(saved(&s, chained).settings.tangent_edges, Some(TangentEdges::Show));
     let of_top = copy(&mut s, top);
     let d = s.drawing("test").unwrap().clone();
     let ViewKind::Base { view: ViewDirection::Looking(_), .. } = saved(&s, of_top).kind else { panic!("the right view's top view is no named view") };
@@ -733,6 +734,23 @@ fn a_side_view_copied_alone_is_a_base_view_looking_the_way_it_did() {
     }
     edit_view(&mut s, front, json!({"visual_style": "visible", "scale": "1:10"}));
     assert_eq!(saved(&s, of_right).settings, own, "the copy follows nothing");
+}
+
+/// A side view copied alone doesn't pin the drawing's tangent edges choice: the copy follows the
+/// drawing after, as the views it came from do.
+#[test]
+fn a_side_view_copied_alone_follows_the_drawings_tangent_edges() {
+    let (mut s, [_, right, _]) = three_views();
+    let edges = |s: &mut Session, view: u64| {
+        let setting = run(s, "drawing.view.inspect", json!({"view": ids::encode(view)}))["settings"]["tangent_edges"].clone();
+        (setting["value"].clone(), setting["from"].clone())
+    };
+    run(&mut s, "drawing.set", json!({"tangent_edges": "show"}));
+    let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(right), "sheet": "Sheet 1"})))[0];
+    assert_eq!(saved(&s, copy).settings.tangent_edges, None, "not pinned");
+    assert_eq!(edges(&mut s, copy), (json!("show"), json!("drawing")));
+    run(&mut s, "drawing.set", json!({"tangent_edges": "hide"}));
+    assert_eq!(edges(&mut s, copy), (json!("hide"), json!("drawing")));
 }
 
 /// `cmd` makes a view as `p` says, in one undo step: its reply, which matches its schema, and the
@@ -6754,4 +6772,100 @@ fn a_view_of_a_linked_design_cant_follow_its_eyes() {
     s.doc_mut().put_drawing(Arc::new(d));
     let e = edit_refused(&mut s, view, json!({"shows": "design"}));
     assert!(e.contains("not supported yet: following the eyes of a linked design"), "{e}");
+}
+
+/// The W23 assembly sheet's assembly (#11773) from its command script, and the occurrences the
+/// script names: the plate, the two holders and the block placed in each.
+fn assembly_sheet() -> (Session, [u64; 4]) {
+    let (session, named) = crate::tests::w23_assembly_sheet();
+    (session, ["plate", "first_holder", "second_holder", "block"].map(|name| named[name]))
+}
+
+/// Saved top views of the W23 assembly sheet at 1:1 that choose what they draw (#11873, #11773),
+/// each size worked out by hand in the fixture's `hand_views`. The plate is 120 x 80; a holder's
+/// block is 20 x 20 at x 40..60 and its screws are Ø6 at x 35, so one holder is 28 x 28 and both,
+/// 40 apart along Y, 28 x 68. The second holder moved 30 along Y or deleted changes only the views
+/// that draw it: the one that hides it never changes, and the one that draws only it is a
+/// placeholder once it's gone. The drawing's record never changes with the model; undo, and save
+/// and reopen, give the sizes as made. Every model edit is made with the drawing closed.
+#[test]
+fn the_assembly_sheets_views_keep_what_they_show_through_the_model() {
+    let (mut s, [plate, first, second, block]) = assembly_sheet();
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = s.drawing("test").unwrap().id;
+    let mut base = |at: [f64; 2], choice: Value| {
+        let mut p = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": at});
+        for (key, value) in choice.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        run(&mut s, "drawing.view.base", p)["view"].clone()
+    };
+    let views = [
+        base([100.0, 100.0], json!({})),
+        base([250.0, 100.0], json!({"source": {"occurrences": [[first]]}})),
+        base([350.0, 100.0], json!({"source": {"occurrences": [[first], [second]]}})),
+        base([100.0, 300.0], json!({"hide": [[plate]]})),
+        base([250.0, 300.0], json!({"source": {"occurrences": [[first, block]]}})),
+        base([350.0, 300.0], json!({"source": {"occurrences": [[first]]}, "hide": [[first, block]]})),
+        base([480.0, 100.0], json!({"source": {"occurrences": [[second]]}})),
+        base([480.0, 300.0], json!({"hide": [[second]]})),
+    ];
+    // The hand-worked expectations are defined once in cases.json, checked against
+    // assembly.json by the static fixture validator in the upstream CI job.
+    let contract: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let hand_views = contract["hand_views"]["views"].as_array().unwrap();
+    assert_eq!(hand_views.len(), views.len(), "one expectation for each saved view");
+    let sizes = |when: &str| -> [Option<[f64; 2]>; 8] {
+        std::array::from_fn(|i| {
+            let size = &hand_views[i][when];
+            if size == "placeholder" {
+                None
+            } else {
+                let values = size.as_array().unwrap_or_else(|| panic!("hand_views[{i}].{when} must be a pair or placeholder"));
+                assert_eq!(values.len(), 2, "hand_views[{i}].{when} has exactly two sides");
+                Some([values[0].as_f64().unwrap(), values[1].as_f64().unwrap()])
+            }
+        })
+    };
+    let authored = s.drawing("test").unwrap().to_json().unwrap();
+    // A view's boundary is read from the display mesh, whose chords sit inside a round screw: never
+    // wider than worked out, and within 0.01 mm of it. `None` is a placeholder with nothing chosen.
+    let expect = |s: &mut Session, when: &str, want: [Option<[f64; 2]>; 8]| {
+        for (i, (view, want)) in views.iter().zip(want).enumerate() {
+            let read = run(s, INSPECT, json!({"view": view}));
+            let Some(want) = want else {
+                let extents = (&read["extents"]["status"], &read["extents"]["provenance"]);
+                assert_eq!(extents, (&json!("placeholder"), &json!("nothing_chosen")), "{when}, view {i}: {read}");
+                continue;
+            };
+            let (size, _) = boundary(&read);
+            for (got, want) in [(size.x, want[0]), (size.y, want[1])] {
+                assert!(got <= want + EPS && want - got < 0.01, "{when}, view {i}: {got}, want {want}");
+            }
+        }
+    };
+    let on_the_model = crate::drawing_scene::tests::in_the_model;
+    let as_made = sizes("as_made");
+    expect(&mut s, "as made", as_made);
+
+    // The second holder 30 along Y: its block reaches y 100, its screws y 98.
+    on_the_model(&mut s, "occurrence.move", json!({"occurrence": second, "space": "world", "translate": [0, 30, 0]}));
+    let moved = sizes("second_holder_moved");
+    expect(&mut s, "second holder moved", moved);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), authored, "the record never changes with the model");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    expect(&mut s, "move undone", as_made);
+
+    // The second holder deleted: the corner screws end at y 68, the first holder's start at y 2.
+    on_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    let deleted = sizes("second_holder_deleted");
+    expect(&mut s, "second holder deleted", deleted);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), authored, "the paths stay, for an undo");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    expect(&mut s, "delete undone", as_made);
+
+    // Saved and opened again: the same record and the same sizes.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
+    assert_eq!(opened.drawing("test").unwrap().to_json().unwrap(), authored, "opened again");
+    expect(&mut opened, "opened again", as_made);
 }

@@ -1455,8 +1455,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 // The copy follows none of the views it came from: a projected, pictorial or auxiliary
                 // view copied alone is a base view, looking the way it did, with the settings it had as
                 // its own. Its line group is its own only when its chain gave it: else it follows its
-                // new sheet, as a base view copied does. A section view copied alone stays a section of
-                // its parent: its cut is what it shows.
+                // new sheet, as a base view copied does. Its tangent edges likewise: else it follows the
+                // drawing's choice. A section view copied alone stays a section of its parent: its cut is
+                // what it shows.
                 ViewKind::Projected { .. } | ViewKind::Pictorial { .. } | ViewKind::Auxiliary { .. } | ViewKind::Looking { .. } if *old == id => {
                     view.kind = ViewKind::Base { source: resolved.source, view: looking(&resolved.basis) };
                     view.settings = ViewOverrides {
@@ -1464,7 +1465,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                         visual_style: Some(resolved.visual_style.value),
                         reference_style: Some(resolved.reference_style.value),
                         reference_hides_model: Some(resolved.reference_hides_model.value),
-                        tangent_edges: Some(resolved.tangent_edges.value),
+                        tangent_edges: matches!(resolved.tangent_edges.set_by, SetBy::This | SetBy::Parent(_))
+                            .then_some(resolved.tangent_edges.value),
                         occurrences: resolved.occurrences.value.clone(),
                         hide: resolved.hide.value.clone(),
                         hide_bodies: resolved.hide_bodies.value.clone(),

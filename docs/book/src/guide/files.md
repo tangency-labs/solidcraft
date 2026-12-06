@@ -452,6 +452,9 @@ desktop app you can raise both:
   leaves that limit at its default. A size the app can't read stops it from starting, with the
   reason. `solidcraft-cli` takes the same flag with any command.
 
+Neither setting changes the **64 MB** limit for DXF and SVG drawings inserted into a sketch. A
+larger drawing is refused with its size and that limit.
+
 Before you raise them:
 
 - **Memory:** a file is read whole, and what is built from it is held in memory beside it. Expect
@@ -624,15 +627,16 @@ design with imports, keep the `.sc` container and set up textconv as below. The 
 `.json` design written by an earlier version puts its short lists of numbers on one line, so commit
 that save on its own.
 
-A `.sc` design or a `.scdwg` drawing is a container (a ZIP file), which Git shows only as changed
-binary data. To see its changes as text in `git diff`, `git log -p` and `git show`, have Git run
-`solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
+A `.sc` design, a `.scdwg` drawing or a `.scdwgt` drawing template is a container (a ZIP file),
+which Git shows only as changed binary data. To see its changes as text in `git diff`,
+`git log -p` and `git show`, have Git run `solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
 them.
 
 ```text
 *.sc diff=solidcraft
 *.solidcraft diff=solidcraft
 *.scdwg diff=solidcraft
+*.scdwgt diff=solidcraft
 ```
 
 Then run this once on each computer.
@@ -697,11 +701,14 @@ or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its 
 
 ## Canvas to Sketch: selected regions and shared tolerance
 
-Open **Trace Region** from a canvas context menu. Click a shape, then Ctrl-click
-additional shapes. A plain click starts a new selection, as before.
+Open **Trace Region** from a canvas context menu. Click a shape to select its region.
+A plain click replaces the selection. Ctrl-click (Cmd-click on macOS) adds an
+unselected region or removes a selected one without making a duplicate row.
+Shift-click follows the shared selection setting: when Shift is set to add only,
+it adds an unselected region and leaves a selected region in the list.
 
-The tolerance slider adjusts all selected regions together. Additional Ctrl-clicked
-regions inherit the current tolerance. Selecting a numbered row highlights that
+The tolerance slider adjusts all selected regions together. Newly added
+regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
 **Remove** removes that region from the pending trace. **Trace** creates one sketch
 from the union of the selected regions. Cancel closes the card without tracing.

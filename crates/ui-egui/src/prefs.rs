@@ -1016,6 +1016,44 @@ pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
 
+/// The angular step for a touchscreen twist in an axis view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchTwistSnap {
+    /// Rotate continuously.
+    #[serde(rename = "off")]
+    Off,
+    /// Snap in 15-degree steps.
+    #[serde(rename = "15")]
+    Fifteen,
+    /// Snap in 45-degree steps.
+    #[serde(rename = "45")]
+    FortyFive,
+    /// Snap in 90-degree steps, preserving the original default.
+    #[default]
+    #[serde(rename = "90")]
+    Ninety,
+}
+
+impl TouchTwistSnap {
+    pub(crate) fn radians(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Fifteen => Some(std::f64::consts::PI / 12.0),
+            Self::FortyFive => Some(std::f64::consts::FRAC_PI_4),
+            Self::Ninety => Some(std::f64::consts::FRAC_PI_2),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "prefs.touch_twist_snap_off",
+            Self::Fifteen => "prefs.touch_twist_snap_15",
+            Self::FortyFive => "prefs.touch_twist_snap_45",
+            Self::Ninety => "prefs.touch_twist_snap_90",
+        }
+    }
+}
+
 /// What an orbit turns around (Preferences: "Orbit around").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4701,15 +4739,13 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
-/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwg`, or an older
-/// `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
+/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwgt`, a `.scdwg`
+/// drawing or an older `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
 pub(crate) fn is_template_file(name: &str) -> bool {
     const MAX_PATH_BYTES: usize = 4096;
-    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwg`.
-    let extension = std::path::Path::new(name).extension();
-    !name.trim().is_empty()
-        && name.len() <= MAX_PATH_BYTES
-        && extension.is_some_and(|e| e.eq_ignore_ascii_case("scdwg") || e.eq_ignore_ascii_case("json"))
+    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwgt`.
+    let json = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    !name.trim().is_empty() && name.len() <= MAX_PATH_BYTES && (json || solidcraft_engine::io::is_template_path(name))
 }
 
 /// Whether the template for new drawings of a part or an assembly may be `name`: one of that kind's
@@ -4884,7 +4920,7 @@ fn prepare_preferences(
     {
         if !is_new_drawing_template(chosen, assembly) {
             let kind: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect();
-            return Err(format!("`{key}` must be one of {}, or a .scdwg or .json template file", kind.join(", ")));
+            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", kind.join(", ")));
         }
     }
     if !accepted::home_fit_size(&new) {
@@ -8164,6 +8200,7 @@ mod tests {
             ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
+            ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
@@ -8298,6 +8335,46 @@ mod tests {
         h.frames(4);
         assert!(h.widget("Eraser (end or button)").is_some(), "the eraser appears once reported");
         assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
+    }
+
+    #[test]
+    fn touch_twist_snap_is_shown_only_when_twist_is_enabled() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+        h.call("ui.prefs", json!({"touch_twist_turns":true}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_some());
+        h.call("ui.prefs", json!({"touch_twist_turns":false}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+    }
+
+    #[test]
+    fn touch_twist_preference_is_stored_and_reset_on_the_pen_page() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
+        h.call("ui.prefs", json!({"touch_twist_turns": true, "touch_twist_snap": "15"}));
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let mut legacy = saved.clone();
+        legacy.as_object_mut().unwrap().remove("touch_twist_snap");
+        let legacy: Prefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.touch_twist_snap, TouchTwistSnap::Ninety);
+        let restored: Prefs = serde_json::from_value(saved).unwrap();
+        assert!(restored.touch_twist_turns);
+        assert_eq!(restored.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_NAVIGATION>(&mut h.app);
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_PEN>(&mut h.app);
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
     }
 
     #[test]
@@ -14176,13 +14253,15 @@ mod tests {
         let scratch = Scratch(std::env::temp_dir().join(format!("solidcraft-template-pref-{}-{stamp}", std::process::id())));
         std::fs::create_dir(&scratch.0).unwrap();
         let dir = scratch.0.clone();
-        let file = dir.join("Shop A1.scdwg").to_string_lossy().into_owned();
+        let file = dir.join("Shop A1.scdwgt").to_string_lossy().into_owned();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         app.run("drawing.create", json!({"template": "iso-a1-part"})).unwrap();
         app.run("drawing.template.save", json!({"path": file})).unwrap();
         app.run("drawing.close", json!({})).unwrap();
         assert!(set(&mut app, &json!({"part_drawing_template": dir.join("shop.pdf").to_string_lossy()})).is_err());
+        // A template saved as a .scdwg drawing file before templates had .scdwgt is still taken.
+        assert!(set(&mut app, &json!({"part_drawing_template": dir.join("Shop A2.scdwg").to_string_lossy()})).is_ok());
         set(&mut app, &json!({"part_drawing_template": file, "assembly_drawing_template": file})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
@@ -14194,10 +14273,10 @@ mod tests {
         let d = app.session.drawing("test").unwrap().clone();
         assert_eq!(d.sheets[0].sheet.size, SheetSize::Standard(PaperSize::A1), "from the file");
         app.run("drawing.close", json!({})).unwrap();
-        let gone = dir.join("gone.scdwg").to_string_lossy().into_owned();
+        let gone = dir.join("gone.scdwgt").to_string_lossy().into_owned();
         set(&mut app, &json!({"part_drawing_template": gone})).unwrap();
         let refused = app.run("drawing.create", json!({})).unwrap_err();
-        assert!(refused.contains("gone.scdwg"), "{refused}");
+        assert!(refused.contains("gone.scdwgt"), "{refused}");
         assert_eq!(lenient(&json!({"part_drawing_template": gone})).part_drawing_template, gone, "kept while it can't be read");
         assert!(set(&mut app, &json!({"part_drawing_template": format!("{file} ")})).is_err(), "as drawing.create would read it");
     }
@@ -14213,7 +14292,7 @@ mod tests {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));
-        let file = h.dir.join("Shop A3.scdwg").to_string_lossy().into_owned();
+        let file = h.dir.join("Shop A3.scdwgt").to_string_lossy().into_owned();
         let built_in = h.app.preferences.part_drawing_template.clone();
         for close in [Some("cancel"), Some("ok"), None] {
             h.call("ui.prefs", json!({"open": "Design"}));

@@ -1,0 +1,83 @@
+[
+  {
+    "call": {
+      "command": "sketch.construction_line.angle",
+      "params": {
+        "angle": 0,
+        "at": [
+          0,
+          100
+        ],
+        "length": "$V"
+      }
+    },
+    "field": ".length",
+    "read": {
+      "path": "curves.0.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.5
+  },
+  {
+    "call": {
+      "command": "sketch.construction_line.angle",
+      "params": {
+        "angle": 0,
+        "at": [
+          0,
+          100
+        ],
+        "length": "1 in",
+        "offset": "$V"
+      }
+    },
+    "field": ".offset",
+    "note": "this method refuses offset (only the horizontal, vertical, angle, parallel, perpendicular methods take length; only parallel, horizontal, vertical take offset)",
+    "read": {
+      "path": "curves.0.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.construction_line.angle): invalid parameters for `sketch.construction_line`: `offset` applies to a parallel, horizontal or vertical construction line"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]
