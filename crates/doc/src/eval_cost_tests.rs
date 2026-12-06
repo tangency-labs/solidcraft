@@ -86,8 +86,9 @@ pub(crate) struct Counts {
     pub release_states_scanned: usize,
     /// Timelines mapped to find the component of a body's feature ([`super::FeatureComponents`]).
     pub feature_maps: usize,
-    /// Prior feature states scanned to build `kept_before` during `Model::evaluate`.
-    pub kept_before_scanned: usize,
+    /// Prior feature states whose bodies `Model::evaluate` read to know which solids they hold
+    /// before letting go of a superseded body's forms.
+    pub held_states_read: usize,
 }
 
 thread_local! {
@@ -134,7 +135,7 @@ thread_local! {
             step_joint_solves: 0,
             release_states_scanned: 0,
             feature_maps: 0,
-            kept_before_scanned: 0,
+            held_states_read: 0,
         })
     };
 }
@@ -268,7 +269,7 @@ pub(crate) fn add(delta: Counts) {
         step_joint_solves,
         release_states_scanned,
         feature_maps,
-        kept_before_scanned,
+        held_states_read,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -312,7 +313,7 @@ pub(crate) fn add(delta: Counts) {
         c.step_joint_solves += step_joint_solves;
         c.release_states_scanned += release_states_scanned;
         c.feature_maps += feature_maps;
-        c.kept_before_scanned += kept_before_scanned;
+        c.held_states_read += held_states_read;
     });
 }
 
@@ -12829,7 +12830,7 @@ fn inserting_a_part_reads_only_its_own_file() {
 }
 
 /// Appending a sketch on a face and projecting one edge of another body must not scan every
-/// historical state for `kept_before` or move every unrelated placed component into the sketch's
+/// historical state for the solids it holds or move every unrelated placed component into the sketch's
 /// frame (#24011).
 #[test]
 fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated_bodies() {
@@ -12911,7 +12912,7 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
 
     let first = counted(|| model.evaluate(&doc));
     assert!(model.result(sk_id).unwrap().error.is_none(), "{:?}", model.result(sk_id).unwrap().error);
-    assert_eq!(first.kept_before_scanned, 0, "appending a sketch must not scan every historical state: {first:?}");
+    assert_eq!(first.held_states_read, 0, "appending a sketch must not scan every historical state: {first:?}");
     assert!(first.moved <= 1, "sketch on a face must move only its anchored body: {first:?}");
 
     // 2. Project an edge of Base (at a non-identity placement in another component): must move
@@ -12933,7 +12934,7 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
     assert!(res.error.is_none(), "{:?}", res.error);
     assert!(res.warning.is_none(), "projected edge must refresh without warning: {:?}", res.warning);
     assert!(res.lost_projections.is_none(), "projected edge must not be lost: {:?}", res.lost_projections);
-    assert_eq!(second.kept_before_scanned, 0, "projecting an edge must not scan every historical state: {second:?}");
+    assert_eq!(second.held_states_read, 0, "projecting an edge must not scan every historical state: {second:?}");
     assert!(second.moved <= 2, "projecting an edge of Base must not move the 10 unrelated placed components: {second:?}");
     // Verify the projected edge lands at Base's placed world coordinates (x in [10, 50], y = 20),
     // not Base's unplaced local coordinates (x in [0, 40], y = 0) or the perturbed seed (-999, -999).
@@ -13217,7 +13218,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
 
 /// Stress benchmark for A+B measurement of multi-body cut/join evaluation and notice-helper
 /// scaling: builds a 240-body timeline + 40 cuts + 40 joins, plus a 400-body direct helper
-/// micro-benchmark, printing exact wall-clock ms and `body_searches` / `kept_before_scanned`.
+/// micro-benchmark, printing exact wall-clock ms and `body_searches` / `held_states_read`.
 #[test]
 #[ignore]
 fn bench_multibody_cut_join_eval_scaling() {
@@ -13309,16 +13310,16 @@ fn bench_multibody_cut_join_eval_scaling() {
 
     println!(
         "bench_multibody_cut_join_eval_scaling ({BLOCKS} blocks + {CUTS} cuts + {JOINS} joins): \
-         inc={inc_ms:.2} ms (body_searches={}, kept_before_scanned={}, cut={}, join_unions={}, contact_tests={}), \
-         cold={cold_ms:.2} ms (body_searches={}, kept_before_scanned={}), \
+         inc={inc_ms:.2} ms (body_searches={}, held_states_read={}, cut={}, join_unions={}, contact_tests={}), \
+         cold={cold_ms:.2} ms (body_searches={}, held_states_read={}), \
          helpers_400x200={helpers_ms:.2} ms (body_searches={})",
         inc_counts.body_searches,
-        inc_counts.kept_before_scanned,
+        inc_counts.held_states_read,
         inc_counts.cut,
         inc_counts.join_unions,
         inc_counts.contact_tests,
         cold_counts.body_searches,
-        cold_counts.kept_before_scanned,
+        cold_counts.held_states_read,
         helper_counts.body_searches,
     );
 }
@@ -14389,4 +14390,49 @@ mod chain_order_tests {
             println!("[#27233] eval::chain_order N={n}: before={before_ms:.3} ms, after={after_ms:.3} ms, speedup={speedup:.1}x");
         }
     }
+}
+
+/// Moving one body again and again reads only the states that changed to know which solids the
+/// earlier results hold, not every body of every earlier state: the work per Move must not
+/// grow with the other bodies or with the timeline (#27041).
+#[test]
+fn moving_one_body_does_not_read_every_earlier_state() {
+    fn states_read_per_move(others: usize, moves: usize) -> Vec<usize> {
+        let mut doc = Document::new("moves among many bodies");
+        for k in 0..others {
+            block(&mut doc, &format!("B{k}"), Vec3::new(30.0 * k as f64, 0.0, 0.0), [20.0, 20.0, 20.0]);
+        }
+        block(&mut doc, "M", Vec3::new(0.0, 50.0, 0.0), [20.0, 20.0, 20.0]);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut read = Vec::new();
+        for _ in 0..moves {
+            doc.add_feature(
+                FeatureKind::Move {
+                    bodies: vec![BodyName("M".into())],
+                    translate: ["0".into(), "0".into(), "0".into()],
+                    rotate_axis: None,
+                    rotate_about: None,
+                    origin: None,
+                    angle: None,
+                    copy: false,
+                    copy_frames: Vec::new(),
+                    carry: Vec::new(),
+                    leave: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            read.push(counted(|| model.evaluate(&doc)).held_states_read);
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.last());
+        }
+        read
+    }
+    let few = states_read_per_move(2, 12);
+    let many = states_read_per_move(40, 12);
+    // The first Move counts the states the boxes left; every later one only the state the
+    // Move before it left, however many bodies or features there are.
+    assert!(few[0] > 0 && many[0] > few[0], "the first Move reads the states the boxes left: {few:?} {many:?}");
+    assert!(few[1..].iter().all(|&n| n <= 1), "{few:?}");
+    assert_eq!(few[1..], many[1..], "the states read must not depend on the bodies left alone");
 }
