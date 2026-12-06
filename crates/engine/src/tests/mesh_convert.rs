@@ -1717,8 +1717,8 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
 }
 
 /// What Image Relief refuses, leaving the design as it was: no image file, a file that is not a
-/// PNG, a face point on no body, a mapping it does not know, a face of a mesh body, and a relief
-/// that would fold into a bore narrower than its height (naming the height that fits).
+/// PNG, a face point on no body, a mapping it does not know, and a relief that would fold into a
+/// bore narrower than its height (naming the height that fits).
 #[test]
 fn an_image_relief_refuses_what_it_cannot_make() {
     let mut s = Session::new(Document::default());
@@ -1741,6 +1741,65 @@ fn an_image_relief_refuses_what_it_cannot_make() {
     let refused = s.execute("mesh.image_relief", &json!({"face": [3, 0, 10], "path": white, "width": 10, "height": 5})).unwrap_err().to_string();
     assert!(refused.contains("fold") && refused.contains("at most"), "{refused}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
+}
+
+/// A mesh body takes an image relief on its triangles round the picked point, and so does a
+/// relief's own mesh body, so reliefs stack; either way the relief changes that body rather than
+/// adding one, and leaves it shown. A white image 6 mm wide (10 pixels of 0.6 mm) raised 1 mm: its
+/// level is 1 within the square of its outer pixels' centres (4.8 mm across) and none past half a
+/// pixel outside its edge (6.6 mm across), so it adds at most 6.6² mm³; it adds at least the
+/// triangles wholly inside 4.8 mm, which are at most the 0.5 mm resolution long where the image
+/// slopes: (4.8 − 2 × 0.5)² mm³. On a box imported as a mesh (10 × 20 × 30) the top rises to
+/// 31 mm, and a centre given above the top is kept as the point under it. On the relief of a box
+/// whose top a wider white image raised to 11 mm, projected, it rises to 12 mm, and still does
+/// once the box's size changes and both rebuild.
+#[test]
+fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
+    let white = grey_png(10, 10, 255);
+    let (least, most) = ((4.8f64 - 2.0 * 0.5).powi(2), 6.6f64.powi(2));
+    let top = |s: &Session, name: &str| {
+        let state = s.model.state();
+        let (p, _) = state.body(name).unwrap().body.triangle_mesh().unwrap();
+        p.iter().map(|p| p.z).fold(f64::MIN, f64::max)
+    };
     let mut m = imported_box();
-    assert!(m.execute("mesh.image_relief", &json!({"face": [5, 10, 30], "path": white, "body": "Mesh"})).is_err());
+    let (before, bodies) = (mesh_volume(&m, "Mesh"), m.model.state().bodies.len());
+    let reply = run(
+        &mut m,
+        "mesh.image_relief",
+        json!({"face": [5, 10, 32], "path": white, "body": "Mesh", "width": 6, "resolution": 0.5, "hide_body": true}),
+    );
+    assert_eq!(m.model.state().bodies.len(), bodies, "no body added: {reply}");
+    assert!(m.model.state().body("Mesh").unwrap().body.is_closed_mesh());
+    assert!(!m.visibility.hidden_bodies.iter().any(|b| b == "Mesh"), "the body it changed stays shown");
+    let added = mesh_volume(&m, "Mesh") - before;
+    assert!((least..=most).contains(&added), "{added}");
+    assert!((top(&m, "Mesh") - 31.0).abs() < 1e-6);
+    // The centre given above the top is kept on it, where an edit finds the mesh again.
+    match &m.doc.feature(reply["feature"].as_u64().unwrap()).unwrap().kind {
+        FeatureKind::ImageRelief { face, .. } => assert!((face.0 - Vec3::new(5.0, 10.0, 30.0)).len() < 1e-9, "{:?}", face.0),
+        other => panic!("{other:?}"),
+    }
+
+    let mut s = Session::new(Document::default());
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": "L", "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": grey_png(40, 40, 255), "width": 30, "height": 1, "resolution": 0.5}));
+    let once = mesh_volume(&s, "Block Relief");
+    run(
+        &mut s,
+        "mesh.image_relief",
+        json!({"face": [10, 10, 11], "body": "Block Relief", "path": white, "width": 6, "height": 1, "resolution": 0.5, "mapping": "project"}),
+    );
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block", "Block Relief"]);
+    let added = mesh_volume(&s, "Block Relief") - once;
+    assert!((least..=most).contains(&added), "{added}");
+    for side in [20.0, 24.0] {
+        if side > 20.0 {
+            run(&mut s, "parameters.change", json!({"name": "L", "expression": format!("{side} mm")}));
+        }
+        assert!(s.model.state().body("Block Relief").unwrap().body.is_closed_mesh());
+        assert!((top(&s, "Block Relief") - 12.0).abs() < 1e-6, "{side}: {}", top(&s, "Block Relief"));
+    }
 }

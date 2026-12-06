@@ -1,0 +1,382 @@
+//! A relief on a mesh body: it has triangles rather than faces, so the image is laid along the
+//! direction it faces at the centre (as [`Mapping::Project`] lays it on a solid's face), onto the
+//! patch of triangles round the centre that faces that way. Those triangles are cut finer where
+//! the image has detail (each cut halves a triangle's longest side, and its neighbour's, so the
+//! mesh stays closed and its triangles keep their shape), and their points then move by the
+//! image's level under them: along that direction when projected, along the surface's own
+//! normals when wrapped. The patch's border points stay, so it still meets the rest of the body;
+//! a relief's own mesh body takes another relief the same way.
+
+use std::collections::{HashMap, HashSet};
+
+use cad_values::Vec3;
+use solidcraft_kernel::body::Body;
+
+use crate::map::{cross, dot, unit, upright};
+use crate::picture::Picture;
+use crate::{Mapping, Relief, ReliefError, ReliefMesh, align, fold_limit};
+
+/// A triangle faces the image's way when its normal leans toward it by more than this (cosine):
+/// a side square to it (a box's) takes none of the image.
+const FACING: f64 = 1e-3;
+
+/// The most rounds of cutting: each halves the longest sides, so this is far finer than any
+/// resolution asks of a body of any size.
+const ROUNDS: usize = 48;
+
+/// How many times the way the image faces is weighed again by how near each triangle leans to it.
+const LEAN_ROUNDS: usize = 4;
+
+/// A side is cut when it is longer than the size asked at it.
+pub(crate) const CUT: f64 = 1.0;
+
+/// Where the image lies on a mesh body: the centre on its triangles, the way the patch round it
+/// faces, and the image's x there.
+pub(crate) struct MeshFrame {
+    pub(crate) centre: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) x: Vec3,
+    /// The triangle the centre is on.
+    pub(crate) start: usize,
+}
+
+fn corners(ps: &[Vec3], t: &[u32; 3]) -> Option<(Vec3, Vec3, Vec3)> {
+    Some((*ps.get(t[0] as usize)?, *ps.get(t[1] as usize)?, *ps.get(t[2] as usize)?))
+}
+
+/// The point of triangle `abc` nearest `p`.
+fn nearest_on(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    // By the triangle's regions (vertex, side, inside), as in Ericson's Real-Time Collision
+    // Detection, section 5.1.5.
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = va + vb + vc;
+    if !(denom.abs() > 0.0) {
+        return a;
+    }
+    a + ab * (vb / denom) + ac * (vc / denom)
+}
+
+/// Each triangle's sides keyed by their two points, the lower first, with the triangles on them.
+fn sides(triangles: &[[u32; 3]]) -> HashMap<(u32, u32), Vec<usize>> {
+    let mut map: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(triangles.len() * 3 / 2);
+    for (i, t) in triangles.iter().enumerate() {
+        for k in 0..3 {
+            map.entry(key(t[k], t[(k + 1) % 3])).or_default().push(i);
+        }
+    }
+    map
+}
+
+fn key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// The triangles reached from `start` across shared sides through triangles that `keep` takes.
+fn patch(triangles: &[[u32; 3]], sides: &HashMap<(u32, u32), Vec<usize>>, start: usize, mut keep: impl FnMut(usize) -> bool) -> Vec<bool> {
+    let mut inside = vec![false; triangles.len()];
+    let mut stack = vec![start];
+    if let Some(s) = inside.get_mut(start) {
+        *s = true;
+    }
+    while let Some(t) = stack.pop() {
+        let Some(tri) = triangles.get(t) else { continue };
+        for k in 0..3 {
+            for &u in sides.get(&key(tri[k], tri[(k + 1) % 3])).into_iter().flatten() {
+                if inside.get(u).copied() == Some(false) && keep(u) {
+                    if let Some(s) = inside.get_mut(u) {
+                        *s = true;
+                    }
+                    stack.push(u);
+                }
+            }
+        }
+    }
+    inside
+}
+
+/// The frame of an image `width` wide centred at the point of the mesh nearest `anchor`, turned by
+/// `angle`: the way it faces is the way most of the triangles within half its width of the centre
+/// face (those facing within a right angle of the triangle there, by their areas), so an earlier
+/// relief's walls under it do not tip it.
+pub(crate) fn mesh_frame(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec3, angle: f64, width: f64) -> Result<MeshFrame, ReliefError> {
+    let mut best: Option<(f64, usize, Vec3)> = None;
+    for (i, t) in triangles.iter().enumerate() {
+        let Some((a, b, c)) = corners(positions, t) else { continue };
+        let q = nearest_on(anchor, a, b, c);
+        let d = dot(q - anchor, q - anchor);
+        if d.is_finite() && best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, i, q));
+        }
+    }
+    let Some((_, start, centre)) = best else {
+        return Err(ReliefError::Input("the mesh body has no triangles to raise an image from".into()));
+    };
+    let normal_of = |t: usize| -> Option<Vec3> {
+        let (a, b, c) = corners(positions, triangles.get(t)?)?;
+        Some(cross(b - a, c - a))
+    };
+    let first =
+        normal_of(start).and_then(unit).ok_or_else(|| ReliefError::Input("the mesh has no direction at the image's centre; move it".into()))?;
+    let reach = (width / 2.0).max(0.0);
+    let near = |t: usize| -> bool {
+        triangles.get(t).and_then(|tri| corners(positions, tri)).is_some_and(|(a, b, c)| {
+            let mid = (a + b + c) * (1.0 / 3.0);
+            dot(mid - centre, mid - centre).sqrt() <= reach
+        })
+    };
+    let sides = sides(triangles);
+    let round = patch(triangles, &sides, start, |t| near(t) && normal_of(t).is_some_and(|n| dot(n, first) > 0.0));
+    // The way most of the area faces: the triangles' normals averaged, then again weighed by how
+    // near each leans to that average (to the 64th power), so walls standing across it (an
+    // earlier relief's, cut through by the circle) count for next to nothing.
+    let around: Vec<Vec3> = round.iter().enumerate().filter(|(_, on)| **on).filter_map(|(t, _)| normal_of(t)).collect();
+    let mut normal = unit(around.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, n| s + *n)).unwrap_or(first);
+    for _ in 0..LEAN_ROUNDS {
+        let leaned = around.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, n| {
+            let lean = unit(*n).map_or(0.0, |u| dot(u, normal).max(0.0));
+            s + *n * lean.powi(64)
+        });
+        normal = unit(leaned).unwrap_or(normal);
+    }
+    let want = upright(normal).ok_or_else(|| ReliefError::Input("the mesh has no direction at the image's centre; move it".into()))?;
+    let x = want * angle.cos() + cross(normal, want) * angle.sin();
+    Ok(MeshFrame { centre, normal, x, start })
+}
+
+/// The relief `r` of `image` on the mesh body `body` (see the module's comment), as
+/// [`relief_with`](crate::relief_with) makes it on a solid.
+pub(crate) fn relief_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, align_sides: bool, finer: f64) -> Result<ReliefMesh, ReliefError> {
+    let Some((positions, triangles)) = body.triangle_mesh() else {
+        return Err(ReliefError::Input("the body has no triangles".into()));
+    };
+    let frame = mesh_frame(positions, triangles, r.anchor, r.angle, r.width)?;
+    let (n0, x) = (frame.normal, frame.x);
+    let y = cross(n0, x);
+    let xy = |p: Vec3| [dot(p - frame.centre, x), dot(p - frame.centre, y)];
+    let (w, h) = (image.width() as f64, image.height() as f64);
+    let picture = Picture::new(image, r, r.width, r.width * h / w, finer);
+
+    let mut positions = positions.to_vec();
+    let mut triangles = triangles.to_vec();
+    let normal_of = |ps: &[Vec3], t: &[u32; 3]| corners(ps, t).map(|(a, b, c)| cross(b - a, c - a));
+    let sides0 = sides(&triangles);
+    let mut region = patch(&triangles, &sides0, frame.start, |t| {
+        triangles.get(t).and_then(|tri| normal_of(&positions, tri)).and_then(unit).is_some_and(|n| dot(n, n0) > FACING)
+    });
+    drop(sides0);
+    // The surface's own normals at the patch's points, for a wrapped image: each point's
+    // triangles' normals weighed by their areas; a point added on a side takes its ends'.
+    let mut normals = vec![Vec3::new(0.0, 0.0, 0.0); positions.len()];
+    if r.mapping == Mapping::Wrap {
+        for (t, tri) in triangles.iter().enumerate() {
+            if !region.get(t).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(n) = normal_of(&positions, tri) else { continue };
+            for &i in tri {
+                if let Some(v) = normals.get_mut(i as usize) {
+                    *v += n;
+                }
+            }
+        }
+    }
+
+    // Cut the patch finer where the image asks it: each round marks the sides longer than the
+    // size asked at them, and then, so that triangles keep their shape, the longest side of every
+    // triangle with a marked side; each marked side is halved, on both its triangles.
+    if picture.has_detail() {
+        let size_at = |p: Vec3| picture.size(xy(p));
+        for _ in 0..ROUNDS {
+            let sides = sides(&triangles);
+            let len = |a: u32, b: u32| -> f64 {
+                match (positions.get(a as usize), positions.get(b as usize)) {
+                    (Some(&p), Some(&q)) => dot(q - p, q - p).sqrt(),
+                    _ => 0.0,
+                }
+            };
+            let longest = |t: &[u32; 3]| -> (u32, u32) {
+                let mut best = (key(t[0], t[1]), len(t[0], t[1]));
+                for k in 1..3 {
+                    let l = len(t[k], t[(k + 1) % 3]);
+                    if l > best.1 {
+                        best = (key(t[k], t[(k + 1) % 3]), l);
+                    }
+                }
+                best.0
+            };
+            let mut marked: HashSet<(u32, u32)> = HashSet::new();
+            for (t, tri) in triangles.iter().enumerate() {
+                if !region.get(t).copied().unwrap_or(false) {
+                    continue;
+                }
+                for k in 0..3 {
+                    let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                    let (Some(&p), Some(&q)) = (positions.get(a as usize), positions.get(b as usize)) else { continue };
+                    let asked = size_at(p).min(size_at(q)).min(size_at((p + q) * 0.5));
+                    if asked.is_finite() && asked > 0.0 && dot(q - p, q - p).sqrt() > CUT * asked {
+                        marked.insert(key(a, b));
+                    }
+                }
+            }
+            if marked.is_empty() {
+                break;
+            }
+            let mut stack: Vec<(u32, u32)> = marked.iter().copied().collect();
+            while let Some(s) = stack.pop() {
+                for &t in sides.get(&s).into_iter().flatten() {
+                    if let Some(tri) = triangles.get(t) {
+                        let l = longest(tri);
+                        if marked.insert(l) {
+                            stack.push(l);
+                        }
+                    }
+                }
+            }
+            // A point at the middle of each marked side.
+            let mut mids: HashMap<(u32, u32), u32> = HashMap::with_capacity(marked.len());
+            for &(a, b) in &marked {
+                let (Some(&p), Some(&q)) = (positions.get(a as usize), positions.get(b as usize)) else { continue };
+                let n = (normals.get(a as usize).copied().and_then(unit), normals.get(b as usize).copied().and_then(unit));
+                let Ok(i) = u32::try_from(positions.len()) else {
+                    return Err(ReliefError::TooManyTriangles { count: triangles.len(), cap: r.max_triangles });
+                };
+                positions.push((p + q) * 0.5);
+                normals.push(match n {
+                    (Some(m), Some(k)) => m + k,
+                    (Some(m), None) | (None, Some(m)) => m,
+                    (None, None) => Vec3::new(0.0, 0.0, 0.0),
+                });
+                mids.insert((a, b), i);
+            }
+            let mut cut = Vec::with_capacity(triangles.len() * 2);
+            let mut cut_region = Vec::with_capacity(triangles.len() * 2);
+            for (t, tri) in triangles.iter().enumerate() {
+                let inside = region.get(t).copied().unwrap_or(false);
+                let before = cut.len();
+                halve(*tri, &positions, &mids, &mut cut);
+                cut_region.resize(cut_region.len() + cut.len() - before, inside);
+            }
+            triangles = cut;
+            region = cut_region;
+            if triangles.len() > r.max_triangles {
+                return Err(ReliefError::TooManyTriangles { count: triangles.len(), cap: r.max_triangles });
+            }
+        }
+    }
+    if triangles.len() > r.max_triangles {
+        return Err(ReliefError::TooManyTriangles { count: triangles.len(), cap: r.max_triangles });
+    }
+
+    // The patch's points move; its border points (on a triangle outside it too) stay.
+    let n = positions.len();
+    let (mut on_patch, mut elsewhere) = (vec![false; n], vec![false; n]);
+    for (tri, &inside) in triangles.iter().zip(&region) {
+        let marks = if inside { &mut on_patch } else { &mut elsewhere };
+        for &i in tri {
+            if let Some(m) = marks.get_mut(i as usize) {
+                *m = true;
+            }
+        }
+    }
+    let sign = if r.engrave { -1.0 } else { 1.0 };
+    let from = positions.clone();
+    let mut moved = 0usize;
+    for (i, p) in positions.iter_mut().enumerate() {
+        if !on_patch.get(i).copied().unwrap_or(false) || elsewhere.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        let way = match r.mapping {
+            Mapping::Project => Some(n0),
+            Mapping::Wrap => normals.get(i).copied().and_then(unit),
+        };
+        let Some(way) = way else { continue };
+        let level = picture.level(xy(*p));
+        if level > 0.0 {
+            *p += way * (sign * r.height * level);
+            moved += 1;
+        }
+    }
+    let tri_face: Vec<u32> = region.iter().map(|&inside| if inside { 0 } else { 1 }).collect();
+    // Projected, every point moves along the one direction by the image's level at its own place
+    // in the image: each triangle keeps its shadow on the image's plane, so the patch (which
+    // faces that way all over) still does, and cannot fold, however steeply an earlier relief's
+    // walls under it are lifted into new ones. Wrapped, a point moves along its own normal, and a
+    // triangle that turns over on the way is a fold, as on a solid's face.
+    let unfolded = |tris: &[[u32; 3]]| -> f64 {
+        match r.mapping {
+            Mapping::Project => {
+                let facing =
+                    tris.iter().zip(&tri_face).filter(|(_, f)| **f == 0).all(|(t, _)| normal_of(&positions, t).is_some_and(|n| dot(n, n0) > 0.0));
+                if facing { 1.0 } else { 0.0 }
+            }
+            Mapping::Wrap => fold_limit(&from, &positions, tris, &tri_face, 0),
+        }
+    };
+    let fits = unfolded(&triangles);
+    if fits < 1.0 {
+        return Err(ReliefError::Folds { max_height: r.height * fits * 0.99 });
+    }
+    if align_sides {
+        let mut turned = triangles.clone();
+        if align::align_edges(&from, &positions, &mut turned, &tri_face, 0) > 0 && unfolded(&turned) >= 1.0 {
+            triangles = turned;
+        }
+    }
+    Ok(ReliefMesh { positions, triangles, moved })
+}
+
+/// Triangle `t` cut at the middles of its marked sides (`mids`), the longest marked side first, so
+/// each piece is cut again at its own marked side: every marked side is halved, and each piece
+/// keeps `t`'s winding.
+fn halve(t: [u32; 3], positions: &[Vec3], mids: &HashMap<(u32, u32), u32>, out: &mut Vec<[u32; 3]>) {
+    let len = |a: u32, b: u32| -> f64 {
+        match (positions.get(a as usize), positions.get(b as usize)) {
+            (Some(&p), Some(&q)) => dot(q - p, q - p),
+            _ => 0.0,
+        }
+    };
+    let mut pick: Option<(usize, u32, f64)> = None;
+    for k in 0..3 {
+        let (a, b) = (t[k], t[(k + 1) % 3]);
+        if let Some(&m) = mids.get(&key(a, b)) {
+            let l = len(a, b);
+            if pick.is_none_or(|(_, _, best)| l > best) {
+                pick = Some((k, m, l));
+            }
+        }
+    }
+    let Some((k, m, _)) = pick else {
+        out.push(t);
+        return;
+    };
+    let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+    // The pieces' sides on `t`'s are `a`-`m`, `m`-`b` (new, never marked), `b`-`c` and `c`-`a`.
+    halve([a, m, c], positions, mids, out);
+    halve([m, b, c], positions, mids, out);
+}

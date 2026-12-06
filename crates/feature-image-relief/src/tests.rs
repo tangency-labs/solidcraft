@@ -114,7 +114,10 @@ fn raised_angles(m: &ReliefMesh, radius: f64) -> (f64, f64) {
 /// On a cylinder of radius 10, a white image 16 mm wide wrapped round it covers 16 mm of arc:
 /// 1.6 radians, centred on the anchor. Projected along the anchor's normal it covers the points
 /// within 8 mm of the axis plane across: 2 asin(0.8) = 1.8546 radians. The edges are found within
-/// one triangle side (at most 1.5 × 0.25 mm, 0.0375 radians at radius 10) inside them.
+/// one triangle side (at most 1.5 × 0.25 mm, 0.0375 radians at radius 10) inside them, and the
+/// image's level fades to dark over the half pixel past its edge (its pixels are 1 mm, unsmoothed
+/// for triangles shorter than they are), so points rise up to 0.5 mm past it: 0.05 radians
+/// wrapped, out to 8.5 mm across (asin 0.85) projected.
 #[test]
 fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not() {
     let body = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
@@ -144,14 +147,14 @@ fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not
         raised_angles(&rotated, 10.0)
     };
     let (lo, hi) = turn(&wrapped);
-    assert!((-0.8 - 1e-9..=-0.8 + 0.0375).contains(&lo), "{lo}");
-    assert!((0.8 - 0.0375..=0.8 + 1e-9).contains(&hi), "{hi}");
+    assert!((-0.85..=-0.8 + 0.0375).contains(&lo), "{lo}");
+    assert!((0.8 - 0.0375..=0.85).contains(&hi), "{hi}");
     let projected = relief(&body, &image, &Relief { mapping: Mapping::Project, ..r }).unwrap();
     assert!(closed(&projected));
-    let half = 0.8f64.asin();
+    let (half, past) = (0.8f64.asin(), 0.85f64.asin());
     let (lo, hi) = turn(&projected);
-    assert!((-half - 1e-9..=-half + 0.0375).contains(&lo), "{lo}");
-    assert!((half - 0.0375..=half + 1e-9).contains(&hi), "{hi}");
+    assert!((-past..=-half + 0.0375).contains(&lo), "{lo}");
+    assert!((half - 0.0375..=past).contains(&hi), "{hi}");
 }
 
 /// A bore of radius 3 through a block: its face is concave seen from the material's outside, so
@@ -548,8 +551,8 @@ fn the_image_frame_turns_with_the_angle_seen_from_outside() {
     for (body, at, out) in [(&block, v(10.0, 10.0, 10.0), v(0.0, 0.0, 1.0)), (&wall, v(-10.0, 0.0, 10.0), v(-1.0, 0.0, 0.0))] {
         let face = face_at(body, at);
         for mapping in [Mapping::Wrap, Mapping::Project] {
-            let f0 = image_frame(body, face, at, 0.0, mapping).unwrap();
-            let f90 = image_frame(body, face, at, std::f64::consts::FRAC_PI_2, mapping).unwrap();
+            let f0 = image_frame(body, face, at, 0.0, mapping, 10.0).unwrap();
+            let f90 = image_frame(body, face, at, std::f64::consts::FRAC_PI_2, mapping, 10.0).unwrap();
             assert!(len3(f0.normal - out) < 1e-9 && len3(f0.centre - at) < 1e-9, "{f0:?}");
             assert!(map_dot(f0.x, f0.normal).abs() < 1e-6 && (len3(f0.x) - 1.0).abs() < 1e-9, "{f0:?}");
             let turned = map_cross(f0.normal, f0.x);
@@ -580,7 +583,7 @@ fn an_unturned_image_reads_upright_seen_from_outside() {
         (&wall, v(-10.0, 0.0, 10.0), Mapping::Project, v(0.0, -1.0, 0.0)),
     ];
     for (body, at, mapping, x) in cases {
-        let f = image_frame(body, face_at(body, at), at, 0.0, mapping).unwrap();
+        let f = image_frame(body, face_at(body, at), at, 0.0, mapping, 10.0).unwrap();
         assert!(len3(f.x - x) < 1e-6, "{at:?} {mapping:?}: {:?}", f.x);
     }
     let values: Vec<f32> = (0..20 * 20).map(|i| if i % 20 < 10 { 1.0 } else { 0.0 }).collect();
@@ -589,4 +592,68 @@ fn an_unturned_image_reads_upright_seen_from_outside() {
     let m = relief(&block, &image, &r).unwrap();
     let raised: Vec<&Vec3> = m.positions.iter().filter(|p| p.z > 10.5).collect();
     assert!(!raised.is_empty() && raised.iter().all(|p| p.x < 10.0 + 1e-9), "the light half is on the left (−X)");
+}
+
+/// A solid as a mesh body: its exact triangles, as a mesh import gives them.
+fn as_mesh(body: &Body) -> Body {
+    let spec = MeshSpec { chord: 1e-3, size: None, min_angle: MESH_MIN_ANGLE };
+    let (m, _) = body.welded_mesh(&spec, None).unwrap();
+    solidcraft_kernel::mesh_body(&m.positions, &m.triangles).unwrap()
+}
+
+/// The box of the first test as a mesh body (its top two triangles) takes the same white image:
+/// the top's points rise 1 mm and its border stays. A side is cut until it is no longer than the
+/// size asked at its ends, so a border row triangle reaches at most the size asked at the border
+/// in from it: 0.5 mm + 0.25 × 4.5 mm, as there. Its frame is the solid's: the centre on the top,
+/// facing up, its width along X; a point off the mesh is taken onto it.
+#[test]
+fn a_mesh_body_takes_a_relief_as_the_solid_does() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let body = as_mesh(&solid);
+    assert!(body.is_mesh());
+    let f = image_frame(&body, 0, v(10.0, 10.0, 12.0), 0.0, Mapping::Wrap, 30.0).unwrap();
+    assert!(len3(f.centre - v(10.0, 10.0, 10.0)) < 1e-9 && len3(f.normal - v(0.0, 0.0, 1.0)) < 1e-9, "{f:?}");
+    assert!(len3(f.x - v(1.0, 0.0, 0.0)) < 1e-9, "{f:?}");
+    let image = flat(30, 30, 1.0);
+    let started = std::time::Instant::now();
+    let m = relief(&body, &image, &top_relief()).unwrap();
+    println!("{} triangles in {:?}", m.triangles.len(), started.elapsed());
+    assert!(closed(&m));
+    let added = volume(&m) - 4000.0;
+    let border = on_mesh::CUT * (0.5 + GRADE * 4.5);
+    assert!((400.0 - 80.0 * border / 2.0..=400.0).contains(&added), "{added}");
+    let top = m.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+    assert!((top - 11.0).abs() < 1e-9, "{top}");
+    // The sides square to the top take none of it: their points stay on them.
+    assert!(m.positions.iter().all(|p| p.z >= -1e-9 && p.x.clamp(0.0, 20.0) == p.x && p.y.clamp(0.0, 20.0) == p.y));
+}
+
+/// A relief's own mesh body takes another relief, on top of the first: a white square 6 mm wide
+/// raised 1 mm at (6, 10) on the box's top (x and y from 3 to 9, and 7 to 13), then a white
+/// square 4 mm wide raised 2 mm at (9, 10) (x from 7 to 11, y from 8 to 12), projected, so it
+/// stands on the first one's top and over its wall at x = 9 alike. Each image's level fades over
+/// the half pixel (0.25 mm and 1/6 mm) round its edge, and its smoothing spreads no wider at this
+/// resolution; so where both stand in full (x from 7.5 to 8.5) the top is at 10 + 1 + 2 = 13 mm,
+/// where only the second (x from 9.5 to 10.5), at 12 mm, and where only the first (x from 4 to
+/// 6), at 11 mm. The body stays closed and holds more than the box.
+#[test]
+fn a_relief_takes_another_relief_on_its_own_mesh() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let image = flat(12, 12, 1.0);
+    let first = Relief { face: face_at(&solid, v(6.0, 10.0, 10.0)), anchor: v(6.0, 10.0, 10.0), width: 6.0, resolution: 0.3, ..top_relief() };
+    let once = relief_body(&solid, &image, &first).unwrap();
+    let second = Relief { anchor: v(9.0, 10.0, 11.0), width: 4.0, height: 2.0, mapping: Mapping::Project, ..first };
+    let started = std::time::Instant::now();
+    let m = relief(&once, &image, &second).unwrap();
+    println!("{} triangles in {:?}", m.triangles.len(), started.elapsed());
+    assert!(closed(&m));
+    assert!(volume(&m) > 4000.0);
+    let top_over = |x0: f64, x1: f64| {
+        let zs: Vec<f64> = m.positions.iter().filter(|p| (x0..=x1).contains(&p.x) && (p.y - 10.0).abs() <= 1.5 && p.z > 5.0).map(|p| p.z).collect();
+        (zs.iter().copied().fold(f64::MAX, f64::min), zs.iter().copied().fold(f64::MIN, f64::max))
+    };
+    let tops = [top_over(7.5, 8.5), top_over(9.5, 10.5), top_over(4.0, 6.0)];
+    for (got, want) in tops.iter().zip([13.0, 12.0, 11.0]) {
+        assert!((got.0 - want).abs() < 1e-6 && (got.1 - want).abs() < 1e-6, "{tops:?}");
+    }
 }

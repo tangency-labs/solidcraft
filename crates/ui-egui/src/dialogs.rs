@@ -9390,8 +9390,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         }
         Kind::ImageRelief { image, .. } => {
             need(0, "the face")?;
-            let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid".into()) };
-            let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid".into()) };
+            let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid or a mesh body".into()) };
+            let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid or a mesh body".into()) };
             // A new relief hides its body on OK, as the preview did: an engraved one is inside it.
             let mut p = json!({"body": body, "face": point});
             if d.editing.is_none() {
@@ -12145,11 +12145,18 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             let mut d = start("mesh.image_relief")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.get_mut(0) {
+                // On its own body only: a relief stacked on another's mesh body has its centre
+                // where that body may still touch the solid under it (the plaque's flat top), and
+                // the face name saved with it may be that solid's.
+                let body = f.kind.face_body();
                 inp.items = f
                     .face_names
                     .first()
-                    .and_then(|name| named_refill(s, f.kind.face_body(), name, face.0, false))
-                    .or_else(|| face_sel(s, face.0))
+                    .and_then(|name| match body {
+                        Some(b) => named_refill_on_body(s, b, name, face.0),
+                        None => named_refill(s, None, name, face.0, false),
+                    })
+                    .or_else(|| face_sel_on(s, body, face.0))
                     .into_iter()
                     .collect();
             }

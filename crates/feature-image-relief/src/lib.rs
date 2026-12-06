@@ -1,4 +1,6 @@
 //! Image relief: a grayscale image raised from a face of a solid, or sunk into it, as a mesh body.
+//! A mesh body (a relief's own among them) takes one on the patch of triangles round the image's
+//! centre (`on_mesh`).
 //!
 //! The image is first smoothed to what triangles of the resolution can follow ([`Grey::smoothed`]):
 //! a step sharper than a triangle would otherwise come out as spikes wherever the triangles'
@@ -14,6 +16,8 @@
 mod align;
 mod grey;
 mod map;
+mod on_mesh;
+mod picture;
 
 pub use grey::{Grey, MAX_PIXELS, image_info};
 pub use map::Mapping;
@@ -23,6 +27,7 @@ use solidcraft_kernel::body::Body;
 use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, face_surface, probe};
 
 use map::FaceMap;
+use picture::Picture;
 
 /// The most triangles a relief may have unless the caller asks for another limit.
 pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
@@ -67,7 +72,7 @@ pub enum ReliefError {
 /// What to make.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Relief {
-    /// The face, in the body's face order.
+    /// The face, in the body's face order (not used on a mesh body).
     pub face: usize,
     /// Where the image's centre lies: a point on the face (taken onto it).
     pub anchor: Vec3,
@@ -113,7 +118,7 @@ fn positive(x: f64) -> bool {
 /// The relief `r` of `image` on `body`.
 ///
 /// # Errors
-/// [`ReliefError`]: numbers out of range, a mesh body, a face or centre not on the body, a mesh
+/// [`ReliefError`]: numbers out of range, a face or centre not on the body, a mesh
 /// the kernel refuses, too many triangles, or a relief that folds.
 pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, ReliefError> {
     relief_with(body, image, r, true, FINER)
@@ -122,9 +127,6 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
 /// [`relief`], its face's sides turned to follow the image ([`align::align_edges`]) or not, and
 /// its steep walls' triangles at most `finer` times finer than the resolution (1: as fine).
 pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, finer: f64) -> Result<ReliefMesh, ReliefError> {
-    if body.is_mesh() {
-        return Err(ReliefError::Input("a mesh body has no faces to raise an image from; pick a face of a solid".into()));
-    }
     for (name, v) in [("width", r.width), ("height", r.height), ("resolution", r.resolution)] {
         if !positive(v) {
             return Err(ReliefError::Input(format!("the {name} must be a length above 0, not {v}")));
@@ -133,6 +135,9 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
     if !(r.angle.is_finite() && r.anchor.x.is_finite() && r.anchor.y.is_finite() && r.anchor.z.is_finite()) {
         return Err(ReliefError::Input("the image's centre and angle must be numbers".into()));
     }
+    if body.is_mesh() {
+        return on_mesh::relief_on_mesh(body, image, r, align, finer);
+    }
     let map = FaceMap::new(body, r.face, r.anchor, r.angle, r.mapping)?;
     let (w, h) = (image.width() as f64, image.height() as f64);
     let (mut iw, mut ih) = (r.width, r.width * h / w);
@@ -140,44 +145,8 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         let fit = fit_round(map.turn(), iw, ih);
         (iw, ih) = (iw * fit, ih * fit);
     }
-    // Image millimetres to pixels (x right, y down from the top-left corner).
-    let to_pixels = |xy: [f64; 2]| [(xy[0] / iw + 0.5) * w, (0.5 - xy[1] / ih) * h];
-    // The image as the triangles can follow it, its pixels `sx` × `sy` of the image's. Tiled,
-    // every tile looks up the one image: its smoothing, slopes and steepness are worked out once
-    // for all of them.
-    let (smooth, [sx, sy]) = image.smoothed(r.resolution * w / iw, r.tile);
-    let image = smooth.as_ref();
-    let (mm_x, mm_y) = (iw / w * sx, ih / h * sy);
-    let pixel_mm = mm_x.min(mm_y);
-    let detail = image.detail_distance();
-    // How steep the relief rises at each pixel (height over width): a wall steeper than its
-    // run takes triangles finer by as much (at most `FINER` times), so it is cut into enough
-    // triangles to follow it rather than across it.
-    let steepness: Vec<f64> = (0..image.height())
-        .flat_map(|j| (0..image.width()).map(move |i| (i as f64 + 0.5, j as f64 + 0.5)))
-        .map(|(x, y)| {
-            let (gx, gy) = ((image.at(x + 1.0, y) - image.at(x - 1.0, y)) / 2.0, (image.at(x, y + 1.0) - image.at(x, y - 1.0)) / 2.0);
-            r.height * ((gx / mm_x).powi(2) + (gy / mm_y).powi(2)).sqrt()
-        })
-        .collect();
-    let size_at = |p: Vec3| -> f64 {
-        let Some(distances) = detail.as_ref() else {
-            return f64::NAN;
-        };
-        let Some(xy) = map.image_xy_within(p, r.resolution) else {
-            return f64::NAN;
-        };
-        let [px, py] = to_pixels(xy);
-        let (sw, sh) = (image.width() as f64, image.height() as f64);
-        let (px, py) = if r.tile { ((px / sx).rem_euclid(sw), (py / sy).rem_euclid(sh)) } else { (px / sx, py / sy) };
-        // Past the image's edge: the distance to the edge, plus the nearest slope's from there.
-        let cx = px.clamp(0.0, sw - 1e-9);
-        let cy = py.clamp(0.0, sh - 1e-9);
-        let outside = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-        let at = distances.get(cy as usize * image.width() + cx as usize).copied().map_or(f64::INFINITY, f64::from);
-        let steep = steepness.get(cy as usize * image.width() + cx as usize).copied().unwrap_or(0.0);
-        r.resolution / steep.clamp(1.0, finer.max(1.0)) + GRADE * (outside + at) * pixel_mm
-    };
+    let picture = Picture::new(image, r, iw, ih, finer);
+    let size_at = |p: Vec3| -> f64 { map.image_xy_within(p, r.resolution).map_or(f64::NAN, |xy| picture.size(xy)) };
     // A twentieth of the resolution off the surface at most. A flat face has no curve to follow,
     // and its triangles are as fine as the size field asks: the body's other faces are then
     // meshed as a standard export meshes them (unless that is finer), not to the relief's
@@ -186,7 +155,7 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
     let flat = matches!(face_surface(body, r.face), Some(FaceSurface::Plane { .. }));
     let chord = if flat { face_chord.max(body.size() * EXPORT_CHORD).max(MIN_CHORD) } else { face_chord };
     let spec = MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
-    let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if detail.is_some() { Some(&size_at) } else { None };
+    let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if picture.has_detail() { Some(&size_at) } else { None };
     let (mesh, _) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
     if mesh.triangles.len() > r.max_triangles {
         return Err(ReliefError::TooManyTriangles { count: mesh.triangles.len(), cap: r.max_triangles });
@@ -233,15 +202,7 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         // A point the image does not reach (off the flat, or facing away from a projection)
         // stays.
         let Some(xy) = map.image_xy(*p) else { continue };
-        let [px, py] = to_pixels(xy);
-        let inside = r.tile || (0.0..=w).contains(&px) && (0.0..=h).contains(&py);
-        let level = if !inside {
-            0.0
-        } else if r.invert {
-            1.0 - image.at(px / sx, py / sy)
-        } else {
-            image.at(px / sx, py / sy)
-        };
+        let level = picture.level(xy);
         if level > 0.0 {
             *p += normal * (sign * r.height * level / len);
             moved += 1;
@@ -276,15 +237,17 @@ pub struct ImageFrame {
     pub x: Vec3,
 }
 
-/// The [`ImageFrame`] of the image laid on `face` of `body` with its centre at `anchor`, turned by
-/// `angle` (radians) and laid on by `mapping`, as [`relief`] lays it.
+/// The [`ImageFrame`] of the image `width` wide laid on `face` of `body` with its centre at
+/// `anchor`, turned by `angle` (radians) and laid on by `mapping`, as [`relief`] lays it. On a
+/// mesh body `face` is not used.
 ///
 /// # Errors
 /// [`ReliefError::Input`] for a face or centre not on the body, or a centre where the image has no
 /// direction (a pole); [`ReliefError::Kernel`] for a face that does not evaluate.
-pub fn image_frame(body: &Body, face: usize, anchor: Vec3, angle: f64, mapping: Mapping) -> Result<ImageFrame, ReliefError> {
-    if body.is_mesh() {
-        return Err(ReliefError::Input("a mesh body has no faces to lay an image on".into()));
+pub fn image_frame(body: &Body, face: usize, anchor: Vec3, angle: f64, mapping: Mapping, width: f64) -> Result<ImageFrame, ReliefError> {
+    if let Some((positions, triangles)) = body.triangle_mesh() {
+        let f = on_mesh::mesh_frame(positions, triangles, anchor, angle, width)?;
+        return Ok(ImageFrame { centre: f.centre, normal: f.normal, x: f.x });
     }
     let map = FaceMap::new(body, face, anchor, angle, mapping)?;
     let (centre, normal, x) = map.frame().ok_or_else(|| ReliefError::Input("the image has no direction at its centre; move it".into()))?;

@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&IMAGE_RELIEF_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::body_faces)
-        .params("face: [x,y,z] on a face of a solid (the image's centre), or a face name from model.faces; path: a PNG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); tile?: bool (the image repeated over the whole face; on a whole cylinder with the image square to it, scaled a little so a whole number goes round); hide_body?: bool (hide the body once the relief is made, so an engraved relief shows); body? (the face's body when the point alone does not say); name?. Adds a copy of the body as a mesh body, \"<body> Relief\", in the body's component, and keeps the body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles"),
+        .params("face: [x,y,z] on a face of a solid or on a mesh body (an earlier relief's too: the image lies on its triangles round the point, as projected), the image's centre; or a face name from model.faces; path: a PNG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); tile?: bool (the image repeated over the whole face; on a whole cylinder with the image square to it, scaled a little so a whole number goes round); hide_body?: bool (hide a solid once its relief is made, so an engraved relief shows); body? (the face's body when the point alone does not say); name?. On a solid, adds a copy of it as a mesh body, \"<body> Relief\", in its component, and keeps the solid; on a mesh body (a relief's own among them), changes that body, so reliefs on it stand in one body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -532,8 +532,9 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
-/// `mesh.image_relief` (#26741): a copy of a solid as a mesh body with a grayscale image raised
-/// from (or sunk into) one face, in the body's own component.
+/// `mesh.image_relief` (#26741): a grayscale image raised from (or sunk into) one face of a solid,
+/// as a copy of it as a mesh body in its own component; or from a mesh body's triangles round a
+/// point, changing that body.
 fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "mesh.image_relief";
     let raw = p.get("face").ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the face or a face name"))?;
@@ -545,7 +546,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
             let mut on = super::face::bodies_on_boundary(&s.model.state(), face);
             match on.len() {
                 1 => on.remove(0),
-                0 => return Err(bad(cmd, "the face point is not on a body; pick a face of a solid")),
+                0 => return Err(bad(cmd, "the face point is not on a body; pick a face of a solid or a mesh body")),
                 _ => return Err(bad(cmd, format!("the face point is on {}; give `body`", on.join(", ")))),
             }
         }
@@ -553,14 +554,22 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
     let state = s.model.state();
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-    if source.body.is_mesh() {
-        return Err(bad(cmd, "an image relief needs a face of a solid, not of a mesh body"));
-    }
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
+    // On a mesh body the image's centre is the point of its triangles nearest the one given, and
+    // is kept as that, so an edit finds the body under it again.
+    let face = if source.body.is_mesh() {
+        let mapping = solidcraft_doc::image_relief::Mapping::Wrap;
+        crate::kernel::guard("image relief centre", || Ok(solidcraft_doc::image_relief::image_frame(&source.body, 0, face, 0.0, mapping, 0.0).ok()))
+            .ok()
+            .flatten()
+            .map_or(face, |f| f.centre)
+    } else {
+        face
+    };
     let image = relief_image(s, p, cmd)?;
     let length = |key: &str, default: &str| -> Result<solidcraft_doc::expr::Expr> {
         let e = expr(p, key).unwrap_or_else(|| default.into());
@@ -576,6 +585,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => return Err(bad(cmd, format!("unknown mapping `{m}` (wrap or project)"))),
     };
     let hide_body = bool_(p, "hide_body").unwrap_or(false);
+    let on_mesh = s.model.state().body(&body).is_some_and(|b| b.body.is_mesh());
     let kind = FeatureKind::ImageRelief {
         body: body.clone().into(),
         face: FacePick(face),
@@ -595,8 +605,8 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     // The relief stands where the body is, and an engraved one inside it: hidden, the body no
-    // longer covers it.
-    if hide_body && result.is_ok() && !s.visibility.hidden_bodies.contains(&body) {
+    // longer covers it. A mesh body takes the relief itself, and stays shown.
+    if hide_body && !on_mesh && result.is_ok() && !s.visibility.hidden_bodies.contains(&body) {
         s.visibility.hidden_bodies.push(body);
         s.refresh_display();
     }

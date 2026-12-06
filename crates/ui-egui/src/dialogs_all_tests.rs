@@ -5389,6 +5389,7 @@ fn dome_desktop_panel_exposes_its_height_editor() {
 
 /// Image Relief (#26741): the dialog asks for a PNG before OK, takes one from Choose Image…, makes
 /// "<body> Relief" on the picked face, and an edit that picks no new file keeps the saved image.
+/// A relief on that relief's mesh body changes it, and is edited on it.
 #[test]
 fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     let mut h = Harness::new();
@@ -5469,6 +5470,13 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     assert!(h.app.dialog.is_none());
     assert!(!h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "Cancel shows the body");
     assert!(!h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Block"));
+    // A relief on the relief's own mesh body, centred on a side that body shares with the box,
+    // changes that body: an edit finds the centre on it, not on the box.
+    let made = h.app.run("mesh.image_relief", json!({"face":[20,10,5],"body":"Block Relief","path":path,"width":4,"resolution":0.5})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(4);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Block Relief"), "{items:?}");
 }
 
 #[test]

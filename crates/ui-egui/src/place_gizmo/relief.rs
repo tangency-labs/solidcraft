@@ -4,7 +4,7 @@
 //! The marker stands at the picked point, the image's centre, with the face's outward normal
 //! there, on a curved face as well as a flat one: the relief's own map says which way the image
 //! runs there ([`image_frame`](solidcraft_engine::doc::image_relief::image_frame)). A drag puts the
-//! centre where a click on the face would, on any face of a solid. The ring's grip points the way
+//! centre where a click on the face would, on any face of a solid or on a mesh body. The ring's grip points the way
 //! the image's width runs, and turning it turns the image by as much, counter-clockwise seen from
 //! outside as Angle counts, in steps of 5° unless Alt or Ctrl is held. While either works, one
 //! image's rectangle is outlined on the face's tangent plane at the centre.
@@ -44,8 +44,9 @@ const STEP_DEG: f64 = 5.0;
 const STILL_DEG: f64 = 0.005;
 
 /// What [`frame`] was asked: the body's drawn mesh (held, so a new mesh at the same address can't
-/// pass for it), the face, the centre, the angle and the mapping.
-type FrameKey = (Arc<Mesh>, usize, [u64; 3], u64, bool);
+/// pass for it), the face, the centre, the angle, the mapping and the width (which a mesh body's
+/// frame looks round).
+type FrameKey = (Arc<Mesh>, usize, [u64; 3], u64, bool, u64);
 
 thread_local! {
     /// The last frame worked out, by what it was asked: each frame's hooks ask for it several
@@ -56,25 +57,27 @@ thread_local! {
 }
 
 /// The image's frame as the dialog stands: its centre on the picked face, the outward normal
-/// there and the way its width runs. None while no face of a solid is picked.
+/// there and the way its width runs. None while no face is picked.
 fn frame(app: &SolveApp, d: &Dialog) -> Option<ImageFrame> {
-    let Kind::ImageRelief { angle, project, .. } = &d.kind else { return None };
+    let Kind::ImageRelief { angle, project, width, .. } = &d.kind else { return None };
     let Sel::Face { body, index, point } = d.inputs.first()?.items.first()? else { return None };
     let world = crate::open_meshing::session_world(&app.session);
     let model = world.body(body)?;
     let angle = read(app, angle, ValueKind::Angle);
-    let key: FrameKey = (model.mesh(), *index, [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()], angle.to_bits(), *project);
+    let width = len(app, width);
+    let key: FrameKey = (model.mesh(), *index, [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()], angle.to_bits(), *project, width.to_bits());
     FRAME.with_borrow_mut(|kept| {
         if let Some((k, f)) = kept.as_ref()
             && Arc::ptr_eq(&k.0, &key.0)
-            && (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)
+            && (k.1, k.2, k.3, k.4, k.5) == (key.1, key.2, key.3, key.4, key.5)
         {
             return *f;
         }
         let mapping = if *project { Mapping::Project } else { Mapping::Wrap };
-        let made = solidcraft_engine::kernel::guard("image relief frame", || Ok(image_frame(&model.body, *index, *point, angle, mapping).ok()))
-            .ok()
-            .flatten();
+        let made =
+            solidcraft_engine::kernel::guard("image relief frame", || Ok(image_frame(&model.body, *index, *point, angle, mapping, width).ok()))
+                .ok()
+                .flatten();
         *kept = Some((key, made));
         made
     })

@@ -13,11 +13,13 @@ pub enum Mapping {
     /// Along the face, as a label: lengths on the face are lengths in the image. Exact on planes,
     /// cylinders and cones (the kernel's chart lays them flat keeping lengths); on spheres, tori
     /// and free-form faces the face's parameters scaled to lengths at the anchor (stretched away
-    /// from it as the face curves).
+    /// from it as the face curves). On a mesh body the image lies as projected, and raises along
+    /// the surface's own normals.
     #[default]
     Wrap,
     /// Straight along the normal at the anchor, as a projector: the image looks right seen from
-    /// that direction, and stretches where the face slopes away from it.
+    /// that direction, and stretches where the face slopes away from it. On a mesh body it also
+    /// raises along that direction, so it can stand on an earlier relief's walls.
     Project,
 }
 
@@ -73,15 +75,15 @@ struct Affine {
     d2: [f64; 2],
 }
 
-fn dot(a: Vec3, b: Vec3) -> f64 {
+pub(crate) fn dot(a: Vec3, b: Vec3) -> f64 {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
+pub(crate) fn cross(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
 }
 
-fn unit(a: Vec3) -> Option<Vec3> {
+pub(crate) fn unit(a: Vec3) -> Option<Vec3> {
     let l = dot(a, a).sqrt();
     (l.is_finite() && l > 1e-12).then(|| Vec3::new(a.x / l, a.y / l, a.z / l))
 }
@@ -95,7 +97,7 @@ fn v3(a: [f64; 3]) -> Vec3 {
 /// world X as the face lies, so a top seen from above reads as a page on the desk; on a steeper
 /// one, level (square to world Z) and to the right, so its height runs up the face. The two meet
 /// at 45°. `None` for a normal of no length.
-fn upright(n: Vec3) -> Option<Vec3> {
+pub(crate) fn upright(n: Vec3) -> Option<Vec3> {
     let z = Vec3::new(0.0, 0.0, 1.0);
     if dot(n, z).abs() > std::f64::consts::FRAC_1_SQRT_2 {
         let x = Vec3::new(1.0, 0.0, 0.0);

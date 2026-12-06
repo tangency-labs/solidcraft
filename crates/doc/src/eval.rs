@@ -27449,11 +27449,14 @@ fn eval_feature_kind(
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the body's component before adding an image relief to it".into()));
             }
-            if source.body.is_mesh() {
-                return Err(DocError::Invalid("an image relief needs a face of a solid, not of a mesh body".into()));
-            }
-            let index = crate::appearance::face_index_at(source, face.0)
-                .ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?;
+            // A mesh body (an earlier relief's among them) has no faces: the image lies on its
+            // triangles round the centre.
+            let index = if source.body.is_mesh() {
+                0
+            } else {
+                crate::appearance::face_index_at(source, face.0)
+                    .ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?
+            };
             if image.data.is_empty() {
                 return Err(DocError::Invalid("the image relief has no image".into()));
             }
@@ -27492,6 +27495,14 @@ fn eval_feature_kind(
                 let grey = solidcraft_feature_image_relief::Grey::decode(image.data.as_bytes()).map_err(|e| DocError::Invalid(e.to_string()))?;
                 solidcraft_feature_image_relief::relief_body(&source.body, &grey, &relief).map_err(|e| DocError::Invalid(e.to_string()))
             })?;
+            // On a mesh body (an earlier relief's among them) the relief changes that body, so
+            // reliefs on it stand in one body, as it is placed and coloured.
+            if source.body.is_mesh() {
+                let (name, feature, color) = (source.name.clone(), source.feature, source.body.color());
+                let slot = st.bodies.iter_mut().find(|b| b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                *slot = ModelBody::new(name, result.with_color(color), feature);
+                return Ok(());
+            }
             let source_offset = doc.model_body_offset(source).copied();
             let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
             // As Reduce Mesh: a stored placement for the new body takes precedence; otherwise the
