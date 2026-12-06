@@ -1597,13 +1597,15 @@ fn uv_derivs_over(wn: &NurbsCurve, s: Ivl, ld: usize) -> Result<Vec<V3<Ivl>>> {
 }
 
 /// The curve, the trim and the reparametrisation [`trim_image_gap_bound`] compares, with
-/// the knots each may have a corner at.
+/// the knots each may have a corner at ([`kinks`]) and those each may jump at ([`jumps`]).
 struct Sides<'a> {
     curve: &'a NurbsCurve,
     trim: &'a NurbsCurve,
     psi: &'a NurbsCurve,
     curve_kinks: Vec<f64>,
     trim_kinks: Vec<f64>,
+    curve_jumps: Vec<f64>,
+    trim_jumps: Vec<f64>,
     range: [f64; 2],
 }
 
@@ -1661,16 +1663,27 @@ fn cached_trim_endpoint(
 /// that end there, at every depth (tangency-labs/solidcraft#25065: a tenth of the pieces
 /// of one shell's trim bounds).
 ///
-/// A piece that ends on a corner has none inside it, and the second-order term holds for
-/// it. The term bounds `|g - ℓ|` (`ℓ` the chord of the end values) by `h² / 8 sup |g''|`
-/// where `g` is C^1 on the closed piece and `g''` is bounded on the open parts between its
-/// knots, and both are asked of `g` on `[a, b]` alone. There the curve is, up to the corner,
-/// the polynomial of the span that ends on it, and its derivatives at the corner are that
+/// A piece that ends on a corner the curve is continuous at (a knot of multiplicity its
+/// degree) has none inside it, and the second-order term holds for it. The term bounds
+/// `|g - ℓ|` (`ℓ` the chord of the end values) by `h² / 8 sup |g''|` where `g` is C^1 on
+/// the closed piece and `g''` is bounded on the open parts between its knots, and both are
+/// asked of `g` on `[a, b]` alone. There the curve is, up to the corner and at it, the
+/// polynomial of the span that ends on it, and its derivatives at the corner are that
 /// span's, the one-sided ones. They are the ones enclosed: [`curve_derivs_over`] over an
 /// interval that ends on a knot takes the span the interval lies in and not the next one's
 /// end point, and over one that starts on a knot the span that starts there. (The trim's
 /// side is taken so too, and so are [`certified_gap`]'s pieces, which are cut at the
 /// corners.)
+///
+/// A knot the curve or the trim may jump at (of multiplicity above its degree, [`jumps`])
+/// is no such corner. The value at it is the span's that starts there, so a piece that
+/// ends on it has there an end value of the far side: the chord of its end values says
+/// nothing of the piece, and the second-order term proves nothing. (A trim that covers
+/// less of the way than its curve up to such a knot and jumps to its place at it has no
+/// gap at the knot and none in its second derivative.) Such a knot counts on a piece's end
+/// as it does inside it, for the trim and, under either `ψ`, for the curve, and the piece
+/// takes the first-order term, which holds for one such knot: each side of the jump is
+/// reached from the piece's end on that side, `|g(s)| <= |g(end)| + h sup |g'|`.
 ///
 /// A fitted `ψ` has no such range: its control values are rounded, it takes a corner's
 /// parameter at no piece's end, and only its enclosure says what the piece sweeps. A corner
@@ -1724,7 +1737,9 @@ fn piece_reparametrised(
     let h = Ivl::from(b) - Ivl::from(a);
     let surf_centre = centre && s.far_from_origin;
     let corner = sides.trim_kinks.iter().any(|&x| a < x && x < b)
-        || sides.curve_kinks.iter().any(|&x| r0.lo < x && x < r0.hi);
+        || sides.curve_kinks.iter().any(|&x| r0.lo < x && x < r0.hi)
+        || sides.trim_jumps.iter().any(|&x| a <= x && x <= b)
+        || sides.curve_jumps.iter().any(|&x| r0.lo <= x && x <= r0.hi);
     if corner {
         let (p, slack) = s.partials_with(&wd, 1, 0, surf_centre)?;
         let sw = plus(scaled(p.at(1, 0), w1.x), scaled(p.at(0, 1), w1.y));
@@ -2248,6 +2263,22 @@ fn kinks(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
         .filter(|run| run.len() >= cn.p.max(1))
         .filter_map(|run| run.first().copied())
         .filter(|&x| lo < x && x < hi)
+        .collect()
+}
+
+/// The parameters in `[lo, hi]` where the curve `cn` may jump: the knots of its domain of
+/// multiplicity above its degree (the span that ends there and the one that starts there
+/// share no control point, so not even the value), in increasing order. An end of the
+/// domain, clamped, is one knot of the domain and not among them.
+fn jumps(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
+    let Some(knots) = cn.u.get(cn.p..=cn.n) else {
+        return Vec::new();
+    };
+    knots
+        .chunk_by(|a, b| a == b)
+        .filter(|run| run.len() > cn.p.max(1))
+        .filter_map(|run| run.first().copied())
+        .filter(|&x| lo <= x && x <= hi)
         .collect()
 }
 
@@ -7452,6 +7483,8 @@ fn bound_trim_pair(
     let [r0, r1] = range;
     let curve_kinks = kinks(cn, r0, r1);
     let trim_kinks = kinks(wn, r0, r1);
+    let curve_jumps = jumps(cn, r0, r1);
+    let trim_jumps = jumps(wn, r0, r1);
     // (#22467: for a caller that accepts any proved bound at most `enough`, try the identity
     // correspondence `ψ(s) = s` first within a small piece budget before fitting a dense
     // Hermite `ψ`. Most UV trims are parameterised on their edge's parameter and close in a
@@ -7476,6 +7509,8 @@ fn bound_trim_pair(
                 psi: &id,
                 curve_kinks: curve_kinks.clone(),
                 trim_kinks: trim_kinks.clone(),
+                curve_jumps: curve_jumps.clone(),
+                trim_jumps: trim_jumps.clone(),
                 range,
             };
             let cache = RefCell::new(BTreeMap::new());
@@ -7559,6 +7594,8 @@ fn bound_trim_pair(
             psi,
             curve_kinks: curve_kinks.clone(),
             trim_kinks: trim_kinks.clone(),
+            curve_jumps: curve_jumps.clone(),
+            trim_jumps: trim_jumps.clone(),
             range,
         };
         // (the bound adds the curve's slack, at least 0, to the gap: a gap above `over` is
@@ -8926,6 +8963,8 @@ mod tests {
             psi: &psi,
             curve_kinks: vec![],
             trim_kinks: vec![],
+            curve_jumps: vec![],
+            trim_jumps: vec![],
             range,
         };
         let mut endpoints = BTreeMap::new();
@@ -9626,6 +9665,8 @@ mod tests {
             psi: &id,
             curve_kinks: kinks(curve, lo, hi),
             trim_kinks: kinks(trim, lo, hi),
+            curve_jumps: jumps(curve, lo, hi),
+            trim_jumps: jumps(trim, lo, hi),
             range,
         };
         let mut pieces = 0;
@@ -9712,6 +9753,87 @@ mod tests {
             assert!(
                 same >= lift * (1.0 - 1.0e-12) && same <= lift * (1.0 + 2.0 * CLOSE_RELATIVE),
                 "{same:e} against {lift:e}"
+            );
+        }
+    }
+
+    /// A knot of multiplicity above the degree, where the trim or the curve may jump, on a
+    /// piece's end. Along one line of the plane the curve runs from `0.1` of the face's width
+    /// to `0.9` and the trim with it, at equal parameters, but for the stretch before `0.5`,
+    /// the end of the sixteenth of the bisection's 32 first pieces: there one of the two
+    /// covers `0.05` of the width less than the other and jumps to its place at `0.5`. The
+    /// gap grows straight to `step`, that `0.05`, just before the jump, and is nothing at
+    /// the jump and after it. The end value at the jump is the far side's, so it says
+    /// nothing of the piece that ends there, and the gap has no second derivative: only the
+    /// first-order term, from the piece's other end, holds the gap before the jump. The
+    /// bound is `step`, within the closing fraction.
+    ///
+    /// The pairs: the trim jumps where the curve has a corner (bounded to the second order,
+    /// and so by nothing, once a corner of the curve on a piece's end stopped counting,
+    /// tangency-labs/solidcraft#25065); the curve jumps where the trim has a corner; the
+    /// trim jumps where the curve has no knot (bounded to the second order before that
+    /// too: the bound came out as the gap at the piece's start, `15/16` of `step`).
+    #[test]
+    fn a_jump_on_a_pieces_end_is_bounded_from_the_pieces_other_end() {
+        let t = Top::new();
+        let at = |x: f64| [x, 0.5];
+        let step = (t.point(at(0.5), 0.0) - t.point(at(0.45), 0.0)).length();
+        let data = |c: &Curve, two_d: bool| exact_curve_data(c, two_d).unwrap().unwrap().0;
+        let probes = [0.1, 0.5, 0.9].map(|x| Point2::new(t.uv(at(x)).x, t.uv(at(x)).y));
+        let net = NetSurface::of_exact(&t.k, &t.surface, &probes)
+            .unwrap()
+            .unwrap();
+        let jumping = (
+            [0.1, 0.4, 0.45, 0.5, 0.9],
+            vec![0.0, 0.0, 0.46875, 0.5, 0.5, 1.0, 1.0],
+        );
+        let cornered = ([0.1, 0.4, 0.5, 0.9], vec![0.0, 0.0, 0.46875, 0.5, 1.0, 1.0]);
+        let on_curve = |xs: &[f64], knots: &[f64]| {
+            let points: Vec<_> = xs.iter().map(|&x| t.point(at(x), 0.0)).collect();
+            Top::curve(&points, 1, knots.to_vec(), false)
+        };
+        let on_trim = |xs: &[f64], knots: &[f64]| {
+            let points: Vec<_> = xs.iter().map(|&x| t.uv(at(x))).collect();
+            Top::curve(&points, 1, knots.to_vec(), true)
+        };
+        let pairs = [
+            (
+                on_curve(&cornered.0, &cornered.1),
+                on_trim(&jumping.0, &jumping.1),
+            ),
+            (
+                on_curve(&jumping.0, &jumping.1),
+                on_trim(&cornered.0, &cornered.1),
+            ),
+            (
+                on_curve(&[0.1, 0.9], &[0.0, 0.0, 1.0, 1.0]),
+                on_trim(&[0.1, 0.45, 0.5, 0.9], &[0.0, 0.0, 0.5, 0.5, 1.0, 1.0]),
+            ),
+        ];
+        for (i, (curve, trim)) in pairs.iter().enumerate() {
+            let (cn, wn) = (data(curve, false), data(trim, true));
+            let (cj, wj) = (jumps(&cn, 0.0, 1.0), jumps(&wn, 0.0, 1.0));
+            assert_eq!([cj, wj].concat(), [0.5], "pair {i}: one jump, at 0.5");
+            let (g, _) = same_parameter_pieces(&cn, &wn, &net, [0.0, 1.0], 1e-9);
+            assert!(
+                g >= step * (1.0 - 1.0e-12) && g <= step * (1.0 + 2.0 * CLOSE_RELATIVE),
+                "pair {i}: {g:e} against {step:e}"
+            );
+            let same = trim_same_parameter_gap_bound_within(
+                &t.k,
+                &t.surface,
+                curve,
+                trim,
+                [0.0, 1.0],
+                1e-9,
+                [f64::NEG_INFINITY, f64::INFINITY],
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                same >= step * (1.0 - 1.0e-12),
+                "pair {i}: {same:e} against {step:e}"
             );
         }
     }
@@ -9809,6 +9931,8 @@ mod tests {
                 psi: &id,
                 curve_kinks: kinks(curve, 0.25, 0.75),
                 trim_kinks: vec![],
+                curve_jumps: jumps(curve, 0.25, 0.75),
+                trim_jumps: vec![],
                 range,
             };
             let p = piece_reparametrised(&sides, &net, a, b, false, |t| {

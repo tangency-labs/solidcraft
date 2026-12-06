@@ -188,6 +188,10 @@ impl DocJobs {
             && !self.chat_jobs.is_busy()
             && !self.chat_jobs.has_chat_work()
     }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.deferred.is_some() || !self.queue.is_empty() || self.delete_check.is_some()
+    }
 }
 
 /// How a command asked to run off the window thread goes.

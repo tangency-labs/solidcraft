@@ -260,6 +260,32 @@ pub fn place(s: &mut Session) -> joints::Solution {
     place_holding(s, &BTreeMap::new())
 }
 
+/// After a Move/Copy moved bodies inside `components` (#26624): the joints with a side on one of
+/// their occurrences take the values that keep both parts where they are, so the solve that
+/// follows keeps the move in the directions each joint leaves free and undoes only the rest. With
+/// the values they had, it would put the part back by the whole move.
+pub(crate) fn hold_after_body_move(s: &mut Session, components: &BTreeSet<u64>) {
+    let st = s.model.state();
+    let moved = |occ: u64| s.doc.occurrences.iter().any(|o| o.id == occ && components.contains(&o.component));
+    let updates: Vec<(u64, Vec<f64>)> = s
+        .doc
+        .assembly
+        .joints
+        .iter()
+        .filter(|j| !j.suppressed && (moved(j.a.part()) || moved(j.b.part())))
+        .filter_map(|j| joints::values_holding_poses(&s.doc, &st, j).filter(|q| *q != j.values).map(|q| (j.id, q)))
+        .collect();
+    if updates.is_empty() {
+        return;
+    }
+    let doc = s.doc_mut();
+    for (id, q) in updates {
+        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+            j.values = q;
+        }
+    }
+}
+
 /// Work out the offsets, angles, values and limits joints were given as expressions again (a parameter
 /// may have changed). One that can't be worked out (its parameter gone) keeps its numbers; the
 /// solve leaves that joint out and says why. A tangent constraint's offset is its gap plus the
