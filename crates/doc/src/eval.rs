@@ -95,6 +95,9 @@ pub struct ModelBody {
     faces: Arc<std::sync::Mutex<MeasuredFaces>>,
     /// Lazy canonical reference triangles for a proper rigid occurrence placement.
     mesh_placement: Option<Arc<placed_mesh::PlacedMesh>>,
+    /// The definition's measure for a proper rigid occurrence placement: every placement of a
+    /// body is measured from the one measure of the body it places (#27247).
+    measure_placement: Option<Arc<placed_mesh::PlacedMeasure>>,
     /// The mesh a cam's profile is read from: the body's edges at the cam's own tolerance. Made
     /// once and kept, so a solve that works the cam's table out again does not mesh the body
     /// again (#3389).
@@ -363,6 +366,7 @@ impl ModelBody {
             joint_faces: Arc::new(OnceLock::new()),
             faces: Default::default(),
             mesh_placement: None,
+            measure_placement: None,
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(OnceLock::new()),
@@ -524,6 +528,15 @@ impl ModelBody {
             && body.same(&self.body)
         {
             return Ok(m.clone());
+        }
+        // A placement: the measure of the body it places, moved (no integration of its own).
+        // A placement that already carries its own measure (one opened from saved records) reads
+        // that instead, as before #27247: nothing to work out.
+        let saved = self.body.cached_measure_bits().0.is_some();
+        if !saved && let Some(m) = self.measure_placement.as_deref().and_then(|placed| placed.measure(&self.body)) {
+            let m = m?;
+            let _ = self.measured.set((self.body.clone(), m.clone()));
+            return Ok(m);
         }
         #[cfg(test)]
         cost_tests::count(|c| c.measures += 1);
@@ -2647,29 +2660,61 @@ impl SolvedSketch {
     /// The curves `ids` in order along the open chain they make, from one free end to the other,
     /// whatever order they were given in. Refused unless they join end to end into one open chain.
     pub fn chain_order(&self, ids: &[String]) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Err(DocError::Invalid("the curves close into a loop: an open chain is needed".into()));
+        }
         let tol = 1e-5;
+        let mut curve_indices = std::collections::HashMap::with_capacity(self.sketch.curves.len());
+        for (ci, curve) in self.sketch.curves.iter().enumerate() {
+            curve_indices.entry(curve.id.as_str()).or_insert(ci);
+        }
         let mut ends = Vec::with_capacity(ids.len());
         for id in ids {
-            let ci = self.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+            let ci = curve_indices.get(id.as_str()).copied().ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
             let segs = self.sketch.segs(ci);
             let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Err(DocError::Invalid(format!("curve `{id}` has no length"))) };
             ends.push((id.clone(), first.start(), last.end()));
         }
-        let joined = |p: Vec2, skip: usize| ends.iter().enumerate().any(|(k, e)| k != skip && (e.1.dist(p) < tol || e.2.dist(p) < tol));
+        let grid = ChainGrid2::build(&ends, tol);
+        let joined = |p: Vec2, skip: usize| match &grid {
+            Some(g) => g.has_other_near(&ends, p, skip, tol),
+            None => ends.iter().enumerate().any(|(k, e)| k != skip && (e.1.dist(p) < tol || e.2.dist(p) < tol)),
+        };
         // Start at a curve with a free end, walking away from it.
-        let Some((start, at)) = ends.iter().enumerate().find_map(|(k, e)| match (joined(e.1, k), joined(e.2, k)) {
-            (false, _) => Some((k, e.2)),
-            (_, false) => Some((k, e.1)),
-            _ => None,
+        let Some((start, mut at)) = ends.iter().enumerate().find_map(|(k, e)| {
+            if !joined(e.1, k) {
+                Some((k, e.2))
+            } else if !joined(e.2, k) {
+                Some((k, e.1))
+            } else {
+                None
+            }
         }) else {
             return Err(DocError::Invalid("the curves close into a loop: an open chain is needed".into()));
         };
-        let (mut order, mut at) = (vec![start], at);
+        let mut used = vec![false; ends.len()];
+        if let Some(slot) = used.get_mut(start) {
+            *slot = true;
+        }
+        let mut order = Vec::with_capacity(ends.len());
+        order.push(start);
         while order.len() < ends.len() {
-            let Some((k, e)) = ends.iter().enumerate().find(|(k, e)| !order.contains(k) && (e.1.dist(at) < tol || e.2.dist(at) < tol)) else {
+            let next = match &grid {
+                Some(g) => g.min_unused_near(&ends, &used, at, tol),
+                None => {
+                    ends.iter().enumerate().find(|(k, e)| used.get(*k) == Some(&false) && (e.1.dist(at) < tol || e.2.dist(at) < tol)).map(|(k, _)| k)
+                }
+            };
+            let Some(k) = next else {
+                return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
+            };
+            let Some(e) = ends.get(k) else {
                 return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
             };
             at = if e.1.dist(at) < tol { e.2 } else { e.1 };
+            if let Some(slot) = used.get_mut(k) {
+                *slot = true;
+            }
             order.push(k);
         }
         Ok(order.iter().filter_map(|k| ends.get(*k).map(|e| e.0.clone())).collect())
@@ -2680,6 +2725,87 @@ impl SolvedSketch {
         let entities = self.sketch.points.len() + self.sketch.curves.len() + self.sketch.constraints.len() + self.sketch.links.len();
         let loops: usize = self.profiles.iter().map(|p| p.region.outer.segs.len() + p.region.holes.iter().map(|h| h.segs.len()).sum::<usize>()).sum();
         entities * 192 + loops * 64 + 512
+    }
+}
+
+/// Uniform 2D spatial hash grid for [`SolvedSketch::chain_order`]: each cell spans `2 * tol`,
+/// so every endpoint within `< tol` of a query point lies in its 3×3 cell neighborhood.
+/// Entries in each bucket are stored in ascending curve index order so candidate lookup preserves
+/// exact minimum-index tie-breaking.
+struct ChainGrid2 {
+    cell: f64,
+    buckets: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl ChainGrid2 {
+    fn build(ends: &[(String, Vec2, Vec2)], tol: f64) -> Option<Self> {
+        let cell = 2.0 * tol;
+        let limit = 1e11 * tol;
+        if !(cell > 0.0 && cell.is_finite() && limit.is_finite()) {
+            return None;
+        }
+        if ends
+            .iter()
+            .any(|(_, a, b)| !(a.is_finite() && b.is_finite() && a.x.abs() < limit && a.y.abs() < limit && b.x.abs() < limit && b.y.abs() < limit))
+        {
+            return None;
+        }
+        let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::with_capacity(ends.len().saturating_mul(2));
+        for (k, (_, a, b)) in ends.iter().enumerate() {
+            let ca = Self::cell_of(*a, cell);
+            buckets.entry(ca).or_default().push(k);
+            let cb = Self::cell_of(*b, cell);
+            if cb != ca {
+                buckets.entry(cb).or_default().push(k);
+            }
+        }
+        Some(Self { cell, buckets })
+    }
+
+    #[inline]
+    fn cell_of(p: Vec2, cell: f64) -> (i64, i64) {
+        ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64)
+    }
+
+    fn has_other_near(&self, ends: &[(String, Vec2, Vec2)], p: Vec2, skip: usize, tol: f64) -> bool {
+        let (gx, gy) = Self::cell_of(p, self.cell);
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy)) else { continue };
+                for &k in bucket {
+                    if k != skip
+                        && let Some((_, a, b)) = ends.get(k)
+                        && (a.dist(p) < tol || b.dist(p) < tol)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn min_unused_near(&self, ends: &[(String, Vec2, Vec2)], used: &[bool], p: Vec2, tol: f64) -> Option<usize> {
+        let (gx, gy) = Self::cell_of(p, self.cell);
+        let mut best: Option<usize> = None;
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy)) else { continue };
+                for &k in bucket {
+                    if best.is_some_and(|b| k >= b) {
+                        break;
+                    }
+                    if used.get(k) == Some(&false)
+                        && let Some((_, a, b)) = ends.get(k)
+                        && (a.dist(p) < tol || b.dist(p) < tol)
+                    {
+                        best = Some(k);
+                        break;
+                    }
+                }
+            }
+        }
+        best
     }
 }
 
@@ -3357,6 +3483,7 @@ struct MeshDigest {
     positions: Arc<[f64]>,
     triangles: Arc<[u32]>,
     corner_normals: Arc<[f64]>,
+    fan_diagonals: Arc<[u32]>,
     digest: u64,
 }
 
@@ -3365,6 +3492,7 @@ impl MeshDigest {
         Arc::ptr_eq(&self.positions, &mesh.positions)
             && Arc::ptr_eq(&self.triangles, &mesh.triangles)
             && Arc::ptr_eq(&self.corner_normals, &mesh.corner_normals)
+            && Arc::ptr_eq(&self.fan_diagonals, &mesh.fan_diagonals)
     }
 }
 
@@ -3399,6 +3527,7 @@ impl ImportDigests {
                                 positions: mesh.positions.clone(),
                                 triangles: mesh.triangles.clone(),
                                 corner_normals: mesh.corner_normals.clone(),
+                                fan_diagonals: mesh.fan_diagonals.clone(),
                                 digest,
                             }
                         })
@@ -3450,6 +3579,9 @@ fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
     mesh.triangles.hash(&mut h);
     for n in mesh.corner_normals.iter() {
         n.to_bits().hash(&mut h);
+    }
+    for d in mesh.fan_diagonals.iter() {
+        d.hash(&mut h);
     }
     h.finish()
 }
@@ -4785,7 +4917,7 @@ impl EvalKey {
             ^ missing_sketches_digest(doc, f, st);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st);
-        let read = f.reads(doc, st).or_else(|| hole_reads(vals, f, st));
+        let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
         let profile_key = read.as_ref().and_then(|_| whole_extrude_sketch_key(f, st));
         let sketch_key = |id: &u64| profile_key.filter(|(s, _)| s == id).map(|(_, key)| key).or_else(|| st.sketch_keys.get(id).copied());
         let body_names_set: Option<std::collections::HashSet<&str>> =
@@ -4993,19 +5125,36 @@ fn hole_reads(vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> O
     }
     read.sort_unstable();
     read.dedup();
+    let extra = hole_extra(st, f, size, reach, &read);
+    Some(Reads { bodies: read, sketches: Vec::new(), import: false, extra })
+}
+
+/// What a hole's result depends on besides the bodies and sketches it reads ([`Reads::extra`]), for
+/// [`hole_reads`] and the Hole arm of [`Feature::reads`]: the model's size and the bodies' chord
+/// reach (`size`, `reach`), which set its tolerances, whether it has bodies to cut, and whether the
+/// bodies it reads (`read`) are envelopes or meshes.
+fn hole_extra(st: &ModelState, f: &Feature, size: f64, reach: f64, read: &[usize]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "hole along its axis".hash(&mut h);
     size.to_bits().hash(&mut h);
     reach.to_bits().hash(&mut h);
     hole_targets(st, f).is_empty().hash(&mut h);
-    for &i in &read {
+    for &i in read {
         st.bodies.get(i).map(|b| (b.envelope, b.body.is_mesh())).hash(&mut h);
     }
-    Some(Reads { bodies: read, sketches: Vec::new(), import: false, extra: h.finish() })
+    h.finish()
 }
 
 /// A primitive or a coil of its own section: tools from numbers alone. A coil sweeping a
 /// sketch's profile reads that sketch.
+/// A Wedge feature's body: its corner, its size (length, width, height) and the x and z spans of
+/// its narrowed face (`[x min, x max, z min, z max]`), each evaluated.
+fn wedge_body(vals: &BTreeMap<String, Value>, corner: &crate::PointExpr, [l, w, h]: [&str; 3], [x0, x1, z0, z1]: [&str; 4]) -> Result<Body> {
+    let len = |e: &str| val(vals, e, Kind::Length);
+    let size = Vec3::new(len(l)?, len(w)?, len(h)?);
+    Ok(kernel::wedge(point(vals, corner)?, size, [len(x0)?, len(x1)?], [len(z0)?, len(z1)?])?)
+}
+
 fn numeric_tool(kind: &FeatureKind) -> bool {
     matches!(
         kind,
@@ -5013,6 +5162,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
     )
 }
@@ -5126,11 +5276,13 @@ impl Feature {
     /// target bodies), a pipe along curves of a sketch of its component on the same bodies, a
     /// fillet or chamfer of
     /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
-    /// model), a boundary surface through curves of a sketch of its component. Construction geometry it names is in its key already
+    /// model), a boundary surface through curves of a sketch of its component, a hole at points of
+    /// a sketch of its component on the bodies it names and those about its axes
+    /// ([`hole_axis_reads`]). Construction geometry it names is in its key already
     /// ([`construct_digest`]). Never with a face picked by name, or an edge picked by name outside
     /// a fillet or chamfer; everything else may read anything (faces, To Object, `*` for every
     /// body).
-    fn reads(&self, doc: &Document, st: &ModelState) -> Option<Reads> {
+    fn reads(&self, doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Reads> {
         let no_edge_names = |f: &Feature| f.edge_names.iter().all(String::is_empty) && f.edge_refs.is_empty();
         let no_face_names = |f: &Feature| f.face_names.iter().all(String::is_empty);
         let by_name = |f: &Feature| no_face_names(f) && no_edge_names(f);
@@ -5459,6 +5611,34 @@ impl Feature {
             // sketch leaves it as it was (#17714: a delete in a later sketch rebuilt a patch
             // whose edge tolerances take most of a second to prove, twice per check).
             FeatureKind::SurfaceBoundary { sketch: s, .. } => sketch(s),
+            // A hole at points of a sketch of its component that names the bodies it cuts reads
+            // that sketch, those bodies (where it drills, which way, where each spot starts) and
+            // the other bodies its tools look at, all about its axes ([`hole_axis_reads`]). Not
+            // tapped, not to a face, not at a free position or by reference edges, each of which
+            // looks further. Without, every hole was drilled again after any change before it,
+            // whatever it read.
+            FeatureKind::Hole {
+                points: Some(sp), thread: None, to: None, from_position: false, position_in_component: false, references, ..
+            } if !sp.single && references.is_empty() && !self.participants.is_empty() && !self.participants.iter().any(|n| n == "*") => {
+                let mut read = Reads { bodies: operated(self, feature_op(self))?, ..sketch(&sp.sketch)? };
+                // The bodies it cuts are moved into its tools' frame to be drilled when placed
+                // otherwise ([`targets_as_shown`]), where the bodies about its axes are not.
+                let frame = doc.component_transform(self.component);
+                if read.bodies.iter().any(|&i| st.bodies.get(i).is_none_or(|b| body_world(doc, b) != frame)) {
+                    return None;
+                }
+                read.bodies.extend(hole_axis_reads(self, vals, st)?);
+                read.bodies.sort_unstable();
+                read.bodies.dedup();
+                // What else its result depends on, as for a hole at a position ([`hole_reads`]).
+                let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
+                let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
+                if !size.is_finite() || !reach.is_finite() {
+                    return None;
+                }
+                read.extra = hole_extra(st, self, size, reach, &read.bodies);
+                Some(read)
+            }
             _ => None,
         }
     }
@@ -11056,6 +11236,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -11192,6 +11373,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -13733,6 +13915,8 @@ pub(crate) fn blend_edges_on(
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
     let mut lost = Vec::new();
+    // The edges lost names were moved to (see `replaced_blend_edge`).
+    let mut replaced: Vec<usize> = Vec::new();
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -13765,9 +13949,17 @@ pub(crate) fn blend_edges_on(
         let moved = moved_since.unwrap_or(false);
         let named = trusted_edge_name(f, i, p);
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
-        // numbers is that edge: the numbers moved, not the edge (#22230). An unchanged box does
+        // numbers is that edge: the numbers moved, not the edge (#22230). So is a pick on an edge
+        // named by its faces' numbers, past the naming depth limit, that runs the way the picked
+        // edge ran: builds have numbered a body's faces otherwise (#26833). An unchanged box does
         // not show the body unmoved where an earlier feature places it whole.
         let unmoved = moved_since == Some(false) && !placed;
+        let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
+        let at_pick = |name: &str, found: Option<usize>| {
+            let m = mb.mesh();
+            crate::name_lookup::retied_edge(mb, &m, name, found, p)
+                .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
+        };
         let Some(hit) = named.and_then(|n| crate::name_lookup::locate_projected_edge(mb, n, p).ok()) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
             // pieces. Every piece is blended, as a pick made today stores one name per piece.
@@ -13775,7 +13967,7 @@ pub(crate) fn blend_edges_on(
                 // #22418: with the other number, the name can find no edge at all, where only one
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
-                if named.filter(|_| unmoved).and_then(|n| crate::name_lookup::retied_edge(mb, &mb.mesh(), n, None, p)).is_some() {
+                if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
                     out.push((i, p));
                     continue;
                 }
@@ -13791,6 +13983,13 @@ pub(crate) fn blend_edges_on(
                         continue;
                     }
                 }
+                // Both faces are still there but no longer meet: the edge that took its place.
+                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced) {
+                    replaced.push(hit.edge);
+                    out.push((i, hit.point));
+                    notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
+                    continue;
+                }
                 if collect_lost {
                     lost.push(i);
                     continue;
@@ -13801,10 +14000,12 @@ pub(crate) fn blend_edges_on(
             notes.push(format!("the saved edge `{stored}` now exists as {} pieces; every piece is blended", pieces.len()));
             continue;
         };
-        // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230).
+        // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230),
+        // or by other numbers of its faces (#26833).
         let hit = match hit.on_point {
-            false if unmoved => crate::name_lookup::retied_edge(mb, &mb.mesh(), stored, Some(hit.edge), p)
-                .map_or(hit, |edge| crate::name_lookup::EdgeHit { edge, point: p, verified: false, on_point: true }),
+            false if unmoved => {
+                at_pick(stored, Some(hit.edge)).map_or(hit, |edge| crate::name_lookup::EdgeHit { edge, point: p, verified: false, on_point: true })
+            }
             _ => hit,
         };
         if let Some(note) = hit.note(stored) {
@@ -13853,6 +14054,57 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     lost.sort_unstable();
     lost.dedup();
     Ok(lost)
+}
+
+/// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
+/// on body `mb` when its stored name finds nothing although both its faces are still there (see
+/// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
+/// nor one in `replaced`, which earlier lost names took.
+fn replaced_blend_edge(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    i: usize,
+    replaced: &[usize],
+) -> Option<crate::naming::EdgeHit> {
+    let pick = |j: usize| edges.get(j).map(|p| p.0);
+    let p = pick(i)?;
+    let name = trusted_edge_name(f, i, p)?;
+    let dir = f.edge_refs.get(i)?.dir;
+    let mut taken: Vec<usize> = idx
+        .iter()
+        .filter(|j| **j != i)
+        .filter_map(|j| {
+            let q = pick(*j)?;
+            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, *j, q)?, q).ok().map(|h| h.edge)
+        })
+        .collect();
+    taken.extend_from_slice(replaced);
+    crate::naming::successor_edge(mb, name, p, dir, &taken)
+}
+
+/// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it
+/// does: the named edge, or, when the name finds nothing although both its faces are still
+/// there, the edge that took its place. An edit dialog shows that edge rather than whatever the
+/// stale pick now lies on (a corner where three edges meet, or another edge). `None`: not by name.
+pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
+    let p = edges.get(i)?.0;
+    let name = trusted_edge_name(f, i, p)?;
+    if let Ok(hit) = crate::name_lookup::locate_projected_edge(mb, name, p) {
+        return Some(hit);
+    }
+    // Lost names before this one take their replacements first, as evaluating the blend does.
+    let all: Vec<usize> = (0..edges.len()).collect();
+    let mut replaced = Vec::new();
+    for j in 0..i {
+        let Some(q) = edges.get(j).map(|q| q.0) else { continue };
+        let lost = trusted_edge_name(f, j, q).is_some_and(|n| crate::name_lookup::locate_projected_edge(mb, n, q).is_err());
+        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced) {
+            replaced.push(hit.edge);
+        }
+    }
+    replaced_blend_edge(mb, f, edges, &all, i, &replaced)
 }
 
 /// Whether an earlier step places this body's definition or one of its source bodies whole.
@@ -14771,7 +15023,7 @@ fn over_a_mouth(body: &Body, p: Vec3) -> bool {
     if body.is_mesh() {
         return false;
     }
-    let tol = body.record().tolerance.max(1e-9);
+    let tol = body.tolerance().max(1e-9);
     (0..body.face_count()).any(|face| {
         body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
             && matches!(body.point_within_face_outline(face, p, tol), Ok(Some(_)))
@@ -14808,7 +15060,7 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         if b.body.is_mesh() {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
-        let tol = b.body.record().tolerance.max(1e-9);
+        let tol = b.body.tolerance().max(1e-9);
         if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
             return false;
         }
@@ -15526,32 +15778,89 @@ fn hole_point_classes<'a>(st: &'a ModelState, p: Vec3, mesh_scope: &'a [String])
     })
 }
 
-fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
-    let along = |b: &ModelBody| {
-        // The axis (an unbounded line) against the body's exact box, grown by the display tolerance.
-        let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
-        if bb.is_empty() {
-            return false;
-        }
-        let pad = 2.0 * b.display_tol();
-        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
-        for (o, d, min, max) in
-            [(position.x, dir.x, bb.min.x, bb.max.x), (position.y, dir.y, bb.min.y, bb.max.y), (position.z, dir.z, bb.min.z, bb.max.z)]
-        {
-            if d.abs() < 1e-12 {
-                if o < min - pad || o > max + pad {
-                    return false;
-                }
-            } else {
-                let (a, c) = ((min - pad - o) / d, (max + pad - o) / d);
-                lo = lo.max(a.min(c));
-                hi = hi.min(a.max(c));
+/// Whether a hole's axis through `position` along `dir` (an unbounded line) meets body `b`'s
+/// exact box, grown by twice the body's display tolerance less `slack` ([`hole_axis_size`]).
+fn hole_axis_meets(b: &ModelBody, position: &Vec3, dir: Vec3, slack: f64) -> bool {
+    let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+    if bb.is_empty() {
+        return false;
+    }
+    let pad = 2.0 * b.display_tol() - slack;
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (o, d, min, max) in
+        [(position.x, dir.x, bb.min.x, bb.max.x), (position.y, dir.y, bb.min.y, bb.max.y), (position.z, dir.z, bb.min.z, bb.max.z)]
+    {
+        if d.abs() < 1e-12 {
+            if o < min - pad || o > max + pad {
+                return false;
             }
+        } else {
+            let (a, c) = ((min - pad - o) / d, (max + pad - o) / d);
+            lo = lo.max(a.min(c));
+            hi = hi.min(a.max(c));
         }
-        lo <= hi
-    };
-    let met = st.bodies.iter().filter(|b| along(b)).map(|b| b.body.size()).fold(0.0, f64::max);
+    }
+    lo <= hi
+}
+
+/// The largest body a hole's axis meets ([`hole_axis_meets`]), 0 when it meets none.
+fn hole_axis_met_size(st: &ModelState, position: &Vec3, dir: Vec3, slack: f64) -> f64 {
+    st.bodies.iter().filter(|b| hole_axis_meets(b, position, dir, slack)).map(|b| b.body.size()).fold(0.0, f64::max)
+}
+
+fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
+    // The axis (an unbounded line) against the bodies' exact boxes, grown by the display tolerance.
+    let met = hole_axis_met_size(st, position, dir, 0.0);
     if met > 0.0 { met } else { st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max) }
+}
+
+/// The bodies besides those it cuts that a hole at points of a sketch reads (the Hole arm of
+/// [`Feature::reads`]): every body about one of its axes, the lines through its points across the
+/// sketch. Its tools are sized by the bodies an axis meets ([`hole_axis_size`]), it classifies
+/// points along an axis ([`hole_point_classes`]) and finds where it enters on one
+/// ([`entry_face_rise`]), and it clears the material in a column about an axis as wide as its
+/// widest tool, at the entry and at a far seat ([`hole_run_on_clearing`]), which looks at a body
+/// whose exact box meets the column's. Every body whose exact box, grown by more than any of these
+/// grows it (by the widest diameter in each world direction: more than a column's box reaches past
+/// its radius, however a circle is bounded or its axis tilts), an axis line passes through, and
+/// every body whose box is not known, is read. `None` when an axis meets no body (the tools are
+/// then sized by the largest body of the model), or when a diameter does not evaluate. The bodies
+/// it cuts decide where along an axis each spot starts, so only where along it a column stands is
+/// theirs.
+fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Vec<usize>> {
+    let FeatureKind::Hole { diameter, hole, far, points: Some(sp), .. } = &f.kind else { return None };
+    let ss = st.sketch(sp.sketch.0)?;
+    let spots: Vec<Vec3> = sketch_hole_spots(sp, ss, 10_001).into_iter().map(|spot| spot.at).collect();
+    let n = ss.plane.normal();
+    // A start moved along an axis lies on it to rounding: an axis met by a body only at the very
+    // edge of its grown box may miss it from there.
+    if spots.is_empty() || spots.iter().any(|p| hole_axis_met_size(st, p, n, 1e-6) <= 0.0) {
+        return None;
+    }
+    let width = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|w| w.is_finite() && *w > 0.0);
+    let mut wide = width(diameter)?;
+    match hole {
+        HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => wide = wide.max(width(w)?),
+        HoleKind::Simple | HoleKind::Drilled { .. } => {}
+    }
+    if let Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }) = far {
+        wide = wide.max(width(w)?);
+    }
+    Some(
+        st.bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                let Ok(bb) = b.body.exact_bounds() else { return true };
+                if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+                    return true;
+                }
+                let pad = wide + 2.0 * b.display_tol() + 4.0 * b.body.tolerance() + 1e-3;
+                spots.iter().any(|p| line_meets_box(*p, n, &bb.inflated(pad)))
+            })
+            .map(|(i, _)| i)
+            .collect(),
+    )
 }
 
 /// How close to a hole's entry face material above it may come and still only shorten the
@@ -18514,6 +18823,10 @@ fn feature_tools_with_constructor(
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, turn, .. } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            Ok(unnamed(vec![turned_box(b, point(vals, corner)?, turn.as_ref())?]))
+        }
         FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
             let axis = direction(vals, axis, "axis")?;
             Ok(vec![more::cone(
@@ -19198,6 +19511,102 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
     Ok(segs)
 }
 
+/// Uniform 3D spatial hash grid for [`chain_order`]: each cell spans `2 * joint`, so every
+/// endpoint within `<= joint` of a query point lies in its 3×3×3 cell neighborhood.
+/// Entries in each bucket are stored in ascending curve index order so candidate lookup preserves
+/// exact minimum-index tie-breaking.
+struct ChainGrid3 {
+    cell: f64,
+    buckets: std::collections::HashMap<(i64, i64, i64), Vec<usize>>,
+}
+
+impl ChainGrid3 {
+    fn build(ends: &[Option<(Vec3, Vec3)>], joint: f64) -> Option<Self> {
+        if !(joint > 0.0 && joint.is_finite()) {
+            return None;
+        }
+        let cell = 2.0 * joint;
+        let limit = 1e11 * joint;
+        if !(cell > 0.0 && cell.is_finite() && limit.is_finite()) {
+            return None;
+        }
+        if ends.iter().flatten().any(|&(a, b)| {
+            !(a.is_finite()
+                && b.is_finite()
+                && a.x.abs() < limit
+                && a.y.abs() < limit
+                && a.z.abs() < limit
+                && b.x.abs() < limit
+                && b.y.abs() < limit
+                && b.z.abs() < limit)
+        }) {
+            return None;
+        }
+        let mut buckets: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
+            std::collections::HashMap::with_capacity(ends.len().saturating_mul(2));
+        for (i, end) in ends.iter().enumerate() {
+            let Some((a, b)) = *end else { continue };
+            let ca = Self::cell_of(a, cell);
+            buckets.entry(ca).or_default().push(i);
+            let cb = Self::cell_of(b, cell);
+            if cb != ca {
+                buckets.entry(cb).or_default().push(i);
+            }
+        }
+        Some(Self { cell, buckets })
+    }
+
+    #[inline]
+    fn cell_of(p: Vec3, cell: f64) -> (i64, i64, i64) {
+        ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64)
+    }
+
+    fn has_other_near(&self, ends: &[Option<(Vec3, Vec3)>], skip: usize, p: Vec3, joint: f64) -> bool {
+        let (gx, gy, gz) = Self::cell_of(p, self.cell);
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                for dz in [0, -1, 1] {
+                    let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy, gz + dz)) else { continue };
+                    for &j in bucket {
+                        if j != skip
+                            && let Some(Some((a, b))) = ends.get(j)
+                            && (a.dist(p) <= joint || b.dist(p) <= joint)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn min_unused_near(&self, ends: &[Option<(Vec3, Vec3)>], used: &[bool], p: Vec3, joint: f64) -> Option<usize> {
+        let (gx, gy, gz) = Self::cell_of(p, self.cell);
+        let mut best: Option<usize> = None;
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                for dz in [0, -1, 1] {
+                    let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy, gz + dz)) else { continue };
+                    for &j in bucket {
+                        if best.is_some_and(|b| j >= b) {
+                            break;
+                        }
+                        if used.get(j) == Some(&false)
+                            && let Some(Some((a, b))) = ends.get(j)
+                            && (a.dist(p) <= joint || b.dist(p) <= joint)
+                        {
+                            best = Some(j);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 /// `curves` (each a run of segments) put into one chain, when they are not end to end as listed.
 /// The chain starts at the first listed curve with an end that touches no other curve (the first
 /// curve when they close into a ring) and goes on with the first listed unused curve that meets
@@ -19216,26 +19625,48 @@ fn chain_order<T: Clone>(curves: Vec<T>, joint: f64, ends: impl Fn(&T) -> Option
         return curves;
     }
     let n = curves.len();
+    let grid = ChainGrid3::build(&ends, joint);
     // Whether end `p` of curve `i` meets an end of any other curve.
-    let shared = |i: usize, p: Vec3| (0..n).any(|j| j != i && ends[j].is_some_and(|(a, b)| meets(a, p) || meets(b, p)));
-    let head = (0..n).find(|&i| ends[i].is_some_and(|(a, b)| !shared(i, a) || !shared(i, b))).or_else(|| (0..n).find(|&i| ends[i].is_some()));
-    let Some(head) = head else { return curves };
-    let mut used = vec![false; n];
-    let mut order = vec![head];
-    used[head] = true;
-    // The head's open end is where the chain begins; it runs toward the other.
-    let mut tail = match ends[head] {
-        Some((a, b)) if !shared(head, a) => b,
-        Some((a, _)) => a,
-        None => return curves,
+    let shared = |i: usize, p: Vec3| match &grid {
+        Some(g) => g.has_other_near(&ends, i, p, joint),
+        None => (0..n).any(|j| j != i && ends.get(j).copied().flatten().is_some_and(|(a, b)| meets(a, p) || meets(b, p))),
     };
-    while let Some(next) = (0..n).find(|&j| !used[j] && ends[j].is_some_and(|(a, b)| meets(a, tail) || meets(b, tail))) {
-        let Some((a, b)) = ends[next] else { break };
+    // The head's open end is where the chain begins; it runs toward the other.
+    let start = ends
+        .iter()
+        .enumerate()
+        .find_map(|(i, end)| {
+            let (a, b) = (*end)?;
+            if !shared(i, a) {
+                Some((i, b))
+            } else if !shared(i, b) {
+                Some((i, a))
+            } else {
+                None
+            }
+        })
+        .or_else(|| ends.iter().enumerate().find_map(|(i, end)| end.map(|(a, _)| (i, a))));
+    let Some((head, mut tail)) = start else { return curves };
+    let mut used = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    order.push(head);
+    if let Some(slot) = used.get_mut(head) {
+        *slot = true;
+    }
+    while let Some(next) = match &grid {
+        Some(g) => g.min_unused_near(&ends, &used, tail, joint),
+        None => {
+            (0..n).find(|&j| used.get(j) == Some(&false) && ends.get(j).copied().flatten().is_some_and(|(a, b)| meets(a, tail) || meets(b, tail)))
+        }
+    } {
+        let Some((a, b)) = ends.get(next).copied().flatten() else { break };
         tail = if meets(a, tail) { b } else { a };
-        used[next] = true;
+        if let Some(slot) = used.get_mut(next) {
+            *slot = true;
+        }
         order.push(next);
     }
-    order.extend((0..n).filter(|&j| !used[j]));
+    order.extend((0..n).filter(|&j| used.get(j) == Some(&false)));
     let mut slots: Vec<Option<T>> = curves.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots.get_mut(i).and_then(Option::take)).collect()
 }
@@ -19346,7 +19777,8 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
-        | FeatureKind::Cone { operation, .. } => (*operation, Vec::new()),
+        | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
         FeatureKind::Pipe { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Loft { operation, targets, .. } | FeatureKind::Sweep { operation, targets, .. } => (*operation, crate::plain(targets)),
@@ -26842,7 +27274,7 @@ fn eval_feature_kind(
             }
             apply_traced(doc, st, f, made, *operation, &[])
         }
-        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction } => {
+        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mut picked: Vec<usize> = Vec::new();
@@ -26877,15 +27309,17 @@ fn eval_feature_kind(
                 }
                 (None, Some(sid)) => {
                     let ss = require_sketch(doc, st, sid.0, "sketch")?;
-                    // Each curve's exact segments (lines and arcs split by their own plane and cylinder),
-                    // or with `loops` the curves joined end to end: a closed chain is not extended.
+                    // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
+                    // splines, ellipses and conics by their own swept spans), or with `loops` the curves
+                    // joined end to end: a closed chain is not extended. A split saved before free-form
+                    // curves split exactly keeps their drawn polylines.
                     let curves: Vec<Vec<solidcore_record::Seg2>> = if *loops {
                         let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
                         surface::curve_chains(ss, &ids)?
                     } else {
                         (0..ss.sketch.curves.len())
                             .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
-                            .map(|ci| ss.sketch.segs(ci))
+                            .map(|ci| if *drawn_polylines { None } else { ss.sketch.exact_segs(ci) }.unwrap_or_else(|| ss.sketch.segs(ci)))
                             .filter(|segs| !segs.is_empty())
                             .collect()
                     };
@@ -27687,6 +28121,11 @@ fn eval_feature_kind(
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
             apply_op(doc, st, f, vec![b], *operation, &[])
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
+            apply_op(doc, st, f, vec![b], *operation, &[])
+        }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
             let (radius, top_radius, height) =
                 (val(vals, radius, Kind::Length)?, val(vals, top_radius, Kind::Length)?, val(vals, height, Kind::Length)?);
@@ -28481,7 +28920,9 @@ impl PreparedMeshImport {
     /// Keep an indexed source for the flat mesh that the STL reader has just validated.
     /// The feature and its prepared body share the same source identity.
     pub fn build_indexed_flat(mesh: &mut crate::MeshData) -> Result<Self> {
-        if !mesh.corner_normals.is_empty() {
+        // Only a triangle source with no marked sides takes this path; a marked side is
+        // rebuilt through the shared builder so the body keeps what the source says.
+        if !mesh.corner_normals.is_empty() || !mesh.fan_diagonals.is_empty() {
             return Self::build(std::slice::from_ref(mesh));
         }
         let crate::MeshData { name, positions, triangles, .. } = mesh;
@@ -28498,7 +28939,8 @@ impl PreparedMeshImport {
         // Keep the input arrays to prove that the body was built from these exact values.
         (Arc::ptr_eq(&input.positions, &mesh.positions)
             && Arc::ptr_eq(&input.triangles, &mesh.triangles)
-            && Arc::ptr_eq(&input.corner_normals, &mesh.corner_normals))
+            && Arc::ptr_eq(&input.corner_normals, &mesh.corner_normals)
+            && Arc::ptr_eq(&input.fan_diagonals, &mesh.fan_diagonals))
         .then_some(body)
     }
 }
@@ -28507,8 +28949,13 @@ fn build_import_mesh(mesh: &crate::MeshData) -> Result<Body> {
     if !mesh.corner_normals.is_empty() && mesh.corner_normals.len() != mesh.triangles.len().saturating_mul(3) {
         return Err(DocError::Invalid(format!("mesh `{}`: invalid shading normal count", mesh.name)));
     }
-    Body::from_packed_mesh(mesh.positions.as_chunks::<3>().0, mesh.triangles.as_chunks::<3>().0, mesh.corner_normals.as_chunks::<9>().0)
-        .map_err(|e| DocError::Invalid(format!("mesh `{}`: {e}", mesh.name)))
+    Body::from_packed_mesh_with_fan_diagonals(
+        mesh.positions.as_chunks::<3>().0,
+        mesh.triangles.as_chunks::<3>().0,
+        mesh.corner_normals.as_chunks::<9>().0,
+        &mesh.fan_diagonals,
+    )
+    .map_err(|e| DocError::Invalid(format!("mesh `{}`: {e}", mesh.name)))
 }
 
 /// Mesh bodies of a MeshImport feature.
@@ -28859,6 +29306,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Loft { operation, .. }
@@ -29324,6 +29772,9 @@ impl PlacedBodies {
         };
         let mut fresh = ModelBody::new(name, body, b.feature);
         fresh.mesh_placement = placed_mesh::PlacedMesh::new(b, m).map(Arc::new);
+        // The identity places the body as it is, so its measure is the definition's, unmoved.
+        let measured_by = if crate::is_identity(m) { &crate::IDENTITY } else { m };
+        fresh.measure_placement = placed_mesh::PlacedMeasure::new(b, &fresh.body, measured_by).map(Arc::new);
         Ok(fresh)
     }
 
@@ -29337,6 +29788,7 @@ impl PlacedBodies {
             fresh.joint_faces = placed.joint_faces.clone();
             fresh.faces = placed.faces.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
+            fresh.measure_placement = placed.measure_placement.clone();
             fresh.plan = placed.plan.clone();
             fresh.plan_mesh = placed.plan_mesh.clone();
             fresh
