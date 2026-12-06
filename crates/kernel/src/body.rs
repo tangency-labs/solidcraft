@@ -758,6 +758,8 @@ fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync
 /// canonical order) and at least one face. A solid's faces bound material; a surface body's lie
 /// in open shells.
 pub(crate) fn solid_record(record: Brep) -> Result<Brep> {
+    #[cfg(test)]
+    path_counts::SOLID_RECORD.with(|c| c.set(c.get() + 1));
     // The record validator exposes its reason as a static string. Identify the
     // ceiling check here so pattern evaluation can give advice for that failure.
     solidcore_ops::record_check::validate_built(&record).map_err(|e| match e.0 {
@@ -768,6 +770,23 @@ pub(crate) fn solid_record(record: Brep) -> Result<Brep> {
         return Err(KernelError::Failed("empty result".into()));
     }
     Ok(record)
+}
+
+/// Counts of the work an import of linked bodies does ([`Body::own_record_and_body`]), for the
+/// tests that pin them: a count, not a time. Per thread, so tests do not mix.
+#[cfg(test)]
+pub(crate) mod path_counts {
+    use std::cell::Cell;
+    thread_local! {
+        /// Calls of [`super::solid_record`].
+        pub(crate) static SOLID_RECORD: Cell<usize> = const { Cell::new(0) };
+        /// Clones of a [`super::Brep`] made on the import path.
+        pub(crate) static BREP_CLONES: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The two counts (record checks, record clones), then both back to zero.
+    pub(crate) fn take() -> (usize, usize) {
+        (SOLID_RECORD.with(|c| c.replace(0)), BREP_CLONES.with(|c| c.replace(0)))
+    }
 }
 
 /// The record of no solid: only the infinite region.
@@ -1036,6 +1055,36 @@ impl Body {
     /// record says.
     pub fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
+    }
+
+    /// The body of `record`, which MUST already have passed [`solid_record`] unchanged: it is not
+    /// checked again. Only [`Body::own_record_and_body`] calls it, with a copy of the record of a
+    /// body that is ready (a ready record was checked when its body was made).
+    fn from_validated_record(record: Brep) -> Body {
+        Body::made(Body::bare(record, None))
+    }
+
+    /// A copy of this body's record, and the body [`Body::from_record`] makes of another copy of
+    /// it (nothing else set: no colour, paint, face sources or unchecked faces), as a linked
+    /// design is imported as records. The copies are equal to the bit to the record read.
+    ///
+    /// The check [`solid_record`] makes is skipped when this body's record is ready
+    /// ([`RecordCell::Ready`], not a mesh body): every ready record of a body that has faces was
+    /// checked when its body was made (`Body::bare` is called only after `solid_record`, and the
+    /// record is immutable behind its `Arc`), and the check only reads the record (it neither
+    /// normalizes nor caches), so a second one over the same bits can only say the same. A record
+    /// moved lazily or held by another kernel has not been checked as it is, so it is checked as
+    /// before.
+    pub(crate) fn own_record_and_body(&self) -> Result<(Brep, Body)> {
+        let record = self.record();
+        #[cfg(test)]
+        path_counts::BREP_CLONES.with(|c| c.set(c.get() + 2));
+        let (kept, owned) = (record.clone(), record.clone());
+        let body = match self.record {
+            RecordCell::Ready(_) if !self.is_mesh() => Body::from_validated_record(owned),
+            _ => Body::from_record(owned)?,
+        };
+        Ok((kept, body))
     }
 
     /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
