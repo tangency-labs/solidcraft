@@ -1869,6 +1869,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dhat"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98cd11d84628e233de0ce467de10b8633f4ddaecafadefc86e13b84b8739b827"
+dependencies = [
+ "backtrace",
+ "lazy_static",
+ "mintex",
+ "parking_lot",
+ "rustc-hash 1.1.0",
+ "serde",
+ "serde_json",
+ "thousands",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3694,6 +3710,12 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
+
+[[package]]
+name = "mintex"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c505b3e17ed6b70a7ed2e67fbb2c560ee327353556120d6e72f5232b6880d536"
 
 [[package]]
 name = "moxcms"
@@ -6343,6 +6365,7 @@ version = "0.57.0"
 name = "solidcraft-doc"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "log",
  "serde",
  "serde_json",
@@ -6388,6 +6411,7 @@ name = "solidcraft-engine"
 version = "0.57.0"
 dependencies = [
  "backtrace",
+ "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
  "craft-script",
@@ -6636,6 +6660,7 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "solidcore-record",
@@ -6939,8 +6964,10 @@ name = "solidcraft-ui-egui"
 version = "0.57.0"
 dependencies = [
  "arboard",
+ "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
+ "dhat",
  "ed25519-dalek",
  "eframe",
  "egui",
@@ -6976,6 +7003,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
@@ -6995,6 +7023,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-ui-intent"
+version = "0.57.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-ui-kit"
 version = "0.57.0"
 dependencies = [
@@ -7011,6 +7049,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
  "solidcraft-viewport-egui",
@@ -7391,6 +7430,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "thousands"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bf63baf9f5039dadc247375c29eb13706706cfde997d0330d05aa63a77d8820"
+
+[[package]]
 name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7670,6 +7715,7 @@ dependencies = [
  "serde_json",
  "solidcraft-look",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-kit",
  "solidcraft-ui-text",
  "wasm-bindgen",

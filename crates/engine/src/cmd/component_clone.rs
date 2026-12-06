@@ -118,7 +118,7 @@ pub(super) fn named_by(stored: &[String], built: &[String]) -> bool {
 }
 
 /// The definitions under `root` (0: the whole design), parents before children.
-fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
+pub(crate) fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
     let definitions: BTreeSet<_> = doc.components.iter().map(|c| c.id).chain((root == 0).then_some(0)).collect();
     let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for occurrence in &doc.occurrences {
@@ -193,12 +193,79 @@ fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
     Ok(sorted)
 }
 
+/// Evaluated model view used by [`Source`]: either a live session's [`solidcraft_doc::Model`]
+/// or the slim [`crate::CopiedModel`] stored inside a [`crate::ForeignCopy`].
+pub(super) enum SourceModel<'a> {
+    Live(&'a solidcraft_doc::Model),
+    Copied(&'a crate::CopiedModel),
+}
+
+impl SourceModel<'_> {
+    fn state(&self) -> std::sync::Arc<solidcraft_doc::ModelState> {
+        match self {
+            SourceModel::Live(model) => model.state(),
+            SourceModel::Copied(copied) => copied.state(),
+        }
+    }
+
+    fn body_count(&self, state: &solidcraft_doc::ModelState) -> usize {
+        match self {
+            SourceModel::Live(_) => state.bodies.len(),
+            SourceModel::Copied(copied) => copied.source_body_count,
+        }
+    }
+
+    fn feature_has_error(&self, id: u64) -> bool {
+        match self {
+            SourceModel::Live(model) => model.result(id).is_some_and(|r| r.error.is_some()),
+            SourceModel::Copied(copied) => copied.results.get(&id).is_some_and(|r| r.has_error),
+        }
+    }
+
+    fn result_is_active(&self, id: u64) -> bool {
+        match self {
+            SourceModel::Live(model) => model.result(id).is_some_and(|r| !r.skipped && r.error.is_none()),
+            SourceModel::Copied(copied) => copied.results.get(&id).is_some_and(|r| !r.skipped && !r.has_error),
+        }
+    }
+
+    fn created_body_names(&self, id: u64) -> Option<Vec<String>> {
+        match self {
+            SourceModel::Live(model) => {
+                model.result(id).map(|result| result.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect())
+            }
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.created_bodies.clone()),
+        }
+    }
+
+    fn result_state(&self, id: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
+        match self {
+            SourceModel::Live(model) => model.result(id).map(|r| r.state.clone()),
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.external_after.clone().unwrap_or_default()),
+        }
+    }
+
+    fn state_before(&self, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
+        match self {
+            SourceModel::Live(model) => model.state_before(id),
+            SourceModel::Copied(copied) => copied.results.get(&id).map_or_else(|| copied.state(), |r| r.external_before.clone().unwrap_or_default()),
+        }
+    }
+
+    fn edited_body(&self, id: u64) -> Option<String> {
+        match self {
+            SourceModel::Live(model) => edited_body_live(model, id),
+            SourceModel::Copied(copied) => copied.results.get(&id).and_then(|r| r.edited_body.clone()),
+        }
+    }
+}
+
 /// The design Paste New copies from: its document, its evaluated model and its placements moved
 /// but not yet applied. The session pasted into is the target; they are the same design for a
 /// paste within one design.
 pub(super) struct Source<'a> {
     pub doc: &'a Document,
-    pub model: &'a solidcraft_doc::Model,
+    pub model: SourceModel<'a>,
     pub pending_moves: std::borrow::Cow<'a, BTreeMap<u64, Mat>>,
     /// Another design than the target: the copy can't point at anything outside it (it is
     /// refused, saying what), and the user parameters it uses come along.
@@ -208,12 +275,22 @@ pub(super) struct Source<'a> {
 impl<'a> Source<'a> {
     /// The session's own design.
     pub fn of(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: &s.model, pending_moves: s.uncaptured_moves(), other_design: false }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false }
+    }
+
+    /// Another live session's design (e.g., Break Link).
+    pub fn other_design(s: &'a Session) -> Source<'a> {
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true }
     }
 
     /// What was copied in another design.
     pub fn copied(copy: &'a crate::ForeignCopy) -> Source<'a> {
-        Source { doc: &copy.doc, model: &copy.model, pending_moves: std::borrow::Cow::Borrowed(&copy.pending_moves), other_design: true }
+        Source {
+            doc: &copy.doc,
+            model: SourceModel::Copied(&copy.model),
+            pending_moves: std::borrow::Cow::Borrowed(&copy.pending_moves),
+            other_design: true,
+        }
     }
 }
 
@@ -292,7 +369,7 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
 }
 
 /// The one body feature `id` changed, from the model just before it and just after it.
-fn edited_body(model: &solidcraft_doc::Model, id: u64) -> Option<String> {
+pub(crate) fn edited_body_live(model: &solidcraft_doc::Model, id: u64) -> Option<String> {
     let after = &model.result(id)?.state;
     let before = model.state_before(id);
     let mut changed = before.bodies.iter().filter(|b| after.body(&b.name).is_some_and(|a| !a.body.same(&b.body)));
@@ -343,12 +420,12 @@ fn build_to(
         return Err(bad(CMD, "too many features to copy"));
     }
     for f in &feats {
-        if origin.model.result(f.id).is_some_and(|r| r.error.is_some()) {
+        if origin.model.feature_has_error(f.id) {
             return Err(bad(CMD, format!("source feature {} has an evaluation error", f.name)));
         }
     }
     let state = origin.model.state();
-    if state.bodies.len() > MAX_WORK {
+    if origin.model.body_count(&state) > MAX_WORK {
         return Err(bad(CMD, "body set exceeds copy work limit"));
     }
     if source.next_id.checked_add(100_000).is_none() {
@@ -451,8 +528,7 @@ fn build_to(
     // The names the bodies of a feature have in the model, where they are its stored names, numbered.
     let mut shown: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for f in &feats {
-        if let Some(result) = origin.model.result(f.id) {
-            let created: Vec<_> = result.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+        if let Some(created) = origin.model.created_body_names(f.id) {
             for name in &created {
                 bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
             }
@@ -488,16 +564,17 @@ fn build_to(
             !f.suppressed
                 && matches!(&f.kind, FeatureKind::BodyTransfer { bodies, from, to, .. }
             if !selected.contains(from) && bodies.iter().any(|b| *b == body.name)
-                && origin.model.result(f.id).is_some_and(|result| !result.skipped && result.error.is_none()
-                    && result.state.body(&body.name).is_some_and(|entered| source.model_body_component(entered) == *to)))
+                && origin.model.result_is_active(f.id)
+                && origin.model.result_state(f.id).is_some_and(|st| st.body(&body.name).is_some_and(|entered| source.model_body_component(entered) == *to)))
         });
         let before = feats.iter().find_map(|f| {
             let before = origin.model.state_before(f.id);
             let prior = before.body(&body.name)?;
-            let after = origin.model.result(f.id)?.state.body(&body.name);
+            let after_state = origin.model.result_state(f.id)?;
+            let after = after_state.body(&body.name);
             if after.is_none_or(|after| !prior.body.same(&after.body)) { Some(before) } else { None }
         });
-        let entered = entry.and_then(|f| origin.model.result(f.id)).map(|r| r.state.clone());
+        let entered = entry.and_then(|f| origin.model.result_state(f.id));
         let base = entered.as_ref().and_then(|st| st.body(&body.name)).or_else(|| before.as_ref().and_then(|st| st.body(&body.name))).unwrap_or(body);
         let baseline_component = source.model_body_component(base);
         let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
@@ -671,7 +748,7 @@ fn build_to(
         };
         // The copy starts where its source is: without a name, its picks would take the source's body.
         if let Some(body) = picked_face_body(&mut f.kind)
-            && let Some(name) = edited_body(origin.model, old.id).filter(|name| bodies.contains_key(name))
+            && let Some(name) = origin.model.edited_body(old.id).filter(|name| bodies.contains_key(name))
         {
             *body = Some(BodyName(name));
         }

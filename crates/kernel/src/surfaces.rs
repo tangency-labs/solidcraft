@@ -1019,7 +1019,7 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     }
     let size = bodies.iter().map(|b| b.size()).fold(0.0, f64::max);
     let tol = if tol.is_finite() && tol > 0.0 { tol } else { size * 1e-6 + 1e-6 };
-    let records: Vec<&Brep> = bodies.iter().map(|b| b.record()).collect();
+    let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
     let (body, h) = imp::stitched(&c.brep, tol)?;
