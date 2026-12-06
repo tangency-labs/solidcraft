@@ -5255,3 +5255,40 @@ fn include_3d_keeps_off_plane_faces_vertices_and_sketch_points_in_3d_space() {
     assert_eq!(sk.curves.len(), 4, "coplanar face stays 2D planar");
     assert!(sk.wires.is_empty(), "coplanar face needs no 3D wires");
 }
+
+/// A body turned a whole turn from one spline span is one free-form face, closed around its
+/// axis by its seam alone. Seen in a sketch on the plane of its profile, its outline is the
+/// profile and its mirror image: the body projects them as two splines meeting at its poles, not
+/// as lines fitted to its mesh, and its face projects the same two, where it projected nothing
+/// ("projects to nothing on this sketch plane", #27331).
+#[test]
+fn a_revolved_spline_projects_its_outline_as_two_splines() {
+    use solidcraft_sketch::CurveKind;
+    // The profile, a Bézier through (0, 0), (20, 15), (40, 15), (60, 0): x = 60 t, r = 45 t (1 - t).
+    let radius = |x: f64| 45. * (x / 60.) * (1. - x / 60.);
+    for refs in [json!([{"body": "Lemon"}]), json!([{"face": [30, 0, 11], "body": "Lemon"}])] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [20, 15], [40, 15], [60, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "P", "axis": "x", "angle": "360 deg", "body_name": "Lemon"}));
+        let id = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Outline"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": refs}));
+        run(&mut s, "sketch.finish", json!({}));
+        let st = s.model.state();
+        let sketch = &st.sketch(id).unwrap().sketch;
+        assert_eq!(sketch.curves.len(), 2, "{refs}: {:?}", sketch.curves);
+        for (i, c) in sketch.curves.iter().enumerate() {
+            assert!(matches!(c.kind, CurveKind::Spline { .. }), "{refs}: {:?}", c.kind);
+            let (a, b) = c.kind.ends().unwrap();
+            let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
+            let mut ends = [a.x, b.x];
+            ends.sort_by(f64::total_cmp);
+            assert!(ends[0].abs() < 1e-6 && (ends[1] - 60.).abs() < 1e-6 && a.y.abs() < 1e-6 && b.y.abs() < 1e-6, "{refs}: {a:?} {b:?}");
+            for p in sketch.polyline(i) {
+                assert!((p.y.abs() - radius(p.x)).abs() < 1e-3, "{refs}: {p:?}");
+            }
+        }
+    }
+}

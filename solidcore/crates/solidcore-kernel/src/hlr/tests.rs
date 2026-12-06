@@ -7556,3 +7556,165 @@ fn trim_contains_skips_horizontal_segments_without_changing_parity() {
         assert_eq!(cyl.trim.contains([u, uv_hi[1] + v_span]), Some(false));
     }
 }
+
+/// A spline profile turned a whole turn about Z into one rational patch, as a revolve makes
+/// it: rows of nine-point rational circles (the angle) over a cubic Bézier profile from a pole
+/// at the origin to one at `(0, 0, h)` through `(r, 0, h/3)` and `(r, 0, 2h/3)`. Its one face
+/// is bounded by its seam alone, the profile at angle 0.
+fn lemon(r: f64, h: f64) -> Brep {
+    let profile = [[0., 0.], [r, h / 3.], [r, 2. * h / 3.], [0., h]];
+    turned_spline(&profile, &[0., 0., 0., 0., 1., 1., 1., 1.], &|p| p, false)
+}
+
+/// The cubic B-spline `profile` (radius, height) on `knots` turned a whole turn about Z, every
+/// point then moved by `place` (a rotation and translation). Its circles' controls are worked out
+/// with sines and cosines, as a revolve works them out, so those on the far side carry rounding.
+/// With `swap` u runs along the profile and v round the turn, as SolidCraft's revolve makes it.
+fn turned_spline(
+    profile: &[[f64; 2]],
+    knots: &[f64],
+    place: &dyn Fn([f64; 3]) -> [f64; 3],
+    swap: bool,
+) -> Brep {
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let ring: Vec<(f64, f64, f64)> = (0..9)
+        .map(|k| {
+            let (stretch, w) = if k % 2 == 1 {
+                (std::f64::consts::SQRT_2, std::f64::consts::FRAC_1_SQRT_2)
+            } else {
+                (1., 1.)
+            };
+            let a = quarter * k as f64;
+            (stretch * a.cos(), stretch * a.sin(), w)
+        })
+        .collect();
+    let homogeneous: Vec<Vec<[f64; 4]>> = ring
+        .iter()
+        .map(|&(cx, cy, w)| {
+            profile
+                .iter()
+                .map(|&[rho, z]| {
+                    let [x, y, z] = place([cx * rho, cy * rho, z]);
+                    [x * w, y * w, z * w, w]
+                })
+                .collect()
+        })
+        .collect();
+    let seam = Edge {
+        vertices: [0, 1],
+        curve: Curve::Spline {
+            knots: knots.to_vec(),
+            points: profile
+                .iter()
+                .map(|&[rho, z]| place([rho, 0., z]))
+                .collect(),
+        },
+    };
+    let ring_knots = vec![0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.];
+    let surface = if swap {
+        let transposed = (0..profile.len())
+            .map(|j| homogeneous.iter().map(|row| row[j]).collect())
+            .collect();
+        Surface::RationalSpline {
+            u_knots: knots.to_vec(),
+            v_knots: ring_knots,
+            homogeneous: transposed,
+        }
+    } else {
+        Surface::RationalSpline {
+            u_knots: ring_knots,
+            v_knots: knots.to_vec(),
+            homogeneous,
+        }
+    };
+    let ends = |k: usize| {
+        profile
+            .get(k)
+            .map_or([0.; 3], |&[rho, z]| place([rho, 0., z]))
+    };
+    Brep {
+        shells: vec![Shell {
+            vertices: vec![ends(0), ends(profile.len() - 1)],
+            edges: vec![seam],
+            faces: vec![Face {
+                loops: vec![vec![uses(0, true), uses(0, false)]],
+                surface,
+                forward: true,
+            }],
+        }],
+    }
+}
+
+/// A revolved spline patch closed around its axis, charted as a revolution: its silhouettes
+/// seen square to the axis are the profile and its mirror image, traced along the profile,
+/// though one runs along the seam, where a grid over the patch finds none (#27331).
+#[test]
+fn a_revolved_spline_patch_is_charted_as_a_revolution_with_its_profile_as_silhouettes() {
+    let (r, h) = (10., 40.);
+    let def = prepare(&lemon(r, h), &Options::default()).unwrap();
+    assert_eq!(def.report.freeform_faces, vec![0], "{:?}", def.report);
+    // Seen along Y, square to the axis: the outline in the XZ plane.
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let sils = silhouettes(&def, &identity(0, [0.; 3]), &view, &opts).unwrap();
+    assert_eq!(sils.len(), 2, "{sils:?}");
+    // The profile's radius at height z: the Bézier through (0, r, r, 0) over t, z = h t.
+    let radius = |z: f64| {
+        let t = z / h;
+        3. * r * t * (1. - t)
+    };
+    for s in &sils {
+        assert!(s.points.len() > 100, "{}", s.points.len());
+        let mut widest = 0f64;
+        for p in &s.points {
+            let (x, z) = (p[0].abs(), p[1]);
+            widest = widest.max(x);
+            assert!((x - radius(z)).abs() <= 1e-6 * h, "{p:?}");
+        }
+        assert!((widest - 0.75 * r).abs() <= 1e-6 * h, "{widest}");
+    }
+}
+
+/// A long revolved spline about X, its profile in the XZ plane and u along the profile, as
+/// SolidCraft revolves a fuselage: the sphere through four of its grid points, on its seam, on
+/// the far side and at a pole, which lie in one plane but for rounding, is kilometres across,
+/// and every point lay on it within that rounding: the patch was taken for a sphere and its box
+/// overflowed the scene (#27331). It is free-form, and has its two silhouettes.
+#[test]
+fn a_long_revolved_spline_patch_is_no_huge_sphere() {
+    let (r, h, n) = (21., 190., 20usize);
+    let profile: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            [r * (std::f64::consts::PI * t).sin() * (1. - 0.4 * t), h * t]
+        })
+        .collect();
+    let mut knots = vec![0.; 4];
+    knots.extend((1..n - 3).map(|i| i as f64 / (n - 3) as f64));
+    knots.extend([1.; 4]);
+    // Z onto X, the axis along X, then turned 0.12 about it and moved 0.37 along it: a
+    // placement whose rounding makes the sphere (found by trying placements).
+    let (c, s) = (0.12f64.cos(), 0.12f64.sin());
+    let place = |p: [f64; 3]| [p[2] + 0.37, -c * p[1] - s * p[0], -s * p[1] + c * p[0]];
+    let def = prepare(
+        &turned_spline(&profile, &knots, &place, true),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(def.report.freeform_faces, vec![0], "{:?}", def.report);
+    assert!(
+        !def.report.surfaces.contains_key("sphere"),
+        "{:?}",
+        def.report
+    );
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let sils = silhouettes(&def, &identity(0, [0.; 3]), &view, &opts).unwrap();
+    assert_eq!(sils.len(), 2, "{sils:?}");
+}
