@@ -1008,6 +1008,7 @@ impl KernelError {
     /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
     /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
     /// carries. `None` for a wrapper error that names none, and for every other error.
+    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
     pub fn wrapper_status(&self) -> Option<i32> {
         use solidcore_ops::Error as Ops;
         use solidcraft_smlib::Error as SmError;

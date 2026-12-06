@@ -921,6 +921,47 @@ mod tests {
         s.execute("solid.box", &json!({"length": size, "width": size, "height": size})).unwrap();
     }
 
+    #[test]
+    fn command_state_tracks_persistent_effects_and_transient_analyses() {
+        use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, StateOverlay, command_state, ribbon_pressed};
+        let mut s = Session::default();
+        boxed(&mut s, 10.0);
+        let overlay = StateOverlay::default();
+        for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS]) {
+            let (on, off) = match id {
+                "inspect.section" => (json!({"plane": "XY"}), json!({"clear": true})),
+                "inspect.continuity" => (json!({"edges": [[5, 0, 0]]}), json!({"clear": true})),
+                COMPONENT_COLORS => (json!({"enabled": true}), json!({"enabled": false})),
+                _ => (json!({}), json!({"clear": true})),
+            };
+            for (params, active) in [(on, true), (off, false)] {
+                s.execute(id, &params).unwrap();
+                assert_eq!(command_state(&s, &overlay, id), CommandState { checked: Some(active), pressed: active }, "{id}");
+                assert!(!ribbon_pressed(&s, &overlay, id, true), "{id} has a separate persistent mark");
+            }
+        }
+        for (id, params) in [("inspect.isocurve", json!({"faces": [[5, 5, 0]]})), ("inspect.curvature_comb", json!({"edges": [[5, 0, 0]]}))] {
+            s.execute(id, &params).unwrap();
+            assert_eq!(command_state(&s, &overlay, id), CommandState { checked: None, pressed: true });
+            assert!(ribbon_pressed(&s, &overlay, id, true));
+            s.execute(id, &json!({"clear": true})).unwrap();
+            assert_eq!(command_state(&s, &overlay, id), CommandState::default());
+        }
+    }
+
+    #[test]
+    fn command_state_combines_running_and_open_without_checking_ordinary_commands() {
+        use crate::cmd::state::{CommandState, StateOverlay, command_state, ribbon_pressed};
+        let s = Session::default();
+        let overlay = StateOverlay { running: Some("inspect.section".into()), open: ["parameters.change".into(), "view.shots_strip".into()].into() };
+        assert!(command_state(&s, &overlay, "inspect.section").pressed);
+        assert!(ribbon_pressed(&s, &overlay, "inspect.section", true));
+        assert_eq!(command_state(&s, &overlay, "parameters.change"), CommandState { checked: None, pressed: true });
+        assert_eq!(command_state(&s, &overlay, "view.shots_strip"), CommandState { checked: Some(true), pressed: true });
+        assert_eq!(command_state(&s, &StateOverlay::default(), "view.shots_strip"), CommandState { checked: Some(false), pressed: false });
+        assert_eq!(command_state(&s, &overlay, "solid.extrude"), CommandState::default());
+    }
+
     fn status(s: &mut Session) -> Vec<crate::status_items::StatusItem> {
         serde_json::from_value::<crate::status_items::StatusItems>(s.execute("view.status_items", &json!({})).unwrap()).unwrap().items
     }
