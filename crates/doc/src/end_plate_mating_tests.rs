@@ -800,3 +800,48 @@ fn an_outward_plate_cuts_the_face_it_stands_on() {
     let want = 4.0 * std::f64::consts::PI * 11.0 * 11.0 * 12.0;
     assert!(near(lost, want), "{lost} vs {want}");
 }
+
+/// The loops [`beside`] gives the inward 120 x 120 plate of tube `B` drawn along X to `to`, with
+/// column `C` (not turned: its flange tips face −X at x 500, its web at x 596) along Y at x 600.
+fn beside_tube_to(to: f64) -> Vec<Vec<[f64; 2]>> {
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
+    add_member(&mut doc, [[0.0, 0.0], [to, 0.0]], tube(), "B", turned());
+    let st = evaluated(&doc);
+    let end = end_at(&doc, &st, "B", Vec3::X, to, 1);
+    let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end).unwrap();
+    let kind = connector(&doc, &st, vec![end], rect(-60.0, 60.0, -60.0, 60.0, 10.0), vec![hole(0.0, 0.0)], None, Direction::Inward);
+    let fid = doc.add_feature(kind, None).unwrap();
+    beside(&doc, &st, doc.feature(fid).unwrap(), &fr, 0.0, [-60.0, -60.0, 60.0, 60.0], 10.0)
+}
+
+/// A tube trimmed to a column's flange tips, its web 96 behind (past the Mating Surface's 10):
+/// beside the plate lie the column's faces that face it, the web between its root radii (160 by
+/// the column's 600) and the two flange tips beside the plate (12 by 600).
+#[test]
+fn beside_a_plate_trimmed_to_the_flange_tips_lie_the_web_and_the_tips() {
+    let loops = beside_tube_to(500.0);
+    let mut extents: Vec<[f64; 2]> = loops
+        .iter()
+        .map(|l| {
+            let span = |i: usize| l.iter().map(|p| p[i]).fold(f64::NEG_INFINITY, f64::max) - l.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
+            [span(0), span(1)]
+        })
+        .collect();
+    extents.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let want = [[12.0, 600.0], [12.0, 600.0], [160.0, 600.0]];
+    assert_eq!(extents.len(), 3, "{extents:?}");
+    assert!(extents.iter().zip(want).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3), "{extents:?}");
+}
+
+/// Nothing faces the plate within its larger side (120): nothing beside it.
+#[test]
+fn beside_a_plate_with_nothing_in_reach_lies_nothing() {
+    assert!(beside_tube_to(370.0).is_empty(), "the tips 130 away, past the plate's 120");
+    let (mut doc, st) = tube_doc();
+    let end = end_at(&doc, &st, "T", Vec3::X, 600.0, 2);
+    let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end).unwrap();
+    let kind = connector(&doc, &st, vec![end], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![hole(0.0, 0.0)], None, Direction::Inward);
+    let fid = doc.add_feature(kind, None).unwrap();
+    assert!(beside(&doc, &st, doc.feature(fid).unwrap(), &fr, 0.0, [-40.0, -40.0, 40.0, 40.0], 10.0).is_empty());
+}

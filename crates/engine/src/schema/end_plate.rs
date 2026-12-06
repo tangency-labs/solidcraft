@@ -217,6 +217,10 @@ pub struct InspectResult {
     pub variant: String,
     /// The section on the end face in plate mm: the outline first, then its holes.
     pub section: Vec<Vec<[f64; 2]>>,
+    /// The faces facing the first end's plates of the nearest body in front of them (up to the
+    /// plates' larger side away, at most 2000 mm), in plate mm: each region's outline, then its
+    /// holes. The editor draws them beside the plate.
+    pub beside: Vec<Vec<[f64; 2]>>,
     pub ends: Vec<InspectEnd>,
     pub checks: Vec<InspectCheck>,
     /// The member ends that would fit and are free (at most 256): the editor lights them.

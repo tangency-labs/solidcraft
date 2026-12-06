@@ -238,6 +238,50 @@ fn face_regions(b: &ModelBody, face: usize, outer: &Plane, n: Vec3, gap: f64, to
         .collect())
 }
 
+/// The faces of the body the plate of `fr` faces, for the editor to draw beside the plate: the body
+/// of the face [`mating_face`] finds over the plate's bounds `plate` (`[x0, y0, x1, y1]`, plate
+/// coordinates) up to the plate's larger side in front of its outer face (`outer_z` along its
+/// outward normal; at most 2000 mm) or `into` behind it, the nearest; and each planar face of
+/// that body that faces the plate, lies as far in front or behind, and overlaps the plate's bounds
+/// grown by that reach (a web far behind the plate, the flange tips beside it). Its loops in plate
+/// coordinates, outer first then its holes, per region; none when nothing faces the plate within
+/// reach or the kernel won't read the faces.
+pub fn beside(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer_z: f64, plate: [f64; 4], into: f64) -> Vec<Vec<[f64; 2]>> {
+    let [x0, y0, x1, y1] = plate;
+    let reach = (x1 - x0).max(y1 - y0);
+    if !(reach > 0.0 && [x0, y0, x1, y1, outer_z, into].iter().all(|v| v.is_finite())) {
+        return Vec::new();
+    }
+    let reach = reach.min(MAX_REACH);
+    let n = fr.plane.normal() * f64::from(fr.hand);
+    let Some(outer) = Plane::new(fr.plane.origin + n * outer_z, fr.plane.x, fr.plane.y) else { return Vec::new() };
+    let rect = |g: f64| [[x0 - g, y0 - g], [x1 + g, y0 - g], [x1 + g, y1 + g], [x0 - g, y1 + g]];
+    let Ok(Some(found)) = mating_face(doc, st, f, fr, outer, &rect(0.0), reach, into) else { return Vec::new() };
+    let Some(b) = st.body(&found.body) else { return Vec::new() };
+    let tol = tolerance(b);
+    let corners: Vec<Vec2> = rect(reach).iter().map(|q| Vec2::new(q[0], q[1])).collect();
+    let window = [Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }];
+    let mut out = Vec::new();
+    for i in 0..b.body.face_count() {
+        let Some(p) = b.body.planar_face(i) else { continue };
+        let gap = along(outer.origin, n, p.origin);
+        if along(Vec3::ZERO, n, p.normal()).abs() <= FACING || gap > reach + tol || gap <= -into + tol {
+            continue;
+        }
+        let Ok(regions) = face_regions(b, i, &outer, n, gap, tol) else { continue };
+        let near = kernel::planar_regions_boolean(&regions, &window, BoolOp::Intersect, tol).is_ok_and(|o| o.iter().map(area).sum::<f64>() > tol);
+        if near {
+            out.extend(loops(&regions));
+        }
+    }
+    out
+}
+
+/// Regions' loops as polylines, outer first then its holes, per region.
+fn loops(regions: &[Region2]) -> Vec<Vec<[f64; 2]>> {
+    regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).map(|lp| lp.polyline(0.05).iter().map(|v| [v.x, v.y]).collect()).collect()
+}
+
 /// The kernel's zone tolerance for a body of `b`'s size.
 fn tolerance(b: &ModelBody) -> f64 {
     let size = b.body.exact_bounds().map_or(1000.0, |bb| (bb.max - bb.min).len());
@@ -863,11 +907,7 @@ fn read_end(
     let Ok((tol, Some(scan))) = kernel::probe::probe(&b.body, "wall scan", |p| (p.zone_tolerance(), p.wall_scan(&q))) else {
         return Outcome::Refused;
     };
-    let outline = regions
-        .iter()
-        .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
-        .map(|lp| lp.polyline(0.05).iter().map(|v| [v.x, v.y]).collect())
-        .collect();
+    let outline = loops(&regions);
     let source = Source {
         body: b.body.clone(),
         query: WallQuery { points: Vec::new(), lines: Vec::new(), ..q },

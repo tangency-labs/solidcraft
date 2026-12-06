@@ -33,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<InspectResult>)
-        .params("feature: id|name of an Endplate Connector, mating_kind?: the kind of mating face (its place in the reply's mating) to give scan lines and hole clearances for (default none: no kind's) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text, mating?, kind?}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap); a check line of the Mating Surface's has mating: true, and kind when it is about one kind"),
+        .params("feature: id|name of an Endplate Connector, mating_kind?: the kind of mating face (its place in the reply's mating) to give scan lines and hole clearances for (default none: no kind's) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), beside: the faces facing that end's plates of the nearest body in front of them (up to the plates' larger side away, at most 2000 mm, or a plate's thickness into it), in plate mm (each region's outline, then its holes), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text, mating?, kind?}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap); a check line of the Mating Surface's has mating: true, and kind when it is about one kind"),
     CommandSpec::new("frame.end_plate.split", "Split Endplate Connector", crate::checked!("frame.end_plate.split", split))
         .icon("end_plate")
         .contract(&SPLIT_CONTRACT)
@@ -476,7 +476,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let args: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
-    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, .. } = &f.kind else {
+    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction } = &f.kind else {
         return Err(bad(cmd, format!("{} is not an Endplate Connector", f.name)));
     };
     let doc_err = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
@@ -500,8 +500,14 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the plate's sizes and hole positions must be finite numbers"));
     }
     let before = s.model.state_before(id);
-    let section =
-        ends.iter().find_map(|e| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok()).map(|fr| fr.section).unwrap_or_default();
+    let first = ends.iter().find_map(|e| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok());
+    // The faces of the body the first end's plates face, from the stack's outer face, over both
+    // plates' bounds.
+    let stack = ep.t + fp.as_ref().map_or(0.0, |p| p.t);
+    let outer_z = if *direction == end_cap::Direction::Inward { 0.0 } else { stack };
+    let bounds = fp.iter().fold([ep.x0, ep.y0, ep.x1, ep.y1], |b, p| [b[0].min(p.x0), b[1].min(p.y0), b[2].max(p.x1), b[3].max(p.y1)]);
+    let beside = first.as_ref().map(|fr| end_plate_mating::beside(&s.doc, &before, f, fr, outer_z, bounds, stack)).unwrap_or_default();
+    let section = first.map(|fr| fr.section).unwrap_or_default();
     // The bodies built, by their slots: 2·i is end i's plate, 2·i + 1 its face plate.
     let built: std::collections::BTreeMap<usize, String> = s
         .model
@@ -573,6 +579,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         mark: mark.clone(),
         variant,
         section,
+        beside,
         ends: ends
             .iter()
             .enumerate()

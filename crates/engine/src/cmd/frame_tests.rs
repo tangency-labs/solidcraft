@@ -12261,6 +12261,12 @@ fn end_plate_hostile_params_never_panic() {
 /// −X at x 500, and the 40 tube `B` along X from the origin to it, turned the same way so its
 /// plate's x runs across the flange. With `B`'s end at x 500, picked.
 fn beam_onto_column() -> (Session, Value) {
+    beam_onto_column_turned("90 deg")
+}
+
+/// [`beam_onto_column`] with the column turned by `angle`: by 0 its flange tips face −X at x 500,
+/// its web at x 596.
+fn beam_onto_column_turned(angle: &str) -> (Session, Value) {
     let mut s = Session::default();
     let column = json!({"kind": "i_beam", "height": 200, "width": 200, "web": 8, "flange": 12});
     for (name, line, profile) in [("C", json!([[600, -300], [600, 300]]), column), ("B", json!([[0, 0], [500, 0]]), tube())] {
@@ -12268,7 +12274,8 @@ fn beam_onto_column() -> (Session, Value) {
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": path}));
         run(&mut s, "sketch.line", json!({"points": line}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "frame.member", json!({"sketch": path, "profile": profile, "body_name": name, "angle": "90 deg"}));
+        let angle = if name == "C" { angle } else { "90 deg" };
+        run(&mut s, "frame.member", json!({"sketch": path, "profile": profile, "body_name": name, "angle": angle}));
     }
     let c = measured(&mut s, "C");
     assert!((c.2[0] - 500.0).abs() < 1e-6 && (c.2[2] + 100.0).abs() < 1e-6, "{c:?}");
@@ -12408,6 +12415,27 @@ fn end_plate_inspect_after_a_cache_load_finds_the_mating_faces() {
     let kinds = r["mating"].as_array().unwrap();
     assert_eq!(kinds.len(), 1, "{r}");
     assert!(kinds[0]["holes"].as_array().unwrap().iter().all(|h| h["state"] == "clear"), "{r}");
+}
+
+/// A tube trimmed to a column's flange tips, its web 96 behind, with a face plate and no Mating
+/// Surface: inspect gives what the plates face beside them, the web between its root radii (160
+/// by the column's 600) and the two flange tips (12 by 600), in plate mm.
+#[test]
+fn end_plate_inspect_gives_the_faces_beside_a_plate_trimmed_to_the_flange_tips() {
+    let (mut s, end) = beam_onto_column_turned("0 deg");
+    let plate = json!({"x0": -60, "x1": 60, "y0": -60, "y1": 60, "thickness": 10});
+    run(&mut s, "frame.end_plate", json!({"faces": [end], "name": "Plates", "plate": plate, "face_plate": plate, "holes": [{"x": 0, "y": 0}]}));
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    assert_eq!(r["mating"], json!([]), "{r}");
+    let span = |l: &Value, i: usize| {
+        let v: Vec<f64> = l.as_array().unwrap().iter().map(|p| f(&p[i])).collect();
+        v.iter().copied().fold(f64::NEG_INFINITY, f64::max) - v.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    let mut extents: Vec<(f64, f64)> = r["beside"].as_array().unwrap().iter().map(|l| (span(l, 0), span(l, 1))).collect();
+    extents.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(extents.len(), 3, "{extents:?}");
+    let want = [(12.0, 600.0), (12.0, 600.0), (160.0, 600.0)];
+    assert!(extents.iter().zip(want).all(|(a, b)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3), "{extents:?}");
 }
 
 #[test]

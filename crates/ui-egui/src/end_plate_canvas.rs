@@ -240,9 +240,14 @@ fn shown_answer(k: &EndPlate) -> Option<&Value> {
     mating_view(k).then(|| shown_face(k)).flatten()
 }
 
-/// The member's face whose outline the End Plate side shows while the Mating Surface is ticked.
+/// The loops the End Plate and Face Plate sides draw of what the plate faces: the mating face's
+/// while the Mating Surface is ticked and found one, else the faces beside the plate inspect found.
 fn member_outline(k: &EndPlate) -> Option<&Value> {
-    (!mating_view(k) && crate::dialogs_end_plate::mating_on(&k.params)).then(|| shown_face(k)).flatten()
+    if mating_view(k) {
+        return None;
+    }
+    let mating = crate::dialogs_end_plate::mating_on(&k.params).then(|| shown_face(k)).flatten().map(|kind| &kind["outline"]);
+    mating.or_else(|| k.inspect.as_ref()?.get("beside"))
 }
 
 /// The Mating Surface's holes: radius, slot centre to centre, top and bottom chamfers (mm). Its
@@ -322,7 +327,7 @@ fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t:
         return;
     }
     let ink = t.end_plate_mating;
-    paint_outline(painter, view, kind, t);
+    paint_outline(painter, view, &kind["outline"], t);
     let mut labels: Vec<(String, f64, [f64; 2], Color32)> = Vec::new();
     for (verdict, a, b) in runs(kind) {
         let (line, label) = verdict_look(verdict, t);
@@ -347,9 +352,9 @@ fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t:
     painter.text(rect.left_bottom() + vec2(8.0, -6.0), egui::Align2::LEFT_BOTTOM, what, FontId::proportional(t.font_small), ink);
 }
 
-/// The member face's loops, in its own colour.
-fn paint_outline(painter: &egui::Painter, view: &View, kind: &Value, t: &Tokens) {
-    for lp in kind["outline"].as_array().into_iter().flatten().take(MAX_RUNS) {
+/// Loops of a member's faces, in the mating face's colour.
+fn paint_outline(painter: &egui::Painter, view: &View, loops: &Value, t: &Tokens) {
+    for lp in loops.as_array().into_iter().flatten().take(MAX_RUNS) {
         let pts: Vec<Pos2> = lp.as_array().into_iter().flatten().take(4 * MAX_RUNS).filter_map(point).map(|q| view.screen(q)).collect();
         if pts.len() > 1 {
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, t.end_plate_mating)));
@@ -806,8 +811,8 @@ fn paint(
     }
     if let Some(kind) = mating {
         paint_face(painter, rect, view, kind, &t);
-    } else if let Some(kind) = member {
-        paint_outline(painter, view, kind, &t);
+    } else if let Some(loops) = member {
+        paint_outline(painter, view, loops, &t);
     }
     // The other plate under this one: its outline dashed.
     let other = plate(params, !face, vals).filter(|_| params.get("face_plate").is_some());

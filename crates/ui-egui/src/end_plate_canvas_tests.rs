@@ -1943,3 +1943,42 @@ fn end_plate_side_draws_the_mating_members_outline() {
     crate::dialogs_end_plate::set_mating(&mut k.params, false);
     assert_eq!(painted(&mut k), (false, false), "no Mating Surface");
 }
+
+/// The member outlines the Edit Plate window's sketch of `k` paints: closed 2-wide paths in the
+/// mating face's ink.
+fn member_outlines(k: &mut EndPlate) -> usize {
+    let t = Tokens::get();
+    let mut h = crate::scenario::Harness::new();
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| sketch(&mut h.app, ui, k, egui::vec2(400.0, 400.0)));
+    out.textures_delta.clear();
+    out.shapes
+        .iter()
+        .filter(|c| matches!(&c.shape, Shape::Path(q) if q.closed && q.stroke.width == 2.0 && q.stroke.color == egui::epaint::ColorMode::Solid(t.end_plate_mating)))
+        .count()
+}
+
+/// A face plate with no Mating Surface: both sides draw what the plate faces (inspect's `beside`,
+/// here a web 96 behind and the two flange tips beside the plate); with nothing beside, nothing.
+/// With the Mating Surface ticked its face is drawn instead, never both.
+#[test]
+fn end_plate_and_face_plate_sides_draw_the_faces_beside_the_plate() {
+    let mut p = params();
+    crate::dialogs_end_plate::set_face_plate(&mut p, true);
+    let strip = |x0: f64, x1: f64| json!([[x0, -300.0], [x1, -300.0], [x1, 300.0], [x0, 300.0]]);
+    let beside = json!([strip(-80.0, 80.0), strip(88.0, 100.0), strip(-100.0, -88.0)]);
+    let mut k = EndPlate { params: p, inspect: Some(json!({"mark": "EP-1", "variant": "", "beside": beside, "mating": []})), ..EndPlate::default() };
+    for face in [false, true] {
+        k.face = face;
+        assert_eq!(member_outlines(&mut k), 3, "face {face}");
+    }
+    k.inspect = Some(json!({"mark": "EP-1", "variant": "", "beside": [], "mating": []}));
+    assert_eq!(member_outlines(&mut k), 0, "nothing beside");
+    // The Mating Surface's face (one loop) instead of the three beside.
+    let mut inspect = mating_inspect();
+    inspect["beside"] = beside;
+    k = EndPlate { params: params(), inspect: Some(inspect), ..EndPlate::default() };
+    crate::dialogs_end_plate::set_mating(&mut k.params, true);
+    let mating = k.inspect.as_ref().unwrap()["mating"][0]["outline"].as_array().unwrap().len();
+    assert_eq!(member_outlines(&mut k), mating, "the mating face's loops only");
+}
