@@ -6430,7 +6430,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
