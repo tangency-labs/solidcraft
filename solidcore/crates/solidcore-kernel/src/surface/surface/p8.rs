@@ -91,6 +91,7 @@ use super::p2::{
 use super::p4::{is_point_on_normal, NoObject};
 use super::p5::DropPointOptions;
 use super::p6::SampleOptions;
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::p5::CurveMemoKey;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::curve_cache::CurveCache;
@@ -107,6 +108,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{line_closest_point, line_plane_intersect_uv};
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{GlobalSolve, SolutionRequested, SolveRequest, SolverOperation};
+use crate::geom::interval_vector::{cross, norm};
 use crate::geom::local_solve_nd::TerminationReason;
 use crate::geom::polar_box::{PolarBox, PolarBoxState};
 use crate::geom::solution_array::{
@@ -519,6 +521,31 @@ fn boundary_intersections(
 }
 
 // ---- SmSurface members ------------------------------------------------------------------------
+
+/// A regular cone's rulings preclude a shared open patch with a torus. This also covers
+/// cylinders: their rulings are parallel to the axis. For a cone, the direction of each
+/// ruling has a unit axial component and a radial component in the placement's XY plane.
+/// The outward-rounded norm of X × Y certifies that this frame defines an axis.
+///
+/// Substituting any such line `P + t D` into the torus implicit equation leaves
+/// `|D|^4` as the coefficient of `t^4`: only the squared norm squared contributes
+/// to that degree. Since the axial component has length one, the coefficient is
+/// at least one, even when the contact has matching curvatures. Hence no interval
+/// of a ruling lies on the torus.
+fn cone_and_torus_are_distinct(a: &Surface, b: &Surface) -> bool {
+    let (cone, torus) = match (a.kind(), b.kind()) {
+        (SurfaceKind::Cone(c), SurfaceKind::Torus(t))
+        | (SurfaceKind::Torus(t), SurfaceKind::Cone(c)) => (c, t),
+        _ => return false,
+    };
+    if !(cone.rev.planar_generator && torus.base.planar_generator) {
+        return false;
+    }
+    let frame = &cone.rev.position;
+    let enclosed = |v: Vec3| [v.x, v.y, v.z].map(Ivl::from);
+    let axis_length = norm(cross(enclosed(frame.x_axis()), enclosed(frame.y_axis())));
+    axis_length.is_finite() && axis_length.lo > 0.0
+}
 
 /// Not upstream: a cone (a cylinder is a cone of semi-angle 0) or a sphere as the points
 /// at distance `|radius(p)|` from its axis (from its centre for a sphere), the radius
@@ -966,10 +993,11 @@ impl Surface {
     /// check. The same object is coincident. Disjoint boxes are not. For whole
     /// surfaces the four corners must match (in either orientation of the
     /// parameterisation, which is then worked out) and a 6x6 grid of this surface's
-    /// points must drop within tolerance onto `other`. For overlaps a boundary curve
-    /// of one must meet a boundary curve of the other where the surfaces agree in
-    /// second order shape, or the middle of one must drop onto the other where they
-    /// agree. `max_distance` is the largest drop distance of a whole surface check.
+    /// points must drop within tolerance onto `other`. A cone and a torus cannot
+    /// share an open patch. For other overlaps a boundary curve of one must meet a
+    /// boundary curve of the other where the surfaces agree in second order shape,
+    /// or the middle of one must drop onto the other where they agree.
+    /// `max_distance` is the largest drop distance of a whole surface check.
     ///
     /// # Errors
     ///
@@ -1031,6 +1059,10 @@ impl Surface {
 
         if whole_surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
+        }
+
+        if cone_and_torus_are_distinct(self, other) {
+            return Ok(res);
         }
 
         // Now we're looking for any partial overlap.
