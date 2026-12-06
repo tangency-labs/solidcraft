@@ -1465,6 +1465,83 @@ fn bodies_of_one_component_get_components_first() {
     assert!(near(place(&s, "Body2", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)));
 }
 
+/// #26373: a joint between two parts nothing fixed reaches still places them when another,
+/// anchored, joint exists: each joined group no fixed part reaches keeps its own first joint's
+/// A side, so the joint is enforced instead of silently holding nothing while looking solved.
+#[test]
+fn a_joint_in_a_floating_group_beside_an_anchored_one_still_places_its_parts() {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Anchor", "grounded": true}));
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Strut"}));
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part A"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part B"}));
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hold = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Hold", "flip": true,
+            "a": {"occurrence": "Strut:1", "point": [-25, -5, 10], "z": [0, 0, 1], "x": [1, 0, 0]},
+            "b": {"occurrence": "Anchor:1", "point": [-95, 5, 10], "z": [0, 0, 1], "x": [1, 0, 0]}}),
+    );
+    assert_eq!((hold["errors"].clone(), hold["conflicts"].clone()), (json!([]), json!([])), "{hold}");
+    assert!(shown_at(&mut s, "Strut", [-100.0, 0.0, 0.0], [-90.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "Strut"));
+    let mate = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Mate", "flip": true,
+            "a": {"occurrence": "Part B:1", "point": [55, 5, 10], "z": [0, 0, 1], "x": [1, 0, 0]},
+            "b": {"occurrence": "Part A:1", "point": [10, 10, 10], "z": [0, 0, 1], "x": [1, 0, 0]}}),
+    );
+    assert_eq!((mate["errors"].clone(), mate["conflicts"].clone()), (json!([]), json!([])), "{mate}");
+    let dof = |s: &Session, name: &str| {
+        let id = occ(s, name);
+        mate["dof"].as_array().and_then(|list| list.iter().find(|e| e["occurrence"] == id)).and_then(|e| e["dof"].as_u64())
+    };
+    assert_eq!(dof(&s, "Part A"), Some(0), "{mate}");
+    assert_eq!(dof(&s, "Part B"), Some(0), "{mate}");
+    // Part B keeps its place (the group's first joint's A side is held); Mate moves Part A onto
+    // Part B's origin.
+    assert!(shown_at(&mut s, "Part B", [50.0, 0.0, 0.0], [60.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "Part B"));
+    assert!(shown_at(&mut s, "Part A", [45.0, -5.0, 0.0], [65.0, 15.0, 10.0]), "{:?}", shown_box(&mut s, "Part A"));
+}
+
+/// #26373: several joined groups, nothing fixed in any of them: every one keeps its own first
+/// joint's A side and solves, not only the first group the old single fallback held.
+#[test]
+fn every_floating_group_of_joints_is_solved_not_only_the_first() {
+    let mut s = Session::default();
+    for (name, x) in [("One", 0), ("Two", 30), ("Three", 60), ("Four", 90)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10}));
+    }
+    for (name, a, b, top, bottom) in
+        [("First", "One", "Two", [5.0, 5.0, 10.0], [35.0, 5.0, 0.0]), ("Second", "Three", "Four", [65.0, 5.0, 10.0], [95.0, 5.0, 0.0])]
+    {
+        let reply = run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "name": name, "flip": true,
+                "a": {"occurrence": format!("{a}:1"), "point": top, "z": [0, 0, 1], "x": [1, 0, 0]},
+                "b": {"occurrence": format!("{b}:1"), "point": bottom, "z": [0, 0, 1], "x": [1, 0, 0]}}),
+        );
+        assert_eq!((reply["errors"].clone(), reply["conflicts"].clone()), (json!([]), json!([])), "{reply}");
+    }
+    assert!(shown_at(&mut s, "One", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "One"));
+    assert!(shown_at(&mut s, "Two", [0.0, 0.0, 10.0], [10.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "Two"));
+    assert!(shown_at(&mut s, "Three", [60.0, 0.0, 0.0], [70.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "Three"));
+    assert!(shown_at(&mut s, "Four", [60.0, 0.0, 10.0], [70.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "Four"));
+}
+
 /// #527: an assembly with its fasteners passes 200 bodies quickly; the clash check must still
 /// cover the whole design. 201 separate 1 mm cubes 2 mm apart, plus one cube pushed half-way
 /// into the first: exactly that pair overlaps, by 0.5 mm³.
@@ -2853,9 +2930,9 @@ fn a_link_chain_stored_backwards_drives_a_loop() {
     }
 }
 
-/// A turret on a pedestal joined to nothing grounded (Rover v7's turret): the solver places
-/// neither, so driving the turret moves nothing. The drive, a motion study and joint.list say
-/// so, naming the pedestal, instead of answering as if it worked.
+/// A turret on a pedestal joined to nothing grounded (Rover v7's turret): the solver holds the
+/// pedestal afloat and places the turret on it, so driving the turret moves nothing. The drive, a
+/// motion study and joint.list say so, naming the pedestal, instead of answering as if it worked.
 #[test]
 fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     let mut s = Session::default();
@@ -2868,6 +2945,20 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     pin(&mut s, "revolute", "Azimuth", "Pedestal", "Turret", Vec3::new(51.0, 1.0, 2.0), Vec3::Z);
     let corner = Vec3::new(52.0, 0.0, 2.0);
     let start = place(&s, "Turret", corner);
+    // Author the study and route before driving any joint. In particular, a rebuild during
+    // authoring must not consume the new value stored by a drive that didn't move the turret.
+    let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
+    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
+    let fixed = Vec3::new(0.0, 0.0, 2.0);
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Turret cable", "anchors": [
+            {"occurrence": [], "point": [fixed.x, fixed.y, fixed.z]},
+            {"occurrence": "Turret", "point": [start.x, start.y, start.z]}
+        ]}),
+    );
+    assert!(near(place(&s, "Turret", corner), start), "authoring must not move the turret");
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 30, "quiet": true}));
     assert_eq!((&r["moved"], &r["unconnected"]), (&json!(false), &json!("Pedestal:1")), "{r}");
     assert!(r["reason"].as_str().is_some_and(|w| w.starts_with("Pedestal:1 is not connected to anything grounded")), "{r}");
@@ -2877,15 +2968,46 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     assert!(near(place(&s, "Turret", corner), start));
     let l = run(&mut s, "joint.list", json!({}));
     assert_eq!(l["floating"], json!([{"occurrences": ["Pedestal:1", "Turret:1"], "joints": ["Azimuth"]}]), "{l}");
+    // Editing a route changes no joint inputs and must not start applying the stored angle.
+    let placed = s.doc.occurrences.clone();
+    run(&mut s, "route.edit", json!({"route": "Turret cable", "name": "Cable"}));
+    assert_eq!(s.doc.occurrences, placed, "renaming a route moved the turret");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.occurrences, placed, "undoing a rename moved the turret");
+    let anchors = json!([{"occurrence": [], "point": [0, 0, 2]}, {"occurrence": "Turret", "point": [start.x, start.y, start.z]}]);
+    let extra = run(&mut s, "route.create", json!({"name": "Extra", "anchors": anchors}));
+    assert_eq!(s.doc.occurrences, placed, "creating a route moved the turret");
+    run(&mut s, "route.delete", json!({"route": extra["route"]}));
+    assert_eq!(s.doc.occurrences, placed, "deleting a route moved the turret");
+    for cmd in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        run(&mut s, cmd, json!({}));
+        assert_eq!(s.doc.occurrences, placed, "{cmd} of a route edit moved the turret");
+    }
+    assert_eq!(s.doc.cable_routes.len(), 1);
     // A study keying both joints moves the arm and says the turret can't move.
-    let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
-    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
     let r = run(&mut s, "motion.play", json!({"study": "Scan", "step": 10, "quiet": true}));
     assert_eq!(r["moved"], true, "{r}");
     let unmoved = r["unmoved"].as_array().cloned().unwrap_or_default();
     assert!(unmoved.len() == 1 && unmoved[0]["name"] == "Azimuth" && unmoved[0]["reason"].as_str().is_some_and(|w| w.contains("Pedestal:1")), "{r}");
     // Quiet: only the arm, which moved, has its pose in the answer.
     assert_eq!(r["positions"].as_array().map(|p| p.iter().map(|x| x["occurrence"].clone()).collect::<Vec<_>>()), Some(vec![json!("Arm:1")]), "{r}");
+    // Playback and a sampled check must agree about the floating part after the
+    // command's refresh, not just in the reply built before the refresh.
+    assert!(near(place(&s, "Turret", corner), start), "playback moved the turret after reporting it unmoved");
+    let checked = run(&mut s, "route.check", json!({"route": "Turret cable", "study": "Scan", "samples": 2}));
+    let lengths = checked["lengths_mm"].as_array().unwrap();
+    assert_eq!(lengths.len(), 2, "both study poses must be reached: {checked}");
+    let length = start.dist(fixed);
+    for value in lengths {
+        assert!((value.as_f64().unwrap() - length).abs() < 1e-9, "a floating turret cannot change the route: {checked}");
+    }
+    for step in [0, 10] {
+        run(&mut s, "motion.play", json!({"study": "Scan", "step": step}));
+        let listed = run(&mut s, "route.list", json!({}));
+        let point = listed["routes"][0]["anchors"][1]["at"].as_array().unwrap();
+        let at = Vec3::new(point[0].as_f64().unwrap(), point[1].as_f64().unwrap(), point[2].as_f64().unwrap());
+        assert!(near(at, start), "the route anchor moved at step {step}: {listed}");
+    }
     // Fixed to the chassis, the pedestal is placed and the turret turns.
     run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Chassis", "b": "Pedestal", "name": "Mount"}));
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 60}));

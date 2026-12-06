@@ -628,7 +628,7 @@ impl MeshGeom for Mesh {
     /// Whether the two faces at edge `i` meet tangentially (within `max_angle` radians) there: the
     /// join [`MeshGeom::tangent_chain`] passes through. A crease the model protects is never one.
     fn tangent_join(&self, i: usize, max_angle: f64) -> bool {
-        smooth_seam(self, i, max_angle.cos())
+        smooth_seam(self, i, max_angle.cos(), None)
     }
 
     fn tangent_chain(&self, e: usize, max_angle: f64) -> Vec<usize> {
@@ -654,7 +654,8 @@ impl MeshGeom for Mesh {
         let tol = size * 1e-7;
         let cos = max_angle.cos();
         let mut chain = vec![e];
-        if smooth_seam(self, e, cos) {
+        let mut face_tris: Option<FaceTriIndex> = None;
+        if smooth_seam(self, e, cos, Some(&mut face_tris)) {
             return chain;
         }
         // The edges by the grid cell of each end, so each step looks only at the edges that end
@@ -673,6 +674,7 @@ impl MeshGeom for Mesh {
             }
         }
         let mut in_chain: std::collections::HashSet<usize> = chain.iter().copied().collect();
+        let mut seam_cache: Vec<Option<bool>> = vec![None; self.edges.len()];
         let mut todo = vec![e];
         while let Some(cur) = todo.pop() {
             let Some(ce) = ends(cur) else { continue };
@@ -694,7 +696,17 @@ impl MeshGeom for Mesh {
             for i in near {
                 #[cfg(test)]
                 CHAIN_CANDIDATES.with(|n| n.set(n.get() + 1));
-                if in_chain.contains(&i) || !self.edge_pickable(i) || smooth_seam(self, i, cos) {
+                if in_chain.contains(&i) || !self.edge_pickable(i) {
+                    continue;
+                }
+                let is_smooth_seam = seam_cache.get(i).copied().flatten().unwrap_or_else(|| {
+                    let v = smooth_seam(self, i, cos, Some(&mut face_tris));
+                    if let Some(slot) = seam_cache.get_mut(i) {
+                        *slot = Some(v);
+                    }
+                    v
+                });
+                if is_smooth_seam {
                     continue;
                 }
                 let Some(ne) = ends(i) else { continue };
@@ -841,8 +853,65 @@ impl MeshGeom for Mesh {
     }
 }
 
+/// Per-face triangle index built lazily on the first unflagged `smooth_seam` fallback in
+/// [`MeshGeom::tangent_chain`]. Preserves ascending triangle index order so closest-vertex
+/// tie-breaking matches a linear scan of the mesh triangles.
+enum FaceTriIndex {
+    Dense { offsets: Vec<usize>, tri_ids: Vec<usize> },
+    Sparse(std::collections::HashMap<u32, Vec<usize>>),
+}
+
+impl FaceTriIndex {
+    fn build(tri_face: &[u32]) -> Self {
+        let count = tri_face.len();
+        let Some(max_face) = tri_face.iter().copied().max() else {
+            return Self::Dense { offsets: Vec::new(), tri_ids: Vec::new() };
+        };
+        let dense_limit = count.saturating_mul(4).clamp(1024, 1 << 20);
+        if let Ok(max_face) = usize::try_from(max_face)
+            && max_face < dense_limit
+        {
+            let num_faces = max_face + 1;
+            let mut offsets = vec![0usize; num_faces + 1];
+            for &f in tri_face {
+                offsets[f as usize + 1] += 1;
+            }
+            for i in 1..offsets.len() {
+                offsets[i] += offsets[i - 1];
+            }
+            let mut write = offsets[..num_faces].to_vec();
+            let mut tri_ids = vec![0usize; count];
+            for (ti, &f) in tri_face.iter().enumerate() {
+                let slot = &mut write[f as usize];
+                tri_ids[*slot] = ti;
+                *slot += 1;
+            }
+            Self::Dense { offsets, tri_ids }
+        } else {
+            let mut map: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+            for (ti, &f) in tri_face.iter().enumerate() {
+                map.entry(f).or_default().push(ti);
+            }
+            Self::Sparse(map)
+        }
+    }
+
+    fn for_face(&self, face: u32) -> &[usize] {
+        match self {
+            Self::Dense { offsets, tri_ids } => {
+                let Ok(f) = usize::try_from(face) else { return &[] };
+                let (Some(&start), Some(&end)) = (offsets.get(f), f.checked_add(1).and_then(|next| offsets.get(next))) else {
+                    return &[];
+                };
+                tri_ids.get(start..end).unwrap_or(&[])
+            }
+            Self::Sparse(map) => map.get(&face).map(Vec::as_slice).unwrap_or(&[]),
+        }
+    }
+}
+
 /// Whether the two faces at edge `i` meet tangentially there (a smooth seam, with no corner).
-fn smooth_seam(mesh: &Mesh, i: usize, cos: f64) -> bool {
+fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<FaceTriIndex>>) -> bool {
     if mesh.sharp_edges.get(i).copied().unwrap_or(false) {
         return false;
     }
@@ -855,15 +924,32 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64) -> bool {
     }
     let Some(p) = mesh.edges.get(i) else { return false };
     let (Some(&first), Some(&mid)) = (p.first(), p.get(p.len() / 2)) else { return false };
+    let index = face_tris.map(|slot| {
+        let idx: &FaceTriIndex = slot.get_or_insert_with(|| {
+            let count = mesh.triangles.len().min(mesh.tri_face.len());
+            FaceTriIndex::build(&mesh.tri_face[..count])
+        });
+        idx
+    });
     let normal_near = |f: u32, q: Vec3| -> Option<Vec3> {
-        mesh.triangles
-            .iter()
-            .zip(&mesh.tri_face)
-            .filter(|(_, tf)| **tf == f)
-            .flat_map(|(t, _)| t.iter().copied())
-            .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(q), *mesh.normals.get(v as usize)?)))
-            .min_by(|x, y| x.0.total_cmp(&y.0))
-            .and_then(|(_, n)| n.normalized())
+        let best = match index {
+            Some(index) => index
+                .for_face(f)
+                .iter()
+                .filter_map(|&ti| mesh.triangles.get(ti))
+                .flat_map(|t| t.iter().copied())
+                .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(q), *mesh.normals.get(v as usize)?)))
+                .min_by(|x, y| x.0.total_cmp(&y.0)),
+            None => mesh
+                .triangles
+                .iter()
+                .zip(&mesh.tri_face)
+                .filter(|(_, tf)| **tf == f)
+                .flat_map(|(t, _)| t.iter().copied())
+                .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(q), *mesh.normals.get(v as usize)?)))
+                .min_by(|x, y| x.0.total_cmp(&y.0)),
+        };
+        best.and_then(|(_, n)| n.normalized())
     };
     let both = [first, mid];
     let sample = if p.len() == 2 { &both[..] } else { std::slice::from_ref(&mid) };

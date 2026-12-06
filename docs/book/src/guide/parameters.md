@@ -56,7 +56,8 @@ you type, in any case. It also finds a name by the starts of its words, in order
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
 
-Press **Enter** in the new parameter's name, expression or comment field to add it.
+Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
+for its Unit and Comment columns, both fields sit below the new row.
 Valid entries return focus to the name field for the next parameter; invalid entries remain
 editable. In expression fields, type a parameter or dimension name for autocomplete,
 or press **Ctrl+Space** to open suggestions, including in an empty field.
@@ -93,6 +94,16 @@ parameter names keep their spelling, so a unit such as `mm` is typed in ASCII le
 another kind), is an error, not a silent conversion. Cycles are reported with their path
 (`a → b → a`), renaming a parameter updates every expression, dimension and feature input that
 uses it, and a parameter in use can't be deleted (the error lists its users).
+
+A text parameter (unit `text`) holds a text, such as a part number. When its expression names a
+parameter and also has a text in quotes or a `number()` in it, the text parameter is built from
+that expression and follows it. With a count `k` of 5, `"STRIP-" + k` reads `STRIP-5`, and so does
+`'STRIP-' + number(k, 0)`. This is the language a sketch text's words use: `+` joins quoted texts
+and parameters, and `number(value, decimals)` shows a number without its unit. `number()` takes
+an expression too, so `'STRIP-' + number(if(gt(k, 9), k, 0), 0)` works. The Parameters list shows
+the expression and the text it reads now, a rename follows into the expression, and a parameter
+it reads can't be deleted. Any other text, a bare name such as `k` included, stays the text as
+typed. To keep a text that looks like an expression, put quotes round all of it (`'"A" + k'`).
 
 Masses, volumes and areas have units too: `50 g`, `0.5 kg`, `1 lb`, `500 ml`, `2 cm³`, `1 m³`,
 `3 mm²`, `1.5 m²` (`cm^3` works as well as `cm³`). A parameter can be a mass, a volume or an
