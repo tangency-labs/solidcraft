@@ -50,6 +50,8 @@ use crate::topology::face::p3::point_3d_classify;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId, LoopuseStart};
 
+/// Operation name reported when cancellation fires inside the cap enclosure.
+const OP: &str = "topology::face::cap_enclosure::enclose_cap";
 /// Maximum quadtree cells inspected per plane/B-spline cap enclosure before failing closed.
 const MAX_QUADTREE_CELLS: usize = 256;
 /// Maximum quadtree subdivision depth for plane/B-spline cap enclosure.
@@ -380,24 +382,33 @@ impl SphereData {
     }
 }
 
-/// B-spline surface (or `ProceduralBlend` carrying a certified net and definition bound).
+/// B-spline surface (or `ProceduralBlend` carrying a net and definition bound).
 #[derive(Clone, Copy)]
 struct BSplineData<'a> {
     bsp: &'a BSplineSurface,
     eps: f64,
+    uncertified: bool,
 }
 
 impl<'a> BSplineData<'a> {
     fn from_surface(surface: &'a Surface) -> Option<Self> {
-        let (bsp, eps) = match surface.kind() {
-            SurfaceKind::BSpline(b) => (b, 0.0),
-            SurfaceKind::ProceduralBlend(pb) => (&pb.net, definition_bound(surface)),
+        let (bsp, eps, uncertified) = match surface.kind() {
+            SurfaceKind::BSpline(b) => (b, 0.0, false),
+            SurfaceKind::ProceduralBlend(pb) => (
+                &pb.net,
+                definition_bound(surface),
+                pb.definition().uncertified,
+            ),
             _ => return None,
         };
         if !eps.is_finite() || eps < 0.0 {
             return None;
         }
-        Some(Self { bsp, eps })
+        Some(Self {
+            bsp,
+            eps,
+            uncertified,
+        })
     }
 }
 
@@ -607,6 +618,7 @@ fn edge_curve_strictly_outside_ball(
     let mut any_undecided = false;
 
     for seg in &bez_segs {
+        k.check_cancelled(OP)?;
         let knots = seg.knots();
         let (Some(&t_lo), Some(&t_hi)) = (knots.first(), knots.last()) else {
             return Ok(EdgeBallVerdict::Undecided);
@@ -665,6 +677,9 @@ fn edge_curve_strictly_outside_ball(
             if processed > MAX_EDGE_SUBSEGS {
                 any_undecided = true;
                 break;
+            }
+            if processed % 16 == 1 {
+                k.check_cancelled(OP)?;
             }
             let mut hull: Option<Ivl3> = None;
             for &(x, y, z, w) in &sub {
@@ -1704,15 +1719,32 @@ impl IvlBezierPatch {
         Some(cur)
     }
 
-    /// Subdivide into 4 children at exact midpoints in `u` and `v`.
+    /// Subdivide into 4 children at a representable interior midpoint in `u` and `v`,
+    /// splitting each Bézier net with an outward-rounded interval enclosure of the exact
+    /// normalized parameter corresponding to the recorded UV split coordinate.
     fn subdivide_4(&self) -> Option<[Self; 4]> {
         let u_mid = 0.5 * (self.u_lo + self.u_hi);
         let v_mid = 0.5 * (self.v_lo + self.v_hi);
-        let half = Ivl::from(0.5);
+        if !(u_mid > self.u_lo && u_mid < self.u_hi && v_mid > self.v_lo && v_mid < self.v_hi) {
+            return None;
+        }
+        let tu = (Ivl::from(u_mid) - Ivl::from(self.u_lo))
+            / (Ivl::from(self.u_hi) - Ivl::from(self.u_lo));
+        let tv = (Ivl::from(v_mid) - Ivl::from(self.v_lo))
+            / (Ivl::from(self.v_hi) - Ivl::from(self.v_lo));
+        if !tu.is_finite()
+            || !tv.is_finite()
+            || tu.lo < 0.0
+            || tu.hi > 1.0
+            || tv.lo < 0.0
+            || tv.hi > 1.0
+        {
+            return None;
+        }
         let next = self.depth + 1;
-        let (u0, u1) = self.split_u(half, u_mid, next)?;
-        let (c00, c01) = u0.split_v(half, v_mid, next)?;
-        let (c10, c11) = u1.split_v(half, v_mid, next)?;
+        let (u0, u1) = self.split_u(tu, u_mid, next)?;
+        let (c00, c01) = u0.split_v(tv, v_mid, next)?;
+        let (c10, c11) = u1.split_v(tv, v_mid, next)?;
         Some([c00, c01, c10, c11])
     }
 
@@ -1886,14 +1918,17 @@ fn enclose_plane_bspline(
     curve_3d: &Curve,
     tol: f64,
 ) -> Result<CapVerdict> {
+    if bsp_data.uncertified {
+        return Ok(CapVerdict::Undecided);
+    }
     let Some(uv_curve) = uv_bsp else {
-        return Ok(CapVerdict::Unsupported);
+        return Ok(CapVerdict::Undecided);
     };
     let Some((tau_upper, tau_lower)) = effective_tols(tol, pln.eps, bsp_data.eps) else {
         return Ok(CapVerdict::Undecided);
     };
     let Some(uv_nurb) = extract_nurb_curve(k, uv_curve)? else {
-        return Ok(CapVerdict::Unsupported);
+        return Ok(CapVerdict::Undecided);
     };
     let Some(ClosedUvLoop {
         spans: uv_spans,
@@ -1903,7 +1938,7 @@ fn enclose_plane_bspline(
     }) = build_closed_uv_loop(&uv_nurb)
     else {
         // If the 3D curve is also open, it cannot bound a closed cap; if 3D is closed while
-        // UV jumped a periodic seam, leave to the fallback rather than guessing.
+        // UV jumped a periodic seam, keep the crossing rather than falling back to sampling.
         let ivl = curve_3d.natural_interval();
         let closed_3d = match (
             curve_3d.evaluate_point(k, ivl.min()),
@@ -1914,7 +1949,7 @@ fn enclose_plane_bspline(
             _ => false,
         };
         return Ok(if closed_3d {
-            CapVerdict::Unsupported
+            CapVerdict::Undecided
         } else {
             CapVerdict::KeepCrossing
         });
@@ -1955,6 +1990,7 @@ fn enclose_plane_bspline(
     let slack_xyz = round_up(g * max_xyz);
     let slack_w = round_up(g * max_w);
 
+    k.check_cancelled(OP)?;
     let bez_grid = match decompose_to_bez(srf_nurb) {
         Ok(grid) => grid,
         Err(err) if err.is_unported_or_cancelled() => return Err(err),
@@ -1965,6 +2001,7 @@ fn enclose_plane_bspline(
     let mut queue: VecDeque<IvlBezierPatch> = VecDeque::new();
     let mut clipped_patches: Vec<IvlBezierPatch> = Vec::new();
     for strip in &bez_grid {
+        k.check_cancelled(OP)?;
         for patch in strip {
             let (Some(&u_lo), Some(&u_hi)) = (patch.u_knots().first(), patch.u_knots().last())
             else {
@@ -2006,9 +2043,13 @@ fn enclose_plane_bspline(
                 v_hi,
                 depth: 0,
             };
-            if let Some(clipped) = raw.clip_to_uv(loop_u, loop_v) {
-                clipped_patches.push(clipped.clone());
-                queue.push_back(clipped);
+            let Some(clipped) = raw.clip_to_uv(loop_u, loop_v) else {
+                return Ok(CapVerdict::Undecided);
+            };
+            clipped_patches.push(clipped.clone());
+            queue.push_back(clipped);
+            if queue.len() > MAX_QUADTREE_CELLS {
+                return Ok(CapVerdict::Undecided);
             }
         }
     }
@@ -2032,6 +2073,7 @@ fn enclose_plane_bspline(
     };
 
     while let Some(cell) = queue.pop_front() {
+        k.check_cancelled(OP)?;
         cells_processed += 1;
         if cells_processed > MAX_QUADTREE_CELLS {
             return Ok(CapVerdict::Undecided);
@@ -2552,6 +2594,24 @@ mod tests {
                     "expected KeepCrossing for h={h}"
                 );
             }
+
+            // Missing UV curve on a supported Plane/B-spline pair must decline cleanly
+            // (`Undecided`, keeping the crossing) rather than routing to the sampled fallback.
+            let missing_uv = enclose_cap(
+                &k,
+                &mut breps,
+                [pf, sf],
+                [&p_surf, &surf],
+                [None, None],
+                &crv_3d,
+                tol,
+            )
+            .unwrap();
+            assert_eq!(
+                missing_uv,
+                CapVerdict::Undecided,
+                "missing UV curve must return Undecided, never Unsupported"
+            );
         }
     }
 
