@@ -254,3 +254,41 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
         Ok(())
     );
 }
+
+/// solidcore#3370: a Roll-over's result under `Contract::Closed` is held to its input's
+/// validity even where the input is not proved a solid facing out. A box with its material
+/// outside passes the validity check at level 2 and is a closed manifold, but its volume is
+/// proved negative, so the Roll-over's own expectation ([`proved_as_given`]) asks no proof of
+/// the result; a result that fails the check is still refused, and one that passes is kept.
+#[test]
+fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward() {
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p1::regions;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use solidcore::topology::brep::{is_outward_solid, SolidTest};
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    for r in regions(&input, None).unwrap() {
+        let g = input.region_mut(r).unwrap();
+        g.is_void = 1 - g.is_void;
+    }
+    assert!(check_brep(&mut k, &mut input, CheckLevel::Level2)
+        .unwrap()
+        .is_valid());
+    let mut copy = brep_copy(&mut k, &input).unwrap();
+    assert!(!is_outward_solid(&mut k, &mut copy).unwrap());
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let proved = proved_as_given(&mut k, &input, expect, Contract::Closed).unwrap();
+
+    let mut made = boxed(&mut k);
+    let v = made.vertex_list()[0];
+    made.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
+    assert_eq!(
+        finish(&mut k, made, proved).unwrap().err(),
+        Some(Error::NotSolidBecause(SolidTest::PointersInvalid))
+    );
+
+    let made = boxed(&mut k);
+    assert!(finish(&mut k, made, proved).unwrap().is_ok());
+}
