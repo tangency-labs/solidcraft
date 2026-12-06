@@ -556,8 +556,13 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
     let key = format!("{}{}", crate::timeline_folders::KEY, folder.id);
     // Closed, it carries the worst mark of its features, as in the vertical History (#8592).
-    let (status, tip) =
-        if open { (None, None) } else { crate::timeline::worst_status(app, &crate::timeline_left::folder_features(app, &[folder.id])) };
+    let (status, tip) = if open {
+        (None, None)
+    } else {
+        let features = crate::timeline::worst_status(app, &crate::timeline_left::folder_features(app, &[folder.id]));
+        let joints = crate::dialogs_assembly::worst_joint_status(app, &crate::timeline_folders::joints_within(&app.session.doc, folder.id));
+        crate::dialogs_assembly::worse_status(features, joints)
+    };
     let r = node_row(
         rows,
         Spec { key: &key, ..Default::default() },

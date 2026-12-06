@@ -171,7 +171,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # smed's client API (src/space_mouse/smed.rs): the message types of the SpaceMouse Enterprise
 # driver daemon (https://github.com/thomschlie/smed, MIT OR Apache-2.0), and since 0.2 those of
 # its display (src/space_mouse/lcd.rs); serde, serde_json and base64, all already in the tree.
-smed-client = "0.2"
+smed-client = "0.2.1"
 
 [build-dependencies]
 embed-resource = "3.0.11"

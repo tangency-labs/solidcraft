@@ -323,7 +323,7 @@ pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rec
             };
             let pending: Pending = Arc::default();
             let (slot, repaint, k, limit) = (pending.clone(), ctx.clone(), shader.clone(), rs.device.limits().max_texture_dimension_2d);
-            let spawned = std::thread::Builder::new().name("background shader loader".into()).spawn(move || {
+            let spawned = crate::worker::spawn("background shader loader", move || {
                 let result = load(folder, k, pictures, limit);
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
                 repaint.request_repaint();
@@ -331,6 +331,7 @@ pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rec
             // No thread to load it on: the next frame reports it like a shader that failed to load.
             if let Err(e) = spawned {
                 *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(e.to_string()));
+                ctx.request_repaint();
             }
             app.plugin_shaders.loading = Some((key.clone(), pending));
             return;
