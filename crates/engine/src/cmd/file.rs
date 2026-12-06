@@ -2960,9 +2960,19 @@ fn write(
             return Err(EngineError::FileChangedOnDisk(path.to_owned()));
         }
     }
-    if s.path.as_deref() != Some(path) && !s.doc.links.is_empty() {
-        let paths = s.doc.links.values().map(|link| super::design_link::rebase(&link.path, s.path.as_deref(), path)).collect();
-        super::design_link::check_written_component_cycles(path, paths, None)?;
+    // A check that stops at a link graph limit does not refuse the save; the reply says so, as
+    // opening the saved file will.
+    let mut link_warning = None;
+    if s.path.as_deref() != Some(path)
+        && !s.doc.links.is_empty()
+        && !super::design_link::check_written_component_cycles(
+            path,
+            s.doc.links.values().map(|link| super::design_link::rebase(&link.path, s.path.as_deref(), path)).collect(),
+            None,
+        )?
+    {
+        let name = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+        link_warning = Some(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)]));
     }
     // Saving an unnamed or borrowed-named design to a new file names it after that file
     // (not an undoable edit); a name the user chose is kept (#4907).
@@ -2976,7 +2986,17 @@ fn write(
     // The save's own level, else the design's, else the default; a level given here is this
     // save's alone, and nothing is shown or asked about it (#19988).
     let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
-    let r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
+    let mut r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
+    if let (Ok(reply), Some(warning)) = (r.as_mut(), link_warning)
+        && let Some(reply) = reply.as_object_mut()
+    {
+        // Last among the warnings: the desktop shows the first other warning as an error.
+        match reply.entry("warnings").or_insert_with(|| Value::Array(Vec::new())) {
+            Value::Array(warnings) => warnings.push(Value::String(warning.clone())),
+            other => *other = Value::Array(vec![Value::String(warning.clone())]),
+        }
+        reply.insert("link_warning".into(), Value::String(warning));
+    }
     if r.is_err() {
         s.linked_bodies = kept;
     }
@@ -3216,6 +3236,7 @@ fn write_bytes(
         name: s.doc.name.clone(),
         kept_format: None,
         warnings: cache_not_saved.as_ref().map(|message| vec![message.clone()]),
+        link_warning: None,
         cache_not_saved,
         not_kept: None,
         param_warnings: Vec::new(),
@@ -3433,10 +3454,32 @@ impl Session {
 
     /// Open while returning only linked source repairs; other warnings remain logged.
     pub(crate) fn opened_at_validating_with_repairs(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, true)
+    }
+
+    /// [`Self::opened_at_validating_with_repairs`] without re-opening the container on disk to read
+    /// `provenance_chain`, for transient read-only evaluations (e.g. linked design evaluation)
+    /// whose session is discarded without saving.
+    pub(crate) fn opened_at_validating_with_repairs_no_provenance(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, false)
+    }
+
+    fn opened_at_validating_inner(
         mut doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
+        read_provenance: bool,
     ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
         super::component_link::resolve_design_links(&mut doc, path);
@@ -3448,7 +3491,8 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        let opened = Self::opened_validating(doc, saved, validation).located(path);
+        let session = Self::opened_validating(doc, saved, validation);
+        let opened = if read_provenance { session.located(path) } else { session.located_with(path, None) };
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
@@ -3848,6 +3892,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Sphere { operation: Operation::NewBody, .. }
         | FeatureKind::Torus { operation: Operation::NewBody, .. }
         | FeatureKind::Cone { operation: Operation::NewBody, .. }
+        | FeatureKind::Wedge { operation: Operation::NewBody, .. }
         | FeatureKind::Loft { operation: Operation::NewBody, .. }
         | FeatureKind::Sweep { operation: Operation::NewBody, .. }
         | FeatureKind::Pipe { operation: Operation::NewBody, .. }
@@ -3919,6 +3964,7 @@ pub(super) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: 
         triangles: mesh.triangles.iter().flatten().copied().collect(),
         color: doc.body_color(body),
         corner_normals: mesh.triangles.iter().flatten().filter_map(|&i| mesh.normals.get(i as usize)).flat_map(|n| [n.x, n.y, n.z]).collect(),
+        fan_diagonals: Default::default(),
     }
 }
 

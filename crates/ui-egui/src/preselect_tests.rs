@@ -5527,7 +5527,7 @@ fn editing_a_plane_along_an_edge_of_a_moved_part_picks_that_edge() {
     assert!(d.extra.contains_key("path"), "the saved edge is still what is sent");
 }
 
-fn mesh_conversion_harness() -> crate::scenario::Harness {
+pub(crate) fn mesh_conversion_harness() -> crate::scenario::Harness {
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
     let body = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
     let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
@@ -5541,6 +5541,7 @@ fn mesh_conversion_harness() -> crate::scenario::Harness {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -5633,6 +5634,7 @@ fn section_stack_takes_the_mesh_and_a_plane_and_sketches_each_section() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -5727,6 +5729,7 @@ fn failed_convert_mesh_submissions_keep_the_dialog_and_original_mesh() {
                 triangles: vec![0, 2, 1, 0, 1, 3, 0, 3, 2].into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported open mesh"),
