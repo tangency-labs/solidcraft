@@ -798,7 +798,7 @@ fn skin_through_hermite(
             _ => Some(CPoint::new(0.0, 0.0, 0.0, 0.0)),
         }
     };
-    let mut net: Vec<Vec<CPoint>> = vec![Vec::with_capacity(nc + 1); n + 1];
+    let mut net: Vec<Vec<CPoint>> = (0..=n).map(|_| Vec::new()).collect();
     for j in 0..=nc {
         let b: Vec<CPoint> = (0..=n)
             .map(|r| rhs(r, j))
