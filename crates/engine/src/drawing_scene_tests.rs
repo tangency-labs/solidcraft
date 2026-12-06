@@ -195,7 +195,7 @@ pub(crate) fn configured_block() -> (Session, u64) {
     run(&mut s, "solid.box", json!({"length": "L", "width": 50, "height": 20, "body_name": "Block"}));
     run(&mut s, "config.configure", json!({"params": ["L"]}));
     let table = run(&mut s, "config.row", json!({"name": "Long", "values": {"L": "120 mm"}}));
-    let long = table["rows"].as_array().and_then(|rows| rows.iter().find(|row| row["name"] == "Long")).and_then(|row| row["id"].as_u64());
+    let long = table["id"].as_u64();
     (s, long.unwrap())
 }
 

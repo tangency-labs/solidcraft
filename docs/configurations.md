@@ -214,3 +214,8 @@ analytic offset boundary identities and qualified adaptive whole-profile referen
 holes. Older designs upgrade on opening without
 changing their existing configuration values. Older SolidCraft versions must be updated to
 open newly saved designs.
+
+A successful `config.row` returns a compact acknowledgment: `id`, `name`,
+zero-based `index` (null after deletion), `deleted`, `row_count`, and `active`.
+Use `config.table` to read the complete table and its cells. The table supports
+at most 2,000 rows, including the initial Default row.

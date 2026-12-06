@@ -722,6 +722,20 @@ pub struct ConfigTableRow {
     pub values: BTreeMap<String, String>,
 }
 
+/// Compact acknowledgment of a configuration row edit. Use config.table for cells.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRowReply {
+    pub id: u64,
+    pub name: String,
+    /// Zero-based position after the edit; null for deletion.
+    pub index: Option<usize>,
+    pub deleted: bool,
+    pub row_count: usize,
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `config.table` and `config.rules` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfigTableReply {
