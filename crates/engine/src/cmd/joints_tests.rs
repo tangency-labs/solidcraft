@@ -668,6 +668,42 @@ fn unground_reports_a_joint_whose_origin_was_removed() {
     assert!(s.doc.occurrences.iter().find(|o| o.id == b).unwrap().grounded);
 }
 
+/// The session keeps what the last solve after a change said of each joint it left out, for the
+/// marks the Browser and the History draw every frame (#27039): set by the edit that breaks the
+/// joint, cleared by its undo, set again by the redo, gone with the joint.
+#[test]
+fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let joint = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Foot joint", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}}),
+    )["joint"]
+        .as_u64()
+        .unwrap();
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let why = s.joint_issues().errors.get(&joint).cloned().unwrap_or_default();
+    assert!(why.contains("no longer exists"), "{:?}", s.joint_issues());
+    assert!(s.joint_issues().conflicts.is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
+    run(&mut s, "joint.delete", json!({"joint": joint}));
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+    // Undoing the delete brings the joint back to the same design and model: still in error.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.joint_issues().errors.get(&joint), Some(&why));
+    // An edit computed on a copy and accepted here brings that copy's report with it.
+    let mut copy = s.scratch();
+    run(&mut copy, "timeline.suppress", json!({"feature": "Foot", "suppressed": false}));
+    s.accept_computed(copy).unwrap();
+    assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+}
+
 #[test]
 fn unground_reports_the_solved_placement_and_moves() {
     let mut s = two_cubes();
@@ -6972,4 +7008,36 @@ fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressio
         assert!(err.contains("lateral"), "{err}");
         assert_eq!(s.doc, before_doc);
     }
+}
+
+/// The name of `component`'s one body and that body's lowest world corner, where the design now
+/// places it.
+fn body_min(s: &Session, component: &str) -> (String, Vec3) {
+    let c = s.doc.find_component(component).unwrap_or(0);
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| s.doc.model_body_component(b) == c).unwrap_or_else(|| panic!("{component} has no body"));
+    let w = s.world_state().unwrap_or_else(|e| panic!("{e}"));
+    let min = w.body(&body.name).unwrap_or_else(|| panic!("no body {}", body.name)).mesh().bounds().min;
+    (body.name.clone(), min)
+}
+
+/// #26624: Move/Copy on the body of a part a Mate holds on a plane keeps the move along that
+/// plane, which the Mate leaves free, instead of the joint solve putting the part back.
+#[test]
+fn body_move_on_a_mated_part_slides_along_the_plane() {
+    let mut s = two_cubes();
+    run(&mut s, "assembly.constraint.create", json!({"type": "mate", "name": "Mate1", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let (body, before) = body_min(&s, "B");
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [10, 0, 0]}));
+    let (_, after) = body_min(&s, "B");
+    assert!(near(after, before + Vec3::new(10.0, 0.0, 0.0)), "{before:?} -> {after:?}");
+    // Off the plane the Mate holds B on it: a move up and across keeps only the move across.
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [0, 5, 3]}));
+    let (_, last) = body_min(&s, "B");
+    assert!(near(last, after + Vec3::new(0.0, 5.0, 0.0)), "{after:?} -> {last:?}");
+    // A turn about the plane's normal stays too: B's footprint turns a quarter about its corner.
+    let corner = [last.x, last.y, last.z];
+    run(&mut s, "solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "90 deg", "origin": corner}));
+    let (_, turned) = body_min(&s, "B");
+    assert!(near(turned, last - Vec3::new(10.0, 0.0, 0.0)), "{last:?} -> {turned:?}");
 }

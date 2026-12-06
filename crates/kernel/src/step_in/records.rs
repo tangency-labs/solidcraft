@@ -564,7 +564,9 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
         entry.body.require_brep("linked design body")?;
-        let brep = entry.body.record().clone();
+        // One copy for the record, one for the body: two owners, and the body is checked only where
+        // its own record was not ([`crate::Body::own_record_and_body`]).
+        let (brep, imported) = entry.body.own_record_and_body()?;
         let face_count = brep.faces.len();
         let face_origin: Vec<u64> = (0..face_count as u64).collect();
         let sheet = brep.regions.len() <= 1 || entry.body.is_surface();
@@ -576,7 +578,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         // The source body already named these. Do not infer blend faces here: this import is
         // cached by the records' digest, which does not include the thread's rigor.
         let unchecked: Vec<usize> = entry.body.unchecked_faces().into_iter().filter(|f| *f < face_count).collect();
-        let body = crate::Body::from_record(brep.clone())?.with_color(color).with_face_sources(Some(Arc::new(sources)));
+        let body = imported.with_color(color).with_face_sources(Some(Arc::new(sources)));
         let body = match &paint {
             Some(paint) => body.with_paint(Some(body_paint(paint, &face_origin))),
             None => body,

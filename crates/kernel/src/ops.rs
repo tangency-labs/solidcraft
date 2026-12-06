@@ -33,9 +33,24 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
                 _ => None,
             });
         }
-        let r = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op));
+        let r = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)).map(|made| made.map(|body| crease_flips_cut(body, a, b)));
         with_operand_roles(a, b, op, r)
     })
+}
+
+/// A boolean's result with each edge cut where its crease turns over
+/// ([`crate::blend::split_crease_flips`]: two tubes mitred, tangent at two points of the mitre),
+/// its history over `[a, b]`; the result as it is where no edge turns over or the cut fails
+/// (it only adds vertices on edges, which the result is whole without).
+fn crease_flips_cut(body: Body, a: &Body, b: &Body) -> Body {
+    match crate::blend::split_crease_flips(&body, &[a, b]) {
+        Ok(Some(cut)) => cut,
+        Ok(None) => body,
+        Err(e) => {
+            log::debug!("boolean: edges left whole where their crease turns over: {e}");
+            body
+        }
+    }
 }
 
 /// The union of `bodies` (at least one) in one SMLib call, each body taking part in about
