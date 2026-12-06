@@ -14898,7 +14898,8 @@ fn plugin_panels_open_in_the_bottom_dock_at_their_declared_height_until_the_user
     let declared = plugin_table_snapshot().panel;
     assert_eq!(
         super::plugin::instance_for("machining", &declared).unwrap(),
-        super::plugin::instance_for("machining", &solidcraft_engine::plugin::ui::PanelSpec { default_height: Some(160.0), ..declared.clone() }).unwrap(),
+        super::plugin::instance_for("machining", &solidcraft_engine::plugin::ui::PanelSpec { default_height: Some(160.0), ..declared.clone() })
+            .unwrap(),
         "a changed height keeps the user's placement memory"
     );
 
