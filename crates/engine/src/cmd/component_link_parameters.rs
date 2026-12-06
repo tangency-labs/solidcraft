@@ -95,6 +95,12 @@ thread_local! {
     static INSIDE_KEPT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// What else the links inside that design said as they followed.
     static INSIDE_SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// A value edit is placing a link's bodies (`update_links`, from [`drive_links_here`]): what
+    /// the link's drive says goes to this thread's report, as the edit's `link_warnings`.
+    static VALUE_EDIT: Cell<bool> = const { Cell::new(false) };
+    /// The links inside its design that kept their bodies, when that is why the link could not
+    /// take its values ([`link_bodies_with_images`]).
+    static LAST_KEPT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The components the value edits on this thread drove since the last call, and the warnings
@@ -478,12 +484,18 @@ pub(super) fn link_bodies_with_images(
     let host = Host::of(s);
     // A command that sets the values refuses them when a design inside can't follow: the
     // bodies it would take don't have them.
-    match with_own_report(|| driven_bodies(file, bytes, configuration, link, strict, &host, s.validation()))? {
+    let drive = || driven_bodies(file, bytes, configuration, link, strict, &host, s.validation());
+    let drove = if VALUE_EDIT.with(Cell::get) { drive() } else { with_own_report(drive) };
+    match drove? {
         (Drove::Bodies(driven), images) => {
             let (linked, applied, units) = *driven;
             Ok((linked, images, applied, units))
         }
-        (Drove::Kept(kept), _) => Err(EngineError::Other(format!("{} can't take these values: {}", file.display(), kept.join("; ")))),
+        (Drove::Kept(kept), _) => {
+            let why = format!("{} can't take these values: {}", file.display(), kept.join("; "));
+            LAST_KEPT.with(|k| *k.borrow_mut() = kept);
+            Err(EngineError::Other(why))
+        }
     }
 }
 
@@ -498,12 +510,14 @@ pub(crate) struct HeldReads {
     #[allow(dead_code)]
     reads: Vec<std::sync::Arc<solidcraft_kernel::StepImport>>,
     properties: Vec<(u64, Vec<super::SourceProperties>)>,
+    /// A link took its design's bodies with new values, placed as Update Links places them.
+    driven: bool,
 }
 
 impl HeldReads {
     /// Whether any link took new bodies.
     pub(crate) fn drove(&self) -> bool {
-        !self.properties.is_empty()
+        self.driven || !self.properties.is_empty()
     }
 
     /// After the design has rebuilt with the new bodies: each driven link takes its design's
@@ -534,36 +548,6 @@ fn link_inputs(doc: &solidcraft_doc::Document) -> u64 {
         .map(|(c, l)| (*c, &l.path, &l.file_sha256, l.configuration, &l.parameter_expressions, l.parameters_by_name, &l.parameters_kept, &l.parameters))
         .collect();
     digest(&(doc.units.as_str(), params, links))
-}
-
-/// Put `linked` in the Import feature of `link`, the link of component `comp` (`name`) to the
-/// design at `file`, and its mesh bodies in the link's mesh feature: whether its bodies changed,
-/// and the read to hold until the design has rebuilt.
-fn take_bodies(
-    s: &mut Session,
-    comp: u64,
-    name: &str,
-    file: &Path,
-    link: &DesignLink,
-    linked: Linked,
-) -> Result<(bool, std::sync::Arc<solidcraft_kernel::StepImport>)> {
-    let (_, sf, faces, _, properties, meshes, _) = linked;
-    let read = sf.import.clone();
-    let same = s.doc.feature(link.feature).is_some_and(|f| super::same_import_source(&f.kind, &sf.kind));
-    if let Some(f) = s.doc_mut().feature_mut(link.feature) {
-        if !same {
-            if f.body_names.len() != sf.body_names.len() {
-                f.body_names = sf.body_names;
-            }
-            f.kind = sf.kind;
-        }
-        f.link_faces = faces;
-        // The cosmetic threads follow the design's values with its bodies, in the same step (a
-        // thread the full length of a shaft made longer is longer too).
-        f.link_threads = super::linked_threads(&properties);
-    }
-    let meshes_changed = super::set_link_meshes(s, comp, link.feature, name, &file.display().to_string(), meshes)?;
-    Ok((!same || meshes_changed, read))
 }
 
 /// The number user parameters of `link`'s design, from the file it last read: kept in [`NAMES`]
@@ -738,7 +722,7 @@ pub(crate) fn reading_links_in<T>(folders: &[PathBuf], f: impl FnOnce() -> T) ->
 }
 
 fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
-    let mut held = HeldReads { reads: Vec::new(), properties: Vec::new() };
+    let mut held = HeldReads { reads: Vec::new(), properties: Vec::new(), driven: false };
     if !s.doc.links.values().any(drives) {
         return Ok(held);
     }
@@ -769,26 +753,33 @@ fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
             note_kept(format!("{cname} keeps its bodies: {why}"));
             continue;
         }
-        let (drove, _) = driven_bodies(&file, &bytes, selected_configuration(&link), &link, false, &host, s.validation())
-            .map_err(|e| EngineError::Other(format!("{cname}: {e}")))?;
-        let (linked, applied, units) = match drove {
-            Drove::Bodies(driven) => *driven,
-            // Its bodies and the values they were made with stay; each link inside that kept its
-            // own is said by the path to it from this placement.
-            Drove::Kept(kept) => {
-                for inner in kept {
-                    note_kept(format!("{cname} keeps its bodies: in {}, {inner}", file.display()));
-                }
+        // The link's bodies with its new values, placed as Update Links places them: a body
+        // still there keeps the name, material and look given to it here, a feature or joint on
+        // one follows it, and the link takes what its design gives it. The file is the one the
+        // link read (checked above), so nothing but the values comes in.
+        LAST_KEPT.with(|k| k.borrow_mut().clear());
+        VALUE_EDIT.with(|v| v.set(true));
+        let updated = super::update_links(s, &json!({"component": comp}));
+        VALUE_EDIT.with(|v| v.set(false));
+        let inside = LAST_KEPT.with(|k| std::mem::take(&mut *k.borrow_mut()));
+        if let Err(e) = updated {
+            // A design that leads back to this one is a loop, found before any of it is read.
+            if let EngineError::LinkCycle { paths } = &e {
+                let chain: Vec<String> = paths.iter().map(|p| Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).collect();
+                note_kept(format!("{cname} keeps its bodies: its design links back to this one ({})", chain.join(" → ")));
                 continue;
             }
-        };
-        let properties = linked.4.clone();
-        held.reads.push(take_bodies(s, comp, &cname, &file, &link, linked)?.1);
-        held.properties.push((comp, properties));
-        if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-            kept.parameters = applied;
-            kept.parameter_units = units;
+            // Its bodies and the values they were made with stay; each link inside that kept its
+            // own is said by the path to it from this placement.
+            if inside.is_empty() {
+                return Err(EngineError::Other(format!("{cname}: {e}")));
+            }
+            for inner in inside {
+                note_kept(format!("{cname} keeps its bodies: in {}, {inner}", file.display()));
+            }
+            continue;
         }
+        held.driven = true;
         note_driven(cname);
     }
     // The links have followed these inputs (or said why not): a later command that leaves them
@@ -994,7 +985,6 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
     check_kept(cmd, &parameters, &kept)?;
     let cname = s.doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone());
     let (_, file, bytes) = read_linked(s, comp, &link).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
-    let read = super::digest_kept(&bytes);
     let changed = link.file_sha256.is_some() && !super::link_holds(&link, &bytes);
     // Setting values never takes in a newer version of the file on its own: that is Update
     // Links' step, or this one's with `update` (a file whose parameters were renamed can't be
@@ -1018,55 +1008,21 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         ..link.clone()
     };
     let (linked, applied, units) = link_bodies(s, &next, &file, &bytes, selected_configuration(&next), true).map_err(|e| bad(cmd, e.to_string()))?;
-    if changed {
-        // The settings work with the file as it is now: Update Links takes it in with them, as
-        // it takes in any change to the file (the drive it makes again is the one just made,
-        // kept open). Its warnings come with this reply.
-        if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-            kept.parameter_expressions = next.parameter_expressions;
-            kept.parameters_by_name = next.parameters_by_name;
-            kept.parameters_kept = next.parameters_kept;
-            kept.parameters = applied;
-            kept.parameter_units = units;
-        }
-        let updated = super::update_links(s, &json!({"component": comp})).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
-        let mut warnings = linked.1.warnings.clone();
-        warnings.extend(updated["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)));
-        warnings.dedup();
-        let kept = s.doc.links.get(&comp).cloned().unwrap_or_default();
-        return reply(
-            cmd,
-            LinkParametersResult {
-                component: comp,
-                feature: link.feature,
-                parameters: listed(&kept),
-                by_name: kept.parameters_by_name,
-                keep: kept.parameters_kept.iter().cloned().collect(),
-                geometry_changed: updated["updated"].as_array().is_some_and(|u| !u.is_empty()),
-                warnings,
-                param_warnings: Vec::new(),
-            },
-        );
-    }
-    let warnings = linked.1.warnings.clone();
-    let properties = linked.4.clone();
-    let (geometry_changed, _read) = take_bodies(s, comp, &cname, &file, &link, linked)?;
+    // The settings work with the file as it is now (a changed file only with `update`, refused
+    // above otherwise): Update Links builds the design with them and places its bodies, so a
+    // body still there keeps what it was given here (the drive it makes again is the one just
+    // made, kept open). Its warnings come with this reply.
     if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
         kept.parameter_expressions = next.parameter_expressions;
         kept.parameters_by_name = next.parameters_by_name;
         kept.parameters_kept = next.parameters_kept;
         kept.parameters = applied;
         kept.parameter_units = units;
-        // The bytes these bodies came from: a link made before links kept them (none recorded)
-        // knows from now on when its file changes, so no later edit takes in a change unasked.
-        kept.file_sha256 = Some(read);
     }
-    s.refresh();
-    if let Some(e) = s.model.result(link.feature).and_then(|r| r.error.clone()) {
-        return Err(bad(cmd, e));
-    }
-    inherit_properties(s, comp, &properties)?;
-    s.refresh();
+    let updated = super::update_links(s, &json!({"component": comp})).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
+    let mut warnings = linked.1.warnings.clone();
+    warnings.extend(updated["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)));
+    warnings.dedup();
     let kept = s.doc.links.get(&comp).cloned().unwrap_or_default();
     reply(
         cmd,
@@ -1076,7 +1032,7 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
             parameters: listed(&kept),
             by_name: kept.parameters_by_name,
             keep: kept.parameters_kept.iter().cloned().collect(),
-            geometry_changed,
+            geometry_changed: updated["updated"].as_array().is_some_and(|u| !u.is_empty()),
             warnings,
             param_warnings: Vec::new(),
         },

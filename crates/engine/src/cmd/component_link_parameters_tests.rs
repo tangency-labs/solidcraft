@@ -437,6 +437,40 @@ fn a_kept_parameter_keeps_the_linked_designs_own_value() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A value edit that changes how many bodies the linked design has keeps the names given to its
+/// bodies here, as Update Links keeps them: a body that is still there keeps its name, and only
+/// a new body takes its design's name.
+#[test]
+fn a_value_edit_that_adds_a_body_keeps_the_names_given_here() {
+    let dir = folder("body-names");
+    let part = dir.join("posts.sc");
+    let mut posts = Session::default();
+    run(&mut posts, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+    run(&mut posts, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Base"}));
+    run(&mut posts, "solid.box", json!({"length": 4, "width": 4, "height": 10, "origin": [0, 30, 0], "body_name": "Post", "name": "Post"}));
+    run(&mut posts, "solid.pattern.rectangular", json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 12, "name": "Posts"}));
+    run(&mut posts, "file.save", json!({"path": part}));
+
+    let names = |s: &Session| -> Vec<String> { s.doc.links.values().next().and_then(|l| s.doc.feature(l.feature)).map(|f| f.body_names.clone()).unwrap_or_default() };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "count", "expression": "2", "unit": ""}));
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Posts", "parameter_expressions": {"n": "count"}}));
+    assert_eq!(names(&s).len(), 3, "{:?}", names(&s));
+    run(&mut s, "body.rename", json!({"body": "Base", "name": "Mount"}));
+    assert!(names(&s).contains(&"Mount".to_string()), "{:?}", names(&s));
+
+    let changed = run(&mut s, "parameters.change", json!({"name": "count", "expression": "3"}));
+    assert_eq!(changed["linked"], json!(["Posts"]), "{changed}");
+    let after = names(&s);
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert!(after.contains(&"Mount".to_string()) && !after.contains(&"Base".to_string()), "the name given here stays: {after:?}");
+
+    // Update Links gives the same names.
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(names(&s), after);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `component.set_link_parameters` gives plain values (#23175). It is refused for a parameter the
 /// link works out, naming the expression or the match by name, and the values the link last gave
 /// stay with it.
@@ -926,8 +960,9 @@ fn a_link_back_to_a_design_passing_it_values_is_a_loop() {
     assert!(changed.get("linked").is_none(), "{changed}");
     assert_eq!(sa.doc.links.values().next().unwrap().parameters, before, "B keeps the values its bodies have");
     let warnings = changed["link_warnings"].to_string();
-    assert!(warnings.contains("B keeps its bodies: in ") && warnings.contains("A keeps its bodies"), "{changed}");
-    assert!(warnings.contains("links back") && warnings.contains("a.sc → b.sc → a.sc"), "{changed}");
+    // The loop is found by the check every link update makes, before b is read.
+    assert!(warnings.contains("B keeps its bodies: its design links back to this one"), "{changed}");
+    assert!(warnings.contains("a.sc → b.sc → a.sc"), "{changed}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

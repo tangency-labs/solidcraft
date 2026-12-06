@@ -1787,15 +1787,16 @@ impl FileDigests {
     }
 }
 
+/// The digest a link that reads these `bytes` of a design now keeps.
+#[cfg(test)]
+fn digest_kept(bytes: &[u8]) -> String {
+    FileDigests::of(bytes, false).current().to_string()
+}
+
 /// Whether `link` last read these `bytes` of its file: by the digest it keeps, of the version it
 /// was saved with. A link with no record of what it read is not known to hold them.
 fn link_holds(link: &DesignLink, bytes: &[u8]) -> bool {
     link.file_sha256.as_deref().is_some_and(|kept| FileDigests::of(bytes, link.importer.is_some()).matches(kept))
-}
-
-/// The digest a link that reads these `bytes` of a design now keeps.
-fn digest_kept(bytes: &[u8]) -> String {
-    FileDigests::of(bytes, false).current().to_string()
 }
 
 /// The solid bodies of the design at `file`, in `configuration`, evaluated under `validation`, as an Import feature, with the design's
