@@ -251,7 +251,7 @@ pub struct State {
     /// Keep the filter available through the release frame, after `area` is cleared.
     area_chips: bool,
     chip_rects: Vec<(AreaFilter, Rect)>,
-    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, AreaFilter, Pos2, bool)>,
+    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, AreaFilter, egui::InputState)>,
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
@@ -327,6 +327,7 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
     }
     let mut picked = None;
     let mut pointer_rects = Vec::new();
+    let time = raw.time;
     raw.events.retain(|event| {
         let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { return true };
         let s = &mut app.viewport.select_other;
@@ -335,17 +336,37 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
             && s.chip_touch.is_none()
             && let Some((filter, _)) = s.chip_rects.iter().find(|(_, r)| r.contains(*pos))
         {
-            s.chip_touch = Some((*device_id, *id, *filter, *pos, false));
+            s.chip_touch = Some((*device_id, *id, *filter, egui::InputState::default()));
         }
-        let Some((device, contact, filter, start, moved)) = s.chip_touch else { return true };
-        if (device, contact) != (*device_id, *id) {
+        let Some((device, contact, filter, input)) = s.chip_touch.as_mut() else { return true };
+        if (*device, *contact) != (*device_id, *id) {
             return true;
         }
-        let moved = moved || start.distance(*pos) > TOUCH_HOLD_SLOP;
-        s.chip_touch = Some((device, contact, filter, start, moved));
+        let mut events = vec![egui::Event::PointerMoved(*pos)];
+        if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::End) {
+            events.push(egui::Event::PointerButton {
+                pos: *pos,
+                button: egui::PointerButton::Primary,
+                pressed: *phase == egui::TouchPhase::Start,
+                modifiers: Default::default(),
+            });
+        }
+        // Let egui judge this secondary contact independently of the first finger's drag.
+        // Preserve the hold gesture's generous click allowance for direct input.
+        *input = std::mem::take(input).begin_pass(
+            egui::RawInput { time, events, ..Default::default() },
+            false,
+            1.0,
+            egui::InputOptions { max_click_dist: TOUCH_HOLD_SLOP, ..Default::default() },
+        );
         pointer_rects.push(Rect::from_center_size(*pos, vec2(2.0, 2.0)));
-        if *phase == egui::TouchPhase::End && s.area_chips && !moved && s.chip_rects.iter().any(|(f, r)| *f == filter && r.contains(*pos)) {
-            picked = Some(filter);
+        if *phase == egui::TouchPhase::End
+            && s.area_chips
+            && input.pointer.could_any_button_be_click()
+            && !input.pointer.is_decidedly_dragging()
+            && s.chip_rects.iter().any(|(f, r)| *f == *filter && r.contains(*pos))
+        {
+            picked = Some(*filter);
         }
         if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
             s.chip_touch = None;
@@ -372,7 +393,7 @@ pub(crate) fn show_area_chips(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let t = Tokens::get();
     let size = vec2(320.0, 60.0);
-    let origin = app.viewport.select_other.armed.map_or(bx.rect.left_top(), |(p, _)| p);
+    let origin = app.viewport.select_other.armed.map_or(bx.rect.left_top(), |(p, _, _, _)| p);
     let at = crate::context_menu::place(origin, vec2(0.0, 8.0), size, ctx.content_rect());
     let mut rects = Vec::new();
     Container::new(ctx, Surface::Popup).area(egui::Id::unique("held_box_filters")).fixed_pos(at).constrain(true).order(egui::Order::Foreground).show(
@@ -1127,7 +1148,6 @@ pub fn track_hold(
             } else if !down && !area {
                 opened = open_with(app, proj, p0, held);
             }
-
         }
     }
     if !down {
