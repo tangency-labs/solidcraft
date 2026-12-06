@@ -836,6 +836,7 @@ pub use validation::not_recordable;
 pub use validation::validating;
 pub use validation::validating_recorded;
 pub use validity::SmlibCheck;
+pub use validity::largest_gap;
 pub use validity::Validity;
 pub use validity::smlib_dump_dir;
 pub use validity::validity;
