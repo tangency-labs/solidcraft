@@ -1,0 +1,219 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b6": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b9": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                -20.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 25.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 15.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b5"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b6"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "stitch",
+      "outputs": [
+        "b8"
+      ],
+      "params": {
+        "tolerance": 0.000382947862704909
+      }
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b10"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b11"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b12"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [],
+          "points": [],
+          "tolerance": 0.10677178252031311
+        },
+        "thickness": -3.0
+      }
+    }
+  ],
+  "case": "3458-shell-two-cylinders-joined-by-a-stitched-blend",
+  "expected": {
+    "body_count": 1,
+    "edges": 14,
+    "faces": 10,
+    "method": "Volumes by the divergence theorem with F = (0, 0, z), piece by piece (a horizontal strip between a circle and the blend's rim at z = 0 or z = 40 has no thickness): the cylinders in closed form, the region inside the blend between z = 0 and z = 40 as the integral of z n_z over the record's B-spline plus 40 times its top rim's area (Green's theorem), Gauss-Legendre per knot span. Body: 20 pi 25^2 + 22664.946195067 + 40 x 706.857687329 + 20 pi 15^2 = 104346.328799. Cavity: every face moved 3 inward, the cylinders r 22 over [-17, 0] and r 12 over [40, 57], the blend's offset S - 3 n over the same parameters (the blend leaves both cylinders vertically, its rows 0, 1 and 2, 3 share their x and y, so its offset's rims stay at z = 0 and z = 40): 17 pi 22^2 + (blend offset region) + 17 pi 12^2 = 70164.441162. Quadrature of orders 16 and 24 per span agree to 1e-6 mm3. Shell: 104346.328799 - 70164.441162 = 34181.887637.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcore#3458"
+    ],
+    "valid_after_reimport": true,
+    "vertices": 8,
+    "volume_mm3": 34181.887637,
+    "what": "the issue's script: a cylinder r 25 over z in [-20, 0] and a cylinder r 15 over z in [40, 60], one above the other on one axis, joined by a G1 surface blend from the r 15 cylinder's bottom rim to the r 25 cylinder's top rim and stitched into one closed solid: 5 faces (the blend is a non-rational B-spline, its rims cubic fits of the two circles, up to 3.7e-4 off them, so the two seams carry tolerances of 2.0e-3 and 8.8e-4), shelled 3 mm inward with no face open: the result is the body with a cavity, every face's inward offset (10 faces, 14 edges, 8 vertices in two shells)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true
+  },
+  "records": "3458-shell-two-cylinders-joined-by-a-stitched-blend.bodies.json.gz",
+  "result": [
+    {
+      "made": "b12"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcore#3458"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "copy",
+    "tagged",
+    "stitch",
+    "copy",
+    "tagged",
+    "shell"
+  ],
+  "ungraded": [],
+  "what": "the issue's script: a cylinder r 25 over z in [-20, 0] and a cylinder r 15 over z in [40, 60], one above the other on one axis, joined by a G1 surface blend from the r 15 cylinder's bottom rim to the r 25 cylinder's top rim and stitched into one closed solid: 5 faces (the blend is a non-rational B-spline, its rims cubic fits of the two circles, up to 3.7e-4 off them, so the two seams carry tolerances of 2.0e-3 and 8.8e-4), shelled 3 mm inward with no face open: the result is the body with a cavity, every face's inward offset (10 faces, 14 edges, 8 vertices in two shells)",
+  "why_not": []
+}
