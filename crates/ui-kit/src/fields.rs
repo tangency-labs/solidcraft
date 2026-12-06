@@ -171,10 +171,42 @@ pub fn snap_to_125(raw: f64) -> f64 {
 /// and "2,5" are both 2.5, as a numeric keypad types either depending on the locale. Spaces are
 /// ignored and "−" is a minus, as in egui's own parser. A comma beside a point ("1.234,5") or a
 /// second comma is not guessed at: the text is not a number.
+///
+/// A fraction or mixed number is a number too, as inch sizes are written: "3/4" is 0.75 and
+/// "1 1/2" or "-1 1/2" is 1.5 or -1.5 (the space then parts the whole from the fraction).
 pub fn parse_number(text: &str) -> Option<f64> {
+    if text.contains('/') {
+        return parse_fraction(text);
+    }
     let t: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
     let t = if !t.contains('.') && t.matches(',').count() == 1 { t.replacen(',', ".", 1) } else { t };
     t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// "a/b", "w a/b" or a signed one of those, each part a [`parse_number`]; a zero denominator or
+/// anything more is not a number.
+fn parse_fraction(text: &str) -> Option<f64> {
+    let t = text.trim().replace('\u{2212}', "-");
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, t.as_str()),
+    };
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let (whole, fraction) = match parts.as_slice() {
+        [fraction] => (0.0, *fraction),
+        [whole, fraction] if !whole.contains('/') => (parse_number(whole)?, *fraction),
+        _ => return None,
+    };
+    if fraction.matches('/').count() != 1 {
+        return None;
+    }
+    let (n, d) = fraction.split_once('/')?;
+    let (n, d) = (parse_number(n)?, parse_number(d)?);
+    if d == 0.0 || n < 0.0 || d < 0.0 || whole < 0.0 {
+        return None;
+    }
+    let v = whole + n / d;
+    Some(if negative { -v } else { v }).filter(|v| v.is_finite())
 }
 
 /// Expression editor with the application's existing completion and number-focus behaviour.
@@ -555,6 +587,44 @@ pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut 
         publish(ui, &response, egui::Role::TextInput);
         response
     })
+}
+
+/// A short text typed in place on the canvas (a model note at its callout): it wraps at
+/// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
+/// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
+/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+    let t = Tokens::get();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if !modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl)
+            })
+        });
+    let mut response = egui::ScrollArea::vertical()
+        .id_salt(id.with("scroll"))
+        .max_height(dimension(max_height).max(t.control_height))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id(id)
+                    .hint_text(solidcraft_ui_text::tr_label(hint))
+                    .font(egui::FontId::proportional(t.font_small))
+                    .desired_width(dimension(width))
+                    .desired_rows(1)
+                    .margin(vec2(t.form_inset, t.space_4))
+                    .text_color(t.form_ink)
+                    .background_color(t.input_fill())
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+            )
+        })
+        .inner;
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    publish(ui, &response, egui::Role::TextInput);
+    (response, enter)
 }
 
 /// The viewport owns the field chrome; only the editable text and caret scroll.
@@ -2827,19 +2897,25 @@ pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -
 }
 
 /// A value typed as a sum of numbers (`parse_number` each), added to `now` when it
-/// starts with a sign: "+30" moves the value by 30, "0-5" is −5.
+/// starts with a sign: "+30" moves the value by 30, "0-5" is −5. A term keeps its inner spaces,
+/// so "1 1/2" is the mixed number 1.5 and not "11/2"; spaces after a sign are dropped ("+ 1/4").
 fn relative_number(text: &str, now: f64) -> Option<f64> {
-    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let text = text.trim().replace('\u{2212}', "-");
     let mut total = if text.starts_with(['+', '-']) { now } else { 0.0 };
     let mut term = String::new();
     let mut prev = ' ';
     for c in text.chars() {
-        if (c == '+' || c == '-') && !term.is_empty() && !matches!(prev, 'e' | 'E') {
+        if c.is_whitespace() && matches!(prev, '+' | '-') && term.trim_end().ends_with(['+', '-']) {
+            continue;
+        }
+        if (c == '+' || c == '-') && !term.trim().is_empty() && !matches!(prev, 'e' | 'E') {
             total += parse_number(&term)?;
             term.clear();
         }
         term.push(c);
-        prev = c;
+        if !c.is_whitespace() {
+            prev = c;
+        }
     }
     total += parse_number(&term)?;
     total.is_finite().then_some(total)

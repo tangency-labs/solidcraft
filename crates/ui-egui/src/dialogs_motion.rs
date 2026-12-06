@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
+use solidcraft_engine::kernel::api::record::Vec3;
 use solidcraft_engine::{AutomaticExplode, Session};
 use solidcraft_panel_layout::form::CardDelete;
 
@@ -212,13 +213,24 @@ pub struct StudyPreview {
     base_model: Option<Arc<ModelState>>,
     base_token: Option<u64>,
     states: BTreeMap<ModelStateKey, (Arc<Document>, Model)>,
-    shown_doc: Option<Arc<Document>>,
-    shown_world: Option<Arc<ModelState>>,
+    shown: Option<StudyFrame>,
+}
+
+#[derive(Clone, Debug)]
+struct StudyFrame {
+    doc: Arc<Document>,
+    world: Arc<ModelState>,
+    routes: Vec<(String, Vec<Vec3>)>,
+}
+
+fn shown_study_frame(app: &SolveApp) -> Option<&StudyFrame> {
+    let Kind::Motion(Mo::MotionStudy { preview, .. }) = &app.dialog.as_ref()?.kind else { return None };
+    preview.shown.as_ref()
 }
 
 impl StudyPreview {
     fn clear_shown(&mut self) -> bool {
-        self.shown_doc.take().is_some() | self.shown_world.take().is_some()
+        self.shown.take().is_some()
     }
 
     fn clear(&mut self) -> bool {
@@ -233,18 +245,17 @@ impl StudyPreview {
 /// The placed world shown by the open Motion Study dialog when it previews configuration or
 /// parameter keyframes, `None` when the viewport should draw the live session.
 pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
-    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
-        return None;
-    };
-    preview.shown_world.clone()
+    shown_study_frame(app).map(|frame| frame.world.clone())
 }
 
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
-    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
-        return None;
-    };
-    preview.shown_doc.clone()
+    shown_study_frame(app).map(|frame| frame.doc.clone())
+}
+
+/// The routes of this same frame, including an empty set when an anchor cannot resolve.
+pub(crate) fn preview_routes(app: &SolveApp) -> Option<&[(String, Vec<Vec3>)]> {
+    shown_study_frame(app).map(|frame| frame.routes.as_slice())
 }
 
 impl Mo {
@@ -611,7 +622,7 @@ fn study_model_preview(
     model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
     step: u32,
     preview: &mut StudyPreview,
-) -> Result<(Arc<Document>, Arc<ModelState>), String> {
+) -> Result<StudyFrame, String> {
     let live_model = app.session.model.state();
     let live_token = design_token_hash(app);
     if !preview.base_doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, &app.session.doc))
@@ -680,7 +691,7 @@ fn study_model_preview(
         sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
     }
     let world = sc.world_state().map_err(|e| e.to_string())?;
-    Ok((sc.doc.clone(), world))
+    Ok(StudyFrame { doc: sc.doc.clone(), world, routes: sc.shown_routes() })
 }
 
 /// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
@@ -1099,11 +1110,10 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     if *shown != Some((u64::from(now), key)) {
         if !configs.is_empty() || !model_params.is_empty() {
             match params.and_then(|p| study_model_preview(app, &p, configs, model_params, now, preview)) {
-                Ok((doc, world)) => {
+                Ok(frame) => {
                     restore(app, saved);
                     app.session.pending_poses = None;
-                    preview.shown_doc = Some(doc);
-                    preview.shown_world = Some(world);
+                    preview.shown = Some(frame);
                     app.session.revision += 1;
                     *error = None;
                 }
@@ -2137,6 +2147,8 @@ mod tests {
 
     #[test]
     fn motion_study_preview_swaps_config_geometry_and_restores_on_close() {
+        use solidcraft_engine::geom::Vec3Geom;
+
         let mut h = crate::scenario::Harness::new();
         h.app.run("parameters.add", json!({"name": "span", "expression": "50 mm"})).unwrap();
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
@@ -2187,6 +2199,16 @@ mod tests {
             let max_x = w.bodies.iter().filter_map(|b| b.body.exact_bounds().ok()).map(|b3| b3.max.x).fold(f64::NEG_INFINITY, f64::max);
             (w.bodies.len(), max_x)
         };
+        h.app
+            .run(
+                "route.create",
+                json!({"anchors": [
+                    {"occurrence": "Frame:1", "point": [28, 2, 25]},
+                    {"occurrence": "Arm:1", "point": [10, 5, 25]}
+                ]}),
+            )
+            .unwrap();
+        let original_route = h.app.session.shown_routes();
         let (live_count, live_max_x) = world_bounds(&h.app);
         assert_eq!(live_count, 3);
         assert!((live_max_x - 50.0).abs() < 1e-6, "live doc should be Large (50 mm), got {live_max_x}");
@@ -2217,6 +2239,11 @@ mod tests {
         let (large_count, large_max_x) = world_bounds(&h.app);
         assert_eq!(large_count, 3, "Large config unsuppresses Extra body");
         assert!((large_max_x - 50.0).abs() < 1e-6, "expected 50 mm Large preview, got {large_max_x}");
+
+        let posed_route = preview_routes(&h.app).unwrap();
+        assert_eq!(posed_route.len(), 1);
+        assert!(posed_route[0].1[0].dist(original_route[0].1[0]) < 1e-6, "the grounded anchor stays put");
+        assert!(posed_route[0].1[1].dist(original_route[0].1[1]) > 1.0, "the arm anchor follows the keyed pose");
 
         // Scrubbing back to step 0 hits the Small cache cleanly.
         {

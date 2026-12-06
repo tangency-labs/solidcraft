@@ -20,6 +20,10 @@ pub struct TriMesh {
     pub positions: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
     pub corner_normals: Vec<[Vec3; 3]>,
+    /// Vertex index pairs into `positions` the reader marked as fan diagonals: sides its
+    /// polygon fan split added inside a face, which no surface boundary runs along. Empty
+    /// when the source had no polygons (every face a triangle, or a format without them).
+    pub(crate) fan_diagonals: Vec<[u32; 2]>,
     /// Each side has exactly two incident triangles, running in opposite directions.
     pub(crate) closed: bool,
 }
@@ -133,6 +137,8 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
         positions: reduction.positions.into_iter().map(Vec3::from).collect(),
         triangles: reduction.indices.as_chunks::<3>().0.to_vec(),
         corner_normals: reduction.corner_normals.as_deref().unwrap_or_default().as_chunks::<3>().0.iter().map(|n| n.map(Vec3::from)).collect(),
+        // Reduction re-topologizes the mesh: a marked diagonal no longer names one of its sides.
+        fan_diagonals: Vec::new(),
         // Duplicate cleanup can repair closure; the Ops workflow restores its winding.
         closed: if reduction.removed_duplicate_triangles > 0 { reduction.closed } else { body.is_closed_mesh() },
     };
@@ -142,22 +148,31 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
 /// A mesh with optional independent, finite nonzero shading normals per triangle corner.
 /// Welding and winding repair affect geometric indices; seams never affect connectivity.
 pub fn mesh_body_with_normals(positions: &[Vec3], triangles: &[[u32; 3]], normals: &[[Vec3; 3]]) -> Result<Body> {
-    build_mesh(positions.iter().copied(), triangles, normals.iter().copied())
+    build_mesh(positions.iter().copied(), triangles, normals.iter().copied(), &[])
+}
+
+/// A mesh whose reader marked fan diagonals: vertex index pairs of the sides a polygon fan
+/// split added inside a face (an OBJ's `f` with more than three corners). The marks travel
+/// with the vertices through welding, so the viewport can keep them out of the drawn edges.
+pub fn mesh_body_with_fan_diagonals(positions: &[Vec3], triangles: &[[u32; 3]], normals: &[[Vec3; 3]], fan_diagonals: &[[u32; 2]]) -> Result<Body> {
+    build_mesh(positions.iter().copied(), triangles, normals.iter().copied(), fan_diagonals)
 }
 
 fn build_mesh(
     positions: impl ExactSizeIterator<Item = Vec3> + Clone,
     triangles: &[[u32; 3]],
     normals: impl ExactSizeIterator<Item = [Vec3; 3]> + Clone,
+    fan_diagonals: &[[u32; 2]],
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "mesh_body");
-    weld_mesh(positions, triangles, normals).map(finish_mesh)
+    weld_mesh(positions, triangles, normals, fan_diagonals).map(finish_mesh)
 }
 
 fn weld_mesh(
     positions: impl ExactSizeIterator<Item = Vec3> + Clone,
     triangles: &[[u32; 3]],
     mut normals: impl ExactSizeIterator<Item = [Vec3; 3]> + Clone,
+    fan_diagonals: &[[u32; 2]],
 ) -> Result<TriMesh> {
     if triangles.len() > MAX_TRIANGLES {
         return Err(KernelError::Invalid(format!("mesh with {} triangles (limit {MAX_TRIANGLES})", triangles.len())));
@@ -195,6 +210,20 @@ fn weld_mesh(
         out.triangles.push([a, b, c]);
         if let Some(n) = normal {
             out.corner_normals.push(n);
+        }
+    }
+    // Fan diagonals name the vertices they join, so welding carries them onto the shared
+    // vertices; a pair that welded onto one vertex marks no side and is left out. A fan split
+    // adds fewer diagonals than triangles, so the triangle limit bounds their count too.
+    if fan_diagonals.len() > MAX_TRIANGLES {
+        return Err(KernelError::Invalid(format!("mesh with {} fan diagonals (limit {MAX_TRIANGLES})", fan_diagonals.len())));
+    }
+    for &[a, b] in fan_diagonals {
+        let (Some(&a), Some(&b)) = (remap.get(a as usize), remap.get(b as usize)) else {
+            return Err(KernelError::Invalid("mesh fan diagonal refers to a missing vertex".into()));
+        };
+        if a != b {
+            out.fan_diagonals.push([a, b]);
         }
     }
     drop(remap);
@@ -320,16 +349,28 @@ pub(crate) fn mesh_ray(m: &TriMesh, o: Vec3, d: Vec3) -> Option<(f64, Vec3)> {
 impl Body {
     /// Build from the packed coordinates and corner normals stored in a design.
     pub fn from_packed_mesh(positions: &[[f64; 3]], triangles: &[[u32; 3]], normals: &[[f64; 9]]) -> Result<Self> {
+        Self::from_packed_mesh_with_fan_diagonals(positions, triangles, normals, &[])
+    }
+
+    /// Build from the packed coordinates, corner normals and fan diagonals stored in a design:
+    /// `fan_diagonals` are two vertex indices per diagonal, the sides a polygon fan split added
+    /// inside a face (an OBJ's `f` with more than three corners). Empty when the source had none.
+    pub fn from_packed_mesh_with_fan_diagonals(
+        positions: &[[f64; 3]],
+        triangles: &[[u32; 3]],
+        normals: &[[f64; 9]],
+        fan_diagonals: &[u32],
+    ) -> Result<Self> {
         let positions = positions.iter().copied().map(Vec3::from);
         let normals = normals.iter().map(|&[ax, ay, az, bx, by, bz, cx, cy, cz]| [[ax, ay, az], [bx, by, bz], [cx, cy, cz]].map(Vec3::from));
-        build_mesh(positions, triangles, normals)
+        build_mesh(positions, triangles, normals, fan_diagonals.as_chunks::<2>().0)
     }
 
     /// Make a flat imported body and the same source with shared vertex indices. The source
     /// retains its facet order and winding, so it can be rebuilt or shaded the usual way.
     pub fn from_packed_flat_mesh_indexed(positions: std::sync::Arc<[f64]>, triangles: std::sync::Arc<[u32]>) -> Result<(Self, Vec<f64>, Vec<u32>)> {
         let _span = solidcraft_profile::span("kernel", "mesh_body");
-        let mesh = weld_mesh(positions.as_chunks::<3>().0.iter().copied().map(Vec3::from), triangles.as_chunks::<3>().0, std::iter::empty())?;
+        let mesh = weld_mesh(positions.as_chunks::<3>().0.iter().copied().map(Vec3::from), triangles.as_chunks::<3>().0, std::iter::empty(), &[])?;
         drop(positions);
         drop(triangles);
         let points = mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
@@ -344,6 +385,11 @@ impl Body {
     /// Shading metadata independent of the mesh body's certified geometric triangles.
     pub fn triangle_corner_normals(&self) -> Option<&[[Vec3; 3]]> {
         self.mesh.as_ref().map(|m| m.corner_normals.as_slice())
+    }
+    /// The reader's fan diagonals (vertex index pairs) of a mesh body, empty when its source
+    /// had no polygons whose fan split added sides inside a face.
+    pub fn fan_diagonals(&self) -> Option<&[[u32; 2]]> {
+        self.mesh.as_ref().map(|m| m.fan_diagonals.as_slice())
     }
     /// Does a mesh body enclose a volume (every side shared by two triangles)?
     pub fn is_closed_mesh(&self) -> bool {
@@ -379,6 +425,8 @@ impl Body {
             positions: tm.positions.iter().map(|p| f(*p)).collect(),
             triangles: tm.triangles.clone(),
             corner_normals: tm.corner_normals.iter().map(|n| n.map(normal)).collect(),
+            // A move keeps vertex identity, so the diagonals still name their vertices.
+            fan_diagonals: tm.fan_diagonals.clone(),
             closed: tm.closed,
         };
         if det < 0.0 {

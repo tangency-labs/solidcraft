@@ -7,7 +7,7 @@
 //! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] (alias: inspect) measurements as JSON
 //! solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE] Check Drawing on its drawings; exit 1 on findings
 //! solidcraft-cli script <design.sc> [--out script.json]     the design's history as a command script
-//! solidcraft-cli textconv <design.sc|design.json|drawing.scdwg> a design or drawing file as text, for git diff
+//! solidcraft-cli textconv <design.sc|design.json|drawing.scdwg|template.scdwgt> a design, drawing or template file as text, for git diff
 //! solidcraft-cli export-snapshot <design.sc> --out snapshot.json [--param NAME=VALUE]... [--tolerance MM | --relative-tolerance SHARE] [--body NAME]... [--suppress ID]... [--edits edits.json] [--record]
 //!                                                             the exchange snapshot analysis tools read (docs/formats/exchange-snapshot.md)
 //! solidcraft-cli bench-open <design.sc | part.step> [--parse-only] [--save OUT.sc] [--display LEVEL [--edit NAME EXPR]] [--ops script.json] loading timings as JSON lines
@@ -85,7 +85,7 @@ const USAGE_CHECK: &str = "  solidcraft-cli check <design.sc|script.json> [--dra
 /// `script`'s lines in the usage.
 const USAGE_SCRIPT: &str = "  solidcraft-cli script <design.sc|script.json> [--out script.json]\n      (the design's history as a command script that eval and run replay)\n";
 /// `textconv`'s lines in the usage.
-const USAGE_TEXTCONV: &str = "  solidcraft-cli textconv <design.sc|design.json|drawing.scdwg>\n      (prints a design or drawing file as text for git diff. A container's container.json comes first on one line, then\n       its design or drawing, laid out as a .json save lays it out. Then each other file it holds gets one line with its\n       size and SHA-256. The model cache, the preview and plugin caches are left out, since a save or a plugin writes them afresh. A file it cannot show prints\n       one line with its size and SHA-256 and still exits 0. The user guide's Designs in Git section has the git setup.)\n";
+const USAGE_TEXTCONV: &str = "  solidcraft-cli textconv <design.sc|design.json|drawing.scdwg|template.scdwgt>\n      (prints a design, drawing or template file as text for git diff. A container's container.json comes first on one line, then\n       its design or drawing, laid out as a .json save lays it out. Then each other file it holds gets one line with its\n       size and SHA-256. The model cache, the preview and plugin caches are left out, since a save or a plugin writes them afresh. A file it cannot show prints\n       one line with its size and SHA-256 and still exits 0. The user guide's Designs in Git section has the git setup.)\n";
 /// `export-snapshot`'s lines in the usage.
 const USAGE_EXPORT_SNAPSHOT: &str = "  solidcraft-cli export-snapshot <design.sc> --out snapshot.json [--param NAME=VALUE]... [--tolerance MM | --relative-tolerance SHARE] [--body NAME]... [--suppress ID]... [--edits edits.json] [--record]\n      (the design evaluated at the parameter values given, as the exchange snapshot analysis tools read: parameters, materials,\n       a welded mesh per body with named, typed faces, edges and corners, and the feature timeline; docs/formats/exchange-snapshot.md.\n       --suppress F<ID> rebuilds without that feature; --edits applies a JSON array of edits (suppress, partition, split_face) after it. VALUE is a number in the parameter's\n       own unit or an expression (`3 cm`, `width / 2`); --tolerance is the chord tolerance in mm, --relative-tolerance a share\n       of each body's size (default 2e-4); --body keeps only the bodies named; --record adds each body's exact B-rep; the JSON is the same bytes for the same input)\n";
 /// `bench-open`'s lines in the usage.
@@ -658,13 +658,20 @@ fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Res
 /// the session keeps.
 fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validation: solidcraft_engine::kernel::Validation) -> Result<Session, String> {
     let mut s = read_session(path, check, validation)?;
-    // An import's SMLib check of its parts runs on beside the read, as a window wants: the CLI
-    // reports the design as checked, so the same file says the same every run (#5727).
+    settle_import_checks(&mut s);
+    Ok(s)
+}
+
+/// Wait for the imports' SMLib checks of their parts that are still running, and take what they
+/// found. An import's check runs on beside the read, as a window wants: the CLI reports the
+/// design as checked, so the same file says the same every run (#5727), and saves it so, as
+/// `file.save_as` keeps no model cache while a check runs (#20133): a design saved then is
+/// rebuilt in full every time it opens.
+fn settle_import_checks(s: &mut Session) {
     for (_, checks) in s.model.running_import_checks() {
         checks.wait();
     }
     s.settle_import_checks();
-    Ok(s)
 }
 
 fn read_session(
@@ -999,6 +1006,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     } else {
         (open_overriding(base, path, check, validation, "run", &overrides, &mut lost)?, None)
     };
+    // The checks of what the script imported end before anything is checked, written or
+    // measured, as those of the design it opened did (`load_with`).
+    settle_import_checks(&mut s);
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
@@ -1910,6 +1920,7 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     };
     let v = s.execute(id, &p).map_err(|e| e.to_string())?;
     if let Some(path) = save {
+        settle_import_checks(&mut s);
         warn_if_open_elsewhere(path);
         let reply = s.execute("file.save_as", &json!({"path": path})).map_err(|e| e.to_string())?;
         print_file_warnings(path, &reply);
@@ -2465,6 +2476,38 @@ mod tests {
         drop(open);
         assert_eq!(rx.recv().ok(), Some(false), "loaded with the check ended");
         loading.join().unwrap();
+    }
+
+    /// A design saved after a STEP insert keeps its model cache, which `file.save_as` leaves out
+    /// while the import's check of its parts still runs (#20133): `run` and `exec` wait for the
+    /// check before they save, as `load` waits for the checks of the design it opens (#5727), so
+    /// the design they save does not rebuild in full every time it opens.
+    #[test]
+    fn a_design_saved_after_a_step_insert_waits_for_its_check_and_keeps_its_model() {
+        let step = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.step", std::process::id())));
+        let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
+        // A cached import would come back checked: this insert must make its own check.
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let mut built = Session::default();
+        built.execute("solid.box", &json!({"length": 11, "width": 21, "height": 31})).unwrap();
+        built.execute("file.export", &json!({"path": step.0.to_string_lossy()})).unwrap();
+        // The check is held open while the insert and the save run on another thread.
+        let open = solidcraft_engine::kernel::ImportChecks::hold_open_for_tests();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (file, out) = (step.0.to_string_lossy().into_owned(), design.0.to_string_lossy().into_owned());
+        let saving = std::thread::spawn(move || {
+            let mut s = Session::default();
+            s.execute("file.insert_step", &json!({"path": file})).unwrap();
+            super::settle_import_checks(&mut s);
+            tx.send(s.execute("file.save_as", &json!({"path": out})).unwrap()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "the save waits for the import's check");
+        drop(open);
+        let reply = rx.recv().unwrap();
+        saving.join().unwrap();
+        assert!(!reply.to_string().contains("Model cache not saved"), "{reply}");
+        let bytes = std::fs::read(&design.0).unwrap();
+        assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_some(), "saved with its model cache");
     }
 
     /// A body left out of an export is named on its own line, with why, and the line is the same

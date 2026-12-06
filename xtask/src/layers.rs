@@ -76,7 +76,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
-    // weld symbols and their drawing, on geom's shapes
+    // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
     // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
     ("smlib", Class::Layer(1)),
@@ -172,6 +172,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-plastic"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
+    &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
 ];

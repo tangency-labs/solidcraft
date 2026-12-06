@@ -187,6 +187,23 @@ impl KeptMeshes {
         self.kept.drain(..first);
     }
 
+    /// The heap the kept meshes hold, as [`buffer_bytes`] counts it.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Lets go of the oldest meshes until those kept hold at most `most` bytes.
+    pub(crate) fn trim(&mut self, most: usize) {
+        let mut first = 0;
+        while self.bytes > most
+            && let Some(old) = self.kept.get(first)
+        {
+            self.bytes -= old.bytes;
+            first += 1;
+        }
+        self.kept.drain(..first);
+    }
+
     /// Lets go of the meshes of bodies `state` no longer holds as they were.
     pub(crate) fn only_of(&mut self, state: &ModelState) {
         let cells: std::collections::BTreeSet<usize> = state.bodies.iter().map(cell_of).collect();
