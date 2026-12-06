@@ -7,10 +7,10 @@ use super::{WeldStatus, follow_picks, follow_weld, size_that_fits};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::WeldBuildRefusal;
 use crate::weld_fusion::FusionRefusal;
+use crate::weld_motion_tests::{UP, face_at};
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
-use crate::weld_motion_tests::{UP, face_at};
 use crate::{Model, ModelBody, ModelState};
 
 /// The design of `features`, evaluated.

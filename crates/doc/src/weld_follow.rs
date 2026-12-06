@@ -140,7 +140,11 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         // the face split into pieces: each is offered, none is taken (jyviko, #15130)
         let faces = faces_with_stem(part, &name);
         return Err(if faces.len() > 1 {
-            WeldStatus::Ambiguous { why: format!("face `{name}` of part `{part_name}` is split into {} pieces", faces.len()), part: part_name.to_owned(), faces }
+            WeldStatus::Ambiguous {
+                why: format!("face `{name}` of part `{part_name}` is split into {} pieces", faces.len()),
+                part: part_name.to_owned(),
+                faces,
+            }
         } else {
             WeldStatus::Lost(format!("face `{name}` of part `{part_name}` is gone"))
         });
