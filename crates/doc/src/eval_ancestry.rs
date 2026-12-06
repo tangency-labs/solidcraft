@@ -145,9 +145,9 @@ impl std::fmt::Debug for Ancestry {
 /// session does not keep the numbers of every solid it ever made.
 const MOST_SOLIDS: usize = 1 << 18;
 
-/// The bytes a body is charged: measured when made, or measured now.
+/// The bytes a body is charged: its exact geometry plus any populated display caches.
 fn bytes_of(b: &ModelBody) -> usize {
-    if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }
+    b.retained_bytes()
 }
 
 impl Ancestry {

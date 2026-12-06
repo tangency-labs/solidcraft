@@ -79,6 +79,9 @@ impl Movable {
 pub(crate) struct Placing {
     movable: std::sync::OnceLock<Movable>,
     identity: std::sync::OnceLock<std::sync::Arc<crate::history::History>>,
+    /// Cached [`brep_retained_bytes`] of the record this `Placing` describes (shared by clones
+    /// and lazily placed copies, never reused for a held body's topology-only estimate).
+    record_bytes: std::sync::OnceLock<usize>,
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`crate::rigor::Rigor::Fast`] and has not proved ([`Body::unchecked_faces`]); empty: every
     /// face is proved, as every body was before the setting. Kept here, on the application's
@@ -108,6 +111,8 @@ pub(crate) struct LazyMove {
     motion: crate::placement::Rigid,
     matrix: [[f64; 4]; 4],
     made: std::sync::OnceLock<std::sync::Arc<Brep>>,
+    /// Cached [`brep_retained_bytes`] of `made` once materialized.
+    made_bytes: std::sync::OnceLock<usize>,
 }
 
 impl LazyMove {
@@ -118,7 +123,7 @@ impl LazyMove {
         motion: crate::placement::Rigid,
         matrix: [[f64; 4]; 4],
     ) -> LazyMove {
-        LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new() }
+        LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new(), made_bytes: std::sync::OnceLock::new() }
     }
 
     fn record(&self) -> &std::sync::Arc<Brep> {
@@ -642,6 +647,13 @@ pub struct EdgeInfo {
     pub length: f64,
 }
 
+impl EdgeInfo {
+    /// Retained heap bytes of this edge summary and its polyline points.
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<EdgeInfo>().saturating_add(std::mem::size_of_val(self.points.as_slice()))
+    }
+}
+
 /// A B-rep face.
 #[derive(Clone, Debug, Serialize)]
 pub struct FaceInfo {
@@ -947,11 +959,23 @@ impl SurfaceKind {
 
 /// A record prepared for hidden lines with [`OUTLINE_TRIM_SAMPLES`], or why it could not be.
 #[derive(Default)]
-pub(crate) struct OutlinePrep(std::sync::OnceLock<Option<crate::hlr::Prepared>>);
+pub(crate) struct OutlinePrep {
+    prepared: std::sync::OnceLock<Option<crate::hlr::Prepared>>,
+    bytes: std::sync::OnceLock<usize>,
+}
+
+impl OutlinePrep {
+    fn retained_bytes(&self) -> usize {
+        let Some(Some(prep)) = self.prepared.get() else {
+            return 0;
+        };
+        *self.bytes.get_or_init(|| prep.heap_bytes())
+    }
+}
 
 impl std::fmt::Debug for OutlinePrep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.get().is_some() { "OutlinePrep(made)" } else { "OutlinePrep" })
+        f.write_str(if self.prepared.get().is_some() { "OutlinePrep(made)" } else { "OutlinePrep" })
     }
 }
 
@@ -978,7 +1002,7 @@ impl Body {
     /// for a mesh body and when the record cannot be prepared.
     pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
         self.outline
-            .0
+            .prepared
             .get_or_init(|| {
                 if self.is_mesh() {
                     return None;
@@ -2952,21 +2976,85 @@ impl Body {
         self.measured_volume()
     }
 
-    /// Rough heap footprint, for the evaluation cache's byte budget: the B-rep topology is what
-    /// makes a kept timeline snapshot expensive, so it dominates the estimate. A body another
-    /// kernel holds is counted by the topology its kernel gives ([`Body::topology`]), with no
-    /// record made for it.
+    /// Retained heap footprint, for the evaluation cache's byte budget: combines the B-rep
+    /// topology baseline with actual NURBS/curve/pcurve/record buffers (cached once per record)
+    /// plus any populated side caches (`ray_faces`, `outline`, `meshes`, materialized
+    /// `LazyMove::made`, and split polylines). A body another kernel holds without an exported
+    /// record is weighed from its topology without exporting its record.
     pub fn retained_bytes(&self) -> usize {
         if let Some(m) = &self.mesh {
             return m
                 .positions
                 .len()
-                .saturating_mul(24)
-                .saturating_add(m.triangles.len().saturating_mul(12))
-                .saturating_add(m.corner_normals.len().saturating_mul(72));
+                .saturating_mul(std::mem::size_of::<Vec3>())
+                .saturating_add(m.triangles.len().saturating_mul(std::mem::size_of::<[u32; 3]>()))
+                .saturating_add(m.corner_normals.len().saturating_mul(std::mem::size_of::<[Vec3; 3]>()))
+                .saturating_add(self.memo_bytes())
+                .saturating_add(self.splits_bytes());
         }
-        let topology = self.topology();
-        topology.face_count() * 2048 + topology.loop_places() * (512 + 96)
+        let record_bytes = match &self.record {
+            RecordCell::Ready(r) => *self.placing.record_bytes.get_or_init(|| brep_retained_bytes(r)),
+            RecordCell::Moved(m) => {
+                let source_bytes = *self.placing.record_bytes.get_or_init(|| brep_retained_bytes(m.source()));
+                let made_bytes = m
+                    .made
+                    .get()
+                    .filter(|made| !std::sync::Arc::ptr_eq(made, m.source()))
+                    .map_or(0, |made| *m.made_bytes.get_or_init(|| brep_retained_bytes(made)));
+                source_bytes.saturating_add(made_bytes)
+            }
+            RecordCell::Held(h) => h.made_record_bytes(brep_retained_bytes).unwrap_or_else(|| {
+                h.cached_topology_bytes(|| {
+                    let topology = self.topology();
+                    topology_floor_bytes(topology.face_count(), topology.loop_places())
+                })
+            }),
+        };
+        record_bytes
+            .saturating_add(self.ray_faces_bytes())
+            .saturating_add(self.outline.retained_bytes())
+            .saturating_add(self.memo_bytes())
+            .saturating_add(self.splits_bytes())
+    }
+
+    fn ray_faces_bytes(&self) -> usize {
+        let Ok(slot) = self.ray_faces.0.try_lock() else {
+            return 0;
+        };
+        let Some(kept) = slot.as_ref() else {
+            return 0;
+        };
+        let (faces, _) = &**kept;
+        std::mem::size_of::<(crate::blend::Faces, f64)>().saturating_add(faces.rec.faces.len().saturating_mul(std::mem::size_of::<Option<bool>>()))
+    }
+
+    fn memo_bytes(&self) -> usize {
+        let Some(memo) = self.meshes.as_deref() else {
+            return 0;
+        };
+        let mut total = std::mem::size_of::<MeshMemo>();
+        if let Ok(made) = memo.made.try_lock() {
+            for (_, m) in made.iter() {
+                total = total.saturating_add(mesh_retained_bytes(m));
+            }
+        }
+        if let Some(plans) = &memo.plans
+            && let Ok(kept) = plans.try_lock()
+        {
+            for (_, p) in kept.iter() {
+                total = total.saturating_add(tess_plan_retained_bytes(p));
+            }
+        }
+        total
+    }
+
+    fn splits_bytes(&self) -> usize {
+        self.splits.as_deref().map_or(0, |splits| {
+            splits
+                .iter()
+                .map(|line| std::mem::size_of::<Vec<Vec3>>().saturating_add(std::mem::size_of_val(line.as_slice())))
+                .fold(0, usize::saturating_add)
+        })
     }
 
     /// The body's triangles, `t` from its exact surfaces: SolidCraft's one mesher (the planner,
@@ -4654,6 +4742,14 @@ fn edge_chord(e: &brep::Edge, chord: f64) -> f64 {
 pub struct EdgeLines(Vec<(usize, Vec<Vec3>)>);
 
 impl EdgeLines {
+    /// Retained heap bytes of all stored edge polylines.
+    pub fn retained_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(_, pts)| std::mem::size_of::<(usize, Vec<Vec3>)>().saturating_add(std::mem::size_of_val(pts.as_slice())))
+            .fold(0, usize::saturating_add)
+    }
+
     /// The edge nearest `p` (the first of equally near ones), or `None` when there is none or
     /// `p` is not a finite point.
     pub fn nearest(&self, p: Vec3) -> Option<usize> {
@@ -5033,4 +5129,240 @@ pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
 /// solidcore-ops' closest points, field for field.
 fn members_closest(c: solidcore_ops::measure::MembersClosest) -> solidcraft_kernel_api::MembersClosest {
     solidcraft_kernel_api::MembersClosest { distance: c.distance, from: c.from, to: c.to }
+}
+
+/// Topology-only byte floor used for held bodies without an exported record and as the base of
+/// [`brep_retained_bytes`].
+fn topology_floor_bytes(face_count: usize, loop_places: usize) -> usize {
+    face_count.saturating_mul(2048).saturating_add(loop_places.saturating_mul(512 + 96))
+}
+
+/// Retained heap bytes of an indexed display [`Mesh`].
+pub fn mesh_retained_bytes(m: &Mesh) -> usize {
+    use std::mem::{size_of, size_of_val};
+    let edges: usize = m.edges.iter().map(|e| size_of::<Vec<Vec3>>().saturating_add(size_of_val(e.as_slice()))).fold(0, usize::saturating_add);
+    let edge_faces: usize =
+        m.edge_faces.iter().map(|ef| size_of::<Vec<u32>>().saturating_add(size_of_val(ef.as_slice()))).fold(0, usize::saturating_add);
+    size_of::<Mesh>()
+        .saturating_add(size_of_val(m.positions.as_slice()))
+        .saturating_add(size_of_val(m.normals.as_slice()))
+        .saturating_add(size_of_val(m.triangles.as_slice()))
+        .saturating_add(size_of_val(m.tri_face.as_slice()))
+        .saturating_add(edges)
+        .saturating_add(m.seams.len())
+        .saturating_add(m.smooth_edges.len())
+        .saturating_add(m.sharp_edges.len())
+        .saturating_add(edge_faces)
+}
+
+/// Retained heap bytes of a display [`solidcraft_geom::tess::TessPlan`].
+pub fn tess_plan_retained_bytes(plan: &solidcraft_geom::tess::TessPlan) -> usize {
+    use solidcraft_geom::tess::{EvalSurface, FacePlan, TessPlan};
+    use std::mem::{size_of, size_of_val};
+    let surfaces: usize = plan
+        .surfaces
+        .iter()
+        .map(|s| {
+            let extra = match s {
+                EvalSurface::Plane { .. } => 0,
+                EvalSurface::Nurbs { knots, ctrl, .. } => {
+                    size_of_val(knots[0].as_slice()).saturating_add(size_of_val(knots[1].as_slice())).saturating_add(size_of_val(ctrl.as_slice()))
+                }
+                EvalSurface::Revolved { profile, .. } => size_of_val(profile.knots.as_slice()).saturating_add(size_of_val(profile.ctrl.as_slice())),
+            };
+            size_of::<EvalSurface>().saturating_add(extra)
+        })
+        .fold(0, usize::saturating_add);
+    let faces: usize = plan
+        .faces
+        .iter()
+        .map(|f| {
+            size_of::<FacePlan>()
+                .saturating_add(size_of_val(f.uv.as_slice()))
+                .saturating_add(size_of_val(f.fixed.as_slice()))
+                .saturating_add(size_of_val(f.normals.as_slice()))
+                .saturating_add(size_of_val(f.triangles.as_slice()))
+                .saturating_add(size_of_val(f.poles.as_slice()))
+        })
+        .fold(0, usize::saturating_add);
+    let edges: usize = plan.edges.iter().map(|e| size_of::<Vec<Vec3>>().saturating_add(size_of_val(e.as_slice()))).fold(0, usize::saturating_add);
+    let edge_faces: usize =
+        plan.edge_faces.iter().map(|ef| size_of::<Vec<u32>>().saturating_add(size_of_val(ef.as_slice()))).fold(0, usize::saturating_add);
+    size_of::<TessPlan>().saturating_add(surfaces).saturating_add(faces).saturating_add(edges).saturating_add(edge_faces)
+}
+
+/// Retained bytes of a portable B-rep record: topology baseline plus actual NURBS control points,
+/// knot vectors, trim pcurves, 3D curves, procedural blend/sweep definitions, and entity buffers.
+fn brep_retained_bytes(brep: &Brep) -> usize {
+    use std::mem::{size_of, size_of_val};
+    let mut loop_places = 0usize;
+    let mut heap = size_of::<Brep>().saturating_add(size_of_val(brep.vertices.as_slice()));
+    for region in &brep.regions {
+        heap = heap.saturating_add(size_of::<brep::Region>()).saturating_add(size_of_val(region.shells.as_slice()));
+    }
+    for shell in &brep.shells {
+        heap = heap.saturating_add(size_of::<Shell>());
+        match shell {
+            Shell::Faces { faces, wires } => {
+                heap = heap.saturating_add(size_of_val(faces.as_slice())).saturating_add(size_of_val(wires.as_slice()));
+            }
+            Shell::Wire { edges } => {
+                heap = heap.saturating_add(size_of_val(edges.as_slice()));
+            }
+            Shell::Vertex { .. } => {}
+        }
+    }
+    for face in &brep.faces {
+        heap = heap
+            .saturating_add(size_of::<brep::Face>())
+            .saturating_add(surface_heap_bytes(&face.surface))
+            .saturating_add(face.nurbs.as_ref().map_or(0, surface_heap_bytes))
+            .saturating_add(size_of_val(face.loops.as_slice()));
+        for lp in &face.loops {
+            match lp {
+                Loop::Edges { edges } => {
+                    loop_places = loop_places.saturating_add(edges.len());
+                    heap = heap.saturating_add(size_of_val(edges.as_slice()));
+                    for oe in edges {
+                        heap = heap.saturating_add(curve2_heap_bytes(&oe.pcurve));
+                    }
+                }
+                Loop::Vertex { .. } => {
+                    loop_places = loop_places.saturating_add(1);
+                }
+            }
+        }
+    }
+    for edge in &brep.edges {
+        heap = heap
+            .saturating_add(size_of::<brep::Edge>())
+            .saturating_add(curve_heap_bytes(&edge.curve))
+            .saturating_add(edge.nurbs.as_ref().map_or(0, curve_heap_bytes))
+            .saturating_add(size_of_val(edge.uses.as_slice()));
+    }
+    topology_floor_bytes(brep.faces.len(), loop_places).saturating_add(heap)
+}
+
+fn curve2_heap_bytes(c: &brep::Curve2) -> usize {
+    use std::mem::size_of_val;
+    match c {
+        brep::Curve2::Spline { knots, points } => size_of_val(knots.as_slice()).saturating_add(size_of_val(points.as_slice())),
+        brep::Curve2::RationalSpline { knots, homogeneous } => size_of_val(knots.as_slice()).saturating_add(size_of_val(homogeneous.as_slice())),
+    }
+}
+
+fn curve_heap_bytes(c: &Curve) -> usize {
+    use std::mem::{size_of, size_of_val};
+    match c {
+        Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } => 0,
+        Curve::Polyline { points } => size_of_val(points.as_slice()),
+        Curve::Spline { knots, points } => size_of_val(knots.as_slice()).saturating_add(size_of_val(points.as_slice())),
+        Curve::RationalSpline { knots, homogeneous } => size_of_val(knots.as_slice()).saturating_add(size_of_val(homogeneous.as_slice())),
+        Curve::SurfaceIntersection { surfaces, leader, .. } => size_of::<Surface>()
+            .saturating_mul(2)
+            .saturating_add(size_of::<Curve>())
+            .saturating_add(surface_heap_bytes(&surfaces[0]))
+            .saturating_add(surface_heap_bytes(&surfaces[1]))
+            .saturating_add(curve_heap_bytes(leader)),
+    }
+}
+
+fn surface_heap_bytes(s: &Surface) -> usize {
+    use std::mem::{size_of, size_of_val};
+    match s {
+        Surface::Plane { .. }
+        | Surface::PlaneThrough { .. }
+        | Surface::Cylinder { .. }
+        | Surface::Cone { .. }
+        | Surface::Sphere { .. }
+        | Surface::Torus { .. }
+        | Surface::BallPatch { .. } => 0,
+        Surface::Spline { u_knots, v_knots, points } => {
+            let pts: usize = points.iter().map(|row| size_of_val(row.as_slice())).fold(0, usize::saturating_add);
+            size_of_val(u_knots.as_slice())
+                .saturating_add(size_of_val(v_knots.as_slice()))
+                .saturating_add(size_of_val(points.as_slice()))
+                .saturating_add(pts)
+        }
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            let pts: usize = homogeneous.iter().map(|row| size_of_val(row.as_slice())).fold(0, usize::saturating_add);
+            size_of_val(u_knots.as_slice())
+                .saturating_add(size_of_val(v_knots.as_slice()))
+                .saturating_add(size_of_val(homogeneous.as_slice()))
+                .saturating_add(pts)
+        }
+        Surface::PlacedRevolution { profile, .. } => size_of::<Curve>().saturating_add(curve_heap_bytes(profile)),
+        Surface::Blend { definition } => size_of::<brep::blend::BlendDefinition>().saturating_add(blend_definition_heap_bytes(definition)),
+        Surface::Sweep { definition } => size_of::<brep::sweep::SweepDefinition>().saturating_add(sweep_definition_heap_bytes(definition)),
+    }
+}
+
+fn nurbs_curve_record_heap_bytes(c: &brep::blend::NurbsCurveRecord) -> usize {
+    use std::mem::size_of_val;
+    size_of_val(c.knots.as_slice())
+        .saturating_add(size_of_val(c.points.as_slice()))
+        .saturating_add(c.weights.as_ref().map_or(0, |w| size_of_val(w.as_slice())))
+}
+
+fn nurbs_surface_record_heap_bytes(s: &brep::blend::NurbsSurfaceRecord) -> usize {
+    use std::mem::size_of_val;
+    size_of_val(s.u_knots.as_slice())
+        .saturating_add(size_of_val(s.v_knots.as_slice()))
+        .saturating_add(size_of_val(s.points.as_slice()))
+        .saturating_add(s.weights.as_ref().map_or(0, |w| size_of_val(w.as_slice())))
+}
+
+fn support_record_heap_bytes(s: &brep::blend::SupportRecord) -> usize {
+    match s {
+        brep::blend::SupportRecord::Nurbs { form, .. } => nurbs_surface_record_heap_bytes(form),
+        brep::blend::SupportRecord::Blend(b) => {
+            std::mem::size_of::<brep::blend::ProceduralBlendRecord>().saturating_add(procedural_blend_record_heap_bytes(b))
+        }
+    }
+}
+
+fn procedural_blend_record_heap_bytes(b: &brep::blend::ProceduralBlendRecord) -> usize {
+    blend_def_record_heap_bytes(&b.definition).saturating_add(nurbs_surface_record_heap_bytes(&b.net))
+}
+
+fn blend_def_record_heap_bytes(d: &brep::blend::BlendDefinitionRecord) -> usize {
+    let radius = match &d.radius {
+        brep::blend::RadiusRecord::Law(c) => nurbs_curve_record_heap_bytes(c),
+        brep::blend::RadiusRecord::Constant { .. } | brep::blend::RadiusRecord::Edge | brep::blend::RadiusRecord::EqualSetback => 0,
+    };
+    support_record_heap_bytes(&d.supports[0])
+        .saturating_add(support_record_heap_bytes(&d.supports[1]))
+        .saturating_add(radius)
+        .saturating_add(nurbs_curve_record_heap_bytes(&d.leader))
+        .saturating_add(nurbs_curve_record_heap_bytes(&d.seeds[0]))
+        .saturating_add(nurbs_curve_record_heap_bytes(&d.seeds[1]))
+}
+
+fn blend_definition_heap_bytes(d: &brep::blend::BlendDefinition) -> usize {
+    use std::mem::size_of;
+    match d {
+        brep::blend::BlendDefinition::Procedural(p) => size_of::<brep::blend::BlendDefinitionRecord>().saturating_add(blend_def_record_heap_bytes(p)),
+        brep::blend::BlendDefinition::ExactRound(e) => size_of::<brep::blend::ExactRoundDefinition>()
+            .saturating_add(support_record_heap_bytes(&e.supports[0]))
+            .saturating_add(support_record_heap_bytes(&e.supports[1]))
+            .saturating_add(e.leader.as_ref().map_or(0, nurbs_curve_record_heap_bytes)),
+        brep::blend::BlendDefinition::Offset(o) => {
+            size_of::<brep::blend::OffsetDefinitionRecord>().saturating_add(nurbs_surface_record_heap_bytes(&o.base))
+        }
+        brep::blend::BlendDefinition::BlendOffset(o) => {
+            size_of::<brep::blend::BlendOffsetRecord>().saturating_add(procedural_blend_record_heap_bytes(&o.blend))
+        }
+    }
+}
+
+fn sweep_definition_heap_bytes(d: &brep::sweep::SweepDefinition) -> usize {
+    use std::mem::size_of_val;
+    let law = match &d.motion {
+        brep::sweep::SweepMotion::Screw { law: Some(l), .. } => size_of_val(l.angles.as_slice()).saturating_add(size_of_val(l.offsets.as_slice())),
+        brep::sweep::SweepMotion::Screw { law: None, .. } => 0,
+    };
+    curve_heap_bytes(&d.profile)
+        .saturating_add(size_of_val(d.stations.as_slice()))
+        .saturating_add(size_of_val(d.half_angles.as_slice()))
+        .saturating_add(law)
 }

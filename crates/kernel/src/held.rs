@@ -25,6 +25,10 @@ pub(crate) struct HeldCell {
     /// The topology the kernel gave, numbered into canonical order, once asked for; `None` when
     /// it gives none or gives one that does not hold together (the record answers then).
     topology: OnceLock<Option<(crate::topology::Topology, crate::topology::Numbering)>>,
+    /// Cached topology-only byte estimate before any record export.
+    topology_bytes: OnceLock<usize>,
+    /// Cached record byte footprint once the record has been exported.
+    record_bytes: OnceLock<usize>,
 }
 
 impl std::fmt::Debug for HeldCell {
@@ -35,7 +39,14 @@ impl std::fmt::Debug for HeldCell {
 
 impl HeldCell {
     pub(crate) fn new(body: Arc<dyn HeldBody>) -> HeldCell {
-        HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0), topology: OnceLock::new() }
+        HeldCell {
+            body,
+            made: OnceLock::new(),
+            reads: AtomicU64::new(0),
+            topology: OnceLock::new(),
+            topology_bytes: OnceLock::new(),
+            record_bytes: OnceLock::new(),
+        }
     }
 
     /// The body's topology in canonical indices, walked once from what its kernel gives
@@ -102,6 +113,18 @@ impl HeldCell {
     /// Whether the record was made.
     pub(crate) fn made(&self) -> bool {
         self.made.get().is_some()
+    }
+
+    /// Cached byte size of the exported record if it was already materialized, without triggering
+    /// an export or counting a read.
+    pub(crate) fn made_record_bytes(&self, measure: impl FnOnce(&Brep) -> usize) -> Option<usize> {
+        let (rec, _) = self.made.get()?;
+        Some(*self.record_bytes.get_or_init(|| measure(rec)))
+    }
+
+    /// Cached topology-only byte estimate before any record export.
+    pub(crate) fn cached_topology_bytes(&self, measure: impl FnOnce() -> usize) -> usize {
+        *self.topology_bytes.get_or_init(measure)
     }
 
     /// How many times the record was read.

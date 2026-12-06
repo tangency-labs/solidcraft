@@ -2931,8 +2931,8 @@ fn shell_of_a_disc_rounded_smaller_than_the_wall() {
     }
 }
 
-/// The cache-budget estimate counts faces and edge uses on the record: 2048 bytes a face and
-/// 512 + 96 an edge use.
+/// The cache-budget estimate includes the topology baseline (2048 bytes a face and 512 + 96 an
+/// edge use) plus the actual record geometry buffers.
 #[test]
 fn retained_bytes_matches_the_iterator_counts() {
     let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
@@ -2942,8 +2942,103 @@ fn retained_bytes_matches_the_iterator_counts() {
         let r = body.record();
         let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
         let walked = r.faces.len() * 2048 + uses * (512 + 96);
-        assert_eq!(body.retained_bytes(), walked);
+        assert!(body.retained_bytes() > walked, "record geometry buffers must add to the topology baseline");
     }
+}
+
+/// #27299: `Body::retained_bytes()` reflects actual NURBS control point and knot buffers in the
+/// portable B-rep record rather than only the fixed `faces * 2048 + loop_places * 608` floor.
+#[test]
+fn retained_bytes_counts_nurbs_control_points_and_knots() {
+    use solidcore_record::brep::Surface;
+
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let base_bytes = block.retained_bytes();
+    let r = block.record();
+    let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
+    let topology_floor = r.faces.len() * 2048 + uses * (512 + 96);
+
+    let mut rec = r.clone();
+    let [[u0, u1], [v0, v1]] = rec.faces[0].domain;
+    let n = 64usize;
+    let clamped_linear = |a: f64, b: f64| {
+        let mut k = Vec::with_capacity(n + 2);
+        k.push(a);
+        for i in 0..n {
+            k.push(a + (b - a) * (i as f64) / ((n - 1) as f64));
+        }
+        k.push(b);
+        k
+    };
+    let homogeneous = vec![vec![[0.0, 0.0, 0.0, 1.0]; n]; n];
+    rec.faces[0].surface = Surface::RationalSpline { u_knots: clamped_linear(u0, u1), v_knots: clamped_linear(v0, v1), homogeneous };
+    rec.faces[0].nurbs = None;
+
+    let nurbs_body = Body::from_record(rec).unwrap();
+    let expected_grid_bytes = n * n * std::mem::size_of::<[f64; 4]>() + 2 * (n + 2) * std::mem::size_of::<f64>();
+    assert!(
+        nurbs_body.retained_bytes() >= base_bytes + expected_grid_bytes,
+        "NURBS surface grid ({expected_grid_bytes} B) must be reflected: base={base_bytes}, nurbs={}",
+        nurbs_body.retained_bytes()
+    );
+    assert!(nurbs_body.retained_bytes() > 5 * topology_floor);
+}
+
+/// #27299: `Body::retained_bytes()` accounts for cached meshes, plans, prepared outlines,
+/// ray-casting face data, and materialized `LazyMove::made` records without forcing lazy work.
+#[test]
+fn retained_bytes_counts_cached_meshes_outline_ray_faces_and_lazy_move() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let base = block.retained_bytes();
+
+    // Cached display mesh & plan on `MeshMemo`.
+    let memo_mesh = block.clone().keeping_meshes();
+    let tol = display_tolerance(memo_mesh.size());
+    let mesh = memo_mesh.mesh(&tol).unwrap();
+    assert!(
+        memo_mesh.retained_bytes() >= base + mesh_retained_bytes(&mesh),
+        "memoized mesh must be counted: base={base}, memo={}",
+        memo_mesh.retained_bytes()
+    );
+
+    let memo_plan = block.clone().keeping_plans();
+    let plan = memo_plan.mesh_plan(&tol).unwrap();
+    assert!(
+        memo_plan.retained_bytes() >= base + tess_plan_retained_bytes(&plan),
+        "memoized tessellation plan must be counted: base={base}, memo={}",
+        memo_plan.retained_bytes()
+    );
+
+    // Cached prepared outline (`Body::outline`).
+    let outlined = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let b0 = outlined.retained_bytes();
+    let prep = outlined.outline_prepared().expect("box outline prepares");
+    assert!(
+        outlined.retained_bytes() >= b0 + prep.heap_bytes(),
+        "prepared outline must be counted: before={b0}, after={}",
+        outlined.retained_bytes()
+    );
+
+    // Cached ray faces (`Body::ray_faces`).
+    let rayed = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let b0 = rayed.retained_bytes();
+    let _ = rayed.fire_ray(Vec3::new(20.0, 15.0, 50.0), Vec3::new(0.0, 0.0, -1.0)).unwrap();
+    assert!(rayed.retained_bytes() > b0, "populated ray_faces must be counted");
+
+    // `LazyMove`: must not materialize on `retained_bytes()`, and must count `made` once materialized.
+    let translate = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+    let moved = transform_matrix(&block, translate).unwrap();
+    assert!(!moved.lazy_move_made());
+    let lazy_before = moved.retained_bytes();
+    assert!(!moved.lazy_move_made(), "retained_bytes() must not materialize LazyMove");
+    assert_eq!(lazy_before, base);
+    let _ = moved.record();
+    assert!(moved.lazy_move_made());
+    assert!(
+        moved.retained_bytes() >= lazy_before + base,
+        "materialized LazyMove::made must be counted: before={lazy_before}, after={}",
+        moved.retained_bytes()
+    );
 }
 
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was

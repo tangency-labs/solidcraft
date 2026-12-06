@@ -687,6 +687,71 @@ impl ModelBody {
             .clone()
     }
 
+    /// Whether any display/picking cache cell (`mesh`, `plan`, `plan_mesh`, `edge_lines`,
+    /// `blend_edge_lines`, `cam_mesh`) is currently populated on this body.
+    pub(crate) fn has_populated_display_cache(&self) -> bool {
+        self.mesh.get().is_some()
+            || self.plan.iter().any(|c| c.get().is_some_and(Option::is_some))
+            || self.plan_mesh.iter().any(|c| c.get().is_some_and(Option::is_some))
+            || self.edge_lines.get().is_some()
+            || self.blend_edge_lines.get().is_some_and(|(_, edges)| edges.is_some())
+            || self.cam_mesh.get().is_some()
+    }
+
+    /// Retained heap bytes of populated display and picking caches attached to this body
+    /// (`mesh`, `plan`, `plan_mesh`, `edge_lines`, `blend_edge_lines`, `cam_mesh`). Never triggers
+    /// tessellation or edge sampling.
+    pub(crate) fn display_cache_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if let Some(m) = self.mesh.get() {
+            total = total.saturating_add(kernel::mesh_retained_bytes(m));
+        }
+        for cell in &*self.plan {
+            if let Some(Some(p)) = cell.get() {
+                total = total.saturating_add(kernel::tess_plan_retained_bytes(p));
+            }
+        }
+        for cell in &*self.plan_mesh {
+            if let Some(Some(m)) = cell.get() {
+                total = total.saturating_add(kernel::mesh_retained_bytes(m));
+            }
+        }
+        if let Some(lines) = self.edge_lines.get() {
+            total = total.saturating_add(lines.retained_bytes());
+        }
+        if let Some((_, Some(edges))) = self.blend_edge_lines.get() {
+            let edge_bytes: usize = edges.iter().map(kernel::EdgeInfo::retained_bytes).fold(0, usize::saturating_add);
+            total = total.saturating_add(edge_bytes);
+        }
+        if let Some(m) = self.cam_mesh.get() {
+            total = total.saturating_add(kernel::mesh_retained_bytes(m));
+        }
+        total
+    }
+
+    /// Retained heap bytes of this body: its exact B-rep/mesh footprint plus any populated
+    /// display/picking caches currently attached to it.
+    pub fn retained_bytes(&self) -> usize {
+        self.body.retained_bytes().max(self.bytes).saturating_add(self.display_cache_bytes())
+    }
+
+    /// Replaces populated cold display/picking cache cells on a cached copy with fresh empty cells
+    /// so superseded entries do not pin display meshes or GPU plans in memory. Returns the freed
+    /// display-cache bytes.
+    fn strip_display_caches(&mut self) -> usize {
+        if !self.has_populated_display_cache() {
+            return 0;
+        }
+        let freed = self.display_cache_bytes();
+        self.mesh = Arc::new(OnceLock::new());
+        self.plan = Arc::new(Default::default());
+        self.plan_mesh = Arc::new(Default::default());
+        self.edge_lines = Arc::new(OnceLock::new());
+        self.blend_edge_lines = Arc::new(OnceLock::new());
+        self.cam_mesh = Arc::new(OnceLock::new());
+        freed
+    }
+
     /// Identity of this body's display geometry, without meshing it: the cell its mesh is kept
     /// in, shared by every clone of the body (timeline snapshots, world states that place it
     /// unchanged) and, while it is held, by no other body.
@@ -2077,11 +2142,16 @@ pub struct EvalCache {
     /// it is now.
     changes: Store<CachedEval<Change>>,
     /// What each import feature appended, by feature id, with the key it was stored under and
-    /// what it holds: kept outside `changes` and its byte budget while the feature is in the
-    /// design. A design's imported parts can hold more than the whole of `changes`, which then
-    /// dropped some of them on every replay and parsed their STEP text again ([`Model::evaluate`]
-    /// lets an entry go back to `changes` once its feature is no longer in the design).
+    /// what it holds: kept outside `changes` while the feature is in the design, bounded by
+    /// `import_budget` with deterministic LRU eviction (stale imports from superseded evaluations
+    /// evicted ahead of active-document imports).
     imports: std::collections::HashMap<u64, PinnedImport>,
+    /// Total retained bytes across `imports`.
+    import_bytes: usize,
+    /// Byte budget for `imports` (always keeps at least the most recently pinned entry).
+    import_budget: usize,
+    /// Monotonic logical clock for deterministic LRU ordering of `imports`.
+    import_tick: u64,
     /// The bodies of the states the models sharing this cache evaluated, to let go of their
     /// kernel forms ([`Model::release_left`]).
     noted: release::Noted,
@@ -2098,10 +2168,14 @@ pub struct EvalCache {
 
 impl Default for EvalCache {
     fn default() -> Self {
+        let available = kernel::available_memory_bytes();
         EvalCache {
             states: Store::new(CACHE_BYTES),
-            changes: Store::new(change_bytes()),
+            changes: Store::new(change_bytes(available)),
             imports: std::collections::HashMap::new(),
+            import_bytes: 0,
+            import_budget: import_cache_bytes(available),
+            import_tick: 0,
             noted: release::Noted::default(),
             hits: 0,
             built: 0,
@@ -2117,6 +2191,11 @@ struct PinnedImport {
     key: u64,
     change: CachedEval<Change>,
     bytes: usize,
+    /// Logical timestamp (`EvalCache::import_tick`) of the last pin or cache hit.
+    last_used: u64,
+    /// Whether this import feature belongs to the active document; stale entries (`false`) are
+    /// evicted before active ones when enforcing `import_budget`.
+    active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2206,33 +2285,129 @@ impl EvalCache {
 
     /// Imports held for their features ([`EvalCache::imports`]), and the bytes they hold.
     pub fn pinned_imports(&self) -> (usize, usize) {
-        (self.imports.len(), self.imports.values().map(|p| p.bytes).sum())
+        (self.imports.len(), self.import_bytes)
+    }
+
+    /// The byte budget of pinned imports ([`EvalCache::imports`]).
+    pub fn import_budget(&self) -> usize {
+        self.import_budget
+    }
+
+    /// Changes the byte budget of pinned imports (0: adaptive default from [`IMPORT_CACHE_BYTES`])
+    /// and evicts least-recently-used entries if over budget.
+    #[cfg(test)]
+    pub(crate) fn set_import_budget(&mut self, bytes: usize) {
+        self.import_budget = if bytes == 0 { import_cache_bytes(kernel::available_memory_bytes()) } else { bytes };
+        self.evict_imports(None);
+    }
+
+    /// Marks which pinned imports belong to the active document (`live`), so stale imports from
+    /// previous reloads or deleted features are evicted first under budget pressure.
+    fn mark_active_imports(&mut self, live: &std::collections::HashSet<u64>) {
+        for (&feature, pinned) in &mut self.imports {
+            pinned.active = live.contains(&feature);
+        }
+    }
+
+    /// Demotes an import removed or evicted from [`EvalCache::imports`] into `self.changes` after
+    /// stripping any cold display caches, provided it fits within `self.changes.budget`.
+    fn demote_import(&mut self, mut old: PinnedImport) {
+        let freed = strip_change_display_caches(&mut old.change.state, None);
+        let bytes = old.bytes.saturating_sub(freed);
+        if bytes <= self.changes.budget {
+            let ms = old.change.ms;
+            self.changes.put(old.key, old.change, bytes, ms);
+        }
+    }
+
+    /// Enforces `self.import_budget` via deterministic LRU eviction, keeping at least one entry
+    /// (and preferring to keep `keep_feature` when given). Stale entries (`!active`) are always
+    /// evicted ahead of active-document imports, with `(active, last_used, feature_id)` tie-break.
+    fn evict_imports(&mut self, keep_feature: Option<u64>) {
+        while self.import_bytes > self.import_budget && self.imports.len() > 1 {
+            let victim =
+                self.imports.iter().filter(|&(&f, _)| Some(f) != keep_feature).min_by_key(|&(&f, p)| (p.active, p.last_used, f)).map(|(&f, _)| f);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(old) = self.imports.remove(&victim) {
+                self.import_bytes = self.import_bytes.saturating_sub(old.bytes);
+                self.demote_import(old);
+            }
+        }
     }
 
     /// Keep import feature `feature`'s change under `key`. An earlier change of the same feature
     /// (its file or settings since edited) goes back to the byte-bounded changes, where an undo
     /// can still find it while it is worth keeping.
     fn pin_import(&mut self, feature: u64, key: u64, change: CachedEval<Change>, bytes: usize) {
-        if let Some(old) = self.imports.insert(feature, PinnedImport { key, change, bytes })
-            && old.key != key
-        {
-            let ms = old.change.ms;
-            self.changes.put(old.key, old.change, old.bytes, ms);
+        self.import_tick = self.import_tick.saturating_add(1);
+        let entry = PinnedImport { key, change, bytes, last_used: self.import_tick, active: true };
+        if let Some(old) = self.imports.insert(feature, entry) {
+            self.import_bytes = self.import_bytes.saturating_sub(old.bytes);
+            if old.key != key {
+                self.demote_import(old);
+            }
         }
+        self.import_bytes = self.import_bytes.saturating_add(bytes);
         // The same key may also sit in `changes` from before it was pinned: one copy is enough.
         if let Some(stale) = self.changes.map.remove(&key) {
             self.changes.by_worth.remove(&(stale.worth.to_bits(), key));
             self.changes.bytes = self.changes.bytes.saturating_sub(stale.bytes);
         }
+        self.evict_imports(Some(feature));
     }
 
     /// Let the imports of features `live` does not hold go back to the byte-bounded changes.
     fn unpin_imports_except(&mut self, live: &std::collections::HashSet<u64>) {
-        let gone: Vec<u64> = self.imports.keys().filter(|f| !live.contains(f)).copied().collect();
+        let mut gone = Vec::new();
+        for (&f, pinned) in &mut self.imports {
+            if live.contains(&f) {
+                pinned.active = true;
+            } else {
+                gone.push(f);
+            }
+        }
+        gone.sort_unstable();
         for f in gone {
             if let Some(old) = self.imports.remove(&f) {
-                let ms = old.change.ms;
-                self.changes.put(old.key, old.change, old.bytes, ms);
+                self.import_bytes = self.import_bytes.saturating_sub(old.bytes);
+                self.demote_import(old);
+            }
+        }
+    }
+
+    /// Strips cold display meshes, GPU plans, and edge polylines from superseded cached states and
+    /// changes whose bodies are no longer in `live_mesh_cells`, keeping live display caches intact.
+    fn strip_superseded_display_caches(&mut self, live_mesh_cells: &std::collections::HashSet<usize>) {
+        for stored in self.changes.map.values_mut() {
+            let freed = strip_change_display_caches(&mut stored.value.state, Some(live_mesh_cells));
+            if freed > 0 {
+                let new_bytes = stored.bytes.saturating_sub(freed);
+                let delta = stored.bytes.saturating_sub(new_bytes);
+                stored.bytes = new_bytes;
+                self.changes.bytes = self.changes.bytes.saturating_sub(delta);
+            }
+        }
+        for stored in self.states.map.values_mut() {
+            let has_superseded =
+                stored.value.state.bodies.iter().any(|b| b.has_populated_display_cache() && !live_mesh_cells.contains(&b.mesh_cell_id()));
+            if !has_superseded {
+                continue;
+            }
+            if let Some(state_mut) = Arc::get_mut(&mut stored.value.state) {
+                let mut freed = 0usize;
+                for b in &mut state_mut.bodies {
+                    if !live_mesh_cells.contains(&b.mesh_cell_id()) {
+                        freed = freed.saturating_add(b.strip_display_caches());
+                    }
+                }
+                if freed > 0 {
+                    let new_bytes = stored.bytes.saturating_sub(freed);
+                    let delta = stored.bytes.saturating_sub(new_bytes);
+                    stored.bytes = new_bytes;
+                    self.states.bytes = self.states.bytes.saturating_sub(delta);
+                }
             }
         }
     }
@@ -2377,6 +2552,16 @@ const CACHE_BYTES: usize = 64 << 20;
 /// the 256 MiB it was, so each edit rebuilt what the one before had just built.
 const CHANGE_BYTES: usize = 2 << 30;
 
+/// Floor for adaptive change-cache budgeting when host memory headroom is low.
+const CHANGE_CACHE_MIN_BYTES: usize = 128 << 20;
+
+/// Default byte budget of pinned imports ([`EvalCache::imports`]): 1 GiB, scaled down when host
+/// memory headroom is tight, or overridden by `SOLIDCRAFT_IMPORT_CACHE_MB`.
+const IMPORT_CACHE_BYTES: usize = 1 << 30;
+
+/// Floor for adaptive import-cache budgeting when host memory headroom is low.
+const IMPORT_CACHE_MIN_BYTES: usize = 64 << 20;
+
 /// Bytes of results [`KeptResults`] holds for the run after an evaluation ahead.
 const KEPT_BYTES: usize = 2 << 30;
 
@@ -2386,9 +2571,29 @@ fn budget_from_env(var: &str, default: usize) -> usize {
     std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|mb| *mb > 0).map_or(default, |mb| mb.saturating_mul(1 << 20))
 }
 
+/// Adaptive byte budget from an optional environment override (`var`, in MiB), else `default`
+/// capped to a quarter of `available` host memory (at least `min_bytes`).
+fn adaptive_budget(var: &str, default: usize, min_bytes: usize, available: Option<u64>) -> usize {
+    if let Some(mb) = std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|mb| *mb > 0) {
+        return mb.saturating_mul(1 << 20);
+    }
+    match available {
+        Some(avail) => {
+            let share = usize::try_from(avail / 4).unwrap_or(usize::MAX);
+            share.clamp(min_bytes, default)
+        }
+        None => default,
+    }
+}
+
 /// [`CHANGE_BYTES`], or `SOLIDCRAFT_CHANGE_CACHE_MB`.
-fn change_bytes() -> usize {
-    budget_from_env("SOLIDCRAFT_CHANGE_CACHE_MB", CHANGE_BYTES)
+fn change_bytes(available: Option<u64>) -> usize {
+    adaptive_budget("SOLIDCRAFT_CHANGE_CACHE_MB", CHANGE_BYTES, CHANGE_CACHE_MIN_BYTES, available)
+}
+
+/// [`IMPORT_CACHE_BYTES`], or `SOLIDCRAFT_IMPORT_CACHE_MB`.
+fn import_cache_bytes(available: Option<u64>) -> usize {
+    adaptive_budget("SOLIDCRAFT_IMPORT_CACHE_MB", IMPORT_CACHE_BYTES, IMPORT_CACHE_MIN_BYTES, available)
 }
 
 /// [`KEPT_BYTES`], or `SOLIDCRAFT_KEPT_RESULTS_MB`.
@@ -2554,7 +2759,7 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
     while !pending_states.is_empty() || !pending_copies.is_empty() {
         while let Some(copy) = pending_copies.pop() {
             if seen_solids.insert(copy.body.solid_id()) {
-                bytes = bytes.saturating_add(if copy.bytes > 0 { copy.bytes } else { copy.body.retained_bytes() });
+                bytes = bytes.saturating_add(copy.retained_bytes());
             }
             if let Some(o) = &copy.names.origin {
                 pending_states.push(o.before.clone());
@@ -2569,7 +2774,7 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
             }
             for b in &ancestor.bodies {
                 if seen_solids.insert(b.body.solid_id()) {
-                    bytes = bytes.saturating_add(if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() });
+                    bytes = bytes.saturating_add(b.retained_bytes());
                 }
                 if let Some(o) = &b.names.origin {
                     pending_states.push(o.before.clone());
@@ -2619,7 +2824,15 @@ impl EvalCache {
         r
     }
     fn change(&mut self, key: u64) -> Option<CachedEval<Change>> {
-        let r = self.changes.get(key).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| p.change.clone()));
+        let r = self.changes.get(key).or_else(|| {
+            let feature = self.imports.iter().find_map(|(&f, p)| (p.key == key).then_some(f))?;
+            self.import_tick = self.import_tick.saturating_add(1);
+            let tick = self.import_tick;
+            let p = self.imports.get_mut(&feature)?;
+            p.last_used = tick;
+            p.active = true;
+            Some(p.change.clone())
+        });
         self.hits += usize::from(r.is_some());
         r
     }
@@ -2688,7 +2901,7 @@ impl ModelState {
     /// topology is what makes a kept timeline snapshot expensive, so it dominates; sketches
     /// and the rest are counted from their entity counts.
     pub fn retained_bytes(&self) -> usize {
-        let bodies: usize = self.bodies.iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+        let bodies: usize = self.bodies.iter().map(ModelBody::retained_bytes).sum();
         let sketches: usize = self.sketches.iter().map(|s| s.retained_bytes()).sum();
         bodies
             + sketches
@@ -2708,8 +2921,7 @@ impl ModelState {
         // sketch, not searched (every feature's result is charged, so searching was bodies² per
         // feature). Bodies sharing a key are still told apart by `same_shape` (the mesh as well).
         let solids = ShapeIndex::new(&before.bodies);
-        let bodies: usize =
-            self.bodies.iter().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+        let bodies: usize = self.bodies.iter().filter(|b| !solids.contains(&b.body)).map(ModelBody::retained_bytes).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // A state holds its sheets made from surfaces as it holds its threads, a copy of its own:
@@ -5546,7 +5758,7 @@ enum Changed {
 }
 
 impl Change {
-    /// What the bodies it made cost.
+    /// What the bodies it made cost, including any populated display caches attached to them.
     fn retained_bytes(&self) -> usize {
         match self {
             Change::Model(c) => {
@@ -5554,7 +5766,7 @@ impl Change {
                     .bodies
                     .iter()
                     .map(|b| match b {
-                        Changed::Made(b) => b.body.retained_bytes(),
+                        Changed::Made(b) => b.retained_bytes(),
                         Changed::Kept(_) => 0,
                     })
                     .sum();
@@ -5564,7 +5776,7 @@ impl Change {
                     + c.modelled_threads.as_ref().map_or(0, |t| t.len()) * 128
             }
             Change::Import(c) => {
-                let made: usize = c.bodies.iter().map(|b| b.body.retained_bytes()).sum();
+                let made: usize = c.bodies.iter().map(ModelBody::retained_bytes).sum();
                 made + c.bodies.len() * 64 + c.threads.len() * 128 + c.blocked.iter().map(|s| s.len() + 24).sum::<usize>()
             }
         }
@@ -5654,6 +5866,61 @@ fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
             stored.is_some_and(|n| !n.is_empty() && n == b.name)
         })
         .collect()
+}
+
+/// Strips cold display/picking caches from bodies held by a cached [`Change`] without cloning.
+/// When `live_mesh_cells` is `Some`, bodies whose display cell is still live in the active state
+/// keep their shared display caches intact; when `None`, all populated display caches are stripped.
+fn strip_change_display_caches(change: &mut Change, live_mesh_cells: Option<&std::collections::HashSet<usize>>) -> usize {
+    fn should_strip(b: &ModelBody, live_mesh_cells: Option<&std::collections::HashSet<usize>>) -> bool {
+        b.has_populated_display_cache() && live_mesh_cells.is_none_or(|live| !live.contains(&b.mesh_cell_id()))
+    }
+    match change {
+        Change::Model(mc) => {
+            let mut freed = 0usize;
+            let needs_bodies = mc.bodies.iter().any(|c| matches!(c, Changed::Made(b) if should_strip(b, live_mesh_cells)));
+            if needs_bodies && let Some(bodies) = Arc::get_mut(&mut mc.bodies) {
+                for c in bodies.iter_mut() {
+                    if let Changed::Made(b) = c
+                        && should_strip(b, live_mesh_cells)
+                    {
+                        freed = freed.saturating_add(b.strip_display_caches());
+                    }
+                }
+            }
+            if let Some(rel_arc) = mc.relative.as_mut() {
+                let rel_needs = rel_arc.read.iter().any(|(_, f)| matches!(f, Fate::Changed(b) if should_strip(b, live_mesh_cells)))
+                    || rel_arc.made.iter().any(|b| should_strip(b, live_mesh_cells));
+                if rel_needs && let Some(rel) = Arc::get_mut(rel_arc) {
+                    for (_, fate) in &mut rel.read {
+                        if let Fate::Changed(b) = fate
+                            && should_strip(b, live_mesh_cells)
+                        {
+                            let _ = b.strip_display_caches();
+                        }
+                    }
+                    for b in &mut rel.made {
+                        if should_strip(b, live_mesh_cells) {
+                            let _ = b.strip_display_caches();
+                        }
+                    }
+                }
+            }
+            freed
+        }
+        Change::Import(ic) => {
+            let mut freed = 0usize;
+            let needs_bodies = ic.bodies.iter().any(|b| should_strip(b, live_mesh_cells));
+            if needs_bodies && let Some(bodies) = Arc::get_mut(&mut ic.bodies) {
+                for b in bodies.iter_mut() {
+                    if should_strip(b, live_mesh_cells) {
+                        freed = freed.saturating_add(b.strip_display_caches());
+                    }
+                }
+            }
+            freed
+        }
+    }
 }
 
 /// Copies a body produced by feature `f` for an [`EvalCache`] change entry without retaining the
@@ -8565,6 +8832,14 @@ impl Model {
             if has_driven { 0 } else { prefetch_limit },
             watched.cancelled(),
         );
+        // Mark pinned imports belonging to features not in `doc` as stale before evaluating so
+        // budget pressure during this pass evicts superseded imports ahead of active ones.
+        if let Ok(mut m) = self.cache.lock()
+            && !m.imports.is_empty()
+        {
+            let live: std::collections::HashSet<u64> = doc.features.iter().map(|f| f.id).collect();
+            m.mark_active_imports(&live);
+        }
         let mut poses = std::collections::HashMap::new();
         let mut component_keys = std::collections::HashMap::with_capacity(doc.features.len());
         // Pose-only features evaluated again for a pose change alone: their new bodies, which
@@ -9590,12 +9865,15 @@ impl Model {
         self.held_reads.keep_current(&self.results);
         // A cached import's result is as its check left it, not as the import first showed.
         self.settle_import_checks();
-        // Imports held for features no longer in the design go back to the bounded changes.
-        if let Ok(mut m) = self.cache.lock()
-            && !m.imports.is_empty()
-        {
-            let live: std::collections::HashSet<u64> = doc.features.iter().map(|f| f.id).collect();
-            m.unpin_imports_except(&live);
+        // Imports held for features no longer in the design go back to the bounded changes, and
+        // superseded cached entries release cold display meshes/plans no longer in the active state.
+        if let Ok(mut m) = self.cache.lock() {
+            if !m.imports.is_empty() {
+                let live: std::collections::HashSet<u64> = doc.features.iter().map(|f| f.id).collect();
+                m.unpin_imports_except(&live);
+            }
+            let live_mesh_cells: std::collections::HashSet<usize> = state.bodies.iter().map(ModelBody::mesh_cell_id).collect();
+            m.strip_superseded_display_caches(&live_mesh_cells);
         }
         self.last_recomputed = recomputed;
         self.recomputed += recomputed;
@@ -31287,6 +31565,178 @@ mod cache_retention_tests {
             }
         }
         assert!(model.state().bodies[0].body.holds_kernel_form(), "active shown state keeps its kernel form");
+    }
+
+    /// #27299: `EvalCache::imports` enforces its byte budget via deterministic LRU eviction,
+    /// evicting stale imports from superseded evaluations ahead of active-document imports and
+    /// adapting its default budget to available host memory.
+    #[test]
+    fn import_cache_enforces_lru_byte_budget_and_evicts_stale_imports_first() {
+        let import = |n: usize| CachedEval {
+            error: None,
+            error_code: None,
+            warning: None,
+            import_report: None,
+            repair: None,
+            lost_projections: None,
+            ms: 1.0,
+            state: Change::Import(ImportChange {
+                bodies: Arc::from(Vec::new()),
+                threads: Arc::from(Vec::new()),
+                blocked: Arc::from(vec![format!("p{n}")]),
+            }),
+            unchecked: None,
+        };
+
+        let mut cache = EvalCache::default();
+        cache.changes.budget = 1;
+        cache.set_import_budget(1000);
+
+        // Pinning past budget evicts oldest entry (feature 1) first.
+        cache.pin_import(1, 101, import(1), 400);
+        cache.pin_import(2, 102, import(2), 400);
+        cache.pin_import(3, 103, import(3), 400);
+        assert_eq!(cache.pinned_imports(), (2, 800));
+        assert!(cache.peek_change(101).is_none(), "oldest import should be evicted");
+        assert!(cache.peek_change(102).is_some());
+        assert!(cache.peek_change(103).is_some());
+
+        // Looking up feature 2 refreshes its LRU tick so feature 3 becomes the next victim.
+        assert!(cache.change(102).is_some());
+        cache.pin_import(4, 104, import(4), 400);
+        assert_eq!(cache.pinned_imports(), (2, 800));
+        assert!(cache.peek_change(103).is_none(), "least-recently-used import should be evicted");
+        assert!(cache.peek_change(102).is_some());
+        assert!(cache.peek_change(104).is_some());
+
+        // Mark only feature 4 as active so newer feature 2 becomes stale; stale entry is evicted
+        // ahead of older active feature 4 when feature 5 arrives.
+        assert!(cache.change(102).is_some());
+        cache.mark_active_imports(&std::collections::HashSet::from([4]));
+        cache.pin_import(5, 105, import(5), 400);
+        assert_eq!(cache.pinned_imports(), (2, 800));
+        assert!(cache.peek_change(102).is_none(), "stale import must be evicted ahead of active import");
+        assert!(cache.peek_change(104).is_some(), "active import must stay pinned");
+        assert!(cache.peek_change(105).is_some());
+
+        // Adaptive host memory budgeting scales with available memory and respects floor/ceiling.
+        let low = kernel::with_available_memory_for_test(Some(64 << 20), || import_cache_bytes(kernel::available_memory_bytes()));
+        assert_eq!(low, IMPORT_CACHE_MIN_BYTES);
+        let mid = kernel::with_available_memory_for_test(Some(1 << 30), || import_cache_bytes(kernel::available_memory_bytes()));
+        assert_eq!(mid, 256 << 20);
+        let high = kernel::with_available_memory_for_test(Some(32 << 30), || import_cache_bytes(kernel::available_memory_bytes()));
+        assert_eq!(high, IMPORT_CACHE_BYTES);
+        let unknown = kernel::with_available_memory_for_test(None, || import_cache_bytes(kernel::available_memory_bytes()));
+        assert_eq!(unknown, IMPORT_CACHE_BYTES);
+    }
+
+    /// #27299: `ModelBody` and `ModelState` account for populated display/picking caches, and
+    /// superseded entries in `EvalCache` strip cold display meshes/plans while keeping their
+    /// B-rep changes reusable on undo.
+    #[test]
+    fn model_body_and_eval_cache_account_for_display_caches_and_strip_superseded() {
+        let mut doc = Document::new("display cache accounting");
+        doc.set_param("h", "10 mm", None, None).unwrap();
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::ZERO),
+                    length: "40".into(),
+                    width: "30".into(),
+                    height: "h".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Block"),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec!["Block".into()];
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        let unwarmed_state = model.state().retained_bytes();
+        assert_eq!(model.state().bodies[0].display_cache_bytes(), 0);
+
+        let mesh = model.state().bodies[0].mesh();
+        let plan = model.state().bodies[0].display_plan().unwrap();
+        let plan_mesh = model.state().bodies[0].plan_mesh().unwrap();
+        let _ = model.state().bodies[0].edge_lines();
+        let _ = model.state().bodies[0].blend_edge_lines();
+        let _ = model.state().bodies[0].cam_mesh(|| Ok((*mesh).clone())).unwrap();
+        let display_bytes = model.state().bodies[0].display_cache_bytes();
+        assert!(
+            display_bytes >= kernel::mesh_retained_bytes(&mesh) + kernel::tess_plan_retained_bytes(&plan) + kernel::mesh_retained_bytes(&plan_mesh),
+            "display_cache_bytes ({display_bytes}) must include mesh, plan, and plan_mesh"
+        );
+        assert!(model.state().retained_bytes() >= unwarmed_state + display_bytes);
+
+        let weak_mesh = Arc::downgrade(&mesh);
+        let weak_plan = Arc::downgrade(&plan);
+        let weak_plan_mesh = Arc::downgrade(&plan_mesh);
+        drop((mesh, plan, plan_mesh));
+
+        // Supersede the body with a parameter edit; EvalCache must release its cold display caches.
+        doc.set_param("h", "20 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert!(weak_mesh.upgrade().is_none(), "superseded display mesh must not remain pinned in EvalCache");
+        assert!(weak_plan.upgrade().is_none(), "superseded display plan must not remain pinned in EvalCache");
+        assert!(weak_plan_mesh.upgrade().is_none(), "superseded plan mesh must not remain pinned in EvalCache");
+
+        // Undoing the parameter edit still hits EvalCache for the B-rep without recomputing.
+        doc.set_param("h", "10 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!((model.last_recomputed, model.last_restored), (0, 1));
+    }
+
+    /// #27299: stripping superseded display caches must leave live unchanged bodies' display
+    /// caches shared and intact across unrelated edits.
+    #[test]
+    fn active_unchanged_body_keeps_display_cache_across_unrelated_edit() {
+        let mut doc = Document::new("live display cache preserved");
+        doc.set_param("h", "10 mm", None, None).unwrap();
+        let a = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::ZERO),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "h".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("BoxA"),
+            )
+            .unwrap();
+        doc.feature_mut(a).unwrap().body_names = vec!["BoxA".into()];
+        let b = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::new(50.0, 0.0, 0.0)),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("BoxB"),
+            )
+            .unwrap();
+        doc.feature_mut(b).unwrap().body_names = vec!["BoxB".into()];
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let kept_mesh = model.state().body("BoxB").unwrap().mesh();
+
+        doc.set_param("h", "15 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        let after_mesh = model.state().body("BoxB").unwrap().cached_mesh().expect("live unchanged body keeps its mesh");
+        assert!(Arc::ptr_eq(&kept_mesh, &after_mesh));
     }
 }
 
