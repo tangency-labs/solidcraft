@@ -233,7 +233,7 @@ pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance:
     mesh.get_or_init(|| {
         let mut mesh = body.mesh(&solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) }).unwrap_or_default();
         if let Some((positions, triangles)) = body.triangle_mesh() {
-            mesh.edges = mesh_outlines(positions, triangles);
+            mesh.edges = mesh_outlines(positions, triangles, body.fan_diagonals().unwrap_or_default());
             mesh.display_only_edges = true;
         }
         Arc::new(mesh)
@@ -243,8 +243,10 @@ pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance:
 
 /// Display lines for an imported triangle mesh: open boundaries, non-manifold sides and
 /// creases of at least 30 degrees. The shared vertex indices come from the existing mesh body;
-/// the geometry, winding and triangle topology are left to the importer.
-fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Vec<Vec3>> {
+/// the geometry, winding and triangle topology are left to the importer. Sides the reader
+/// marked as fan diagonals are left out whatever their fold: a polygon fan split added them
+/// inside a face, so no surface boundary or crease runs along them (#26924).
+fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u32; 2]]) -> Vec<Vec<Vec3>> {
     let normal = |index: usize| {
         let t = triangles.get(index)?;
         let (a, b, c) = (positions.get(t[0] as usize)?, positions.get(t[1] as usize)?, positions.get(t[2] as usize)?);
@@ -262,10 +264,14 @@ fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Vec<Vec3>> {
         }
     }
     sides.sort_unstable();
+    let marked: std::collections::HashSet<(u32, u32)> = fan_diagonals.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|&(a, b)| a != b).collect();
     let cos = 30f64.to_radians().cos();
     let mut edges = Vec::new();
     for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let Some(&(a, b, _)) = side.first() else { continue };
+        if marked.contains(&(a, b)) {
+            continue;
+        }
         let visible = match side {
             [(_, _, i), (_, _, j)] => normal(*i as usize).zip(normal(*j as usize)).is_some_and(|(n, m)| n.dot(m) <= cos),
             _ => true,
@@ -342,20 +348,40 @@ mod tests {
     use solidcraft_geom::tess::EvaluateMesh as _;
 
     #[test]
+    fn fan_diagonals_stay_out_of_the_drawn_edges() {
+        // One warped quad, fan split [0,1,2] [0,2,3]: the fold across the diagonal 0-2 is
+        // about 55 degrees, so the crease rule alone would draw the diagonal (#26924).
+        let q = [Vec3::ZERO, Vec3::X, Vec3::new(1., 1., 1.), Vec3::new(0., 1., 0.)];
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let unmarked = mesh_outlines(&q, &triangles, &[]);
+        assert_eq!(unmarked.len(), 5, "the fold draws the diagonal without a mark");
+        let marked = mesh_outlines(&q, &triangles, &[[0, 2], [2, 0]]);
+        assert_eq!(marked.len(), 4, "the marked diagonal is not drawn, whatever its fold");
+        let diagonal = [Vec3::ZERO, Vec3::new(1., 1., 1.)];
+        assert!(!marked.iter().any(|e| e == &diagonal || e == &[diagonal[1], diagonal[0]]), "{marked:?}");
+        // A planar quad's diagonal was already hidden by the crease rule; the mark changes
+        // nothing there, and the boundary stays.
+        let p = [Vec3::ZERO, Vec3::X, Vec3::new(1., 1., 0.), Vec3::new(0., 1., 0.)];
+        assert_eq!(mesh_outlines(&p, &triangles, &[[0, 2]]).len(), 4);
+        // A pair that collapsed onto one vertex marks no side and hides nothing.
+        assert_eq!(mesh_outlines(&q, &triangles, &[[1, 1]]).len(), 5);
+    }
+
+    #[test]
     fn mesh_outlines_keep_boundaries_and_creases_without_smooth_facet_lines() {
         // Flat (0 degrees), the sides from Y through the origin to -Y run straight on: one line.
         for (degrees, expected) in [(0.0f64, 3), (15.0, 4), (30.0, 5), (45.0, 5), (90.0, 5)] {
             let angle = degrees.to_radians();
             let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -angle.cos(), angle.sin())];
             let triangles = [[0, 1, 2], [1, 0, 3]];
-            let edges = mesh_outlines(&p, &triangles);
+            let edges = mesh_outlines(&p, &triangles, &[]);
             assert_eq!(edges.len(), expected, "hinge angle {degrees}");
             assert_eq!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X]), degrees >= 30.);
-            assert_eq!(edges, mesh_outlines(&p, &triangles), "deterministic order");
+            assert_eq!(edges, mesh_outlines(&p, &triangles, &[]), "deterministic order");
         }
         // A third triangle makes the common side non-manifold: keep it once, even if coplanar.
         let p = [Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Y * 2.];
-        let edges = mesh_outlines(&p, &[[0, 1, 2], [1, 0, 3], [0, 1, 4]]);
+        let edges = mesh_outlines(&p, &[[0, 1, 2], [1, 0, 3], [0, 1, 4]], &[]);
         assert_eq!(edges.len(), 7);
         assert_eq!(edges.iter().filter(|e| **e == [Vec3::ZERO, Vec3::X]).count(), 1);
         // The rings of an open faceted cylinder stay visible, but its smooth wall has no
@@ -374,17 +400,17 @@ mod tests {
                 [[i, j, j + n], [i, j + n, i + n]]
             })
             .collect();
-        let edges = mesh_outlines(&p, &triangles);
+        let edges = mesh_outlines(&p, &triangles, &[]);
         assert_eq!(edges.len(), 2 * n as usize);
         assert!(edges.iter().all(|e| e[0].z == e[1].z));
         // A straight edge in pieces (a node at its middle, where the facets of the face meet)
         // is one outline; its corners stay corners.
         let p = [Vec3::ZERO, Vec3::X * 2., Vec3::new(2., 1., 0.), Vec3::Y, Vec3::X];
-        let edges = mesh_outlines(&p, &[[0, 4, 3], [4, 1, 2], [4, 2, 3]]);
+        let edges = mesh_outlines(&p, &[[0, 4, 3], [4, 1, 2], [4, 2, 3]], &[]);
         assert_eq!(edges.len(), 4, "{edges:?}");
         assert!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X, Vec3::X * 2.] || e == &[Vec3::X * 2., Vec3::X, Vec3::ZERO]), "{edges:?}");
         // Bad indices and zero-area facets do not invent outlines or panic.
-        assert!(mesh_outlines(&[Vec3::ZERO, Vec3::X, Vec3::X * 2.], &[[0, 1, 99], [0, 1, 2]]).is_empty());
+        assert!(mesh_outlines(&[Vec3::ZERO, Vec3::X, Vec3::X * 2.], &[[0, 1, 99], [0, 1, 2]], &[]).is_empty());
     }
 
     /// A kernel holding a box in its own form: its box, counts and triangles given as made

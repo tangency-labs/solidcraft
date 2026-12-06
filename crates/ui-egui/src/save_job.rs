@@ -176,7 +176,10 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let given = params.clone();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
+        // The save's notices are in the window's language, as an open's are.
+        let language = app.preferences.language.clone();
         let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+            let _language = solidcraft_ui_text::scope(&language);
             let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
             let _ = tx.send((copy, result));
         });
@@ -190,7 +193,10 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
             return false;
         }
     }
-    let r = app.run(command, params);
+    let r = {
+        let _language = solidcraft_ui_text::scope(&app.preferences.language);
+        app.run(command, params)
+    };
     offer_container(app, &r);
     false
 }
@@ -790,8 +796,12 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
     show_warning(app, result);
 }
 
+/// Show the save's first warning as an error. An incomplete link check is not one: the save
+/// already said it as a Design links notice.
 fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
-    if let Some(first) = result.as_ref().ok().and_then(|v| v["warnings"].as_array()).and_then(|w| w.first()).and_then(Value::as_str) {
+    let Ok(v) = result else { return };
+    let links = v.get("link_warning").and_then(Value::as_str);
+    if let Some(first) = v["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| Some(*w) != links)) {
         app.set_status(first, true);
     }
 }
@@ -886,11 +896,11 @@ mod tests {
         app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
     }
 
-    /// A template saved as `.scdwg` names the file, and a design's name in the wait for an
+    /// A template saved as `.scdwgt` names the file, and a design's name in the wait for an
     /// assembly's links is its name: neither is an engine sentence, so both stay as they are in German.
     #[cfg(unix)]
     #[test]
-    fn rt_german_template_saved_as_scdwg_keeps_a_stitch_diagnostic_file_name() {
+    fn rt_german_template_saved_as_scdwgt_keeps_a_stitch_diagnostic_file_name() {
         crate::i18n::install();
         let _language = solidcraft_ui_text::scope("de");
         let sentence = "Stitch result `A` remains open (boundary edges: 2).";
@@ -898,12 +908,12 @@ mod tests {
         assert_ne!(stitch, sentence);
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = "de".into();
-        let file = format!("{sentence}scdwg");
+        let file = format!("{sentence}scdwgt");
         let path = h.dir.join(&file).to_string_lossy().into_owned();
         h.app.finish_command("drawing.template.save", &Ok(json!({"path": path, "renamed_from": "t.json"})));
         let status = said(&h.app);
         let language = solidcraft_ui_text::Locale::for_language("de");
-        assert_eq!(status, tr!(language, "drawing.template_saved_as_scdwg", name = &file));
+        assert_eq!(status, tr!(language, "drawing.template_saved_as_scdwgt", name = &file));
         assert!(!status.contains(&stitch), "{status}");
     }
 
@@ -1635,5 +1645,63 @@ mod tests {
         super::tick(&mut bh.app, false);
         assert!(!crate::documents::open_sessions(&bh.app)[0].is_dirty());
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
+    }
+
+    /// An assembly whose links are one past the link graph limit, opened in the window.
+    fn open_over_limit_assembly(h: &mut crate::scenario::Harness) {
+        let source = h.dir.join("assembly.sc");
+        let mut assembly = solidcraft_engine::doc::Document::new("Assembly");
+        let missing = solidcraft_engine::doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() };
+        assembly.links = (1..=65_537).map(|id| (id, missing.clone())).collect();
+        std::fs::write(&source, solidcraft_engine::io::write_design(&assembly).unwrap()).unwrap();
+        h.app.run("doc.open", json!({"path": source.to_string_lossy()})).unwrap();
+    }
+
+    /// Save As to a new file whose link check stops at its limit says so as the Design links
+    /// notice an open of that file gives, not as an error.
+    #[test]
+    fn save_as_shows_an_incomplete_link_check_as_a_design_links_notice() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        open_over_limit_assembly(&mut h);
+        let copy = h.dir.join("copy.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": copy.to_string_lossy()})), "Save As runs on a worker");
+        super::tick(&mut h.app, true);
+        assert!(copy.exists() && !h.app.session.is_dirty());
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error, "{text}");
+        assert_eq!(
+            text,
+            "Design links: The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."
+        );
+    }
+
+    /// The notice is in the window's language, though the save runs on a worker thread.
+    #[cfg(unix)]
+    #[test]
+    fn save_as_shows_an_incomplete_link_check_in_the_window_language() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "de".into();
+        open_over_limit_assembly(&mut h);
+        let copy = h.dir.join("copy.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": copy.to_string_lossy()})));
+        super::tick(&mut h.app, true);
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error, "{text}");
+        assert!(text.starts_with("Konstruktionsverknüpfungen: Die Verknüpfungsprüfung für copy.sc "), "{text}");
+    }
+
+    /// Another save warning beside the link notice is still shown, as an error.
+    #[test]
+    fn another_save_warning_beside_the_link_notice_stays_an_error() {
+        let mut h = crate::scenario::Harness::new();
+        let links = "The link check for copy.sc reached its limit.";
+        h.app.status = None;
+        super::show_warning(&mut h.app, &Ok(json!({"warnings": [links], "link_warning": links})));
+        assert!(h.app.status.is_none(), "{:?}", h.app.status);
+        super::show_warning(&mut h.app, &Ok(json!({"warnings": ["Model cache not saved.", links], "link_warning": links})));
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Model cache not saved.", true)));
     }
 }

@@ -4556,6 +4556,43 @@ fn plane_at_angle_from_one_sketch_line_turns_with_the_handle() {
     assert!(n.x.abs() < 1e-6 && (n.y - n.z).abs() < 1e-6 && n.y.abs() > 0.7 && plane.origin.dist(Vec3::new(30.0, 0.0, 0.0)) < 1e-6, "{plane:?}");
 }
 
+/// Plane Along Path's handle (#26900) stands on the path where the plane does, and dragging it
+/// slides the plane along the path in steps of 0.01: dropped over (30.3, 0, 0) on the box's front
+/// edge (40 long), the position rounds to the hundredth there, 0.76 of the way (0.24 from the
+/// edge's other end), and the plane made stands at (30.4, 0, 0). The release keeps the pick.
+#[test]
+fn plane_along_path_slides_with_the_handle() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.start("construct.plane.along_path");
+    h.frames(2);
+    let edge = Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(20.0, 0.0, 0.0) };
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![edge.clone()];
+    h.frames(4);
+    let mut at = |q: serde_json::Value| {
+        let r = h.call("ui.at", q)["result"].clone();
+        egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+    };
+    let (handle, middle) = (at(json!({"handle":"path_plane"})), at(json!({"world":[20,0,0]})));
+    assert!(handle.distance(middle) < 2.0, "the handle stands at {handle:?}, not at the edge's middle {middle:?}");
+    h.step(&json!({"drag":[{"handle":"path_plane"},{"world":[30.3,0,0]}]})).unwrap();
+    let Some(d) = h.app.dialog.as_ref() else { panic!("the dialog stays open") };
+    let Kind::PathPlane { t, .. } = &d.kind else { panic!("{:?}", d.kind) };
+    assert!(t == "0.76" || t == "0.24", "the drag wrote the position in steps of 0.01: {t}");
+    assert_eq!(d.inputs[0].items, vec![edge], "the release picks nothing");
+    let commands = apply_commands(&h.app, d).unwrap();
+    let (cmd, params) = commands.into_iter().next().unwrap();
+    h.app.dialog = None;
+    let id = h.app.run(&cmd, params).unwrap()["feature"].as_u64().unwrap();
+    let plane = solidcraft_engine::view::construction_planes(&h.app.session)
+        .into_iter()
+        .find(|(fid, _, _)| *fid == id)
+        .map(|(_, _, pl)| pl)
+        .expect("the plane");
+    assert!(plane.origin.dist(Vec3::new(30.4, 0.0, 0.0)) < 1e-6, "{plane:?}");
+}
+
 /// Plane at Angle from a body edge alone (#20233) puts its angle box beside the edge, as a picked
 /// plane does: the plane is measured from a face the engine finds, so there is no handle to drag.
 #[test]
@@ -5416,6 +5453,80 @@ fn editing_a_point_along_an_edge_takes_a_newly_picked_edge() {
     assert!(at(&h).is_some_and(|p| p.dist(Vec3::new(40.0, 15.0, 20.0)) < 1e-6), "the point moves to the new edge: {:?}", at(&h));
 }
 
+/// Plane and Point Along Path with Tangent chain on light up the whole chain they run along,
+/// the picked edge first; off, or where the chain is the edge alone, only the picked edge. Editing
+/// a saved one shows its edge and chain picked again (#26900).
+#[test]
+fn along_path_lights_up_its_whole_tangent_chain() {
+    let edges = |app: &SolveApp| app.highlighted().into_iter().filter(|s| matches!(s, Sel::Edge { .. })).collect::<Vec<_>>();
+    // Pick `at` into a new dialog for `command` with Tangent chain `on`: what lights up.
+    let lit = |h: &mut crate::scenario::Harness, command: &str, at: Vec3, on: bool| {
+        h.app.dialog = None;
+        h.app.session.selection.clear();
+        h.step(&json!({"start": command})).unwrap();
+        h.frames(2);
+        let pick = crate::dialogs::edge_sel(&h.app.session, at).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![pick.clone()];
+        match &mut d.kind {
+            Kind::PathPlane { chain, .. } => *chain = on,
+            Kind::Construct { chain, .. } => *chain = Some(on),
+            other => panic!("{command}: {other:?}"),
+        }
+        let shown = edges(&h.app);
+        assert_eq!(shown.first(), Some(&pick), "{command}: the pick first");
+        shown
+    };
+    // The rim of a 40 × 30 × 20 box with its upright edges rounded: four sides and four rounds,
+    // a closed chain.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5})).unwrap();
+    let front = Vec3::new(20.0, 0.0, 20.0);
+    for command in ["construct.plane.along_path", "construct.point.along_path"] {
+        assert_eq!(lit(&mut h, command, front, false).len(), 1, "{command}: off, only the pick");
+        let on = lit(&mut h, command, front, true);
+        assert_eq!(on.len(), 8, "{command}: the whole rim: {on:?}");
+        assert!(on.iter().all(|e| matches!(e, Sel::Edge { point, .. } if (point.z - 20.0).abs() < 1e-6)), "{command}: {on:?}");
+    }
+    h.app.dialog = None;
+    h.app.run("construct.plane.along_path", json!({"path": {"edge": [20, 0, 20]}, "t": 0.5, "chain": true})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.session.selection.clear();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(edges(&h.app).len(), 8, "editing it shows its whole chain: {:?}", edges(&h.app));
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.extra.contains_key("path")), "the saved edge is still what is sent");
+
+    // One upright edge rounded: its round runs on into the front and left edges, which end at
+    // corners, so the chain is open; the right edge has corners at both ends and is a chain alone.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5})).unwrap();
+    let round = Vec3::new(5.0 - 2.5 * std::f64::consts::SQRT_2, 5.0 - 2.5 * std::f64::consts::SQRT_2, 20.0);
+    assert_eq!(lit(&mut h, "construct.plane.along_path", round, true).len(), 3, "the round, front and left edges");
+    assert_eq!(lit(&mut h, "construct.plane.along_path", Vec3::new(40.0, 15.0, 20.0), true).len(), 1, "an edge alone");
+}
+
+/// Editing a Plane Along Path saved on an edge of a part that was moved shows that edge picked
+/// where the part now stands: the saved point is in the part's frame (#26900).
+#[test]
+fn editing_a_plane_along_an_edge_of_a_moved_part_picks_that_edge() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]})).unwrap();
+    h.app.run("construct.plane.along_path", json!({"path": {"edge": [55, 0, 10]}, "t": 0.5})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.session.selection.clear();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Some(Sel::Edge { body, point, .. }) = d.inputs[0].items.first() else { panic!("{:?}", d.inputs[0].items) };
+    assert!(!body.is_empty() && point.dist(Vec3::new(55.0, 0.0, 10.0)) < 1e-6, "{body} {point:?}");
+    assert!(d.extra.contains_key("path"), "the saved edge is still what is sent");
+}
+
 fn mesh_conversion_harness() -> crate::scenario::Harness {
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
     let body = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
@@ -5430,6 +5541,7 @@ fn mesh_conversion_harness() -> crate::scenario::Harness {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -5522,6 +5634,7 @@ fn section_stack_takes_the_mesh_and_a_plane_and_sketches_each_section() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -5616,6 +5729,7 @@ fn failed_convert_mesh_submissions_keep_the_dialog_and_original_mesh() {
                 triangles: vec![0, 2, 1, 0, 1, 3, 0, 3, 2].into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported open mesh"),

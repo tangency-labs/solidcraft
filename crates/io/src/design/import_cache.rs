@@ -54,6 +54,34 @@ impl Drop for Finished {
     }
 }
 
+/// Cached exact mass properties and tight bounds stored in [`BINDING`] alongside an import cache
+/// entry's bodies, as raw IEEE-754 bit patterns.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct CachedMeasure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mass_bits: Option<[u64; 5]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounds_bits: Option<[u64; 6]>,
+}
+
+/// Precompute exact mass properties and tight bounding boxes for non-mesh bodies not yet measured,
+/// deduplicated by underlying record identity, in parallel. Individual measurement failures are
+/// ignored so an unmeasurable body never prevents caching.
+fn warm_model_measures(bodies: &[solidcraft_kernel::Body]) {
+    let mut seen = HashSet::with_capacity(bodies.len());
+    let to_measure: Vec<&solidcraft_kernel::Body> =
+        bodies.iter().filter(|b| !b.is_mesh() && (!b.has_cached_mass() || !b.has_cached_exact_bounds()) && seen.insert(b.solid_id())).collect();
+    if to_measure.is_empty() {
+        return;
+    }
+    let results = solidcraft_kernel::measure_mass_many(&to_measure);
+    for (body, res) in to_measure.into_iter().zip(results) {
+        if res.is_err() && !body.has_cached_exact_bounds() {
+            let _ = body.exact_bounds();
+        }
+    }
+}
+
 /// One bounded store across application updates. Old builds' entries are evicted along with
 /// current ones, but the normal model reader never adopts another build's evaluation.
 #[derive(Clone)]
@@ -152,6 +180,17 @@ impl ImportCache {
             return None;
         }
         let model = reader.geometry()?;
+        if let Some(raw_measures) = binding.get("measures") {
+            let measures: Vec<CachedMeasure> = serde_json::from_value(raw_measures.clone()).ok()?;
+            if measures.len() != model.bodies.len() {
+                return None;
+            }
+            for (body, m) in model.bodies.iter().zip(measures) {
+                if !body.seed_cached_measure_bits(m.mass_bits, m.bounds_bits) {
+                    return None;
+                }
+            }
+        }
         let doc = reader.read_document().ok()?;
         // No partial acceptance: feature fingerprints and every saved state must match too.
         solidcraft_doc::Model::adopt(&doc, &model).ok()?;
@@ -168,7 +207,23 @@ impl ImportCache {
         if reader.reader.limited_part(native_cache::ENTRIES[0], native_cache::max_manifest()).is_err() {
             return Err(invalid("import model was not stored"));
         }
-        let binding = serde_json::to_vec(&json!({"key": key, "reply": reply})).map_err(invalid)?;
+        let measures: Vec<CachedMeasure> = model
+            .bodies
+            .iter()
+            .map(|b| {
+                let (mass_bits, bounds_bits) = b.cached_measure_bits();
+                CachedMeasure { mass_bits, bounds_bits }
+            })
+            .collect();
+        let has_measures = measures.iter().any(|m| m.mass_bits.is_some() || m.bounds_bits.is_some());
+        let mut binding_json = json!({"key": key, "reply": reply});
+        if has_measures {
+            binding_json["measures"] = serde_json::to_value(&measures).map_err(invalid)?;
+        }
+        let mut binding = serde_json::to_vec(&binding_json).map_err(invalid)?;
+        if binding.len() > MAX_BINDING && has_measures {
+            binding = serde_json::to_vec(&json!({"key": key, "reply": reply})).map_err(invalid)?;
+        }
         if binding.len() > MAX_BINDING {
             return Err(invalid("import reply size"));
         }
@@ -215,6 +270,7 @@ impl ImportCache {
             if !finish(&mut model) {
                 return;
             }
+            warm_model_measures(&model.bodies);
             if let Err(e) = cache.write(&key, &doc, &model, &reply) {
                 log::info!("import was not cached: {e}");
             }
