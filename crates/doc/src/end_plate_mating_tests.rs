@@ -342,6 +342,14 @@ fn a_box_column_is_cut_through_both_walls() {
     let (kinds, lines) = kinds_of(&doc, fid);
     assert!(lines.is_empty(), "{lines:?}");
     assert!(kinds[0].tube && (kinds[0].thickness - 10.0).abs() < 1e-6, "{:?}", kinds[0]);
+    // Across a tube's hollow, the editor's lines scanned in shares side by side read as one scan
+    // of them all: each line decides the hollows it crosses for itself.
+    let (report, _) = report_of(&doc, fid);
+    let split = report.scanned(0).unwrap();
+    SERIAL_SCANS.set(true);
+    let one_scan = report.scanned(0).unwrap();
+    SERIAL_SCANS.set(false);
+    assert_eq!(split, one_scan);
     let lost = before - volume_of(&state_of(&doc, fid), "C");
     let want = 2.0 * 4.0 * std::f64::consts::PI * 11.0 * 11.0 * 10.0;
     assert!(near(lost, want), "{lost} vs {want}");

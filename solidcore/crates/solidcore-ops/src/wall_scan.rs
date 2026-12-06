@@ -141,7 +141,7 @@ struct Frame {
     /// The faces met so far: a planar one's outward normal, `None` for a curved one.
     planes: HashMap<usize, Option<[f64; 3]>>,
     /// Whether the space between a wall's back face and the next face entered is enclosed, by
-    /// that pair of faces.
+    /// that pair of faces: for the points, and for each line on its own.
     hollows: HashMap<(usize, usize), bool>,
 }
 
@@ -201,6 +201,8 @@ fn only(verdict: WallVerdict) -> Column {
 pub fn wall_scan(p: &mut Probe<'_>, q: &WallQuery) -> Option<WallScan> {
     let mut f = frame(p, q)?;
     f.backs = backs(p, &mut f)?;
+    // the faces the back faces' rays met: where every line starts from
+    let met = f.planes.clone();
     let wall = nearest_back(&f, f.origin);
     let thickness = wall.map_or(0.0, |(d, _)| d);
     let taper = wall.is_some_and(|(_, b)| b.cos < PARALLEL_COS);
@@ -215,6 +217,10 @@ pub fn wall_scan(p: &mut Probe<'_>, q: &WallQuery) -> Option<WallScan> {
     }
     let mut lines = Vec::with_capacity(q.lines.len());
     for &line in &q.lines {
+        // each line its own: the hollows and faces the points or the lines before it met decide
+        // nothing of it, so lines scanned in any grouping (shares on several threads) read alike
+        f.planes.clone_from(&met);
+        f.hollows.clear();
         lines.push(runs(p, &mut f, line, &mut tube)?);
     }
     Some(WallScan {
@@ -382,7 +388,7 @@ fn wall(
     let Some(next) = hits.get(2) else {
         return open;
     };
-    // the hollow between one pair of faces is tested once a scan
+    // the hollow between one pair of faces is tested once for the points and once a line
     let pair = (exit.face, next.face);
     let enclosed = match f.hollows.get(&pair) {
         Some(&e) => e,

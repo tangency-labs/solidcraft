@@ -11,7 +11,9 @@
 
 use crate::blend::{blend, Blend, Corners};
 use crate::boolean::boolean;
-use crate::wall_scan::{wall_scan, WallQuery, WallScan, WallVerdict, LINE_TOLERANCE, TAPER_COS};
+use crate::wall_scan::{
+    wall_scan, WallQuery, WallRun, WallScan, WallVerdict, LINE_TOLERANCE, TAPER_COS,
+};
 use crate::{make_box, make_cylinder, session, Body, BooleanOp};
 
 use WallVerdict::{Behind, CornerRadius, Flat, Off, Open, Proud, RootRadius};
@@ -445,4 +447,44 @@ fn a_holed_faces_open_and_off_cost_few_rays() {
     }
     // 1 368 when Open and Off were told apart by rays along the plane, 655 by the face's loops
     assert!(rays < 900, "{rays} rays");
+}
+
+#[test]
+fn each_scan_line_reads_the_same_alone_or_after_others() {
+    // A box tube along y (200 × 200, wall 10) with a round pad R 15 along the far wall's inside
+    // at x 40, and a window through the +x side wall for y < 0. Over the pad a ray crosses the
+    // hollow between the near wall and the pad: open through the window for y < 0, enclosed
+    // (a tube, whose far wall is the curved pad there: behind) for y > 0. A line's runs are its
+    // own, so the line at y 75 reads the pad behind whether or not the line at y -75 came first.
+    fixes();
+    let outer = make_box([-100.0, -150.0, 0.0], [200.0, 300.0, 200.0]).unwrap();
+    let inner = make_box([-90.0, -151.0, 10.0], [180.0, 302.0, 180.0]).unwrap();
+    let pad = make_cylinder([0.0; 3], 15.0, 300.0).unwrap();
+    pad.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [40.0, -150.0, 190.0, 1.0],
+    ])
+    .unwrap();
+    let window = make_box([85.0, -151.0, 50.0], [20.0, 151.0, 100.0]).unwrap();
+    let b = subtract(union(subtract(outer, inner), pad), window);
+    let face = face_hit(&b, [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+    let mut q = query(face, [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let (open, closed) = (
+        ([-80.0, -75.0], [80.0, -75.0]),
+        ([-80.0, 75.0], [80.0, 75.0]),
+    );
+    q.lines = vec![closed];
+    let (alone, _) = scan(&b, &q);
+    let verdicts = |runs: &[WallRun]| runs.iter().map(|r| r.verdict).collect::<Vec<_>>();
+    assert_eq!(
+        verdicts(&alone.lines[0]),
+        vec![Flat, Behind, Flat],
+        "{alone:?}"
+    );
+    q.lines = vec![open, closed];
+    let (both, _) = scan(&b, &q);
+    assert_eq!(verdicts(&both.lines[0]), vec![Flat], "{both:?}");
+    assert_eq!(both.lines[1], alone.lines[0]);
 }
