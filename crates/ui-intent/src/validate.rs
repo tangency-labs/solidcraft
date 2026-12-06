@@ -53,10 +53,10 @@ pub(crate) fn validate_tree(root: &Node, module: Option<&ModuleId>) -> Result<()
     validate_nodes(vec![(root, 0)], module, HashSet::new(), Vec::new())
 }
 
-pub(crate) fn validate_window(collection: &NodeId, window: &RowWindow, module: &ModuleId) -> Result<(), Vec<ValidationError>> {
+pub(crate) fn validate_window(collection: &NodeId, total_rows: u32, window: &RowWindow, module: &ModuleId) -> Result<(), Vec<ValidationError>> {
     let mut seen = HashSet::from([collection]);
     let mut errors = Vec::new();
-    check_rows(window, Some(module), &mut seen, &mut errors);
+    check_rows(collection, total_rows, window, Some(module), &mut seen, &mut errors);
     let pending = window.rows.iter().flat_map(|row| row.badges.iter().chain(&row.actions)).map(|node| (node, 1)).collect();
     validate_nodes(pending, Some(module), seen, errors)
 }
@@ -99,11 +99,8 @@ fn validate_nodes<'a>(
             }
             NodeKind::Collection(collection) => {
                 let window = &collection.window;
-                if collection.total_rows.checked_sub(window.start).is_none_or(|remaining| window.rows.len() > remaining as usize) {
-                    errors.push(ValidationError::RowWindowOutOfBounds { node: id.clone() });
-                }
                 check_texts(id, collection.columns.iter().map(|column| &column.label), &mut errors);
-                check_rows(window, module, &mut seen, &mut errors);
+                check_rows(id, collection.total_rows, window, module, &mut seen, &mut errors);
                 check_actions(id, &collection.selection_actions, &mut errors);
             }
             NodeKind::Value(value) => {
@@ -138,7 +135,17 @@ fn validate_nodes<'a>(
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
-fn check_rows<'a>(window: &'a RowWindow, module: Option<&ModuleId>, seen: &mut HashSet<&'a NodeId>, errors: &mut Vec<ValidationError>) {
+fn check_rows<'a>(
+    id: &NodeId,
+    total_rows: u32,
+    window: &'a RowWindow,
+    module: Option<&ModuleId>,
+    seen: &mut HashSet<&'a NodeId>,
+    errors: &mut Vec<ValidationError>,
+) {
+    if total_rows.checked_sub(window.start).is_none_or(|remaining| window.rows.len() > remaining as usize) {
+        errors.push(ValidationError::RowWindowOutOfBounds { node: id.clone() });
+    }
     for row in &window.rows {
         check_id(&row.id, module, seen, errors);
         check_texts(&row.id, std::iter::once(&row.label).chain(&row.cells).chain(disabled_reason(&row.availability)), errors);
