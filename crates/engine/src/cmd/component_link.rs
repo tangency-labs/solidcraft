@@ -165,8 +165,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExtractResult>)
         .params(
         "component: id or name of a component that is not linked; path: the .sc design to write → its history, subcomponents and their joints \
-         move to that design, and the component becomes linked to it (as component.insert_design makes it); returns path, file, feature, bodies, \
-         notices (what stays behind), warnings and copies (components that build the same bodies: see component.replace_with_link)",
+         move to that design, and the component becomes linked to it. A shared part linked to a file keeps its other placements here and \
+         links to the same file in the new design. It must contain only the link's imported solids, with no local modeling history, mesh \
+         bodies or subcomponents. Returns path, file, feature, bodies, notices, warnings and copies (see component.replace_with_link)",
     ),
     CommandSpec::new("component.copies", "Find Identical Copies", crate::checked!("component.copies", extract::copies))
         .icon("inspect")
