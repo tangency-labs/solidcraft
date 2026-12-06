@@ -221,13 +221,33 @@ pub(super) struct ContactGeometry {
     step: f64,
 }
 
-/// The bodies under the occurrences whose placement path `keep` accepts, each with its
+/// The components that place one of `members` (occurrence ids) somewhere inside them, the design
+/// (0) included when any is placed: the way down from the design to the parts a check is given.
+fn components_toward(doc: &Document, members: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let mut placed_in: HashMap<u64, Vec<u64>> = HashMap::new();
+    for o in &doc.occurrences {
+        placed_in.entry(o.component).or_default().push(o.parent);
+    }
+    let mut toward = BTreeSet::new();
+    let mut todo: Vec<u64> = doc.occurrences.iter().filter(|o| members.contains(&o.id)).map(|o| o.parent).collect();
+    while let Some(c) = todo.pop() {
+        if toward.insert(c) {
+            todo.extend(placed_in.get(&c).into_iter().flatten().copied());
+        }
+    }
+    toward
+}
+
+/// The bodies under `members` (occurrence ids, each with everything below it), each with its
 /// tessellation (made once per body content through the session's mesh cache), its offset in
 /// its component and the path placing it. `step` shrinks to a quarter of the thinnest body
 /// found, as a sweep's step. Mesh bodies are refused, as a contact sweep refuses them.
-fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
+fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
     let state = s.model.state();
     let doc = s.doc.active_assembly();
+    // The budget counts only the placements walked: the members, everything under them and the
+    // way down to them. Parts the design places elsewhere do not use it up (#27045).
+    let toward = components_toward(&doc, members);
     let mut bodies = Vec::new();
     let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
     let mut stack = vec![(0, Vec::<u64>::new())];
@@ -237,7 +257,11 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
         if count > MAX_PLACEMENTS || path.len() > 64 {
             return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
         }
+        let kept = path.iter().any(|id| members.contains(id));
         for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
+            if !kept && !members.contains(&occurrence.id) && !toward.contains(&occurrence.component) {
+                continue;
+            }
             let mut child = path.clone();
             child.push(occurrence.id);
             stack.push((occurrence.component, child));
@@ -245,7 +269,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setu
                 return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
             }
         }
-        if !keep(&path) {
+        if !kept {
             continue;
         }
         for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
@@ -308,7 +332,7 @@ pub(super) struct AgainstBody {
 /// against chosen parts without contact sets: `route.check` measures its tube against these.
 pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<AgainstBody>> {
     let mut step = f64::INFINITY;
-    let bodies = bodies_under(s, |path| path.iter().any(|id| occurrences.contains(id)), &mut step, BodySetup::Route)?;
+    let bodies = bodies_under(s, &occurrences.iter().copied().collect(), &mut step, BodySetup::Route)?;
     let name = |path: &[u64]| {
         path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
     };
@@ -346,7 +370,7 @@ impl ContactGeometry {
             return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY });
         }
         let mut step = f64::INFINITY;
-        let bodies = bodies_under(s, |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))), &mut step, BodySetup::Sweep)?;
+        let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
         let mut out = Self { bodies, pairs: Vec::new(), step };
         let mut pairs = BTreeSet::new();
         for set in sets {

@@ -218,12 +218,176 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, flip))
     }
 
+    fn fillet_variable(
+        &self,
+        body: &dyn HeldBody,
+        edge_at: solidcore_record::Vec3,
+        start: solidcore_record::Vec3,
+        law: &solidcraft_kernel_api::RadiusLaw,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_variable_spline(Self::own(body)?, edge_at, start, &law.clone().into()))
+    }
+
+    fn fillet_variable_chain(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        start: solidcore_record::Vec3,
+        law: &solidcraft_kernel_api::RadiusLaw,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, &law.clone().into()))
+    }
+
+    fn fillet_tapered(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::EdgeTaper>>), BackendError>> {
+        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| {
+            let tapers = tapers.into_iter().map(|t| t.map(|t| solidcraft_kernel_api::EdgeTaper { start: t.start, law: (&t.spline).into() }));
+            (Self::hold_made(made), tapers.collect())
+        });
+        Some(made.map_err(BackendError::from))
+    }
+
+    fn fillet_chord(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], chord: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_chord(Self::own(body)?, edges, chord))
+    }
+
+    fn fillet_g2(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_g2(Self::own(body)?, edges, radius))
+    }
+
+    fn fillet_g2_corners(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        setbacks: &[(solidcore_record::Vec3, f64)],
+        curvature: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(if curvature {
+            crate::fillet_g2_with_g2_corners(own, edges, radius, setbacks)
+        } else {
+            crate::fillet_g2_corners(own, edges, radius, setbacks)
+        })
+    }
+
+    fn fillet_two_distances(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        distances: [f64; 2],
+        flip: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_two_distances(Self::own(body)?, edges, distances, flip))
+    }
+
+    fn fillet_radii(&self, body: &dyn HeldBody, edges: &[(solidcore_record::Vec3, f64)]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_radii(Self::own(body)?, edges))
+    }
+
+    fn chamfer_vertices(
+        &self,
+        body: &dyn HeldBody,
+        vertices: &[solidcore_record::Vec3],
+        distances: [f64; 3],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_vertices(Self::own(body)?, vertices, distances))
+    }
+
     fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer(Self::own(body)?, edges, distance))
     }
 
     fn shell(&self, body: &dyn HeldBody, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::shell(Self::own(body)?, open, thickness))
+    }
+
+    fn extrude_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        start: f64,
+        end: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::extrude_sheet(plane, chains, start, end)))
+    }
+
+    fn revolve_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        axis: solidcraft_kernel_api::Axis2,
+        start: f64,
+        sweep: f64,
+        faced: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| {
+            if faced {
+                crate::revolve_sheet(plane, chains, axis.origin, axis.dir, start, sweep)
+            } else {
+                crate::revolve_sheet_legacy_sides(plane, chains, axis.origin, axis.dir, start, sweep)
+            }
+        }))
+    }
+
+    fn sweep_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        path: &[solidcraft_kernel_api::PathSpan],
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let made = crate::sweep_api::segs(path)
+            .and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, &crate::sweep_api::control(options))));
+        Self::held(made)
+    }
+
+    fn loft_sheet(
+        &self,
+        sections: &[(solidcore_record::Plane, Vec<solidcore_record::Seg2>)],
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_with_rails(sections, rails, fit)))
+    }
+
+    fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::copy_faces(Self::own(body)?, at))
+    }
+
+    fn extend_edges(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::extend(Self::own(body)?, at, distance))
+    }
+
+    fn patch_edges(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::patch_edges(Self::own(body)?, at))
+    }
+
+    fn remove_faces(&self, body: &dyn HeldBody, faces: &[u64]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let faces = Self::indices(faces)?;
+        Self::held(crate::remove_faces(Self::own(body)?, &faces))
+    }
+
+    fn reverse_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::reverse_faces(Self::own(body)?, at))
+    }
+
+    fn unstitch(
+        &self,
+        body: &dyn HeldBody,
+        at: &[solidcore_record::Vec3],
+    ) -> Option<Result<(Vec<Arc<dyn HeldBody>>, Option<Arc<dyn HeldBody>>), BackendError>> {
+        let made = crate::surfaces::unstitch(Self::own(body)?, at);
+        Some(made.map(|(pieces, rest)| (pieces.into_iter().map(Self::hold_made).collect(), rest.map(Self::hold_made))).map_err(BackendError::from))
+    }
+
+    fn stitch(&self, bodies: &[&dyn HeldBody], tol: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Self::held(crate::stitch(&own, tol))
     }
 
     fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -916,6 +1080,40 @@ mod tests {
                 crate::chamfer_sides(&held, &edge, 2.0, side, false).unwrap(),
             )
         });
+        // A radius that varies along the edge, alone and as a chain; a tapered and a chord round.
+        let law = crate::RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![1.0, 2.5] };
+        let start = Vec3::new(0.0, 0.0, 0.0);
+        let want_variable = crate::fillet_variable_spline(&solid, edge[0], start, &law).unwrap();
+        let want_chain = crate::fillet_variable_spline_chain(&solid, &edge, start, &law).unwrap();
+        let want_tapered = crate::fillet_tapered(&solid, &edge, 2.0).unwrap();
+        let want_chord = crate::fillet_chord(&solid, &edge, 3.0).unwrap();
+        let (variable, chain, tapered, chord) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::fillet_variable_spline(&held, edge[0], start, &law).unwrap(),
+                crate::fillet_variable_spline_chain(&held, &edge, start, &law).unwrap(),
+                crate::fillet_tapered(&held, &edge, 2.0).unwrap(),
+                crate::fillet_chord(&held, &edge, 3.0).unwrap(),
+            )
+        });
+        assert_eq!(tapered.1, want_tapered.1, "fillet_tapered: the tapers solidcore gives");
+        // G2 rounds (alone, and meeting at a corner as G2 patches set back), two distances, a
+        // radius per edge, a corner cut off. (Curvature sections meeting at that corner as a G2
+        // patch, the same kernel call with `curvature`, solidcore refuses on this box's corner.)
+        let want_g2 = crate::fillet_g2(&solid, &edge, 2.0).unwrap();
+        let want_g2_corners = crate::fillet_g2_corners(&solid, &corner_edges, 2.0, &corner).unwrap();
+        let want_two = crate::fillet_two_distances(&solid, &edge, [1.0, 2.0], false).unwrap();
+        let radii = [(corner_edges[0], 1.0), (corner_edges[1], 1.5)];
+        let want_radii = crate::fillet_radii(&solid, &radii).unwrap();
+        let want_vertex = crate::chamfer_vertices(&solid, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap();
+        let (g2, g2_corners, two, per_edge, vertex) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::fillet_g2(&held, &edge, 2.0).unwrap(),
+                crate::fillet_g2_corners(&held, &corner_edges, 2.0, &corner).unwrap(),
+                crate::fillet_two_distances(&held, &edge, [1.0, 2.0], false).unwrap(),
+                crate::fillet_radii(&held, &radii).unwrap(),
+                crate::chamfer_vertices(&held, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap(),
+            )
+        });
         let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
         let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
         for (what, got, want) in [
@@ -928,6 +1126,15 @@ mod tests {
             ("fillet_setback", &setback, &want_setback),
             ("chamfer_carrying_face", &carrying, &want_carrying),
             ("chamfer_sides_carrying_face", &sides_carrying, &want_sides_carrying),
+            ("fillet_variable", &variable, &want_variable),
+            ("fillet_variable_chain", &chain, &want_chain),
+            ("fillet_tapered", &tapered.0, &want_tapered.0),
+            ("fillet_chord", &chord, &want_chord),
+            ("fillet_g2", &g2, &want_g2),
+            ("fillet_g2_corners", &g2_corners, &want_g2_corners),
+            ("fillet_two_distances", &two, &want_two),
+            ("fillet_radii", &per_edge, &want_radii),
+            ("chamfer_vertices", &vertex, &want_vertex),
         ] {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
@@ -956,6 +1163,87 @@ mod tests {
         let (offset, moved, drafted) = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&held));
         for (what, got, want) in [("offset_faces", &offset, &want_offset), ("transform_face", &moved, &want_moved), ("draft", &drafted, &want_draft)]
         {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, surface operations on bodies it holds (faces copied out,
+    /// taken apart, deleted, turned over, an edge extended, a hole patched, pieces sewn back) are
+    /// made by it, held by it, with solidcore's faces and history renumbered.
+    #[test]
+    fn a_registered_kernel_works_the_surfaces_it_holds() {
+        let solid = boxed();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let top = [Vec3::new(5.0, 10.0, 30.0)];
+        // The top face's edge at y = 0, and the edges around the top once it is deleted.
+        let top_edge = [Vec3::new(5.0, 0.0, 30.0)];
+        let rim = [Vec3::new(5.0, 0.0, 30.0), Vec3::new(10.0, 10.0, 30.0), Vec3::new(5.0, 20.0, 30.0), Vec3::new(0.0, 10.0, 30.0)];
+        let make = |b: &Body| {
+            let sheet = crate::copy_faces(b, &top).unwrap();
+            let (pieces, rest) = crate::unstitch(b, &top).unwrap();
+            let rest = rest.unwrap();
+            let opened = crate::remove_faces(b, &[b.face_at(top[0], 1e-6).unwrap()]).unwrap();
+            let patched = crate::patch_edges(&opened, &rim).unwrap();
+            let turned = crate::reverse_faces(&sheet, &[]).unwrap();
+            let wider = crate::extend(&sheet, &top_edge, 2.0).unwrap();
+            let sewn = crate::stitch(&[&pieces[0], &rest], 0.0).unwrap();
+            vec![
+                ("copy_faces", sheet),
+                ("unstitch piece", pieces.into_iter().next().unwrap()),
+                ("unstitch rest", rest),
+                ("patch_edges", patched),
+                ("remove_faces", opened),
+                ("reverse_faces", turned),
+                ("extend", wider),
+                ("stitch", sewn),
+            ]
+        };
+        // Sheets made from profiles: a line extruded, and turned a quarter and a whole turn.
+        let sheets = || {
+            use solidcore_record::{Plane, Seg2, Vec2};
+            let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 10.0) }];
+            vec![
+                ("extrude_sheet", crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 10.0).unwrap()),
+                ("revolve_sheet", crate::revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
+                (
+                    "sweep_sheet",
+                    crate::sweep_sheet(
+                        &Plane::XY,
+                        std::slice::from_ref(&line),
+                        &[crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }],
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "loft_sheet",
+                    crate::loft_sheet(&[
+                        (Plane::XY, line.clone()),
+                        (
+                            Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY },
+                            vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }],
+                        ),
+                    ])
+                    .unwrap(),
+                ),
+                (
+                    "revolve_sheet_legacy_sides",
+                    crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU)
+                        .unwrap(),
+                ),
+            ]
+        };
+        let mut want = make(&solid);
+        want.extend(sheets());
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let mut got = make(&held);
+            got.extend(sheets());
+            got
+        });
+        assert_eq!(got.len(), want.len());
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");

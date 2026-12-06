@@ -1803,6 +1803,38 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_workspace_side_panel_that_declares_its_height_asks_the_column_for_it() {
+        // #27008: two panels in one side column shared it evenly, whatever height they declared.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        let mut plugin = workspace_plugin();
+        let mut help = plugin.declarations.panels[0].clone();
+        help.id = "help".into();
+        help.title = "Help".into();
+        let mut notes = plugin.declarations.panels[0].clone();
+        notes.id = "notes".into();
+        notes.title = "Notes".into();
+        notes.initially_visible = false;
+        notes.default_height = Some(200.0);
+        plugin.declarations.panels[0].default_height = Some(160.0);
+        plugin.declarations.panels.push(help);
+        plugin.declarations.panels.push(notes);
+        plugin.declarations.workspaces[0].panels =
+            [(solidcraft_engine::plugin::ui::DockZone::Right, vec!["operations".into(), "help".into(), "notes".into()])].into();
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.frames(3);
+        let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        let extent = |id: &str| layout.containing(&crate::plugin_workspaces::panel_instance(&plugin, id).unwrap()).unwrap().preferred_extent;
+        assert_eq!(extent("operations"), Some(160.0), "the declared height is the section's preferred height");
+        assert_eq!(extent("help"), None, "a panel without the key keeps sharing the column");
+        let notes = crate::plugin_workspaces::panel_instance(&plugin, "notes").unwrap();
+        let remembered = layout.instances.iter().find(|instance| instance.id == notes).unwrap();
+        assert_eq!(remembered.memory.preferred_extent, None, "a hidden panel claims its height when it opens, not before");
+    }
+
+    #[test]
     fn a_plugin_workspace_keeps_a_panel_declared_hidden_closed_until_the_plugin_shows_it() {
         let mut h = crate::scenario::Harness::new();
         let mut plugin = workspace_plugin();

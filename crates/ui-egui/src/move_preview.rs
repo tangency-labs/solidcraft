@@ -12,8 +12,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, apply_point, apply_vector, expr::Kind, mat_inverse, mat_mul, rigid};
 use solidcraft_engine::geom::{Aabb3, Mesh};
 
@@ -342,6 +342,7 @@ impl MovePreview {
             grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             replaced,
             outlines: Vec::new(),
             error: None,
