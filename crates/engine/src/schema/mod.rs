@@ -230,6 +230,7 @@ pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
 pub mod where_used;
+pub mod workshop;
 
 pub use check::Contract;
 pub use check::Issue;
