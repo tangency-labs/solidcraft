@@ -3,12 +3,12 @@ mod agent;
 
 use crate::SolveApp;
 use crate::ui_intent::{
-    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
+    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
 };
 use crate::ui_kit::{PresentationState, present::status_line};
 pub(crate) use agent::Describe;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Sender;
 
 #[derive(Default)]
@@ -20,6 +20,8 @@ pub(super) struct DesktopState {
     /// Frame number and document session that produced the snapshot.
     painted: Option<(u64, u64)>,
     waiting: Option<(egui::Context, bool)>,
+    /// The instance each module last described, which a focus request belongs to.
+    instances: BTreeMap<ModuleId, InstanceEpoch>,
 }
 
 struct DesktopHost<'a> {
@@ -49,6 +51,9 @@ impl Host for DesktopHost<'_> {
     }
 
     fn present(&mut self, frame: &Frame, sink: &IntentSink) {
+        for module in &frame.modules {
+            self.state.instances.insert(module.module.clone(), module.instance.clone());
+        }
         // A settle snapshot follows dispatched input. Paint it on the next pass so
         // the edge only consumes space once and a click only posts one activation.
         let Some(ui) = self.ui.as_deref_mut() else { return };
@@ -68,7 +73,9 @@ impl Host for DesktopHost<'_> {
     }
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
-        self.state.presentation.apply_effects(self.ctx, effects);
+        let effects: Vec<_> =
+            effects.iter().filter_map(|(module, effect)| Some((self.state.instances.get(module)?.clone(), effect.clone()))).collect();
+        self.state.presentation.apply_effects(self.ctx, &effects);
     }
 }
 
