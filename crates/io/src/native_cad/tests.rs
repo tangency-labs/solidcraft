@@ -292,15 +292,34 @@ fn measured(d: &NativeDesign) -> Vec<solidcraft_kernel::BodyMeasure> {
     design::evaluate(&d.doc).unwrap().iter().map(|b| solidcraft_kernel::measure(b).unwrap()).collect()
 }
 
+/// The history without its fillets and chamfers. cadmpeg 0.7.0 names a FreeCAD fillet's or
+/// chamfer's edges as FreeCAD does (`Edge1` of the shape it rounds) without saying where they are,
+/// so such a feature cannot be rebuilt: the history refuses, naming it ([`rounds_refuse`]), and
+/// the file comes in as its solids. What comes before it still rebuilds as it did.
+fn without_rounds(bytes: &[u8], name: &str) -> NativeDesign {
+    let mut h = convert::history(name, bytes).unwrap();
+    h.features.retain(|f| !matches!(f.pointer("/definition/operation/kind").and_then(|k| k.as_str()), Some("fillet" | "chamfer")));
+    design::rebuild(&h).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// A file whose history holds a fillet or chamfer is not rebuilt, the feature named (see
+/// [`without_rounds`]).
+fn rounds_refuse(bytes: &[u8], name: &str, round: &str) {
+    let e = native_cad_design(bytes, name).err().unwrap_or_default();
+    assert_eq!(e, format!("{round}: its edges could not be found in the shape it rounds"));
+}
+
 /// A FreeCAD body's history comes in as features: its sketches, with every constraint FreeCAD
-/// solved them with, the pad and pocket that use them, and the fillet, building the volume FreeCAD
-/// built (7840 − 50π mm³).
+/// solved them with, and the pad and pocket that use them, building the volume FreeCAD built
+/// before its fillet: the 40 × 20 × 10 mm pad less the 3 mm-radius hole through it, 8000 − 90π
+/// mm³ (FreeCAD's fillet takes 4 × (4 − π) × 10 off that, to 7840 − 50π).
 #[test]
 fn freecad_history_rebuilds_as_features() {
-    let d = native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap();
-    assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]);
+    rounds_refuse(BRACKET_FCSTD, "bracket.FCStd", "Fillet");
+    let d = without_rounds(BRACKET_FCSTD, "bracket.FCStd");
+    assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature"]);
     let names: Vec<&str> = d.doc.features.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["Profile", "Pad", "HoleSketch", "Pocket", "Fillet"]);
+    assert_eq!(names, ["Profile", "Pad", "HoleSketch", "Pocket"]);
     assert_eq!(d.doc.features[1].body_names, ["Bracket"], "the pad makes the body FreeCAD calls Bracket");
     assert!(d.warnings.is_empty(), "every constraint came over: {:?}", d.warnings);
     let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &d.doc.features[0].kind else { panic!("not a sketch") };
@@ -308,19 +327,24 @@ fn freecad_history_rebuilds_as_features() {
     assert_eq!(sketch.constraints.iter().filter(|c| c.param.is_some()).count(), 2, "its 40 and 20 mm dimensions are parameters");
     let m = measured(&d);
     assert_eq!(m.len(), 1);
-    let expected = 7840.0 - 50.0 * std::f64::consts::PI;
+    let expected = 8000.0 - 90.0 * std::f64::consts::PI;
     assert!((m[0].volume - expected).abs() < 0.05, "volume {}", m[0].volume);
 }
 
-/// A revolved body placed off the origin: the sketch on the body's XZ plane, the revolution and
-/// groove turning the way FreeCAD turns them, and the chamfered edge found where the body puts it.
+/// A revolved body placed off the origin: the sketch on the body's XZ plane, and the revolution
+/// and groove turning the way FreeCAD turns them, where the body puts them (its chamfer is not
+/// rebuilt: [`without_rounds`]).
 #[test]
 fn freecad_revolutions_rebuild_in_their_body_placement() {
-    let d = native_cad_design(KNOB_FCSTD, "knob.FCStd").unwrap();
-    assert_eq!(types(&d), ["Sketch", "RevolveFeature", "Sketch", "RevolveFeature", "ChamferFeature"]);
+    rounds_refuse(KNOB_FCSTD, "knob.FCStd", "Chamfer");
+    let d = without_rounds(KNOB_FCSTD, "knob.FCStd");
+    assert_eq!(types(&d), ["Sketch", "RevolveFeature", "Sketch", "RevolveFeature"]);
     let m = measured(&d);
-    // FreeCAD: 2564.878 mm³; the body is turned 30° about Z and moved 50 mm along X.
-    assert!((m[0].volume - 2564.878).abs() < 0.3, "volume {}", m[0].volume);
+    // FreeCAD: 2564.878 mm³ with its 1 mm chamfer, which takes at most a 1 × 1 mm half-square
+    // round the knob's 12 mm radius (2π × 12 × 0.5 mm³) off; the body is turned 30° about Z and
+    // moved 50 mm along X.
+    let chamfer = 2.0 * std::f64::consts::PI * 12.0 * 0.5;
+    assert!(m[0].volume > 2564.878 && m[0].volume < 2564.878 + chamfer, "volume {}", m[0].volume);
     assert!(m[0].bbox.min.x > 37.9 && m[0].bbox.max.x < 60.5 && (m[0].bbox.max.z - 8.0).abs() < 1e-6, "{:?}", m[0].bbox);
 }
 
@@ -355,6 +379,9 @@ fn freecad_hidden_intermediate_shapes_are_not_imported() {
 /// The hidden-shape skip follows the format detected in the file's contents, not its name: a
 /// FreeCAD file called .3dm is still a FreeCAD file, so its hidden intermediate shapes are left
 /// out; a Rhino file called .FCStd is still a Rhino file, whose hidden objects would import.
+/// cadmpeg 0.7.0 keeps a FreeCAD body's intermediate shapes in its design (each feature's stored
+/// state), not as bodies of the model, so neither route has any to leave out: the file comes in
+/// as its one solid, whatever its name.
 #[test]
 fn hidden_items_follow_the_detected_format_not_the_file_name() {
     // The STEP route, on the INVISIBILITY the STEP writer writes.
@@ -369,8 +396,13 @@ fn hidden_items_follow_the_detected_format_not_the_file_name() {
             solidcraft_doc::FeatureKind::Import { skip, .. } => skip.len(),
             _ => panic!("not an Import feature"),
         };
-        assert_eq!(skipped(BRACKET_FCSTD, "bracket.FCStd"), 7, "{reader:?}: a FreeCAD body's hidden shapes are left out");
-        assert_eq!(skipped(BRACKET_FCSTD, "renamed.3dm"), 7, "{reader:?}: the contents say FreeCAD, not the name");
+        let bodies = |bytes: &[u8], file: &str| read(bytes, file, reader).import.bodies.len();
+        assert_eq!((skipped(BRACKET_FCSTD, "bracket.FCStd"), bodies(BRACKET_FCSTD, "bracket.FCStd")), (0, 1), "{reader:?}: the body's shape alone");
+        assert_eq!(
+            (skipped(BRACKET_FCSTD, "renamed.3dm"), bodies(BRACKET_FCSTD, "renamed.3dm")),
+            (0, 1),
+            "{reader:?}: the contents say FreeCAD, not the name"
+        );
         assert_eq!(skipped(BLOCK_3DM, "renamed.FCStd"), 0, "{reader:?}: a Rhino file leaves nothing out");
     }
 }
@@ -415,18 +447,22 @@ fn hostile_freecad_history_never_panics() {
 }
 
 /// A body with holes in its sketch, a pocket along an origin axis, a mirror, polar and linear
-/// patterns and a binder rebuilds step for step: FreeCAD's volume, 7818.009 mm³.
+/// patterns and a binder rebuilds step for step: FreeCAD's volume before its fillet, 7818.009 mm³
+/// with the 2 mm corner rounds of the 5 mm plate put back, 4 × (4 − π) × 5 mm³ (the fillet is not
+/// rebuilt: [`without_rounds`]).
 #[test]
 fn freecad_patterns_and_mirrors_rebuild() {
-    let d = native_cad_design(PLATE_FCSTD, "plate.FCStd").unwrap();
+    rounds_refuse(PLATE_FCSTD, "plate.FCStd", "Fillet");
+    let d = without_rounds(PLATE_FCSTD, "plate.FCStd");
     let kinds = types(&d);
-    for kind in ["MirrorFeature", "CircularPatternFeature", "RectangularPatternFeature", "FilletFeature"] {
+    for kind in ["MirrorFeature", "CircularPatternFeature", "RectangularPatternFeature"] {
         assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
     }
     assert_eq!(kinds.iter().filter(|k| **k == "Sketch").count(), 4, "the binder makes no feature: {kinds:?}");
     let m = measured(&d);
     assert_eq!(m.len(), 1);
-    assert!((m[0].volume - 7818.009).abs() < 0.05, "volume {}", m[0].volume);
+    let unrounded = 7818.009 + 4.0 * (4.0 - std::f64::consts::PI) * 5.0;
+    assert!((m[0].volume - unrounded).abs() < 0.05, "volume {}", m[0].volume);
 }
 
 /// In a file saved from FreeCAD's window the tip feature's shape is shown, and so is a binder;
@@ -589,7 +625,7 @@ const IGES_CASES: [&str; 7] = [
 ];
 
 /// Each IGES kernel case read by SolidCraft's reader builds what the case expects (its bodies,
-/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.6.12) projects none of
+/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.7.0) projects none of
 /// these hand-written trimmed surfaces (144): it takes a composite curve's pieces and a trimmed
 /// surface's carrier only when their directory entries mark them physically dependent, and does
 /// not sew trimmed surfaces into a solid, so with the cadmpeg reader the file is refused with a
@@ -1171,7 +1207,7 @@ fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
     }
 }
 
-/// FreeCAD is refused with why: cadmpeg 0.6.12 only writes back a FreeCAD file it read. A design
+/// FreeCAD is refused with why: cadmpeg 0.7.0 only writes back a FreeCAD file it read. A design
 /// with nothing to write, an unknown body and a format cadmpeg does not write here are refused;
 /// odd names and placements never panic.
 #[test]

@@ -160,7 +160,7 @@ fn glass(body: &str, ior: f64) -> OpticsPlan {
 
 /// The OpenPBR transmission properties of the appearances of `built` with optics: each one's index
 /// of refraction and base colour.
-fn optical(built: &export_build::Built) -> Vec<(Option<f64>, Option<[f32; 4]>)> {
+fn optical(built: &export_build::Built) -> Vec<(Option<f64>, Option<[f64; 4]>)> {
     built
         .ir
         .model
@@ -196,8 +196,8 @@ fn placements_are_written_as_deep_as_the_design_walks_them() {
     let model = ExportModel { structure: Some(structure), ..flat("Chain", vec![shown(body("Body1", &one))]) };
     let built = cadir(&model);
     assert_eq!(walked.iter().map(Vec::len).max(), Some(MAX_PLACEMENT_DEPTH + 1));
-    // The design's walk holds the root too, as the written root occurrence.
-    assert_eq!(built.ir.model.occurrences.len(), walked.len(), "{:?}", built.warnings);
+    // The design's walk holds the root too, which is the root definition, placed by no occurrence.
+    assert_eq!(built.ir.model.occurrences.len(), walked.len() - 1, "{:?}", built.warnings);
     assert!(built.warnings.iter().any(|w| w.contains("too large or too deep")), "{:?}", built.warnings);
 }
 
@@ -230,7 +230,7 @@ fn a_face_with_its_own_look_gets_its_own_material() {
     assert!(top.triangles.len() >= 2 && top.triangles.len() < triangles.len());
     let red = model_ir.appearances.iter().find(|a| a.name.as_deref() == Some("Red")).unwrap();
     let bound = |pick: fn(&cadmpeg_ir::appearance::AppearanceTarget) -> bool| {
-        model_ir.appearance_bindings.iter().filter(|b| b.appearance == red.id && pick(&b.target)).count()
+        model_ir.appearance_bindings.iter().filter(|b| b.appearance == red.id && pick(&b.target.entity)).count()
     };
     use cadmpeg_ir::appearance::AppearanceTarget as T;
     assert_eq!(bound(|t| matches!(t, T::TriangleGroup { .. })), 1);
@@ -238,10 +238,11 @@ fn a_face_with_its_own_look_gets_its_own_material() {
 }
 
 /// Placements of a component the design does not have are left out once, and the rest keep their
-/// place among all their parent's children: a damaged design with many of them under a part
-/// placed twice still finishes, each needle at the ordinal the design gives it.
+/// order among their parent's children: a damaged design with many of them under a part placed
+/// twice still finishes, the needles in the order the design gives them (CADIR 11 places a
+/// component's children in its definition's list, so a placement left out leaves no gap).
 #[test]
-fn placements_of_missing_components_keep_the_others_ordinals() {
+fn placements_of_missing_components_keep_the_others_order() {
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
     let mut model = galvanometer(&frame, &needle, &[], 0);
     let structure = model.structure.as_mut().unwrap();
@@ -252,15 +253,18 @@ fn placements_of_missing_components_keep_the_others_ordinals() {
     let built = cadir(&model);
     let occurrences = &built.ir.model.occurrences;
     assert!(occurrences.iter().all(|o| !o.name.as_deref().unwrap_or("").starts_with("Missing")));
-    let mut ordinals: Vec<u32> =
-        occurrences.iter().filter(|o| o.name.as_deref().is_some_and(|n| n.starts_with("Needle"))).map(|o| o.ordinal).collect();
-    ordinals.sort_unstable();
-    assert_eq!(ordinals, [1, 2]);
+    let needles: Vec<&str> =
+        occurrences.iter().filter(|o| o.name.as_deref().is_some_and(|n| n.starts_with("Needle"))).map(|o| o.id.as_str()).collect();
+    let frame = built.ir.model.product_definitions.iter().find(|d| d.occurrences.iter().any(|o| needles.contains(&o.as_str()))).unwrap();
+    let listed: Vec<&str> = frame.occurrences.iter().map(|o| o.as_str()).collect();
+    assert_eq!(listed, needles);
 }
 
 /// With physics, a frame placed twice grounds its grounded needle in both placements, as the
-/// design does, and every placement of a part with mass is a rigid body, joined or not: the two
-/// frames and the four needles.
+/// design does, and every placement of a part with mass is a rigid body, joined or not. CADIR 11
+/// places the needles in the frame's definition, so the grounding is one joint, on the needle's
+/// one occurrence in it, and the rigid bodies are the two frames' occurrences and the two
+/// needles'.
 #[test]
 fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
@@ -277,9 +281,9 @@ fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
-    let grounded = built.ir.model.assembly_joints.iter().filter(|j| j.native_ref.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
-    assert_eq!(grounded, 2, "{:?}", built.warnings);
-    assert_eq!(built.ir.model.rigid_bodies.len(), 6, "{:?}", built.warnings);
+    let grounded = built.ir.design.features.iter().filter(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
+    assert_eq!(grounded, 1, "{:?}", built.warnings);
+    assert_eq!(built.ir.model.rigid_bodies.len(), 4, "{:?}", built.warnings);
 }
 
 /// A hidden placement's image does not count: the needle's shown placement has image B, its
@@ -362,7 +366,7 @@ fn chosen_bodies_leave_the_pictures_out() {
     let corners = [[0.0, 0.0, 30.0], [10.0, 0.0, 30.0], [10.0, 5.0, 30.0], [0.0, 5.0, 30.0]];
     let image = SurfaceMap { sha256: "f00d".into(), bytes: std::sync::Arc::from(tiny_png()) };
     let decals = vec![DecalPlan { name: "Logo".into(), component: 0, local: corners, world: corners, image }];
-    let logo = |built: &export_build::Built| built.ir.model.bodies.iter().any(|b| b.name.as_deref() == Some("Logo"));
+    let logo = |built: &export_build::Built| built.ir.geometry.bodies.iter().any(|b| b.name.as_deref() == Some("Logo"));
     let mut model = flat("Box", vec![shown(body("Body1", &one))]);
     model.decals = decals;
     let all = cadir(&model);
@@ -401,7 +405,7 @@ fn bodies_of_different_colours_with_one_glass_keep_their_colours() {
     let mut model = coloured_pair(&boxes);
     model.optics = vec![glass("Body1", 1.5), glass("Body2", 1.5)];
     let built = cadir(&model);
-    let colours: Vec<Option<[f32; 4]>> = optical(&built).into_iter().map(|(_, c)| c).collect();
+    let colours: Vec<Option<[f64; 4]>> = optical(&built).into_iter().map(|(_, c)| c).collect();
     assert_eq!(colours.len(), 2, "{colours:?}");
     assert_ne!(colours[0], colours[1], "{colours:?}");
 }
@@ -421,7 +425,7 @@ fn a_box_exports_to_rhino_named_after_the_body() {
     assert!(exported.bytes.starts_with(b"3D Geometry File Format "), "{:?}", exported.bytes.get(..32));
     assert!(exported.warnings.is_empty(), "{:?}", exported.warnings);
     let ir = rhino_model(&exported.bytes);
-    let names: Vec<_> = ir.model.bodies.iter().filter_map(|b| b.name.clone()).collect();
+    let names: Vec<_> = ir.geometry.bodies.iter().filter_map(|b| b.name.clone()).collect();
     assert_eq!(names, vec!["Body1".to_string()]);
 }
 
@@ -438,7 +442,7 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
     (a.look, b.look) = (look([255, 128, 0]), look([0, 64, 255]));
     let exported = export(&flat("Parts", vec![shown(a), shown(b)]), Format::Rhino, &options("parts.3dm")).unwrap();
     let ir = rhino_model(&exported.bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
+    let block = ir.geometry.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
     let c = block.color.unwrap();
     assert_eq!([c.r(), c.g(), c.b(), c.a()], [1.0, 128.0 / 255.0, 0.0, 1.0]);
     let [mesh] = ir.model.tessellations.as_slice() else { panic!("one mesh: {}", ir.model.tessellations.len()) };
@@ -470,7 +474,7 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     assert!(said("Body2"), "{:?}", exported.warnings);
     assert!(!said("Body1"), "{:?}", exported.warnings);
     let ir = rhino_model(&exported.bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
+    let block = ir.geometry.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
     assert_eq!(block.visible, Some(false));
 }
 
@@ -516,27 +520,31 @@ fn a_meshes_only_export_falls_back_to_the_exact_shape() {
 fn single_precision_is_said_for_a_mesh_alone_that_it_moves() {
     use cadmpeg_ir::ids::BodyId;
     use cadmpeg_ir::math::Point3;
-    use cadmpeg_ir::tessellation::{Tessellation, TessellationId, TessellationMesh};
-    use cadmpeg_ir::topology::{Body, BodyKind};
+    use cadmpeg_ir::tessellation::{Meshed, Tessellation, TessellationId, TessellationMesh};
+    use cadmpeg_ir::topology::{Body, BodyKind, Region};
     let triangle = |at: f64, body: Option<&str>| {
         let positions = vec![Point3::new(at, 0.0, 0.0), Point3::new(at + 1.0, 0.0, 0.0), Point3::new(at, 1.0, 0.0)];
         let lanes = TessellationMesh::from_list_lanes(positions, vec![[0, 1, 2]], None).unwrap();
         let id = TessellationId::try_from("test:model:tessellation#0".to_string()).unwrap();
-        Tessellation::new(id, lanes, Vec::new()).unwrap().with_body(body.map(|b| BodyId::try_from(b.to_string()).unwrap()))
+        let mesh = Tessellation::new(id, lanes, Vec::new()).unwrap();
+        match body {
+            Some(b) => mesh.with_of(Meshed::Body { body: BodyId::try_from(b.to_string()).unwrap(), faces: Vec::new() }),
+            None => mesh,
+        }
     };
-    let body = |id: &str, regions: Vec<cadmpeg_ir::ids::RegionId>| Body {
-        id: BodyId::try_from(id.to_string()).unwrap(),
-        kind: BodyKind::General,
-        regions,
-        transform: None,
-        name: None,
-        color: None,
-        visible: None,
+    // A body with an exact region (a region record naming it), or with none.
+    let body = |id: &str, regions: Vec<cadmpeg_ir::ids::RegionId>| {
+        let id = BodyId::try_from(id.to_string()).unwrap();
+        let regions: Vec<Region> = regions.into_iter().map(|r| Region::new(r, id.clone(), Vec::new())).collect();
+        (Body { id, kind: BodyKind::General, transform: None, name: None, color: None, visible: None, unstated: None }, regions)
     };
-    let with = |t: Tessellation, b: Option<Body>| {
+    let with = |t: Tessellation, b: Option<(Body, Vec<Region>)>| {
         let mut ir = cadmpeg_ir::document::CadIr::empty();
         ir.model.tessellations.push(t);
-        ir.model.bodies.extend(b);
+        if let Some((b, regions)) = b {
+            ir.geometry.bodies.push(b);
+            ir.geometry.regions.extend(regions);
+        }
         ir
     };
     let region = cadmpeg_ir::ids::RegionId::try_from("test:model:region#0".to_string()).unwrap();
