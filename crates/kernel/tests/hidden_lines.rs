@@ -106,6 +106,27 @@ fn a_holes_rims_and_outline_are_drawn_where_they_are() {
     }
 }
 
+/// A hole of radius 5 drilled 6 deep into the same plate: from the front and the side its flat
+/// bottom is one hidden line 10 long, not the out and back of its rim.
+#[test]
+fn a_blind_holes_flat_bottom_is_drawn_once_as_a_hidden_line() {
+    let plate = box_solid(Vec3::new(-20., -20., 0.), Vec3::new(20., 20., 10.)).unwrap();
+    let bore = cylinder(Vec3::new(0., 0., 4.), Vec3::new(0., 0., 1.), 5., 20.).unwrap();
+    let body = boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
+    for d in [Vec3::new(0., 1., 0.), Vec3::new(1., 0., 0.)] {
+        let (lines, record) = draw(&body, d, Vec3::new(0., 0., 1.));
+        let pieces = || lines.iter().filter(|l| is_circle(l, &record, true)).flat_map(|l| &l.pieces).filter(|p| !p.covered);
+        let at_bottom = |g: &&Seg2| points(g).iter().all(|q| (q.y - 4.).abs() <= TOLERANCE);
+        let bottom = |v| pieces().filter(|p| p.visibility == v).flat_map(|p| &p.geometry).filter(at_bottom).map(Seg2::length).sum::<f64>();
+        near(bottom(Visibility::Hidden), 2. * 5., "the bottom's hidden length");
+        let across: Vec<f64> = pieces().flat_map(|p| &p.geometry).filter(at_bottom).flat_map(points).map(|q| q.x).collect();
+        let reach = |pick: fn(f64, f64) -> f64, from| across.iter().copied().fold(from, pick);
+        near(reach(f64::max, f64::NEG_INFINITY) - reach(f64::min, f64::INFINITY), 2. * 5., "the bottom's width");
+        near(bottom(Visibility::Visible), 0., "the bottom in sight");
+        near(bottom(Visibility::Uncertain), 0., "the bottom undecided");
+    }
+}
+
 /// The same hole seen at a slant, so the far rim is really part in sight and part behind the
 /// plate: a point of it shows exactly where the near rim, an ellipse on screen, has it inside.
 #[test]
