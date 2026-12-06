@@ -2147,22 +2147,30 @@ impl Body {
         })?
     }
 
-    /// Where each record edge's crease turns over, from convex to concave, its faces parting by
-    /// more than `smooth` radians on either side (the kernel's
+    /// Where each of record edges `edges` has its crease turn over, from convex to concave, its
+    /// faces parting by more than `smooth` radians on either side (the kernel's
     /// [`solidcore::query::tangent_edge::crease_turns`]): two tubes mitred, tangent at two points
-    /// of the mitre's ellipse. Each turn as its record edge's index and its point, in edge order.
-    /// An edge the kernel cannot decide gives none, and stays whole for the caller.
+    /// of the mitre's ellipse. Each turn as its record edge's index and its point, in the order
+    /// of `edges`. An edge the kernel cannot decide gives none, and stays whole for the caller.
+    /// Only `edges` are looked at: each costs its samples' enclosures, so a caller passes the
+    /// edges whose crease can turn over, not every edge of a large body.
     ///
     /// # Errors
     /// A cancel, or the work budget spent; [`Error::Argument`] for an order that does not
-    /// number this body.
-    pub fn crease_turns(&self, order: &Order, smooth: f64) -> Result<Vec<(usize, [f64; 3])>> {
-        let edges = (0..order.edges.len())
-            .map(|i| order::edge(order, i))
+    /// number this body or an edge index past it.
+    pub fn crease_turns(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        smooth: f64,
+    ) -> Result<Vec<(usize, [f64; 3])>> {
+        let edges = edges
+            .iter()
+            .map(|&i| order::edge(order, i).map(|e| (i, e)))
             .collect::<Result<Vec<_>>>()?;
         with_body("crease_turns", self, |k, b| {
             let mut out = Vec::new();
-            for (i, e) in edges.into_iter().enumerate() {
+            for (i, e) in edges {
                 match solidcore::query::tangent_edge::crease_turns(k, b, e, smooth) {
                     Ok(turns) => out.extend(turns.into_iter().map(|(_, p)| (i, [p.x, p.y, p.z]))),
                     Err(err) if err.is_cancelled() => return Err(err),
@@ -3507,6 +3515,28 @@ pub fn point_along_line(
 pub fn distance_across_surface(point_: [f64; 3], foot: [f64; 3], q: [f64; 3]) -> Option<f64> {
     let (p, f, q) = (point(point_).ok()?, point(foot).ok()?, point(q).ok()?);
     Some(solidcore::query::distance_across_surface(p, f, q))
+}
+
+/// Whether two record cylinders can touch: have parallel normals at a common point (the
+/// kernel's [`solidcore::query::edge_turn::cylinders_touch`]). Where they cannot, no crease
+/// between them turns over ([`Body::crease_turns`]). `None` where either surface is not a
+/// cylinder, or its frame or radius is not usable.
+#[must_use]
+pub fn cylinders_touch(
+    a: &solidcore_record::brep::Surface,
+    b: &solidcore_record::brep::Surface,
+) -> Option<bool> {
+    use solidcore_record::brep::Surface;
+    let cylinder = |s: &Surface| match s {
+        Surface::Cylinder { frame, radius } => Some((
+            Vec3::from_array(frame.origin),
+            Vec3::from_array(frame.x_axis),
+            Vec3::from_array(frame.y_axis),
+            *radius,
+        )),
+        _ => None,
+    };
+    solidcore::query::edge_turn::cylinders_touch(cylinder(a)?, cylinder(b)?)
 }
 
 /// Each entry of `list` with its first place in it: the index a search of the list from the

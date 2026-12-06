@@ -16351,7 +16351,8 @@ fn spline_prism_rim_rounded(r: f64) -> Body {
 
 /// A check takes the gap samples of a body's rounds' edges side by side before it
 /// (`Body::check`), and each is the sample the check would take itself: on a spline prism with
-/// its top rim rounded there is one sample to take per edge and round; once they are taken on
+/// its top rim rounded there is one sample to take per edge and round, but for the rails, whose
+/// gap is the net's certified bound (no sample); once they are taken on
 /// another kernel sharing the memos, none is left to take, and the gap each edge use reads from
 /// the memo is, bit for bit, the gap a kernel with its memos off measures afresh. A check that
 /// takes them side by side itself says what the kernel's full check (no memo) says of the same
@@ -16400,10 +16401,19 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
                 }
             }
         }
-        assert!(samples.len() >= 4, "two rails per round: {}", samples.len());
+        // the rails take their gap from the net's certificate, with no sample
+        // (`a_rounds_rails_take_their_gap_from_the_nets_certificate`): the samples are the
+        // other edges'
+        let mut rails = 0;
+        for &eu in &uses {
+            if eu1::blend_rail_gap(k, b, eu)?.is_some() {
+                rails += 1;
+            }
+        }
+        assert!(rails >= 4, "two rails per round: {rails}");
         assert!(
-            samples.len() <= uses.len(),
-            "{} of {}",
+            samples.len() <= uses.len() - rails,
+            "{} of {} less {rails} rails",
             samples.len(),
             uses.len()
         );
@@ -16441,6 +16451,211 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
     })
     .unwrap();
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// A round's rail on its own round takes its edge/face gap from the net's certificate
+/// (`blend_rail_gap`), with no drop onto the exact definition: the rail is the net's row of its
+/// foot on the net's own parameter, so the gap is the net's certified bound plus rounding. It is
+/// at least every gap the samples find (each drop onto S is a point of S, so no sample is
+/// farther than the bound proves), and the gap the edge use reports is that bound, bit for bit.
+#[test]
+fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
+    use solidcore::query::api_queries::edge_face_gap_samples;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    let body = spline_prism_rim_rounded(2.0);
+    solidcore_ops::session::with_body("rail gaps", &body, |k, b| {
+        let mut rails = 0;
+        for &f in &b.face_list().to_vec() {
+            let bound = match b
+                .face(f)?
+                .surface
+                .as_ref()
+                .map(solidcore::surface::surface::Surface::kind)
+            {
+                Some(SurfaceKind::ProceduralBlend(blend)) => blend.def.bound,
+                _ => continue,
+            };
+            let Some(fu) = solidcore::topology::face::p2::upward_faceuse(b, f)? else {
+                continue;
+            };
+            for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+                if !eu1::has_edge_face_gap(b, eu)? || eu1::face(b, eu)? != Some(f) {
+                    continue;
+                }
+                let Some(rail) = eu1::blend_rail_gap(k, b, eu)? else {
+                    continue;
+                };
+                rails += 1;
+                // the bound, and the Hausdorff distance of the rail from its row at rounding
+                // (the part is 40 mm across: a few hundred ulps of 40 are under 1e-11)
+                assert!(
+                    rail.gap_3d >= bound,
+                    "{eu:?}: {} under {bound}",
+                    rail.gap_3d
+                );
+                assert!(
+                    rail.gap_3d - bound < 1e-11,
+                    "{eu:?}: {} against {bound}",
+                    rail.gap_3d
+                );
+                let e = eu1::edge(b, eu)?.unwrap();
+                let sampled = edge_face_gap_samples(k, b, e, f)?
+                    .iter()
+                    .map(|s| s.distance.value)
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    sampled <= rail.gap_3d,
+                    "{eu:?}: sampled {sampled} past {}",
+                    rail.gap_3d
+                );
+                let gap = eu1::calc_max_edge_face_gap(k, b, eu, false)?;
+                assert_eq!(gap.gap_3d.to_bits(), rail.gap_3d.to_bits(), "{eu:?}");
+            }
+        }
+        assert!(rails >= 4, "two rails per round: {rails}");
+        Ok(Some(()))
+    })
+    .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// A net built with "Certify geometry" off states a bound measured at the quarters of each of
+/// its spans, so a rail takes it only over five or more whole spans (where the gap function
+/// samples those same points or fewer): over fewer, or from part of a span, the rail's gap is
+/// sampled as before (`rail_distance` gives none). A certified net's proved bound holds over any
+/// part of the rail.
+#[test]
+fn a_rails_stated_bound_is_taken_only_over_five_whole_spans() {
+    use solidcore::nurbs::b_spline_surface::SurfParamType;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    let body = spline_prism_rim_rounded(2.0);
+    let (record, _) = body.to_record().unwrap();
+    let unchecked: Vec<usize> = record
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        !unchecked.is_empty(),
+        "the rounded rim's record holds no blend face"
+    );
+    // (the same body twice: read with its nets' bounds stated, and as built, proved)
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (stated, _) =
+        solidcore_convert::brep::to_kernel_unchecked(&mut k, &record, true, &unchecked).unwrap();
+    let mut checked = 0;
+    for &f in stated.face_list() {
+        let Some(SurfaceKind::ProceduralBlend(blend)) = stated
+            .face(f)
+            .unwrap()
+            .surface
+            .as_ref()
+            .map(solidcore::surface::surface::Surface::kind)
+        else {
+            continue;
+        };
+        assert!(
+            blend.is_uncertified(),
+            "read unchecked, the net states its bound"
+        );
+        let Some(fu) = solidcore::topology::face::p2::upward_faceuse(&stated, f).unwrap() else {
+            continue;
+        };
+        for eu in eu1::faceuse_edgeuses(&stated, fu, false, None).unwrap() {
+            if eu1::face(&stated, eu).unwrap() != Some(f) {
+                continue;
+            }
+            // a whole rail: hundreds of spans, its stated bound taken
+            let Some(rail) = eu1::blend_rail_gap(&k, &stated, eu).unwrap() else {
+                continue;
+            };
+            let e = eu1::edge(&stated, eu).unwrap().unwrap();
+            let Some(solidcore::curve::curve::CurveKind::BSpline(curve)) = stated
+                .edge(e)
+                .unwrap()
+                .curve
+                .as_ref()
+                .map(solidcore::curve::curve::Curve::kind)
+            else {
+                panic!("a rail is a B-spline");
+            };
+            let at = rail.face_uv.y;
+            let (breaks, _) = curve.knots(None).unwrap();
+            assert!(
+                breaks.len() > 8,
+                "a spline rim's rail has many spans: {}",
+                breaks.len()
+            );
+            let short = [breaks[0], breaks[4]];
+            let part = [0.5 * (breaks[0] + breaks[1]), breaks[7]];
+            let whole = [breaks[0], breaks[6]];
+            let distance = |iv| {
+                blend
+                    .rail_distance(curve, iv, SurfParamType::V, at)
+                    .unwrap()
+            };
+            assert!(distance(short).is_none(), "four whole spans: sampled");
+            assert!(
+                distance(part).is_none(),
+                "part of a span at the start: sampled"
+            );
+            assert!(
+                distance(whole).is_some(),
+                "six whole spans: the stated bound"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 4, "two rails per round: {checked}");
+    // the certified nets: their proved bound over any part of the rail
+    solidcore_ops::session::with_body("proved rails", &body, |k, b| {
+        let mut proved = 0;
+        for &f in &b.face_list().to_vec() {
+            let Some(SurfaceKind::ProceduralBlend(blend)) = b
+                .face(f)?
+                .surface
+                .as_ref()
+                .map(solidcore::surface::surface::Surface::kind)
+            else {
+                continue;
+            };
+            if blend.is_uncertified() {
+                continue;
+            }
+            let Some(fu) = solidcore::topology::face::p2::upward_faceuse(b, f)? else {
+                continue;
+            };
+            for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+                let Some(rail) = eu1::blend_rail_gap(k, b, eu)? else {
+                    continue;
+                };
+                let e = eu1::edge(b, eu)?.unwrap();
+                let Some(solidcore::curve::curve::CurveKind::BSpline(curve)) = b
+                    .edge(e)?
+                    .curve
+                    .as_ref()
+                    .map(solidcore::curve::curve::Curve::kind)
+                else {
+                    continue;
+                };
+                let (breaks, _) = curve.knots(None)?;
+                let part = [0.5 * (breaks[0] + breaks[1]), breaks[2]];
+                let d = blend.rail_distance(curve, part, SurfParamType::V, rail.face_uv.y)?;
+                assert!(d.is_some(), "a proved bound holds over part of the rail");
+                proved += 1;
+            }
+        }
+        assert!(proved >= 4, "two rails per round: {proved}");
+        Ok(Some(()))
+    })
+    .unwrap();
 }
 
 /// Mixed-convexity valence-3 corners between planes (`2 convex + 1 concave` V-notch and

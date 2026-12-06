@@ -3694,6 +3694,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 text: TextPlace::Centred,
                 decimals: 2,
                 override_text: None,
+                tolerance: None,
                 last_good: None,
                 from_model: None,
             };
@@ -3704,6 +3705,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 text: Some("Ø1.00 THRU".into()),
                 number: Some("Ø1.00".into()),
                 label: Some(LabelKind::Diameter),
+                tolerance: None,
+                warnings: vec![],
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
