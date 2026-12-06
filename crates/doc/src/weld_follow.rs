@@ -19,16 +19,16 @@ use std::collections::BTreeMap;
 
 use solidcraft_kernel::api::record::Vec3;
 
-use crate::persistent_name::{EdgeName, FaceName, FeatureId};
-use crate::{Document, Feature, ModelBody, ModelState};
 use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
+use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_weld};
 use crate::weld_fusion::FusionRefusal;
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
+use crate::{Document, Feature, ModelBody, ModelState};
 
 /// Where a weld stands with its parts after they changed.
 #[derive(Debug, Clone, PartialEq)]

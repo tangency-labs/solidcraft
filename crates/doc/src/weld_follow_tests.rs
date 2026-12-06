@@ -355,7 +355,8 @@ fn a_seam_refused_at_a_joint_names_the_width_that_fits() {
 /// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
 /// read as saved, and its model at the end of its timeline.
 fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>) -> (crate::Document, std::sync::Arc<ModelState>) {
-    let welds = welds.into_iter().zip(1u32..).map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None }).collect();
+    let welds =
+        welds.into_iter().zip(1u32..).map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None }).collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();
     let mut model = Model::new();
