@@ -10,9 +10,11 @@ use solidcraft_engine::geom::prelude::*;
 use crate::oracle::{ABS_FRAC, Checks, REL_TOL, totals, v3};
 use crate::{read_json, recipe};
 
-/// The kernel the cases run on: solidcore, the only one.
+/// The kernel the cases run on: the one `SOLIDCRAFT_KERNEL` names (`cargo xtask kernel-cases
+/// --kernel NAME`), else solidcore.
 fn kernel() -> String {
-    "solidcore".into()
+    let asked = std::env::var(solidcraft_engine::kernel::held_kernel::KERNEL_ENV).ok();
+    asked.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).unwrap_or_else(|| "solidcore".into())
 }
 
 /// How many cases a chain of `base` recipes may go through (a ladder case builds on the one
@@ -807,6 +809,12 @@ fn check_case_in(
     }
     // The commands' own time, without process start or grading: the ladder's timing golden.
     out["seconds"] = json!(clock.elapsed().as_secs_f64());
+    // On another kernel, what of the commands' work fell back to solidcore, by kind (the rig's
+    // `--strict` grades on it); nothing on solidcore.
+    let fallbacks = solidcraft_engine::kernel::held_kernel::fallbacks();
+    if !fallbacks.is_empty() {
+        out["fallbacks"] = json!(fallbacks.into_iter().collect::<std::collections::BTreeMap<_, _>>());
+    }
     // Grading is not the commands' work: recording stops here unless it was on before the case.
     let spent = mark.report();
     solidcraft_engine::profile::set_enabled(recording);

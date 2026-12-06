@@ -93,7 +93,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--kernel NAME [--strict]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -124,6 +124,10 @@ commands:
                   kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
                   --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
                   lines are history (only this change's new lines accept a slowdown); with --ladder too
+                  --kernel NAME: every case runs with SOLIDCRAFT_KERNEL=NAME (--cli: a build with
+                  that kernel, the loopback's or the probe's feature), results in DIR (default
+                  target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
+                  no report; --strict: a case that passes with any fallback is `fallback` instead
   perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
                   the speed and quality gate before pushing, as CI runs it: the rig areas this change
                   reaches (CI's plan, from the files changed since REF, default upstream/main), and the
