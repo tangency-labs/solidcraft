@@ -14836,6 +14836,46 @@ fn plugin_panels_declared_hidden_stay_out_of_the_dock_until_the_plugin_shows_the
     assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open, "show-panel(true) docks it");
 }
 
+/// The body height the host gives `instance`'s section this frame, and whether it is collapsed.
+fn plugin_panel_body(h: &crate::scenario::Harness, instance: &InstanceId) -> (f32, bool) {
+    let frame = h.app.panel_runtime.as_ref().unwrap().host().unwrap().frame().unwrap();
+    let card = frame.layout.sections.iter().find(|card| card.instance == *instance).expect("the plugin panel is presented");
+    let collapsed = h.app.panel_runtime().unwrap().layout().layout().containing(instance).unwrap().collapsed;
+    (card.outer.size.height - card.header.size.height, collapsed)
+}
+
+#[test]
+fn plugin_panels_docked_beside_a_sized_side_section_get_a_usable_height() {
+    // #26931: a second plugin panel docked into the column of a section the user had sized
+    // showed only its title bar.
+    // A short window, as with display scaling on a laptop.
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1600,"height":600}));
+    h.frames(2);
+    let mut first = plugin_table_snapshot();
+    first.panel.zones = vec![solidcraft_engine::plugin::ui::DockZone::Right];
+    let mut second = first.clone();
+    second.panel.id = "help".into();
+    second.panel.title = "Help".into();
+    let first_id = InstanceId(super::plugin::registration(&first).unwrap().kind.0);
+    let second_id = InstanceId(super::plugin::registration(&second).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, first);
+    h.frames(3);
+    let sized = h.app.panel_runtime().unwrap().layout().layout().containing(&first_id).unwrap().clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::SetSize {
+            section: sized.id.clone(),
+            size: Size { width: sized.size.width, height: 574.4 },
+        }]))
+        .unwrap();
+    h.frames(2);
+    install_plugin_panel(&mut h.app, second);
+    h.frames(3);
+    let (body, collapsed) = plugin_panel_body(&h, &second_id);
+    assert!(!collapsed, "a newly docked plugin panel is open");
+    assert!(body >= 160.0, "a newly docked plugin panel shows its content, got a {body} px body");
+}
+
 #[test]
 fn plugin_panels_failed_open_does_not_starve_a_later_close() {
     let mut h = plugin_panel_harness();
