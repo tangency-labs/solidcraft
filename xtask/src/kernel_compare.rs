@@ -21,7 +21,9 @@ struct Run {
 
 fn load(dir: &Path) -> Result<Run, String> {
     let path = dir.join("results.json");
-    let Value::Array(all) = read(&path) else { return Err(format!("{}: no results (run cargo xtask kernel-cases --out {} first)", path.display(), dir.display())) };
+    let Value::Array(all) = read(&path) else {
+        return Err(format!("{}: no results (run cargo xtask kernel-cases --out {} first)", path.display(), dir.display()));
+    };
     let kernel = all.iter().find_map(|r| r["kernel"].as_str()).unwrap_or("solidcore").to_string();
     let cases = all.into_iter().filter_map(|r| Some((r["path"].as_str()?.to_string(), r))).collect();
     Ok(Run { kernel, cases })
@@ -98,7 +100,8 @@ fn table(runs: &[Run]) -> Value {
 /// The table as Markdown: one row per area, then each area's differing cases.
 fn markdown(t: &Value) -> String {
     let kernels: Vec<&str> = t["kernels"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let mut out = String::from("# Kernel comparison\n\nThe kernel rig's cases on each kernel (`cargo xtask kernel-compare`), the first the reference.\n");
+    let mut out =
+        String::from("# Kernel comparison\n\nThe kernel rig's cases on each kernel (`cargo xtask kernel-compare`), the first the reference.\n");
     out.push_str("Each kernel's column: pass / refused / failed / fell back, and the median seconds of its passing cases.\n\n| Area | Cases |");
     for k in &kernels {
         out.push_str(&format!(" {k} |"));
