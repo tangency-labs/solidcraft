@@ -5,6 +5,7 @@ use crate::{GridPin, Item, Menu, MenuAnchor};
 use egui::Ui;
 
 struct Entries<'a> {
+    instance: &'a InstanceEpoch,
     nodes: std::collections::HashMap<String, &'a Node>,
 }
 
@@ -43,7 +44,7 @@ impl<'a> Entries<'a> {
             }
             _ => Item::action(id, &title, ""),
         };
-        item.widget_id = Some(widget_id(&node.id));
+        item.widget_id = Some(widget_id(self.instance, &node.id));
         self.nodes.insert(id.to_owned(), node);
         Some(item.off_because(reason(availability(node))).alias(&format!("intent:{id}")))
     }
@@ -62,7 +63,11 @@ impl Presenter<'_> {
         let title = if title.is_empty() { solidcraft_ui_text::tr_by_id("ui.app_bar_more") } else { title };
         let trigger = crate::icon_label_button(ui, title, icon.map_or("chevron", |i| &i.0), ui.is_enabled(), false);
         self.control(&owner.id, &trigger);
-        let popup = widget_id(&owner.id).with("menu");
+        if !trigger.enabled() {
+            self.state.open_menus.remove(&owner.id);
+            return;
+        }
+        let popup = widget_id(self.instance, &owner.id).with("menu");
         let opening = trigger.clicked() && !self.state.open_menus.contains(&owner.id);
         if opening {
             self.state.open_menus.insert(owner.id.clone());
@@ -72,12 +77,13 @@ impl Presenter<'_> {
         if !self.state.open_menus.contains(&owner.id) {
             return;
         }
-        let mut entries = Entries { nodes: Default::default() };
+        let mut entries = Entries { instance: self.instance, nodes: Default::default() };
         let items: Vec<_> = children.filter_map(|node| entries.item(node)).collect();
         let anchor = MenuAnchor::Rect(trigger.rect);
         // Mixed galleries need the popup row editors for their value children.
         let needs_editor = entries.nodes.values().any(|node| matches!(&node.kind, NodeKind::Value(v) if !matches!(v.value, ValueData::Bool(_))));
-        let output = if grid && !needs_editor {
+        let deep_submenu = items.iter().flat_map(|item| &item.children).any(|child| !child.children.is_empty());
+        let output = if grid && !needs_editor && !deep_submenu {
             Menu::grid_popup(ui.ctx(), popup, anchor, &items, opening, &GridPin { pin: "", unpin: "", handle: "" })
         } else {
             Menu::popup_controls(ui.ctx(), popup, anchor, &items, opening, &mut |ui, item| {
