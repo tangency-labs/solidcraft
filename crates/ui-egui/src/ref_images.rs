@@ -207,7 +207,9 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         if decal && faces_hidden(app) && !edited {
             continue;
         }
-        let shown = if decal { cover(app, c, &state) } else { None };
+        // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
+        // edit stays in sight.
+        let shown = if decal { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -648,6 +650,31 @@ mod codec_tests {
         let hole = std::f64::consts::PI * 9.0 / 200.0;
         let missing = 1.0 - area(&cut);
         assert!(missing <= hole + 1e-6 && missing > 0.98 * hole, "left out {missing}, the hole is {hole}");
+    }
+
+    /// A decal moved off its face draws nothing, unless it is the one being edited in the Canvas
+    /// panel: that one shows whole, so the edit stays in sight (#25562).
+    #[test]
+    fn a_decal_moved_off_its_face_shows_whole_while_it_is_edited() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 20, "name": "Decal"})).unwrap();
+        let id = h.app.session.doc.canvases[0].id;
+        h.app.run("canvas.edit", json!({"canvas": id, "center": [500, 500]})).unwrap();
+
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].region.as_deref().is_some_and(Vec::is_empty), "off its face, none of the decal is drawn");
+
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].region.is_none(), "the decal being edited shows whole");
     }
 
     /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,
