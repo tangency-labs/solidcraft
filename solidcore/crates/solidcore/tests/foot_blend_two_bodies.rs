@@ -959,10 +959,13 @@ fn a_joint_found_from_both_faces_or_at_one_station_is_found_once() {
         };
         assert!(joint.cut_short.is_none(), "{joint:?}");
         let interval = joint.curve.natural_interval();
-        let mut ys = [interval.min(), interval.max()]
-            .map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+        let mut ys =
+            [interval.min(), interval.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
         ys.sort_by(f64::total_cmp);
-        assert!(ys[0].abs() <= 1e-9 && (ys[1] - 100.0).abs() <= 1e-9, "{ys:?}");
+        assert!(
+            ys[0].abs() <= 1e-9 && (ys[1] - 100.0).abs() <= 1e-9,
+            "{ys:?}"
+        );
     }
 
     let base = block(&mut k, [0.0, 138.0, 0.0], [100.0, 100.0, 10.0]);
@@ -980,8 +983,8 @@ fn a_joint_found_from_both_faces_or_at_one_station_is_found_once() {
             panic!("cut short: {joint:?}");
         };
         let interval = joint.curve.natural_interval();
-        let ys = [interval.min(), interval.max()]
-            .map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+        let ys =
+            [interval.min(), interval.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
         assert_eq!(cut.ends, ys.map(|y| y < 139.0), "{ys:?}");
         let mut sorted = ys;
         sorted.sort_by(f64::total_cmp);
