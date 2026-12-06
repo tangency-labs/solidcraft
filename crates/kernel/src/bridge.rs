@@ -945,14 +945,29 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
+    let checked = || {
+        if !(5..=401).contains(&samples) {
+            return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
+        }
+        if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
+            return Err(KernelError::Invalid("`align` and `seam` points must be finite".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(a) && crate::route::held_by_active(b) {
+        checked()?;
+        let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
+        let made = crate::route::held_of_many_with(&[a, b], "blend", |k, held| match held {
+            [ha, hb] => k.blend_between(*ha, picks_a, *hb, picks_b, orders_held, crown, align, seam, samples, stitch),
+            _ => None,
+        });
+        if let Some(made) = made {
+            return made;
+        }
+    }
     a.require_brep("blend")?;
     b.require_brep("blend")?;
-    if !(5..=401).contains(&samples) {
-        return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
-    }
-    if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("`align` and `seam` points must be finite".into()));
-    }
+    checked()?;
     let chain_a = chain(a, picks_a)?;
     let chain_b = chain(b, picks_b)?;
     let (line_a, line_b) = (ChainLine::of(a, &chain_a)?, ChainLine::of(b, &chain_b)?);

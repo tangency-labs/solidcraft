@@ -1038,6 +1038,61 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// [`HeldKernel::split_faces`], except that a listed face `tool` misses is left whole and
+    /// given back (its id, in the order `faces` lists it) instead of refusing the split; a tool
+    /// that misses every listed face is refused. Held by this kernel, with its history over
+    /// `[body]` as for [`HeldKernel::split_faces`] (a face left whole is Kept). `None`: the
+    /// router asks [`HeldKernel::split_faces`] (every listed face or none).
+    fn split_faces_where_crossed(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[u64],
+        _tool: &HeldSplitTool<'_>,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<u64>), BackendError>> {
+        None
+    }
+
+    /// A blend surface between the edge chain picked at `picks_a` on `a` and the one picked at
+    /// `picks_b` on `b` (both bodies this kernel holds, the same body or two), leaving each side
+    /// with the continuity `orders` gives (the number of derivatives shared with the face the
+    /// chain bounds: 0 position, 1 tangent, 2 curvature, up to 4), each side as full as `crown`
+    /// says. `align` (a point each side leaves towards) and `seam` (where two closed chains
+    /// start) are optional; `samples` stations along the chains (5 to 401). With `stitch`, the
+    /// blend comes back sewn to `a` and `b` where their boundaries meet. Gives the blend, held by
+    /// this kernel with its history over `[a, b]` (the blend's face new), and the largest
+    /// sampled distance from its boundaries to the chains. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn blend_between(
+        &self,
+        _a: &dyn HeldBody,
+        _picks_a: &[crate::Vec3],
+        _b: &dyn HeldBody,
+        _picks_b: &[crate::Vec3],
+        _orders: [u8; 2],
+        _crown: [f64; 2],
+        _align: Option<[crate::Vec3; 2]>,
+        _seam: Option<[crate::Vec3; 2]>,
+        _samples: usize,
+        _stitch: bool,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, f64), BackendError>> {
+        None
+    }
+
+    /// The free rim of `body` picked at `at` closed by a face on the surface of `support`'s face
+    /// `face` (an id in `support`'s topology; both bodies this kernel holds), the rim's own
+    /// curves kept, `tolerance` how far the rim may sit off that surface. Held by this kernel,
+    /// with its history over `[body, support]`. `None`: the router runs solidcore's.
+    fn patch_edges_on_face(
+        &self,
+        _body: &dyn HeldBody,
+        _at: &[crate::Vec3],
+        _support: &dyn HeldBody,
+        _face: u64,
+        _tolerance: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// `body` (a body this kernel holds) split into the closed parts on either side of `tool`,
     /// those on its back first, each held by this kernel with its history over `[body]` (its
     /// faces the body's or pieces of them, the section new); a body the tool misses or only nicks

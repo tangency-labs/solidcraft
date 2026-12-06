@@ -642,11 +642,26 @@ fn supported_cap_chain(body: &Body, at: &[Vec3], tolerance: f64) -> Result<Chain
 /// Close one rim on an existing exact support surface, retaining the original
 /// rim curves and support surface record. History is over `[body, support]`.
 pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize, tolerance: f64) -> Result<Body> {
+    let checked = || {
+        if at.is_empty() || at.len() > 4096 || at.iter().any(|p| !p.is_finite()) || !tolerance.is_finite() || !(1e-9..=1.0).contains(&tolerance) {
+            return Err(invalid("a supported cap needs 1..4096 finite edge picks and a bounded tolerance"));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) && crate::route::held_by_active(support) {
+        checked()?;
+        let ids = support.held_face_ids(&[face]);
+        let made = crate::route::held_of_many(&[body, support], "supported cap", |k, held| match (held, ids.as_deref()?) {
+            ([hb, hs], [id]) => k.patch_edges_on_face(*hb, at, *hs, *id, tolerance),
+            _ => None,
+        });
+        if let Some(made) = made {
+            return made;
+        }
+    }
     body.require_brep("supported cap")?;
     support.require_brep("supported cap")?;
-    if at.is_empty() || at.len() > 4096 || at.iter().any(|p| !p.is_finite()) || !tolerance.is_finite() || !(1e-9..=1.0).contains(&tolerance) {
-        return Err(invalid("a supported cap needs 1..4096 finite edge picks and a bounded tolerance"));
-    }
+    checked()?;
     crate::guard("supported cap", || {
         let original = support.record().faces.get(face).ok_or_else(|| invalid("support face index is outside the body"))?;
         let geometry = crate::face_geometry(support, face)?;

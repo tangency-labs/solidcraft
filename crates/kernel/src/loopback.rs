@@ -431,6 +431,52 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::split_faces(Self::own(body)?, &faces, &Self::tool(tool)?))
     }
 
+    fn split_faces_where_crossed(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[u64],
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<u64>), BackendError>> {
+        let faces = Self::indices(faces)?;
+        let made = crate::splitface::split_faces_where_crossed(Self::own(body)?, &faces, &Self::tool(tool)?);
+        // The loopback's face ids are its record's indices.
+        Some(made.map(|(b, _, missed)| (Self::hold_made(b), missed.into_iter().map(|f| f as u64).collect())).map_err(BackendError::from))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blend_between(
+        &self,
+        a: &dyn HeldBody,
+        picks_a: &[solidcore_record::Vec3],
+        b: &dyn HeldBody,
+        picks_b: &[solidcore_record::Vec3],
+        orders: [u8; 2],
+        crown: [f64; 2],
+        align: Option<[solidcore_record::Vec3; 2]>,
+        seam: Option<[solidcore_record::Vec3; 2]>,
+        samples: usize,
+        stitch: bool,
+    ) -> Option<Result<(Arc<dyn HeldBody>, f64), BackendError>> {
+        let order = |o: u8| crate::Continuity::from_order(usize::from(o)).ok_or_else(|| BackendError::Invalid(format!("no continuity of order {o}")));
+        let orders = match (order(orders[0]), order(orders[1])) {
+            (Ok(x), Ok(y)) => [x, y],
+            (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+        };
+        let made = crate::bridge::blend_between(Self::own(a)?, picks_a, Self::own(b)?, picks_b, orders, crown, align, seam, samples, stitch);
+        Some(made.map(|(blend, gap)| (Self::hold_made(blend), gap)).map_err(BackendError::from))
+    }
+
+    fn patch_edges_on_face(
+        &self,
+        body: &dyn HeldBody,
+        at: &[solidcore_record::Vec3],
+        support: &dyn HeldBody,
+        face: u64,
+        tolerance: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::patch_edges_on_face(Self::own(body)?, at, Self::own(support)?, usize::try_from(face).ok()?, tolerance))
+    }
+
     fn split_body(
         &self,
         body: &dyn HeldBody,
@@ -1293,6 +1339,76 @@ mod tests {
             }
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, a split that leaves faces the tool misses whole, a blend
+    /// between edge chains of two bodies it holds and a cap closing a rim on a face of another
+    /// body it holds are made by it, held by it, with solidcore's faces, history, missed faces
+    /// and boundary gap.
+    #[test]
+    fn a_registered_kernel_splits_where_crossed_blends_and_caps_on_a_face() {
+        use solidcore_record::Plane;
+        let solid = boxed();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let plane = crate::SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 12.0), ..Plane::XY });
+        let every: Vec<usize> = (0..solid.face_count()).collect();
+        // Two 40-long boxes 10 apart in y, the second 5 higher: the blend from the first's top
+        // rim to the second's.
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(0.0, 20.0, 5.0), Vec3::new(40.0, 30.0, 15.0)).unwrap();
+        let held_of = |x: &Body| hold(Body::from_record_unheld(x.record().clone()).unwrap());
+        let (held_a, held_b) = (held_of(&a), held_of(&b));
+        let blend = |a: &Body, b: &Body, stitch: bool| {
+            crate::blend_between(
+                a,
+                &[Vec3::new(20.0, 10.0, 10.0)],
+                b,
+                &[Vec3::new(20.0, 20.0, 15.0)],
+                [crate::Continuity::G1, crate::Continuity::G2],
+                [0.0, 0.0],
+                None,
+                None,
+                9,
+                stitch,
+            )
+            .unwrap()
+        };
+        // The box with its top deleted, capped again on the box's own top face.
+        let top_at = Vec3::new(5.0, 10.0, 30.0);
+        let rim = [Vec3::new(5.0, 0.0, 30.0), Vec3::new(10.0, 10.0, 30.0), Vec3::new(5.0, 20.0, 30.0), Vec3::new(0.0, 10.0, 30.0)];
+        let top = solid.face_at(top_at, 1e-6).unwrap();
+        let cap = |opened: &Body, support: &Body| crate::patch_edges_on_face(opened, &rim, support, top, 1e-6).unwrap();
+        let opened = crate::remove_faces(&solid, &[top]).unwrap();
+        let want_split = crate::split_faces_where_crossed(&solid, &every, &plane).unwrap();
+        let want_blend = [blend(&a, &b, false), blend(&a, &b, true)];
+        let want_cap = cap(&opened, &solid);
+        let (got_split, got_blend, got_cap) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let opened = crate::remove_faces(&held, &[top]).unwrap();
+            (
+                crate::split_faces_where_crossed(&held, &every, &plane).unwrap(),
+                [blend(&held_a, &held_b, false), blend(&held_a, &held_b, true)],
+                cap(&opened, &held),
+            )
+        });
+        let ours = |b: &Body| b.held_body().is_some_and(|b| b.as_any().is::<Loopback>());
+        assert!(ours(&got_split.0), "split where crossed: the loopback holds the result");
+        assert_eq!(got_split.0.face_count(), want_split.0.face_count());
+        assert_eq!(got_split.0.history(), want_split.0.history(), "split where crossed: solidcore's history, renumbered");
+        assert_eq!((&got_split.1, &got_split.2), (&want_split.1, &want_split.2), "split where crossed: the face map and the faces missed");
+        assert_eq!(want_split.2.len(), 2, "the plane misses the top and the bottom");
+        for (what, (got, got_gap), (want, want_gap)) in [("blend", &got_blend[0], &want_blend[0]), ("blend stitched", &got_blend[1], &want_blend[1])]
+        {
+            assert!(ours(got), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+            assert_eq!(got_gap, want_gap, "{what}: the boundary gap");
+        }
+        assert!(ours(&got_cap), "cap on a face: the loopback holds the result");
+        assert_eq!((got_cap.face_count(), got_cap.edge_count()), (want_cap.face_count(), want_cap.edge_count()));
+        assert_eq!(got_cap.history(), want_cap.history(), "cap on a face: solidcore's history, renumbered");
+        for body in [&held, &held_a, &held_b] {
+            assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
     }
 
     /// With the loopback registered, sweeps (along a path, along a helix) and lofts (of loops, of
