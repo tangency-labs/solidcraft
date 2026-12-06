@@ -3,8 +3,8 @@
 //! (fixed, drawn purple, updated when the upstream geometry changes). Break Link turns them into
 //! normal geometry.
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::project::{resolve, resolve_at};
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;

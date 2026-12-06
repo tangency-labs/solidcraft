@@ -27,8 +27,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::progress::Progress;
@@ -1164,7 +1164,7 @@ fn insert_preview_bounds(app: &mut SolveApp) {
             (mx + w / 2.0 - ax, my + h / 2.0 - ay),
             (mx - w / 2.0 - ax, my + h / 2.0 - ay),
         ] {
-            b.add(plane.to_world(crate::dialogs_insert_drawing::placed(solidcore_record::Vec2::new(x, y), p)));
+            b.add(plane.to_world(crate::dialogs_insert_drawing::placed(cad_values::Vec2::new(x, y), p)));
         }
         b
     };
@@ -2347,7 +2347,7 @@ pub(crate) fn paint_sketch(
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
-    let placed: Option<Box<dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>> =
+    let placed: Option<Box<dyn Fn(cad_values::Seg2) -> cad_values::Seg2>> =
         place.map(|p| Box::new(move |seg| crate::dialogs_insert_drawing::placed_seg(seg, p)) as Box<dyn Fn(_) -> _>);
     for index in &preview.curves {
         crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
