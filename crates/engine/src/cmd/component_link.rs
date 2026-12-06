@@ -2140,6 +2140,41 @@ fn linked_evaluation(file: &Path, bytes: &[u8]) -> Option<(solidcraft_io::Import
     Some((cache, key))
 }
 
+/// A linked design kept open after a link built it with values, so the next values build only
+/// the features they change: the design as it was before the values (`base`, with its
+/// configuration row active), and its session.
+struct KeptPart {
+    file: PathBuf,
+    bytes: u64,
+    row: Option<u64>,
+    identity: Option<u64>,
+    validation: solidcraft_kernel::Validation,
+    outside: usize,
+    base: std::sync::Arc<Document>,
+    session: Session,
+    load_warnings: Vec<String>,
+}
+
+static KEPT_PARTS: std::sync::Mutex<Vec<KeptPart>> = std::sync::Mutex::new(Vec::new());
+const KEPT_PARTS_SIZE: usize = 6;
+
+fn take_kept_part(file: &Path, bytes: u64, selected: SelectedConfiguration, validation: solidcraft_kernel::Validation, outside: usize) -> Option<KeptPart> {
+    let mut kept = KEPT_PARTS.lock().ok()?;
+    let at = kept.iter().position(|k| {
+        k.file == file && k.bytes == bytes && k.row == selected.row && k.identity == selected.identity && k.validation == validation && k.outside == outside
+    })?;
+    Some(kept.remove(at))
+}
+
+fn keep_part(part: KeptPart) {
+    if let Ok(mut kept) = KEPT_PARTS.lock() {
+        if kept.len() >= KEPT_PARTS_SIZE {
+            kept.remove(0);
+        }
+        kept.push(part);
+    }
+}
+
 fn parse_design_bytes(source: &Source, bytes: &[u8]) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
     let shown = source.shown();
     let fail = |e: solidcraft_io::IoError| EngineError::Other(format!("{shown}: {e}"));
@@ -2187,9 +2222,32 @@ fn evaluate_parsed_design(
         Some((doc, model, _)) => (doc, Some(model)),
         None => (doc, saved),
     };
+    // A design a link built with values before is still open: the new values go on the design as
+    // it was before the old ones, and only the features they change are built.
+    let outside_before = READING.with(|reading| reading.borrow().outside);
+    let keeping = file.zip(configuration.filter(|c| c.parameters.is_some())).map(|(f, c)| (absolute(f), c));
+    if let Some((file, selected)) = &keeping
+        && let Some(values) = selected.parameters
+        && let Some(mut kept) = take_kept_part(file, digest(bytes), *selected, validation, outside_before)
+    {
+        let mut next: Document = (*kept.base).clone();
+        next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+        kept.session.share_doc(std::sync::Arc::new(next));
+        kept.session.refresh();
+        if let Some(failed) = kept.session.model.results.iter().find_map(|r| r.error.clone()) {
+            return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
+        }
+        let read = read_part(source, bytes, configuration, &kept.session, &shown, structure, joints, kept.load_warnings.clone());
+        keep_part(kept);
+        return read;
+    }
     // The link's values with no row are set before the design is first built, so it is built
     // once, with them. The geometry saved with the design is for its own values and is not used.
-    let early = configuration.filter(|c| c.row.is_none()).and_then(|c| c.parameters);
+    // A design with rules is built first: its rules may change more than the values given.
+    let early = configuration.filter(|c| c.row.is_none() && doc.configs.rules.is_empty()).and_then(|c| c.parameters);
+    // The design's own expression of each value given early, to put back in the design kept open.
+    let own: Option<Vec<(String, String)>> =
+        early.and_then(|values| values.pairs().iter().map(|(name, _)| doc.param(name).map(|p| (name.clone(), p.expr.clone()))).collect());
     let (doc, saved) = match early {
         Some(values) => {
             let mut next = doc;
@@ -2223,6 +2281,12 @@ fn evaluate_parsed_design(
     {
         return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
     }
+    // The design before the values, for the next values a link gives it.
+    let mut base: Option<std::sync::Arc<Document>> = own.and_then(|own| {
+        let mut before: Document = (*part.doc).clone();
+        before.change_params_atomic(&own).ok()?;
+        Some(std::sync::Arc::new(before))
+    });
     if let Some(selected) = configuration {
         if let Some(row) = selected.row {
             // Use the same rule, rebuild and style validation as an interactive activation.
@@ -2230,6 +2294,7 @@ fn evaluate_parsed_design(
             part.execute("config.activate", &json!({"row": row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
         }
         if let Some(values) = selected.parameters.filter(|_| early.is_none()) {
+            base = Some(part.doc.clone());
             // The link's values on top of the row, within the limits the part declares.
             let mut next: Document = (*part.doc).clone();
             next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
@@ -2240,7 +2305,39 @@ fn evaluate_parsed_design(
             }
         }
     }
-    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)?;
+    let read = read_part(source, bytes, configuration, &part, &shown, structure, joints, load_warnings.clone());
+    if read.is_ok()
+        && let Some((file, selected)) = keeping
+        && let Some(base) = base.take()
+    {
+        keep_part(KeptPart {
+            file,
+            bytes: digest(bytes),
+            row: selected.row,
+            identity: selected.identity,
+            validation,
+            outside,
+            base,
+            session: part,
+            load_warnings,
+        });
+    }
+    read
+}
+
+/// What a link takes from `part`, its design as evaluated: the bodies, the tree and the images.
+#[allow(clippy::too_many_arguments)]
+fn read_part(
+    source: &Source,
+    bytes: &[u8],
+    configuration: Option<SelectedConfiguration>,
+    part: &Session,
+    shown: &str,
+    structure: bool,
+    joints: bool,
+    load_warnings: Vec<String>,
+) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
+    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(part, shown, structure, joints)?;
     if let Some(file) = source.file() {
         remember_read(
             file,
@@ -2256,7 +2353,7 @@ fn evaluate_parsed_design(
             &load_warnings,
         );
     }
-    let images = design_images(&part, &shown);
+    let images = design_images(part, shown);
     Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images))
 }
 
