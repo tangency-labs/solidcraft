@@ -1575,7 +1575,7 @@ impl ProceduralBlend {
                 if w <= 0.0 || !w.is_finite() || row.cpts().iter().any(|p| p.w != w) {
                     return Ok(None);
                 }
-                let mut pw = Vec::with_capacity(row.cpts().len());
+                let mut pw = Vec::new();
                 for p in row.cpts() {
                     let q = CPoint::new(p.x / w, p.y / w, p.z / w, NOW);
                     divided = divided.max(q.x.abs()).max(q.y.abs()).max(q.z.abs());
