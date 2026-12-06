@@ -4329,6 +4329,19 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         let error = crate::offset_backend::refused("offset faces", None, refusal(why));
         assert!(error.to_string().contains(expected), "{error}");
     }
+    let diagnostic = |why| SmError::RefusedWithDiagnostic { refusal: Error::OffsetRefused { face: Some(2), why }, diagnostic: "offset::test".into() };
+    for (why, expected) in [
+        (OffsetRefusal::Collapses { distance: -5.0, radius: 4.0 }, "less than 4 mm"),
+        (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
+        (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
+        (OffsetRefusal::FacesApart, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+    ] {
+        let error = crate::offset_backend::refused("offset faces", None, diagnostic(why.clone()));
+        assert!(error.to_string().contains(expected), "{error}");
+        let shell = crate::offset_backend::refused("shell", Some(2.0), diagnostic(why));
+        assert!(!shell.to_string().contains(expected), "{shell}");
+    }
     let unresolved =
         crate::offset_backend::refused("offset faces", None, refusal(OffsetRefusal::DistanceUnresolved { distance: 1e-10, resolution: 1e-6 }));
     assert!(!unresolved.to_string().contains("smaller distance"), "{unresolved}");

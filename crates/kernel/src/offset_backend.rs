@@ -73,20 +73,24 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         // Name limits already certified by the kernel; otherwise offer only qualitative
         // advice. Keep other operations' translations and the source failure code.
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::Collapses { radius, .. }, .. })
-            if op == "offset faces" =>
-        {
+        | SmError::RefusedWithDiagnostic {
+            refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::Collapses { radius, .. }, .. },
+            ..
+        } if op == "offset faces" => {
             KernelError::Invalid(format!("{op}: the moved surface would collapse; the distance must be less than {radius} mm in magnitude"))
         }
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::PastSide { largest }, .. })
-            if op == "offset faces" =>
-        {
-            KernelError::Invalid(format!(
-                "{op}: the face would move past the curved face beside it; keep the distance below {largest} mm in magnitude"
-            ))
-        }
+        | SmError::RefusedWithDiagnostic {
+            refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::PastSide { largest }, .. },
+            ..
+        } if op == "offset faces" => KernelError::Invalid(format!(
+            "{op}: the face would move past the curved face beside it; keep the distance below {largest} mm in magnitude"
+        )),
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. })
-            if op == "offset faces" =>
-        {
+        | SmError::RefusedWithDiagnostic {
+            refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. },
+            ..
+        } if op == "offset faces" => {
             KernelError::Invalid(format!("{op}: the face would close between its neighbours; keep the distance below {largest} mm in magnitude"))
         }
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -95,7 +99,18 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                 | solidcore_ops::OffsetRefusal::LoopsCross { .. }
                 | solidcore_ops::OffsetRefusal::EdgeVanishes),
             ..
-        }) if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
+        })
+        | SmError::RefusedWithDiagnostic {
+            refusal:
+                solidcore_ops::Error::OffsetRefused {
+                    why:
+                        why @ (solidcore_ops::OffsetRefusal::FacesApart
+                        | solidcore_ops::OffsetRefusal::LoopsCross { .. }
+                        | solidcore_ops::OffsetRefusal::EdgeVanishes),
+                    ..
+                },
+            ..
+        } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
