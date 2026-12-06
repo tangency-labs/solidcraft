@@ -594,6 +594,12 @@ pub enum FileAction {
     New,
     /// Make a drawing of the open design and show its first sheet in Drawing.
     NewDrawing,
+    /// A new design saved as a part (`.scprt`): Linked design.
+    NewPart,
+    /// A new design saved as an assembly (`.scasm`): Linked design.
+    NewAssembly,
+    /// Pick a part or assembly file and keep a new drawing of it in a drawing file (`.scdwg`).
+    NewDrawingFile,
     /// Pick a design or an exchange file to open.
     Open,
     /// Save the active design, asking for a path when needed.
@@ -654,7 +660,7 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => !app.session.undo.is_empty(),
+            Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
             Self::Redo => !app.session.redo.is_empty(),
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
@@ -680,6 +686,9 @@ impl FileAction {
         match self {
             Self::New => crate::documents::new_design(app),
             Self::NewDrawing => new_drawing(app),
+            Self::NewPart => crate::new_linked::new_part(app),
+            Self::NewAssembly => crate::new_linked::new_assembly(app),
+            Self::NewDrawingFile => crate::new_linked::new_drawing_file(app),
             Self::Open => app.pick_open(|app, path| {
                 if let Some(path) = path {
                     app.open_chosen_file(&path);
@@ -769,6 +778,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
+    // Linked design: parts, assemblies and drawings in files of their own.
+    rows.push(row("new_part", tr!(app, "ui.new_part"), "", "new", FileAction::NewPart.enabled(app)));
+    rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
+    rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
     let mut recent: Vec<Item> = app
         .home
@@ -964,6 +977,9 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "ui.appBarCustomize" => app.start(id),
         "new" => FileAction::New.run(app),
         "new_drawing" => FileAction::NewDrawing.run(app),
+        "new_part" => FileAction::NewPart.run(app),
+        "new_assembly" => FileAction::NewAssembly.run(app),
+        "new_drawing_file" => FileAction::NewDrawingFile.run(app),
         "open" => FileAction::Open.run(app),
         "clear_recent" => FileAction::ClearRecent.run(app),
         "file.insert_step" => FileAction::Command("file.insert_step").run(app),
@@ -1072,13 +1088,54 @@ pub fn save_all(app: &mut SolveApp) {
 }
 
 pub(crate) fn save_as(app: &mut SolveApp) {
-    save_as_with_extension(app, solidcraft_engine::io::DESIGN_EXT);
+    // Drawing shows a drawing kept in a drawing file of its own: Save As writes that file anew.
+    if crate::drawing_workspace::active(app)
+        && let Some(id) = app.session.open_drawing
+        && let Some(file) = app.session.drawing_files.get(&id).cloned()
+    {
+        save_drawing_file_as(app, id, &file);
+        return;
+    }
+    save_as_with_extension(app, own_design_extension(app));
+}
+
+/// The extension Save As offers: the open file's own when it is one a design is saved as today
+/// (`.sc`, `.scprt` or `.scasm`, which hold the same design), a new part's or assembly's
+/// (`Session::save_extension`), else `.sc`.
+fn own_design_extension(app: &SolveApp) -> &'static str {
+    let own = app.session.path.as_deref().and_then(|path| std::path::Path::new(path).extension()).and_then(|e| e.to_str());
+    let fresh = if app.session.path.is_none() { app.session.save_extension } else { None };
+    solidcraft_engine::io::SAVED_DESIGN_EXTS
+        .iter()
+        .copied()
+        .find(|ext| own.or(fresh).is_some_and(|own| own.eq_ignore_ascii_case(ext)))
+        .unwrap_or(solidcraft_engine::io::DESIGN_EXT)
+}
+
+/// Save As for a drawing kept in the drawing file `file`: a new `.scdwg` the drawing is kept in
+/// from then on (`drawing.save_file`); the design and the old file stay as they are.
+fn save_drawing_file_as(app: &mut SolveApp, id: u64, file: &str) {
+    let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| app.session.save_as_name());
+    let name = format!("{stem}.{}", solidcraft_engine::io::DRAWING_EXT);
+    app.pick_save(&name, &[solidcraft_engine::io::DRAWING_EXT], move |app, path| {
+        let Some(path) = path else { return };
+        let params = json!({"path": path, "drawing": solidcraft_engine::doc::ids::encode(id)});
+        match app.run("drawing.save_file", params) {
+            Ok(saved) => {
+                let written = saved["path"].as_str().unwrap_or(&path).to_string();
+                app.home.add_recent(&written);
+                let name = std::path::Path::new(&written).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(written);
+                app.set_localized_status(tr!(app, "drawing.file_saved", name = &name), false);
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    });
 }
 
 /// Save As offering a copy's name ("Bracket copy"), so the file it is a copy of is kept.
 pub(crate) fn save_copy(app: &mut SolveApp) {
     let name = tr!("document.copy_name", name = &app.session.save_as_name());
-    save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+    save_as_named(app, &name, own_design_extension(app));
 }
 
 /// Save As offers the open file's own name, not the name stored in the design (#8329).
@@ -1103,7 +1160,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
         return;
     }
     let name = format!("{name}.{extension}");
-    app.pick_save(&name, &[solidcraft_engine::io::DESIGN_EXT, "json"], |app, path| {
+    app.pick_save(&name, &solidcraft_engine::io::formats::DESIGN_SAVE_EXTS, |app, path| {
         // A save under way answers a closing tab when it ends.
         if let Some(path) = path
             && {
@@ -2229,7 +2286,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         for d in &mut out.buttons {
             let deferred = d.deferred.take();
             if let Some(b) = panels.plugin_button(d) {
-                let _ = d.response.clone().backing_on_hover_text(&b.name);
+                let _ = plugin_tooltip(app, d.response.clone(), b);
                 if d.split.as_ref().is_some_and(|arrow| arrow.clicked()) {
                     out.actions.push(ribbon::Action::Run { id: b.id.clone(), rect: d.whole, place: ribbon::Place::Button });
                 }
@@ -2814,6 +2871,28 @@ fn menu_drop(
 /// The command's icon in a ribbon tooltip.
 const TOOLTIP_ICON: f32 = 32.0;
 
+/// A plugin command's tooltip, laid out as a built-in command's: its icon and name, then its
+/// description (left out with the tool descriptions, Preferences › Layout › Tooltips). A button
+/// without a description (a group's) keeps its name alone.
+fn plugin_tooltip(app: &SolveApp, response: egui::Response, button: &crate::plugin_menu::RibbonButton) -> egui::Response {
+    let Some(description) = button.description.as_deref().filter(|_| app.preferences.ribbon_help) else {
+        return response.backing_on_hover_text(&button.name);
+    };
+    response.backing_on_hover_ui(|ui| {
+        let t = Tokens::get();
+        let name_width = ui.painter().layout_no_wrap(button.name.clone(), crate::ui_kit::type_face::semibold(t.font_heading), t.text).size().x;
+        ui.set_width(280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + 12.0));
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(vec2(TOOLTIP_ICON, TOOLTIP_ICON), Sense::hover());
+            crate::icons::paint_icon(ui.painter(), icon, &button.icon, 1.0);
+            ui.add_space(4.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(name_width, 20.0), Sense::hover());
+            ribbon::text(ui, rect.center(), &button.name, t.font_heading, t.text, true);
+        });
+        ui.add(egui::Label::new(description).wrap());
+    })
+}
+
 fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft_engine::CommandSpec, disabled: Option<&str>) -> egui::Response {
     if let Some(hint) = persistent_hint(app, command, disabled.is_none() && response.enabled() && command.info(&app.session).enabled) {
         return response.backing_on_hover_text(hint);
@@ -3111,7 +3190,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     ran.push(index);
                 }
             }
-            drop_shortcut_text(ctx, &ran);
+            drop_shortcut_events(ctx, &ran, &[]);
         }
         app.last_escape = None;
         app.viewport.key_hold = None;
@@ -3209,8 +3288,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
-    // The Browser search is a view filter, not a design editor. Undo and Redo
-    // must reach the design even while that field has the keyboard (#24744).
+    // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
+    // box shows a live preview value with no local text edits yet. Undo and Redo must reach the
+    // design even while one of those fields has the keyboard (#24744, #26206).
     if !popup_owner
         && !inline_editor
         && !chat_owner
@@ -3221,7 +3301,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         && design_shown(app)
         && !crate::drawing_workspace::active(app)
         && !crate::render_workspace::active(app)
-        && crate::browser_search::field_focused(ctx)
+        && (crate::browser_search::field_focused(ctx) || crate::sketch_dims::unlocked_box_focused(app, ctx))
     {
         let presses = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
         let mut handled = Vec::new();
@@ -3285,11 +3365,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // A quick chord can press and release all modifiers in one frame. Dispatch each key
     // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
     // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867). Read after clipboard handlers drop
-    // their own events so `drop_shortcut_text` indices stay aligned with `i.events`.
+    // their own events so `drop_shortcut_events` indices stay aligned with `i.events`.
     let keys: Vec<_> =
         ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // The keys that ran a command: the character each one typed is dropped below.
     let mut ran = Vec::new();
+    let mut consumed = Vec::new();
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
@@ -3297,6 +3378,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
+        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+            ran.push(index);
+            consumed.push(index);
+            continue;
+        }
         if crate::forms_prototype::shortcut(app, ctx, k, mods) {
             continue;
         }
@@ -3503,6 +3589,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::cancel(app);
+                } else if crate::thickness_job::cancel(app) {
+                    // A Thickness analysis measuring beside the window stops (T-4815), once
+                    // nothing in front takes the press; the bodies it measured stay coloured.
+                    app.last_escape = None;
                 } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
                     app.last_escape = None;
                 } else if app.session.has_selection() || app.session.active_sketch.is_none() {
@@ -3547,13 +3637,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
         app.last_escape = None;
     }
-    drop_shortcut_text(ctx, &ran);
+    drop_shortcut_events(ctx, &ran, &consumed);
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
 /// the command opens could take it later in the frame, as a window drawn after this one does.
 /// `ran` counts the frame's key presses from 0, in order.
-fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
+/// A consumed press likewise cannot trigger a second handler later in the frame (e.g. Enter
+/// bound to Undo must not also commit an Insert Point chain). Match the exact event index.
+fn drop_shortcut_events(ctx: &egui::Context, ran: &[usize], consumed: &[usize]) {
     if ran.is_empty() {
         return;
     }
@@ -3562,8 +3654,9 @@ fn drop_shortcut_text(ctx: &egui::Context, ran: &[usize]) {
         events.retain(|event| match event {
             egui::Event::Key { pressed: true, .. } => {
                 typed_by_shortcut = ran.contains(&presses);
+                let keep = !consumed.contains(&presses);
                 presses += 1;
-                true
+                keep
             }
             egui::Event::Text(_) if typed_by_shortcut => {
                 typed_by_shortcut = false;
@@ -3971,7 +4064,10 @@ mod header_report_tests {
         FileAction::Save.run(&mut h.app);
         h.frames(3);
         h.settle();
-        assert_eq!(offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())), Some(("Bracket.sc", vec!["sc".to_string(), "json".to_string()])));
+        assert_eq!(
+            offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())),
+            Some(("Bracket.sc", ["sc", "scprt", "scasm", "json"].map(String::from).to_vec()))
+        );
         assert!(h.dir.join("Bracket.sc").is_file(), "a new design is saved as .sc");
 
         // A design from an earlier release.
@@ -3995,6 +4091,17 @@ mod header_report_tests {
         let name = offered.borrow().last().map(|(n, _)| n.clone()).unwrap();
         assert!(name.ends_with(".sc"), "Save As offers .sc: {name}");
         assert!(h.dir.join(&name).is_file() && old.is_file(), "Save As leaves the .solidcraft file as it was");
+
+        // A part file's Save As keeps its type: the same design, saved as a part again.
+        let part = h.dir.join("Part copy.scprt");
+        std::fs::copy(h.dir.join(&name), &part).unwrap();
+        h.app.run("doc.open", json!({"path": part.to_string_lossy()})).unwrap();
+        FileAction::SaveAs.run(&mut h.app);
+        h.frames(3);
+        h.settle();
+        let name = offered.borrow().last().map(|(n, _)| n.clone()).unwrap();
+        assert!(name.ends_with(".scprt"), "Save As offers the part's own type: {name}");
+        assert!(h.app.session.path.as_deref().is_some_and(|p| p.ends_with(".scprt")));
     }
 
     #[test]

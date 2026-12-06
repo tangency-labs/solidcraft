@@ -55,7 +55,7 @@ pub(super) struct Frozen {
     /// uniquely identified.
     pub(super) faces: Vec<Option<usize>>,
     pub(super) names: std::sync::Arc<Vec<String>>,
-    component: u64,
+    pub(super) component: u64,
 }
 
 fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
@@ -495,6 +495,12 @@ fn trial(
     }
     let mut model = probe;
     model.evaluate(&doc);
+    // A Remove feature kept from before that took away bodies only the removed features made (a
+    // piece a removed cut split off, whose history was removed before) now finds none of them:
+    // it goes with them, or keeps only the bodies still there, rather than failing from then on.
+    if fold_moot_removes(s, &mut doc, &model, remove, &mut removed)? {
+        model.evaluate(&doc);
+    }
     if let Some(error) = model.result(base).and_then(|r| r.error.clone()) {
         return Err(bad(CMD, format!("the base feature fails: {error}")));
     }
@@ -528,4 +534,50 @@ fn trial(
     }
     let broken = super::edit::newly_broken_in_history(&s.doc, &s.model, &doc, &model);
     Ok(Trial { doc, model, base, remove, removed, broken, notes })
+}
+
+/// Fold into the removal each Remove feature of the design before (`s`) that worked there and
+/// fails in `doc` (evaluated as `model`) because bodies it takes away are no longer built before
+/// it: one whose bodies are all gone is deleted (named in `removed`), one with some left keeps
+/// only those. `added` is the Remove feature this removal put in, never folded. Whether anything
+/// changed, so `doc` is evaluated again.
+fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Option<u64>, removed: &mut Vec<u64>) -> Result<bool> {
+    let mut deleted = Vec::new();
+    let mut trimmed: Vec<(u64, Vec<BodyName>)> = Vec::new();
+    for (i, f) in doc.features.iter().enumerate() {
+        let FeatureKind::Remove { bodies } = &f.kind else { continue };
+        let worked = s.model.result(f.id).is_some_and(|r| r.error.is_none());
+        let fails = model.result(f.id).is_some_and(|r| r.error.is_some());
+        if Some(f.id) == added || !worked || !fails {
+            continue;
+        }
+        // The bodies there just before it, in the design as it is now: none before the first feature.
+        let left: Vec<BodyName> = match i.checked_sub(1).and_then(|k| doc.features.get(k)) {
+            None => Vec::new(),
+            Some(previous) => {
+                let Some(before) = model.result(previous.id).map(|r| r.state.clone()) else { continue };
+                bodies.iter().filter(|b| before.body(&b.0).is_some()).cloned().collect()
+            }
+        };
+        if left.len() == bodies.len() {
+            continue;
+        }
+        if left.is_empty() {
+            deleted.push(f.id);
+        } else {
+            trimmed.push((f.id, left));
+        }
+    }
+    let changed = !deleted.is_empty() || !trimmed.is_empty();
+    for (id, left) in trimmed {
+        if let Some(f) = doc.feature_mut(id) {
+            f.kind = FeatureKind::Remove { bodies: left };
+        }
+    }
+    for id in deleted {
+        if doc.feature(id).is_some() {
+            removed.extend(doc.delete_feature(id)?);
+        }
+    }
+    Ok(changed)
 }
