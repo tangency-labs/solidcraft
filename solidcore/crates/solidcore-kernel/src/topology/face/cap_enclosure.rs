@@ -1827,24 +1827,31 @@ fn eval_homog_1d(pts: &[HomogPt], t: Ivl) -> Option<HomogPt> {
     work.first().copied()
 }
 
-/// Division-free Bernstein plane residual verdict over one patch cell.
+/// Division-free Bernstein plane residual verdict over one patch cell relative to `cap_sign`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CellPlaneVerdict {
-    /// Every point of the cell is proved within `tau_upper` of the plane.
+    /// Every point of the cell lies strictly on the opposite side of the plane from `cap_sign`
+    /// (`cap_sign * F < 0`), proving it outside the true `cap_sign * F >= 0` cap component.
+    OppositeSign {
+        within_upper: bool,
+        beyond_lower: bool,
+    },
+    /// Every point of the cell is proved strictly beyond `tau_lower` on the cap's own side.
+    BeyondLowerSameSide,
+    /// Every point of the cell is proved within `tau_upper` of the plane (and not `OppositeSign`).
     WithinUpper,
-    /// Every point of the cell is proved strictly beyond `tau_lower` from the plane.
-    BeyondLower,
     /// Neither bound proved on this cell; must subdivide.
     Straddling,
 }
 
-/// Direct division-free Bernstein test on `F_ij = n · (X_ij - O * W_ij)`:
-/// - Upper: `∀ i,j: (tau_upper * |n| * W_ij ± F_ij).lo >= 0`
-/// - Lower: `(∀ i,j: F_ij.lo > (tau_lower * |n| * W_ij).hi)` or
-///   `(∀ i,j: -F_ij.hi > (tau_lower * |n| * W_ij).hi)`.
+/// Direct division-free Bernstein test on `F_ij = n · (X_ij - O * W_ij)` oriented by `cap_sign`:
+/// - `OppositeSign`: `∀ i,j: (cap_sign * F_ij).hi < 0`
+/// - `BeyondLowerSameSide`: `∀ i,j: (cap_sign * F_ij).lo > (tau_lower * |n| * W_ij).hi`
+/// - `WithinUpper`: `∀ i,j: (tau_upper * |n| * W_ij ± F_ij).lo >= 0`
 fn test_patch_against_plane(
     patch: &IvlBezierPatch,
     pln: PlaneData,
+    cap_sign: i8,
     tau_upper: f64,
     tau_lower: f64,
 ) -> Option<CellPlaneVerdict> {
@@ -1857,9 +1864,10 @@ fn test_patch_against_plane(
         return None;
     }
 
+    let mut all_opposite = true;
     let mut all_within = tau_upper > 0.0;
-    let mut all_above_pos = true;
-    let mut all_above_neg = true;
+    let mut all_beyond_same = true;
+    let mut all_beyond_opp = true;
 
     for row in &patch.rows {
         for &(x, y, z, w) in row {
@@ -1869,25 +1877,32 @@ fn test_patch_against_plane(
             if !f.is_finite() {
                 return None;
             }
+            let signed_f = if cap_sign > 0 { f } else { ivl_neg(f) };
+            all_opposite &= signed_f.hi < 0.0;
             if all_within {
                 let b_up = tu_n * w;
                 all_within &= b_up.is_finite() && (b_up + f).lo >= 0.0 && (b_up - f).lo >= 0.0;
             }
-            if all_above_pos || all_above_neg {
+            if all_beyond_same || all_beyond_opp {
                 let b_lo = tl_n * w;
                 if b_lo.is_finite() {
-                    all_above_pos &= f.lo > b_lo.hi;
-                    all_above_neg &= (-f.hi) > b_lo.hi;
+                    all_beyond_same &= signed_f.lo > b_lo.hi;
+                    all_beyond_opp &= (-signed_f.hi) > b_lo.hi;
                 } else {
-                    all_above_pos = false;
-                    all_above_neg = false;
+                    all_beyond_same = false;
+                    all_beyond_opp = false;
                 }
             }
         }
     }
 
-    if all_above_pos || all_above_neg {
-        Some(CellPlaneVerdict::BeyondLower)
+    if all_opposite {
+        Some(CellPlaneVerdict::OppositeSign {
+            within_upper: all_within,
+            beyond_lower: all_beyond_opp,
+        })
+    } else if all_beyond_same {
+        Some(CellPlaneVerdict::BeyondLowerSameSide)
     } else if all_within {
         Some(CellPlaneVerdict::WithinUpper)
     } else {
@@ -1997,7 +2012,59 @@ fn enclose_plane_bspline(
         Err(_) => return Ok(CapVerdict::Undecided),
     };
 
-    // Build initial clipped Bézier patches intersecting `loop_u x loop_v`.
+    // Determine the full UV knot extent of `bez_grid` and expand `loop_u x loop_v` into a
+    // surrounding search box `search_u x search_v`. Never clip tightly to the fitted pcurve's
+    // box before proving an outer opposite-sign barrier (`cap_sign * F < 0` on all of `∂B`),
+    // so an inward-bowed fitted rim cannot hide a tall outer lobe (Doot Round 6 `bd482c7d`).
+    let mut dom_u_lo = f64::INFINITY;
+    let mut dom_u_hi = f64::NEG_INFINITY;
+    let mut dom_v_lo = f64::INFINITY;
+    let mut dom_v_hi = f64::NEG_INFINITY;
+    for strip in &bez_grid {
+        for patch in strip {
+            let (Some(&u_lo), Some(&u_hi)) = (patch.u_knots().first(), patch.u_knots().last())
+            else {
+                return Ok(CapVerdict::Undecided);
+            };
+            let (Some(&v_lo), Some(&v_hi)) = (patch.v_knots().first(), patch.v_knots().last())
+            else {
+                return Ok(CapVerdict::Undecided);
+            };
+            dom_u_lo = dom_u_lo.min(u_lo);
+            dom_u_hi = dom_u_hi.max(u_hi);
+            dom_v_lo = dom_v_lo.min(v_lo);
+            dom_v_hi = dom_v_hi.max(v_hi);
+        }
+    }
+    if !(dom_u_lo.is_finite()
+        && dom_u_hi.is_finite()
+        && dom_v_lo.is_finite()
+        && dom_v_hi.is_finite()
+        && dom_u_lo < dom_u_hi
+        && dom_v_lo < dom_v_hi)
+    {
+        return Ok(CapVerdict::Undecided);
+    }
+
+    let pad_u = 0.5 * (loop_u.hi - loop_u.lo);
+    let pad_v = 0.5 * (loop_v.hi - loop_v.lo);
+    let search_u = Ivl::checked(
+        (loop_u.lo - pad_u).max(dom_u_lo),
+        (loop_u.hi + pad_u).min(dom_u_hi),
+    );
+    let search_v = Ivl::checked(
+        (loop_v.lo - pad_v).max(dom_v_lo),
+        (loop_v.hi + pad_v).min(dom_v_hi),
+    );
+    if !(search_u.is_finite()
+        && search_v.is_finite()
+        && search_u.lo < search_u.hi
+        && search_v.lo < search_v.hi)
+    {
+        return Ok(CapVerdict::Undecided);
+    }
+
+    // Build initial clipped Bézier patches tiling `search_u x search_v`.
     let mut queue: VecDeque<IvlBezierPatch> = VecDeque::new();
     let mut clipped_patches: Vec<IvlBezierPatch> = Vec::new();
     for strip in &bez_grid {
@@ -2011,7 +2078,11 @@ fn enclose_plane_bspline(
             else {
                 return Ok(CapVerdict::Undecided);
             };
-            if u_hi <= loop_u.lo || u_lo >= loop_u.hi || v_hi <= loop_v.lo || v_lo >= loop_v.hi {
+            if u_hi <= search_u.lo
+                || u_lo >= search_u.hi
+                || v_hi <= search_v.lo
+                || v_lo >= search_v.hi
+            {
                 continue;
             }
             let mut rows = Vec::new();
@@ -2043,7 +2114,7 @@ fn enclose_plane_bspline(
                 v_hi,
                 depth: 0,
             };
-            let Some(clipped) = raw.clip_to_uv(loop_u, loop_v) else {
+            let Some(clipped) = raw.clip_to_uv(search_u, search_v) else {
                 return Ok(CapVerdict::Undecided);
             };
             clipped_patches.push(clipped.clone());
@@ -2057,20 +2128,55 @@ fn enclose_plane_bspline(
         return Ok(CapVerdict::Undecided);
     }
 
-    // BFS quadtree over the clipped patches.
-    let target_u = loop_u.mid();
-    let target_v = loop_v.mid();
+    // Find a certified strictly-interior seed `(u_c, v_c)` inside the fitted loop and determine
+    // the cap's strict signed side `cap_sign` (rejecting immediately as `KeepCrossing` if the
+    // seed itself is certified strictly beyond `tau_lower`).
+    let mut seed: Option<(f64, f64, Ivl3, Ivl, i8)> = None;
+    'seed_grid: for n in [2usize, 4, 8] {
+        for iu in 1..n {
+            let u = loop_u.lo + (loop_u.hi - loop_u.lo) * (iu as f64) / (n as f64);
+            for iv in 1..n {
+                let v = loop_v.lo + (loop_v.hi - loop_v.lo) * (iv as f64) / (n as f64);
+                if classify_uv_point(&uv_spans, u, v) != UvClass::StrictlyInside {
+                    continue;
+                }
+                let Some(p_ivl) = clipped_patches
+                    .iter()
+                    .find(|p| u >= p.u_lo && u <= p.u_hi && v >= p.v_lo && v <= p.v_hi)
+                    .and_then(|p| p.eval_ivl(u, v))
+                else {
+                    return Ok(CapVerdict::Undecided);
+                };
+                let d_signed = p_ivl.sub(Ivl3::point(pln.origin)).dot(pln.unit_normal);
+                if !d_signed.is_finite() {
+                    return Ok(CapVerdict::Undecided);
+                }
+                if d_signed.lo > tau_lower || d_signed.hi < -tau_lower {
+                    return Ok(CapVerdict::KeepCrossing);
+                }
+                if d_signed.lo > 0.0 {
+                    seed = Some((u, v, p_ivl, d_signed, 1));
+                    break 'seed_grid;
+                }
+                if d_signed.hi < 0.0 {
+                    seed = Some((u, v, p_ivl, d_signed, -1));
+                    break 'seed_grid;
+                }
+            }
+        }
+    }
+    let Some((u_c, v_c, p_bsp_ivl, d_signed, cap_sign)) = seed else {
+        return Ok(CapVerdict::Undecided);
+    };
+
+    // BFS quadtree over `search_u x search_v`:
+    // - Only cells proved `OppositeSign` (`cap_sign * F < 0`) may be pruned outside `uv_bsp`,
+    //   and EVERY cell touching the outer perimeter `∂B` must resolve as `OppositeSign`,
+    //   proving the entire true `cap_sign * F >= 0` component is trapped inside `int(B)`.
+    // - Every non-pruned cell must resolve as `WithinUpper` (`|F| <= tau_upper`) and enters
+    //   `cap_3d_box` for 3D trim-boundary clearance.
     let mut cells_processed = 0usize;
     let mut cap_3d_box: Option<Ivl3> = None;
-    let mut best_interior_uv: Option<(f64, f64, f64)> = None; // (u, v, dist2_to_mid)
-
-    let note_interior = |best: &mut Option<(f64, f64, f64)>, u: f64, v: f64| {
-        let d2 = (u - target_u) * (u - target_u) + (v - target_v) * (v - target_v);
-        match *best {
-            Some((_, _, best_d2)) if d2 >= best_d2 => {}
-            _ => *best = Some((u, v, d2)),
-        }
-    };
 
     while let Some(cell) = queue.pop_front() {
         k.check_cancelled(OP)?;
@@ -2079,9 +2185,13 @@ fn enclose_plane_bspline(
             return Ok(CapVerdict::Undecided);
         }
 
+        let touches_outer = cell.u_lo <= search_u.lo
+            || cell.u_hi >= search_u.hi
+            || cell.v_lo <= search_v.lo
+            || cell.v_hi >= search_v.hi;
         let u_mid = 0.5 * (cell.u_lo + cell.u_hi);
         let v_mid = 0.5 * (cell.v_lo + cell.v_hi);
-        let touches_boundary = uv_spans.iter().any(|sp| {
+        let touches_fit_boundary = uv_spans.iter().any(|sp| {
             sp.u_box.hi >= cell.u_lo
                 && sp.u_box.lo <= cell.u_hi
                 && sp.v_box.hi >= cell.v_lo
@@ -2090,29 +2200,57 @@ fn enclose_plane_bspline(
             gu.hi >= cell.u_lo && gu.lo <= cell.u_hi && gv.hi >= cell.v_lo && gv.lo <= cell.v_hi
         });
 
-        let mut mid_class: Option<UvClass> = None;
-        if !touches_boundary {
-            let cls = classify_uv_point(&uv_spans, u_mid, v_mid);
-            mid_class = Some(cls);
-            match cls {
-                UvClass::StrictlyOutside => continue,
-                UvClass::StrictlyInside => note_interior(&mut best_interior_uv, u_mid, v_mid),
-                UvClass::Undecided => {}
-            }
-        }
-
-        let Some(verdict) = test_patch_against_plane(&cell, pln, tau_upper, tau_lower) else {
+        let Some(verdict) = test_patch_against_plane(&cell, pln, cap_sign, tau_upper, tau_lower)
+        else {
             return Ok(CapVerdict::Undecided);
         };
         match verdict {
-            CellPlaneVerdict::BeyondLower => {
-                let cls = mid_class.unwrap_or_else(|| classify_uv_point(&uv_spans, u_mid, v_mid));
+            CellPlaneVerdict::OppositeSign {
+                within_upper,
+                beyond_lower,
+            } => {
+                // Guard against a sign-flipping peak strictly inside the fitted loop while
+                // allowing all exterior/moat `OppositeSign` cells to prune immediately.
+                if !touches_fit_boundary
+                    && !touches_outer
+                    && classify_uv_point(&uv_spans, u_mid, v_mid) == UvClass::StrictlyInside
+                {
+                    if beyond_lower {
+                        return Ok(CapVerdict::KeepCrossing);
+                    }
+                    if within_upper {
+                        let Some(b3) = cell.bbox_3d() else {
+                            return Ok(CapVerdict::Undecided);
+                        };
+                        cap_3d_box = Some(match cap_3d_box {
+                            Some(prev) => prev.hull(b3),
+                            None => b3,
+                        });
+                        continue;
+                    }
+                    if cell.depth >= MAX_QUADTREE_DEPTH {
+                        return Ok(CapVerdict::Undecided);
+                    }
+                    let Some(children) = cell.subdivide_4() else {
+                        return Ok(CapVerdict::Undecided);
+                    };
+                    for child in children {
+                        queue.push_back(child);
+                    }
+                }
+            }
+            CellPlaneVerdict::BeyondLowerSameSide => {
+                let cls = classify_uv_point(&uv_spans, u_mid, v_mid);
                 if cls == UvClass::StrictlyInside {
                     // Certified strictly-interior point exceeds `tol + eps` -> proved crossing.
                     return Ok(CapVerdict::KeepCrossing);
                 }
-                // Boundary cell whose midpoint wasn't certified inside: subdivide to separate
-                // interior from exterior.
+                if !touches_fit_boundary && cls == UvClass::StrictlyOutside {
+                    // Tall same-sign lobe outside the fitted rim (either an inward-bowed rim
+                    // hiding an outer lobe or a second disconnected same-sign lobe): never
+                    // Collapse, and never emit KeepCrossing from an unverified outer lobe.
+                    return Ok(CapVerdict::Undecided);
+                }
                 if cell.depth >= MAX_QUADTREE_DEPTH {
                     return Ok(CapVerdict::Undecided);
                 }
@@ -2124,6 +2262,20 @@ fn enclose_plane_bspline(
                 }
             }
             CellPlaneVerdict::WithinUpper => {
+                if touches_outer {
+                    // Outer moat barrier not yet certified strictly opposite-sign on `∂B`:
+                    // subdivide to separate the cap from an `OppositeSign` outer collar.
+                    if cell.depth >= MAX_QUADTREE_DEPTH {
+                        return Ok(CapVerdict::Undecided);
+                    }
+                    let Some(children) = cell.subdivide_4() else {
+                        return Ok(CapVerdict::Undecided);
+                    };
+                    for child in children {
+                        queue.push_back(child);
+                    }
+                    continue;
+                }
                 let Some(b3) = cell.bbox_3d() else {
                     return Ok(CapVerdict::Undecided);
                 };
@@ -2131,12 +2283,6 @@ fn enclose_plane_bspline(
                     Some(prev) => prev.hull(b3),
                     None => b3,
                 });
-                if mid_class.is_none()
-                    && best_interior_uv.is_none()
-                    && classify_uv_point(&uv_spans, u_mid, v_mid) == UvClass::StrictlyInside
-                {
-                    note_interior(&mut best_interior_uv, u_mid, v_mid);
-                }
             }
             CellPlaneVerdict::Straddling => {
                 if cell.depth >= MAX_QUADTREE_DEPTH {
@@ -2152,44 +2298,11 @@ fn enclose_plane_bspline(
         }
     }
 
-    // Every cell touching or inside the cap is certified within `tau_upper`.
+    // Every cell in the certified true `cap_sign * F >= 0` component is enclosed in `cap_box`
+    // and proved within `tau_upper`, surrounded by an `OppositeSign` outer moat on `∂B`.
     let Some(cap_box) = cap_3d_box else {
         return Ok(CapVerdict::Undecided);
     };
-
-    // Ensure we have a certified strictly-interior UV witness (deterministic search over
-    // `loop_u x loop_v` if the whole cap passed on a single boundary-touching root cell).
-    let (u_c, v_c) = if let Some((u, v, _)) = best_interior_uv {
-        (u, v)
-    } else {
-        let mut found = None;
-        'grid: for n in [2usize, 4, 8] {
-            for iu in 1..n {
-                let u = loop_u.lo + (loop_u.hi - loop_u.lo) * (iu as f64) / (n as f64);
-                for iv in 1..n {
-                    let v = loop_v.lo + (loop_v.hi - loop_v.lo) * (iv as f64) / (n as f64);
-                    if classify_uv_point(&uv_spans, u, v) == UvClass::StrictlyInside {
-                        found = Some((u, v));
-                        break 'grid;
-                    }
-                }
-            }
-        }
-        let Some(uv) = found else {
-            return Ok(CapVerdict::Undecided);
-        };
-        uv
-    };
-
-    // Enclose the surface point at `(u_c, v_c)` using the clipped Bézier patch containing it.
-    let p_bsp_ivl = clipped_patches
-        .iter()
-        .find(|p| u_c >= p.u_lo && u_c <= p.u_hi && v_c >= p.v_lo && v_c <= p.v_hi)
-        .and_then(|p| p.eval_ivl(u_c, v_c));
-    let Some(p_bsp_ivl) = p_bsp_ivl else {
-        return Ok(CapVerdict::Undecided);
-    };
-    let d_signed = p_bsp_ivl.sub(Ivl3::point(pln.origin)).dot(pln.unit_normal);
     let p_pln_ivl = p_bsp_ivl.sub(pln.unit_normal.scale(d_signed));
     let p_mid_ivl = p_bsp_ivl.add(p_pln_ivl).scale(Ivl::from(0.5));
     if !p_pln_ivl.is_finite() || !p_mid_ivl.is_finite() {
@@ -2671,6 +2784,245 @@ mod tests {
             edge_curve_strictly_outside_ball(&k, &clear_ellipse, clear_ivl, p_pln, r_pln).unwrap(),
             EdgeBallVerdict::StrictlyOutside,
             "clear rational ellipse at distance 1.5 must be certified StrictlyOutside radius-1 ball"
+        );
+    }
+
+    /// Doot Round 6 (`bd482c7d`) fitted-pcurve inward-bow counterexample:
+    /// True rim `u^2 + v^2 = 1`, fitted UV rim `r0 = 0.9` (`delta = 0.1`), piecewise-polynomial
+    /// `C^2` height `F(u, v) = (1 - u^2 - v^2) * [a + K * max(u - r0, 0)^3]` over `z = 0`,
+    /// with `a = 0.2 * tol` and `K` chosen so `F(0.95, 0) ~ 97.5 * tol >> tol`.
+    /// Inside the fitted rim `r <= r0`, `|F| <= 0.2 * tol < tol` everywhere; clipping initial
+    /// patches to `[-r0, r0]^2` would falsely collapse the cap! The seeded-component moat must
+    /// reject `Collapse`.
+    #[test]
+    fn plane_bspline_inward_bowed_fitted_rim_with_c2_outer_lobe_never_collapses() {
+        use crate::nurbs::b_spline_curve::p1::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::topology_traverser::Marks;
+
+        // Convert monomial `sum_{j=0}^d c[j] * s^j` on `s in [0, 1]` to degree-`d` Bernstein coeffs.
+        fn power_to_bernstein(c: &[f64]) -> Vec<f64> {
+            let d = c.len() - 1;
+            let binom = |n: usize, k: usize| -> f64 {
+                let mut r = 1.0;
+                for i in 0..k {
+                    r = r * ((n - i) as f64) / ((i + 1) as f64);
+                }
+                r
+            };
+            (0..=d)
+                .map(|k| {
+                    (0..=k)
+                        .map(|j| c[j] * binom(k, j) / binom(d, j))
+                        .sum::<f64>()
+                })
+                .collect()
+        }
+
+        // Convert monomial `sum c[j] * (u0 + h*s)^j` to monomial in `s in [0, 1]`.
+        fn reparam_monomial(c: &[f64], u0: f64, h: f64) -> Vec<f64> {
+            let d = c.len() - 1;
+            let mut out = vec![0.0; d + 1];
+            let mut pow = vec![0.0; d + 1];
+            pow[0] = 1.0;
+            for &cj in c {
+                for (o, &p) in out.iter_mut().zip(&pow) {
+                    *o += cj * p;
+                }
+                let mut next = vec![0.0; d + 1];
+                for i in 0..=d {
+                    next[i] += pow[i] * u0;
+                    if i < d {
+                        next[i + 1] += pow[i] * h;
+                    }
+                }
+                pow = next;
+            }
+            out
+        }
+
+        let mut k = Kernel::default();
+        let tol = k.tolerances.approx_tol_3d;
+        let a = 0.2 * tol;
+        let r0 = 0.9_f64;
+        let k_lobe = 1000.0 * tol / det::powi(0.05, 3);
+        let dom_lo = -1.5_f64;
+        let dom_hi = 1.5_f64;
+
+        // Build exact two-span degree-(5, 2) B-spline over `[-1.5, r0] U [r0, 1.5]` x `[-1.5, 1.5]`:
+        //   F(u, v) = (1 - u^2) * P(u) - v^2 * P(u)
+        // where `P(u) = a` on `u <= r0` and `P(u) = a + k_lobe * (u - r0)^3` on `u >= r0`.
+        // Note: on `s in [0, 1]` with `u = u_a + h*s`, `u` is degree 1 (elevated to 5) and `v` is
+        // degree 1 (elevated to 2): `v_bern = [-1.5, 0.0, 1.5]`, `v^2_bern = [2.25, -2.25, 2.25]`.
+        let v_bern = [dom_lo, 0.0, dom_hi];
+        let v2_bern = [dom_lo * dom_lo, -dom_lo * dom_lo, dom_hi * dom_hi];
+
+        // Span 0 (`[-1.5, r0]`): P(u) = a; (1 - u^2) * P(u) = a - a*u^2.
+        let p0_u = [a, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let q0_u = [a, 0.0, -a, 0.0, 0.0, 0.0];
+
+        // Span 1 (`[r0, 1.5]`): P(u) = a + k_lobe * (u - r0)^3
+        //   = (a - k*r0^3) + (3*k*r0^2)*u + (-3*k*r0)*u^2 + k*u^3.
+        let p1_u = [
+            a - k_lobe * det::powi(r0, 3),
+            3.0 * k_lobe * r0 * r0,
+            -3.0 * k_lobe * r0,
+            k_lobe,
+            0.0,
+            0.0,
+        ];
+        // (1 - u^2) * P(u) = P(u) - u^2 * P(u).
+        let q1_u = [
+            p1_u[0],
+            p1_u[1],
+            p1_u[2] - p1_u[0],
+            p1_u[3] - p1_u[1],
+            -p1_u[2],
+            -p1_u[3],
+        ];
+
+        let span_rows = |u_a: f64, u_b: f64, p_u: &[f64; 6], q_u: &[f64; 6]| -> Vec<[Point3; 3]> {
+            let h = u_b - u_a;
+            let b_p = power_to_bernstein(&reparam_monomial(p_u, u_a, h));
+            let b_q = power_to_bernstein(&reparam_monomial(q_u, u_a, h));
+            (0..=5)
+                .map(|i| {
+                    let u_i = u_a + h * (i as f64) / 5.0;
+                    [0, 1, 2].map(|j| Point3::new(u_i, v_bern[j], b_q[i] - v2_bern[j] * b_p[i]))
+                })
+                .collect()
+        };
+
+        let r_left = span_rows(dom_lo, r0, &p0_u, &q0_u);
+        let r_right = span_rows(r0, dom_hi, &p1_u, &q1_u);
+        // Join at `u = r0` with knot multiplicity 5 (exact C^0 join of two C^2-matching spans,
+        // sharing the control row at `u = r0`).
+        let mut ctrl = Vec::with_capacity(11 * 3);
+        for row in r_left.iter().chain(r_right.iter().skip(1)) {
+            ctrl.extend_from_slice(row);
+        }
+        let u_knots = [dom_lo, r0, dom_hi];
+        let u_mults = [6, 5, 6];
+        let v_knots = [dom_lo, dom_hi];
+        let v_mults = [3, 3];
+        let surf = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 5,
+                v_degree: 2,
+                control_points: &ctrl,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &u_mults,
+                v_multiplicities: &v_mults,
+                u_knots: &u_knots,
+                v_knots: &v_knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        // Sanity check the surface peak at `(0.95, 0.0)` exceeds `50 * tol` while `(0.0, 0.0)` is `0.2 * tol`.
+        let p_center = surf.evaluate_point(&k, Point2::new(0.0, 0.0)).unwrap();
+        let p_lobe = surf.evaluate_point(&k, Point2::new(0.95, 0.0)).unwrap();
+        assert!((p_center.z - a).abs() < 1e-12, "center z={}", p_center.z);
+        assert!(
+            p_lobe.z > 50.0 * tol,
+            "lobe z={} must exceed 50*tol",
+            p_lobe.z
+        );
+
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut sheet = new_brep(
+            &mut k,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
+        )
+        .unwrap();
+        sheet.set_editing_enabled(true);
+        {
+            let mut state = ArenaNotifyState::new(&sheet);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let this_face = |fid: FaceId| loopuse::notify_ref(crate::error::EntityRef::Face(fid));
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &this_face,
+            };
+            create_face_from_surface(
+                &mut k,
+                &mut sheet,
+                Some(surf.clone_for_evaluation().unwrap()),
+                &dom,
+                &mut fenv,
+            )
+            .unwrap();
+        }
+        sheet.set_editing_enabled(false);
+        let sf = *sheet.face_list().first().unwrap();
+
+        let mut plate = create_box(&mut k, Point3::new(-2.0, -2.0, -1.0), 4.0, 4.0, 1.0).unwrap();
+        let pf = plate
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&fid| {
+                let s = plate.face(fid).unwrap().surface.as_ref().unwrap();
+                matches!(AnalyticSupport::of(s), Some(AnalyticSupport::Plane { placement, .. })
+                    if placement.origin().z.abs() < 1e-9 && placement.z_axis().z.abs() > 0.99)
+            })
+            .unwrap();
+        let p_surf = plate
+            .face(pf)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+
+        // Fitted UV rim bowed inward to `r0 = 0.9` (every point inside `r <= r0` has `F <= 0.2 * tol`).
+        let uv_crv = Curve::from(
+            BSplineCurve::create_circle_segment(
+                2,
+                &Axis2Placement::IDENTITY,
+                r0,
+                0.0,
+                360.0,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap(),
+        );
+        let crv_3d = Curve::from(
+            BSplineCurve::create_circle_segment(
+                3,
+                &Axis2Placement::IDENTITY,
+                r0,
+                0.0,
+                360.0,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap(),
+        );
+
+        let mut breps = CapBreps::Two(&mut plate, &mut sheet);
+        let verdict = enclose_cap(
+            &k,
+            &mut breps,
+            [pf, sf],
+            [&p_surf, &surf],
+            [None, Some(&uv_crv)],
+            &crv_3d,
+            tol,
+        )
+        .unwrap();
+        assert!(
+            !matches!(verdict, CapVerdict::Collapse(_)),
+            "inward-bowed fitted rim hiding 97.5*tol C^2 lobe must NEVER return Collapse, got {verdict:?}"
         );
     }
 }

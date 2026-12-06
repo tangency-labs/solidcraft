@@ -505,12 +505,13 @@ faces' UV domains with the curve angle tolerance, then for each curve:
   (WR-79, #2412). For plane/sphere (and `BallPatch`), sphere/sphere, and plane/B-spline (and
   `ProceduralBlend`) pairs, `cap_enclosure::enclose_cap` (`topology/face/cap_enclosure.rs`) decides
   collapse or crossing with outward-rounded interval arithmetic, division-free Bernstein residual
-  enclosure, certified 2D rational ray-casting, and certified global Bézier trim-boundary clearance
-  (keeping the curve if undecided). All other pair kinds (such as B-spline/B-spline) still use the
-  eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI switchover
-  (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there would join
-  faces within tolerance of each other across a band tol / θ wide, wider than the cap, which the
-  merge pairs as coincident;
+  enclosure over a seeded sign-component outer moat (never trusting a fitted UV pcurve alone to
+  clip the cap), certified 2D rational ray-casting, and certified global Bézier trim-boundary
+  clearance (keeping the curve if undecided). All other pair kinds (such as B-spline/B-spline) still
+  use the eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI
+  switchover (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there
+  would join faces within tolerance of each other across a band tol / θ wide, wider than the cap,
+  which the merge pairs as coincident;
 - a degenerate curve (a touch point) is classified at its point on both faces and kept as a point when
   it is on or inside both;
 - every other curve is classified on each face (`curve_on_classify_mut`), with its UV curve when SSI
