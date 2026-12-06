@@ -120,6 +120,35 @@ fn queue_pose(app: &SolveApp, key: PoseKey, window: egui::Context) -> mpsc::Rece
     receive
 }
 
+/// A compact key lane. Diamonds come from the already-authored native study;
+/// dragging the lane moves time, never edits or invents a key.
+fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, keys: &[f64]) -> Option<f64> {
+    let (r, hit) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(40.0), 22.0), egui::Sense::click_and_drag());
+    let left = r.left() + 8.0;
+    let right = (r.right() - 8.0).max(left + 1.0);
+    let at = |step: f64| egui::lerp(left..=right, (step / last).clamp(0.0, 1.0) as f32);
+    let y = r.center().y;
+    let ink = ui.visuals().widgets.inactive.fg_stroke;
+    let accent = solidcraft_theme::Tokens::get().accent;
+    ui.painter().line_segment([egui::pos2(left, y), egui::pos2(right, y)], ink);
+    for step in keys.iter().copied().filter(|v| v.is_finite() && (0.0..=last).contains(v)) {
+        let x = at(step);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![egui::pos2(x, y - 4.0), egui::pos2(x + 4.0, y), egui::pos2(x, y + 4.0), egui::pos2(x - 4.0, y)],
+            accent,
+            egui::Stroke::NONE,
+        ));
+    }
+    let x = at(cursor);
+    ui.painter().line_segment([egui::pos2(x, r.top() + 1.0), egui::pos2(x, r.bottom() - 1.0)], egui::Stroke::new(1.5, accent));
+    if (hit.clicked() || hit.dragged() || hit.drag_started())
+        && let Some(p) = hit.interact_pointer_pos()
+    {
+        return Some((f64::from(((p.x - left) / (right - left)).clamp(0.0, 1.0)) * last).round());
+    }
+    None
+}
+
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let sources = &app.session.doc.assembly;
     let clips: Vec<_> = sources
@@ -219,6 +248,30 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
     });
+    let keys: Vec<f64> = match state.selected {
+        Some(Clip::Study(id)) => app
+            .session
+            .doc
+            .assembly
+            .studies
+            .iter()
+            .find(|s| s.id == id)
+            .into_iter()
+            .flat_map(|s| &s.keys)
+            .flat_map(|track| track.points.iter().map(|(step, _)| *step))
+            .take(4096)
+            .collect(),
+        Some(Clip::Exploded(_)) if state.back => vec![0.0, 40.0, 80.0],
+        Some(Clip::Exploded(_)) => vec![0.0, 40.0],
+        None => Vec::new(),
+    };
+    if state.selected.is_some() {
+        let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &keys)).inner;
+        if let Some(at) = scrub {
+            state.cursor = at;
+            state.playing = false;
+        }
+    }
     let target = state.selected.filter(|_| idle && app.dialog.is_none()).map(|clip| {
         let (index, last) = frame_at(state.cursor, steps);
         PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }
