@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::validate::{validate_tree, validate_window};
 use crate::{
-    Act, Described, Effect, Frame, Host, HostInstance, Intent, IntentQueue, IntentSink, Module, ModuleId, Node, NodeId, Phase, RowWindow, UndoClass,
-    ValidationError,
+    Act, Described, Effect, Frame, Host, HostInstance, Intent, IntentQueue, IntentSink, Module, ModuleId, Node, NodeKind, Phase, RowWindow,
+    UndoClass, ValidationError,
 };
 
 #[derive(Debug, Default, PartialEq)]
@@ -73,10 +73,12 @@ impl<Cx> Runtime<Cx> {
         Some(subtree)
     }
 
-    pub fn rows(&self, cx: &Cx, collection: &NodeId, start: u32, len: u32) -> Option<RowWindow> {
-        let module = self.modules.get(collection.first_segment())?;
-        let window = module.rows(cx, collection, start, len)?;
-        validate_window(collection, &window, module.id()).ok()?;
+    /// Request rows that fit the collection snapshot the host will update.
+    pub fn rows(&self, cx: &Cx, node: &Node, start: u32, len: u32) -> Option<RowWindow> {
+        let NodeKind::Collection(collection) = &node.kind else { return None };
+        let module = self.modules.get(node.id.first_segment())?;
+        let window = module.rows(cx, &node.id, start, len)?;
+        validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?;
         Some(window)
     }
 
