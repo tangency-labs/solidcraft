@@ -92,6 +92,7 @@ pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
 pub use cmd::OpenSteps;
+pub use cmd::ThicknessJob;
 pub use cmd::addition;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
@@ -1304,7 +1305,13 @@ pub struct Session {
     pub comb: Option<CombView>,
     /// What a Thickness analysis measured, one map a body's display mesh, kept while that mesh
     /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
-    pub(crate) thickness: std::sync::Mutex<Vec<Arc<ThicknessMap>>>,
+    /// Shared with the worker that measures them in the desktop app ([`Session::start_thickness_job`]).
+    pub(crate) thickness: Arc<std::sync::Mutex<Vec<Arc<ThicknessMap>>>>,
+    /// How many times a Thickness measurement was kept ([`Session::thickness_generation`]).
+    pub(crate) thickness_kept_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Counts the times `inspect.thickness` was run: a measurement a stopped worker keeps for an
+    /// earlier run no longer stands for one ([`ThicknessMap::request`]).
+    pub(crate) thickness_request: u64,
     /// A Thickness analysis's minimum and maximum as given when they were expressions (text), so
     /// they follow the parameters they name ([`Session::follow_thickness_limits`]); `None` for a
     /// number or no limit.
@@ -1448,9 +1455,9 @@ pub enum SurfaceAnalysis {
     /// elsewhere.
     Access { dir: Vec3 },
     /// Colour each solid body by the thickness of material behind its faces, measured into the
-    /// body along each face's inward normal to the face across ([`Session::thickness_map`]):
-    /// red at `min` mm and thinner, through green, to blue at `max` mm and thicker (twice `min`
-    /// without a `max`).
+    /// body along each face's inward normal to the face across ([`Session::thickness_map`]), on
+    /// the curvature colours' ramp: its tight colour (yellow) at `min` mm and thinner, through its
+    /// middle (tan), to its flat colour (navy) at `max` mm and thicker (twice `min` without a `max`).
     Thickness { min: f64, max: Option<f64> },
 }
 
@@ -1568,11 +1575,62 @@ pub struct ThicknessMap {
     /// it); `u32::MAX` for a position no triangle uses.
     pub face: Vec<u32>,
     /// [`ThicknessMap::thickness`] negated, as the viewport colours by
-    /// ([`solidcraft_viewport::AnalysisMode::Values`]): NaN where none was measured.
+    /// ([`solidcraft_viewport::AnalysisMode::Values`]). A position not measured takes the value
+    /// of the measured one nearest it on its own face, so a face measured at a few points is
+    /// coloured whole (display only); NaN on a face with none measured.
     pub values: Arc<Vec<f32>>,
     /// Why the body has no thicknesses at all, if it has none: a surface body, a mesh body, too
     /// many positions.
     pub skipped: Option<&'static str>,
+    /// Positions left unmeasured because the analysis's work for the body was spent (a large or
+    /// blended body: the points measured are spread over every face).
+    pub over_budget: usize,
+    /// The work the measuring did: closed-form face tests, general ray fires and rays measured by
+    /// every hit along them (see `THICKNESS_FACE_TESTS` and the others).
+    pub spent: [usize; 3],
+    /// The measurement was stopped (Esc) before it was done: kept as far as it got, and measured
+    /// again when the analysis is run again.
+    pub stopped: bool,
+    /// The run of `inspect.thickness` a stopped measurement was made for: a later run measures
+    /// the body again.
+    pub request: u64,
+}
+
+impl ThicknessMap {
+    /// Why points were left unmeasured, in words, when some were for a reason other than having
+    /// no normal or no hit there.
+    #[must_use]
+    pub fn not_measured(&self) -> Option<String> {
+        if self.stopped {
+            return Some("stopped before it was done; run Thickness Analysis again to measure the rest".to_string());
+        }
+        (self.over_budget > 0).then(|| {
+            format!(
+                "{} points were not measured, to keep the analysis to about a second: the points measured are spread over every face, and each face is coloured from its own",
+                self.over_budget
+            )
+        })
+    }
+}
+
+thread_local! {
+    /// Set on the window's thread of the desktop app ([`mark_window_thread`]).
+    static WINDOW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark the calling thread as the window's: long work asked for on it (a Thickness analysis's
+/// measuring) is left to a worker, and only what is done is answered. The browser has no worker
+/// threads: there the work stays where it is asked for (bounded as everywhere).
+pub fn mark_window_thread() {
+    if cfg!(not(target_arch = "wasm32")) {
+        WINDOW_THREAD.with(|w| w.set(true));
+    }
+}
+
+/// Whether the calling thread is the window's ([`mark_window_thread`]).
+#[must_use]
+pub fn on_window_thread() -> bool {
+    WINDOW_THREAD.with(std::cell::Cell::get)
 }
 
 /// A face Isocurve Analysis shows: the body, the picked point on the face (its face is found
@@ -1680,7 +1738,7 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Environment => M::Environment,
             SurfaceAnalysis::Access { dir } => M::Access { dir },
             // The values are the thickness negated ([`Session::thickness_map`]), so the thinnest
-            // reads as the ramp's tight end (red) and the thickest as its flat end (blue).
+            // reads as the ramp's tight end (yellow) and the thickest as its flat end (navy).
             SurfaceAnalysis::Thickness { min, max } => M::Values { low: -thickness_far(min, max), high: -min },
         }
     }
@@ -1963,7 +2021,9 @@ impl Session {
             continuity: Vec::new(),
             isocurves: Vec::new(),
             comb: None,
-            thickness: std::sync::Mutex::new(Vec::new()),
+            thickness: Default::default(),
+            thickness_kept_count: Default::default(),
+            thickness_request: 0,
             thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
@@ -5024,7 +5084,9 @@ impl Session {
             continuity: Vec::new(),
             isocurves: Vec::new(),
             comb: None,
-            thickness: std::sync::Mutex::new(Vec::new()),
+            thickness: Default::default(),
+            thickness_kept_count: Default::default(),
+            thickness_request: 0,
             thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
