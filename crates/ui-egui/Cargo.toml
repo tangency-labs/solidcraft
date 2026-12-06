@@ -14,6 +14,8 @@ workspace = true
 
 [features]
 default = ["usage-stats"]
+bench-allocs = ["bench-support"]
+bench-support = []
 # Anonymous usage statistics (docs/privacy.md, src/usage_stats.rs). Without it none of the
 # counting, the notice, the network code or the endpoint is compiled in.
 usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
@@ -97,6 +99,7 @@ winreg = "0.56"
 
 [dev-dependencies]
 craft-plugin-wasm = { workspace = true }
+dhat = "0.3.3"
 solidcraft-io = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
@@ -153,3 +156,8 @@ path = "tests/broken_view_preview.rs"
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+[[bench]]
+name = "ui_modules"
+harness = false
+required-features = ["bench-support"]

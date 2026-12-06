@@ -9,9 +9,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::Curve;
-use solidcore_record::{Plane, Vec3};
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::datum::DatumRefusal;
 use solidcraft_kernel::{self as kernel, FaceSurface};
 
@@ -1891,7 +1891,7 @@ impl GeoRef {
                 for b in bodies(st) {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
                     let rec = b.body.record();
-                    let ends_here = |e: &solidcore_record::brep::Edge| {
+                    let ends_here = |e: &solidcraft_kernel::api::record::brep::Edge| {
                         [e.vertices[0], e.vertices[1]]
                             .into_iter()
                             .filter_map(|v| rec.vertices.get(v as usize).map(|pt| Vec3::new(pt.point[0], pt.point[1], pt.point[2])))
