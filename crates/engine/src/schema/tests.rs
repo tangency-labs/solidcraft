@@ -1791,15 +1791,34 @@ fn fill(node: &Value, v: &Value) -> Value {
 }
 
 /// Follows a dotted path into a reply: a key of an object, an index into a list, or, in a list,
-/// `[key=value]` for the first element whose `key` reads `value` (a string, or a number or bool
-/// written out), so a recipe can read "the first cylinder face" where the face order may move.
+/// `[key=value]` for the first element whose `key` is `value` (a string, a number or a bool; dots
+/// inside the brackets belong to the value), so a recipe can read "the first cylinder face" where
+/// the face order may move.
 fn dig<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
-    for part in path.split('.').filter(|p| !p.is_empty()) {
+    let mut parts = Vec::new();
+    let (mut start, mut depth) = (0, 0usize);
+    for (i, c) in path.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                parts.push(&path[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    let is = |got: &Value, want: &str| match got {
+        Value::String(s) => s == want,
+        Value::Number(n) => want.parse::<f64>().is_ok_and(|w| n.as_f64() == Some(w)),
+        Value::Bool(b) => want.parse::<bool>() == Ok(*b),
+        _ => false,
+    };
+    for part in parts.into_iter().filter(|p| !p.is_empty()) {
         v = match v {
             Value::Array(a) => match part.strip_prefix('[').and_then(|p| p.strip_suffix(']')).and_then(|p| p.split_once('=')) {
-                Some((key, want)) => {
-                    a.iter().find(|x| x.get(key).is_some_and(|got| got.as_str().map_or_else(|| got.to_string() == want, |s| s == want)))?
-                }
+                Some((key, want)) => a.iter().find(|x| x.get(key).is_some_and(|got| is(got, want)))?,
                 None => a.get(part.parse::<usize>().ok()?)?,
             },
             Value::Object(o) => o.get(part)?,
@@ -2048,17 +2067,21 @@ recipe_shards!(
 );
 
 /// A recipe's read path takes keys, indexes and `[key=value]` (the first list element whose `key` is
-/// `value`), and finds nothing where nothing matches.
+/// `value`, a string, number or bool, dots and all), and finds nothing where nothing matches.
 #[test]
 fn units_recipe_paths_pick_by_index_or_field() {
     let reply = json!({"faces": [
         {"surface_type": "plane", "area": 1.0},
         {"surface_type": "cylinder", "cylinder": {"radius": 2.0}, "index": 1},
-        {"surface_type": "cylinder", "cylinder": {"radius": 3.0}, "index": 2},
+        {"surface_type": "cylinder", "cylinder": {"radius": 3.0}, "index": 2, "name": "F1.face.2"},
+        {"surface_type": "torus", "radius": 2.5, "area": 7.0, "exact": true},
     ]});
     assert_eq!(dig(&reply, "faces.0.area"), Some(&json!(1.0)));
     assert_eq!(dig(&reply, "faces.[surface_type=cylinder].cylinder.radius"), Some(&json!(2.0)));
     assert_eq!(dig(&reply, "faces.[index=2].cylinder.radius"), Some(&json!(3.0)));
+    assert_eq!(dig(&reply, "faces.[radius=2.5].area"), Some(&json!(7.0)));
+    assert_eq!(dig(&reply, "faces.[name=F1.face.2].index"), Some(&json!(2)));
+    assert_eq!(dig(&reply, "faces.[exact=true].radius"), Some(&json!(2.5)));
     assert_eq!(dig(&reply, "faces.[surface_type=sphere].area"), None);
     assert_eq!(dig(&reply, "faces.[surface_type].area"), None);
 }
