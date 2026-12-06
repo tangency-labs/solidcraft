@@ -482,6 +482,25 @@ impl ProceduralBlend {
     }
 }
 
+/// Whether `interval` runs from one breakpoint of `knots` to another with at least `spans`
+/// spans of non-zero length between them: no part of a span at either end.
+fn whole_spans_at_least(knots: &[f64], interval: [f64; 2], spans: usize) -> bool {
+    let [t0, t1] = interval;
+    let mut breaks: Vec<f64> = Vec::new();
+    for &t in knots {
+        if breaks.last() != Some(&t) {
+            breaks.push(t);
+        }
+    }
+    let (Some(i0), Some(i1)) = (
+        breaks.iter().position(|&b| b == t0),
+        breaks.iter().position(|&b| b == t1),
+    ) else {
+        return false;
+    };
+    i1.checked_sub(i0).is_some_and(|n| n >= spans)
+}
+
 /// `sm_ReadCurve`: a curve of a definition (its type header with its dimension, then its
 /// record), which must be a B-spline; it evaluates past its ends.
 fn read_curve(k: &Kernel, db: &mut DatabaseReader, version: u64) -> Result<BSplineCurve> {
@@ -1527,8 +1546,11 @@ impl ProceduralBlend {
     /// ([`ProceduralBlend::prove`]).
     ///
     /// `None` where nothing is bounded this way: a row that is not a boundary row, a rational
-    /// or 2D curve, a row whose weights differ, or an interval outside either curve's domain.
-    /// The caller measures those as before.
+    /// or 2D curve, a row whose weights differ, an interval outside either curve's domain, or,
+    /// for a net whose bound is stated (measured at the quarters of each span, not proved), an
+    /// interval of fewer than five whole spans of the net or with part of a span at an end,
+    /// where the gap function samples points that bound never measured. The caller measures
+    /// those as before.
     ///
     /// # Errors
     ///
@@ -1567,6 +1589,14 @@ impl ProceduralBlend {
             Err(e) if passes(&e) => return Err(e),
             Err(_) => return Ok(None),
         };
+        // A stated bound (a net built with "Certify geometry" off) was measured at a quarter, half
+        // and three quarters of each of the net's spans. It holds every sample the gap function
+        // takes only over whole spans, five or more: over n >= 10 spans that function samples the
+        // middle and end of each, over 5 to 9 the quarters, all points the bound measured; over
+        // fewer, or with part of a span at an end, it samples points the bound never measured.
+        if self.def.uncertified && !whole_spans_at_least(row.knots(), interval, 5) {
+            return Ok(None);
+        }
         // the row's own points: a rational row of one weight is the plain curve of its points
         // divided by that weight, each coordinate rounded once
         let mut divided = 0.0_f64;
