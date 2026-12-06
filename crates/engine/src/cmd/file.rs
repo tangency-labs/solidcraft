@@ -3426,10 +3426,32 @@ impl Session {
 
     /// Open while returning only linked source repairs; other warnings remain logged.
     pub(crate) fn opened_at_validating_with_repairs(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_with_repairs_mode(doc, saved, path, validation, false)
+    }
+
+    /// Read-only linked-design open: adopts a thinned cache's final state without re-evaluating
+    /// omitted intermediate states when the final state is already cached and valid (#27286),
+    /// and skips provenance chain disk reads that linked-design loading does not use.
+    pub(crate) fn opened_at_validating_with_repairs_final_only(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_with_repairs_mode(doc, saved, path, validation, true)
+    }
+
+    fn opened_at_validating_with_repairs_mode(
         mut doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
+        final_only: bool,
     ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
         super::component_link::resolve_design_links(&mut doc, path);
@@ -3441,7 +3463,18 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        let opened = Self::opened_validating(doc, saved, validation).located(path);
+        let opened = if final_only {
+            let mut session = Self::opened_validating_final_only(doc, saved, validation);
+            if session.model.has_unkept() {
+                session.path = path.map(str::to_owned);
+                session.saved = session.doc.clone();
+                session
+            } else {
+                session.located_with(path, None)
+            }
+        } else {
+            Self::opened_validating(doc, saved, validation).located(path)
+        };
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }

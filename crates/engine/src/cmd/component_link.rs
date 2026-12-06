@@ -2220,7 +2220,11 @@ fn evaluate_parsed_design(
     let path = file.map(|f| f.display().to_string());
     let outside = READING.with(|reading| reading.borrow().outside);
     let design_name = doc.name.clone();
-    let (mut part, nested_repairs) = Session::opened_at_validating_with_repairs(doc, saved.as_ref(), path.as_deref(), validation);
+    let (mut part, nested_repairs) = if configuration.is_none() {
+        Session::opened_at_validating_with_repairs_final_only(doc, saved.as_ref(), path.as_deref(), validation)
+    } else {
+        Session::opened_at_validating_with_repairs(doc, saved.as_ref(), path.as_deref(), validation)
+    };
     load_warnings.extend(nested_repairs.into_iter().map(|note| format!("{design_name}: {note}")));
     if READING.with(|reading| reading.borrow().outside) != outside {
         // Part of the design would pass for the whole of it.
@@ -10276,5 +10280,185 @@ mod tests {
         assert!(s.doc.links[&comp].tree.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_synthetic_multi_feature_assembly(extra_pockets: usize) -> Session {
+        let mut source = Session::default();
+        run(&mut source, "component.create", json!({"name": "Base", "grounded": true}));
+        run(&mut source, "solid.box", json!({"length": 80, "width": 40, "height": 16, "body_name": "BasePlate"}));
+        run(&mut source, "solid.fillet", json!({"edges": [[40, 0, 16]], "radius": 2, "body": "BasePlate"}));
+        run(&mut source, "solid.fillet", json!({"edges": [[40, 40, 16]], "radius": 2, "body": "BasePlate"}));
+        run(&mut source, "solid.box", json!({"corner": [12, 10, 16], "length": 16, "width": 20, "height": 8, "body_name": "Boss"}));
+        run(&mut source, "solid.combine", json!({"target": "BasePlate", "tools": ["Boss"], "operation": "join"}));
+        run(&mut source, "solid.fillet", json!({"edges": [[20, 10, 24]], "radius": 1.5, "body": "BasePlate"}));
+        run(&mut source, "solid.fillet", json!({"edges": [[20, 30, 24]], "radius": 1.5, "body": "BasePlate"}));
+        for k in 0..extra_pockets {
+            let x = 36.0 + (k as f64) * 10.0;
+            let name = format!("PocketTool{k}");
+            run(&mut source, "solid.box", json!({"corner": [x, 12, 10], "length": 6, "width": 16, "height": 10, "body_name": name}));
+            run(&mut source, "solid.combine", json!({"target": "BasePlate", "tools": [name], "operation": "cut"}));
+            run(&mut source, "solid.fillet", json!({"edges": [[x + 3.0, 12.0, 16.0]], "radius": 0.6, "body": "BasePlate"}));
+        }
+
+        run(&mut source, "component.create", json!({"name": "Cap", "grounded": false}));
+        run(&mut source, "solid.box", json!({"corner": [0, 0, 30], "length": 36, "width": 24, "height": 12, "body_name": "CapBlock"}));
+        run(&mut source, "solid.box", json!({"corner": [8, 6, 36], "length": 20, "width": 12, "height": 10, "body_name": "CapCut"}));
+        run(&mut source, "solid.combine", json!({"target": "CapBlock", "tools": ["CapCut"], "operation": "cut"}));
+        run(&mut source, "solid.fillet", json!({"edges": [[18, 0, 42]], "radius": 1.5, "body": "CapBlock"}));
+        run(&mut source, "solid.fillet", json!({"edges": [[18, 24, 42]], "radius": 1.5, "body": "CapBlock"}));
+
+        run(&mut source, "material.assign", json!({"bodies": ["BasePlate"], "material": "Copper"}));
+        run(&mut source, "material.assign", json!({"bodies": ["CapBlock"], "material": "Brass"}));
+        source
+    }
+
+    fn thinned_sc_bytes(source: &Session) -> Vec<u8> {
+        let saved = source.model.saved(&source.doc).expect("saved model");
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).expect("thin intermediate states");
+        assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1, "only the final state is kept");
+        solidcraft_io::write_design_container_with_cache(&source.doc, solidcraft_io::DesignCompression::Fast, None, Some(&thinned))
+            .expect("write thinned .sc")
+    }
+
+    #[test]
+    fn thinned_cache_linked_design_load_matches_full_and_skips_reevaluation() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-thinned-link-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let source = build_synthetic_multi_feature_assembly(1);
+        let thinned_bytes = thinned_sc_bytes(&source);
+        let uncached_bytes = solidcraft_io::write_design_container(&source.doc).expect("write uncached .sc");
+
+        let thinned_path = dir.join("thinned_part.sc");
+        let uncached_path = dir.join("uncached_part.sc");
+        std::fs::write(&thinned_path, &thinned_bytes).unwrap();
+        std::fs::write(&uncached_path, &uncached_bytes).unwrap();
+
+        let shown = thinned_path.display().to_string();
+        let validation = solidcraft_kernel::Validation::default();
+        let (parsed_doc, parsed_saved) = solidcraft_io::read_design_with_model(&thinned_bytes).expect("read thinned .sc");
+        let parsed_saved = parsed_saved.expect("thinned cache must be Current");
+
+        let (full_part, full_repairs) = Session::opened_at_validating_with_repairs(parsed_doc.clone(), Some(&parsed_saved), Some(&shown), validation);
+        assert!(full_part.model.last_recomputed > 0, "full adopt re-evaluates thinned intermediate states");
+
+        let (fast_part, fast_repairs) =
+            Session::opened_at_validating_with_repairs_final_only(parsed_doc, Some(&parsed_saved), Some(&shown), validation);
+        assert_eq!(fast_part.model.last_recomputed, 0, "final-only adopt must execute 0 feature re-evaluations");
+        assert_eq!(fast_repairs, full_repairs);
+
+        let ((full_name, full_feat, full_faces, full_meta, full_props, full_meshes, _), full_tree) =
+            session_bodies(&full_part, &shown, true, false).expect("full session_bodies");
+        let ((fast_name, fast_feat, fast_faces, fast_meta, fast_props, fast_meshes, _), fast_tree) =
+            session_bodies(&fast_part, &shown, true, false).expect("fast session_bodies");
+
+        assert_eq!(fast_name, full_name);
+        assert_eq!(fast_feat.body_names, full_feat.body_names);
+        assert_eq!(fast_feat.kind, full_feat.kind, "imported B-rep records must be bit-for-bit identical");
+        assert_eq!(fast_faces, full_faces);
+        assert_eq!(fast_meta, full_meta);
+        assert_eq!(fast_meshes.len(), full_meshes.len());
+        assert_eq!(fast_tree, full_tree);
+        assert_eq!(fast_props.len(), full_props.len());
+        for (a, b) in fast_props.iter().zip(&full_props) {
+            assert_eq!(a.material, b.material);
+            assert_eq!(a.definition, b.definition);
+            assert_eq!(a.appearance, b.appearance);
+            assert_eq!(a.faces, b.faces);
+            assert_eq!(a.threads.len(), b.threads.len());
+            assert_eq!(a.hidden, b.hidden);
+            assert_eq!(a.folder, b.folder);
+        }
+
+        // End-to-end `component.insert_design` and `component.update_links` produce identical
+        // geometry, materials, names, and source tree whether loaded from thinned cache or uncached.
+        let mut top_fast = Session::default();
+        let ins_fast = run(&mut top_fast, "component.insert_design", json!({"path": &thinned_path, "name": "AssemblyPart", "structure": true}));
+        let mut top_ref = Session::default();
+        let ins_ref = run(&mut top_ref, "component.insert_design", json!({"path": &uncached_path, "name": "AssemblyPart", "structure": true}));
+
+        assert_eq!(ins_fast["bodies"], ins_ref["bodies"]);
+        assert_eq!(ins_fast["subcomponents"], ins_ref["subcomponents"]);
+        let (vol_fast, area_fast) = measure(&mut top_fast);
+        let (vol_ref, area_ref) = measure(&mut top_ref);
+        assert!((vol_fast - vol_ref).abs() < 1e-6, "volume mismatch: {vol_fast} vs {vol_ref}");
+        assert!((area_fast - area_ref).abs() < 1e-6, "area mismatch: {area_fast} vs {area_ref}");
+        assert_eq!(top_fast.doc.materials, top_ref.doc.materials);
+
+        // Touching the thinned `.sc` with a second edition and running `component.update_links`
+        // adopts the new thinned final state cleanly as well.
+        let source_v2 = build_synthetic_multi_feature_assembly(2);
+        std::fs::write(&thinned_path, thinned_sc_bytes(&source_v2)).unwrap();
+        let updated = run(&mut top_fast, "component.update_links", json!({}));
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        let mut top_ref_v2 = Session::default();
+        let uncached_v2_path = dir.join("uncached_part_v2.sc");
+        std::fs::write(&uncached_v2_path, solidcraft_io::write_design_container(&source_v2.doc).unwrap()).unwrap();
+        run(&mut top_ref_v2, "component.insert_design", json!({"path": &uncached_v2_path, "name": "AssemblyPart", "structure": true}));
+        let (vol_fast_v2, area_fast_v2) = measure(&mut top_fast);
+        let (vol_ref_v2, area_ref_v2) = measure(&mut top_ref_v2);
+        assert!((vol_fast_v2 - vol_ref_v2).abs() < 1e-6, "v2 volume mismatch: {vol_fast_v2} vs {vol_ref_v2}");
+        assert!((area_fast_v2 - area_ref_v2).abs() < 1e-6, "v2 area mismatch: {area_fast_v2} vs {area_ref_v2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_thinned_cache_linked_load_ab() {
+        let source = build_synthetic_multi_feature_assembly(4);
+        let thinned_bytes = thinned_sc_bytes(&source);
+        let (doc, saved) = solidcraft_io::read_design_with_model(&thinned_bytes).expect("read thinned .sc");
+        let saved = saved.expect("thinned cache must be Current");
+        let validation = solidcraft_kernel::Validation::default();
+        let shown = "synthetic_thinned_part.sc";
+
+        // Warmup + correctness check
+        let (warm_a, _) = Session::opened_at_validating_with_repairs(doc.clone(), Some(&saved), Some(shown), validation);
+        let (warm_b, _) = Session::opened_at_validating_with_repairs_final_only(doc.clone(), Some(&saved), Some(shown), validation);
+        assert!(warm_a.model.last_recomputed > 0);
+        assert_eq!(warm_b.model.last_recomputed, 0);
+        let ((_, feat_a, faces_a, _, _, _, _), tree_a) = session_bodies(&warm_a, shown, true, false).expect("warm A");
+        let ((_, feat_b, faces_b, _, _, _, _), tree_b) = session_bodies(&warm_b, shown, true, false).expect("warm B");
+        assert_eq!(feat_a.kind, feat_b.kind);
+        assert_eq!(faces_a, faces_b);
+        assert_eq!(tree_a, tree_b);
+
+        let iters = 10usize;
+        let t_a = std::time::Instant::now();
+        let mut recomputed_a = 0usize;
+        for _ in 0..iters {
+            let (part, _) = Session::opened_at_validating_with_repairs(doc.clone(), Some(&saved), Some(shown), validation);
+            recomputed_a += part.model.last_recomputed;
+            let _ = std::hint::black_box(session_bodies(&part, shown, true, false).expect("A"));
+        }
+        let elapsed_a = t_a.elapsed();
+
+        let t_b = std::time::Instant::now();
+        let mut recomputed_b = 0usize;
+        for _ in 0..iters {
+            let (part, _) = Session::opened_at_validating_with_repairs_final_only(doc.clone(), Some(&saved), Some(shown), validation);
+            recomputed_b += part.model.last_recomputed;
+            let _ = std::hint::black_box(session_bodies(&part, shown, true, false).expect("B"));
+        }
+        let elapsed_b = t_b.elapsed();
+
+        let ms_a = elapsed_a.as_secs_f64() * 1000.0 / (iters as f64);
+        let ms_b = elapsed_b.as_secs_f64() * 1000.0 / (iters as f64);
+        let speedup = ms_a / ms_b.max(1e-9);
+        eprintln!(
+            "bench_thinned_cache_linked_load_ab (features={}, iters={}): A_full_adopt={:.2} ms/iter (recomputed={}) vs B_final_only={:.2} ms/iter (recomputed={}) -> {:.2}x speedup",
+            doc.features.len(),
+            iters,
+            ms_a,
+            recomputed_a / iters,
+            ms_b,
+            recomputed_b / iters,
+            speedup,
+        );
+        assert_eq!(recomputed_b, 0);
+        assert!(recomputed_a > 0);
     }
 }
