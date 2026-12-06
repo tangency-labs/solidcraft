@@ -1,7 +1,7 @@
 //! Compositions of kit controls using the weld board's spacing, expressed in theme metrics.
 use super::*;
 use crate::dialogs::tool_body::{FieldsSink, ToolBody};
-use crate::tool_form::{Content, Field, Report};
+use crate::tool_form::{Content, Control, Field, Report};
 use crate::ui_kit::{self as kit, BackingTooltipExt as _, Button, Container};
 use crate::weld_figures::SizeFigure;
 use egui::{Sense, vec2};
@@ -94,6 +94,33 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
         let named = format!("{}: {}{builds_as}", tr(state.weld_type.info().label), solidcraft_ui_text::tr_by_id(&description));
         let rows = [Report::Note("type_description".into(), named)];
         render(sink, [Field::content("type_description", Content::Report(&rows))]);
+        // weld playground (English only): the welds a spot or a seam builds as, by name; choosing
+        // one sets the process number that makes it
+        let kinds: &[(&str, &str)] = match state.weld_type {
+            WeldType::Spot => &[("Resistance spot", "21"), ("Projection weld", "23"), ("Fusion lap spot (arc)", "141"), ("Fusion lap spot (beam)", "52")],
+            WeldType::Seam => &[("Resistance seam", "22"), ("Fusion lap seam or stake weld (arc)", "141"), ("Fusion lap seam or stake weld (beam)", "52")],
+            _ => &[],
+        };
+        if !kinds.is_empty() {
+            let p = state.process.as_str();
+            let current = if p.starts_with("23") && state.weld_type == WeldType::Spot {
+                1
+            } else if p.starts_with("51") || p.starts_with("52") {
+                kinds.len() - 1
+            } else if p.starts_with('1') {
+                kinds.len() - 2
+            } else {
+                0
+            };
+            let mut selected = current;
+            let labels: Vec<&str> = kinds.iter().map(|(label, _)| *label).collect();
+            render(sink, [Field::choice("builds_as", "Builds as", &mut selected, &labels)]);
+            if selected != current
+                && let Some((_, process)) = kinds.get(selected)
+            {
+                state.process = (*process).into();
+            }
+        }
     });
 }
 
@@ -233,8 +260,13 @@ fn face(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         let current = faces.iter().position(|(face, _)| *face == state.face).unwrap_or(0);
         let mut selected = current;
         let keys: Vec<&str> = faces.iter().map(|(_, key)| *key).collect();
-        let labels: Vec<&str> = keys.iter().map(|key| tr(key)).collect();
-        render(sink, [Field::segments("face_profile", tr!("ui.weld.section.face"), &mut selected, &labels, &keys)]);
+        let icons = &["weld_face_standard", "weld_face_flat", "weld_face_convex", "weld_face_concave"][..count];
+        render(
+            sink,
+            [Field::control("face_profile", Control::Icons { leading: None, label: tr!("ui.weld.section.face"), labels: &keys, icons, selected: &mut selected })],
+        );
+        // the chosen finish by name under the icons
+        render(sink, [Field::hint("face_chosen", tr(keys.get(current).copied().unwrap_or("ui.weld.face.standard")))]);
         if selected != current
             && let Some((face, _)) = faces.get(selected)
         {

@@ -421,7 +421,7 @@ fn grouped(state: &WeldDialog, items: &[Sel]) -> serde_json::Map<String, Value> 
 
 /// The weld.create request the panel stands for: its settings, the picks in the view in the
 /// groups its type reads, and the weld it replaces when editing.
-fn request(d: &Dialog) -> Result<Value, String> {
+pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
     let Kind::Weld(state) = &d.kind else { return Err(tr!("ui.weld.create.invalid_type").into()) };
     let mut p = params(state)?;
     // a size box left empty takes the type's basic size (as weld.create does for a weld with no
