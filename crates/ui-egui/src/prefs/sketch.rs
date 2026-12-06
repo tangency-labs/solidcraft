@@ -527,8 +527,6 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
                 (&[ctrl, click], toggle),
             ],
         );
-        #[cfg(target_arch = "wasm32")]
-        check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
         check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points);
         check(
             ui,
@@ -586,7 +584,7 @@ fn check_width(ui: &egui::Ui, label: &str, help: bool) -> f32 {
 }
 
 /// Standard checkbox, its hover help, and its existing field target.
-fn check(ui: &mut egui::Ui, key: &str, label: &str, help: Option<&str>, value: &mut bool) -> egui::Response {
+pub(super) fn check(ui: &mut egui::Ui, key: &str, label: &str, help: Option<&str>, value: &mut bool) -> egui::Response {
     let help = help.map(solidcraft_ui_text::tr_by_id);
     ui.horizontal_top(|ui| {
         let t = Tokens::get();

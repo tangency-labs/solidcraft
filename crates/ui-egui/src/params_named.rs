@@ -46,7 +46,7 @@ pub(super) fn remembered_view(ctx: &egui::Context) -> View {
 }
 
 pub(super) fn named(r: &Row) -> bool {
-    r.source == "user" || !auto_name(&r.name)
+    r.unnamed.is_none() && (r.source == "user" || !auto_name(&r.name))
 }
 
 fn auto_name(name: &str) -> bool {
@@ -272,7 +272,9 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
                 };
                 let key = if ext.is_empty() { "params:import".to_owned() } else { format!("params:export_{ext}") };
                 crate::scenario::publish_target(&key, response.rect);
-                if response.backing_on_hover_text(label).clicked() {
+                // The icon-only button brings its own tooltip: a second one would stack (#26709).
+                let response = if icons_only { response } else { response.backing_on_hover_text(label) };
+                if response.clicked() {
                     if ext.is_empty() {
                         app.pick_open_command("parameters.import", json!({}), IMPORT_TYPES);
                     } else {
@@ -434,6 +436,7 @@ pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str
     d.redesign.selected.insert(new.to_owned());
     d.redesign.naming = None;
     d.redesign.view = View::Named;
+    let old = if is_unnamed_key(old) { tr!("parameters.redesign.unnamed_driven") } else { old };
     d.redesign.toast = Some((app.session.revision, tr!("parameters.redesign.promoted", old = old, name = new)));
 }
 
@@ -809,7 +812,8 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
             d.error = Some(tr!("parameters.redesign.invalid_name").to_owned());
             return;
         }
-        let targets: Vec<_> = selected.iter().map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
+        let targets: Vec<_> =
+            selected.iter().filter(|r| r.unnamed.is_none()).map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
         let validation = targets.iter().try_for_each(|(old, new)| validate_name(app, old, new, false));
         d.error = validation.err();
         if d.error.is_none() {

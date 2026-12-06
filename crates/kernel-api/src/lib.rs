@@ -36,11 +36,13 @@ pub mod developables;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod faces;
 pub mod foot_blend;
 pub mod hatch;
 pub mod held;
 pub mod lines;
 pub mod modelling;
+pub mod nets;
 pub mod planar;
 pub mod points;
 pub mod probe;
@@ -57,7 +59,7 @@ pub mod topology;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use curves::{CurveRefused, CurveSample, Curves};
-pub use developables::{Developables, FlatMap, FlatRefusal};
+pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
@@ -72,12 +74,13 @@ pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,
 };
+pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
+pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
@@ -173,6 +176,8 @@ pub enum OpKind {
     /// Bodies from profiles of curves in space: revolved, extruded, planar sheets, balls
     /// ([`Profiles`]).
     Profiles,
+    /// A face's control net read for a client to show ([`ControlNets`]).
+    ControlNets,
 }
 
 impl OpKind {
@@ -210,6 +215,7 @@ impl OpKind {
         OpKind::Tessellate,
         OpKind::Runtime,
         OpKind::Profiles,
+        OpKind::ControlNets,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -247,6 +253,7 @@ impl OpKind {
             OpKind::Tessellate => "tessellate",
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
+            OpKind::ControlNets => "control_nets",
         }
     }
 

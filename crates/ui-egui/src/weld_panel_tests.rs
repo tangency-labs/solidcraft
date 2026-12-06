@@ -644,6 +644,22 @@ fn weld_symbol_strip_has_iso_a_identification_line_and_arrow() {
     assert!(filled >= 1, "the arrow head is a filled triangle");
 }
 #[test]
+fn weld_type_switching_keeps_independent_dimensions_and_processes() {
+    let mut state = WeldPanelState::default();
+    state.pick_type(WeldType::Plug);
+    state.size.h = "plug_depth".into();
+    state.process = "111".into();
+    state.pick_type(WeldType::Butt);
+    assert_eq!(state.size.h, SizeValues::default().h);
+    state.size.h = "plate_thickness".into();
+    state.pick_type(WeldType::Plug);
+    assert_eq!(state.size.h, "plug_depth");
+    assert_eq!(state.process, "111");
+    state.pick_type(WeldType::Butt);
+    assert_eq!(state.size.h, "plate_thickness");
+}
+
+#[test]
 fn weld_panel_type_defaults_and_filtered_process_tables() {
     crate::i18n::install();
     use sections::look::numbers;
@@ -800,6 +816,49 @@ fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
 }
 
 #[test]
+fn weld_body_exposes_dimension_edits_to_a_host_without_a_canvas() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element, Field};
+
+    #[derive(Default)]
+    struct Host {
+        groups: Vec<String>,
+        dimensions: Vec<String>,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                match field.element {
+                    Element::Content(crate::tool_form::Content::Caption(_)) => self.groups.push(field.id.into()),
+                    Element::Accessory(Accessory::WeldSize(section)) => {
+                        for row in section.rows {
+                            self.dimensions.push(row.name.into());
+                            if row.name == "a" {
+                                *row.value = "10".into();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    let mut host = Host::default();
+    assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::None);
+    assert_eq!(host.groups, ["type", "where", "size", "face", "extent", "process", "look", "notices"]);
+    assert_eq!(host.dimensions, ["a"]);
+    state.size_by_leg = true;
+    assert_eq!(
+        symbol::record(&state).unwrap().arrow_side.unwrap().size,
+        Some(solidcraft_feature_weld::symbol_drawing::Size::Leg(10.0 * std::f64::consts::SQRT_2))
+    );
+}
+
+#[test]
 fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
     crate::i18n::install();
     let mut state = WeldPanelState::default();
@@ -812,6 +871,34 @@ fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
         state.size.z = input.into();
         assert!(sections::size::leg_hint(&state).is_none(), "{input}");
     }
+}
+
+#[test]
+fn editing_fillet_size_preserves_the_physical_weld_when_switching_dimension() {
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    let ctx = context();
+    let mut state = WeldPanelState::default();
+    let type_dimension = |state: &mut WeldPanelState, letter, input: &str| {
+        state.size_by_leg = letter == "z";
+        if state.size_by_leg {
+            state.size.z.clear();
+        } else {
+            state.size.a.clear();
+        }
+        state.focus_dimension = Some(letter);
+        render(&ctx, state, false, vec![]);
+        render(&ctx, state, false, vec![Event::Text(input.into())]);
+    };
+    type_dimension(&mut state, "a", "10");
+    assert_eq!(state.size.a, "10");
+    state.size_by_leg = true;
+    assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().size, Some(Size::Leg(10.0 * std::f64::consts::SQRT_2)));
+    type_dimension(&mut state, "z", "8");
+    assert_eq!(state.size.z, "8");
+    state.size_by_leg = false;
+    assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().size, Some(Size::Throat(8.0 / std::f64::consts::SQRT_2)));
+    type_dimension(&mut state, "a", "plate/2");
+    assert_eq!((&*state.size.a, &*state.size.z), ("plate/2", "8"));
 }
 
 #[test]

@@ -723,6 +723,48 @@ pub fn plane_at_angle(p: &Plane, axis: &Line, angle: f64) -> Result<Plane> {
     })
 }
 
+/// A path's unit directions at steps along it, in order, for [`plane_along_path`]
+/// ([`kd::path_directions`]): `direction_at(s)` is the path's direction `s` (0 to 1) of the way
+/// along it, or `None` where it has none. It runs outside a kernel call, so `direction_at` may
+/// call ops itself (a point along an edge).
+pub fn path_directions(mut direction_at: impl FnMut(f64) -> Option<Point>) -> Vec<Point> {
+    kd::path_directions(|s| direction_at(s).map(v))
+        .into_iter()
+        .map(arr)
+        .collect()
+}
+
+/// The plane that lies along a path at `origin`, where the path runs along `tangent`: it holds
+/// the tangent (its x axis), stands square to the plane the path turns in, and faces out of the
+/// path's turn, or the side of the one of `walls` (outward face normals at `origin`) nearest its
+/// normal ([`kd::plane_along_path`]). `directions` are the path's, from [`path_directions`].
+///
+/// # Errors
+/// [`Error::Argument`] for a number of `origin`, `tangent` or `directions` not finite; the
+/// datum refusals of [`kd::plane_along_path`] (a straight path, a tangent square to the path's
+/// plane).
+pub fn plane_along_path(
+    origin: Point,
+    tangent: Point,
+    walls: &[Point],
+    directions: &[Point],
+) -> Result<Plane> {
+    finite(&[origin, tangent])?;
+    finite(directions)?;
+    let walls: Vec<solidcore::Vec3> = walls.iter().map(|w| v(*w)).collect();
+    let directions: Vec<solidcore::Vec3> = directions.iter().map(|d| v(*d)).collect();
+    run("datum::plane_along_path", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        Ok(oplane(kd::plane_along_path(
+            v(origin),
+            v(tangent),
+            &walls,
+            &directions,
+            &tol,
+        )?))
+    })
+}
+
 /// The centroid of two or more points.
 ///
 /// # Errors

@@ -5177,6 +5177,51 @@ fn fold_tab_on_inside_edge_of_l_blank_with_fixed_on_the_far_leg() {
     assert_eq!(a, b, "both fixed points are on the same L sheet, so the fold must give the same part");
 }
 
+/// A U whose legs run on past their bends beside relief notches (#6842): a 100 x 40 blank, the web
+/// x 15..85 above y 20, each leg 19.5 wide reaching down to y 0, a 4.5 x 3 notch under each end of the
+/// web (1 mm, R 1, K 0.5, so folding keeps the volume). Each leg's line runs x 20 from y 20 to 40,
+/// its zone x 18.82..21.18; below the notch the leg reaches x 19.5, 0.68 into the zone, so the
+/// line carried on would run into it. The fold bends the web's end between the notch and the top
+/// edge and the whole leg turns with it, the strip beside the zone too: it stands 0.68 short of the
+/// bend's tangent, from z 1.32 (R + T less 0.68). Both legs fold, in either order, to the same part,
+/// and its flat is the blank as drawn.
+#[test]
+fn a_leg_running_on_past_its_bend_beside_a_relief_notch_folds_with_it() {
+    let outline = json!([[0, 0], [19.5, 0], [19.5, 17], [15, 17], [15, 20], [85, 20], [85, 17], [80.5, 17], [80.5, 0], [100, 0], [100, 40], [0, 40]]);
+    let ba = FRAC_PI_2 * 1.5;
+    let left = json!({"points": [[20, 20, 1], [20, 40, 1]], "angle": 90, "fixed": [50, 30, 1]});
+    let right = json!({"points": [[80, 20, 1], [80, 40, 1]], "angle": 90, "fixed": [50, 30, 1]});
+    let (outer, strip) = (20.0 + ba / 2.0 - 2.0, 2.0 - (19.5 - (20.0 - ba / 2.0)));
+    let mut parts = Vec::new();
+    for order in [[&left, &right], [&right, &left]] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S1", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.5, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+        let blank = volume(&mut s);
+        assert!(rel(blank, 4000.0 - 61.0 * 20.0 - 2.0 * 4.5 * 3.0) < 1e-9, "{blank}");
+        for fold in order {
+            run(&mut s, "sheet.fold", fold.clone());
+        }
+        assert!(rel(volume(&mut s), blank) < 1e-9, "a fold keeps the material: {}", volume(&mut s));
+        for x in [outer + 0.5, 100.0 - outer - 0.5] {
+            assert!(contains(&s, [x, 30.0, 15.0]), "the leg stands at x {x}");
+            assert!(contains(&s, [x, 8.0, 15.0]), "the leg below the notch stands at x {x}");
+            assert!(contains(&s, [x, 8.0, strip + 0.05]), "the leg's strip beside the zone turns with it at x {x}");
+            assert!(!contains(&s, [x, 8.0, strip - 0.05]), "nothing below the strip at x {x}");
+        }
+        let f = flat(&mut s);
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(2), "{f}");
+        assert_eq!(f["outline"][0].as_array().map(Vec::len), Some(12), "{f}");
+        parts.push(bbox(&mut s));
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!(rel(volume(&mut s), blank) < 1e-9, "unfolded {} vs {blank}", volume(&mut s));
+    }
+    assert_eq!(parts[0], parts[1], "either order gives the same part");
+}
+
 /// Edge flanges on both tab ends in one feature (two separate features already work) (#264).
 #[test]
 fn edge_flanges_on_two_collinear_tab_ends_in_one_feature() {
@@ -13099,4 +13144,28 @@ fn edge_flange_targets_active_component_and_ignores_hidden_or_inactive_coinciden
     let st = asm.model.state();
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "RootSheet").unwrap().sheet.panels.len(), 1);
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "SubSheet").unwrap().sheet.panels.len(), 2);
+}
+
+/// A 90 degree edge flange and a shallow one on two adjacent edges of a plate (#26223). The two
+/// flange planes meet along a line that leans from the plate's by only the shallow flange's
+/// angle, so closing the corner on it ran the 90 degree flange's end out along it, `height /
+/// tan(angle)` past the plate: a wedge hundreds of mm long. Neither flange may reach past the
+/// shallow flange alone, which ends the furthest out.
+#[test]
+fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
+    let max_x = |edges: Vec<Value>| {
+        let mut s = Session::default();
+        base(&mut s, 500.0, 1000.0);
+        run(&mut s, "sheet.flange", json!({"edges": edges, "height": "50"}));
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        bbox(&mut s)["max"][0].as_f64().unwrap_or(f64::NAN)
+    };
+    // Flanges 15 degrees and more off the plane meet on a line that leans enough to mitre on.
+    for angle in [2.8, 10.0] {
+        let shallow = json!({"point": [500, 500, 1], "angle": format!("{angle} deg"), "height": "50"});
+        let wall = json!({"point": [250, 0, 1], "angle": "90 deg", "height": "50"});
+        let alone = max_x(vec![shallow.clone()]);
+        let both = max_x(vec![wall, shallow]);
+        assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
+    }
 }
