@@ -8503,6 +8503,14 @@ fn batched_samples_render_the_same_film_bit_for_bit_as_one_submission_per_sample
         let (mut steps, mut widest) = (0, 1);
         while batched.sample < target {
             let before = batched.sample;
+            // Batching follows measured cost, which a loaded GPU inflates: once a sample has been
+            // measured, pin it cheap and the quantum wide so the batches do not depend on timing.
+            // The film must not depend on them either, which is what this test checks.
+            if batched.sample_cost.is_some() {
+                let tile_limit = if batched.optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS };
+                batched.sample_cost = Some(Duration::from_nanos(1));
+                batched.dispatch_budget = dispatch::Budget::starting_at(tile_limit, tile_limit);
+            }
             batched.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
             widest = widest.max(batched.sample - before);
             steps += 1;
