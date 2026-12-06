@@ -181,3 +181,51 @@ fn mitre_first_reports_the_larger_fit_of_two_size_refusals() {
     assert_eq!(larger_fit(too_large(2.0), Error::NoRoom), too_large(2.0));
     assert_eq!(larger_fit(Error::NoRoom, too_large(2.0)), Error::NoRoom);
 }
+
+/// solidcore#3370: a blend's result that fails the validity check at level 2 (here a corner
+/// moved 0.1 mm along each axis, off the three faces and edges it ends) is refused where the
+/// blend's input passes the check, naming the part that fails (the pointer check, which a vertex
+/// off its edges fails). A result that passes is kept, and so is
+/// the result of an input that already fails the check.
+#[test]
+fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use solidcore::topology::brep::SolidTest;
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let moved = |k: &mut Kernel| {
+        let mut b = boxed(k);
+        let v = b.vertex_list()[0];
+        b.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
+        b
+    };
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    assert!(check_brep(&mut k, &mut input, CheckLevel::Level2)
+        .unwrap()
+        .is_valid());
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+
+    let mut made = moved(&mut k);
+    assert!(!check_brep(&mut k, &mut made, CheckLevel::Level2)
+        .unwrap()
+        .is_valid());
+    assert_eq!(
+        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
+        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+    );
+
+    let mut made = boxed(&mut k);
+    assert_eq!(
+        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
+        Ok(())
+    );
+
+    let mut input = moved(&mut k);
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let mut made = moved(&mut k);
+    assert_eq!(
+        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
+        Ok(())
+    );
+}
