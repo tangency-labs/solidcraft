@@ -1,14 +1,16 @@
 use crate::SolveApp;
 use crate::ui_intent::{
-    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
+    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
 };
 use crate::ui_kit::{PresentationState, present::status_line};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct DesktopState {
     presentation: PresentationState,
     unplaced: BTreeSet<Role>,
+    /// The instance each module last described, which a focus request belongs to.
+    instances: BTreeMap<ModuleId, InstanceEpoch>,
 }
 
 struct DesktopHost<'a> {
@@ -33,6 +35,9 @@ impl Host for DesktopHost<'_> {
     }
 
     fn present(&mut self, frame: &Frame, sink: &IntentSink) {
+        for module in &frame.modules {
+            self.state.instances.insert(module.module.clone(), module.instance.clone());
+        }
         // A settle snapshot follows dispatched input. Paint it on the next pass so
         // the edge only consumes space once and a click only posts one activation.
         if self.presented {
@@ -51,7 +56,9 @@ impl Host for DesktopHost<'_> {
     }
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
-        self.state.presentation.apply_effects(self.ui.ctx(), effects);
+        let effects: Vec<_> =
+            effects.iter().filter_map(|(module, effect)| Some((self.state.instances.get(module)?.clone(), effect.clone()))).collect();
+        self.state.presentation.apply_effects(self.ui.ctx(), &effects);
     }
 }
 
