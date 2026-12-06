@@ -1873,6 +1873,48 @@ mod tests {
     }
 
     #[test]
+    fn extract_refuses_a_joint_to_an_inner_part_of_a_repeated_step_assembly() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("rig.step");
+        let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
+        let products = [
+            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, solidcraft_doc::IDENTITY, "Beam-1".into())] },
+            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+        ];
+        std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let rig = run(&mut s, "file.insert_step", json!({"path": step, "link": false}))["component"].as_u64().unwrap();
+        let beam = s.doc.occurrence_of(s.doc.find_component("Beam").unwrap()).unwrap().id;
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"component": rig, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold Beam", "type": "rigid", "a": {"occurrence": 0, "point": [0, 0, 0]},
+                "b": {"path": [second, beam], "face": [110, 2, 4]}, "quiet": true}),
+        );
+        let joint = &s.doc.assembly.joints[0];
+        assert_eq!(joint.b.occurrence, second);
+        assert_eq!(joint.b.inside, [beam]);
+        let inspected = run(&mut s, "joint.inspect", json!({"joint": "Hold Beam"}));
+        assert_eq!(inspected["joints"][0]["b"]["resolves"], true, "{inspected}");
+        assert_eq!(inspected["joints"][0]["errors"], json!([]), "{inspected}");
+
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let file = dir.path().join("extracted.sc");
+        let result = s.execute("component.extract", &json!({"component": rig, "path": file}));
+        assert!(
+            matches!(&result, Err(EngineError::BadParams { msg, .. }) if msg.contains("joint Hold Beam connects a part of rig to the rest of the design")),
+            "{result:?}"
+        );
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn extract_step_subassembly_keeps_its_imported_parent() {
         use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
