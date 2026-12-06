@@ -196,7 +196,11 @@ fn interpolate(nodes: &[f64], values: &[f64]) -> Option<Vec<f64>> {
                 best = i;
             }
         }
-        m.swap(c, best);
+        if best != c {
+            let (upper, lower) = (m.get(c)?.clone(), m.get(best)?.clone());
+            *m.get_mut(c)? = lower;
+            *m.get_mut(best)? = upper;
+        }
         let pivot = *m.get(c)?.get(c)?;
         if pivot.abs().partial_cmp(&1.0e-14) != Some(std::cmp::Ordering::Greater) {
             return None;
