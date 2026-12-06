@@ -97,6 +97,7 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         body.transferred = true;
         body.source_name = old.source_name.clone();
         body.source_transform = crate::mat_mul(&transform, &old.source_transform);
+        body.support_frame = old.support_frame.map(|s| crate::mat_mul(&transform, &s));
         body.imported = old.imported.clone();
         body.names = crate::naming::NameCell::same(old);
         body.drawn_as_moved(old, &transform);
@@ -117,7 +118,7 @@ mod tests {
     #[test]
     fn a_transferred_coil_keeps_its_recorded_profile_frame() {
         use crate::{AxisRef, BodyName, FeatureKind, Model, PlaneRef, rigid, world_state};
-        use solidcore_record::{Vec2, Vec3};
+        use cad_values::{Vec2, Vec3};
 
         for use_sketch_axis in [false, true] {
             let mut doc = Document::new("transferred coil");
@@ -172,7 +173,7 @@ mod tests {
     #[test]
     fn a_transferred_coil_keeps_a_separate_axis_in_the_profile_component_frame() {
         use crate::{BodyName, FeatureKind, Model, PlaneRef, rigid, world_state};
-        use solidcore_record::{Vec2, Vec3};
+        use cad_values::{Vec2, Vec3};
 
         for independent_axis in [false, true] {
             let mut doc = Document::new("transferred coil with a separate axis sketch");
@@ -222,7 +223,7 @@ mod tests {
     #[test]
     fn a_transferred_coil_keeps_a_construction_axis_in_the_profile_component_frame() {
         use crate::{BodyName, FeatureKind, Model, PlaneRef, rigid, world_state};
-        use solidcore_record::{Vec2, Vec3};
+        use cad_values::{Vec2, Vec3};
 
         for independent_axis in [false, true] {
             let mut doc = Document::new("transferred coil on a construction axis");

@@ -1,6 +1,7 @@
 //! Rounded Rectangle (#891): a 2-point rectangle whose corners are filleted alike, in one step.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
 
@@ -75,6 +76,34 @@ fn a_rounded_rectangle_is_one_undo_step() {
     run(&mut s, "edit.undo", json!({}));
     let sk = solved(&s);
     assert!(sk.curves.is_empty(), "undo removes the whole shape: {:?}", sk.curves.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn equal_rounded_rectangles_square_before_radius_validation_and_keep_one_size() {
+    let mut s = sketch();
+    // The raw 40 x 10 rectangle cannot take this radius; its square 40 x 40 can.
+    let r = run(&mut s, "sketch.rectangle.rounded", json!({"p0": [1, 2], "p1": [41, 12], "radius": 8, "equal": true, "connect": false}));
+    let area = |s: &mut Session| {
+        let si = run(s, "sketch.inspect", json!({}));
+        assert_ne!(si["status"], "conflict", "{si}");
+        assert_eq!(si["profiles"].as_array().unwrap().len(), 1, "{si}");
+        (si["profiles"][0]["area_mm2"].as_f64().unwrap(), si["dof"].as_i64().unwrap())
+    };
+    let (actual, dof) = area(&mut s);
+    let corner_loss = (4.0 - std::f64::consts::PI) * 64.0;
+    assert!((actual - (1600.0 - corner_loss)).abs() < 1e-6, "{actual}");
+    assert_eq!(dof, 3);
+    // One outer width dimension drives height, while the corner radius stays 8 mm.
+    run(&mut s, "sketch.dimension", json!({"entities": [r["sides"]["left"], r["sides"]["right"]], "value": 30}));
+    let (actual, dof) = area(&mut s);
+    assert!((actual - (900.0 - corner_loss)).abs() < 1e-6, "{actual}");
+    assert_eq!(dof, 2);
+    for radius in radii(&s, &ids(&r["arcs"])) {
+        assert!((radius - 8.0).abs() < 1e-6, "{radius}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(solved(&s).curves.is_empty(), "equal, fillets and centre undo together");
 }
 
 #[test]
@@ -190,14 +219,14 @@ fn a_rounded_rectangle_keeps_a_centre_point_in_the_middle() {
         let diagonal = r["diagonal"].as_str().expect("a diagonal");
         let d = sk.curves.iter().find(|c| c.id == diagonal).expect("the diagonal in the sketch");
         assert!(d.construction, "the diagonal is construction: {r}");
-        (centre, solidcore_record::Vec2::new(0.5 * (side("left").x + side("right").x), 0.5 * (side("bottom").y + side("top").y)))
+        (centre, cad_values::Vec2::new(0.5 * (side("left").x + side("right").x), 0.5 * (side("bottom").y + side("top").y)))
     };
     // Plain: drawn in the middle, the outline unchanged, still 4 DOF (position and size).
     let mut s = sketch();
     let r = run(&mut s, "sketch.rectangle.rounded", json!({"p0": [2, 3], "p1": [42, 23], "radius": 5}));
     assert_eq!(ids(&r["curves"]).len(), 8, "the centre's diagonal is not part of the outline: {r}");
     let (centre, want) = centre_of(&s, &r);
-    assert!(centre.dist(solidcore_record::Vec2::new(22.0, 13.0)) < 1e-9 && centre.dist(want) < 1e-9, "centre {centre:?}, want {want:?}");
+    assert!(centre.dist(cad_values::Vec2::new(22.0, 13.0)) < 1e-9 && centre.dist(want) < 1e-9, "centre {centre:?}, want {want:?}");
     let si = run(&mut s, "sketch.inspect", json!({}));
     assert_eq!(si["dof"], 4, "the centre adds no freedom: {si}");
     assert_eq!(si["profiles"].as_array().map(Vec::len), Some(1), "{si}");
@@ -219,5 +248,5 @@ fn a_rounded_rectangle_keeps_a_centre_point_in_the_middle() {
     let r = run(&mut s, "sketch.rectangle.rounded", json!({"p0": ["-W / 2", -10], "p1": ["W / 2", 10], "radius": 3}));
     run(&mut s, "parameters.change", json!({"name": "W", "expression": "70 mm"}));
     let (centre, want) = centre_of(&s, &r);
-    assert!(centre.dist(solidcore_record::Vec2::ZERO) < 1e-6 && centre.dist(want) < 1e-6, "centre {centre:?}, want {want:?}");
+    assert!(centre.dist(cad_values::Vec2::ZERO) < 1e-6 && centre.dist(want) < 1e-6, "centre {centre:?}, want {want:?}");
 }

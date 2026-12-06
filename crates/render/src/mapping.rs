@@ -1,9 +1,9 @@
 //! Definition-local visual coordinates, independent of geometry and engineering axes.
 //! This numerical foundation installs no texture sampler, shader or persistent record.
 
-use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 
 /// Admission bounds, not a GPU precision or engineering applicability guarantee.
 pub const MAX_LOCAL_MM: f64 = 1e9;

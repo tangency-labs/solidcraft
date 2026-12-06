@@ -231,6 +231,19 @@ fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
     // 4: self-joint; 5: suppressed dial driving movable joint 3; 6: pair missing -> world dof max(0, 2) = 2 > 0.
     assert_eq!(got, [3, 5, 6]);
 
+    // Both sides on one occurrence, on two parts inside it (a flexible subassembly, #26333): the
+    // parts are what moves. 7: the inner arm moves; 8: both inner parts are held.
+    let (base, arm, held) = (u64::MAX - 1, u64::MAX - 2, u64::MAX - 3);
+    let inside = |id: u64, a: u64, b: u64| {
+        let mut j = joint(id, JointKind::Revolute, part, part, 0, false);
+        (j.a.inside, j.b.inside) = (vec![a], vec![b]);
+        j
+    };
+    let dof = BTreeMap::from([(part, 0), (base, 0), (arm, 1), (held, 0)]);
+    let got: Vec<u64> =
+        crate::joint_symbols::drivable_joints(&[inside(7, base, arm), inside(8, base, held)], &[], &dof, &BTreeMap::new()).into_iter().collect();
+    assert_eq!(got, [7]);
+
     // When target 3 is also locked (pair_dof == 0), suppressed dial 5 is no longer drivable.
     let all_locked = BTreeMap::from([(pair, 0), (other_pair, 0)]);
     let got_locked: Vec<u64> = crate::joint_symbols::drivable_joints(&joints[..5], &[link(5, 3)], &dof, &all_locked).into_iter().collect();
@@ -710,6 +723,106 @@ fn edit_joint_limits_opens_the_limits_and_has_its_own_id() {
     }
 }
 
+/// #15331: a joint in the History renames in its row on a slower second click, as its browser
+/// row does, and from its menu's Rename (the joint menu the History shares with the timeline).
+#[test]
+fn a_history_joint_renames_in_its_row_by_a_slow_click_or_its_menu() {
+    let mut h = harness();
+    h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+    h.frames(3);
+    let hinge = id(&h, "Hinge");
+
+    click(&mut h, "timeline-joint:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    assert!(h.app.menu.rename.is_none(), "the first click only picks the joint");
+    h.frames(30);
+    click(&mut h, "timeline-joint:Hinge");
+    h.frames(30);
+    assert!(matches!(
+        h.app.menu.rename.as_ref(),
+        Some(context_menu::Rename { what: context_menu::RenameWhat::Joint(j), inline: true, .. }) if *j == hinge
+    ));
+    assert!(crate::scenario::handle_at("history-joint-rename:Hinge").is_some(), "the name is edited in the History row");
+    h.step(&json!({"text": "Pivot"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.rename.is_none());
+    assert_eq!(id(&h, "Pivot"), hinge);
+    assert_eq!(h.app.tree.picked_joints, [hinge], "the renamed joint stays picked");
+
+    // The shared joint menu has Rename, with F2 beside it, and it edits the name in the row.
+    let kind = h.app.session.doc.assembly.joints.iter().find(|j| j.id == hinge).unwrap().kind;
+    let items = crate::dialogs_assembly::joint_menu_items(&h.app, (hinge, kind, false));
+    let rename = items.iter().find(|i| i.id == crate::dialogs_assembly::JOINT_MENU_RENAME).expect("the joint menu has Rename");
+    assert_eq!(rename.shortcut, "F2");
+    h.step(&json!({"click": {"handle": "timeline-joint:Pivot"}, "button": "right"})).unwrap();
+    h.frames(3);
+    for entry in ["Edit Joint", "Rename", "Suppress", "Delete"] {
+        assert!(h.widget(entry).is_some(), "the History joint menu offers {entry}");
+    }
+    h.step(&json!({"widget": "Rename"})).unwrap();
+    h.frames(3);
+    assert!(matches!(
+        h.app.menu.rename.as_ref(),
+        Some(context_menu::Rename { what: context_menu::RenameWhat::Joint(j), inline: true, .. }) if *j == hinge
+    ));
+    assert!(crate::scenario::handle_at("history-joint-rename:Pivot").is_some(), "the menu's Rename edits the History row");
+    h.step(&json!({"text": "Swivel"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.rename.is_none());
+    assert_eq!(id(&h, "Swivel"), hinge);
+}
+
+/// #15331: a joint in a placement's own Joints folder renames in its row on a slower second
+/// click, as in the root's Joints folder.
+#[test]
+fn a_joint_in_a_placements_folder_renames_on_a_slow_second_click() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let b = h.app.session.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().id;
+    // Only B's folder lists Hinge besides the root's, and `row:Hinge` is B's row (drawn last).
+    h.app.tree.expanded.insert(format!("o:{b}/joints"));
+    h.frames(3);
+
+    click(&mut h, "row:Hinge");
+    assert!(h.app.menu.rename.is_none(), "the first click only picks the joint");
+    h.frames(30);
+    click(&mut h, "row:Hinge");
+    h.frames(30);
+    assert!(matches!(
+        h.app.menu.rename.as_ref(),
+        Some(context_menu::Rename { what: context_menu::RenameWhat::Joint(j), inline: true, .. }) if *j == hinge
+    ));
+    assert!(crate::scenario::handle_at("rename:Hinge").is_some(), "the name is edited in B's row");
+    h.step(&json!({"text": "Pivot"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(id(&h, "Pivot"), hinge);
+}
+
+/// #15331: F2 renames the one joint picked in the browser, and the joint's menu shows F2.
+#[test]
+fn f2_renames_a_picked_joint() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let items = context_menu::items(&h.app, &Target::Joint { id: hinge });
+    let rename = items.iter().find(|i| i.label == "Rename").unwrap_or_else(|| panic!("no Rename in {items:?}"));
+    assert_eq!(rename.shortcut, "F2");
+
+    click(&mut h, "row:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    h.step(&json!({"key": "F2"})).unwrap();
+    h.frames(2);
+    let what = h.app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone()));
+    assert_eq!(what, Some((context_menu::RenameWhat::Joint(hinge), "Hinge".to_string())));
+    h.step(&json!({"text": "Pivot"})).unwrap();
+    h.frames(1);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(id(&h, "Pivot"), hinge);
+}
+
 // Constraints in the browser (#6061): a joint made as a constraint shows its rule, not its kind,
 // and opens Constrain on it, not Edit Joint.
 
@@ -815,4 +928,52 @@ fn the_context_menu_edits_a_constraint_in_constrain() {
         _ => None,
     };
     assert_eq!(loaded, Some(mate), "Edit Constraint opens Constrain on the constraint");
+}
+
+/// #27039: a joint the solve leaves out (its face gone) carries the error mark of a failed
+/// feature on its Browser row and its History tile, a folded Joints folder and joint group carry
+/// it too, and the joints that still hold carry none. Undo mends the joint and the marks go.
+#[test]
+fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
+    let mut h = harness();
+    let b = h.app.session.doc.components.iter().find(|c| c.name == "B").unwrap().id;
+    let box_b = h.app.session.doc.features.iter().find(|f| f.component == b).unwrap().id;
+    let marks = |of: &str| ["error", "warning"].map(|kind| crate::scenario::handle_at(&format!("status:{kind}:{of}")).is_some());
+    assert_eq!(marks("Hinge"), [false, false], "a healthy joint has no mark");
+
+    // Hinge's face on B goes with B's box.
+    h.app.run("timeline.suppress", json!({"feature": box_b})).unwrap();
+    h.frames(3);
+    let why = h.app.session.joint_issues().errors.get(&id(&h, "Hinge")).cloned().unwrap_or_default();
+    assert!(why.contains("no longer exists"), "{:?}", h.app.session.joint_issues());
+    assert_eq!(marks("Hinge"), [true, false], "Hinge's row is marked in error");
+    assert_eq!(marks("timeline-joint:Hinge"), [true, false], "and its History tile");
+    assert_eq!(marks("Glue"), [false, false], "Glue still holds");
+    assert_eq!(marks("timeline-joint:Glue"), [false, false]);
+    let tip = crate::dialogs_assembly::joint_status_tip(&h.app, id(&h, "Hinge"), "Hinge", "Revolute joint", "").unwrap();
+    assert!(tip.error.as_deref().is_some_and(|e| e.contains("no longer exists")), "the tooltip says why: {tip:?}");
+    assert!(tip.head.contains("Hinge"), "{tip:?}");
+
+    // Folded, the root Joints folder and the History's joint group carry the mark.
+    // The placements' own Joints folders (closed, so marked too) go with the placements' rows.
+    h.app.preferences.browser_components_open = false;
+    h.frames(3);
+    assert_eq!(marks("Joints"), [false, false], "the open root Joints folder shows its rows' marks, not its own");
+    let start_open = crate::browser::rows_start_open(&h.app);
+    crate::browser::toggle(&mut h.app, "c0/joints", start_open);
+    h.frames(3);
+    assert!(!crate::browser::is_open(&h.app, "c0/joints", start_open));
+    assert_eq!(marks("Joints"), [true, false], "the folded Joints folder is marked");
+    assert_eq!(h.call("ui.prefs", json!({"history_group_joints": true}))["ok"], true);
+    h.frames(3);
+    let grouped = crate::scenario::handles("status:error:").into_iter().any(|(handle, _)| handle.starts_with("status:error:timeline:joints"));
+    assert!(grouped, "the folded joint group is marked: {:?}", crate::scenario::handles("status:"));
+
+    // A suppressed joint is left out on purpose: no mark.
+    assert_eq!(crate::dialogs_assembly::joint_status(&h.app, id(&h, "Hinge"), true), None);
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
+    assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
 }

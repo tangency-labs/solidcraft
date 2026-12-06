@@ -91,6 +91,7 @@ pub(super) fn eval_refined_weld(
             || current.source_name.is_some()
             || current.transferred
             || current.source_transform != original.source_transform
+            || current.support_frame() != original.support_frame()
             || !current.body.same(&original.body)
         {
             return Err(invalid("refined Weld source body changed between its Form feature and the seam"));
@@ -121,7 +122,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points } => {
             let mut made = Vec::new();
             if let Some(sk) = sketch {
-                let ss = st.sketch(sk.0).ok_or_else(|| DocError::Unknown(format!("sketch {sk} (it must come earlier in the timeline)")))?;
+                let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
                 // An empty index list means the caller asked only for 3D loops (#741).
                 if !matches!(profiles, ProfileSel::Indices { indices } if indices.is_empty()) {
                     let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
@@ -172,16 +173,52 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let refs: Vec<&kernel::Body> = idx.iter().filter_map(|i| st.bodies.get(*i).map(|b| &b.body)).collect();
             let sewn = kernel::stitch(&refs, tol)?;
             let Some(mb) = st.bodies.get(first).cloned() else { return Err(DocError::Invalid("body".into())) };
+            let mut consumed = vec![false; st.bodies.len()];
+            for &i in &idx {
+                if let Some(flag) = consumed.get_mut(i) {
+                    *flag = true;
+                }
+            }
+            let (name, creator) = match f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                Some(requested) => {
+                    let name = {
+                        let surviving_taken = |candidate: &str| {
+                            st.bodies.iter().enumerate().any(|(j, b)| !consumed.get(j).copied().unwrap_or(false) && b.name == candidate)
+                        };
+                        if !surviving_taken(requested) {
+                            requested.to_string()
+                        } else {
+                            (2..).map(|k| format!("{requested} ({k})")).find(|n| !surviving_taken(n)).unwrap_or_else(|| requested.to_string())
+                        }
+                    };
+                    if let Some(number) =
+                        name.strip_prefix("Body").filter(|_| crate::is_counted_body_name(&name)).and_then(|d| d.parse::<usize>().ok())
+                    {
+                        st.body_counter = st.body_counter.max(number);
+                    }
+                    (name, f.id)
+                }
+                None => (mb.name, mb.feature),
+            };
             let open = sewn.open_edge_count()?;
             if open > 0 {
-                append_warning(warning, format!("Stitch result `{}` remains open (boundary edges: {open}).", mb.name));
+                append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
+            let mut out = ModelBody::new(name, sewn, creator);
+            out.component = mb.component;
+            out.transferred = mb.transferred || mb.component != f.component;
+            out.source_name = mb.source_name;
+            out.source_transform = mb.source_transform;
             if let Some(slot) = st.bodies.get_mut(first) {
-                *slot = ModelBody::new(mb.name, sewn, mb.feature);
+                *slot = out;
             }
             // The others are now part of the first.
-            let gone: Vec<String> = idx.iter().skip(1).filter_map(|i| st.bodies.get(*i).map(|b| b.name.clone())).collect();
-            st.bodies.retain(|b| !gone.contains(&b.name));
+            let mut j = 0;
+            st.bodies.retain(|_| {
+                let keep = j == first || !consumed.get(j).copied().unwrap_or(false);
+                j += 1;
+                keep
+            });
             Ok(())
         }
         FeatureKind::Thicken { bodies, thickness, symmetric, form_half_walls, form_planar_walls, operation, targets } => {
@@ -202,6 +239,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let refined_form = form.is_some_and(|definition| definition.hierarchy.is_some());
                 if refined_form && !b.body.is_surface() {
                     return Err(DocError::Invalid("Thicken requires an open refined Form surface".into()));
+                }
+                if !b.body.is_mesh() && !b.is_surface() {
+                    return Err(DocError::Invalid(format!(
+                        "`{n}` is a solid, not a surface body: use Shell for a hollow solid, or Unstitch it into surfaces first"
+                    )));
                 }
                 let source = b.traced();
                 let planar = saved_for(form_planar_walls, index);
@@ -288,9 +330,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     kernel::trim_keep(&mb.body, &kernel::SplitTool::Face { body: &tb.body, face }, keeps)?
                 }
                 (None, None, Some(c)) => {
-                    let ss = st
-                        .sketch(c.sketch.0)
-                        .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", c.sketch)))?;
+                    let ss = super::require_sketch(doc, st, c.sketch.0, "sketch")?;
                     let ss = sketch_in_feature_frame(doc, ss, f.component)?;
                     let ids: Vec<String> = if c.curves.is_empty() {
                         ss.sketch.curves.iter().filter(|k| !k.construction).map(|k| k.id.clone()).collect()
@@ -397,11 +437,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::SurfaceBoundary { sketch, curves, orders, crown, samples } => {
-            let ss = sketch_in_feature_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f.component,
-            )?;
+            let ss = sketch_in_feature_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f.component)?;
             // Two curves are the two sides of a bridge. Three or four run round a loop: the Coons
             // patch of the loop, which lies in the sketch's plane with them, so every order holds.
             let body = if curves.len() >= 3 {
@@ -604,11 +640,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.from.is_some() || extent.symmetric_offset {
                 return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
             }
@@ -662,11 +694,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, faced, stays_surface } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let (o, d) = revolve_axis(
                 Some(doc),
                 f.component,
@@ -679,8 +707,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);
                     }
-                    let solved =
-                        st.sketch(owner).ok_or_else(|| DocError::Unknown(format!("sketch {owner} (it must come earlier in the timeline)")))?;
+                    let solved = super::require_sketch(doc, st, owner, "sketch")?;
                     sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
                 },
             )?;
@@ -709,19 +736,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (pieces, rest) = kernel::unstitch(&mb.body, &crate::plain(faces))?;
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
-            match rest {
+            let insert_at = match rest {
                 Some(rest) => {
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(source.then(rest));
                     }
+                    i + 1
                 }
                 None => {
                     st.bodies.remove(i);
+                    i
                 }
-            }
+            };
+            let count = pieces.len();
             for (k, piece) in pieces.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::traced_new(name, source.then(piece), f.id));
+                // Keep each unstitched face in the source body's component and frame so
+                // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
+                let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
+                out.component = mb.component;
+                out.transferred = mb.transferred || mb.component != f.component;
+                out.source_transform = mb.source_transform;
+                st.bodies.push(out);
+            }
+            // Keep the unstitched pieces at the source body's slot so re-stitching them
+            // preserves the body's rank in `st.bodies`.
+            if count > 0
+                && let Some(tail) = st.bodies.get_mut(insert_at..)
+                && count <= tail.len()
+            {
+                tail.rotate_right(count);
             }
             Ok(())
         }
@@ -750,7 +794,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             spline_as_samples,
             stays_surface,
         } => {
-            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?;
+            let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
                 let chains = sheet_chains(ss, profiles.as_ref(), curves)?;
@@ -766,8 +810,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 push_sheet(st, f, traced);
                 return Ok(());
             }
-            let ps =
-                st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+            let ps = super::require_sketch(doc, st, path_sketch.0, "sketch")?;
             // As Sweep: a 3D path sketch is followed in the feature's frame, the curves with it.
             let profile;
             let ss = if !ps.sketch.wires.is_empty() {
@@ -806,11 +849,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface } => {
+        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
+            // Connectors and end angles (#16528) go where the plain loft does: planar sketch
+            // sections, both ends g0.
+            let leaving = crate::LoftEndLeave::any_set(leave);
+            if !connectors.is_empty() || leaving {
+                if !planar {
+                    return Err(DocError::Invalid(
+                        "not supported yet: connectors, end angles or strengths on a surface loft through 3D sketch curves or a body's edges".into(),
+                    ));
+                }
+                if leaving && let Some(end) = continuity.iter().position(|c| *c != G0) {
+                    let which = if end == 0 { "first" } else { "last" };
+                    return Err(DocError::Invalid(format!(
+                        "an end angle or strength needs both ends of the surface loft at g0, and the {which} end is above it: set it to g0, or set both ends back to angle 0 and strength 1"
+                    )));
+                }
+                if !connectors.is_empty() && *continuity != [G0, G0] {
+                    return Err(DocError::Invalid("not supported yet: loft connectors on a surface loft whose ends are above g0".into()));
+                }
+                if leaving && !rails.is_empty() {
+                    return Err(DocError::Invalid(
+                        "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                            .into(),
+                    ));
+                }
+            }
             let plain = planar && *continuity == [G0, G0];
             let space_railed = in_space && sketch_only && *continuity == [G0, G0] && !rails.is_empty();
             let tangent_end = match *continuity {
@@ -823,8 +891,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             if space_railed {
                 let mut secs = Vec::with_capacity(sections.len());
+                let mut joins = Vec::with_capacity(sections.len());
                 for sec in sections {
-                    let raw = loft_section_sketch(st, sec)?;
+                    let raw = loft_section_sketch(doc, st, sec)?;
                     if section_in_space(st, sec) {
                         if sec.profiles.is_some() {
                             return Err(loft_section_chain_error());
@@ -833,8 +902,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                             .ok_or_else(loft_section_chain_error)?;
                         secs.push(kernel::SpaceLoftSection::Space(path));
+                        joins.push(Vec::new());
                     } else {
                         let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+                        joins.push(section_joins(&ss, &chain));
                         secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
                     }
                 }
@@ -847,10 +918,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .unwrap_or_default();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                // The pieces of one drawn curve are one curve for the loft (#17014).
                 let body = if *faced {
-                    kernel::loft_sheet_space_with_rails(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -864,8 +936,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut secs = Vec::with_capacity(sections.len());
             let mut sketches = Vec::with_capacity(sections.len());
+            let mut joins = Vec::with_capacity(sections.len());
             for sec in sections {
-                let (ss, chain) = planar_loft_section(doc, loft_section_sketch(st, sec)?, f, sec)?;
+                let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+                joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
             }
@@ -889,11 +963,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::eval::rail_polylines(doc, st, rails, f.component, start)?
                 };
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
-                if *faced {
-                    kernel::loft_sheet_with_rails(&secs, &rails, fit)?
-                } else {
-                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &rails, fit)?
-                }
+                let shaped: Vec<super::loft_shape::ShapeSection> =
+                    sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
+                let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
+                // off, each wall along its skinned surface's normal, as designs saved before it.
+                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<solidcore_record::Loop2> = secs.iter().map(|(_, c)| solidcore_record::Loop2 { segs: c.clone() }).collect();
@@ -1254,7 +1329,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
 /// A network curve resolved in the feature's frame, owning what it is built from.
 enum NetSource {
     Sketch(solidcore_record::Plane, Vec<Seg2>),
-    Points(Vec<Vec3>),
+    Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
 }
@@ -1296,11 +1371,11 @@ fn network_sources(
             if c.curves.is_empty() || c.curves.len() > MAX_CHAIN_CURVES {
                 return Err(DocError::Invalid(format!("{label} needs 1 to {MAX_CHAIN_CURVES} curves of its sketch")));
             }
-            let raw = st.sketch(sk.0).ok_or_else(|| DocError::Unknown(format!("sketch {sk} (it must come earlier in the timeline)")))?;
+            let raw = super::require_sketch(doc, st, sk.0, "sketch")?;
             // 3D sketch curves are followed through their points; planar ones exactly.
             let mapped = path_in_frame(doc, raw, f.component)?;
             match path_points(&curves_in(mapped.as_ref(), &c.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
-                Some(path) => NetSource::Points(path.points()),
+                Some(path) => NetSource::Path(path),
                 None => {
                     let ss = sketch_in_feature_frame(doc, raw, f.component)?;
                     let mut chains = curve_chains(&ss, &c.curves)?.into_iter();
@@ -1328,7 +1403,7 @@ fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
             label: label.clone(),
             source: match src {
                 NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Points(pts) => kernel::CurveSource::Points(pts.clone()),
+                NetSource::Path(path) => kernel::CurveSource::Path(path),
                 NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
                 NetSource::Point(p) => kernel::CurveSource::Point(*p),
             },
@@ -1687,21 +1762,45 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
 }
 
 /// Whether a loft section names a curve of a 3D sketch (a wire), not only planar curves.
-fn section_in_space(st: &ModelState, sec: &SheetSection) -> bool {
+pub(super) fn section_in_space(st: &ModelState, sec: &SheetSection) -> bool {
     sec.body.is_none() && st.sketch(sec.sketch.0).is_some_and(|ss| sec.curves.iter().any(|id| ss.sketch.wire_index(id).is_some()))
 }
 
-fn loft_section_sketch<'a>(st: &'a ModelState, sec: &SheetSection) -> Result<&'a SolvedSketch> {
-    st.sketch(sec.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))
+pub(super) fn loft_section_sketch<'a>(doc: &Document, st: &'a ModelState, sec: &SheetSection) -> Result<&'a SolvedSketch> {
+    super::require_sketch(doc, st, sec.sketch.0, "sketch")
 }
 
 fn loft_section_chain_error() -> DocError {
     DocError::Invalid("each loft section must be one chain: one profile without holes, or curves meeting end to end".into())
 }
 
+/// Which pieces of a section's chain come from the same drawn sketch curve as the piece before
+/// them (piece 0 of a closed chain as the last): the free-form curve (spline, ellipse, conic)
+/// each is a piece of, as Extrude finds it for a whole side. A piece two curves share, or a line
+/// or an arc, joins nothing.
+pub(crate) fn section_joins(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
+    let curves = crate::config::ExactSketchCurves::new(ss);
+    let ids: Vec<Option<String>> = chain.iter().map(|s| curves.find_free_form(s)).collect();
+    let n = ids.len();
+    (0..n)
+        .map(|i| {
+            let before = if i == 0 { n.checked_sub(1) } else { Some(i - 1) };
+            match (before.and_then(|j| ids.get(j)), ids.get(i)) {
+                (Some(Some(a)), Some(Some(b))) => a == b && n > 1,
+                _ => false,
+            }
+        })
+        .collect()
+}
+
 /// A planar section before any sampling, in the consuming loft's component frame.
 fn planar_loft_section(doc: &Document, raw: &SolvedSketch, f: &Feature, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
-    let ss = sketch_in_feature_frame(doc, raw, f.component)?;
+    planar_loft_section_in(doc, raw, f.component, sec)
+}
+
+/// [`planar_loft_section`] for a loft in `component`.
+pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, component: u64, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
+    let ss = sketch_in_feature_frame(doc, raw, component)?;
     let profiles = match (&sec.profiles, sec.curves.is_empty()) {
         (None, true) => Some(&ProfileSel::All),
         (p, _) => p.as_ref(),
@@ -1739,7 +1838,7 @@ fn loft_blend(
             pieces.push(Piece::Body(name.to_string(), crate::plain(&sec.edges)));
             continue;
         }
-        let raw = loft_section_sketch(st, sec)?;
+        let raw = loft_section_sketch(doc, st, sec)?;
         let pts: Vec<Vec3> = if section_in_space(st, sec) {
             // 3D sketch curves are followed through their points, as a boundary surface's u and v
             // curves are.

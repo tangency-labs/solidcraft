@@ -248,7 +248,10 @@ pub(crate) async fn write_handle(h: &FileSystemFileHandle, bytes: &[u8]) -> Resu
     let w: FileSystemWritableFileStream =
         JsFuture::from(h.create_writable()).await.map_err(err)?.dyn_into().map_err(|_| "no writable stream".to_string())?;
     let result = async {
-        JsFuture::from(w.write_with_u8_array(bytes).map_err(err)?).await.map_err(err)?;
+        // A `&[u8]` reaches JavaScript as a view into wasm memory, and WebKit writes a view's
+        // whole buffer, whatever its offset and length. Hand it a copy that is exactly these bytes.
+        let own = Uint8Array::from(bytes);
+        JsFuture::from(w.write_with_js_u8_array(&own).map_err(err)?).await.map_err(err)?;
         JsFuture::from(w.close()).await.map_err(err)?;
         Ok(())
     }
@@ -432,9 +435,14 @@ pub fn flush(files: &Rc<Files>) {
 /// A prepared Save has no effect on the engine's files or the file list until the browser
 /// closes its writable stream (or local storage accepts the value).
 pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiver<SaveOutcome> {
+    let (done, reply) = std::sync::mpsc::channel();
+    if let Err(error) = disk::design_save_route(&path) {
+        let shown = solidcraft_ui_egui::display_user_path(&path);
+        let _ = done.send(Err(format_write_error(shown, error)));
+        return reply;
+    }
     flush(files);
     let snapshot = vfs::snapshot(&path);
-    let (done, reply) = std::sync::mpsc::channel();
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)) });
     reply
 }

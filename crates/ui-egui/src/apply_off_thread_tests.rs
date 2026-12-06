@@ -104,6 +104,61 @@ fn cancel_while_computing_applies_nothing() {
 }
 
 #[test]
+fn applying_a_rectangular_hole_pattern_after_skipping_a_copy_finishes_on_the_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":90,"width":60,"height":8,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,10,8],"diameter":8,"depth":8,"name":"Seed hole"})).unwrap();
+    h.app
+        .run(
+            "solid.pattern.rectangular",
+            json!({"features":["Seed hole"],"dir1":[1,0,0],"count1":3,"spacing1":20,"dir2":[0,1,0],"count2":2,"spacing2":20,"name":"Grid"}),
+        )
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature":"Grid"}));
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[49,30,0],"distance":185}));
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"pattern:instance:3"}})).unwrap();
+    let skips = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(skips, [3]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    let faces = h.app.run("model.faces", json!({"body":"Plate"})).unwrap();
+    let bores = faces["faces"].as_array().unwrap().iter().filter(|face| face.get("cylinder").is_some_and(|c| !c.is_null())).count();
+    assert_eq!(bores, 5);
+}
+
+#[test]
+fn a_pattern_marker_cannot_change_the_copies_after_ok() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Copies", "skip": [3]}))
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature": "Copies"}));
+    h.settle();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(dialog.pattern_skip_active());
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, dialog), [3]);
+
+    let _finish = hold_result(&mut h, false);
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [3]);
+
+    h.app.applying = None;
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [2, 3]);
+}
+
+#[test]
 fn removing_the_edited_feature_discards_its_pending_result() {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -173,6 +228,33 @@ fn switching_tabs_cancels_the_transaction_without_changing_either_document() {
     assert!(std::sync::Arc::ptr_eq(&other_doc, &h.app.session.doc));
     crate::documents::switch(&mut h.app, 0);
     assert!(std::sync::Arc::ptr_eq(&original, &h.app.session.doc));
+}
+
+/// With "Keep dialogs and tools open when switching designs", a switch while OK computes still
+/// cancels the feature, but Parameters and Design Properties stay with their design, with what
+/// was typed in them: they hold no part of the feature (#26352).
+#[test]
+fn switching_tabs_while_ok_computes_keeps_parameters_and_design_properties_with_the_preference() {
+    let mut h = square_on_a_block();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    crate::params_dialog::open(&mut h.app);
+    h.app.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+    crate::design_properties::open(&mut h.app);
+    *h.app.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert!(progress.is_cancelled(), "the feature still computing is cancelled");
+    assert!(finish.send(prepared).is_err());
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(h.app.params.is_none() && h.app.design_properties.is_none(), "both windows stay with the first design");
+    crate::documents::switch(&mut h.app, 0);
+    assert!(h.app.dialog.is_none(), "the cancelled feature's dialog does not come back");
+    let held = h.app.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+    assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+    let typed = h.app.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+    assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
 }
 
 /// #2929: the feature must not appear in the frame OK starts computing in. The window thread
@@ -570,7 +652,7 @@ fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_dra
 #[test]
 fn a_section_stack_is_computed_beside_the_window() {
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
-    let body = solidcraft_engine::kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap();
+    let body = solidcraft_engine::kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.)).unwrap();
     let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
     let mut doc = Document::default();
     doc.add_feature(
@@ -582,6 +664,7 @@ fn a_section_stack_is_computed_beside_the_window() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -610,4 +693,189 @@ fn a_section_stack_is_computed_beside_the_window() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let sketches = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).count();
     assert_eq!(sketches, 4, "0.001, 10.001, 20.001 and 29.999");
+}
+
+/// An imported 10 × 20 × 30 box mesh, selected, with the Convert Mesh dialog open on it.
+fn imported_mesh_for_conversion() -> Harness {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.convert");
+    h.frames(1);
+    assert!(!h.app.dialog.as_ref().unwrap().previews(), "Convert Mesh has no live preview");
+    h
+}
+
+/// Convert Mesh has no preview but takes seconds on a large mesh: OK computes it beside the
+/// window, which goes on drawing, and applies it once it is in, without evaluating it again.
+#[test]
+fn convert_mesh_is_computed_beside_the_window() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some(), "OK computes beside the window");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing applied in the frame OK starts");
+    finish.send(()).unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_applied(&mut h));
+    assert_eq!(window.features(), (0, 0), "adoption does not evaluate on the window thread");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!(!h.app.session.model.state().body("Mesh").unwrap().body.is_mesh(), "rebuilt as faces");
+}
+
+/// Cancel while Convert Mesh computes stops it and leaves the imported mesh and the design as they were.
+#[test]
+fn cancelling_convert_mesh_while_it_computes_keeps_the_mesh() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some());
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(progress.is_cancelled(), "the worker is told to stop");
+    finish.send(()).ok();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert!(h.app.session.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// Frames until the window's preview of exactly what OK runs is in.
+fn until_previewed(h: &mut Harness) {
+    // The preview's round runs on a worker thread; the ceiling is only for one that never comes.
+    let began = std::time::Instant::now();
+    loop {
+        h.frame();
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        if h.app.preview.evaluated_for(&cmds, h.app.session.revision).is_some() {
+            break;
+        }
+        assert!(h.app.preview.busy || h.app.preview.error.is_none(), "the preview failed: {:?}", h.app.preview.error);
+        assert!(began.elapsed() < Duration::from_secs(300), "no preview");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Open the round `Round` for editing, set its radius to `radius` mm and wait for its preview
+/// of exactly what OK will run (#27101). The preview of the round as it was is waited for first,
+/// so no preview left behind for older inputs still builds afterwards.
+fn edit_round(h: &mut Harness, radius: &str) {
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Round"}})).unwrap();
+    until_previewed(h);
+    let Some(crate::dialogs::Kind::Fillet { radius: r, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the round's window") };
+    *r = radius.into();
+    until_previewed(h);
+}
+
+/// Features built so far by this design's models: the window's, its previews', OK's (they
+/// share one evaluation cache, [`solidcraft_engine::doc::EvalCache::built`]).
+fn built(h: &Harness) -> usize {
+    h.app.session.model.cache.lock().unwrap().built
+}
+
+/// Whether this machine has one core, saying that `test` is skipped there: with one core the
+/// feature checks run in line, and OK builds a round again rather than take its preview's build
+/// (#27101), whose check it could only run beside the evaluation.
+fn one_core(test: &str) -> bool {
+    let one = std::thread::available_parallelism().map_or(1, usize::from) < 2;
+    if one {
+        eprintln!("{test}: skipped: one core, the feature checks run in line and OK builds the round again");
+    }
+    one
+}
+
+/// #27101: OK after a fillet's live preview takes the preview's round and only checks it: the
+/// edit builds the round once, for the preview, and OK builds it no more. The round is the one
+/// asked for: the rim's round takes the ring outside a quarter circle of radius r off the corner,
+/// its area r²(1 - π/4), its centroid r/(6(1 - π/4)) out from the round's centre line (Pappus).
+#[test]
+fn ok_takes_the_previews_round_and_builds_it_no_more() {
+    if one_core("ok_takes_the_previews_round_and_builds_it_no_more") {
+        return;
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"})).unwrap();
+    h.frames(2);
+    let edit = built(&h);
+    edit_round(&mut h, "5");
+    let ok = built(&h);
+    assert!(ok > edit, "the preview builds the round");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(built(&h), ok, "OK built the round again: the edit builds it only for its preview");
+    assert_eq!(h.app.session.doc.marker, None);
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let (big, r) = (20.0_f64, 5.0_f64);
+    let area = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let centroid = big - r + r / (6.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+    let expected = std::f64::consts::PI * big * big * 30.0 - 2.0 * std::f64::consts::PI * centroid * area;
+    assert!((volume - expected).abs() < expected * 1e-5, "{volume} != {expected}");
+}
+
+/// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
+/// its face) previews, unchecked; OK takes that build, its check refuses it, and the window says
+/// exactly what OK says when it builds the round itself.
+#[test]
+fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
+    if one_core("ok_refuses_the_previews_round_with_the_words_building_it_gives") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("solidcraft-27101-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.step");
+    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
+    let import = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).unwrap().id;
+    h.app.session.model.result(import).and_then(|r| r.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+    h.frames(2);
+    // Made with the check off: on this part the check refuses a round (its input already fails it).
+    h.app.preferences.validation = solidcraft_engine::kernel::Validation::Off;
+    h.frames(1);
+    h.app.run("solid.fillet", json!({"edges": [[10, 30, 10]], "radius": 1, "body": "Bloco", "name": "Round"})).unwrap();
+    h.app.preferences.validation = solidcraft_engine::kernel::Validation::EachFeature;
+    h.frames(1);
+    edit_round(&mut h, "1.5");
+    let ok = built(&h);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    let refused = h.app.dialog.as_ref().and_then(|d| d.error.clone()).expect("OK is refused");
+    assert!(refused.contains("SMLib's check refuses the result"), "{refused}");
+    assert_eq!(built(&h), ok, "OK took the preview's round");
+    // The same OK without the preview, on an emptied cache, builds the round and refuses it so.
+    *h.app.session.model.cache.lock().unwrap() = Default::default();
+    assert_eq!(result(&h).err(), Some(refused));
+    assert!(built(&h) >= 1, "built without the preview");
+    let _ = std::fs::remove_dir_all(&dir);
 }

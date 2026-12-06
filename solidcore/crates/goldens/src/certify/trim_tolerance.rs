@@ -68,6 +68,11 @@ use crate::CaseContext;
 /// (values 75 and 79), matched here by hand. Value 83 is then another vertex's,
 /// 4.0000000000555115e-5 in main's macOS run and in this one alike, so not a moved tolerance.
 /// Edge 51 is raised past the old tolerance, a [`DROP_MARGIN`] raise.
+/// The former `brep_mirror` mat0076 and mat0094 rows described a transformed
+/// image. These transformations now refuse before publishing that image.
+/// Their tolerance deltas are therefore no longer comparable: the recorded
+/// body is the original input. The mirror runner's refusal regression checks
+/// the complete serialized source record instead, including its tolerances.
 const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 
 /// The moved edges (and vertices) this certificate does not certify yet, one per line: unit,

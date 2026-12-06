@@ -2,8 +2,9 @@
 //! corners of a constrained rectangle, several corners at once, and radii too large for the
 //! corner (a clear error that leaves the sketch as it was).
 
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use cad_values::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::CurveKind;
 
@@ -262,7 +263,7 @@ fn chamfer_parameter_names_preserve_existing_parameters() {
 /// The entered angle is measured toward the sharp corner, regardless of line directions.
 #[test]
 fn chamfer_angle_dimensions_follow_line_directions() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::ConstraintKind;
     for degrees in [-120f64, -90.0, -60.0, 60.0, 90.0, 120.0] {
         for reverse_a in [false, true] {
@@ -495,9 +496,9 @@ fn a_fillet_keeps_the_dimensions_of_its_corner_on_a_virtual_sharp() {
     // The virtual corner sits where the corner was, and the part keeps its size.
     let k = sk(&s);
     let vc = k.point(k.point_index(&corner).unwrap()).unwrap();
-    assert!(vc.dist(solidcore_record::Vec2::new(0.0, 100.0)) < 1e-6, "{vc:?}");
+    assert!(vc.dist(cad_values::Vec2::new(0.0, 100.0)) < 1e-6, "{vc:?}");
     let top_end = k.point(k.resolve_point("top.end").unwrap()).unwrap();
-    assert!(top_end.dist(solidcore_record::Vec2::new(-80.0, 100.0)) < 1e-6, "{top_end:?}");
+    assert!(top_end.dist(cad_values::Vec2::new(-80.0, 100.0)) < 1e-6, "{top_end:?}");
     let (lo, hi) = k.bounds().unwrap();
     assert!((hi.x - lo.x - 80.0).abs() < 1e-6 && (hi.y - lo.y - 100.0).abs() < 1e-6, "{lo:?} {hi:?}");
     // It is drawn with extension lines from both lines' ends to it.
@@ -606,6 +607,54 @@ fn a_fillet_or_chamfer_brings_two_separate_lines_to_where_they_meet() {
     assert_eq!(sk(&s), before, "refusals change nothing");
 }
 
+/// #24878: two offset lines that do not meet are brought together and rounded. Each offset is
+/// released into a line held parallel to its source at the offset's distance, and that distance
+/// sits on one end of the line. When that end is the one that has to move to the corner, the
+/// fillet refused it as "held by other geometry", although sliding an end along a line parallel
+/// to the source keeps its distance. Lines of the issue: a vertical and a horizontal construction
+/// line crossing at the origin, offset by 10 mm (horizontal) and 30 mm (vertical).
+#[test]
+fn a_fillet_brings_two_offset_lines_that_do_not_meet_to_their_corner() {
+    let mut s = new_sketch();
+    let l1 = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, -30]], "connect": false})))[0].clone();
+    let l2 = curves(&run(&mut s, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "connect": false})))[0].clone();
+    run(&mut s, "sketch.construction", json!({"curves": [l1, l2], "value": true}));
+    let off =
+        |s: &mut Session, c: &str, side: [f64; 2]| curves(&run(s, "sketch.offset", json!({"curves": [c], "distance": 10, "side": side})))[0].clone();
+    let up = off(&mut s, &l2, [0.0, 5.0]);
+    let _down = off(&mut s, &l2, [0.0, -5.0]);
+    let left = curves(&run(&mut s, "sketch.offset", json!({"curves": [l1], "distance": 30, "side": [-5, 0]})))[0].clone();
+    let _right = curves(&run(&mut s, "sketch.offset", json!({"curves": [l1], "distance": 30, "side": [5, 0]})))[0].clone();
+    let line_at = |s: &Session, id: &str| {
+        let k = sk(s);
+        let CurveKind::Line { a, b } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("{id} is a line") };
+        (k.point(a).unwrap(), k.point(b).unwrap())
+    };
+    let (u0, u1) = line_at(&s, &up);
+    let (v0, v1) = line_at(&s, &left);
+    assert!((u0.y - 10.0).abs() < 1e-9 && (u1.y - 10.0).abs() < 1e-9, "{up} is the line y = 10: {u0:?} {u1:?}");
+    assert!((v0.x + 30.0).abs() < 1e-9 && (v1.x + 30.0).abs() < 1e-9, "{left} is the line x = -30: {v0:?} {v1:?}");
+
+    let r = run(&mut s, "sketch.fillet", json!({"a": up, "b": left, "radius": 3}));
+    assert!(solved(&s), "{r}");
+    let k = sk(&s);
+    let arc = k.curve_index(&curves(&r)[0]).unwrap();
+    let CurveKind::Arc { c, .. } = k.curves[arc].kind else { panic!("an arc") };
+    assert!((k.radius(arc).unwrap() - 3.0).abs() < 1e-7);
+    // The corner is at (-30, 10); the two lines keep their far ends, (50, 10) and (-30, -30), so
+    // the round's centre lies 3 mm inside the corner, at (-27, 7).
+    assert!(k.point(c).unwrap().dist(Vec2::new(-27.0, 7.0)) < 1e-6, "{:?}", k.point(c));
+    // Both lines still stand at their offset distance from their sources.
+    let (u0, u1) = line_at(&s, &up);
+    let (v0, v1) = line_at(&s, &left);
+    assert!((u0.y - 10.0).abs() < 1e-7 && (u1.y - 10.0).abs() < 1e-7, "{up}: {u0:?} {u1:?}");
+    assert!((v0.x + 30.0).abs() < 1e-7 && (v1.x + 30.0).abs() < 1e-7, "{left}: {v0:?} {v1:?}");
+    // One undo step brings the two separate offset lines back.
+    run(&mut s, "edit.undo", json!({}));
+    let (u0, u1) = line_at(&s, &up);
+    assert!(u0.dist(Vec2::new(-50.0, 10.0)) < 1e-6 || u1.dist(Vec2::new(-50.0, 10.0)) < 1e-6, "undo: {u0:?} {u1:?}");
+}
+
 /// Two parallel lines are joined by a half circle at the chosen end, tangent to both, and each
 /// line is cut back to its ends (#16238). Lines that lie on each other, or that do not overlap,
 /// are refused, and an ordinary corner fillet is as before.
@@ -621,7 +670,7 @@ fn a_fillet_of_two_parallel_lines_is_a_half_circle() {
         let CurveKind::Line { a, b } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("a line") };
         (k.point(a).unwrap(), k.point(b).unwrap())
     };
-    let at = |p: solidcore_record::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
+    let at = |p: cad_values::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
     // Ten apart, the second line starting 5 in: the start end joins where both exist, at x = 5.
     for (end, cx, bulge) in [("start", 5.0, -1.0), ("end", 20.0, 1.0)] {
         let mut s = new_sketch();
@@ -677,7 +726,7 @@ fn a_fillet_of_two_parallel_lines_is_a_half_circle() {
 // Corners with a conic or a control point spline as a side (#9178)
 
 /// Distance from `q` to the nearest of the exact pieces `segs`.
-fn dist_to(segs: &[solidcore_record::Seg2], q: Vec2) -> f64 {
+fn dist_to(segs: &[cad_values::Seg2], q: Vec2) -> f64 {
     segs.iter().map(|s| s.point_at(s.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min)
 }
 
@@ -1086,7 +1135,7 @@ fn new_sketch_3d() -> Session {
 }
 
 /// The fit points of drawn 3D curve `id`.
-fn fit(s: &Session, id: &str) -> Vec<solidcore_record::Vec3> {
+fn fit(s: &Session, id: &str) -> Vec<cad_values::Vec3> {
     sk(s).wires.iter().find(|w| w.id == id).unwrap_or_else(|| panic!("no 3D curve {id}")).fit.clone()
 }
 
@@ -1099,8 +1148,8 @@ fn wires_solved(s: &Session) -> bool {
     s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.wires_ok()
 }
 
-fn near3(a: solidcore_record::Vec3, b: [f64; 3]) -> bool {
-    a.dist(solidcore_record::Vec3::new(b[0], b[1], b[2])) < 1e-6
+fn near3(a: cad_values::Vec3, b: [f64; 3]) -> bool {
+    a.dist(cad_values::Vec3::new(b[0], b[1], b[2])) < 1e-6
 }
 
 /// #21319: Fillet on two drawn 3D lines that share an end point, for a tube bend. A line from
@@ -1160,7 +1209,7 @@ fn a_fillet_rounds_the_corner_of_two_3d_lines_with_a_tangent_arc() {
 /// 10 / sin(θ/2) from the corner along the bisector, and its ends square to the lines.
 #[test]
 fn a_fillet_on_3d_lines_lies_in_the_plane_of_the_two_lines() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = new_sketch_3d();
     let c = curves(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [60, 0, 0], [90, 40, 30]]})));
     let r = run(&mut s, "sketch.fillet", json!({"a": c[1], "b": c[0], "radius": 10}));

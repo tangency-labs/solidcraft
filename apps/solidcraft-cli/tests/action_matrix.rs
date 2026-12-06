@@ -32,10 +32,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::kernel::{FaceSurface, face_surface};
 use solidcraft_engine::doc::{FaceAttachmentStatus, ModelBody, naming};
+use solidcraft_engine::kernel::api::record::Vec3;
 
 /// One in this many actions runs on pull requests (by a stable hash of its key).
 const PR_SAMPLE: u64 = 40;
@@ -610,6 +610,60 @@ fn family(entity: &str) -> String {
     out
 }
 
+/// [`family`] across the placed copies of a component: a copy's body is named for its placement
+/// (`Plate (Plate:12)`), and that number goes too, so a component placed 1,936 times makes one
+/// family of each of its faces, edges and vertices instead of 1,936.
+fn copies_family(entity: &str) -> String {
+    let f = family(entity);
+    let (body, rest) = match f.split_once('/') {
+        Some((body, rest)) => (body, Some(rest)),
+        None => (f.as_str(), None),
+    };
+    let body = match body.strip_suffix(')').and_then(|b| b.rsplit_once(':')) {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => format!("{head}:n)"),
+        _ => body.to_string(),
+    };
+    match rest {
+        Some(rest) => format!("{body}/{rest}"),
+        None => body,
+    }
+}
+
+/// In a sample, the most members of one family (see [`copies_family`]) an action runs on. Each
+/// copy of a patterned assembly is its own body, so a sampled face of its 1,936 plates would
+/// otherwise run on all of them, each on a scratch copy of the whole assembly (a merge batch ran
+/// past 40 minutes on one). The family is still tried, on its first members in the design's order.
+const SAMPLE_FAMILY_MAX: usize = 8;
+
+/// Which actions a run with one in `sample` takes. Whole families of pieces, and of the copies of
+/// a component, are sampled together by a stable hash of their key ([`key`] of
+/// [`copies_family`]); a sample takes at most [`SAMPLE_FAMILY_MAX`] members of each, the whole
+/// matrix (`sample` 1) every one. A design with no placed copies samples as it did by [`family`]
+/// alone.
+struct Sampler {
+    sample: u64,
+    taken: BTreeMap<String, usize>,
+}
+
+impl Sampler {
+    fn new(sample: u64) -> Self {
+        Self { sample: sample.max(1), taken: BTreeMap::new() }
+    }
+
+    /// Whether the action of family key `k` runs, counting it if so.
+    fn takes(&mut self, k: &str) -> bool {
+        if !stable_hash(k).is_multiple_of(self.sample) {
+            return false;
+        }
+        if self.sample == 1 {
+            return true;
+        }
+        let n = self.taken.entry(k.to_string()).or_insert(0);
+        *n += 1;
+        *n <= SAMPLE_FAMILY_MAX
+    }
+}
+
 /// One outcome, as a JSON line.
 fn outcome(design: &str, entity: &str, action: &str, r: &Result<(), (String, String)>, ms: u128) -> Value {
     match r {
@@ -657,22 +711,35 @@ fn action_matrix_worker() {
         let r = if before.is_empty() { Ok(()) } else { Err(("timeline_error".into(), before.values().cloned().collect::<Vec<_>>().join("; "))) };
         emit(outcome(&design, "design", "load", &r, t0.elapsed().as_millis()));
     }
+    // A sample (pull requests, determinism) leaves out a design costs.json doesn't know yet whose
+    // body count makes it heavy, as it leaves out one it knows takes long to load: its load is
+    // recorded and none of its actions run.
+    if sample > 1 && !read_costs().contains_key(&design) {
+        let bodies = s.world_state().map(|st| st.bodies.iter().filter(|b| !b.body.is_mesh()).count()).unwrap_or(0);
+        if unknown_cost(bodies).load > SAMPLE_MAX_LOAD_SECS {
+            eprintln!("{design}: {bodies} bodies and not in costs.json yet: left out of the sample");
+            emit(json!({"done": true}));
+            return;
+        }
+    }
     let list = actions(&s);
     let edit = driving_parameter(&s);
     // Local runs only: `ACTION_MATRIX_ACTIONS=edge.fillet,edge.chamfer` tries just those actions
     // (don't bless such a run), `ACTION_MATRIX_VALIDITY=1` adds each passing action's body check.
     let only: Option<Vec<String>> = std::env::var("ACTION_MATRIX_ACTIONS").ok().map(|v| v.split(',').map(str::to_string).collect());
     let validity = std::env::var_os("ACTION_MATRIX_VALIDITY").is_some();
-    for (i, a) in list.iter().enumerate().skip(from) {
+    let mut sampler = Sampler::new(sample);
+    for (i, a) in list.iter().enumerate() {
         if only.as_ref().is_some_and(|o| !o.iter().any(|x| x == a.action)) {
             continue;
         }
         if slice.is_some_and(|(j, n)| stable_hash(&format!("{} {}", a.entity, a.action)) % n as u64 != j as u64) {
             continue;
         }
-        // Whole families of pieces are sampled together (see [`family`]).
         let k = key(&design, &family(&a.entity), a.action);
-        if !stable_hash(&k).is_multiple_of(sample) {
+        // (the actions before `from` count toward their family's members, so a restart after a
+        // hang or a crash takes the same ones as an unbroken run)
+        if !sampler.takes(&key(&design, &copies_family(&a.entity), a.action)) || i < from {
             continue;
         }
         emit(json!({"start": i}));
@@ -762,6 +829,17 @@ fn read_costs() -> BTreeMap<String, Cost> {
 
 /// A design new to the corpus (not in costs.json yet) is planned as this.
 const UNKNOWN_COST: Cost = Cost { secs: 120.0, load: 5.0 };
+/// A design not in costs.json counts [`UNKNOWN_COST`] for each this many bodies it builds.
+const UNKNOWN_BODIES: usize = 8;
+
+/// What a design not in costs.json yet is taken to cost, by how many bodies it builds:
+/// [`UNKNOWN_COST`] up to [`UNKNOWN_BODIES`] bodies, and that again for each [`UNKNOWN_BODIES`]
+/// more. From nine bodies on its load counts as more than [`SAMPLE_MAX_LOAD_SECS`], so a new
+/// large assembly stays out of the pull request sample until costs.json has it.
+fn unknown_cost(bodies: usize) -> Cost {
+    let n = bodies.max(1).div_ceil(UNKNOWN_BODIES) as f64;
+    Cost { secs: UNKNOWN_COST.secs * n, load: UNKNOWN_COST.load * n }
+}
 /// A design that takes longer than this on a runner is split into slices of about this much, or
 /// five loads if that is more (each slice loads the design again), so no shard waits on one design.
 const SLICE_SECS: f64 = 600.0;
@@ -1660,7 +1738,7 @@ impl TipConstruction {
             other => panic!("expected an axis, got {other:?}"),
         }
     }
-    fn plane(&self) -> solidcore_record::Plane {
+    fn plane(&self) -> solidcraft_engine::kernel::api::record::Plane {
         match &self.0 {
             solidcraft_engine::doc::construct::ConstructGeom::Plane(p) => *p,
             other => panic!("expected a plane, got {other:?}"),
@@ -1780,4 +1858,57 @@ fn a_circle_cut_from_a_slanted_plane_through_a_step_edge_beside_a_hole() {
     s.execute("solid.extrude", &json!({"sketch": "Slant", "through_all": true, "direction": "negative", "operation": "cut", "targets": ["Body1"]}))
         .unwrap();
     check(&s, start, &BTreeMap::new()).unwrap_or_else(|(kind, e)| panic!("{kind}: {e}"));
+}
+
+/// A sample takes every family it samples, on at most [`SAMPLE_FAMILY_MAX`] of its members, and
+/// the whole matrix takes every member: one sampled face of a patterned assembly's copies can't
+/// run on all of them. A design with no placed copies samples by [`family`] as before.
+#[test]
+fn a_sample_tries_each_sampled_family_on_a_few_members_and_the_whole_matrix_on_all() {
+    assert_eq!(copies_family("Plate (Plate:1002)/F1:+x & F1:-y"), "Plate (Plate:n)/F1:+x & F1:-y");
+    assert_eq!(copies_family("Plate (Plate:7)"), "Plate (Plate:n)");
+    assert_eq!(copies_family("Body1/F3:bore:side:2#4"), family("Body1/F3:bore:side:2#4"));
+    assert_eq!(copies_family("Plate (Plate:7)/F2:face:3"), "Plate (Plate:n)/F2:face:3");
+    let faces = ["F1:+x", "F1:-z", "F3:hole:side:1#1", "F3:hole:side:1#2", "F5:face:2"];
+    let entities: Vec<String> = (1..=1936).flat_map(|b| faces.map(|f| format!("Plate (Plate:{b})/{f}"))).collect();
+    let actions: Vec<String> = (0..200).map(|i| format!("action{i}")).collect();
+    for sample in [PR_SAMPLE, DETERMINISM_SAMPLE] {
+        let mut sampler = Sampler::new(sample);
+        let mut taken: BTreeMap<String, usize> = BTreeMap::new();
+        let mut families = BTreeSet::new();
+        for e in &entities {
+            for a in &actions {
+                let k = key("examples/large-assembly", &copies_family(e), a);
+                if stable_hash(&k).is_multiple_of(sample) {
+                    families.insert(k.clone());
+                }
+                if sampler.takes(&k) {
+                    *taken.entry(k).or_default() += 1;
+                }
+            }
+        }
+        assert!(!families.is_empty(), "one in {sample} samples no family");
+        assert_eq!(taken.keys().cloned().collect::<BTreeSet<_>>(), families, "one in {sample}: the families taken");
+        // Each family has 1,936 members (the hole side's twice that).
+        assert!(taken.values().all(|n| *n == SAMPLE_FAMILY_MAX), "one in {sample}: {taken:?}");
+    }
+    let mut whole = Sampler::new(1);
+    let n = entities
+        .iter()
+        .flat_map(|e| actions.iter().map(move |a| key("examples/large-assembly", &copies_family(e), a)))
+        .filter(|k| whole.takes(k))
+        .count();
+    assert_eq!(n, entities.len() * actions.len());
+}
+
+/// A design not in costs.json yet counts by its bodies: a part or a small assembly as before, so
+/// it is in the pull request sample at once, and a large assembly as too heavy for the sample.
+#[test]
+fn a_design_not_in_costs_json_counts_by_its_bodies() {
+    for bodies in [0, 1, 8] {
+        let c = unknown_cost(bodies);
+        assert!(c.load <= SAMPLE_MAX_LOAD_SECS && (c.secs - UNKNOWN_COST.secs).abs() < 1e-9, "{bodies} bodies: {c:?}");
+    }
+    assert!(unknown_cost(9).load > SAMPLE_MAX_LOAD_SECS);
+    assert!(unknown_cost(1936).secs >= 242.0 * UNKNOWN_COST.secs);
 }

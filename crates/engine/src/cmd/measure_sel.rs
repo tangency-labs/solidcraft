@@ -473,7 +473,15 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
             let definitions = s.model.state();
             let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
-            let v = if perforated { super::inspect::measure_body(body, Some(&definitions)).ok()?.volume } else { m.measure().volume };
+            // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
+            // the display mesh's, which runs inside every curved face. A perforated sheet has no
+            // other volume; any other body the kernel cannot measure keeps its mesh's, so a
+            // selection of it is still described.
+            let v = match super::inspect::measure_body(body, Some(&definitions)) {
+                Ok(measured) => measured.volume,
+                Err(_) if !perforated => m.measure().volume,
+                Err(_) => return None,
+            };
             plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
         }
         Sel::SketchCurve { id, sketch } => {
@@ -750,15 +758,15 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
         let Shape::Round { center, axis, .. } = item.shape else { return Err(bad(cmd, MEASURE_ITEM_COUNT)) };
         rounds.push((center.into(), Vec3::from(axis).into()));
     }
-    let k = solidcraft_kernel::points::hole_spacing(&rounds).map_err(|e| {
+    let k = solidcraft_feature_holes::ops::hole_spacing::spacing(&rounds).map_err(|e| {
         // The kernel's words, without the name of its routine.
         let words = e.to_string();
         bad(cmd, words.split_once(": ").map_or(words.as_str(), |(_, reason)| reason).to_owned())
     })?;
     let pattern = match k.pattern {
-        solidcraft_kernel::points::SpacingPattern::Line => SpacingPattern::Line,
-        solidcraft_kernel::points::SpacingPattern::Circle => SpacingPattern::Circle,
-        solidcraft_kernel::points::SpacingPattern::None => SpacingPattern::None,
+        solidcraft_feature_holes::ops::hole_spacing::Pattern::Line => SpacingPattern::Line,
+        solidcraft_feature_holes::ops::hole_spacing::Pattern::Circle => SpacingPattern::Circle,
+        solidcraft_feature_holes::ops::hole_spacing::Pattern::None => SpacingPattern::None,
     };
     Ok(Spacing {
         pattern,

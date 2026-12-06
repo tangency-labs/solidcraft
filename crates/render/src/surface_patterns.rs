@@ -1,8 +1,8 @@
 //! Original periodic preview fields in an explicit world-space millimetre frame.
 //! Only roughness and shading normals change; geometry and visibility do not.
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 use std::f64::consts::TAU;
 
 use crate::job::{ErrorCode, JobError, Result};

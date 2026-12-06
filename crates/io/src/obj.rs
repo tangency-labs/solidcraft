@@ -1,11 +1,12 @@
 //! Wavefront OBJ import: polygon meshes (`v`, `f` with any of `v`, `v/vt`, `v//vn`, `v/vt/vn`,
 //! negative indices counting back), one mesh body per object (`o`, else group `g`). Polygons
-//! are split into fans. Authored corner normals and smoothing groups are retained. Texture
-//! coordinates and materials are not consumed. The file is
+//! are split into fans, and the diagonals a split adds inside a face are recorded so the
+//! viewport keeps them out of the drawn edges. Authored corner normals and smoothing groups
+//! are retained. Texture coordinates and materials are not consumed. The file is
 //! untrusted: counts are capped and bad lines become warnings.
 
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 #[derive(Clone, Copy)]
 struct Corner {
@@ -36,8 +37,9 @@ const MAX_TRIANGLES: usize = 20_000_000;
 pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
-    // Objects: name and polygons as vertex indices into `verts`.
-    let mut objects: Vec<(String, Vec<Face>)> = vec![(default_name.to_string(), Vec::new())];
+    // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
+    // (file-vertex pairs) their splits add inside a face.
+    let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
     let mut triangles = 0usize;
@@ -92,8 +94,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 named_by_o |= is_o;
                 match objects.last_mut() {
                     // An empty object takes the name instead of starting another.
-                    Some((n, tris)) if tris.is_empty() => *n = name,
-                    _ => objects.push((name, Vec::new())),
+                    Some((n, tris, _)) if tris.is_empty() => *n = name,
+                    _ => objects.push((name, Vec::new(), Vec::new())),
                 }
             }
             Some("f") => {
@@ -113,9 +115,18 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                         if triangles > MAX_TRIANGLES {
                             return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                         }
-                        if let Some((_, tris)) = objects.last_mut() {
+                        if let Some((_, tris, diags)) = objects.last_mut() {
                             for k in 1..p.len() - 1 {
                                 tris.push(Face { corners: [p[0], p[k], p[k + 1]], smoothing });
+                            }
+                            // The fan's diagonals: the sides it adds inside the polygon, from
+                            // its first corner to each corner the first triangle does not use.
+                            // A triangle face adds none.
+                            for k in 2..p.len() - 1 {
+                                let (a, b) = (p[0].vertex, p[k].vertex);
+                                if a != b {
+                                    diags.push([a.min(b), a.max(b)]);
+                                }
                             }
                         }
                     }
@@ -132,7 +143,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
         warnings.push(format!("{bad_lines} vertex or face line(s) could not be read and were left out"));
     }
     let mut out = Vec::new();
-    for (name, tris) in objects {
+    for (name, tris, diags) in objects {
         if tris.is_empty() {
             continue;
         }
@@ -151,6 +162,9 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
             }
             triangles.push(nt);
         }
+        // Every face corner is a triangle corner, so the diagonals' vertices are all in
+        // `map`; give them the object's own indices like the triangles.
+        let fan_diagonals: Vec<[u32; 2]> = diags.iter().filter_map(|&[a, b]| Some([*map.get(&a)?, *map.get(&b)?])).collect();
         let mesh = solidcraft_geom::Mesh { positions, triangles, ..Default::default() };
         let annotated = tris.iter().any(|f| f.smoothing != 0 || f.corners.iter().any(|c| c.normal.is_some()));
         let mut corner_normals = Vec::new();
@@ -165,7 +179,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
         }
-        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, ..Default::default() });
+        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() });
     }
     if out.is_empty() {
         return Err(IoError::Invalid("OBJ has no faces".into()));
@@ -230,6 +244,33 @@ mod tests {
         assert_eq!(objs[0].positions.len(), 8);
         assert_eq!(objs[1].name, "Tri");
         assert_eq!(objs[1].triangles.len(), 1);
+    }
+
+    #[test]
+    fn polygons_record_the_diagonals_their_fan_split_added() {
+        // Two quads: each fan adds one diagonal, from the face's first corner to the corner
+        // the first triangle does not use, as the object's own vertex indices (#26924).
+        let src = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 2 3 4\nf 5 6 7 8\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "quads").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs[0].fan_diagonals, [[0, 2], [4, 6]]);
+        // A pentagon's fan adds two diagonals; a triangle's face adds none.
+        let pent = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0.5 0.5 1\nf 1 2 3 4 5\n";
+        let (objs, _) = read_obj(pent.as_bytes(), "pent").unwrap();
+        assert_eq!(objs[0].fan_diagonals, [[0, 2], [0, 3]]);
+        let tri = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let (objs, _) = read_obj(tri.as_bytes(), "tri").unwrap();
+        assert!(objs[0].fan_diagonals.is_empty());
+        // A face repeating one corner marks no side for the pair that collapsed onto it.
+        let rep = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 1\nf 1 1 1 1\n";
+        let (objs, _) = read_obj(rep.as_bytes(), "rep").unwrap();
+        assert_eq!(objs[0].fan_diagonals, [[0, 2]]);
+        // The diagonals name the same vertices as the triangles they came from.
+        let (objs, _) = read_obj(src.as_bytes(), "quads").unwrap();
+        let object = &objs[0];
+        for &[a, b] in &object.fan_diagonals {
+            assert!(object.triangles.iter().any(|t| t.contains(&a) && t.contains(&b)), "diagonal {a}-{b} lies on a triangle side");
+        }
     }
 
     #[test]

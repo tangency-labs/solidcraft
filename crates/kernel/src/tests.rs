@@ -1473,6 +1473,29 @@ fn a_flat_scan_keeps_its_welded_source_and_rebuilds_the_same_winding() {
 }
 
 #[test]
+fn fan_diagonals_travel_with_their_vertices_through_welding_and_a_move() {
+    // A quad fan split as two triangles, with repeated corners in the file that no triangle
+    // needs and a pair that repeats one vertex: the diagonals mark the sides a split added
+    // inside a face (#26924).
+    let positions = [Vec3::ZERO, Vec3::X, Vec3::new(1., 1., 0.), Vec3::new(0., 1., 0.), Vec3::ZERO, Vec3::X];
+    let triangles = [[0, 1, 2], [0, 2, 3]];
+    let body = crate::mesh_body_with_fan_diagonals(&positions, &triangles, &[], &[[1, 3], [4, 3], [5, 5], [3, 1]]).unwrap();
+    // Welding merges the repeated corners; the diagonals follow their vertices onto the merged
+    // ones, and the pair that collapsed onto one vertex marks no side and is left out.
+    assert_eq!(body.fan_diagonals().unwrap(), &[[1, 3], [0, 3], [3, 1]]);
+    // A move keeps vertex identity, so the diagonals still name their vertices.
+    let moved = crate::transform_matrix(&body, [[1., 0., 0., 5.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).unwrap();
+    assert_eq!(moved.fan_diagonals().unwrap(), &[[1, 3], [0, 3], [3, 1]]);
+    // Reduction re-topologizes the mesh: the marks do not name sides of the result.
+    let (reduced, _) = crate::reduce_mesh(&body, 2).unwrap();
+    assert!(reduced.fan_diagonals().unwrap().is_empty());
+    // A diagonal that names a missing vertex is refused like a bad triangle index.
+    assert!(crate::mesh_body_with_fan_diagonals(&positions, &triangles, &[], &[[0, 99]]).is_err());
+    // A body whose source had no polygons marks nothing.
+    assert!(crate::mesh_body(&positions, &triangles).unwrap().fan_diagonals().unwrap().is_empty());
+}
+
+#[test]
 fn mesh_winding_cannot_close_a_nonorientable_surface() {
     // Six-vertex projective plane. Each side belongs to two triangles, but their
     // directions cannot all be made opposite in one consistent winding.
@@ -1811,6 +1834,69 @@ fn draft_of_a_round_ended_pocket() {
     }
     let v = measure(&d).unwrap().volume;
     assert!(rel(v, 80.0 * 60.0 * 25.0 - pocket) < 1e-4, "{v} vs {}", 80.0 * 60.0 * 25.0 - pocket);
+}
+
+/// #25712: drafting walls extruded from near-180° sketch arcs whose ends are ~1e-11 mm off their
+/// circles must succeed (not fail `AnalyticSupport::build` with unequal arc-length knots).
+#[test]
+fn draft_of_arc_slightly_past_semicircle() {
+    use solidcore_record::Seg2;
+    let p1 = Vec2::new(5.0, -10.0);
+    let p2 = Vec2::new(5.0, 10.0);
+    let p3 = Vec2::new(-4.999999999993383, 9.99999999998583);
+    let p4 = Vec2::new(-4.999999999988708, -10.00000000002003);
+    let c1 = Vec2::new(0.0, 10.0);
+    let c2 = Vec2::new(0.0, -10.0);
+    let a1_start = (p2 - c1).y.atan2((p2 - c1).x);
+    let a1_end = (p3 - c1).y.atan2((p3 - c1).x);
+    let a1_sweep = (a1_end - a1_start).rem_euclid(std::f64::consts::TAU);
+    let a2_start = (p4 - c2).y.atan2((p4 - c2).x);
+    let a2_end = (p1 - c2).y.atan2((p1 - c2).x);
+    let a2_sweep = (a2_end - a2_start).rem_euclid(std::f64::consts::TAU);
+    let a1 = Seg2::Arc { center: c1, radius: p2.dist(c1), start: a1_start, sweep: a1_sweep };
+    let a2 = Seg2::Arc { center: c2, radius: p4.dist(c2), start: a2_start, sweep: a2_sweep };
+    let segs = vec![Seg2::Line { a: a2.end(), b: a1.start() }, a1, Seg2::Line { a: a1.end(), b: a2.start() }, a2];
+    let pad = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -4.0, 4.0).unwrap().pop().unwrap();
+    let walls = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 0.0), Vec3::new(0.0, -15.0, 0.0)];
+    let d = draft(&pad, &walls, &Plane::XY.offset(-4.0), Vec3::Z, 1f64.to_radians()).unwrap();
+    assert!(d.validity().is_empty(), "{:?}", d.validity());
+    let v = measure(&d).unwrap().volume;
+    // Closed-form volume of a 10 × 20 mm stadium slot (L = 20, R = 5) extruded h = 8 mm and
+    // drafted inward by θ = 1° from the bottom face (t = tan 1°):
+    // ∫_0^h [2 L (R - z t) + π (R - z t)^2] dz = 2 L h (R - h t / 2) + π h (R^2 - R h t + h^2 t^2 / 3)
+    // ≈ 2188.592 mm³.
+    let (h, r, l, t) = (8.0_f64, 5.0_f64, 20.0_f64, 1.0_f64.to_radians().tan());
+    let want = 2.0 * l * h * (r - 0.5 * h * t) + std::f64::consts::PI * h * (r * r - r * h * t + h * h * t * t / 3.0);
+    assert!((v - want).abs() < 1e-3, "got {v}, want {want}");
+}
+
+/// #25714: rounding an edge where a drafted plane meets a drafted cylinder (now a cone of the
+/// same draft angle, so the offset intersection is a shallow-cone parabola) must build and
+/// certify under both `Rigor::Certified` and `Rigor::Fast` across radii.
+#[test]
+fn fillet_drafted_plane_meets_drafted_cylinder() {
+    use solidcore_record::Seg2;
+    let disk = cylinder(Vec3::new(0.0, -8.0, 0.0), Vec3::Y, 50.0, 16.0).unwrap();
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: -Vec3::Z };
+    let pts = [Vec2::new(0.0, -30.0), Vec2::new(30.0, -30.0), Vec2::new(10.0, -100.0), Vec2::new(0.0, -100.0)];
+    let segs = (0..4).map(|i| Seg2::Line { a: pts[i], b: pts[(i + 1) % 4] }).collect();
+    let web = extrude(&xz, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -1.6, 1.6).unwrap().pop().unwrap();
+    let part = boolean(&disk, &web, BoolOp::Union).unwrap().unwrap();
+    let neutral = Plane { origin: Vec3::new(0.0, -8.0, 0.0), x: Vec3::X, y: -Vec3::Z };
+    let drafted = draft(&part, &[Vec3::new(35.14, 1.92, 35.57), Vec3::new(26.02, 0.04, 43.93)], &neutral, Vec3::Y, 1.5_f64.to_radians()).unwrap();
+    let base_vol = measure(&drafted).unwrap().volume;
+    let edge = [Vec3::new(26.45, 0.0, 42.43)];
+    let mut prev_vol = base_vol;
+    for r in [2.0, 5.0, 10.0, 19.05] {
+        let b = fillet(&drafted, &edge, r).unwrap_or_else(|e| panic!("R={r} failed: {e}"));
+        assert!(b.validity().is_empty(), "R={r}: {:?}", b.validity());
+        let v = measure(&b).unwrap().volume;
+        assert!(v > prev_vol, "concave fillet R={r} must add volume: {v} <= {prev_vol}");
+        prev_vol = v;
+    }
+    let fast = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || fillet(&drafted, &edge, 5.0)).unwrap();
+    let certified = fillet(&drafted, &edge, 5.0).unwrap();
+    assert!((measure(&fast).unwrap().volume - measure(&certified).unwrap().volume).abs() < 1e-6);
 }
 
 /// Rounded edges elsewhere on the body don't stop a draft: only the faces round the drafted
@@ -2707,6 +2793,8 @@ fn boolean_identity_on_tangent_primitives() {
     }
 }
 
+/// Repair mesh first stops on Cancel: the stop token of the work it runs under reaches the
+/// repair, which then refuses, saying it was cancelled; without the token it repairs.
 /// #1989: a boolean watched by someone who cancelled (an agent's request cancelled while it
 /// computes off the window thread) does not start, saying so; unwatched, or watched and not
 /// cancelled, it runs as before.
@@ -2776,259 +2864,27 @@ fn perf_measure_5000_faces() {
     assert!(t.elapsed().as_secs_f64() < 1.5, "{:?}", t.elapsed());
 }
 
-/// A lip on a rounded, shelled rim (#29): the band along the rim's inner (or outer) edge raised,
-/// its walls continuing the walls below. Exactly the band's area times its height is added.
+/// A body wholly on the kept side of a plane is kept without a boolean, with the history the intersection with the
+/// half-space box reports: over the body and the box, each face and edge the body's own, so the names of a body a
+/// later step keeps whole come from that body, not from the step that built it.
 #[test]
-fn raise_band_on_a_rounded_rim() {
-    let b = box_solid(Vec3::new(-40.0, -30.0, 0.0), Vec3::new(40.0, 30.0, 30.0)).unwrap();
-    let f =
-        fillet(&b, &[Vec3::new(40.0, 30.0, 15.0), Vec3::new(-40.0, 30.0, 15.0), Vec3::new(-40.0, -30.0, 15.0), Vec3::new(40.0, -30.0, 15.0)], 6.0)
-            .unwrap();
-    let sh = shell(&f, &[Vec3::new(0.0, 0.0, 30.0)], 2.0).unwrap();
-    let v0 = measure(&sh).unwrap().volume;
-    // A rounded rectangle's area.
-    let ar = |w: f64, h: f64, r: f64| w * h - (4.0 - PI) * r * r;
-    for outside in [false, true] {
-        let lip = crate::lip::raise_band(&sh, Vec3::new(0.0, 29.0, 30.0), 1.0, 1.5, outside).unwrap();
-        assert!(lip.validity().is_empty(), "{:?}", lip.validity());
-        let band = if outside { ar(80.0, 60.0, 6.0) - ar(78.0, 58.0, 5.0) } else { ar(78.0, 58.0, 5.0) - ar(76.0, 56.0, 4.0) };
-        let v = measure(&lip).unwrap().volume;
-        assert!((v - (v0 + band * 1.5)).abs() < 1e-5 * v, "outside {outside}: {v} vs {}", v0 + band * 1.5);
+fn a_half_space_keeping_all_of_a_body_reports_its_faces_as_the_bodys_own() {
+    use crate::history::BodyHistory;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    // A step of its own first, so its history is not already an identity over one operand.
+    let notch = box_solid(Vec3::new(4.0, -1.0, 25.0), Vec3::new(6.0, 21.0, 31.0)).unwrap();
+    let body = boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap();
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let (kept, tool) = half_space(&body, &below, true).unwrap();
+    let kept = kept.unwrap();
+    let history = kept.history().unwrap();
+    assert_eq!(history.operands, 2);
+    assert_eq!(history.faces.len(), body.face_count());
+    for (k, face) in history.faces.iter().enumerate() {
+        assert_eq!(face.origins, vec![crate::history::FaceOrigin::Face { operand: 0, face: k }]);
     }
-}
-
-/// An outside lip on a shelled cylinder (#20625): the band's outer wall rises from the rim's kept
-/// circle, whose interval is on its NURBS form (arc length), not its angle. Taken as an angle,
-/// the wall's form came out half a turn from its edges for radii 35, 40 and 45: its pcurves ran
-/// past its domain, SMLib's check refused it ("Edge endpoints within face domain") and the next
-/// join failed. Every pcurve ends inside its face's domain (SMLib's tests 70 to 72), and a box
-/// joined under the floor adds its 20 × 10 × 1 to the band's area times its height.
-#[test]
-fn raise_band_outside_a_round_rim_keeps_its_wall_form_under_its_edges() {
-    use solidcore_record::brep::{Curve2, Loop};
-    for r in [20.0, 30.0, 35.0, 40.0, 45.0, 50.0] {
-        let b = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
-        let sh = shell(&b, &[Vec3::new(0.0, 0.0, 20.0)], 4.0).unwrap();
-        let v0 = measure(&sh).unwrap().volume;
-        let lip = crate::lip::raise_band(&sh, Vec3::new(r - 2.0, 0.0, 20.0), 2.0, 4.0, true).unwrap();
-        let rec = crate::native::brep_record(&lip).unwrap();
-        for (fi, f) in rec.faces.iter().enumerate() {
-            for l in &f.loops {
-                let Loop::Edges { edges } = l else { continue };
-                for u in edges {
-                    let pts: Vec<[f64; 2]> = match &u.pcurve {
-                        Curve2::Spline { points, .. } => points.clone(),
-                        Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
-                    };
-                    for p in [pts.first(), pts.last()].into_iter().flatten() {
-                        for d in 0..2 {
-                            let [lo, hi] = f.domain[d];
-                            assert!(
-                                p[d] >= lo - 1e-4 && p[d] <= hi + 1e-4,
-                                "r {r}: face {fi} edge {}: pcurve end {p:?} off domain {:?}",
-                                u.edge,
-                                f.domain
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let tab = box_solid(Vec3::new(-10.0, -5.0, -1.0), Vec3::new(10.0, 5.0, 0.0)).unwrap();
-        let joined = boolean(&lip, &tab, BoolOp::Union).unwrap().unwrap();
-        let band = PI * (r * r - (r - 2.0) * (r - 2.0));
-        let want = v0 + band * 4.0 + 200.0;
-        let v = measure(&joined).unwrap().volume;
-        assert!(rel(v, want) < 1e-5, "r {r}: {v} vs {want}");
-    }
-}
-
-/// A lip wider than its rim (#16742): the band reaches past the rim's outer wall, so what is left of
-/// the face is the underside of the overhang. It faces down, away from the rim's top, and the
-/// ring's two edges round with a small fillet. Volume added is the band's area times its height.
-#[test]
-fn raise_band_wider_than_its_rim_leaves_a_downward_underside() {
-    let cup = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-    let sh = shell(&cup, &[Vec3::new(0.0, 0.0, 15.0)], 1.0).unwrap();
-    let v0 = measure(&sh).unwrap().volume;
-    // The rim is 1 wide (r 19 to 20); the band is 3 wide, to r 22.
-    let lip = raise_band(&sh, Vec3::new(19.5, 0.0, 15.0), 3.0, 2.0, false).unwrap();
-    assert!(lip.validity().is_empty(), "{:?}", lip.validity());
-    let band = PI * (22.0 * 22.0 - 19.0 * 19.0) * 2.0;
-    let v = measure(&lip).unwrap().volume;
-    assert!(rel(v, v0 + band) < 1e-5, "{v} vs {}", v0 + band);
-    // The ring r 20 to 22 at z 15 faces down.
-    let mesh = lip.mesh(&MeshTolerance::chord(0.05)).unwrap();
-    let mut seen = 0;
-    for t in &mesh.triangles {
-        let Some([a, b, c]) = mesh.tri(t) else { continue };
-        let (m, n) = ((a + b + c) * (1.0 / 3.0), (b - a).cross(c - a));
-        let r = (m.x * m.x + m.y * m.y).sqrt();
-        if (m.z - 15.0).abs() < 1e-9 && r > 20.1 && r < 21.9 {
-            assert!(n.z < 0.0, "the underside faces up at r {r}: {n:?}");
-            seen += 1;
-        }
-    }
-    assert!(seen > 0, "no underside triangles");
-    // Both edges of the ring round at 0.1.
-    for at in [Vec3::new(20.0, 0.0, 15.0), Vec3::new(22.0, 0.0, 15.0)] {
-        let f = fillet(&lip, &[at], 0.1).unwrap();
-        assert!(f.validity().is_empty(), "{at:?}: {:?}", f.validity());
-    }
-    let both = fillet(&lip, &[Vec3::new(20.0, 0.0, 15.0), Vec3::new(22.0, 0.0, 15.0)], 0.1).unwrap();
-    assert!(both.validity().is_empty(), "{:?}", both.validity());
-}
-
-/// A band exactly as wide as the rim leaves no face beside it, and one whose far edge crosses the
-/// rim's other edge in places only leaves a face with no single side: both are refused by name.
-#[test]
-fn raise_band_refuses_a_band_as_wide_as_the_rim_and_one_that_crosses_it_in_part() {
-    let cup = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-    let sh = shell(&cup, &[Vec3::new(0.0, 0.0, 15.0)], 1.0).unwrap();
-    let r = raise_band(&sh, Vec3::new(19.5, 0.0, 15.0), 1.0, 2.0, false);
-    assert_eq!(r.err(), Some(KernelError::Lip(LipRefusal::BandFillsRim)));
-    // A tube with its bore off the axis: the wall is 5 wide at +x only.
-    let tube = Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![Loop2::circle(Vec2::new(10.0, 0.0), 5.0)] };
-    let tube = extrude(&Plane::XY, &[tube], 0.0, 15.0).unwrap().pop().unwrap();
-    let r = raise_band(&tube, Vec3::new(-10.0, 0.0, 15.0), 6.0, 2.0, false);
-    assert_eq!(r.err(), Some(KernelError::Lip(LipRefusal::BandCrossesRim)));
-    // Narrower than the narrowest part of the wall it still builds.
-    assert!(raise_band(&tube, Vec3::new(-10.0, 0.0, 15.0), 4.0, 2.0, false).is_ok());
-}
-
-/// #11436: a tilted cut leaves a rim of ellipses, which a band cannot follow; the flat rim still takes it.
-#[test]
-fn raise_band_on_a_sloped_rim_of_ellipses_is_refused_as_not_supported_yet() {
-    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 30.0), holes: vec![Loop2::circle(Vec2::ZERO, 22.0)] };
-    let ring = extrude(&Plane::XY, &[ring], 0.0, 20.0).unwrap().pop().unwrap();
-    let tilt = 20f64.to_radians();
-    let cut = Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::new(tilt.cos(), 0.0, -tilt.sin()), y: Vec3::Y };
-    let sloped = half_space(&ring, &cut, false).unwrap().0.unwrap();
-    let at = Vec3::new(-26.0, 0.0, 10.0 + 26.0 * tilt.tan());
-    let text = raise_band(&sloped, at, 1.5, 3.0, false).unwrap_err().to_string();
-    assert!(text.contains("not supported yet") && text.contains("ellipse"), "{text}");
-    assert!(raise_band(&ring, Vec3::new(-26.0, 0.0, 20.0), 1.5, 3.0, false).is_ok());
-}
-
-/// #21608: a shelled D, three sides of a 60 × 40 rectangle closed by an arc that meets them at
-/// sharp corners, bulging out (s = 1) or biting in (s = −1). The band's far edge moves the lines
-/// by the width and the arc's radius by it, so it closes where they cross. Both bands, inside and
-/// outside, add their area times the height and keep the counts of the lip's faces.
-#[test]
-fn raise_band_where_an_arc_meets_lines_at_sharp_corners() {
-    let (w, h, t) = (1.5, 2.0, 3.0);
-    let half = (20.0f64 / 30.0).atan();
-    let big = (30.0f64 * 30.0 + 20.0 * 20.0).sqrt();
-    for s in [1.0, -1.0] {
-        let cx = 30.0 * s;
-        let d_shape = Loop2 {
-            segs: vec![
-                Seg2::Line { a: Vec2::ZERO, b: Vec2::new(60.0, 0.0) },
-                Seg2::Line { a: Vec2::new(60.0, 0.0), b: Vec2::new(60.0, 40.0) },
-                Seg2::Line { a: Vec2::new(60.0, 40.0), b: Vec2::new(0.0, 40.0) },
-                Seg2::Arc { center: Vec2::new(cx, 20.0), radius: big, start: 20f64.atan2(-cx), sweep: 2.0 * s * half },
-            ],
-        };
-        let b = extrude(&Plane::XY, &[Region2 { outer: d_shape, holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-        let sh = shell(&b, &[Vec3::new(30.0, 20.0, 15.0)], t).unwrap();
-        let v0 = measure(&sh).unwrap().volume;
-        // The D moved in by d: lines y = d, x = 60 − d, y = 40 − d, and the circle of radius
-        // big − s·d meeting y = d at x₁; a rectangle from x₁, with the circle's segment beyond
-        // the chord x = x₁ added (bulging out) or taken away (biting in).
-        let area = |d: f64| {
-            let rho = big - s * d;
-            let x1 = cx - s * (rho * rho - (20.0 - d) * (20.0 - d)).sqrt();
-            let theta = 2.0 * ((20.0 - d) / rho).asin();
-            (60.0 - d - x1) * (40.0 - 2.0 * d) + s * rho * rho / 2.0 * (theta - theta.sin())
-        };
-        for outside in [false, true] {
-            let lip = raise_band(&sh, Vec3::new(30.0, 1.5, 15.0), w, h, outside).unwrap();
-            assert!(lip.validity().is_empty(), "s {s}, outside {outside}: {:?}", lip.validity());
-            let band = if outside { area(0.0) - area(w) } else { area(t - w) - area(t) };
-            let v = measure(&lip).unwrap().volume;
-            assert!(rel(v, v0 + band * h) < 1e-6, "s {s}, outside {outside}: {v} vs {}", v0 + band * h);
-            // The shell's 11 faces less the rim, the rim's rest, 4 walls on each side and the top;
-            // 4 new edges round the band's edge, 4 up from it and from the loop, 8 on the top.
-            assert_eq!((lip.face_count(), lip.edge_count(), lip.vertex_count()), (20, 44, 28), "s {s}, outside {outside}");
-            // A groove's profile is the same band: its area, as a slab 1 thick.
-            let (plane, region) = rim_band(&sh, Vec3::new(30.0, 1.5, 15.0), w, 0.0, outside).unwrap();
-            let slab = extrude(&plane, &[region], 0.0, 1.0).unwrap().pop().unwrap();
-            let want = if outside { area(0.0) - area(w) } else { area(t - w) - area(t) };
-            let got = measure(&slab).unwrap().volume;
-            assert!(rel(got, want) < 1e-6, "groove s {s}, outside {outside}: {got} vs {want}");
-        }
-    }
-}
-
-/// #21608: a shelled lens, two arcs of radius 25 about (±15, 0) meeting at sharp corners (0, ±20):
-/// the band's far edge closes where the two moved circles cross. Moved in by d, the lens is two
-/// segments of radius 25 − d on the chord x = 0. A band wider than 25 − 15 parts the circles
-/// at the corners, and is refused.
-#[test]
-fn raise_band_where_two_arcs_meet_at_sharp_corners() {
-    let (big, c, t, w, h) = (25.0f64, 15.0f64, 3.0, 1.5, 2.0);
-    let half = (20.0f64 / c).atan();
-    let lens = Loop2 {
-        segs: vec![
-            Seg2::Arc { center: Vec2::new(-c, 0.0), radius: big, start: -half, sweep: 2.0 * half },
-            Seg2::Arc { center: Vec2::new(c, 0.0), radius: big, start: PI - half, sweep: 2.0 * half },
-        ],
-    };
-    let b = extrude(&Plane::XY, &[Region2 { outer: lens, holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-    let sh = shell(&b, &[Vec3::new(0.0, 0.0, 15.0)], t).unwrap();
-    let v0 = measure(&sh).unwrap().volume;
-    let area = |d: f64| {
-        let rho = big - d;
-        let theta = 2.0 * ((rho * rho - c * c).sqrt() / rho).asin();
-        rho * rho * (theta - theta.sin())
-    };
-    let at = Vec3::new(10.0 - 1.5, 0.0, 15.0);
-    for outside in [false, true] {
-        let lip = raise_band(&sh, at, w, h, outside).unwrap();
-        assert!(lip.validity().is_empty(), "outside {outside}: {:?}", lip.validity());
-        let band = if outside { area(0.0) - area(w) } else { area(t - w) - area(t) };
-        let v = measure(&lip).unwrap().volume;
-        assert!(rel(v, v0 + band * h) < 1e-6, "outside {outside}: {v} vs {}", v0 + band * h);
-        // The shell's 7 faces less the rim, the rim's rest, 2 walls on each side and the top.
-        assert_eq!((lip.face_count(), lip.edge_count(), lip.vertex_count()), (12, 22, 14), "outside {outside}");
-    }
-    let text = raise_band(&sh, at, 11.0, h, true).unwrap_err().to_string();
-    assert!(text.contains("can't go round"), "{text}");
-}
-
-/// A plate shaped as two 20 × 20 squares joined by a neck 10 long and 4 wide, with a hole in one
-/// square. A band 1.5 wide along the outer loop still fits through the neck: it adds its area
-/// (840 − 591) times its height and 25 faces, 60 edges and 36 vertices. A band 3 wide moves the
-/// neck's two sides past each other, so its far edge crosses itself: refused.
-#[test]
-fn raise_band_refuses_a_band_whose_far_edge_crosses_itself_at_a_neck() {
-    let dumbbell = Loop2::polygon(&[
-        Vec2::new(0.0, -10.0),
-        Vec2::new(20.0, -10.0),
-        Vec2::new(20.0, -2.0),
-        Vec2::new(30.0, -2.0),
-        Vec2::new(30.0, -10.0),
-        Vec2::new(50.0, -10.0),
-        Vec2::new(50.0, 10.0),
-        Vec2::new(30.0, 10.0),
-        Vec2::new(30.0, 2.0),
-        Vec2::new(20.0, 2.0),
-        Vec2::new(20.0, 10.0),
-        Vec2::new(0.0, 10.0),
-    ]);
-    let plate = Region2 { outer: dumbbell, holes: vec![Loop2::circle(Vec2::new(10.0, 0.0), 3.0)] };
-    let plate = extrude(&Plane::XY, &[plate], 0.0, 5.0).unwrap().pop().unwrap();
-    let v0 = measure(&plate).unwrap().volume;
-    let at = Vec3::new(45.0, 0.0, 5.0);
-    let lip = raise_band(&plate, at, 1.5, 2.0, true).unwrap();
-    assert!(lip.validity().is_empty(), "{:?}", lip.validity());
-    let v = measure(&lip).unwrap().volume;
-    assert!(rel(v, v0 + 249.0 * 2.0) < 1e-6, "{v} vs {}", v0 + 249.0 * 2.0);
-    let counts = |b: &Body| (b.face_count(), b.edge_count(), b.vertex_count());
-    let (f, e, n) = counts(&plate);
-    assert_eq!(counts(&lip), (f + 25, e + 60, n + 36));
-    let text = raise_band(&plate, at, 3.0, 2.0, true).unwrap_err().to_string();
-    assert!(text.contains("crosses itself"), "{text}");
+    history.check(&kept, &[&body, &tool]).unwrap();
+    assert!(half_space(&body, &below, false).unwrap().0.is_none());
 }
 
 #[test]
@@ -3561,8 +3417,9 @@ fn arch_section(scale: f64, cuts: &[f64]) -> Loop2 {
 }
 
 /// A cut across a loft's wall over a spline passes the kernel's check however the spline is
-/// divided into spans (#22319). The sections are one arch at two sizes ([`arch_section`]), so the
-/// loft is the same body for every division of the arch. Each piece of a section used to be one
+/// divided into spans (#22319), the spans given as the one drawn curve they are. The sections are
+/// one arch at two sizes ([`arch_section`]), so the loft is the same body for every division of
+/// the arch. Each piece of a section used to be one
 /// unit of the wall's parameter whatever its length, so where pieces of different lengths met
 /// the wall's first derivative jumped, and the trim of a cut's edge that crossed that knot line
 /// turned its corner beside the line: with the arch in pieces of 1/4 and 3/4 of its parameter,
@@ -3583,7 +3440,9 @@ fn loft_wall_over_a_spline_takes_a_slanted_cut_however_the_spline_is_divided() {
     let mut left: Option<f64> = None;
     for cuts in divisions {
         let secs = [(Plane::XY, arch_section(1.0, cuts)), (Plane::XY.offset(30.0), arch_section(0.6, cuts))];
-        let (body, _) = validating(Validation::EachStep, || loft(&secs));
+        // The arch's pieces are one drawn curve, as the app says of a spline's spans (#17014).
+        let joins: Vec<bool> = secs.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0 && i + 1 < l.segs.len())).collect();
+        let (body, _) = validating(Validation::EachStep, || crate::loft_with_rails_joined(&secs, &joins, &[], crate::RailFit::Scale));
         let body = body.unwrap_or_else(|e| panic!("{cuts:?}: {e}"));
         // One wall over the arch, one on the line, and the two caps.
         assert_eq!(body.face_count(), 4, "{cuts:?}");
@@ -3941,6 +3800,44 @@ fn a_floor_arc_split_by_a_balls_seam_is_one_whole_edge() {
     }
 }
 
+/// The vertices inside an edge are where its pieces run on into each other, as [`whole_edge`]
+/// joins them (#18508): for the slot along y, where the ball's seam ends on the x = +5 arc,
+/// at its top; for the slot along x, where it ends on the +x floor arc and the -x floor arc's
+/// middle, `(±√150, 0, 15)` (the ball's section at z = 15 has radius √(12.5² − 2.5²)). A box
+/// has none. Each piece of the split +5 arc runs on at the seam's end only, its other end the
+/// slot's corner: [`RunningOn`] marks that one end of each.
+#[test]
+fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
+    let points = |b: &Body| -> Vec<Vec3> {
+        let record = b.record();
+        let mut out: Vec<Vec3> = running_on_vertices(b).into_iter().map(|v| Vec3::from(record.vertices[v as usize].point)).collect();
+        out.sort_by(|p, q| p.x.total_cmp(&q.x));
+        out
+    };
+    let top = 12.5 + (12.5f64 * 12.5 - 25.0).sqrt();
+    let along_y = slotted_ball(true);
+    let got = points(&along_y);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].dist(Vec3::new(5.0, 0.0, top)) < 1e-6, "{got:?}");
+    let floor = 150f64.sqrt();
+    let got = points(&slotted_ball(false));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].dist(Vec3::new(-floor, 0.0, 15.0)) < 1e-6 && got[1].dist(Vec3::new(floor, 0.0, 15.0)) < 1e-6, "{got:?}");
+    assert!(running_on_vertices(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).is_empty());
+
+    let ends = RunningOn::of(&along_y);
+    let record = along_y.record();
+    for y in [7.0407, -7.0407] {
+        let piece = edge_near(&along_y, Vec3::new(5.0, y, 21.5376));
+        let at_seam = record.edges[piece].vertices.map(|v| Vec3::from(record.vertices[v as usize].point).dist(Vec3::new(5.0, 0.0, top)) < 1e-6);
+        assert_eq!(at_seam.iter().filter(|x| **x).count(), 1, "y = {y}");
+        assert_eq!([ends.at(piece, 0), ends.at(piece, 1)], at_seam, "y = {y}");
+    }
+    let minus = edge_near(&along_y, Vec3::new(-5.0, 0.0, top));
+    assert_eq!([ends.at(minus, 0), ends.at(minus, 1)], [false, false], "the x = -5 arc ends at the slot's corners");
+    assert!(!ends.at(record.edges.len(), 0));
+}
+
 /// A real corner, two tangent arcs of different radii, and an authored split keep their edges
 /// apart, each stopped by the edge that is not a seam at their vertex (the arcs' by the line
 /// between their two sides); a cylinder's rim, split by the side's seams, is gathered whole and
@@ -3969,6 +3866,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(small, large);
     assert_eq!(whole_edge(&cam, small), vec![small]);
     assert_eq!(whole_edge(&cam, large), vec![large]);
+    // Where they meet stays a vertex: nothing on the cam runs on (#18508).
+    assert_eq!(running_on_vertices(&cam), Vec::<u32>::new());
     // Split Face on the block's +x side along z = 5 divides its vertical edges there.
     let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
     let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
@@ -3976,6 +3875,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(low, high);
     assert_eq!(whole_edge(&split, low), vec![low]);
     assert_eq!(whole_edge(&split, high), vec![high]);
+    // The split's ends on the side's edges stay vertices.
+    assert_eq!(running_on_vertices(&split), Vec::<u32>::new());
     // Split Face across a cylinder's side, through its axis: its rim's pieces stay apart at the
     // authored line, though the side's pieces are one surface.
     let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
@@ -3998,6 +3899,11 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
         let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(cut_pin.record(), *w as u32)).collect();
         assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "rim piece {e} gathers {whole:?} across the split at x = 0");
     }
+    // Where the split line crosses a rim stays a vertex; where a rim's pieces meet at the side's
+    // seam is none.
+    let r = cut_pin.record();
+    let joins: Vec<Vec3> = running_on_vertices(&cut_pin).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(!joins.is_empty() && joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
     // A whole rim is one closed edge, itself alone.
     let whole_rim = rim(&pin);
     assert_eq!(whole_rim.len(), 1);
@@ -4023,6 +3929,207 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     for &e in &ring {
         assert_eq!(whole_edge(&capped, e), ring, "ring {ring:?}");
     }
+}
+
+/// Two tubes of radius 40 mitred at a right angle on the plane x + z = 80 meet along an ellipse,
+/// smooth all round, that is concave on the inside of the bend (x > 0) and convex on the outside
+/// (x < 0). At (0, ±40, 80) the tubes are tangent: there the ellipse is two edges to the user,
+/// each half gathered whole, so a blend can take either on its own. Each tube is revolved from
+/// a profile lying where its seam is to be, the upright's through (0, 40, 80) and the level
+/// one's through (0, -40, 80), so the ellipse has its vertices at the tangent points (as a part
+/// another CAD made may have them) and each half ends on a seam.
+#[test]
+fn a_mitred_elbows_seam_is_two_edges_where_its_tubes_are_tangent() {
+    let rect = |u0: f64, u1: f64, v0: f64, v1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
+        holes: vec![],
+    };
+    // About the z axis, the profile on the y/z plane at y in [0, 40]: the seam at (0, 40, z).
+    let up = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let upright = revolve(&up, &[rect(0.0, 40.0, 0.0, 120.0)], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    // About the line y = 0, z = 80 along x, the profile on z = 80 at y in [-40, 0]: the seam at
+    // (x, -40, 80).
+    let flat = Plane { origin: Vec3::new(0.0, 0.0, 80.0), x: Vec3::X, y: -Vec3::Y };
+    let level = revolve(&flat, &[rect(-40.0, 80.0, 0.0, 40.0)], Vec2::ZERO, Vec2::X, 2.0 * PI).unwrap().pop().unwrap();
+    // The side x + z >= 80, past both tubes.
+    let outline = Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
+            Seg2::Line { a: Vec2::new(90.0, -10.0), b: Vec2::new(90.0, 130.0) },
+            Seg2::Line { a: Vec2::new(90.0, 130.0), b: Vec2::new(-50.0, 130.0) },
+        ],
+    };
+    let plane = Plane { y: Vec3::Z, ..Plane::XZ };
+    let beyond = extrude(&plane, &[Region2 { outer: outline, holes: vec![] }], -60.0, 60.0).unwrap().pop().unwrap();
+    let low = boolean(&upright, &beyond, BoolOp::Cut).unwrap().unwrap();
+    let high = boolean(&level, &beyond, BoolOp::Intersect).unwrap().unwrap();
+    let elbow = boolean(&low, &high, BoolOp::Union).unwrap().unwrap();
+    assert!(elbow.validity().is_empty(), "{:?}", elbow.validity());
+    let r = elbow.record();
+    let mitre: Vec<usize> =
+        (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
+    assert!(mitre.len() >= 2, "{mitre:?}");
+    let mut halves = std::collections::BTreeSet::new();
+    for &e in &mitre {
+        let whole = whole_edge(&elbow, e);
+        let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(r, *w as u32)).collect();
+        assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "piece {e} gathers {whole:?} past a tangent point");
+        halves.insert(whole);
+    }
+    assert_eq!(halves.len(), 2, "{halves:?}");
+    // A blend's tangent chain from either half stays on that half.
+    let s = 40.0 * 0.5f64.sqrt();
+    for pick in [Vec3::new(40.0, 0.0, 40.0), Vec3::new(-s, s, 80.0 + s)] {
+        let chain = tangent_chain_edges(&elbow, &[pick]).unwrap();
+        let pts: Vec<Vec3> = chain.iter().flat_map(|w| crate::heal::edge_points(r, *w as u32)).collect();
+        assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "the chain from {pick:?} is {chain:?}");
+    }
+    // The tangent points stay vertices.
+    let joins: Vec<Vec3> = running_on_vertices(&elbow).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
+}
+
+/// A boolean looks for creases that turn over ([`crate::blend::split_crease_flips`]) only on
+/// the edges it makes between faces that can touch there: a tee of unequal tubes and a rod with
+/// pins have none, so their joins build no form for the look; two equal tubes crossing, and a
+/// mitred elbow's ellipse, do.
+#[test]
+fn a_boolean_looks_for_crease_turns_only_where_its_faces_can_touch() {
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 60.0).unwrap();
+    let thin = cylinder(Vec3::new(-30.0, 0.0, 30.0), Vec3::X, 6.0, 60.0).unwrap();
+    let tee = boolean(&rod, &thin, BoolOp::Union).unwrap().unwrap();
+    assert!(crate::blend::crease_candidates(&tee).is_empty(), "{:?}", crate::blend::crease_candidates(&tee));
+    let mut pinned = rod.clone();
+    for i in 0..4 {
+        let a = f64::from(i) * PI / 2.0;
+        let d = Vec3::new(a.cos(), a.sin(), 0.0);
+        let pin = cylinder(d * 5.0 + Vec3::Z * (10.0 + 10.0 * f64::from(i)), d, 2.5, 20.0).unwrap();
+        pinned = boolean(&pinned, &pin, BoolOp::Union).unwrap().unwrap();
+        assert!(crate::blend::crease_candidates(&pinned).is_empty(), "pin {i}: {:?}", crate::blend::crease_candidates(&pinned));
+    }
+    let equal = cylinder(Vec3::new(-30.0, 0.0, 30.0), Vec3::X, 10.0, 60.0).unwrap();
+    let cross = boolean(&rod, &equal, BoolOp::Union).unwrap().unwrap();
+    assert!(!crate::blend::crease_candidates(&cross).is_empty());
+    let elbow =
+        mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap());
+    assert!(!crate::blend::crease_candidates(&elbow).is_empty());
+}
+
+/// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
+/// each as `upright` and `level` give them, joined.
+fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+    let outline = Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
+            Seg2::Line { a: Vec2::new(90.0, -10.0), b: Vec2::new(90.0, 130.0) },
+            Seg2::Line { a: Vec2::new(90.0, 130.0), b: Vec2::new(-50.0, 130.0) },
+        ],
+    };
+    let plane = Plane { y: Vec3::Z, ..Plane::XZ };
+    let beyond = extrude(&plane, &[Region2 { outer: outline, holes: vec![] }], -60.0, 60.0).unwrap().pop().unwrap();
+    let low = boolean(upright, &beyond, BoolOp::Cut).unwrap().unwrap();
+    let high = boolean(level, &beyond, BoolOp::Intersect).unwrap().unwrap();
+    boolean(&low, &high, BoolOp::Union).unwrap().unwrap()
+}
+
+/// A mitred elbow's ellipse is cut where its tubes are tangent, at (0, ±40, 80), however the
+/// tubes were made: from cylinders, whose seams cut the ellipse elsewhere and whose join leaves
+/// another vertex on it, or revolved with each tube's seam at one of those points. Each half,
+/// rounded or chamfered alone or with the other in one blend, is one face (the tubes' seams
+/// turned through one end of the half, its pieces joined), and Delete Face takes each off,
+/// both together giving back the elbow.
+#[test]
+fn a_mitred_elbows_halves_are_blended_and_deleted_as_one_face_each() {
+    let rect = |u0: f64, u1: f64, v0: f64, v1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
+        holes: vec![],
+    };
+    let up = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let flat = Plane { origin: Vec3::new(0.0, 0.0, 80.0), x: Vec3::X, y: -Vec3::Y };
+    let elbows = [
+        (
+            "cylinders",
+            mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap()),
+        ),
+        (
+            "seams at the tangent points",
+            mitred_elbow(
+                &revolve(&up, &[rect(0.0, 40.0, 0.0, 120.0)], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap(),
+                &revolve(&flat, &[rect(-40.0, 80.0, 0.0, 40.0)], Vec2::ZERO, Vec2::X, 2.0 * PI).unwrap().pop().unwrap(),
+            ),
+        ),
+    ];
+    for (name, elbow) in &elbows {
+        assert!(elbow.validity().is_empty(), "{name}: {:?}", elbow.validity());
+        let r = elbow.record();
+        let mitre: Vec<usize> =
+            (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
+        // vertices at both tangent points
+        for y in [40.0, -40.0] {
+            let tip = Vec3::new(0.0, y, 80.0);
+            assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "{name}: no vertex at {tip:?}");
+        }
+        let mids: Vec<Vec3> = mitre.iter().map(|&e| crate::heal::edge_points(r, e as u32)[2]).collect();
+        let volume = measure(elbow).unwrap().volume;
+        for size in [5.0, 12.0] {
+            for (what, picks, rounds) in [
+                ("inner", mids.iter().copied().filter(|p| p.x > 1e-6).collect::<Vec<_>>(), 1),
+                ("outer", mids.iter().copied().filter(|p| p.x < -1e-6).collect(), 1),
+                ("both", mids.clone(), 2),
+            ] {
+                for (kind, blended) in [("fillet", fillet(elbow, &picks, size)), ("chamfer", chamfer(elbow, &picks, size / 2.0))] {
+                    let at = format!("{name}, {what} {kind} of {size}");
+                    let b = blended.unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert!(b.validity().is_empty(), "{at}: {:?}", b.validity());
+                    let made: Vec<usize> = b
+                        .history()
+                        .unwrap_or_else(|| panic!("{at}: no history"))
+                        .faces
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.change == crate::history::Change::Generated)
+                        .map(|(i, _)| i)
+                        .collect();
+                    assert_eq!(made.len(), rounds, "{at}: {made:?}");
+                    for f in &made {
+                        let healed = delete_faces(&b, &[*f]).unwrap_or_else(|e| panic!("{at}, deleting face {f}: {e}"));
+                        assert!(healed.validity().is_empty(), "{at}, deleting face {f}: {:?}", healed.validity());
+                    }
+                    let healed = delete_faces(&b, &made).unwrap_or_else(|e| panic!("{at}, deleting all: {e}"));
+                    let got = measure(&healed).unwrap().volume;
+                    assert!(rel(got, volume) < 1e-6, "{at}, deleting all: volume {got}, the elbow's {volume}");
+                }
+            }
+        }
+    }
+}
+
+/// A round built fast and not proved stays unchecked through a boolean whose result has its
+/// edges cut where their crease turns over (a mitre between two tubes): the cut rebuilds the
+/// body, and the faces' certainty goes with them.
+#[test]
+fn a_crease_cut_keeps_an_operands_unchecked_round_unchecked() {
+    use crate::rigor::{Rigor, with_rigor};
+    // a tee low down on the upright tube, its quartic edge rounded fast
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap();
+    let arm = cylinder(Vec3::new(0.0, 0.0, 20.0), Vec3::Y, 15.0, 70.0).unwrap();
+    let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+    let level = cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap();
+    let (upright, elbow) = with_rigor(Rigor::Fast, || {
+        let upright = fillet(&tee, &[Vec3::new(0.0, 40.0, 35.0)], 2.0).unwrap();
+        let elbow = mitred_elbow(&upright, &level);
+        (upright, elbow)
+    });
+    assert!(!upright.unchecked_faces().is_empty(), "the round comes back unchecked");
+    let r = elbow.record();
+    for y in [40.0, -40.0] {
+        let tip = Vec3::new(0.0, y, 80.0);
+        assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "the mitre's edge is cut at {tip:?}");
+    }
+    let unchecked = elbow.unchecked_faces();
+    assert_eq!(unchecked.len(), upright.unchecked_faces().len(), "the round's faces stay unchecked: {unchecked:?}");
+    let blends = crate::rigor::blend_face_indices(r);
+    assert!(unchecked.iter().all(|f| blends.contains(f)), "unchecked {unchecked:?}, blend faces {blends:?}");
 }
 
 /// A round larger than a narrow concave round on its tangent chain is refused at once, naming
@@ -4516,4 +4623,46 @@ fn polyline_fraction_and_point_measure_by_length() {
     assert_eq!(polyline_fraction_at(&still, Vec3::new(0.0, 0.0, 0.0)), None);
     assert_eq!(polyline_point_at(&still, 0.5), None);
     assert_eq!(polyline_point_at(&line, f64::NAN), None);
+}
+
+#[test]
+fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
+    use solidcore_ops::{Error, OffsetRefusal};
+    use solidcraft_smlib::Error as SmError;
+    let refusal = |why| SmError::Refused(Error::OffsetRefused { face: Some(2), why });
+    let cases = [
+        (OffsetRefusal::Collapses { distance: -5.0, radius: 4.0 }, "less than 4 mm"),
+        (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
+        (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
+        (OffsetRefusal::FacesApart, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+    ];
+    for (why, expected) in cases {
+        let error = crate::offset_backend::refused("offset faces", None, refusal(why));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    let diagnostic = |why| SmError::RefusedWithDiagnostic { refusal: Error::OffsetRefused { face: Some(2), why }, diagnostic: "offset::test".into() };
+    for (why, expected) in [
+        (OffsetRefusal::Collapses { distance: -5.0, radius: 4.0 }, "less than 4 mm"),
+        (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
+        (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
+        (OffsetRefusal::FacesApart, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+    ] {
+        let error = crate::offset_backend::refused("offset faces", None, diagnostic(why.clone()));
+        assert!(error.to_string().contains(expected), "{error}");
+        let shell = crate::offset_backend::refused("shell", Some(2.0), diagnostic(why));
+        assert!(!shell.to_string().contains(expected), "{shell}");
+    }
+    let unresolved =
+        crate::offset_backend::refused("offset faces", None, refusal(OffsetRefusal::DistanceUnresolved { distance: 1e-10, resolution: 1e-6 }));
+    assert!(!unresolved.to_string().contains("smaller distance"), "{unresolved}");
+    assert!(unresolved.to_string().contains("below the body's resolution"), "{unresolved}");
+    // Only local face moves receive the new guidance; shell and draft retain their wording.
+    let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(OffsetRefusal::FacesApart));
+    assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");
+    let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
+    assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
+    let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
+    assert!(no_room.to_string().contains("the face moves in too far"), "{no_room}");
 }

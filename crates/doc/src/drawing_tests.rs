@@ -56,7 +56,7 @@ pub(crate) fn plate() -> Drawing {
     let (assembly, bolt_sheet) = (d.sheets[0].id, d.sheets[1].id);
     let mut add = |d: &mut Drawing, sheet, kind, place, settings, reference_shown_percent| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None, rotation: 0.0 })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -75,6 +75,7 @@ pub(crate) fn plate() -> Drawing {
         origin_feature: 1,
         edges: edges.map(String::from).to_vec(),
         centre: false,
+        end_of_first: None,
         path: Vec::new(),
     };
     let edge = |name: &str| ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: vec![3, 7] };
@@ -99,6 +100,7 @@ pub(crate) fn plate() -> Drawing {
             text,
             decimals: 1,
             override_text,
+            tolerance: None,
             last_good: None,
             from_model: None,
         })]);
@@ -1262,7 +1264,7 @@ fn paper_sketch_file() -> Value {
     let mut sketch = solidcraft_sketch::Sketch::new();
     let pts = [(15.0, 10.0), (55.0, 10.0), (55.0, 30.0), (15.0, 30.0)];
     for (i, (x, y)) in pts.into_iter().enumerate() {
-        sketch.add_point(solidcore_record::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
+        sketch.add_point(cad_values::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..4 {
         sketch.add_line_pts(i + 1, (i + 1) % 4 + 1, Some(&format!("l{i}"))).unwrap();
@@ -1291,7 +1293,7 @@ fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
     use solidcraft_sketch::{CurveKind, Sketch};
     let mut sketch = Sketch::new();
     for (x, y) in [(10.0, 10.0), (30.0, 20.0), (15.0, 15.0), (25.0, 20.0)] {
-        sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap();
+        sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap();
     }
     sketch
         .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
@@ -1714,7 +1716,7 @@ fn sheet_sketch_resolution_reads_source_values_without_changing_the_record_or_mo
     assert_eq!(solved.report.dof, 0);
     let (width, height) = sheet_rectangle_size(&solved.sketch);
     assert!((width - 40.0).abs() < 1e-6 && (height - 20.0).abs() < 1e-6);
-    assert_eq!(solved.sketch.points[1].pos, solidcore_record::Vec2::new(15.0, 10.0));
+    assert_eq!(solved.sketch.points[1].pos, cad_values::Vec2::new(15.0, 10.0));
     assert_eq!(solved.sketch.points[1].exprs, owner.sketches[0].sketch.points[1].exprs);
     assert_eq!(solved.sketch.constraints[0].param.as_deref(), Some("Width"));
     assert_eq!(doc.to_json(), before);
@@ -1944,7 +1946,7 @@ fn staged_sheet_sketch_edit_changes_only_the_given_drawing_not_the_source_design
     assert!((sheet_rectangle_size(&staged.sheet_sketch(41).unwrap().sketch).0 - 60.0).abs() < 1e-6);
     assert_eq!(doc.to_json(), source, "a staged Drawing operation never publishes to the source design");
     assert!(Arc::ptr_eq(doc.drawing(id).unwrap().sheet_sketch(41).unwrap(), &old_record));
-    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, solidcore_record::Vec2::ZERO);
+    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, cad_values::Vec2::ZERO);
     assert_eq!(staged.sheet_sketch(41).unwrap().owner, Owner::Sheet(staged.sheets[0].id));
 }
 
@@ -1954,7 +1956,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let mut d = bare();
     let mut payload = Sketch::new();
     for i in 1..80 {
-        payload.add_point(solidcore_record::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
+        payload.add_point(cad_values::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..1000 {
         d.sketches.push(Arc::new(SheetSketch {
@@ -1971,7 +1973,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let record = d.sheet_sketch(1000).unwrap().clone();
     let e = d
         .edit_sheet_sketch(&crate::Document::default(), 1000, |sketch| {
-            sketch.add_point(solidcore_record::Vec2::new(3.0, 4.0), Some("over_cap"))?;
+            sketch.add_point(cad_values::Vec2::new(3.0, 4.0), Some("over_cap"))?;
             Ok(())
         })
         .unwrap_err()
@@ -1983,7 +1985,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
 
 #[test]
 fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{Constraint, ConstraintKind as K, Sketch};
     let mut sk = Sketch::new();
     let line = sk.add_line(Vec2::new(20.0, 15.0), Vec2::new(60.0, 15.0), None, None, None).unwrap();
@@ -2000,6 +2002,9 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
     }
     sk.add_constraint(K::Radius { c: a, value: 5.0 }, None).unwrap();
@@ -2021,6 +2026,9 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
                 driven: false,
                 driven_param: None,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
             assert_eq!(sketch.constraints.len(), 707);
             assert_eq!(4 * sketch.constraints.len().pow(2) + sketch.constraints.len() - 1, 2_000_102);
@@ -2262,7 +2270,7 @@ fn sheet_fill_typed_caps_cover_zero_piece_holes_and_cumulative_identity_storage(
     let (doc, id, _) = w38d_record_fixture(false);
     let original = doc.drawing(id).unwrap();
     let mut holes = (**original).clone();
-    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![solidcore_record::Loop2 { segs: vec![] }; 129];
+    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![cad_values::Loop2 { segs: vec![] }; 129];
     assert!(holes.validate().unwrap_err().to_string().contains("128 holes"));
     let mut families = (**original).clone();
     let family = families.patterns[0].pattern.families[0].clone();
@@ -2325,7 +2333,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let CurveKind::Conic { rho, .. } = source.curves[0].kind else { panic!("missing authored conic") };
             assert!(rho > 0.0 && rho < 1.0 && 1.0 - rho < 1e-9);
             let pieces = source.exact_segs(0).unwrap();
-            let solidcore_record::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
+            let cad_values::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
             assert!(w < rho / (1.0 - rho), "precondition: shared conversion clamps the actual authored weight");
         } else {
             let CurveKind::Arc { c, a, b } = source.curves[0].kind else { panic!("missing authored arc") };
@@ -2334,7 +2342,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let authored = ((end - center).angle() - (start - center).angle()).rem_euclid(std::f64::consts::TAU);
             assert!(authored > 0.0 && authored <= 1e-12);
             let pieces = source.segs(0);
-            let solidcore_record::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
+            let cad_values::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
             assert!(sweep >= std::f64::consts::TAU, "precondition: shared conversion widens the actual noncoincident tiny arc");
         }
         let why = reopened.sheet_fill_profiles(&doc, 41).unwrap_err().to_string();
@@ -2356,6 +2364,7 @@ fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving
                 curve: record.sketch.curves[0].id.clone(),
                 x: None,
                 y: "x".into(),
+                z: None,
                 start: "0".into(),
                 end: "1".into(),
                 tolerance: 0.01,
@@ -2451,4 +2460,50 @@ fn current_version_drawing_direct_path_matches_round_trip_and_errors() {
     with_null_legacy["images"] = Value::Null;
     let restored = crate::blob::with_parts(parts.into_iter().collect(), || Drawing::from_json(&with_null_legacy.to_string())).unwrap();
     assert_eq!(restored, with_image);
+}
+
+/// The field names a derived `Deserialize` of a struct asks its deserializer for (serde's own
+/// list: renames applied, skipped fields left out).
+fn serde_fields<'a, T: serde::Deserialize<'a>>() -> Vec<&'static str> {
+    use serde::de::{self, Visitor};
+    struct Probe<'a>(&'a mut Vec<&'static str>);
+    impl<'de> de::Deserializer<'de> for Probe<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(de::Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            self.0.extend_from_slice(fields);
+            Err(de::Error::custom("fields read"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields = Vec::new();
+    let _ = T::deserialize(Probe(&mut fields));
+    fields
+}
+
+/// The streamed reader of a current drawing (`DrawingWire`, #21257) refuses any field it doesn't
+/// list, so a field a drawing saves and the reader misses makes every drawing that has it fail to
+/// open (`placed_symbols` and `centre_circles` were missed in two merges). Each field
+/// [`Drawing`] saves is one the reader reads, and the reader reads exactly [`RECORD_FIELDS`].
+#[test]
+fn the_streamed_reader_reads_every_field_a_drawing_saves() {
+    let mut wire = serde_fields::<DrawingWire>();
+    let drawing = serde_fields::<Drawing>();
+    assert!(!drawing.is_empty() && !wire.is_empty(), "serde lists both structs' fields");
+    let missed: Vec<_> = drawing.iter().filter(|f| !wire.contains(f)).collect();
+    assert!(missed.is_empty(), "Drawing saves {missed:?}, which DrawingWire doesn't read");
+    let mut record = RECORD_FIELDS.to_vec();
+    wire.sort_unstable();
+    record.sort_unstable();
+    assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
 }

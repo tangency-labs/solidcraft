@@ -57,6 +57,27 @@ fn body_count(path: &Path) -> Value {
 }
 
 #[test]
+fn run_results_prints_the_copy_link_check_warning() {
+    let dir = Scratch::new();
+    let source = dir.0.join("assembly.sc");
+    let destination = dir.0.join("copy.sc");
+    let script = dir.0.join("copy.json");
+    let mut assembly = solidcraft_engine::doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_engine::doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_engine::io::write_design(&assembly).unwrap()).unwrap();
+    std::fs::write(&script, json!({"commands": [{"command": "file.copy", "params": {"path": source, "destination": destination}}]}).to_string())
+        .unwrap();
+
+    let results = json_output(cli().arg("run").arg(&script).arg("--results").output().unwrap());
+    assert!(destination.is_file());
+    assert_eq!(
+        results[0]["warnings"],
+        json!(["The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."])
+    );
+}
+
+#[test]
 fn script_relative_keeps_script_files_beside_the_script_and_cli_files_in_the_callers_folder() {
     for (relative_input, reporting) in
         [(false, vec![]), (true, vec!["--results"]), (false, vec!["--timings"]), (true, vec!["--results", "--timings"])]
@@ -229,6 +250,9 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
         (&["--quality"][..], "--quality needs a value"),
         (&["--quality", "best"][..], "--quality must be standard, fine or finest, not `best`"),
         (&["--quality", "standard", "--quality", "best"][..], "--quality is given more than once"),
+        (&["second.json"][..], "run takes one script or design, and `second.json` is a second one"),
+        // The second file is named before `--params-file` is read, not a read error about it.
+        (&["second.json", "--params-file", "missing.json"][..], "run takes one script or design, and `second.json` is a second one"),
     ];
     for existing in [false, true] {
         let saved = dir.0.join(format!("{existing}.solidcraft"));
@@ -266,6 +290,12 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
             }
         }
     }
+    // A short option before the script is refused as one, not taken for the script.
+    let exported = dir.0.join("short.stl");
+    let output = cli().arg("run").arg("-o").arg(&exported).arg(&script).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run doesn't take -o"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!script_saved.exists() && !exported.exists());
 }
 
 #[test]
@@ -277,6 +307,9 @@ fn eval_and_inspect_reject_invalid_options_before_script_execution_or_reporting(
         (&["--in", "--quiet"][..], "--in needs a value"),
         (&["--out", "part.step"][..], "doesn't take --out"),
         (&["--unknown"][..], "doesn't take --unknown"),
+        // `eval edit.json part.sc` measured the script on an empty design: the design goes after --in.
+        (&["part.sc"][..], "takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in"),
+        (&["part.sc", "--params-file", "missing.json"][..], "takes one script or design, and `part.sc` is a second one"),
     ];
     for command in ["eval", "inspect"] {
         for existing in [false, true] {
@@ -719,7 +752,11 @@ fn snapshot_runs_its_script_on_the_in_design() {
         }
         Err(e) => panic!("{e}"),
     }
-    for (bad, says) in [(["--frobnicate", "1"], "doesn't take --frobnicate"), (["--width", "wide"], "--width must be 16 to 8192")] {
+    for (bad, says) in [
+        (["--frobnicate", "1"], "doesn't take --frobnicate"),
+        (["--width", "wide"], "--width must be 16 to 8192"),
+        (["second.json", "--no-grid"], "snapshot takes one script or design, and `second.json` is a second one"),
+    ] {
         let output = cli().arg("snapshot").arg(&base).arg("--out").arg(dir.0.join("x.png")).args(bad).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains(says), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1082,6 +1119,14 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
     assert!(consumed > 0 && remaining < limit);
     assert_eq!(limit, 200_000_000_000);
     assert_eq!(consumed + remaining, limit);
+    // The reply carries the same figures without `--debug`, beside the run's limits (#26189).
+    let usage = serde_json::from_slice::<Value>(&output.stdout).unwrap()["usage"].clone();
+    assert_eq!((&usage["fuel_consumed"], &usage["fuel_limit"]), (&json!(consumed), &json!(limit)), "{usage}");
+    assert_eq!((&usage["host_calls"], &usage["host_calls_limit"]), (&json!(2), &json!(300)), "{usage}");
+    // The fixture grows its memory by 2048 pages, past the 128 MiB default ceiling, of the 256 MiB it asks for.
+    let (peak, memory_limit) = (usage["memory_peak_bytes"].as_u64().unwrap(), usage["memory_limit_bytes"].as_u64().unwrap());
+    assert!(peak > 128 << 20 && peak <= memory_limit && memory_limit == 256 << 20, "{usage}");
+    assert!(usage["running_ms"].as_u64().unwrap() <= 80000 && usage["deadline_ms"] == 80000, "{usage}");
     let mut bom = vec![0xef, 0xbb, 0xbf];
     bom.extend(json!({"max_memory_mib":512}).to_string().as_bytes());
     std::fs::write(&policy, bom).unwrap();
@@ -1396,4 +1441,70 @@ fn run_param_refuses_malformed_arguments_before_anything_is_written() {
         assert!(!String::from_utf8_lossy(&output.stderr).trim().is_empty(), "{extra:?}");
         assert!(!out.exists(), "{extra:?} wrote a file");
     }
+}
+
+#[test]
+fn pulled_form_acceptance_reopens_as_the_same_editable_solid() {
+    let dir = Scratch::new();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/acceptance/forms_pulled_box.json");
+    let saved = dir.0.join("pulled-box.solidcraft");
+    let made = json_output(cli().arg("run").arg(recipe).arg("--save").arg(&saved).arg("--results").output().unwrap());
+    assert!(solidcraft_engine::io::is_design_container(&std::fs::read(&saved).unwrap()));
+
+    // The box starts on its top face, with point 0 at the negative X/Y corner.
+    let original = made[0]["points"].as_array().unwrap();
+    let pulled = made[1]["points"].as_array().unwrap();
+    assert_eq!(original.len(), 8);
+    assert_eq!(pulled.len(), 8);
+    assert_eq!(original[0], json!([-4.0, -4.0, 4.0]));
+    assert_eq!(pulled[0], json!([-4.0, -4.0, 5.0]));
+    assert_eq!(&pulled[1..], &original[1..]);
+    let faces = made[1]["faces"].as_array().unwrap();
+    assert_eq!(faces, made[0]["faces"].as_array().unwrap());
+    assert_eq!(faces.len(), 6);
+    assert!(faces.iter().all(|face| face.as_array().unwrap().len() == 4));
+    let feature = made[2]["feature"].as_u64().unwrap();
+
+    // Start a second CLI process from the saved design. Read its body before
+    // opening the Form for editing, since edit mode can roll the timeline back.
+    let inspect = dir.0.join("inspect.json");
+    std::fs::write(
+        &inspect,
+        json!({"commands": [
+            {"command":"inspect.measure","params":{}},
+            {"command":"model.body_features","params":{}},
+            {"command":"form.edit","params":{"feature":feature}},
+            {"command":"form.prototype.inspect","params":{}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let opened = json_output(cli().arg("run").arg(inspect).arg("--in").arg(saved).arg("--results").output().unwrap());
+    let saved_bodies = made[3]["bodies"].as_array().unwrap();
+    let rebuilt_bodies = opened[0]["bodies"].as_array().unwrap();
+    assert_eq!(saved_bodies.len(), 1);
+    assert_eq!(rebuilt_bodies.len(), 1);
+    let (a, b) = (&saved_bodies[0], &rebuilt_bodies[0]);
+    for body in [a, b] {
+        assert_eq!(body["closed"], true);
+        let volume = body["volume_mm3"].as_f64().unwrap();
+        assert!(volume.is_finite() && volume > 0.0);
+    }
+    for field in ["name", "faces", "edges", "vertices", "face_types"] {
+        assert_eq!(a.get(field).unwrap(), b.get(field).unwrap(), "{field} on reopen");
+    }
+    for field in ["volume_mm3", "area_mm2"] {
+        let expected = a[field].as_f64().unwrap();
+        let actual = b[field].as_f64().unwrap();
+        assert!((actual - expected).abs() <= expected.abs() * 1e-9, "{field} changed from {expected} to {actual}");
+    }
+    let history = opened[1]["bodies"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["body"], a["name"]);
+    assert_eq!(history[0]["features"], json!([{"id":feature,"name":"Pulled box"}]));
+    let edit = &opened[3];
+    assert_eq!(edit["active"], true);
+    assert_eq!(edit["editing_feature"], feature);
+    assert_eq!(edit["points"].as_array().unwrap(), pulled);
+    assert_eq!(edit["faces"].as_array().unwrap(), faces);
 }

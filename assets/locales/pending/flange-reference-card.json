@@ -1,0 +1,51 @@
+{
+  "ar": {
+    "sheet.flange.edge_angle": "تجاوز الزاوية",
+    "sheet.flange.edge_height": "تجاوز الارتفاع",
+    "sheet.flange.reference_edge": "{body} · الحافة {edge}",
+    "sheet.flange.segment": "المقطع {number}",
+    "sheet.flange.segment_range": "من / إلى"
+  },
+  "de": {
+    "sheet.flange.edge_angle": "Winkel überschreiben",
+    "sheet.flange.edge_height": "Höhe überschreiben",
+    "sheet.flange.reference_edge": "{body} · Kante {edge}",
+    "sheet.flange.segment": "Segment {number}",
+    "sheet.flange.segment_range": "Von / Bis"
+  },
+  "en": {
+    "sheet.flange.edge_angle": "Angle override",
+    "sheet.flange.edge_height": "Height override",
+    "sheet.flange.reference_edge": "{body} · edge {edge}",
+    "sheet.flange.segment": "Segment {number}",
+    "sheet.flange.segment_range": "From / To"
+  },
+  "he": {
+    "sheet.flange.edge_angle": "זווית מקומית",
+    "sheet.flange.edge_height": "גובה מקומי",
+    "sheet.flange.reference_edge": "{body} · קצה {edge}",
+    "sheet.flange.segment": "מקטע {number}",
+    "sheet.flange.segment_range": "מ־ / עד"
+  },
+  "ja": {
+    "sheet.flange.edge_angle": "角度の上書き",
+    "sheet.flange.edge_height": "高さの上書き",
+    "sheet.flange.reference_edge": "{body} · エッジ {edge}",
+    "sheet.flange.segment": "区間 {number}",
+    "sheet.flange.segment_range": "開始 / 終了"
+  },
+  "vi": {
+    "sheet.flange.edge_angle": "Góc riêng",
+    "sheet.flange.edge_height": "Chiều cao riêng",
+    "sheet.flange.reference_edge": "{body} · cạnh {edge}",
+    "sheet.flange.segment": "Đoạn {number}",
+    "sheet.flange.segment_range": "Từ / Đến"
+  },
+  "zh": {
+    "sheet.flange.edge_angle": "替代角度",
+    "sheet.flange.edge_height": "替代高度",
+    "sheet.flange.reference_edge": "{body} · 边 {edge}",
+    "sheet.flange.segment": "分段 {number}",
+    "sheet.flange.segment_range": "起点 / 终点"
+  }
+}

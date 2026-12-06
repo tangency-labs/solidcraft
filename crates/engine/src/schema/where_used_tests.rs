@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{PropagateParams, PropagateResult, WhereUsedParams, WhereUsedResult};
 use crate::Session;

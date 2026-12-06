@@ -43,6 +43,18 @@ pub fn route(path: &str) -> WriteTo {
     }
 }
 
+/// A design save needs a persistent destination. Disk handles are resolved by
+/// the asynchronous writer, including handles recalled from IndexedDB.
+pub fn design_save_route(path: &str) -> Result<WriteTo, &'static str> {
+    let target = route(path);
+    let valid = match target {
+        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/')),
+        WriteTo::Disk | WriteTo::Download => true,
+        WriteTo::Memory => false,
+    };
+    if valid { Ok(route(path)) } else { Err("this browser cannot keep a design at that path; use Save As to choose a file") }
+}
+
 /// The engine path of the design `name` kept under handle `id`.
 pub fn path(id: &str, name: &str) -> String {
     format!("{PREFIX}{id}/{name}")
@@ -217,11 +229,16 @@ pub fn upload_limit(extensions: &[&str]) -> Option<usize> {
 }
 
 /// The file type a Save As dialog offers for `name`: (description, MIME type, extension). A
-/// design is `.sc` unless the name already has an older design extension, which it keeps.
+/// design is `.sc` unless the name already has another design extension, which it keeps: a
+/// linked design file (`.scprt`, `.scasm`) is described by what it holds, as the desktop
+/// packages describe it.
 pub fn save_type(name: &str) -> (&'static str, &'static str, String) {
     let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("json") => ("Plain JSON design", "application/json", ".json".into()),
+        Some("scprt") => ("SolidCraft Part", "application/octet-stream", ".scprt".into()),
+        Some("scasm") => ("SolidCraft Assembly", "application/octet-stream", ".scasm".into()),
+        Some("scdwg") => ("SolidCraft Drawing", "application/octet-stream", ".scdwg".into()),
         Some(e) if solidcraft_engine::io::is_design_ext(e) => ("SolidCraft design", "application/octet-stream", format!(".{e}")),
         _ => ("SolidCraft design", "application/octet-stream", format!(".{}", solidcraft_engine::io::DESIGN_EXT)),
     }
@@ -700,6 +717,20 @@ mod tests {
     }
 
     #[test]
+    fn design_saves_require_persistent_routes() {
+        for path in ["/x/y.sc", "/upload/part.sc", "/tmp/script.sc", "/disk/", "/disk/id/folder/part.sc", "/opfs/folder/part.sc", "/opfs/"] {
+            assert!(design_save_route(path).is_err(), "{path}");
+        }
+        for (path, target) in [("/opfs/part.sc", WriteTo::Opfs), ("/downloads/part.sc", WriteTo::Download), ("/disk/18f-2a/part.sc", WriteTo::Disk)] {
+            assert_eq!(design_save_route(path), Ok(target));
+        }
+        // The disk writer must still check whether a syntactically valid handle
+        // is actually remembered. Do not reject handles just because they have
+        // not yet been recalled from IndexedDB.
+        assert_eq!(design_save_route("/disk/unknown/part.sc"), Ok(WriteTo::Disk));
+    }
+
+    #[test]
     fn only_unreferenced_handles_unused_for_long_are_forgotten() {
         let keep: std::collections::HashSet<String> = ["recent".to_string()].into();
         let day = 24.0 * 3600.0 * 1000.0;
@@ -802,6 +833,10 @@ mod tests {
         assert_eq!(save_type("Plate").2, ".sc");
         // A design opened under an older extension keeps it.
         assert_eq!(save_type("Plate.solidcraft").2, ".solidcraft");
+        // A linked design file keeps its extension and says what it holds.
+        assert_eq!(save_type("Plate.SCPRT"), ("SolidCraft Part", "application/octet-stream", ".scprt".to_string()));
+        assert_eq!(save_type("Frame.scasm"), ("SolidCraft Assembly", "application/octet-stream", ".scasm".to_string()));
+        assert_eq!(save_type("Frame.scdwg"), ("SolidCraft Drawing", "application/octet-stream", ".scdwg".to_string()));
     }
 
     #[test]

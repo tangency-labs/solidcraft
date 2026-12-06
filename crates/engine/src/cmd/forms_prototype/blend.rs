@@ -25,13 +25,13 @@ fn definition(object: &Object, file: &str) -> Definition {
     let mut cage = object.cage.clone();
     let (min, max) = cage.points.iter().fold(
         (
-            solidcore_record::Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-            solidcore_record::Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            solidcraft_kernel::api::record::Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            solidcraft_kernel::api::record::Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
         ),
         |(a, b), &p| {
             (
-                solidcore_record::Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)),
-                solidcore_record::Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)),
+                solidcraft_kernel::api::record::Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)),
+                solidcraft_kernel::api::record::Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)),
             )
         },
     );

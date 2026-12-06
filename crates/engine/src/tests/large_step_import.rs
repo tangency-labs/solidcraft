@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_doc::{FeatureKind, progress::Progress};
 
 use crate::*;
@@ -11,8 +11,8 @@ use crate::*;
 fn step_file(name: &str, count: usize) -> String {
     let bodies: Vec<_> = (0..count)
         .map(|i| {
-            let at = solidcore_record::Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
-            solidcraft_kernel::box_solid(at, at + solidcore_record::Vec3::new(10.0, 10.0, 10.0)).unwrap()
+            let at = solidcraft_kernel::api::record::Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
+            solidcraft_kernel::box_solid(at, at + solidcraft_kernel::api::record::Vec3::new(10.0, 10.0, 10.0)).unwrap()
         })
         .collect();
     let text = solidcraft_kernel::step_export(&bodies.iter().collect::<Vec<_>>(), name).unwrap();
@@ -231,6 +231,33 @@ fn raised_file_limits_let_larger_step_and_design_files_be_read() {
     let _ = limits::set_preferred(FileLimits::DEFAULT);
     assert_eq!(solidcraft_kernel::step_max_bytes(), 512 << 20, "the defaults put the parser's cap back");
     assert_eq!(solidcraft_kernel::iges_max_bytes(), 512 << 20, "the defaults put the IGES reader's cap back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #26631: a DXF or SVG drawing over its fixed 64 MB limit is refused before it is read, inserted
+/// or opened. The refusal names the file's size and that limit, and says that Largest file to
+/// open and `--max-file-size` don't change it: they raise only the limits above.
+#[test]
+fn a_drawing_over_its_limit_is_refused_with_its_size_and_the_limit() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-26631-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Sparse files, one byte over the limit: nothing is written, and a refusal reads nothing.
+    let over = solidcraft_io::MAX_DRAWING_BYTES as u64 + 1;
+    let mut s = Session::default();
+    for (cmd, name) in [("sketch.insert_dxf", "big.dxf"), ("sketch.insert_svg", "big.svg")] {
+        let path = dir.join(name);
+        std::fs::File::create(&path).unwrap().set_len(over).unwrap();
+        let path = path.to_string_lossy().to_string();
+        for (cmd, params) in [(cmd, json!({"path": path})), ("doc.open", json!({"path": path}))] {
+            let error = s.execute(cmd, &params).unwrap_err().to_string();
+            // 64 MiB and one byte is 65 MB as the limits round a size up; the limit is 64 MB.
+            assert!(
+                error.contains("file too large (65 MB;") && error.contains("the limit for DXF and SVG drawings is 64 MB"),
+                "{cmd} {name}: {error}"
+            );
+            assert!(error.contains("Largest file to open and --max-file-size don't change it"), "{cmd} {name}: {error}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

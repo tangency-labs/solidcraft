@@ -7,9 +7,9 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{CurveKind, Sketch};
 use solidcraft_kernel::planar as arcs;
 
@@ -546,13 +546,13 @@ impl Tracking {
 
     /// Where the horizontal through one reference meets the vertical through the other, when
     /// that point is within a few pixels of the cursor and is not either reference itself.
-    pub(crate) fn meeting(&self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Vec2> {
+    pub(crate) fn meeting(&self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Vec2> {
         self.meeting_of(sk, plane, proj, cursor).map(|m| m.at)
     }
 
     /// [`Self::meeting`] with the references it comes from: the one it is plumb with (same x)
     /// and the one it is level with (same y), each as the point a constraint can name (#20859).
-    pub(crate) fn meeting_of(&self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Meeting> {
+    pub(crate) fn meeting_of(&self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Meeting> {
         let ra = self.anchor.as_ref()?;
         let rb = self.previous.as_ref()?;
         let a = Self::point_of(sk, ra)?;
@@ -606,10 +606,37 @@ impl Tracking {
         end.map(|end| (anchor, end))
     }
 
+    /// The one horizontal or vertical guide that shows at `cursor`, as its reference point and
+    /// whether it is horizontal: None with no guide or with two (#25163). `at` is the sketch
+    /// point under `cursor` and `to` puts a sketch point on screen; the caller rules out the
+    /// crossing of two guides. A guide shows only within a few pixels of the cursor, so pulling
+    /// the cursor onto it is a snap.
+    pub(crate) fn single_guide(
+        &self,
+        sk: &Sketch,
+        proj: &Proj,
+        at: Vec2,
+        cursor: egui::Pos2,
+        to: &impl Fn(Vec2) -> Option<egui::Pos2>,
+    ) -> Option<(Vec2, bool)> {
+        if !at.x.is_finite() || !at.y.is_finite() {
+            return None;
+        }
+        let guide = |reference: &Option<TrackRef>| {
+            let from = reference.as_ref().and_then(|r| Self::point_of(sk, r))?;
+            to(from).filter(|p| proj.rect.contains(*p))?;
+            Self::axis_guide(from, at, cursor, to).map(|(from, end)| (from, end.y == from.y))
+        };
+        match (guide(&self.anchor), guide(&self.previous)) {
+            (Some(one), None) | (None, Some(one)) => Some(one),
+            _ => None,
+        }
+    }
+
     /// Follow the cursor: remember the reference under it and lay out the guides. With
     /// `points`, sketch points are references too (a drawing tool waits for a point);
     /// without, remembered points are let go.
-    fn update(&mut self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2, points: bool) {
+    fn update(&mut self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2, points: bool) {
         self.guide = None;
         self.remembered_guide = None;
         if !points {
@@ -670,7 +697,7 @@ impl Tracking {
             return;
         }
         // Near the crossing, both guides end on that point. Otherwise each reference keeps
-        // its own axis, and a single guide stays visual (it does not move the cursor).
+        // its own axis; a single guide pulls the cursor onto it (`single_guide`, #25163).
         if let Some(meet) = self.meeting(sk, plane, proj, cursor) {
             let span = |from: Vec2| to(from).zip(to(meet)).filter(|(a, b)| a.distance(*b) > 8.0).map(|_| (from, meet));
             self.guide = span(anchor);
@@ -689,7 +716,7 @@ impl Tracking {
 }
 
 /// Visual H/V tracking works before a tool's first click and while simply editing a sketch.
-/// The crossing of the two remembered references is also a snap. A single guide stays visual.
+/// The crossing of the two remembered references is also a snap, and so is a single guide.
 /// Existing snaps, picks and constraints retain their behaviour. While a drawing tool waits for
 /// a point, sketch points (ends, corners, free points) are references too, unless the Sketch
 /// preferences turn that off; idle hovering only wakes centres and midpoints (#9105).
@@ -742,7 +769,7 @@ mod tests {
 
     #[test]
     fn tracking_has_pixel_tolerance_and_only_spans_reference_to_cursor() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -780,7 +807,7 @@ mod tests {
 
     #[test]
     fn end_points_corners_and_free_points_start_guides_only_while_drawing() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -836,7 +863,7 @@ mod tests {
 
     #[test]
     fn two_recent_references_meet_and_a_third_drops_the_oldest() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -1076,10 +1103,12 @@ mod tests {
             arg: None,
         });
         let ctx = egui::Context::default();
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             show(&app, &painter, &proj);
         });
+        // Nothing is painted: drop the frame's texture changes.
+        output.textures_delta.clear();
         clear();
         let tk = solidcraft_theme::Tokens::view();
         let expected_stroke = Stroke::new(3.5, tk.sel_edge);

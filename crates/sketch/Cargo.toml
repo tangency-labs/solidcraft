@@ -19,7 +19,6 @@ name = "solve_profile"
 required-features = ["solver-profiling"]
 
 [dependencies]
-solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 harfrust = "0.12"
 solidcraft-geom = { workspace = true }
@@ -35,3 +34,4 @@ winreg = "0.56"
 
 [dev-dependencies]
 serde_json = { workspace = true }
+solidcraft-testkit = { workspace = true }

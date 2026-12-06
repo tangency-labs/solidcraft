@@ -14,13 +14,13 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
     SketchId,
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 /// Features read at most (a design with more is imported as solids).
 const MAX_FEATURES: usize = 2000;
@@ -40,22 +40,10 @@ pub struct NativeDesign {
     pub warnings: Vec<String>,
 }
 
-/// The design arenas of a decoded model, in wire form.
-pub(super) struct Arenas {
-    features: Vec<Value>,
-    sketches: HashMap<String, Value>,
-    entities: Vec<Value>,
-    constraints: Vec<Value>,
-    parameters: HashMap<String, Value>,
-    /// Each FreeCAD object's placement (by object name), a row-major 4 × 4 matrix. A body's
-    /// features are placed in it; a feature's stored shape is placed by its own.
-    pub(super) placements: HashMap<String, Mat4>,
-    /// The origin axis (origin, direction) a LinearPattern's `Direction` or a PolarPattern's
-    /// `Axis` names, by pattern object name: cadmpeg (0.6.6 and still 0.6.7) takes such an axis's
-    /// direction from the third column of its placement, where a FreeCAD origin axis runs along
-    /// the first.
-    pub(super) pattern_axes: HashMap<String, (Vec3, Vec3)>,
-}
+pub(super) use solidcraft_cadmpeg::DesignHistory as Arenas;
+
+/// Where a fillet or chamfer edge is: a point on it, in model coordinates, by the edge's id.
+type EdgePoint<'a> = dyn Fn(&str) -> Option<Vec3> + 'a;
 
 /// A row-major 4 × 4 placement matrix.
 pub(super) type Mat4 = [[f64; 4]; 4];
@@ -69,29 +57,6 @@ fn rotate(m: &Mat4, d: Vec3) -> Vec3 {
     let row = |r: &[f64; 4]| r[0] * d.x + r[1] * d.y + r[2] * d.z;
     Vec3::new(row(&m[0]), row(&m[1]), row(&m[2]))
 }
-
-impl Arenas {
-    pub(super) fn of(model: &cadmpeg_ir::document::Model) -> Result<Arenas, String> {
-        let wire = |e: serde_json::Error| format!("could not read the design history: {e}");
-        let list = |v: Value| match v {
-            Value::Array(a) => a,
-            _ => Vec::new(),
-        };
-        let by_id = |v: Vec<Value>| v.into_iter().filter_map(|x| Some((x.get("id")?.as_str()?.to_string(), x))).collect::<HashMap<_, _>>();
-        Ok(Arenas {
-            features: list(serde_json::to_value(&model.features).map_err(wire)?),
-            sketches: by_id(list(serde_json::to_value(&model.sketches).map_err(wire)?)),
-            entities: list(serde_json::to_value(&model.sketch_entities).map_err(wire)?),
-            constraints: list(serde_json::to_value(&model.sketch_constraints).map_err(wire)?),
-            parameters: by_id(list(serde_json::to_value(&model.parameters).map_err(wire)?)),
-            placements: HashMap::new(),
-            pattern_axes: HashMap::new(),
-        })
-    }
-}
-
-/// Where a fillet or chamfer edge is: a point on it, in model coordinates.
-pub(super) type EdgePoint<'a> = dyn Fn(&str) -> Option<Vec3> + 'a;
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)?.as_str()
@@ -136,8 +101,8 @@ fn operation(feature: &Value) -> Option<&Value> {
     if s(d, "definition") == Some("post_process") { d.get("operation") } else { Some(d) }
 }
 
-/// The design's history rebuilt as features. `edge_point` finds a point on a model edge.
-pub(super) fn rebuild(arenas: &Arenas, edge_point: &EdgePoint<'_>) -> Result<NativeDesign, String> {
+/// The design's history rebuilt as features.
+pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
     if arenas.features.len() > MAX_FEATURES {
         return Err(format!("{} features (at most {MAX_FEATURES} are rebuilt)", arenas.features.len()));
     }
@@ -154,7 +119,7 @@ pub(super) fn rebuild(arenas: &Arenas, edge_point: &EdgePoint<'_>) -> Result<Nat
     // object by its body's.
     let placed_edge = |edge: &str| -> Option<Vec3> {
         let object = edge.split_once('#')?.1.split(':').next()?;
-        let mut p = edge_point(edge)?;
+        let mut p = arenas.edge_points.get(edge).copied()?;
         if let Some(m) = arenas.placements.get(object) {
             p = apply(m, p);
         }
@@ -425,6 +390,7 @@ impl Builder {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
                 from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
@@ -468,6 +434,7 @@ impl Builder {
                 operation: op,
                 // FreeCAD places a Part box by its lowest corner, as `corner` is.
                 centred: false,
+                turn: None,
             },
             Some("cylinder") if whole("angle", TAU) => FeatureKind::Cylinder {
                 base: corner,
@@ -484,6 +451,7 @@ impl Builder {
                 top_radius: mm(len("radius2")?),
                 height: mm(len("height")?),
                 operation: op,
+                references: Vec::new(),
             },
             Some("sphere") if whole("latitude1", -FRAC_PI_2) && whole("latitude2", FRAC_PI_2) && whole("longitude", TAU) => {
                 FeatureKind::Sphere { center: corner, radius: mm(len("radius")?), operation: op }
@@ -555,6 +523,7 @@ impl Builder {
                 let dir = dir.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no direction"))?;
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Rectangular {
                         dir1: Dir(dir),
@@ -563,6 +532,10 @@ impl Builder {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,
@@ -592,6 +565,7 @@ impl Builder {
                 let axis = along.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no axis"))?;
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Circular {
                         origin: solidcraft_doc::point_expr(origin),
@@ -604,6 +578,8 @@ impl Builder {
                         reversed: false,
                         axis_ref: None,
                         axis_feature: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                     },
                     bodies: Vec::new(),
                     placements: Vec::new(),
@@ -694,6 +670,7 @@ impl Builder {
                     return Err(format!("{name}: a variable radius fillet is not rebuilt yet"));
                 }
                 FeatureKind::Fillet {
+                    faces: Vec::new(),
                     edge_radii: Vec::new(),
                     edges,
                     radius: mm(f(r, "radius").ok_or_else(|| format!("{name}: no radius"))?),

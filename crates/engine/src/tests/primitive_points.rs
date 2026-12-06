@@ -2,7 +2,8 @@
 //! follow parameter changes, and are refused when they cannot be read (user report: a cylinder
 //! with `base: ["basin_width/2", …]` silently landed at the origin).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;
@@ -604,4 +605,48 @@ fn hole_direction_turned_zero_names_the_direction() {
     let error = s.model.results.iter().find(|r| r.name == "H").and_then(|r| r.error.clone());
     let says = format!("{changed:?} {error:?}");
     assert!(says.contains("the direction is zero") && !says.contains("axis"), "{says}");
+}
+
+/// A Wedge (#23228) has the prismatoid volume `width / 6 (A0 + 4 Am + A1)` and a box's counts, or
+/// a triangular prism's when one span has no length; its sizes and corner follow parameters and
+/// survive a save; an unordered span and an apex are refused.
+#[test]
+fn wedge_measures_its_prismatoid_and_follows_parameters() {
+    let prismatoid = |[dx, dy, dz]: [f64; 3], wx: f64, wz: f64| dy / 6.0 * (dx * dz + (dx + wx) * (dz + wz) + wx * wz);
+    let counts = |s: &Session, body: &str| {
+        let m = solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap();
+        (m.volume, [m.faces, m.edges, m.vertices])
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "40 mm"}));
+    let wedge = json!({"length": "L", "width": 20, "height": 15, "top_x_min": 10, "top_x_max": 30, "top_z_min": 3, "top_z_max": 12,
+        "corner": ["L / 8", "-2", "7"], "body_name": "W"});
+    run(&mut s, "solid.wedge", wedge);
+    let (v, n) = counts(&s, "W");
+    assert!((v - prismatoid([40.0, 20.0, 15.0], 20.0, 9.0)).abs() < 1e-9 * v, "{v}");
+    assert_eq!(n, [6, 12, 8]);
+    let (lo, hi) = bbox(&s, "W");
+    assert!(near(lo, [5.0, -2.0, 7.0]) && near(hi, [45.0, 18.0, 22.0]), "{lo:?} {hi:?}");
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "60 mm"}));
+    let (v, _) = counts(&s, "W");
+    assert!((v - prismatoid([60.0, 20.0, 15.0], 20.0, 9.0)).abs() < 1e-9 * v, "{v}");
+    assert!(near(bbox(&s, "W").0, [7.5, -2.0, 7.0]));
+    let s2 = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((counts(&s2, "W").0 - v).abs() < 1e-9 * v);
+
+    // The top collapsed to the edge at x = 0: the right triangle 40 by 20, 15 thick.
+    let prism = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 0, "top_x_max": 0, "top_z_min": 0, "top_z_max": 15,
+        "body_name": "T"});
+    run(&mut s, "solid.wedge", prism);
+    let (v, n) = counts(&s, "T");
+    assert!((v - 6000.0).abs() < 1e-9 * v, "{v}");
+    assert_eq!(n, [5, 9, 6]);
+
+    let unordered = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 30, "top_x_max": 10, "top_z_min": 0, "top_z_max": 15});
+    let apex = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 5, "top_x_max": 5, "top_z_min": 5, "top_z_max": 5});
+    let features = s.doc.features.len();
+    for bad in [unordered, apex] {
+        assert!(s.execute("solid.wedge", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.features.len(), features, "a refused wedge adds no feature");
 }

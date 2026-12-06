@@ -10,7 +10,7 @@ When a kernel operation fails for a user, three things must reach whoever fixes 
 
 | Piece | Where | What it gives |
 |---|---|---|
-| `ErrorKind` | `crates/solidcore/src/error.rs` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 to 133 the blend classes, 200 and up offset. Codes never change meaning once released. |
+| `ErrorKind` | `crates/solidcore-failure/src/kind.rs`, re-exported as `solidcore::error::ErrorKind` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 and up the blend classes, 200 and up offset. Codes never change meaning once released; every code has its row in the registry `crates/solidcore-failure/kinds.txt`, and `ErrorKind::response()` says how a caller responds to each. |
 | `SolidError::operation()` | same | The `&'static str` path of the routine that failed (`"blend::fillet_executive::…"`). |
 | `SolidError::site()` | same, `Site` | The edge, face or vertex of the caller's body the failure is about, and the point, where the error names one. |
 | ops `Error` | `crates/solidcore-ops/src/error.rs` | What applications see. `status()` maps every `SolidError` to it. |
@@ -132,7 +132,7 @@ A `Missing` site is a defect unless the missing thing came from the caller.
 - A solve that stops with its numbers: a named cause that carries them (the residual, the tolerance, the iterations). It is a defect. `BlendFailure::StationDidNotConverge` is the model.
 - A refusal only where a separate check measures the fit. Then the refusal carries the fit.
 - A drop or an intersection that stops with no numbers: `Defect { why }` only when the site establishes that the stop is the kernel's fault (the inputs were proved fit, and the step still stopped).
-- Where the area's contract already names a refusal for the situation, the site keeps that refusal, or builds it. For code that calls the `ssi` crate, the surface-surface intersection's contract is one: a contact it cannot prove is refused by name, as `Tangent` (`docs/ssi.md` §1 and its refusals, `crates/ssi/src/lib.rs`). Such a contact is never a `Defect`.
+- Where the area's contract already names a refusal for the situation, the site keeps that refusal, or builds it. For code that calls the `patches` module of `solidcore-ssi`, the surface-surface intersection's contract is one: a contact it cannot prove is refused by name, as `Tangent` (`docs/ssi.md` §1 and its refusals, `crates/solidcore-ssi/src/patches.rs`). Such a contact is never a `Defect`.
 
 ### 4. What a `why` is
 
@@ -205,4 +205,4 @@ The reviewer checks four things:
 
 ## If you're stuck
 
-The code's fields come from `SolidError::kind`, `SolidError::operation` and `SolidError::site`: read their docs in `crates/solidcore/src/error.rs`. The entry format is the rig's README (`crates/solidcore/tests/kernel_cases/README.md`). If a failure replays differently in a fresh process, it is state-dependent (3.5, step 1): say so on the ticket and do not reduce it.
+The code's fields come from `SolidError::kind`, `SolidError::operation` and `SolidError::site`: read their docs in `crates/solidcore-kernel/src/error.rs`. The entry format is the rig's README (`crates/solidcore/tests/kernel_cases/README.md`). If a failure replays differently in a fresh process, it is state-dependent (3.5, step 1): say so on the ticket and do not reduce it.

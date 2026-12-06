@@ -128,11 +128,11 @@ fn encode_profile(curves: &[Curve]) -> Result<Vec<f64>, BackendError> {
     Ok(out)
 }
 
-/// Rounds turning as OCCT turns them, mitred: a mitre asked for, or the automatic turn where no
+/// Rounds turning as OCCT turns them, mitred: a mitre asked for (or first), or the automatic turn where no
 /// two picked edges meet (it only chooses a swept turn where two rounds meet at a side edge).
 fn mitred_turns(body: &Shape, points: &[[f64; 3]], turn: FilletTurn) -> Result<(), BackendError> {
     match turn {
-        FilletTurn::Mitre => Ok(()),
+        FilletTurn::Mitre | FilletTurn::MitreFirst => Ok(()),
         FilletTurn::Auto if !body.picked_edges_meet(points).map_err(failed)? => Ok(()),
         FilletTurn::Auto => unsupported("automatic turns where picked edges meet"),
         FilletTurn::Swept => unsupported("swept fillet turns"),
@@ -222,6 +222,7 @@ impl Modelling for Occt {
                 }
                 Shape::make_torus(xyz(center), [0.0, 0.0, 1.0], major, minor).map_err(failed)
             }
+            Primitive::Wedge { .. } => unsupported("a wedge"),
         }
     }
 
@@ -429,6 +430,10 @@ impl Modelling for Occt {
         unsupported("a helical sweep")
     }
 
+    fn swept_volume(&self, _body: &Shape, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Shape, BackendError> {
+        unsupported("a swept volume")
+    }
+
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Shape, BackendError> {
         // Two sections are a ruled skin on solidcore too (degree 1 across them); through more,
         // its skin's interpolation is its own.
@@ -473,6 +478,10 @@ impl Modelling for Occt {
         let pieces = crate::helix::loft_to_point_plan(plane, section, apex).map_err(refused)?;
         let curves = crate::smlib_sweeps::section_curves(plane, &pieces).map_err(refused)?;
         Shape::loft_to_point(&encode_profile(&curves)?, xyz(apex)).map_err(failed)
+    }
+
+    fn loft_to_point_tangent(&self, _plane: &Plane, _section: &Loop2, _apex: Vec3) -> Result<Shape, BackendError> {
+        unsupported("a loft to a point with a tangent tip")
     }
 }
 

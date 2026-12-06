@@ -4,10 +4,11 @@ use super::{HdrDecodeTask, HdrSource, HdrTaskPoll};
 use crate::job::{CancelToken, ErrorCode, JobError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::record::Vec3;
 use std::{
+    collections::VecDeque,
     f64::consts::{PI, TAU},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 fn invalid(message: impl Into<String>) -> JobError {
@@ -68,6 +69,7 @@ pub struct EnvironmentSource {
     source: Source,
     info: EnvironmentInfo,
     retained_bytes: u64,
+    prepared: Arc<OnceLock<PreparedEnvironment>>,
 }
 impl std::fmt::Debug for EnvironmentSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -97,12 +99,12 @@ impl EnvironmentSource {
             width: source.info().width,
             height: source.info().height,
             encoded_bytes: source.info().encoded_bytes,
-            source_sha256: format!("{:x}", Sha256::digest(source.encoded_bytes())),
+            source_sha256: source.sha256_hex().to_owned(),
             color_policy,
             rotation_rad,
             intensity,
         };
-        let value = Self { source: Source::Hdr(source), info, retained_bytes };
+        let value = Self { source: Source::Hdr(source), info, retained_bytes, prepared: Arc::new(OnceLock::new()) };
         value.validate()?;
         Ok(value)
     }
@@ -116,6 +118,7 @@ impl EnvironmentSource {
         let value = Self {
             source: Source::Sky(sky),
             retained_bytes: 0,
+            prepared: Arc::new(OnceLock::new()),
             info: EnvironmentInfo {
                 kind: "original_gradient_sky",
                 width: 512,
@@ -132,6 +135,12 @@ impl EnvironmentSource {
     }
     pub fn info(&self) -> &EnvironmentInfo {
         &self.info
+    }
+    pub fn hdr_source(&self) -> Option<&HdrSource> {
+        match &self.source {
+            Source::Hdr(source) => Some(source),
+            Source::Sky(_) => None,
+        }
     }
     pub fn validate(&self) -> Result<()> {
         if !self.info.rotation_rad.is_finite()
@@ -150,6 +159,13 @@ impl EnvironmentSource {
     pub fn prepare(&self, cancel: &CancelToken) -> Result<PreparedEnvironment> {
         self.validate()?;
         cancel.check()?;
+        if let Some(cached) = self.prepared.get() {
+            return Ok(cached.clone());
+        }
+        if let Some(cached) = cached_prepared_environment(&self.info) {
+            let _ = self.prepared.set(cached.clone());
+            return Ok(cached);
+        }
         let pixels = match &self.source {
             Source::Hdr(source) => {
                 let mut task = HdrDecodeTask::new(source.clone()).map_err(|e| invalid(e.to_string()))?;
@@ -183,7 +199,10 @@ impl EnvironmentSource {
                 out
             }
         };
-        PreparedEnvironment::new(self.info.width, self.info.height, pixels, cancel)
+        let prepared = PreparedEnvironment::new(self.info.width, self.info.height, pixels, cancel)?;
+        let _ = self.prepared.set(prepared.clone());
+        cache_prepared_environment(&self.info, &prepared);
+        Ok(prepared)
     }
 }
 
@@ -195,10 +214,11 @@ pub struct EnvironmentTexel {
     pub threshold: f32,
     pub alias: u32,
 }
+#[derive(Clone)]
 pub struct PreparedEnvironment {
     width: u32,
     height: u32,
-    texels: Vec<EnvironmentTexel>,
+    texels: Arc<Vec<EnvironmentTexel>>,
     preserves_positive_support: bool,
     luminance_integral: f64,
 }
@@ -363,7 +383,7 @@ impl EnvironmentBuilder {
         Ok(PreparedEnvironment {
             width: self.width,
             height: self.height,
-            texels: self.texels,
+            texels: Arc::new(self.texels),
             preserves_positive_support: self.preserves_positive_support,
             luminance_integral: self.luminance_integral,
         })
@@ -486,5 +506,145 @@ fn row_solid_angle(width: u32, height: u32, row: usize) -> f64 {
 /// Shared captured source, cheap to clone into queued jobs.
 pub type EnvironmentResource = Arc<EnvironmentSource>;
 
+const MAX_PREPARED_ENV_ENTRIES: usize = 4;
+const MAX_PREPARED_ENV_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CACHED_ENV_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreparedEnvKey {
+    kind: &'static str,
+    width: u32,
+    height: u32,
+    source_sha256: String,
+}
+
+impl PreparedEnvKey {
+    fn from_info(info: &EnvironmentInfo) -> Self {
+        Self { kind: info.kind, width: info.width, height: info.height, source_sha256: info.source_sha256.clone() }
+    }
+}
+
+struct PreparedEnvEntry {
+    key: PreparedEnvKey,
+    bytes: usize,
+    prepared: PreparedEnvironment,
+}
+
+#[derive(Default)]
+struct PreparedEnvCache {
+    entries: VecDeque<PreparedEnvEntry>,
+    total_bytes: usize,
+}
+
+impl PreparedEnvCache {
+    fn get(&mut self, key: &PreparedEnvKey) -> Option<PreparedEnvironment> {
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(index)?;
+        let prepared = entry.prepared.clone();
+        self.entries.push_back(entry);
+        Some(prepared)
+    }
+
+    fn insert(&mut self, key: PreparedEnvKey, bytes: usize, prepared: PreparedEnvironment) {
+        if bytes > MAX_CACHED_ENV_ENTRY_BYTES {
+            return;
+        }
+        if let Some(existing) = self.entries.iter().position(|entry| entry.key == key)
+            && let Some(removed) = self.entries.remove(existing)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        while self.entries.len() >= MAX_PREPARED_ENV_ENTRIES || self.total_bytes.saturating_add(bytes) > MAX_PREPARED_ENV_BYTES {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(PreparedEnvEntry { key, bytes, prepared });
+    }
+}
+
+fn prepared_env_cache() -> &'static Mutex<PreparedEnvCache> {
+    static CACHE: OnceLock<Mutex<PreparedEnvCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PreparedEnvCache::default()))
+}
+
+fn cached_prepared_environment(info: &EnvironmentInfo) -> Option<PreparedEnvironment> {
+    let key = PreparedEnvKey::from_info(info);
+    let Ok(mut cache) = prepared_env_cache().lock() else {
+        return None;
+    };
+    cache.get(&key)
+}
+
+fn cache_prepared_environment(info: &EnvironmentInfo, prepared: &PreparedEnvironment) {
+    let bytes = prepared.texels.len().saturating_mul(std::mem::size_of::<EnvironmentTexel>());
+    let key = PreparedEnvKey::from_info(info);
+    if let Ok(mut cache) = prepared_env_cache().lock() {
+        cache.insert(key, bytes, prepared.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod cache_tests {
+    use super::*;
+
+    fn sample_hdr(pixel: [u8; 4]) -> Vec<u8> {
+        let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
+        for _ in 0..8 {
+            bytes.extend_from_slice(&pixel);
+        }
+        bytes
+    }
+
+    #[test]
+    fn prepared_environment_hits_cache_for_same_content_and_invalidates_on_change() {
+        let bytes_a = sample_hdr([128, 64, 32, 130]);
+        let src_a1 = EnvironmentSource::hdr(bytes_a.clone(), 0.1, 1.0, true).unwrap();
+        let src_a2 = EnvironmentSource::hdr(bytes_a, 1.4, 2.5, true).unwrap();
+        assert_eq!(src_a1.info().source_sha256, src_a2.info().source_sha256);
+
+        let prep_a1 = src_a1.prepare(&CancelToken::default()).unwrap();
+        let prep_a2 = src_a2.prepare(&CancelToken::default()).unwrap();
+        assert!(std::ptr::eq(prep_a1.texels().as_ptr(), prep_a2.texels().as_ptr()));
+
+        let cancelled = CancelToken::default();
+        cancelled.cancel();
+        assert_eq!(src_a1.prepare(&cancelled).err().map(|err| err.code), Some(ErrorCode::Cancelled));
+
+        let bytes_b = sample_hdr([64, 128, 32, 130]);
+        let src_b = EnvironmentSource::hdr(bytes_b, 0.1, 1.0, true).unwrap();
+        let prep_b = src_b.prepare(&CancelToken::default()).unwrap();
+        assert!(!std::ptr::eq(prep_a1.texels().as_ptr(), prep_b.texels().as_ptr()));
+
+        let sky_a = EnvironmentSource::sky(SkyGradient::default(), 0.0, 1.0).unwrap();
+        let sky_a_rot = EnvironmentSource::sky(SkyGradient::default(), 0.9, 3.0).unwrap();
+        let sky_b = EnvironmentSource::sky(SkyGradient { zenith: [0.3, 0.4, 0.8], ..Default::default() }, 0.0, 1.0).unwrap();
+        let prep_sky_a1 = sky_a.prepare(&CancelToken::default()).unwrap();
+        let prep_sky_a2 = sky_a_rot.prepare(&CancelToken::default()).unwrap();
+        let prep_sky_b = sky_b.prepare(&CancelToken::default()).unwrap();
+        assert!(std::ptr::eq(prep_sky_a1.texels().as_ptr(), prep_sky_a2.texels().as_ptr()));
+        assert!(!std::ptr::eq(prep_sky_a1.texels().as_ptr(), prep_sky_b.texels().as_ptr()));
+    }
+
+    #[test]
+    fn prepared_env_cache_enforces_entry_and_byte_bounds() {
+        let mut cache = PreparedEnvCache::default();
+        let dummy = PreparedEnvironment::new(4, 2, vec![[1.0; 3]; 8], &CancelToken::default()).unwrap();
+        for idx in 0..8u32 {
+            let key = PreparedEnvKey { kind: "radiance_hdr", width: 4, height: 2, source_sha256: format!("{idx:064x}") };
+            cache.insert(key, 1024, dummy.clone());
+        }
+        assert_eq!(cache.entries.len(), MAX_PREPARED_ENV_ENTRIES);
+        assert_eq!(cache.total_bytes, MAX_PREPARED_ENV_ENTRIES * 1024);
+
+        let oversized_key = PreparedEnvKey { kind: "radiance_hdr", width: 4, height: 2, source_sha256: "f".repeat(64) };
+        cache.insert(oversized_key.clone(), MAX_CACHED_ENV_ENTRY_BYTES + 1, dummy);
+        assert!(cache.get(&oversized_key).is_none());
+    }
+}

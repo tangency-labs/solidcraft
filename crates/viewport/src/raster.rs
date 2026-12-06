@@ -2,7 +2,7 @@
 //! lines, rendered at 2× and downsampled for anti-aliasing.
 
 use crate::vec::Vec3Ops;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use crate::Camera;
 use crate::scene::{Rgb, SECTION_CAP, Scene, png};
@@ -193,8 +193,13 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
         // The closed solid bodies before the open ones, so the count is whole when an open body
         // asks it whether the cut there lies inside a body (as the viewport's `Cut::rest` reads
         // its stencil after `Cut::count`). Without a section, and for the glass (it blends), the
-        // scene's order stays: it settles ties between coplanar faces.
-        let mut meshes: Vec<&crate::SceneMesh> = scene.meshes.iter().filter(|m| m.glass() == pass.glass()).collect();
+        // scene's order stays: it settles ties between coplanar faces. A closed see-through body
+        // takes part in the solid pass too while a section is shown, for its cut face alone: the
+        // cut is material, drawn opaque and hatched like any closed body's (#20870); its faces
+        // are blended in the glass passes as without a section.
+        let cut_glass = |m: &crate::SceneMesh| m.glass() && m.closed && !scene.clip.is_empty();
+        let mut meshes: Vec<&crate::SceneMesh> =
+            scene.meshes.iter().filter(|m| m.glass() == pass.glass() || (!pass.glass() && cut_glass(m))).collect();
         if !pass.glass() && !scene.clip.is_empty() {
             meshes.sort_by_key(|m| !m.closed);
         }
@@ -280,6 +285,11 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                         if hid {
                             continue;
                         }
+                        // A see-through body in the solid pass draws only its cut face, which is
+                        // where the view ray sees it from inside.
+                        if !pass.glass() && sm.glass() && !inside {
+                            continue;
+                        }
                         // Where the cut lies inside a body, the cap hides all the section keeps
                         // on that view ray: an open body there (a sheet inside a cut solid) is
                         // not drawn, from either side (#4258).
@@ -299,9 +309,10 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                                 }
                             }
                             let n = (ns[0] * p0 + ns[1] * p1 + ns[2] * p2).normalized().unwrap_or(Vec3::Z);
-                            // A see-through body has no cut face: the interior already shows.
-                            // Nor has an open one: its back face is its other side, lit as it
-                            // is without a section (the viewport's `fs_solid_open`).
+                            // The glass passes draw no cut face: a see-through body's was drawn
+                            // in the solid pass. An open body has none: its back face is its
+                            // other side, lit as it is without a section (the viewport's
+                            // `fs_solid_open`).
                             let cut = !pass.glass() && sm.closed && !scene.clip.is_empty() && inside;
                             let exit = if cut { cut_at(at) } else { None };
                             if let Some(d) = cap_depth.get_mut(i).filter(|_| !pass.glass()) {
@@ -681,6 +692,7 @@ mod tests {
             closed: true,
             hatch: Default::default(),
             values: None,
+            motion_slot: 0,
         };
         let scene = Scene {
             meshes: vec![SceneMesh::solid(Arc::new(panel(5.0)), Rgb(0, 255, 0)), glass],
@@ -690,6 +702,7 @@ mod tests {
                 alpha: 1.0,
                 width: 1.4,
                 on_top: false,
+                motion_slot: 0,
             }],
             radius: 40.0,
             ..Default::default()
@@ -708,6 +721,7 @@ mod tests {
             alpha: 1.0,
             width: 1.4,
             on_top: false,
+            motion_slot: 0,
         };
         let mut cam = Camera { distance: 50.0, ..Default::default() };
         cam.set_view(StandardView::Front);
@@ -789,6 +803,7 @@ mod tests {
             alpha,
             width: 1.4,
             on_top: false,
+            motion_slot: 0,
         };
         let cam = Camera { distance: 50.0, fov: 0.0, ..Default::default() };
         // The blue of the line over the white background, at full strength and at half.
@@ -822,6 +837,7 @@ mod tests {
                     alpha: 1.0,
                     width: 1.2,
                     on_top: false,
+                    motion_slot: 0,
                 };
                 let (mut scene, cam) = close_view(sheet(tilt, 12.0), vec![edge], 1200.0, fov);
                 assert_eq!(red_pixels(&scene, &cam), 0, "fov {fov}, tilt {tilt}: the edge behind the sheet shows through it");
@@ -839,7 +855,7 @@ mod tests {
     fn edges_on_a_steep_face_draw_whole() {
         let tilt = 70f64.to_radians();
         let on = |x: f64, z: f64| Vec3::new(x, z * tilt.tan(), z);
-        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false };
+        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false, motion_slot: 0 };
         for fov in [0.0, 0.6] {
             for radius in [30.0, 1200.0] {
                 let lines = vec![
@@ -1006,6 +1022,46 @@ mod tests {
                 let above = Vec3::new(0.0, 10.0, top + 26.0);
                 assert!(!warm(pixel_at(&c, &cam, above)), "fov {fov}, {} planes: a cap above the block", clip.len());
             }
+        }
+    }
+
+    /// #20870: a see-through body's cut face is material, capped and hatched as a solid body's
+    /// is: every point of the cut shows the cap, orthographic and in perspective, a horizontal
+    /// cut seen from above shows its stripes at 45 degrees, and the walls the section keeps stay
+    /// see-through (the background shows through them).
+    #[test]
+    fn a_see_through_body_is_capped_and_hatched_like_a_solid_one() {
+        let body = |opacity: f32, clip: Vec<(Vec3, f64)>| Scene {
+            meshes: vec![SceneMesh {
+                opacity,
+                ..SceneMesh::solid(Arc::new(block(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0))), Rgb(150, 160, 175))
+            }],
+            radius: 40.0,
+            clip,
+            ..Default::default()
+        };
+        for opacity in [0.66f32, 0.2] {
+            for fov in [0.0f64, 0.5] {
+                let mut cam = Camera { distance: if fov > 0.0 { 60.0 / (fov * 0.5).tan() } else { 120.0 }, fov, ..Default::default() };
+                cam = cam.looking_from(Vec3::new(1.0, 0.5, 0.7));
+                let c = render(&body(opacity, vec![(Vec3::X, 0.0)]), &cam, 240, 240);
+                for y in (-18..19).step_by(4) {
+                    for z in (2..19).step_by(4) {
+                        let p = Vec3::new(0.0, f64::from(y), f64::from(z));
+                        assert!(warm(pixel_at(&c, &cam, p)), "opacity {opacity}, fov {fov}: no cap at {p:?}: {:?}", pixel_at(&c, &cam, p));
+                    }
+                }
+                // The kept top face, past the cut: blended over the background, so unlike the
+                // same pixel of the solid body.
+                let solid = render(&body(1.0, vec![(Vec3::X, 0.0)]), &cam, 240, 240);
+                let top = Vec3::new(-10.0, 0.0, 20.0);
+                assert_ne!(pixel_at(&c, &cam, top), pixel_at(&solid, &cam, top), "opacity {opacity}, fov {fov}: the kept top is see-through");
+            }
+            let mut cam = Camera { distance: 50.0, ..Default::default() };
+            cam.set_view(StandardView::Top);
+            let c = render(&body(opacity, vec![(Vec3::Z, 10.0)]), &cam, 160, 160);
+            let got = hatch_angle(&c.rgba, c.w, (80, 80), 24);
+            assert!(same_way(got, 45.0, 2.0), "opacity {opacity}: hatched at {got} degrees, not 45");
         }
     }
 

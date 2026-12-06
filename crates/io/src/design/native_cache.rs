@@ -38,13 +38,17 @@ fn evaluation() -> String {
     format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
 }
 
-/// The geometry kernel that computed a cache. A cache another kernel wrote (the C++ SMLib, which
-/// earlier builds could run on) is not this build's result: the kernels differ in tolerances and in
-/// what they refuse, so a design opened from it evaluates again.
-pub(super) const KERNEL: &str = "solidcore";
-
 pub(super) fn identity() -> Value {
-    json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build()])
+    identity_for_kernel(solidcraft_kernel::active_backend())
+}
+
+/// Keep the normal import identity unchanged and separate caches from other kernels.
+pub(super) fn identity_for_kernel(kernel: &str) -> Value {
+    if kernel == "solidcore" {
+        json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build()])
+    } else {
+        json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build(), kernel])
+    }
 }
 
 /// A 4 x 4 matrix as its 16 numbers, in storage order.
@@ -134,6 +138,9 @@ pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) ->
 /// note of what was left out is [`take_last_cache_partial`], and an error naming the body, its
 /// feature and why ([`take_last_cache_refusal`]) only when the final state holds it (#21610).
 pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file_space: usize, expanded_space: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    if solidcraft_kernel::persistent_cache_backend().is_none() {
+        return Err(invalid("model cache disabled after an explicit kernel override"));
+    }
     let encoded = Encoded::of(model, document)?;
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let max_payload = max_design();
@@ -336,12 +343,14 @@ const MESH_TAG: &[u8; 8] = b"SCMESH01";
 const MAX_MESH_HEADER: usize = 16 << 20;
 
 /// A mesh body's slice: the tag, the header's length (u32) and the header (JSON: the counts,
-/// colour and paint), then each vertex as three f64 and each triangle as three u32, little-endian.
+/// colour and paint), then each vertex as three f64, each triangle as three u32 and each fan
+/// diagonal as two u32, little-endian.
 fn encode_mesh_body(body: &solidcraft_kernel::Body) -> Option<Vec<u8>> {
     let (positions, triangles) = body.triangle_mesh()?;
     let normals = body.triangle_corner_normals()?;
+    let diagonals = body.fan_diagonals()?;
     let header =
-        serde_json::to_vec(&json!({"positions": positions.len(), "triangles": triangles.len(), "corner_normals": normals.len(), "color": body.color(), "paint": body.paint()}))
+        serde_json::to_vec(&json!({"positions": positions.len(), "triangles": triangles.len(), "corner_normals": normals.len(), "fan_diagonals": diagonals.len(), "color": body.color(), "paint": body.paint()}))
             .ok()?;
     if header.len() > MAX_MESH_HEADER {
         return None;
@@ -351,6 +360,7 @@ fn encode_mesh_body(body: &solidcraft_kernel::Body) -> Option<Vec<u8>> {
         .checked_mul(24)?
         .checked_add(triangles.len().checked_mul(12)?)?
         .checked_add(normals.len().checked_mul(72)?)?
+        .checked_add(diagonals.len().checked_mul(8)?)?
         .checked_add(12 + header.len())?;
     let mut out = Vec::with_capacity(size);
     out.extend_from_slice(MESH_TAG);
@@ -371,6 +381,11 @@ fn encode_mesh_body(body: &solidcraft_kernel::Body) -> Option<Vec<u8>> {
             out.extend_from_slice(&x.to_le_bytes());
         }
     }
+    for d in diagonals {
+        for i in d {
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+    }
     Some(out)
 }
 
@@ -387,53 +402,63 @@ fn decode_mesh_body(bytes: &[u8]) -> Option<solidcraft_kernel::Body> {
     if normals != 0 && normals != triangles {
         return None;
     }
+    let diagonals = count("fan_diagonals").unwrap_or(0);
     if triangles > solidcraft_kernel::MAX_TRIANGLES {
         return None;
     }
     // The counts must account for every byte, so nothing is allocated for data that is not there.
     let split = vertices.checked_mul(24)?;
     let normal_start = split.checked_add(triangles.checked_mul(12)?)?;
-    if normal_start.checked_add(normals.checked_mul(72)?)? != data.len() {
+    let diagonal_start = normal_start.checked_add(normals.checked_mul(72)?)?;
+    if diagonal_start.checked_add(diagonals.checked_mul(8)?)? != data.len() {
         return None;
     }
     let (coordinates, rest) = data.split_at_checked(split)?;
-    let (corners, shading) = rest.split_at_checked(triangles.checked_mul(12)?)?;
+    let (corners, rest) = rest.split_at_checked(triangles.checked_mul(12)?)?;
+    let (shading, rest) = rest.split_at_checked(normals.checked_mul(72)?)?;
+    let marked = rest.split_at_checked(diagonals.checked_mul(8)?)?.0;
     let f64_at = |c: &[u8], at: usize| c.get(at..at + 8)?.try_into().ok().map(f64::from_le_bytes);
     let u32_at = |c: &[u8], at: usize| c.get(at..at + 4)?.try_into().ok().map(u32::from_le_bytes);
-    let positions: Vec<solidcore_record::Vec3> = coordinates
+    let positions: Vec<solidcraft_kernel::api::record::Vec3> = coordinates
         .as_chunks::<24>()
         .0
         .iter()
-        .map(|c| Some(solidcore_record::Vec3::new(f64_at(c, 0)?, f64_at(c, 8)?, f64_at(c, 16)?)))
+        .map(|c| Some(solidcraft_kernel::api::record::Vec3::new(f64_at(c, 0)?, f64_at(c, 8)?, f64_at(c, 16)?)))
         .collect::<Option<_>>()?;
     let triangles: Vec<[u32; 3]> =
         corners.as_chunks::<12>().0.iter().map(|c| Some([u32_at(c, 0)?, u32_at(c, 4)?, u32_at(c, 8)?])).collect::<Option<_>>()?;
-    let normals: Vec<[solidcore_record::Vec3; 3]> = shading
+    let normals: Vec<[solidcraft_kernel::api::record::Vec3; 3]> = shading
         .as_chunks::<72>()
         .0
         .iter()
         .map(|c| {
-            let n = |offset| Some(solidcore_record::Vec3::new(f64_at(c, offset)?, f64_at(c, offset + 8)?, f64_at(c, offset + 16)?));
+            let n = |offset| Some(solidcraft_kernel::api::record::Vec3::new(f64_at(c, offset)?, f64_at(c, offset + 8)?, f64_at(c, offset + 16)?));
             Some([n(0)?, n(24)?, n(48)?])
         })
         .collect::<Option<_>>()?;
+    let diagonals: Vec<[u32; 2]> = marked.as_chunks::<8>().0.iter().map(|c| Some([u32_at(c, 0)?, u32_at(c, 4)?])).collect::<Option<_>>()?;
     let color: Option<[f32; 3]> = serde_json::from_value(header.get("color").cloned().unwrap_or(Value::Null)).ok()?;
     let paint: Option<solidcraft_kernel::Paint> = serde_json::from_value(header.get("paint").cloned().unwrap_or(Value::Null)).ok()?;
     if color.is_some_and(|c| c.iter().any(|x| !x.is_finite())) {
         return None;
     }
-    Some(solidcraft_kernel::mesh_body_with_normals(&positions, &triangles, &normals).ok()?.with_color(color).with_paint(paint))
+    Some(solidcraft_kernel::mesh_body_with_fan_diagonals(&positions, &triangles, &normals, &diagonals).ok()?.with_color(color).with_paint(paint))
 }
 
 /// A mesh body decoded is the one encoded: the same vertices, bit for bit, the same triangles,
-/// colour and paint.
+/// fan diagonals, colour and paint.
 fn same_mesh(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
     let (Some((pa, ta)), Some((pb, tb))) = (a.triangle_mesh(), b.triangle_mesh()) else { return false };
-    let bits = |p: &[solidcore_record::Vec3]| p.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
+    let bits = |p: &[solidcraft_kernel::api::record::Vec3]| p.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
     let normals = |body: &solidcraft_kernel::Body| {
         body.triangle_corner_normals().unwrap_or_default().iter().flatten().map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()]).collect::<Vec<_>>()
     };
-    ta == tb && bits(pa) == bits(pb) && normals(a) == normals(b) && a.color() == b.color() && a.paint() == b.paint()
+    ta == tb
+        && bits(pa) == bits(pb)
+        && normals(a) == normals(b)
+        && a.fan_diagonals().unwrap_or_default() == b.fan_diagonals().unwrap_or_default()
+        && a.color() == b.color()
+        && a.paint() == b.paint()
 }
 
 /// A body of the cache's payload, mesh or B-rep by the slice's tag.
@@ -462,7 +487,8 @@ impl<'a> BodyEncodeKey<'a> {
     fn of(b: &'a solidcraft_kernel::Body) -> Self {
         Self {
             is_mesh: b.is_mesh(),
-            record_ptr: std::ptr::from_ref(b.record()).addr(),
+            // The body's form (record, placed copy or another kernel's), no record made for it.
+            record_ptr: b.solid_id(),
             mesh_ptr: b.triangle_mesh().map_or(0, |(p, _)| p.as_ptr() as usize),
             size_bits: b.size().to_bits(),
             color_bits: b.color().map(|[r, g, bl]| [r.to_bits(), g.to_bits(), bl.to_bits()]),
@@ -690,6 +716,8 @@ impl Encoded {
             slices.push(json!([data.len(), bytes.len()]));
             data.extend_from_slice(bytes);
         }
+        let kernel =
+            solidcraft_kernel::persistent_cache_backend().ok_or_else(|| invalid("model cache disabled after an explicit kernel override"))?;
         let manifest = serde_json::to_vec(&Manifest {
             app: env!("CARGO_PKG_VERSION"),
             bodies: table,
@@ -697,7 +725,7 @@ impl Encoded {
             document: digest(document),
             evaluation: evaluation(),
             format: FORMAT,
-            kernel: KERNEL,
+            kernel,
             model: records,
             payload: digest(&data),
             producer: PRODUCER,
@@ -756,8 +784,9 @@ pub enum CacheStanding {
 /// that wrote it are not asked: another version of the same evaluation source computed the
 /// same model.
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
+    let kernel = solidcraft_kernel::persistent_cache_backend()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", KERNEL) && is("document", &digest(document))) {
+    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", kernel) && is("document", &digest(document))) {
         return None;
     }
     let ours =
@@ -771,6 +800,17 @@ thread_local! {
     pub(super) static VALIDATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many unique bodies `Encoded::of` sent through native/mesh encoding (tests count it).
     pub(super) static ENCODED_UNIQUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
+/// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
+/// build trusts no cache (its source could not be hashed) or its kernel keeps none.
+pub(super) fn import_store_identity() -> Option<String> {
+    let kernel = solidcraft_kernel::persistent_cache_backend()?;
+    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
+        return None;
+    }
+    Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,
@@ -863,6 +903,9 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
         bodies.push(b);
     }
     let records = manifest.get_mut("model").map(Value::take).ok_or_else(|| invalid("cached model"))?;
+    if solidcraft_kernel::persistent_cache_backend().is_none() {
+        return Err(invalid("model cache disabled after an explicit kernel override"));
+    }
     Ok((SavedModel { records, bodies }, standing))
 }
 
@@ -914,6 +957,7 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
             triangles: faces.iter().flatten().copied().collect(),
             color: entry.body.color(),
             corner_normals: entry.body.triangle_corner_normals().unwrap_or_default().iter().flatten().flat_map(|n| [n.x, n.y, n.z]).collect(),
+            fan_diagonals: Default::default(),
         };
         validate_mesh(&displayed)?;
         preview.meshes.push(displayed);

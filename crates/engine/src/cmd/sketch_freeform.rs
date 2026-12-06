@@ -1,10 +1,11 @@
 //! Trim and Break on free-form curves. Split the exact spans at the boundaries of the selected
-//! piece. The remaining intervals of a spline each form one editable control spline.
+//! piece. The remaining intervals of a spline each form one editable control spline, and those of
+//! an ellipse one conic (inside one quarter) or one rational control spline.
 
 use serde_json::{Value, json};
-use solidcore_record::brep::{Curve as RecordCurve, Frame};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Frame};
+use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, Nurbs, Shape, Sketch};
 
 use super::sketch_modify::{Boundary, boundary_points, pin, support};
@@ -84,8 +85,8 @@ impl Geometry {
 
 /// Crossings of exact free-form spans. The record keeps each Bézier or rational conic bounded
 /// to its own knot domain, so crossings on another span's continuation are excluded.
-fn recorded(seg: &Seg2, cmd: &str) -> Result<solidcore_record::brep::Curve> {
-    solidcraft_kernel::curves::seg_curve(seg, &solidcore_record::Plane::XY)
+fn recorded(seg: &Seg2, cmd: &str) -> Result<solidcraft_kernel::api::record::brep::Curve> {
+    solidcraft_kernel::curves::seg_curve(seg, &solidcraft_kernel::api::record::Plane::XY)
         .map_err(|error| bad(cmd, error.to_string()))?
         .ok_or_else(|| bad(cmd, "invalid curve span"))
 }
@@ -232,7 +233,7 @@ fn add_pieces(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
                 CurveKind::Conic { a: prev, b: to, apex: x, rho: w / (1.0 + w) }
             }
             Seg2::Bezier { n, p } => {
-                let k = (n as usize).clamp(1, solidcore_record::MAX_BEZIER_DEGREE);
+                let k = (n as usize).clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE);
                 let mut pts = vec![prev];
                 for q in p.iter().take(k).skip(1) {
                     pts.push(sk.add_point(*q, None)?);
@@ -409,7 +410,11 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let ends = curve.kind.ends();
     let construction = curve.construction;
-    let join_spans = points.is_none() && matches!(curve.kind, CurveKind::Spline { .. });
+    // Each kept interval is one curve: a spline's spans join into one spline, and an ellipse's
+    // quarters (conics) into one rational spline. An interval inside one quarter of an ellipse
+    // stays the conic it is.
+    let spline = matches!(curve.kind, CurveKind::Spline { .. });
+    let ellipse = matches!(curve.kind, CurveKind::Ellipse { .. });
     let mut bounds = Vec::new();
     if !closed {
         bounds.push((0.0, ends.map(|e| e.0)));
@@ -443,7 +448,7 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
             Geometry::Rational(curve) => made.push(sketch_rational::add_interval(sk, curve, [*a, *b], *start, *end, construction, cmd)?),
             Geometry::Spans(segs) => {
                 let sub = span(segs, *a, *b);
-                if join_spans {
+                if spline || (ellipse && sub.len() > 1) {
                     made.push(add_spline(sk, &sub, *start, *end, construction, cmd)?);
                 } else {
                     made.extend(add_pieces(sk, &sub, *start, *end, construction)?);

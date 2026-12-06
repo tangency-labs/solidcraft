@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::expr::{Kind, Value};

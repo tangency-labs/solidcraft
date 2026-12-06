@@ -17,8 +17,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::expr::Kind;
 use crate::{DocError, Expr, Result};
@@ -45,7 +45,7 @@ pub fn within_profile_size(v: f64) -> bool {
 pub const MIN_PROFILE_DIMENSION: f64 = 0.01;
 /// How far from vertical (radians) a member's line may lean and still count as vertical for its
 /// orientation ([`member_axes`]).
-pub const VERTICAL_TOLERANCE: f64 = solidcraft_kernel::FRAME_VERTICAL_TOLERANCE;
+pub const VERTICAL_TOLERANCE: f64 = solidcraft_feature_frames::frames_route::FRAME_VERTICAL_TOLERANCE;
 
 /// A built-in profile and its dimensions (mm). `Option` dimensions take a default worked out from
 /// the profile's size ([`Profile::filled`] says which).
@@ -256,8 +256,13 @@ impl ProfileSpec {
 
     /// The spec of a standard size: its kind and each dimension with its unit.
     pub fn of_size(size: &sizes::StandardSize) -> ProfileSpec {
+        ProfileSpec { size: Some(size.name.clone()), ..ProfileSpec::of_profile(&size.profile) }
+    }
+
+    /// The spec of a profile: its kind and each dimension as a number with its unit.
+    pub fn of_profile(profile: &Profile) -> ProfileSpec {
         let mut dims = BTreeMap::new();
-        if let serde_json::Value::Object(o) = serde_json::to_value(&size.profile).unwrap_or_default() {
+        if let serde_json::Value::Object(o) = serde_json::to_value(profile).unwrap_or_default() {
             for (name, v) in o {
                 if let Some(x) = v.as_f64() {
                     let unit = if dimension_kind(&name) == Kind::Angle { "deg" } else { "mm" };
@@ -265,7 +270,7 @@ impl ProfileSpec {
                 }
             }
         }
-        ProfileSpec { kind: size.profile.kind().to_string(), dims, size: Some(size.name.clone()) }
+        ProfileSpec { kind: profile.kind().to_string(), dims, size: None }
     }
 }
 
@@ -444,7 +449,7 @@ pub enum TrimTarget {
     /// A face of a body, flat or curved: the end is run on past it and cut by the face's
     /// surface, extended; the piece holding the member's middle is kept.
     Surface { surface: crate::ObjectRef },
-    /// A body that is not a member: the end is run on past it and coped to it (a solid cut out
+    /// A body, a member's too: the end is run on past it and coped to it (a solid cut out
     /// of the member, a surface body cutting it); the piece holding the member's middle is kept.
     Body { body: crate::BodyName },
 }
@@ -1067,7 +1072,7 @@ pub fn mirrored(region: &Region2) -> Region2 {
 /// looking back from its end. `None` for a direction of no length. The kernel's member axes take
 /// world +Z as up; another up axis turns the world so that it is +Z and `across` is +X, and back.
 pub fn member_axes(d: Vec3, angle: f64, up: UpAxis) -> Option<(Vec3, Vec3)> {
-    let axes = |d| solidcraft_kernel::member_axes(d, angle).ok().flatten();
+    let axes = |d| solidcraft_feature_frames::frames_route::member_axes(d, angle).ok().flatten();
     if up.is_z() {
         return axes(d);
     }
@@ -1166,9 +1171,18 @@ pub fn member_groups(kind: &crate::FeatureKind) -> Vec<MemberGroup> {
     }
 }
 
-/// Check the combinations this first grouped placement model can represent. Flat Frame Members
-/// retain every Auto/corner/pair option; a grouped frame is independent straight sketch lines.
-/// Refuse an unsupported combination rather than dropping a saved finishing or path setting.
+/// Whether grouped frame member `kind` is built as one frame, its corners finished across its
+/// groups: it has groups and a corner type or corner overrides. A grouped frame with neither builds
+/// each group on its own ([`group_features`]), as it always has.
+pub fn groups_joined(kind: &crate::FeatureKind) -> bool {
+    matches!(kind, crate::FeatureKind::FrameMember { groups, corner, corners, .. } if !groups.is_empty() && (!corner.is_none() || !corners.is_empty()))
+}
+
+/// Check the combinations grouped placement can represent. Flat Frame Members retain every
+/// Auto/corner/pair option; a grouped frame is straight sketch lines, its corners finished across
+/// its groups when it has a corner type or overrides ([`groups_joined`]): then its groups share one
+/// section, so they must agree on Mirror (turn a group instead). Refuse an unsupported combination
+/// rather than dropping a saved finishing or path setting.
 pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
     let crate::FeatureKind::FrameMember {
         groups,
@@ -1201,11 +1215,14 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
     if !pairs.is_empty() {
         return Err(invalid("not supported yet: frame member groups with point pairs; use a separate Frame Member for pairs"));
     }
-    if !corner.is_none() || !corners.is_empty() {
-        return Err(invalid("not supported yet: frame member groups with joined corners; use corner none without corner overrides"));
+    let joined = !corner.is_none() || !corners.is_empty();
+    if joined && groups.iter().any(|g| g.mirror != groups.first().is_some_and(|f| f.mirror)) {
+        return Err(invalid(
+            "not supported yet: corners between mirrored and unmirrored frame member groups; turn the group with `angle` instead of mirroring it",
+        ));
     }
-    if *flip || *fit_ends || *coped || gap.is_some() {
-        return Err(invalid("not supported yet: frame member groups with flip, fit_ends, coped or gap; use separate Frame Members for finishing"));
+    if !joined && (*flip || *fit_ends || *coped || gap.is_some()) {
+        return Err(invalid("frame member groups take flip, fit_ends, coped and gap only with a corner type or corner overrides"));
     }
     if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || angle.is_some() || *mirror || body_name.is_some() {
         return Err(invalid("frame member groups keep lines and placement inside each group, not beside groups"));
