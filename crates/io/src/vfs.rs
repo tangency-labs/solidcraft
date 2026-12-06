@@ -5,6 +5,15 @@
 
 use std::io::{Error, ErrorKind, Result};
 
+/// File metadata returned by [`stat`] / [`design_path_stat`]: whether the path names a regular
+/// file and its modification-time/size stamp (`None` when the platform keeps no times, as on
+/// wasm32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub is_file: bool,
+    pub stamp: Option<(std::time::SystemTime, u64)>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -52,6 +61,13 @@ mod imp {
         touched();
         let meta = std::fs::metadata(path).ok()?;
         Some((meta.modified().ok()?, meta.len()))
+    }
+    /// Single metadata lookup returning both the regular-file check and modification stamp.
+    pub fn stat(path: &str) -> Result<FileStat> {
+        check(path)?;
+        touched();
+        let meta = std::fs::metadata(path)?;
+        Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -168,6 +184,10 @@ mod imp {
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {
         None
+    }
+    /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
+    pub fn stat(path: &str) -> Result<FileStat> {
+        FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -930,6 +950,12 @@ pub fn design_path_is_file(path: &str, design: Option<&str>) -> Option<bool> {
 /// nothing of the disk or the network.
 pub fn design_path_stamp(path: &str, design: Option<&str>) -> Option<(std::time::SystemTime, u64)> {
     design_path_refusal(path, design).is_none().then(|| stamp(path)).flatten()
+}
+
+/// [`stat`] of a path a design names; `None` when [`design_path_refusal`] refuses it, which asks
+/// nothing of the disk or the network.
+pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileStat>> {
+    design_path_refusal(path, design).is_none().then(|| stat(path))
 }
 
 /// A font read may also use Windows' installed-font folders. This grant applies
