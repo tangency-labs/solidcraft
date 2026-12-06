@@ -2231,3 +2231,37 @@ fn rectangular_pattern_direction_picks_never_fall_into_entities() {
     assert_eq!(d.inputs[0].items, vec![entity], "origin point on line must not be added to Entities");
     assert_eq!(d.inputs[2].items, vec![Sel::SketchCurve { id: bottom_line, sketch: None }]);
 }
+
+/// #27166: at high zoom the offset arrow's tip leaves the viewport. The field used to hang from
+/// the tip and get clamped to a viewport edge, under the floating controls and out of reach; it
+/// now stays at the arrow's base, over the geometry being offset.
+#[test]
+fn offset_field_stays_by_its_base_when_the_tip_leaves_the_view() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[-5,-0.185],"p1":[5,0.185]})).unwrap();
+    h.settle();
+    // Zoom in hard: the default 2 mm offset then reaches far past the viewport.
+    h.call("ui.camera", json!({"target":[0,0,0],"distance":1.0}));
+    h.settle();
+    h.step(&json!({"start":"sketch.offset"})).unwrap();
+    h.step(&json!({"click":{"sketch":[0,-0.185]}})).unwrap();
+    h.settle();
+
+    // The repro's shape: at this zoom a 2 mm arrow leaves the viewport on either side, while
+    // the base stays on-screen.
+    let view = h.app.viewport.rect.expect("viewport rect");
+    let proj = crate::viewport::projection(&h.app, view);
+    let v3 = |x: f64, y: f64, z: f64| solidcraft_engine::kernel::api::Vec3::new(x, y, z);
+    let base = proj.to_screen(v3(0.0, -0.185, 0.0)).expect("base projects");
+    assert!(view.contains(base), "the repro needs the arrow base on-screen, got {base:?} in {view:?}");
+    for side in [-2.0, 2.0] {
+        let tip = proj.to_screen(v3(0.0, -0.185 + side, 0.0)).expect("tip projects");
+        assert!(!view.contains(tip), "the repro needs a 2 mm arrow to leave the viewport, got {tip:?} in {view:?}");
+    }
+
+    // The field stays inside the view, by the base it offsets from.
+    let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the distance field");
+    assert!(view.contains_rect(field), "the field must stay inside the viewport: {field:?} in {view:?}");
+    assert!(field.expand(150.0).contains(base), "the field must stay by the arrow's base, not at a clamped viewport edge: {field:?}, base {base:?}");
+}
