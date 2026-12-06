@@ -343,6 +343,19 @@ pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
     Ok(true)
 }
 
+fn validate_distance_request(p: Point3, want: f64) -> Result<()> {
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "point not finite"));
+    }
+    if !(want.is_finite() && want >= 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the bound asked for is finite and not negative",
+        ));
+    }
+    Ok(())
+}
+
 /// A certified lower bound in the parameters used by a surface-point solve.
 /// Curve-bounded wrappers evaluate their basis at the same parameters. A STEP
 /// wrapper does so only for kinds whose STEP evaluation is their native evaluation;
@@ -354,7 +367,8 @@ pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// Cancellation, missing dependencies and preparation failures during certification.
+/// An invalid query point or requested bound, cancellation, missing dependencies and
+/// preparation failures during certification.
 pub fn surface_solve_distance_lower_bound(
     k: &Kernel,
     surface: &Surface,
@@ -362,6 +376,7 @@ pub fn surface_solve_distance_lower_bound(
     point: Point3,
     want: f64,
 ) -> Result<Option<f64>> {
+    validate_distance_request(point, want)?;
     let mut surface = surface;
     for _ in 0..crate::surface::surface::p2::MAX_GEOMETRY_NESTING {
         surface = match surface.kind() {
@@ -399,15 +414,19 @@ pub fn surface_solve_distance_lower_bound(
 
 /// The distance to the whole affine plane is a lower bound for any of its domains.
 /// For its axes x,y and origin o the exact bound is |(p-o).(x cross y)|/|x cross y|.
-/// The difference, cross and dot round by at most gamma_10 * 6 S X Y;
-/// the denominator is bounded above by its rounded length plus cross-product error.
+/// With `S` bounding the largest component of `p-o`, the six triple products of the
+/// difference, cross and dot round by at most `gamma_10 * 6 S X Y` in total.
+/// The denominator is bounded above by its rounded length plus cross-product error.
 /// `None` when the axes are not proved independent or the bound is not finite.
 #[must_use]
 pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point3) -> Option<f64> {
     let at = plane.position();
     let (o, x, y) = (at.origin(), at.x_axis(), at.y_axis());
     let (xs, ys) = (x.max_dimension(), y.max_dimension());
-    let size = 2.0 * p.max_dimension().max(o.max_dimension());
+    let offset = p - o;
+    // Each stored coordinate difference rounds once. Widen its magnitude to bound
+    // the exact displacement, even when both world coordinates are large.
+    let size = round_up(offset.max_dimension());
     let n = x.cross(y);
     let n_err = gamma(2) * 2.0 * xs * ys * 3.0_f64.sqrt();
     let n_lo = n.length() * (1.0 - gamma(4)) - n_err;
@@ -415,7 +434,7 @@ pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point
         return None;
     }
     let n_hi = round_up(n.length() * (1.0 + gamma(4)) + n_err);
-    let dot = (p - o).dot(n).abs();
+    let dot = offset.dot(n).abs();
     let err = gamma(10) * 6.0 * size * xs * ys;
     let lo = round_down(round_down(dot - err) / n_hi * (1.0 - gamma(1)));
     lo.is_finite().then_some(lo.max(0.0))
@@ -460,15 +479,7 @@ pub fn surface_distance_lower_bound(
     p: Point3,
     want: f64,
 ) -> Result<f64> {
-    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-        return Err(SolidError::invalid_input(OP, "point not finite"));
-    }
-    if !(want.is_finite() && want >= 0.0) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "the bound asked for is finite and not negative",
-        ));
-    }
+    validate_distance_request(p, want)?;
     let (pieces, slack) = pieces_about(k, surf, uv_box, p)?;
     let want_net = want + slack;
     let mut made = pieces.len();
@@ -1628,6 +1639,46 @@ mod tests {
             (3.0 * (1.0 - 1e-3)..=3.0 + 1e-12).contains(&least),
             "{least}"
         );
+    }
+
+    #[test]
+    fn solve_distance_refuses_invalid_queries_before_certifying_the_surface() {
+        let k = Kernel::default();
+        let surface = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::ZERO,
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        for (point, want) in [
+            (Point3::new(f64::NAN, 0.0, 0.0), 1.0),
+            (Point3::ZERO, f64::INFINITY),
+            (Point3::ZERO, -1.0),
+        ] {
+            assert!(matches!(
+                surface_solve_distance_lower_bound(&k, &surface, &domain, point, want),
+                Err(SolidError::InvalidInput { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn translating_a_plane_and_point_preserves_the_distance_certificate() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let bound = |x| {
+            let origin = Point3::new(x, 0.0, 0.0);
+            let plane = Plane::new(origin, Vec3::X, Vec3::Y, Vec2::new(1.0, 1.0), &domain);
+            plane_distance_lower_bound(&plane, Point3::new(x, 0.0, 2.0)).unwrap()
+        };
+        // At both placements the point is exactly two units above the XY plane,
+        // so the certificate must exclude a target of one and must not exceed two.
+        let local = bound(0.0);
+        assert!(local > 1.0 && local <= 2.0);
+        assert_eq!(bound(1e15), local);
     }
 
     #[test]
