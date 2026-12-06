@@ -2491,6 +2491,9 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                     .flatten()
                     .flat_map(|normal| [normal.x, normal.y, normal.z])
                     .collect(),
+                // The placed body's diagonals name the same vertices as its triangles, so the
+                // link keeps them and the copy draws the same edges (#26924).
+                fan_diagonals: body.body.fan_diagonals().unwrap_or_default().iter().flat_map(|d| d.iter().copied()).collect(),
             };
             Some((body, mesh))
         })

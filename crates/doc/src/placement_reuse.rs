@@ -1002,6 +1002,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
+        triangle_edge_bodies: _,
         user_materials,
         appearances,
         body_components,
@@ -1145,12 +1146,13 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
                 a == b
                     && meshes.len() == other.len()
                     && meshes.iter().zip(other).all(|(a, b)| {
-                        let crate::MeshData { name, positions, triangles, corner_normals, color } = a;
+                        let crate::MeshData { name, positions, triangles, corner_normals, fan_diagonals, color } = a;
                         *name == b.name
                             && *color == b.color
                             && Arc::ptr_eq(positions, &b.positions)
                             && Arc::ptr_eq(triangles, &b.triangles)
                             && Arc::ptr_eq(corner_normals, &b.corner_normals)
+                            && Arc::ptr_eq(fan_diagonals, &b.fan_diagonals)
                     })
             }
             (

@@ -4301,3 +4301,32 @@ fn inserting_a_design_with_a_stale_polygon_record_reports_the_note_every_time() 
     assert!(warns_about_polygon(&reopened), "reopened assembly: {reopened}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn save_as_says_when_the_link_check_stops_at_its_limit_as_opening_the_copy_does() {
+    let dir = folder("save-as-link-check-limit");
+    let source = dir.join("assembly.sc");
+    let mut assembly = solidcraft_doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_io::write_design(&assembly).unwrap()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": source}));
+
+    for (command, filename) in [("file.save_as", "copy.sc"), ("file.save", "other.sc")] {
+        let copy = dir.join(filename);
+        let saved = run(&mut s, command, json!({"path": copy}));
+        let warning = saved["link_warning"].as_str().unwrap_or_else(|| panic!("{command}: {saved}"));
+        assert_eq!(
+            warning,
+            format!("The link check for {filename} reached its limit. No cycle was found in the links checked. You can continue using the design.")
+        );
+        assert_eq!(saved["warnings"].as_array().and_then(|w| w.last()), Some(&saved["link_warning"]), "{saved}");
+        let reopened = run(&mut Session::default(), "doc.open", json!({"path": copy}));
+        assert_eq!(reopened["link_warning"], saved["link_warning"], "{reopened}");
+    }
+    // The file it is already on was checked when it was opened or saved there.
+    let again = run(&mut s, "file.save", json!({}));
+    assert!(again.get("link_warning").is_none() && again.get("warnings").is_none(), "{again}");
+    let _ = std::fs::remove_dir_all(dir);
+}
