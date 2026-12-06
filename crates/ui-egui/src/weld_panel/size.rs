@@ -1,6 +1,6 @@
 //! The Size section: the sketch on top, then one labelled row per size the weld takes now.
 use super::*;
-use crate::tool_form::{Content, Field, Report};
+use crate::tool_form::Field;
 
 use solidcraft_panel_layout::form::weld::{SizeRow, SizeSection};
 
@@ -10,6 +10,7 @@ fn equal_leg(source: &str, by_leg: bool) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+#[allow(dead_code)]
 pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> {
     let (source, letter) = if state.size_by_leg { (&state.size.z, tr!("ui.weld.dim.a")) } else { (&state.size.a, tr!("ui.weld.dim.z")) };
     let value = equal_leg(source, state.size_by_leg)?;
@@ -62,10 +63,11 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
         (_, "z2") => "Leg on the second part",
         (_, "h") if face == Face::Concave => "Face depth",
         (_, "h") => "Face height",
-        (WeldType::Fillet, "s") => "Penetration depth",
+        (WeldType::Fillet, "s") => "Throat with penetration",
         (_, "s") => "Depth",
         (_, "d") => "Diameter",
         (WeldType::Surfacing, "w") => "Row width",
+        (WeldType::Surfacing, "n") => "Layers (multiple passes)",
         (_, "w") => "Width",
         (WeldType::Surfacing, "o") => "Overlap between rows",
         (_, "o") => "Toe overlap",
@@ -85,6 +87,8 @@ fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
         (WeldType::Butt, "s") => "3",
         (WeldType::Butt, "o") => "2",
         (WeldType::Surfacing, "w") => "6",
+        (WeldType::Surfacing, "n") => "1",
+        (WeldType::Edge, "w") => "both edges",
         (WeldType::Surfacing, "o") => "half a row",
         _ => "",
     }
@@ -231,11 +235,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             WeldType::Fillet => {
                 if state.legs_unequal() {
                     render(sink, [Field::hint("legs_hint", "A leg left empty takes the equal size shown in its box.")]);
-                } else if let Some(hint) = leg_hint(state) {
-                    let rows = [Report::Note("equal_leg".into(), hint)];
-                    render(sink, [Field::content("equal_leg", Content::Report(&rows))]);
                 }
-                render(sink, [Field::hint("size_fits", "Too large for the joint? The largest size that fits is used.")]);
             }
             WeldType::Butt => {
                 render(

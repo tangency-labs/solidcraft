@@ -42,7 +42,7 @@ fn standard(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 
 /// What sits on the reference line: the side, the contour, the size and the type.
 fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, event: &mut WeldPanelEvent, reveal: bool) {
-    if sided(state.weld_type) {
+    if sided(state) {
         side_choice(sink, state, "symbol_side", "Weld on", &["weld:symbol:side:arrow", "weld:symbol:side:other", "weld:symbol:side:both"]);
     }
     if finished(state.weld_type) {
@@ -165,27 +165,16 @@ fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     render(sink, [Field::hint("symbol_tail_hint", "Only the process is drawn in the tail yet. The rest is kept with the weld.")]);
 }
 
-/// The weld's symbol, defined by rows. Closed until asked for; a click on the pinned symbol
-/// opens it and brings it into view.
+/// The weld's symbol, defined by rows: the body of the symbol editor's own window
+/// ([`symbol_window`]), which a click on the pinned symbol opens.
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
-    let asked = state.symbol_requested.swap(false, std::sync::atomic::Ordering::Relaxed);
-    if asked {
-        state.symbol_open = true;
-    }
-    group_titled(host, "symbol", "Symbol", |sink| {
+    let asked = false;
+    let title = format!("Define weld · {} · {}", state.number, tr(state.weld_type.info().label));
+    group_titled(host, "symbol", &title, |sink| {
         // why the drawing under the panel is not the whole symbol, where it cannot say so itself
         let undrawn = symbol::undrawn(state);
         if let Some(reason) = undrawn.filter(|reason| state.symbol_open || *reason == "ui.weld.symbol.legs_unavailable") {
             render(sink, [Field::hint("symbol_undrawn", tr(reason))]);
-        }
-        let title = format!("Define weld · {} · {}", state.number, tr(state.weld_type.info().label));
-        render(
-            sink,
-            [Field::accessory("symbol_open", crate::tool_form::Accessory::Disclosure { label: &title, expanded: &mut state.symbol_open })
-                .target("weld:symbol")],
-        );
-        if !state.symbol_open {
-            return;
         }
         standard(sink, state);
         render(
@@ -195,14 +184,14 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 "The symbol is drawn under the panel as these rows are set. It is the same record as the bead.",
             )],
         );
-        render(
-            sink,
-            [
-                Field::toggle("symbol_field_weld", tr!("ui.weld.field"), &mut state.field_weld),
-                Field::toggle("symbol_all_around", tr!("ui.weld.all_around"), &mut state.all_around),
-                Field::hint("symbol_marks_hint", "Marks on the symbol only: they do not change the bead."),
-            ],
-        );
+        render(sink, [Field::toggle("symbol_field_weld", tr!("ui.weld.field"), &mut state.field_weld)]);
+        // all around is a fillet's mark: a bead round the whole joint
+        if state.weld_type == WeldType::Fillet {
+            render(sink, [Field::toggle("symbol_all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
+        } else {
+            state.all_around = false;
+        }
+        render(sink, [Field::hint("symbol_marks_hint", "Marks on the symbol only: they do not change the bead.")]);
         on_the_line(sink, state, event, asked);
         tail(sink, state);
         render(

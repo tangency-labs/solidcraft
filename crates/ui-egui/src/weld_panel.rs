@@ -389,7 +389,7 @@ impl WeldPanelState {
                 }
             }
             WeldType::Surfacing => {
-                letters.push("t");
+                letters.extend(["t", "n"]);
                 if self.rows_separate() {
                     letters.extend(["w", "o"]);
                 }
@@ -402,8 +402,13 @@ impl WeldPanelState {
                     _ => {}
                 }
             }
-            // an edge weld's width is the two plate edges together: no size to type
-            WeldType::Edge => {}
+            // an edge weld's width: empty, the two plate edges together
+            WeldType::Edge => {
+                letters.push("w");
+                if curved {
+                    letters.push("h");
+                }
+            }
             WeldType::Seam => letters.push("w"),
         }
         letters
@@ -560,6 +565,18 @@ pub fn show(ui: &mut Ui, state: &mut WeldPanelState, tokens: &Tokens) -> WeldPan
 }
 
 /// Height and renderer of the welding symbol shown by the feature panel's fixed diagram slot.
+/// The weld symbol's editor, a window of its own next to the panel: open after a click on the
+/// pinned symbol, until it is closed. Gives what the user did in it.
+pub(crate) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> WeldPanelEvent {
+    if state.symbol_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        state.symbol_open = true;
+    }
+    if !state.symbol_open {
+        return WeldPanelEvent::None;
+    }
+    sections::symbol_window(ctx, state)
+}
+
 pub(crate) fn diagram_height(t: &Tokens) -> f32 {
     sections::chrome::symbol_band_height(t)
 }

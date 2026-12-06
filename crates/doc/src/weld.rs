@@ -34,7 +34,7 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
-        "surfacing" => &["t", "w"],
+        "surfacing" => &["t", "w", "n"],
         "tack" => &["l", "e", "n"],
         _ => &[],
     }

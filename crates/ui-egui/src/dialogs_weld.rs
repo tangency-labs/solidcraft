@@ -374,8 +374,22 @@ fn takes_places(kind: WeldType) -> bool {
 fn collect_for_type(d: &mut Dialog) {
     let Kind::Weld(state) = &d.kind else { return };
     let places = takes_places(state.panel.weld_type);
+    // what a click may take for this type: a face is never lost to an edge or a corner near the
+    // pointer where the type has no use for one (a surfacing weld's face, a hole's wall)
+    let accept = {
+        use crate::selection::{EDGES, FACES, POINTS, VERTICES};
+        match state.panel.weld_type {
+            WeldType::Surfacing | WeldType::Plug => FACES,
+            WeldType::Spot => FACES | VERTICES | POINTS,
+            WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
+            WeldType::Tack if state.panel.tack_mode == 2 => FACES | EDGES | VERTICES | POINTS,
+            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam | WeldType::Tack => FACES | EDGES,
+        }
+    };
     let Some(input) = d.inputs.first_mut() else { return };
     input.places = places;
+    input.accept = accept;
+    input.items.retain(|sel| crate::dialogs::fits(accept, sel));
     if !places {
         let mut faces = crate::selection::ItemSet::default();
         input.items.retain(|sel| !matches!(sel, Sel::Face { .. }) || faces.insert(sel));
@@ -444,7 +458,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
     let overlapped = blended || (p.weld_type == WeldType::Surfacing && p.surfacing_rows);
     // a weld on both sides is kept as the arrow side with `both_sides`; only a fillet and a
     // groove weld are built on both
-    let both_sides = p.both_sides && matches!(p.weld_type, WeldType::Fillet | WeldType::Butt);
+    let both_sides = p.both_sides && matches!(p.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge);
     let mut result = json!({
         "weld_type":weld_type, "picks":{}, "size":size,
         "symbol_standard":p.symbol_standard,
@@ -601,7 +615,9 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
         WeldType::Fillet => &[("a", 3.0)],
         // (the face height its empty box shows)
         WeldType::Butt => &[("h", 1.0)],
-        WeldType::Edge | WeldType::Seam => &[("w", 6.0)],
+        // (an edge weld with no width typed is as wide as the two plate edges together)
+        WeldType::Edge => &[],
+        WeldType::Seam => &[("w", 6.0)],
         WeldType::Plug => &[],
         WeldType::Spot | WeldType::Stud => &[("d", 5.0)],
         // separate rows with no width typed: the row width its empty box shows
@@ -842,6 +858,15 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     }
     // the type the clicks or the panel chose in this frame takes the next click its own way
     collect_for_type(d);
+}
+
+/// The weld symbol's editor, in its own window while it is open.
+pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    let requested = crate::weld_panel::symbol_window(ctx, &mut state.panel);
+    if requested != crate::weld_panel::WeldPanelEvent::None {
+        event(app, d, requested);
+    }
 }
 
 pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {

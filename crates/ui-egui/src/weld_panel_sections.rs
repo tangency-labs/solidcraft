@@ -257,10 +257,12 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         }
         // the side is a choice only where the bead can be built on either: a fillet's corner on
         // the other side of the standing part, a groove weld from the plates' other face
-        if sided(state.weld_type) {
+        if sided(state) {
             side_choice(sink, state, "side", "Side", &["ui.weld.arrow", "ui.weld.other", "ui.weld.both_sides"]);
             let side_hint = if groove {
-                "Other side: welded from the opposite face. Both: one bead from each face (X and K grooves, or a V with a backing run)."
+                "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
+            } else if state.weld_type == WeldType::Edge {
+                "Other side: the plates' far ends, behind the joint. Both: one bead at each end."
             } else {
                 "Other side: the corner on the far side of the standing part. Both: one bead on each side."
             };
@@ -272,9 +274,15 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
     });
 }
 
-/// The types whose bead can be built on the arrow side, the other side or both.
-pub(super) fn sided(weld_type: WeldType) -> bool {
-    matches!(weld_type, WeldType::Fillet | WeldType::Butt)
+/// Whether the bead can be built on the arrow side, the other side or both: a fillet, and a
+/// groove weld whose plates are cut from both faces (an X or a K groove, as read from the parts).
+pub(super) fn sided(state: &WeldPanelState) -> bool {
+    match state.weld_type {
+        // (an edge weld's other side: the plates' far ends behind the joint)
+        WeldType::Fillet | WeldType::Edge => true,
+        WeldType::Butt => matches!(state.groove, 7 | 8),
+        _ => false,
+    }
 }
 
 /// Arrow side, other side or both sides, as one control. Both sides is kept as `both_sides`
@@ -339,12 +347,11 @@ pub(super) fn finished(weld_type: WeldType) -> bool {
 /// toes run out smoothly over the plates.
 pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) -> &'static str {
     let weld_type = state.weld_type;
-    // an edge weld builds flat (flush) or with its crown (convex): no concave
+    // (blended toes are a groove weld's own finish)
     let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
         .iter()
         .filter(|(face, blended, ..)| match weld_type {
             WeldType::Butt => true,
-            WeldType::Edge => !*blended && *face != Face::Concave,
             _ => !*blended,
         })
         .collect();
@@ -385,6 +392,38 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         render(sink, [Field::hint("face_chosen", tr(chosen))]);
         if state.blend_toes {
             render(sink, [Field::hint("blend_hint", "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size.")]);
+        }
+        // the root's shape under a full-penetration weld; a backing strip is a part of its
+        // own, clicked as a third part (found by itself where it lies against both plates)
+        if state.weld_type == WeldType::Butt {
+            render(
+                sink,
+                [
+                    Field::choice(
+                        "root",
+                        tr!("ui.weld.root"),
+                        &mut state.root,
+                        &[
+                            tr!("ui.weld.root.as_welded"),
+                            tr!("ui.weld.root.melt_through"),
+                            tr!("ui.weld.root.backing_run"),
+                            tr!("ui.weld.root.backing_permanent"),
+                            tr!("ui.weld.root.backing_removable"),
+                        ],
+                    ),
+                    Field::hint(
+                        "root_hint",
+                        "Melt-through and backing run add a root bead under the plates. Backing strip: the part lying under both plates, or click it.",
+                    ),
+                ],
+            );
+        }
+        // a fillet's and an edge weld's bead take end shapes
+        if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) {
+            render(
+                sink,
+                [Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")])],
+            );
         }
     });
 }
@@ -468,8 +507,8 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     state.add_fillet = false;
     // what is inside, said on the closed row (English for now)
     let inside = match state.weld_type {
-        WeldType::Fillet => "Penetration depth, density, ends",
-        WeldType::Butt => "Root, density",
+        WeldType::Fillet => "Penetration, density",
+        WeldType::Butt => "Multiple passes, density",
         WeldType::Edge | WeldType::Plug => "Density",
         WeldType::Surfacing | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => return,
     };
@@ -483,40 +522,18 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             return;
         }
         if state.weld_type == WeldType::Butt {
-            // the root's shape under a full-penetration weld; a backing strip is a part of its
-            // own, clicked as a third part
-            render(
-                sink,
-                [
-                    Field::choice(
-                        "root",
-                        tr!("ui.weld.root"),
-                        &mut state.root,
-                        &[
-                            tr!("ui.weld.root.as_welded"),
-                            tr!("ui.weld.root.melt_through"),
-                            tr!("ui.weld.root.backing_run"),
-                            tr!("ui.weld.root.backing_permanent"),
-                            tr!("ui.weld.root.backing_removable"),
-                        ],
-                    ),
-                    Field::hint(
-                        "root_hint",
-                        "Melt-through and backing run add a root bead under the plates. Backing strip: click the strip as a third part.",
-                    ),
-                ],
-            );
+            look::passes(sink, state);
         }
         let mut rows = Vec::new();
         if state.weld_type == WeldType::Fillet {
             rows.push(SizeRow {
                 name: "s",
-                label: "Penetration depth",
+                label: "Throat with penetration",
                 letter: Some("s"),
                 value: &mut state.size.s,
                 placeholder: "",
                 unit: tr!("ui.weld.mm"),
-                hint: Some("Kept with the weld and shown on its symbol. The bead's shape does not change yet."),
+                hint: Some("The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section."),
             });
         }
         rows.push(SizeRow {
@@ -535,14 +552,35 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 crate::tool_form::Accessory::WeldSize(SizeSection { sketch: None, rows, focus: &mut state.focus_dimension, reveal: false }),
             )],
         );
-        // only a fillet's bead takes end shapes
-        if state.weld_type == WeldType::Fillet {
-            render(
-                sink,
-                [Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")])],
-            );
-        }
     });
+}
+
+/// The weld symbol's editor in a window of its own, over the model: the same rows the Symbol
+/// section had, the same record as the bead. Closed by its header's cross.
+pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> WeldPanelEvent {
+    let t = Tokens::get();
+    let host = Container::floating_card(kit::Surface::Panel);
+    let screen = ctx.content_rect();
+    let width = card_width(&t);
+    let at = egui::pos2((screen.center().x - width / 2.0).max(screen.left()), screen.top() + t.space_24 * 3.0);
+    let mut event = WeldPanelEvent::None;
+    let mut close = false;
+    host.area(egui::Id::new("weld_symbol_editor")).order(egui::Order::Foreground).default_pos(at).movable(true).show(ctx, |ui| {
+        let frame = host.frame(ctx, t.panel, kit::frame::Side::Left);
+        Container::show_backing(ui, frame, |ui| {
+            ui.set_width(width - frame.total_margin().sum().x);
+            kit::panel::header(ui, "weld", "Weld symbol", || close = true);
+            egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height((screen.height() * 0.7).max(160.0)).show(ui, |ui| {
+                crate::tool_form::groups::stack(ui, |ui| {
+                    crate::dialogs::tool_body::desktop_fields(ui, |host| symbol_form::show(host, state, &mut event));
+                });
+            });
+        });
+    });
+    if close {
+        state.symbol_open = false;
+    }
+    event
 }
 
 /// The whole panel, top to bottom: what the weld is, where it goes, how big it is, how it is
@@ -555,11 +593,11 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     where_section(host, state, can_pick, &mut event);
     size::show(host, state);
     finish(host, state);
-    look::process(host, state);
-    look::show(host, state);
     advanced(host, state);
-    symbol_form::show(host, state, &mut event);
     notices(host, state, &mut event);
+    // how it looks and how it is made, last (the symbol has a window of its own)
+    look::show(host, state);
+    look::process(host, state);
     // a box asked for that this pass did not show is not waited for
     state.focus_dimension = None;
     event

@@ -453,7 +453,17 @@ pub fn edge_weld_on(
     };
 
     // the stations run start, end of piece 0, start of piece 1, its end, …: piece i starts at 2 i
-    let across: Vec<[f64; 2]> = (0..laid.len()).map(|i| reads_across[2 * i]).collect();
+    // a width asked for (w): the cap that wide about the middle of the two ends, no wider than
+    // they are together
+    let across: Vec<[f64; 2]> = (0..laid.len())
+        .map(|i| {
+            let [lo, hi] = reads_across[2 * i];
+            match settings.size.get("w").copied().filter(|w| *w > 0.0 && *w < hi - lo) {
+                Some(w) => [(lo + hi - w) / 2.0, (lo + hi + w) / 2.0],
+                None => [lo, hi],
+            }
+        })
+        .collect();
     let mut drift = 0.0_f64;
     for pair in reads_across.windows(2) {
         drift = drift.max((pair[1][0] - pair[0][0]).abs()).max((pair[1][1] - pair[0][1]).abs());

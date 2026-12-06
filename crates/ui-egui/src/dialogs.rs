@@ -6668,6 +6668,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if symbol_clicked {
                 crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);
             }
+            if weld {
+                crate::dialogs_weld::symbol_window(app, &mut d, &ui.ctx().clone());
+            }
             if let Some(size) = &sized
                 && !collapsed
             {

@@ -104,6 +104,7 @@ fn builds_as(kind: WeldType, process: &str) -> Option<&'static str> {
     })
 }
 
+#[allow(dead_code)]
 fn texture_index(number: &str) -> Option<usize> {
     match number {
         "111" => Some(2),
@@ -116,7 +117,33 @@ fn texture_index(number: &str) -> Option<usize> {
     }
 }
 
+/// A groove weld built pass by pass: the toggle and its layout, shown under Advanced.
+pub(super) fn passes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    render(sink, [Field::toggle("passes", "Multiple passes", &mut state.passes_shown)]);
+    if state.passes_shown {
+        // a first layout to see passes at once: three layers stacked up through the groove
+        if state.passes_layout.trim().is_empty() {
+            state.passes_layout = "3".into();
+        }
+        render(
+            sink,
+            [
+                Field::text("passes_layout", "Layers", &mut state.passes_layout, "3"),
+                Field::hint("passes_layout_hint", "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer."),
+            ],
+        );
+    }
+}
+
+/// How a spot looks; the other types have nothing to choose here (their bead is as built).
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    state.penetration_shown = false;
+    if state.weld_type != WeldType::Butt {
+        state.passes_shown = false;
+    }
+    if state.weld_type != WeldType::Spot {
+        return;
+    }
     group(host, "look", |sink| {
         // the six looks are a resistance spot's; a projection or a fusion spot has its own shape
         let resistance = state.process.starts_with('2') && !state.process.starts_with("23");
@@ -139,39 +166,6 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             );
             let notes = [Report::Note("ui.weld.spot.two_sheets".to_owned(), tr!("ui.weld.spot.two_sheets").to_owned())];
             render(sink, [Field::content("spot_notes", Content::Report(&notes))]);
-        } else {
-            render(
-                sink,
-                [Field::accessory(
-                    "weld_texture",
-                    crate::tool_form::Accessory::WeldTexture {
-                        label: tr!("ui.weld.texture"),
-                        pattern: texture_index(&state.process),
-                        note: tr!("ui.weld.from_process"),
-                    },
-                )],
-            );
-            // weld playground: passes are built in a groove weld only, and nothing draws the
-            // penetration yet, so neither is offered where it would change nothing
-            if state.weld_type == WeldType::Butt {
-                render(sink, [Field::toggle("passes", tr!("ui.weld.passes"), &mut state.passes_shown)]);
-            } else {
-                state.passes_shown = false;
-            }
-            state.penetration_shown = false;
-            if state.passes_shown {
-                // a first layout to see passes at once: three layers stacked up through the groove
-                if state.passes_layout.trim().is_empty() {
-                    state.passes_layout = "3".into();
-                }
-                render(
-                    sink,
-                    [
-                        Field::text("passes_layout", "Layers", &mut state.passes_layout, "3"),
-                        Field::hint("passes_layout_hint", "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer."),
-                    ],
-                );
-            }
         }
     });
 }
