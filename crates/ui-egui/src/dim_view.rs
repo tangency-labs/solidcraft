@@ -131,11 +131,21 @@ pub(crate) enum SheetText {
 /// A reference click not yet acted on (see [`Edit::pending`]).
 #[derive(Clone, Debug)]
 struct Pending {
-    /// The parameter whose name is inserted.
-    name: String,
+    /// What is inserted.
+    reference: Reference,
     /// When the click came (egui time), and where the caret and selection were then.
     at: f64,
     selection: Option<egui::text::CCursorRange>,
+}
+
+/// The name a reference click inserts.
+#[derive(Clone, Debug)]
+enum Reference {
+    /// A parameter, or a driven dimension's read-only name.
+    Named(String),
+    /// A driven dimension of the sketch being edited that has no name yet (its constraint id):
+    /// it gets the next free `dN` (`sketch.toggle_driven`), then that name goes in.
+    Unnamed(String),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1799,26 +1809,49 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
         }
         return true;
     }
+    let unnamed = if param.is_none() { id.filter(|id| unnamed_driven(app, id)) } else { None };
     EDIT.with(|editor| {
         let mut editor = editor.borrow_mut();
         let Some(edit) = editor.as_mut() else { return };
-        // A driven dimension gives its read-only name when it has one (#9913); without one it has
-        // nothing to insert.
-        if let Some(name) = param {
+        // A driven dimension gives its read-only name when it has one (#9913). One of the sketch
+        // being edited without a name gets one when its name goes in; not the one being made
+        // driving in this box, and not from the model view, where the sketch isn't being edited.
+        let reference = match (param, unnamed) {
+            (Some(name), _) => Some(Reference::Named(name)),
+            (None, Some(id)) if edit.sketch.is_none() && edit.driven.as_ref() != Some(&id) => Some(Reference::Unnamed(id)),
+            _ => None,
+        };
+        if let Some(reference) = reference {
             let selection = edit
                 .caret
                 .or(edit.selection)
                 .or_else(|| egui::TextEdit::load_state(ctx, egui::Id::unique("sc_dim_edit")).and_then(|s| s.cursor.char_range()));
-            edit.pending = Some(Pending { name, at: ctx.input(|i| i.time), selection });
+            edit.pending = Some(Pending { reference, at: ctx.input(|i| i.time), selection });
         }
         edit.fresh = FRESH - 1;
     });
     true
 }
 
+/// `id` is a driven dimension of the sketch being edited that has no read-only name.
+fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
+    let Some(sketch) = app.session.active_sketch else { return false };
+    app.session.doc.sketch(sketch).ok().is_some_and(|sk| sk.constraints.iter().any(|c| c.id == id && c.driven && c.driven_param.is_none()))
+}
+
+/// Give the driven dimension `constraint` of the sketch being edited the next free `dN` as its
+/// read-only name, so a value can name it: the name, or why it has none.
+fn name_driven(app: &mut SolveApp, constraint: &str) -> Result<String, String> {
+    let name = app.session.doc.next_d_name();
+    let result = app
+        .run("sketch.toggle_driven", json!({"constraint": constraint, "driven": true, "name": name}))
+        .map_err(|err| shown_error("sketch.toggle_driven", &err))?;
+    Ok(result.get("param").and_then(serde_json::Value::as_str).map_or(name, str::to_string))
+}
+
 /// Insert the name of a clicked dimension once the double-click window has passed. Called every
 /// frame the editor is open; asks for a frame when the window ends.
-fn flush_pending(app: &SolveApp, ctx: &egui::Context, edit: &mut Edit) {
+fn flush_pending(app: &mut SolveApp, ctx: &egui::Context, edit: &mut Edit) {
     let Some(pending) = edit.pending.as_ref() else { return };
     let delay = ctx.options(|o| o.input_options.max_double_click_delay);
     let waited = ctx.input(|i| i.time) - pending.at;
@@ -1826,7 +1859,17 @@ fn flush_pending(app: &SolveApp, ctx: &egui::Context, edit: &mut Edit) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((delay - waited).max(0.0) + 0.01));
         return;
     }
-    let Some(Pending { name, selection, .. }) = edit.pending.take() else { return };
+    let Some(Pending { reference, selection, .. }) = edit.pending.take() else { return };
+    let name = match reference {
+        Reference::Named(name) => name,
+        Reference::Unnamed(constraint) => match name_driven(app, &constraint) {
+            Ok(name) => name,
+            Err(err) => {
+                app.set_status(err, true);
+                return;
+            }
+        },
+    };
     insert_reference(ctx, edit, &name, selection);
     // Solved now, as a typed value is: the overlays read the preview before the editor runs.
     if let Some(draft) = edit.draft.as_mut() {
