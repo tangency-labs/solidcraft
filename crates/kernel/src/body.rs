@@ -1949,6 +1949,26 @@ impl Body {
         }
     }
 
+    /// [`Body::ops_body`] for a look that need not keep the form: the form the body holds, or one
+    /// made from the record for the caller alone and let go with it, so a body asked once (a
+    /// boolean's result looked over for creases that turn) still holds the record alone until a
+    /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
+    /// not converted now.
+    pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        if let Some(own) = self.own() {
+            return own.ops_body_unkept();
+        }
+        if self.is_mesh() || self.ops.refusal().is_some() {
+            return None;
+        }
+        if let Some(form) = self.ops.get() {
+            return Some(form);
+        }
+        solidcraft_smlib::start();
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
+    }
+
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         if self.is_mesh() {
@@ -4177,6 +4197,34 @@ impl Body {
         let (body, order) = &*form;
         let c = body.closest_to_point(order, faces, edges, p).map_err(|e| ops_failure("closest to a point", e))?;
         Ok(c.map(members_closest))
+    }
+
+    /// The nearest points of face `face` of this body and face `other_face` of `other` held to
+    /// the plane through `origin` square to `along` (a section across a path at `origin`), and
+    /// their distance: each face's exact nearest point slid along the face back into that plane,
+    /// by turns until the distance stops shrinking by more than `tol`
+    /// ([`solidcore_ops::section_nearest::faces_nearest_in_section`]). A face sloping along
+    /// `along` does not draw the points out of the plane, as [`Body::closest_to_point`]'s would.
+    /// `None` where a face has no nearest point or no normal at one.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for an index past either body's faces or a point that is not
+    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn nearest_in_section(
+        &self,
+        face: usize,
+        other: &Body,
+        other_face: usize,
+        origin: [f64; 3],
+        along: [f64; 3],
+        tol: f64,
+    ) -> Result<Option<([[f64; 3]; 2], f64)>> {
+        use solidcore_ops::section_nearest::{SectionFace, faces_nearest_in_section};
+        const WHAT: &str = "nearest points in a section";
+        let mine = self.exact_form(WHAT)?;
+        let theirs = other.exact_form(WHAT)?;
+        let faces = [SectionFace { body: &mine.0, order: &mine.1, face }, SectionFace { body: &theirs.0, order: &theirs.1, face: other_face }];
+        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| ops_failure(WHAT, e))
     }
 
     /// The closest points of edge `edge` of `other` (over its interval) and faces `faces` and

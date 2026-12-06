@@ -3700,6 +3700,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 text: TextPlace::Centred,
                 decimals: 2,
                 override_text: None,
+                tolerance: None,
                 last_good: None,
                 from_model: None,
             };
@@ -3710,6 +3711,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 text: Some("Ø1.00 THRU".into()),
                 number: Some("Ø1.00".into()),
                 label: Some(LabelKind::Diameter),
+                tolerance: None,
+                warnings: vec![],
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
@@ -10184,8 +10187,8 @@ fn ordinate_search_builds_one_leader_per_member() {
         let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
 
         LEADERS.with(|count| count.set(0));
-        let laid = paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, on.line_group, paper::TextDirection::of(d), &fonts, local)
-            .unwrap();
+        let laid =
+            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, on.line_group, paper::TextDirection::of(d), &fonts, local).unwrap();
         let built = LEADERS.with(std::cell::Cell::get);
         assert_eq!(laid.layout.lines.len(), target_count + 1);
         assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");

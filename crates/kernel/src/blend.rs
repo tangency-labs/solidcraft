@@ -81,6 +81,10 @@ pub(crate) struct Faces {
     pub(crate) rec: std::sync::Arc<Brep>,
     /// Whether each face's outward normal is its surface's natural normal (`None`: in no face shell).
     forward: Vec<Option<bool>>,
+    /// The body, for what the kernel is asked of it.
+    body: Body,
+    /// The vertices where a crease closes ([`crease_closings`]), asked the first time one is.
+    closings: std::sync::OnceLock<Vec<usize>>,
 }
 
 impl Faces {
@@ -96,7 +100,12 @@ impl Faces {
                 }
             }
         }
-        Ok(Faces { rec, forward })
+        Ok(Faces { rec, forward, body: body.clone(), closings: std::sync::OnceLock::new() })
+    }
+
+    /// Whether a crease closes at vertex `v` ([`crease_closings`]).
+    fn closes(&self, v: u32) -> bool {
+        self.closings.get_or_init(|| crease_closings(&self.body)).binary_search(&(v as usize)).is_ok()
     }
 
     pub(crate) fn point(&self, v: u32) -> Option<Vec3> {
@@ -1404,7 +1413,8 @@ pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
 /// 0.5°, all along it): they have no corner to round. A chain does not run on into an edge of the
 /// other convexity (a boss's concave base running on tangentially as the convex rim of its
 /// overhang): a round cannot pass from one side of the faces to the other, so it ends at that
-/// vertex.
+/// vertex. Nor does it run on past a vertex where its edge's faces touch (a mitre's ellipse
+/// where the two tubes are tangent): the crease closes up there.
 /// Picks that find no edge are refused.
 pub fn tangent_chain(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
     let (rec, chain, picked) = picked_chain(body, picks)?;
@@ -1590,6 +1600,10 @@ fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
                 if passed_over || held || other.uses.len() < 2 || !other.vertices.contains(&v) || smooth_at(f)? {
                     continue;
                 }
+                // the same two faces past a point where they touch: the crease turned over
+                if same_faces(rec, e, f) && closes_at(rec, e, v) {
+                    continue;
+                }
                 let turns_over = matches!((convex(e, v), convex(f, v)), (Some(a), Some(b)) if a != b);
                 if !turns_over && leaving(f, v).is_some_and(|g| d.dot(g) < -cos) {
                     if let Some(slot) = in_chain.get_mut(f) {
@@ -1601,6 +1615,203 @@ fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
         }
     }
     Ok(chain)
+}
+
+/// Whether edges `a` and `b` lie between the same two faces.
+fn same_faces(rec: &Faces, a: usize, b: usize) -> bool {
+    let (fa, fb) = (rec.faces_of(a), rec.faces_of(b));
+    fa.len() == 2 && fa == fb
+}
+
+/// Whether the faces of edge `e` touch at its end `v` while crossing along it: the crease closes
+/// up there ([`crease_closings`]), as two tubes meeting at a mitre are tangent at the ends of its
+/// ellipse's minor axis. A chain ends there: the edge past it is another to blend (there of the
+/// other convexity, which [`convex_at`] cannot tell at `v`, where the faces are alike).
+/// Only an edge between two curved faces is asked: a plane's crease with a curved face does not
+/// close at a point.
+fn closes_at(rec: &Faces, e: usize, v: u32) -> bool {
+    let Some(edge) = rec.rec.edges.get(e) else { return false };
+    edge.vertices.contains(&v) && between_curved(&rec.rec, e) && rec.closes(v)
+}
+
+/// Whether edge `e` of `rec` lies between two faces, neither of them a plane: where a crease can
+/// turn over or close (two planes meet at one angle all along their line, and a plane with a
+/// curved face does not come to touch it at a point of their edge).
+fn between_curved(rec: &Brep, e: usize) -> bool {
+    let Some(edge) = rec.edges.get(e) else { return false };
+    let curved = |f: u32| rec.faces.get(f as usize).is_some_and(|x| !matches!(x.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }));
+    let [a, b] = edge.uses.as_slice() else { return false };
+    a.face != b.face && curved(a.face) && curved(b.face)
+}
+
+/// The edges of `body` (a boolean's result) whose crease can turn over, for
+/// [`split_crease_flips`] to look at: each between two curved faces ([`between_curved`]), not
+/// one the result has whole or in part from one operand between faces all of that operand ([`carried`]:
+/// that edge and its two faces lie as they did there, and a boolean looked it over when it
+/// made that operand), and not between two cylinders that touch nowhere
+/// ([`cylinders_touch`]: their normals are never parallel, so the crease keeps its side all
+/// along). Every edge between curved faces that the body's history does not cover.
+pub(crate) fn crease_candidates(body: &Body) -> Vec<usize> {
+    let rec = body.record();
+    let history = body.history().filter(|h| h.edges.len() == rec.edges.len() && h.faces.len() == rec.faces.len());
+    let carried = |e: usize| history.is_some_and(|h| carried(h, e));
+    (0..rec.edges.len()).filter(|&e| between_curved(rec, e) && !carried(e) && cylinders_touch(rec, e) != Some(false)).collect()
+}
+
+/// Whether `history` has edge `e` from one operand's edges alone, between two faces that come
+/// from that operand's faces alone: the same crease as the operand had. An edge where faces of
+/// two operands meet (a mitre's ellipse after a union, even along an operand's edge) is not.
+fn carried(history: &crate::history::History, e: usize) -> bool {
+    use crate::history::{EdgeOrigin, FaceOrigin};
+    let Some(prov) = history.edges.get(e) else { return false };
+    let mut from = prov.origins.iter().map(|o| match o {
+        EdgeOrigin::Edge { operand, .. } => Some(*operand),
+        EdgeOrigin::Meet { .. } => None,
+    });
+    let Some(Some(k)) = from.next() else { return false };
+    if !from.all(|o| o == Some(k)) || prov.faces.len() != 2 {
+        return false;
+    }
+    prov.faces.iter().all(|&f| {
+        history
+            .faces
+            .get(f)
+            .is_some_and(|fp| !fp.origins.is_empty() && fp.origins.iter().all(|o| matches!(o, FaceOrigin::Face { operand, .. } if *operand == k)))
+    })
+}
+
+/// For an edge of `rec` between two cylinders, whether they can touch
+/// ([`solidcore_ops::measure::cylinders_touch`]): where they cannot, their normals are never
+/// parallel and the crease keeps its side all along. `None` for an edge not between two
+/// cylinders.
+fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
+    let [a, b] = rec.edges.get(e)?.uses.as_slice() else { return None };
+    let surface = |f: u32| rec.faces.get(f as usize).map(|x| &x.surface);
+    solidcore_ops::measure::cylinders_touch(surface(a.face)?, surface(b.face)?)
+}
+
+/// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
+/// meet there, between faces that touch there but cross along the edges (the kernel's
+/// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
+/// cannot read, or where it cannot answer.
+pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
+    // the form only for this look: the body keeps its record alone (#19629)
+    let Some(form) = body.ops_body_unkept() else { return Vec::new() };
+    let (ops, order) = &*form;
+    ops.crease_closings(order, TANGENT).unwrap_or_else(|e| {
+        log::debug!("no crease closings: {e}");
+        Vec::new()
+    })
+}
+
+/// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):
+/// two tubes mitred meet along an ellipse that is convex on one side of the bend and concave
+/// on the other, the tubes tangent where it turns over; there it is two edges, each a blend
+/// takes on its own (a round cannot pass from one side of the faces to the other), as a part
+/// another CAD made has them. The history is over `body`'s own operands (`body`'s composed with
+/// the cut's), the operation that made it having taken `operands`; its unchecked faces
+/// ([`Body::unchecked_faces`]) stay unchecked, and nothing else of `body` is kept: the caller carries what its operands' faces stood for over afterwards. `None` where
+/// no edge turns over (or the body is none the kernel holds, or the cut does not apply); `body`
+/// stands then.
+pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Option<Body>> {
+    // only the edges whose crease can turn over are looked at ([`crease_candidates`]): a drilled
+    // block, a rod with pins and a boss joined to a filleted plate have none, and build no form
+    let edges = crease_candidates(body);
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    // the form only for this look: the result keeps its record alone until a use asks (#19629)
+    let Some(form) = body.ops_body_unkept() else { return Ok(None) };
+    let (ops, order) = &*form;
+    // an edge the kernel cannot decide gives no cut and stays whole
+    let cuts = ops
+        .crease_turns(order, &edges, crate::smooth_edges::ANGLE)
+        .map_err(|e| crate::body::ops_failure("finding where edges' creases turn over", e))?;
+    if cuts.is_empty() {
+        return Ok(None);
+    }
+    let Some((split, history)) = solidcore_ops::trim::split_edges_at(ops, order, &cuts)
+        .map_err(|e| crate::body::ops_failure("cutting edges where their crease turns over", e))?
+    else {
+        return Ok(None);
+    };
+    let (record, _) = split.to_record().map_err(|e| crate::body::ops_failure("cutting edges where their crease turns over", e))?;
+    let history = crate::record::from_ops_edit(&record, history, &BTreeSet::new());
+    // each face is one of `body`'s, unchecked as it was: a cut proves nothing
+    let fast = body.unchecked_faces();
+    let unchecked: Vec<usize> = history
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { operand: 0, face } if fast.contains(face))))
+        .map(|(i, _)| i)
+        .collect();
+    let cut = Body::from_record(record)?.with_unchecked_faces(unchecked).with_history_counts(history, &crate::record::counts(&[body]))?;
+    let Some(over) = body.history() else { return Ok(Some(cut.without_history())) };
+    let composed = cut.history().and_then(|h| h.clone().substituted(0, over).ok());
+    Ok(Some(cut.with_checked_history(composed, &crate::record::counts(operands))))
+}
+
+/// The picked `edges` (the body's edge indices, as a blend resolves its picks) in groups to blend
+/// one after another, each pick by its place in `edges`: two edges that end at one vertex where
+/// both their creases close up ([`closes_at`]), as the halves of a mitre's ellipse do where its
+/// tubes are tangent, go in different groups, as no blend corner joins two blends that each
+/// narrow to nothing there. Picks that meet at a vertex where their creases do not close (the
+/// pieces a seam cuts one half of the ellipse into) are one run and always go together; the
+/// runs are given groups so that no two runs that meet where they close share one. `None` where
+/// no two picks meet so: one blend takes them all.
+pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<Vec<usize>>>> {
+    let rec = Faces::of(body)?;
+    let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
+    let shared = |a: usize, b: usize| -> Vec<u32> {
+        match (ends(a), ends(b)) {
+            (Some(va), Some(vb)) => va.iter().copied().filter(|v| vb.contains(v)).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
+    // each pick's run: picks the same edge as another, or meeting it where the crease is open
+    let mut run: Vec<usize> = (0..edges.len()).collect();
+    let find = |run: &Vec<usize>, mut i: usize| {
+        for _ in 0..run.len() {
+            match run.get(i) {
+                Some(&p) if p != i => i = p,
+                _ => break,
+            }
+        }
+        i
+    };
+    for (i, &a) in edges.iter().enumerate() {
+        for (j, &b) in edges.iter().enumerate().take(i) {
+            if a == b || shared(a, b).into_iter().any(|v| !closes(a, b, v)) {
+                let (ri, rj) = (find(&run, i), find(&run, j));
+                if let Some(slot) = run.get_mut(ri) {
+                    *slot = rj;
+                }
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..edges.len()).map(|i| find(&run, i)).collect();
+    let mut runs: Vec<usize> = roots.clone();
+    runs.sort_unstable();
+    runs.dedup();
+    // runs that meet where both creases close may not share a group
+    let apart = |x: usize, y: usize| {
+        edges.iter().enumerate().filter(|(i, _)| roots.get(*i) == Some(&x)).any(|(_, &a)| {
+            edges.iter().enumerate().filter(|(j, _)| roots.get(*j) == Some(&y)).any(|(_, &b)| shared(a, b).into_iter().any(|v| closes(a, b, v)))
+        })
+    };
+    let mut run_group: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &r in &runs {
+        let taken: Vec<usize> = run_group.iter().filter(|&&(other, _)| apart(r, other)).map(|&(_, g)| g).collect();
+        run_group.push((r, (0..=taken.len()).find(|g| !taken.contains(g)).unwrap_or(0)));
+    }
+    let group: Vec<usize> = roots.iter().map(|root| run_group.iter().find(|(r, _)| r == root).map_or(0, |&(_, g)| g)).collect();
+    let count = group.iter().copied().max().map_or(0, |m| m + 1);
+    if count < 2 {
+        return Ok(None);
+    }
+    Ok(Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect()))
 }
 
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180° inside the body):
