@@ -30,7 +30,7 @@
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
-use crate::weld::WeldSettings;
+use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
@@ -40,7 +40,7 @@ use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
 use crate::weld_passes::{PassRefusal, weld_passes};
-use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, plug_weld};
+use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
 use crate::weld_seam::{SeamLook, SeamNotice, SeamPiece, SeamRefusal, SeamWeld, seam_site, seam_weld};
 use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_site_curved, spot_weld_on};
@@ -58,10 +58,11 @@ const FACE_HEIGHT: f64 = 1.0;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
-const TOUCH: f64 = 0.05;
+pub(crate) const TOUCH: f64 = 0.05;
 /// How far along a spot's line into the stack its sheets are looked for when none is picked (mm).
 const STACK_REACH: f64 = 10.0;
-/// How far from a plug's hole the part below may be when it is not picked (mm).
+/// How far under a plug's hole, down the hole from its rim, the part below may be when it is not
+/// picked (mm).
 const BELOW_REACH: f64 = 2.0;
 
 /// A weld built: its bodies, for display, and what the user is told.
@@ -168,6 +169,89 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
         built.notices.push(WeldNotice::PassesNotShown);
     }
     Ok(built)
+}
+
+/// Builds weld `record` as [`build_weld`] does, then gives it the all-around mark where it runs
+/// closed round its joint (T326; the panel feedback on #21664: all-around is added by itself): a
+/// fillet, butt or edge weld whose every bead is a ring ([`rings`]), as round a rod standing on a
+/// plate or round a pocket's floor. The mark goes in its settings and its saved symbol, unless the
+/// user keeps it off ([`WeldSettings::all_around_kept_off`]). A weld made and a weld rebuilt from
+/// its record both come here. A mark once set stays when the weld no longer runs closed.
+///
+/// # Errors
+/// As [`build_weld`]'s; the record is then left as it was.
+pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let built = build_weld(&record.settings, parts)?;
+    let along_a_joint = ["fillet", "butt", "edge"].contains(&record.settings.weld_type.as_str());
+    if along_a_joint && !record.settings.all_around_kept_off && rings(&built.bodies) {
+        record.settings.all_around = true;
+        if let Some(symbol) = &mut record.symbol {
+            symbol.all_round = true;
+        }
+    }
+    Ok(built)
+}
+
+/// Whether `bodies` are rings: there is a face shell, and each has a hole through it (genus 1 or
+/// more). Read from the topology alone ([`Body::topology`]) by Euler–Poincaré: one closed shell of
+/// genus `g` has `V − E + F − (L − F) = 2 − 2g`, `L` its faces' loops (an annular face has two), so
+/// `g ≥ 1` where `V + 2F ≤ E + L`. A shell is the faces joined through the edges they share.
+fn rings(bodies: &[Body]) -> bool {
+    use solidcraft_kernel::topology::TopoLoop;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut any = false;
+    for body in bodies {
+        let t = body.topology();
+        let mut shell: Vec<usize> = (0..t.face_count()).collect();
+        for e in 0..t.edge_count() {
+            for pair in t.edge_faces(e).windows(2) {
+                if pair.iter().any(|&f| f >= shell.len()) {
+                    return false;
+                }
+                let (a, b) = (root(&mut shell, pair[0]), root(&mut shell, pair[1]));
+                shell[a] = b;
+            }
+        }
+        // per shell: its vertices, its edges, how many faces and how many loops
+        let mut counts: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>, usize, usize)> = BTreeMap::new();
+        for f in 0..shell.len() {
+            let Some(loops) = t.face_loops(f) else {
+                return false;
+            };
+            let (vertices, edges, faces, loop_count) = counts.entry(root(&mut shell, f)).or_default();
+            *faces += 1;
+            *loop_count += loops.len();
+            for l in loops {
+                match l {
+                    TopoLoop::Edges(run) => {
+                        for (e, _) in run {
+                            edges.insert(e);
+                            vertices.extend(t.edge_vertices(e as usize).into_iter().flatten());
+                        }
+                    }
+                    TopoLoop::Vertex(v) => {
+                        vertices.insert(v);
+                    }
+                }
+            }
+        }
+        for (vertices, edges, faces, loop_count) in counts.values() {
+            if vertices.len() + 2 * faces > edges.len() + loop_count {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+/// The face `f`'s shell in `shell` (each face pointing on to one of its shell, a root to itself).
+fn root(shell: &mut [usize], mut f: usize) -> usize {
+    while shell[f] != f {
+        shell[f] = shell[shell[f]];
+        f = shell[f];
+    }
+    f
 }
 
 /// One edge or face pick, read: the part (its place in `parts`), its record index, the point
@@ -430,7 +514,9 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// its arrow-side faces picked in `area` (`outer`): its arrow-side faces and its groove faces.
 /// With no `area` pick the face farthest from the `other` plate is the arrow side; a plate with
 /// only its top face picked has its groove face found across its edge nearest the other plate
-/// (picking rules, 30 Nov).
+/// (picking rules, 30 Nov). Both are measured by the kernel exactly: each edge's middle on its own
+/// curve, and that point's distance from the other plate's trimmed faces; a face reaches as far as
+/// its farthest edge.
 fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: &Body) -> Result<(Vec<usize>, Vec<usize>)> {
     let adjacency = body.edge_faces_and_points();
     let mut faces: Vec<usize> = Vec::new();
@@ -451,11 +537,16 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
     if !outer.is_empty() {
         return Ok((outer, faces));
     }
-    let edges_of = |f: usize| adjacency.iter().filter(move |(fs, _)| fs.iter().any(|&g| g as usize == f));
-    let far = |f: usize| mean_distance(other, edges_of(f).flat_map(|(_, pts)| pts.iter().map(|v| [v.x, v.y, v.z])));
+    // each edge's middle, exact on its curve, and its exact distance from the other plate
+    let offset_of = |e: usize| solidcraft_kernel::edge_middle_offset(body, e, other).ok().flatten().unwrap_or(f64::INFINITY);
+    let offsets: Vec<f64> = (0..adjacency.len()).map(offset_of).collect();
+    let offset = |e: usize| offsets.get(e).copied().unwrap_or(f64::INFINITY);
+    let edges_of = |f: usize| adjacency.iter().enumerate().filter(move |(_, (fs, _))| fs.iter().any(|&g| g as usize == f));
+    // how far a face reaches from the other plate: its farthest edge's middle
+    let far = |f: usize| edges_of(f).map(|(e, _)| offset(e)).filter(|d| d.is_finite()).fold(f64::NEG_INFINITY, f64::max);
     let neighbours = |f: usize| {
         let mut out: Vec<usize> = Vec::new();
-        for g in edges_of(f).flat_map(|(fs, _)| fs.iter().map(|&g| g as usize)) {
+        for g in edges_of(f).flat_map(|(_, (fs, _))| fs.iter().map(|&g| g as usize)) {
             if g != f && !out.contains(&g) {
                 out.push(g);
             }
@@ -466,11 +557,8 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         [] => return Err(WeldBuildRefusal::Picks("a butt weld needs a face or an edge picked on each plate")),
         // the top face: its groove face is across its edge nearest the other plate
         [f] if neighbours(f).into_iter().any(|g| far(g) < far(f)) => {
-            let nearest = edges_of(f).filter(|(_, pts)| !pts.is_empty()).min_by(|x, y| {
-                let (a, b) = (x.1.iter().map(|v| [v.x, v.y, v.z]), y.1.iter().map(|v| [v.x, v.y, v.z]));
-                mean_distance(other, a).total_cmp(&mean_distance(other, b))
-            });
-            (f, nearest.map(|(fs, _)| fs.iter().map(|&g| g as usize).filter(|&g| g != f).collect()).unwrap_or_default())
+            let nearest = edges_of(f).map(|(e, (fs, _))| (offset(e), fs)).filter(|(d, _)| d.is_finite()).min_by(|x, y| x.0.total_cmp(&y.0));
+            (f, nearest.map(|(_, fs)| fs.iter().map(|&g| g as usize).filter(|&g| g != f).collect()).unwrap_or_default())
         }
         // the face across the gap: the arrow side is its largest neighbour
         [f] => {
@@ -492,12 +580,6 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
 /// How far `p` is from `body`.
 fn distance(body: &Body, p: [f64; 3]) -> f64 {
     body.nearest_face(p.into()).map_or(f64::INFINITY, |(d, _)| d)
-}
-
-/// The mean distance of `points` from `body`; infinite for none.
-fn mean_distance(body: &Body, points: impl Iterator<Item = [f64; 3]>) -> f64 {
-    let (sum, n) = points.fold((0.0, 0usize), |(s, n), p| (s + distance(body, p), n + 1));
-    if n == 0 { f64::INFINITY } else { sum / n as f64 }
 }
 
 /// What a spot's or a seam's process makes of it (ISO 4063).
@@ -739,23 +821,20 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         .or(hole.first())
         .ok_or(WeldBuildRefusal::Picks("a plug weld needs its hole's wall in `hole`"))?;
     let top = parts[wall.part].1;
-    // the part below: the other part picked, else the part nearest the hole's rim (the wall alone is enough)
+    // the part below: the other part picked, else the part the hole looks down onto first, by the
+    // kernel's exact ray down the hole from its rim, as the weld finds its floor (the wall alone is
+    // enough)
     let below = match hole.iter().chain(&area).find(|p| p.part != wall.part) {
         Some(p) => p.part,
         None => {
-            let rim: Vec<[f64; 3]> = top
-                .edge_faces_and_points()
-                .into_iter()
-                .filter(|(fs, _)| fs.iter().any(|&f| f as usize == wall.index))
-                .flat_map(|(_, pts)| pts.into_iter().map(|v| [v.x, v.y, v.z]))
-                .collect();
-            (0..parts.len())
-                .filter(|&i| i != wall.part)
-                .map(|i| (rim.iter().map(|p| distance(parts[i].1, *p)).fold(f64::INFINITY, f64::min), i))
-                .filter(|(d, _)| *d <= BELOW_REACH)
-                .min_by(|x, y| x.0.total_cmp(&y.0))
-                .map(|(_, i)| i)
-                .ok_or(WeldBuildRefusal::Picks("no part found under the hole: pick a face of the part below too"))?
+            let mut nearest: Option<(f64, usize)> = None;
+            for (i, (_, part)) in parts.iter().enumerate().filter(|(i, _)| *i != wall.part) {
+                let Ok(Some(gap)) = gap_below(top, part, wall.index) else { continue };
+                if gap <= BELOW_REACH && nearest.is_none_or(|(g, _)| gap < g) {
+                    nearest = Some((gap, i));
+                }
+            }
+            nearest.map(|(_, i)| i).ok_or(WeldBuildRefusal::Picks("no part found under the hole: pick a face of the part below too"))?
         }
     };
     let h = s.size.get("h").copied().unwrap_or(PROPOSED_CROWN);

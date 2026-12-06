@@ -9,10 +9,11 @@
 //! what its view draws ([`ViewShape`]).
 
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use solidcore_record::{Seg2, Vec2};
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, TextPlace};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -38,6 +39,14 @@ pub(crate) const TEXT_MM: f64 = 3.5;
 pub(crate) const ROW_MM: f64 = SIZES.offset + GAP_MM + TEXT_MM;
 /// The room two rows of dimensions take: one row and the second row's stack.
 pub(crate) const BAND_MM: f64 = ROW_MM + STACK_MM;
+/// The ISO 3098 height one step below [`TEXT_MM`] for stacked tolerances and limits.
+const TOL_MM: f64 = 2.5;
+/// Vertical gap between stacked upper and lower tolerance or limit lines.
+const STACK_GAP_MM: f64 = 0.6;
+/// Horizontal gap beside stacked deviations or suffixes.
+const TOL_HORIZ_GAP_MM: f64 = 0.7;
+/// Horizontal gap between an indicator prefix (like `Ø`) and stacked limits.
+const LIMIT_PREFIX_GAP_MM: f64 = 0.4;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
 /// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its
@@ -231,7 +240,7 @@ pub fn paper_group(
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, &mut drawn)?;
     } else {
-        for piece in pieces(dimension, resolved, &on, &set)? {
+        for piece in pieces(dimension, resolved, &on, &set, lettering)? {
             let layout = dim_layout_sized(&piece.frame, piece.at, &SIZES, piece.text.half, [None, None]);
             drawn.text(piece.text, layout.text, layout.text_dir);
             for (i, line) in layout.lines.into_iter().enumerate() {
@@ -275,11 +284,101 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
     runs.into_iter().map(move |run| Item::Text(TextRun { origin: start + dir * run.origin.x + up * run.origin.y, angle: dir.angle(), ..run }))
 }
 
+/// Sets a dimension's text, laying out stacked ISO 129-1 deviations or limits when present.
+fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts) -> Text {
+    if resolved.text.is_none() {
+        return Text::set(None, TEXT_MM, lettering, &TextStyle::default());
+    }
+    match &resolved.tolerance {
+        None | Some(ResolvedTolerance::Inline(_)) => Text::set(resolved.text.as_deref(), TEXT_MM, lettering, &TextStyle::default()),
+        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => set_stacked(before, upper, lower, after, false, lettering),
+        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => set_stacked(before, upper, lower, after, true, lettering),
+    }
+}
+
+fn set_stacked(before: &str, upper: &str, lower: &str, after: &str, right_align_stack: bool, lettering: &PaperFonts) -> Text {
+    let stack_h = TOL_MM + STACK_GAP_MM + TOL_MM;
+    let total_h = stack_h.max(TEXT_MM);
+    let empty_part = || Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::ZERO, why: None, pending: false };
+    let before_t = if before.is_empty() { empty_part() } else { Text::set(Some(before), TEXT_MM, lettering, &TextStyle::default()) };
+    let upper_t = Text::set(Some(upper), TOL_MM, lettering, &TextStyle::default());
+    let lower_t = Text::set(Some(lower), TOL_MM, lettering, &TextStyle::default());
+    let after_t = if after.is_empty() { empty_part() } else { Text::set(Some(after), TEXT_MM, lettering, &TextStyle::default()) };
+
+    if before_t.pending || upper_t.pending || lower_t.pending || after_t.pending {
+        return Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, total_h * 0.5), why: None, pending: true };
+    }
+    if let Some(why) = before_t.why.or(upper_t.why).or(lower_t.why).or(after_t.why) {
+        return Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, total_h * 0.5), why: Some(why), pending: false };
+    }
+
+    let before_w = if before.is_empty() { 0.0 } else { before_t.half.x * 2.0 };
+    let upper_w = upper_t.half.x * 2.0;
+    let lower_w = lower_t.half.x * 2.0;
+    let stack_w = upper_w.max(lower_w);
+    let after_w = if after.is_empty() { 0.0 } else { after_t.half.x * 2.0 };
+    let gap_before = if before.is_empty() || before.ends_with(char::is_whitespace) {
+        0.0
+    } else if right_align_stack {
+        LIMIT_PREFIX_GAP_MM
+    } else {
+        TOL_HORIZ_GAP_MM
+    };
+    let gap_after = if after.is_empty() || after.starts_with(char::is_whitespace) { 0.0 } else { TOL_HORIZ_GAP_MM };
+    let total_w = before_w + gap_before + stack_w + gap_after + after_w;
+
+    let stack_x = before_w + gap_before;
+    let upper_x = if right_align_stack { stack_x + (stack_w - upper_w) } else { stack_x };
+    let lower_x = if right_align_stack { stack_x + (stack_w - lower_w) } else { stack_x };
+    let after_x = stack_x + stack_w + gap_after;
+
+    let lower_y = TEXT_MM - total_h;
+    let upper_y = TEXT_MM - total_h + TOL_MM + STACK_GAP_MM;
+    let main_y = -(total_h - TEXT_MM) * 0.5;
+
+    let mut runs = Vec::with_capacity(before_t.runs.len() + upper_t.runs.len() + lower_t.runs.len() + after_t.runs.len());
+    let shift = |part_runs: Vec<TextRun>, dx: f64, dy: f64, out: &mut Vec<TextRun>| {
+        for mut run in part_runs {
+            run.origin.x += dx;
+            run.origin.y += dy;
+            out.push(run);
+        }
+    };
+    shift(before_t.runs, 0.0, main_y, &mut runs);
+    shift(upper_t.runs, upper_x, upper_y, &mut runs);
+    shift(lower_t.runs, lower_x, lower_y, &mut runs);
+    shift(after_t.runs, after_x, main_y, &mut runs);
+
+    let fonts = merge_fonts([before_t.fonts, upper_t.fonts, lower_t.fonts, after_t.fonts]);
+    Text { runs, fonts, half: Vec2::new(total_w * 0.5, total_h * 0.5), why: None, pending: false }
+}
+
+fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
+    let mut by_id: BTreeMap<[u8; 32], Font> = BTreeMap::new();
+    for fonts in groups {
+        for font in fonts {
+            match by_id.get_mut(&font.id) {
+                Some(existing) => existing.glyphs.extend(font.glyphs),
+                None => {
+                    by_id.insert(font.id, font);
+                }
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
 /// What `dimension` lays out, from what it measures on paper (`on`, as [`Resolved::points`] orders
 /// them), each text set by `set`.
-fn pieces(dimension: &Dimension, resolved: &Resolved, on: &[Vec2], set: &impl Fn(Option<&str>) -> Text) -> Option<Vec<Piece>> {
+fn pieces(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    on: &[Vec2],
+    set: &impl Fn(Option<&str>) -> Text,
+    lettering: &PaperFonts,
+) -> Option<Vec<Piece>> {
     let (offset, place) = (dimension.offset_mm, &dimension.text);
-    let text = || set(resolved.text.as_deref());
+    let text = || set_dimension_text(resolved, lettering);
     match (&dimension.kind, on) {
         (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
@@ -367,7 +466,7 @@ pub(crate) fn dragged(
     let (offset, place) = (dimension.offset_mm, dimension.text);
     // The text's half size, which a linear one's lift above its line depends on.
     let half = || {
-        let text = Text::set(resolved.text.as_deref(), TEXT_MM, lettering, &TextStyle::default());
+        let text = set_dimension_text(resolved, lettering);
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {

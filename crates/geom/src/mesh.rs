@@ -548,27 +548,11 @@ impl MeshGeom for Mesh {
     }
 
     fn surface_patch(&self, face: usize) -> Vec<usize> {
-        let mut patch = vec![face];
-        let mut todo = vec![face];
-        while let Some(f) = todo.pop() {
-            for (ei, fs) in self.edge_faces.iter().enumerate() {
-                if !self.seams.get(ei).copied().unwrap_or(false)
-                    || self.sharp_edges.get(ei).copied().unwrap_or(false)
-                    || !fs.iter().any(|x| *x as usize == f)
-                {
-                    continue;
-                }
-                for &next in fs {
-                    let next = next as usize;
-                    if !patch.contains(&next) {
-                        patch.push(next);
-                        todo.push(next);
-                    }
-                }
-            }
+        if self.seams.is_empty() || self.edge_faces.is_empty() {
+            return vec![face];
         }
-        patch.sort_unstable();
-        patch
+        let adj = seam_face_adj(self);
+        surface_patch_from_adj(&adj, face)
     }
 
     fn circular_rim(&self, edge: usize) -> Vec<usize> {
@@ -589,17 +573,42 @@ impl MeshGeom for Mesh {
             return single;
         }
         // The two surfaces an edge separates, seam-split pieces counted as one surface.
-        let sides = |i: usize| {
-            self.edge_faces.get(i).map(|fs| {
-                let mut s: Vec<Vec<usize>> = fs.iter().map(|&f| self.surface_patch(f as usize)).collect();
-                s.sort_unstable();
-                s
-            })
+        // Seam-connected patches partition faces into disjoint components, so two faces belong to
+        // the same patch iff their component's canonical representative (minimum face id) matches.
+        let mut seam_adj: Option<std::collections::HashMap<usize, Vec<usize>>> = None;
+        let mut patch_rep: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut sides = |i: usize| -> Option<Vec<usize>> {
+            let fs = self.edge_faces.get(i)?;
+            let mut s: Vec<usize> = if self.seams.is_empty() {
+                fs.iter().map(|&f| f as usize).collect()
+            } else {
+                let adj = seam_adj.get_or_insert_with(|| seam_face_adj(self));
+                fs.iter()
+                    .map(|&f| {
+                        let f = f as usize;
+                        if let Some(&rep) = patch_rep.get(&f) {
+                            return rep;
+                        }
+                        if !adj.contains_key(&f) {
+                            return f;
+                        }
+                        let patch = surface_patch_from_adj(adj, f);
+                        let rep = patch.first().copied().unwrap_or(f);
+                        for member in patch {
+                            patch_rep.insert(member, rep);
+                        }
+                        rep
+                    })
+                    .collect()
+            };
+            s.sort_unstable();
+            Some(s)
         };
         let first = sides(edge);
         // All samples must lie on this circle, every end must join exactly one other piece,
         // and every piece must separate the same two surfaces. Open arcs, ellipses, branching
         // tangent chains, and a circle shared by two different face pairs stay separate.
+        let mut rim_ends: Vec<(usize, Vec3)> = Vec::with_capacity(rim.len().saturating_mul(2));
         for &i in &rim {
             if sides(i) != first {
                 return single;
@@ -609,17 +618,32 @@ impl MeshGeom for Mesh {
                 return single;
             }
             for end in [points.first(), points.last()].into_iter().flatten() {
-                let joins = rim
-                    .iter()
-                    .filter(|&&j| j != i)
-                    .filter_map(|&j| self.edges.get(j))
-                    .flat_map(|q| [q.first(), q.last()])
-                    .flatten()
-                    .filter(|q| q.dist(*end) < tol)
-                    .count();
-                if joins != 1 {
-                    return single;
+                rim_ends.push((i, *end));
+            }
+        }
+        let mut grid = EndpointGrid::try_new(tol, rim.len());
+        if let Some(g) = &mut grid {
+            for &(i, end) in &rim_ends {
+                if !g.insert(end, (i, end)) {
+                    grid = None;
+                    break;
                 }
+            }
+        }
+        for &(i, end) in &rim_ends {
+            let mut joins = 0usize;
+            let queried = grid.as_ref().is_some_and(|g| {
+                g.for_each_near(end, |&(j, q)| {
+                    if j != i && q.dist(end) < tol {
+                        joins += 1;
+                    }
+                })
+            });
+            if !queried {
+                joins = rim_ends.iter().filter(|&&(j, q)| j != i && q.dist(end) < tol).count();
+            }
+            if joins != 1 {
+                return single;
             }
         }
         rim.sort_unstable();
@@ -662,14 +686,14 @@ impl MeshGeom for Mesh {
         // near it (#3745: scanning every edge for every edge of a long helical chain held a hover
         // for seconds). Cells are twice the join tolerance: two ends within it share a cell or
         // touch neighbouring ones.
-        let cell = tol * 2.0;
-        let key = |p: Vec3| [(p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64];
-        let mut at_end: std::collections::HashMap<[i64; 3], Vec<usize>> = std::collections::HashMap::new();
-        for (i, p) in self.edges.iter().enumerate() {
-            for q in [p.first(), p.last()].into_iter().flatten().filter(|q| q.is_finite()) {
-                let slot = at_end.entry(key(*q)).or_default();
-                if slot.last() != Some(&i) {
-                    slot.push(i);
+        let mut at_end = EndpointGrid::try_new(tol, self.edges.len());
+        if let Some(grid) = &mut at_end {
+            'index: for (i, p) in self.edges.iter().enumerate() {
+                for q in [p.first(), p.last()].into_iter().flatten().filter(|q| q.is_finite()) {
+                    if !grid.insert_dedup(*q, i) {
+                        at_end = None;
+                        break 'index;
+                    }
                 }
             }
         }
@@ -681,18 +705,14 @@ impl MeshGeom for Mesh {
             // The edges with an end near one of `cur`'s, in edge order (as a scan of every edge
             // meets them).
             let mut near: Vec<usize> = Vec::new();
-            for (p, _) in &ce {
-                let [x, y, z] = key(*p);
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            near.extend(at_end.get(&[x + dx, y + dy, z + dz]).into_iter().flatten());
-                        }
-                    }
-                }
+            let indexed = at_end.as_ref().is_some_and(|grid| ce.iter().all(|(p, _)| grid.for_each_near(*p, |&i| near.push(i))));
+            if indexed {
+                near.sort_unstable();
+                near.dedup();
+            } else {
+                near.clear();
+                near.extend(0..self.edges.len());
             }
-            near.sort_unstable();
-            near.dedup();
             for i in near {
                 #[cfg(test)]
                 CHAIN_CANDIDATES.with(|n| n.set(n.get() + 1));
@@ -850,6 +870,115 @@ impl MeshGeom for Mesh {
             })
             .collect();
         InsideIndex { mesh: self, rays }
+    }
+}
+
+/// Face-to-face adjacency across hidden (non-sharp) seam edges.
+///
+/// Connecting each qualifying seam's first face to every other face on that edge induces the same
+/// connected components as linking every pair, in `O(sum |edge_faces|)` time and space.
+fn seam_face_adj(mesh: &Mesh) -> std::collections::HashMap<usize, Vec<usize>> {
+    let mut adj: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for (ei, (fs, &is_seam)) in mesh.edge_faces.iter().zip(&mesh.seams).enumerate() {
+        if !is_seam || mesh.sharp_edges.get(ei).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some((&first, rest)) = fs.split_first() else { continue };
+        let first = first as usize;
+        for &other in rest {
+            let other = other as usize;
+            if other != first {
+                adj.entry(first).or_default().push(other);
+                adj.entry(other).or_default().push(first);
+            }
+        }
+    }
+    adj
+}
+
+fn surface_patch_from_adj(adj: &std::collections::HashMap<usize, Vec<usize>>, face: usize) -> Vec<usize> {
+    if !adj.contains_key(&face) {
+        return vec![face];
+    }
+    let mut patch = vec![face];
+    let mut seen = std::collections::HashSet::from([face]);
+    let mut todo = vec![face];
+    while let Some(f) = todo.pop() {
+        if let Some(neighbors) = adj.get(&f) {
+            for &next in neighbors {
+                if seen.insert(next) {
+                    patch.push(next);
+                    todo.push(next);
+                }
+            }
+        }
+    }
+    patch.sort_unstable();
+    patch
+}
+
+/// 3D spatial hash grid with cell width `2 * tol`, so any two points within `tol` share a cell or
+/// lie in adjacent cells of the 3×3×3 neighborhood. Returns `None` / `false` when `tol` or a
+/// coordinate cannot be quantized safely (`!(tol > 0.0 && tol.is_finite())`, non-finite point, or
+/// `|coord| >= 1e11 * tol`), allowing callers to fall back to an exact linear scan.
+struct EndpointGrid<T> {
+    cell: f64,
+    max_coord: f64,
+    cells: std::collections::HashMap<[i64; 3], Vec<T>>,
+}
+
+impl<T> EndpointGrid<T> {
+    fn try_new(tol: f64, capacity: usize) -> Option<Self> {
+        let cell = tol * 2.0;
+        if !(tol > 0.0 && tol.is_finite() && cell > 0.0 && cell.is_finite()) {
+            return None;
+        }
+        Some(Self { cell, max_coord: 1e11 * tol, cells: std::collections::HashMap::with_capacity(capacity) })
+    }
+
+    fn key(&self, p: Vec3) -> Option<[i64; 3]> {
+        if !p.is_finite() || p.x.abs() >= self.max_coord || p.y.abs() >= self.max_coord || p.z.abs() >= self.max_coord {
+            return None;
+        }
+        let (gx, gy, gz) = ((p.x / self.cell).floor(), (p.y / self.cell).floor(), (p.z / self.cell).floor());
+        if !(gx.is_finite() && gy.is_finite() && gz.is_finite()) {
+            return None;
+        }
+        Some([gx as i64, gy as i64, gz as i64])
+    }
+
+    fn insert(&mut self, p: Vec3, value: T) -> bool {
+        let Some(k) = self.key(p) else { return false };
+        self.cells.entry(k).or_default().push(value);
+        true
+    }
+
+    fn insert_dedup(&mut self, p: Vec3, value: T) -> bool
+    where
+        T: PartialEq,
+    {
+        let Some(k) = self.key(p) else { return false };
+        let slot = self.cells.entry(k).or_default();
+        if slot.last() != Some(&value) {
+            slot.push(value);
+        }
+        true
+    }
+
+    fn for_each_near(&self, p: Vec3, mut f: impl FnMut(&T)) -> bool {
+        let Some([x, y, z]) = self.key(p) else { return false };
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = self.cells.get(&[x + dx, y + dy, z + dz]) {
+                        for item in bucket {
+                            f(item);
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
