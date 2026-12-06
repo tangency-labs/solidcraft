@@ -156,16 +156,21 @@ fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>
     }
     // A weld placed on the model must build: one whose bead cannot is refused, never saved. A weld
     // without picks is a symbol only.
+    let mut placed = None;
     if settings.picks.values().any(|group| !group.is_empty()) {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
         let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-        crate::weld_beads::build(&settings, &parts).map_err(|why| bad(CMD, why))?;
+        let beads = crate::weld_beads::build(&settings, &parts).map_err(|why| bad(CMD, why))?;
+        placed = Some((state.clone(), beads));
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
         let weld = &mut s.doc_mut().welds[at];
         (weld.settings, weld.symbol) = (settings, symbol);
         let (id, number) = (weld.id, weld.number);
+        if let Some((world, beads)) = placed {
+            s.keep_weld_beads(id, &world, beads);
+        }
         return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() })
             .map_err(|e| bad(CMD, e.to_string()));
     }
@@ -178,6 +183,9 @@ fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>
     }
     let id = s.doc_mut().allocate_id()?;
     s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol });
+    if let Some((world, beads)) = placed {
+        s.keep_weld_beads(id, &world, beads);
+    }
     serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {

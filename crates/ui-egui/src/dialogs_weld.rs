@@ -99,10 +99,10 @@ impl std::fmt::Debug for Preview {
 }
 
 /// The preview's colour: ghost white with a tint of weld blue (placed beads are weld blue).
-const PREVIEW_WHITE: [f32; 3] = [0.84, 0.90, 1.0];
+const PREVIEW_WHITE: [f32; 3] = [0.72, 0.83, 1.0];
 
 /// How much of the preview bead the view draws: a see-through ghost.
-pub(crate) const PREVIEW_OPACITY: f64 = 0.45;
+pub(crate) const PREVIEW_OPACITY: f64 = 0.6;
 
 /// Whether `name` is a bead of the open Weld panel's preview ("W1 preview 1").
 pub(crate) fn is_preview(app: &SolveApp, name: &str) -> bool {
@@ -424,6 +424,29 @@ fn grouped(state: &WeldDialog, items: &[Sel]) -> serde_json::Map<String, Value> 
 fn request(d: &Dialog) -> Result<Value, String> {
     let Kind::Weld(state) = &d.kind else { return Err(tr!("ui.weld.create.invalid_type").into()) };
     let mut p = params(state)?;
+    // a size box left empty takes the type's basic size (as weld.create does for a weld with no
+    // sizes at all), so a weld builds before any size is typed
+    let basic: &[(&str, f64)] = match state.panel.weld_type {
+        WeldType::Fillet => &[("a", 3.0)],
+        WeldType::Butt => &[],
+        WeldType::Edge | WeldType::Seam => &[("w", 6.0)],
+        WeldType::Plug => &[],
+        WeldType::Spot | WeldType::Stud => &[("d", 5.0)],
+        WeldType::Surfacing => &[("t", 2.0)],
+        WeldType::Tack => match state.panel.tack_mode {
+            1 => &[("l", 5.0), ("n", 4.0)],
+            2 => &[("l", 5.0)],
+            _ => &[("l", 5.0), ("e", 40.0)],
+        },
+    };
+    if let Some(size) = p.get_mut("size").and_then(Value::as_object_mut) {
+        let sized = state.panel.weld_type == WeldType::Fillet && ["a", "z", "z1", "z2"].iter().any(|k| size.contains_key(*k));
+        for (key, value) in basic {
+            if !sized && !size.contains_key(*key) {
+                size.insert((*key).into(), json!(value));
+            }
+        }
+    }
     let picks = d.inputs.first().map(|i| grouped(state, &i.items)).unwrap_or_default();
     if !picks.is_empty() {
         p["picks"] = Value::Object(picks);

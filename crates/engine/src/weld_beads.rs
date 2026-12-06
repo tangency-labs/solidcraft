@@ -47,7 +47,25 @@ pub fn build_weld_preview(settings: &WeldSettings, world: &ModelState) -> Result
     build(settings, &parts)
 }
 
+/// `beads` as the view's bodies of the weld named `name`: weld blue, "W1 fillet 1".
+fn named(name: &str, kind: &str, beads: Vec<Body>) -> Vec<ModelBody> {
+    beads.into_iter().enumerate().map(|(k, bead)| ModelBody::new(format!("{name} {kind} {}", k + 1), bead.with_color(Some(WELD_BLUE)), 0)).collect()
+}
+
 impl Session {
+    /// Keep `beads`, built on `world` as weld `id` was placed, as its beads in the view: they are
+    /// drawn as they are, and stay when a later rebuild on the view's model fails (weld playground:
+    /// the bead seen at OK is the bead drawn).
+    pub(crate) fn keep_weld_beads(&self, id: u64, world: &Arc<ModelState>, beads: Vec<Body>) {
+        let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
+        let name = weld.name();
+        let beads = Ok(named(&name, &weld.settings.weld_type, beads));
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.built.insert(id, Built { world: Arc::downgrade(world), settings: weld.settings.clone(), name, beads });
+            held.shown = None;
+        }
+    }
+
     /// The beads `weld.create` with `params` would place on the model as it is now (the Weld
     /// panel's preview while it is filled in), or why it would place none. No picks: no beads.
     pub fn weld_preview(&self, params: &serde_json::Value) -> Result<Vec<Body>, String> {
@@ -88,13 +106,16 @@ impl Session {
                 .is_some_and(|b| b.world.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &world)) && b.settings == weld.settings && b.name == name);
             if !current {
                 rebuilt = true;
-                let beads = build(&weld.settings, &parts).map(|beads| {
-                    beads
-                        .into_iter()
-                        .enumerate()
-                        .map(|(k, bead)| ModelBody::new(format!("{name} {} {}", weld.settings.weld_type, k + 1), bead.with_color(Some(WELD_BLUE)), 0))
-                        .collect()
-                });
+                let mut beads = build(&weld.settings, &parts).map(|beads| named(&name, &weld.settings.weld_type, beads));
+                // the beads the weld was placed with stay when they cannot be rebuilt here
+                if beads.is_err()
+                    && let Some(kept) = held.built.remove(&weld.id)
+                    && kept.settings == weld.settings
+                    && kept.name == name
+                    && kept.beads.as_ref().is_ok_and(|v| !v.is_empty())
+                {
+                    beads = kept.beads;
+                }
                 held.built.insert(weld.id, Built { world: Arc::downgrade(&world), settings: weld.settings.clone(), name, beads });
             }
             if !held.folder_hidden

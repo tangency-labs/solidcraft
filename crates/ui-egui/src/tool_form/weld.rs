@@ -9,7 +9,9 @@ use solidcraft_ui_text::tr_by_id as tr;
 pub(super) fn size(ui: &mut Ui, section: SizeSection<'_>) {
     let t = &Tokens::get();
     let SizeSection { figure, geometry: figure_state, mut rows, focus: focus_dimension, selected } = section;
-    let fw = 2.0 * t.form_label_width + t.space_24;
+    // the figure takes at most 42% of the row, so a size box in a narrow panel still shows a
+    // number with its decimals (weld playground)
+    let fw = (2.0 * t.form_label_width + t.space_24).min(ui.available_width() * 0.42);
     let column_width = (ui.available_width() - fw - t.space_12).max(0.0);
     let row_gap = t.space_6 + t.space_2 / 2.0;
     let hints: Vec<_> = rows
