@@ -73,12 +73,12 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured, Reading, SilhouetteSide, Sphere};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::{Curve, Frame, Loop};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::{Curve, Frame, Loop};
 
 use super::coverage::{edge_makers, face_maker};
 use super::length_format::{LengthFormat, fractional_inches};
@@ -986,7 +986,11 @@ impl Document {
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
         let record = b.body.record();
-        let line = record.edges.get(edge).filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Line { .. })).ok_or_else(not_straight)?;
+        let line = record
+            .edges
+            .get(edge)
+            .filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. }))
+            .ok_or_else(not_straight)?;
         let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| Vec3::from(v.point));
         let [Some(start), Some(end)] = line.vertices.map(vertex) else { return Err(not_straight()) };
         let frame = self.body_frame_at(b, path)?;

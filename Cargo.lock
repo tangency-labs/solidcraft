@@ -6343,6 +6343,7 @@ version = "0.57.0"
 name = "solidcraft-doc"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "log",
  "serde",
  "serde_json",
