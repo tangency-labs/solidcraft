@@ -10966,6 +10966,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     && !crate::canvas::owns_pointer(app, &proj, at)
                     && crate::sketch3d::drawn_at(app, &proj, at).is_none()
                     && picks_with_feedback(app, &proj, at, false, Some(ui.ctx())).is_some_and(|hits| hits.is_empty())
+                    && (!skip_picking
+                        || crate::selection::nearest_glyph(skip_markers.iter().copied(), at, crate::pattern_skip::MARKER_RADIUS + 3.0).is_none())
                     && crate::snap_wake::hits(app, &proj, at).is_empty()
             })
         })

@@ -2100,13 +2100,13 @@ fn service_tier_picker(chat: &mut AgentChat, ui: &mut egui::Ui, entry: &agents::
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_service_tier_option(option: &acp::ConfigOption) -> bool {
+pub(super) fn is_service_tier_option(option: &acp::ConfigOption) -> bool {
     matches!(option.category.as_str(), "speed" | "service_tier" | "service-tier")
         || (option.category.is_empty() && matches!(option.id.as_str(), "service_tier" | "service-tier"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigChoice) -> &'a str {
+pub(super) fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigChoice) -> &'a str {
     // Codex ACP's fast-mode select advertises On and Off but expects those choices by ID.
     match (option.category.as_str(), option.id.as_str(), choice.value.as_str()) {
         ("speed", "fast-mode", "off") => tr!("ui.standard"),
@@ -2116,12 +2116,12 @@ fn config_choice_name<'a>(option: &acp::ConfigOption, choice: &'a acp::ConfigCho
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_value<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> &'a str {
+pub(super) fn config_value<'a>(option: &'a acp::ConfigOption, current: Option<&'a acp::ConfigChoice>) -> &'a str {
     current.map_or(option.current_value.as_str(), |choice| config_choice_name(option, choice))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_name(option: &acp::ConfigOption) -> &str {
+pub(super) fn config_name(option: &acp::ConfigOption) -> &str {
     if option.name.is_empty() { &option.id } else { &option.name }
 }
 

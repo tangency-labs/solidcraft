@@ -1855,6 +1855,37 @@ fn an_overall_size_reads_to_the_tangent_of_a_round_end() {
     reads(&across, 32.0, "32.00");
 }
 
+/// A sphere centred at x = 4 with radius 10, cut at x = 7, reaches x = 14 at its tangent.
+/// The remaining cap is 7 mm wide in the front view. Its centre and opposite tangent were cut off.
+#[test]
+fn an_overall_size_reads_to_the_tangent_of_a_spherical_cap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [4, 0, 0], "body_name": "Cap"}));
+    run(&mut s, "solid.box", json!({"length": 25, "width": 40, "height": 40, "corner": [-18, -20, -20], "operation": "cut", "targets": ["Cap"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let added = s.execute(ADD, &json!({"view": ids::encode(view), "kind": {"overall": {"body": "Cap"}}}));
+    assert!(added.is_ok(), "{added:?}");
+    let added = added.unwrap();
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    reads(&read, 7.0, "7.00");
+    // The view centres the cap's outline at (200, 150) at 1:1. The tangent is half the
+    // 7 mm width to its right, at mid-height, and the extension line starts a gap above it.
+    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + GAP_MM);
+    let extensions = layout_lines(&read, "extension_lines");
+    assert!(extensions.iter().any(|line| line.first().is_some_and(|start| start.dist(tangent_start) < 1e-9)), "{read}");
+}
+
+/// A cone's base is the only flat face square to its height.
+#[test]
+fn a_refused_overall_size_names_its_only_square_flat_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": 10, "height": 16, "body_name": "Cone"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Cone", "direction": "vertical"}}}));
+    assert!(refusal.contains("only one flat face square to the view's height"), "{refusal}");
+    assert!(refusal.contains("(16.000 mm)"), "{refusal}");
+}
+
 /// An overall size of a round body is its diameter where no two flat faces bound it (#25951): a
 /// disc of radius 20 and height 10 along Z, called Disc, seen side on from the front, is Ø40 wide
 /// between its silhouettes (the cylinder kind) and 10 high between its end faces (the faces kind,
@@ -1889,13 +1920,10 @@ fn an_overall_size_of_a_round_body_is_its_diameter() {
     assert!(width["record"]["kind"].get("faces").is_some(), "{width}");
 }
 
-/// A shaft with one flat, Ø40 × 60 along Z with the side past x = 12 cut away, is bounded across
-/// the front view by that flat on one side and its round on the other: it reads 32, from the flat
-/// to the round's silhouette, not the round's Ø40. A ball of radius 20 cut the same way has no
-/// cylinder across from its flat (its cut circle, Ø32 too, is seen edge-on), so it is refused, as
-/// a flat on one side only, at 32.000 mm, not as flat faces in one plane.
+/// A shaft or sphere of radius 20 with the side past x = 12 cut away is 32 mm wide in the front
+/// view, from the tangent at x = -20 to the flat at x = 12. Each is saved as a faces dimension.
 #[test]
-fn an_overall_size_of_a_body_with_one_flat_reads_to_its_round_or_says_why_not() {
+fn an_overall_size_of_a_body_with_one_flat_reads_to_its_round() {
     let flatted = |solid: &str, params: Value| {
         let mut s = Session::default();
         run(&mut s, solid, params);
@@ -1908,10 +1936,9 @@ fn an_overall_size_of_a_body_with_one_flat_reads_to_its_round_or_says_why_not() 
     assert!(across["record"]["kind"].get("faces").is_some(), "{across}");
 
     let (mut s, front) = flatted("solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "D"}));
-    let e = refused(&mut s, json!({"view": ids::encode(front), "kind": {"overall": {"body": "D"}}}));
-    assert!(e.contains("a flat face square to the view's width on one side only"), "{e}");
-    assert!(e.contains("(32.000 mm)"), "{e}");
-    assert!(!e.contains("one plane"), "{e}");
+    let across = add(&mut s, front, json!({"overall": {"body": "D"}}));
+    reads(&across, 32.0, "32.00");
+    assert!(across["record"]["kind"].get("faces").is_some(), "{across}");
 }
 
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the

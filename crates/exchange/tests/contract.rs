@@ -337,7 +337,7 @@ fn hostile_input_is_refused_without_panicking() {
     assert!(matches!(open(b"not a design"), Err(Error::Read(_))));
     assert!(matches!(open(&[0xff, 0xfe, 0x00]), Err(Error::Read(_))));
     let mut doc = box_doc("20 mm");
-    doc.text_params.push(solidcraft_doc::text_params::TextParam { name: "label".into(), text: "A".into(), comment: String::new() });
+    doc.text_params.push(solidcraft_doc::text_params::TextParam { name: "label".into(), text: "A".into(), comment: String::new(), built: false });
     let design = open(&bytes(&doc)).unwrap();
     let with = |name: &str, value: Override| design.snapshot(&Options::default().with_override(name, value));
     let length = |v: f64| Override::Value(Quantity::Length(Mm(v)));
