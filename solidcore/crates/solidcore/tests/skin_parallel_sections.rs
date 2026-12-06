@@ -24,14 +24,17 @@
 
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
+use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::extent1d::Extent1d;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
-use solidcore::math::Point3;
+use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface::SurfParamType;
 use solidcore::nurbs::crv_fit::p1::ParamMethod;
 use solidcore::primitive::api_primitives::create_box;
+use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::sweep::api_surfaces::create_skin_primitive;
 use solidcore::topology::Brep;
@@ -181,4 +184,52 @@ fn lofts_that_stay_between_their_end_planes_keep_their_chord_length_shape() {
         (bulge - BULGE_VOLUME).abs() <= 1e-9 * BULGE_VOLUME,
         "bulge {bulge}"
     );
+}
+
+/// A large radius change over the first millimetre must not send the wall below its cap.
+/// The dimensions are the four circular sections from SolidCraft #27243.
+#[test]
+fn a_circular_loft_that_widens_at_its_base_stays_above_its_first_section() {
+    let mut k = Kernel::default();
+    let curves = [(0.0, 20.0), (1.0, 30.0), (2.0, 30.0), (4.0, 30.0)].map(|(z, r)| {
+        Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Point3::new(0.0, 0.0, z),
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                r,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        )
+    });
+    let refs = curves.each_ref().map(Some);
+    let mut body = create_skin_primitive(&mut k, &[1; 4], &refs, 3, true)
+        .unwrap()
+        .brep;
+    let bounds = brep_bounding_box(&k, &body, true).unwrap();
+    let measured = volume(&k, &mut body);
+    // At plane-distance parameters the cubic radius is 30 + 5/4 (z-1)(z-2)(z-4).
+    // Integrating pi times its square from 0 to 4 gives 67840 pi / 21 mm^3.
+    let expected = 67840.0 * std::f64::consts::PI / 21.0;
+    // Z rounding is compared at the scale of the largest section coordinate. The volume
+    // tolerance is half the last decimal place of the issue's reported 10,148.8 mm^3.
+    let slack = 64.0 * f64::EPSILON * 30.0;
+    assert!(
+        bounds.min().z.abs() <= slack && (bounds.max().z - 4.0).abs() <= slack,
+        "z from {} to {}, volume {measured} mm^3",
+        bounds.min().z,
+        bounds.max().z,
+    );
+    assert!(
+        (measured - expected).abs() < 0.05,
+        "{measured} vs {expected}"
+    );
+    assert_eq!(body.face_list().len(), 3); // one wall and two caps
+    assert_eq!(body.edge_list().len(), 3); // two rims and one seam
+    assert_eq!(body.vertex_list().len(), 2); // one seam endpoint on each rim
+    let shells = solidcore::topology::brep::shells(&mut k, &body, None).unwrap();
+    assert_eq!(shells.len(), 1);
 }
