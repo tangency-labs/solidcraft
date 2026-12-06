@@ -102,6 +102,13 @@ pub enum Target {
     Joint {
         id: u64,
     },
+    /// A manufacturing intent item under the browser's Manufacturing intent group, named as
+    /// `intent.set` names it: its kind, its body as the model shows it and its first face.
+    IntentItem {
+        kind: String,
+        body: String,
+        face: String,
+    },
     /// A motion link under the browser's Joints folder, as `joint.list` numbers them (#6825).
     Link {
         index: usize,
@@ -780,6 +787,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
+        Target::IntentItem { kind, body, face } => crate::browser::intent_item_items(app, kind, body, face),
         Target::Link { index } => link_items(app, *index),
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
         Target::Toolbar => crate::toolbar_custom::toolbar_items(app),
@@ -1082,6 +1090,17 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         if sketch.is_some() { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
+    // An older design's counterbore with printing layers built into the model: the way to hand
+    // them to manufacturing intent, on purpose.
+    let bridged = feature.is_some_and(|f| {
+        matches!(
+            &f.kind,
+            solidcraft_engine::doc::FeatureKind::Hole { hole: solidcraft_engine::doc::HoleKind::Counterbore { bridge: Some(_), .. }, .. }
+        )
+    });
+    if bridged {
+        items.push(one(act("intent.move_from_hole", "Move to Manufacturing Intent", "print_face").with(json!({"feature": id}))));
+    }
     if is_construction {
         let name = feature.map_or("", |f| f.name.as_str());
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [name], "show": !visible })));
@@ -3044,8 +3063,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 let Some(path) = path else { return };
                 let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
                 crate::toolbar::with_export_writer(app, &path, &mut params);
-                if let Ok(result) = app.run("file.export", params) {
+                crate::export_intent::with_export_intent(app, &path, &mut params);
+                if let Ok(result) = app.run("file.export", params.clone()) {
                     crate::toolbar::exported(app, &path, &result);
+                    crate::export_intent::noted(app, &params);
                 }
             });
         }
@@ -4000,6 +4021,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             component(*id) && ["bodies", "sketches", "construction"].contains(&folder.as_str()) && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
+        Target::IntentItem { kind, body, face } => !crate::browser::intent_item_items(app, kind, body, face).is_empty(),
         Target::Link { index } => *index < doc.assembly.links.len(),
         Target::ToolbarCommand { id } => solidcraft_engine::find_command(id).is_some(),
         Target::NamedView { name } => {

@@ -36,6 +36,8 @@ solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
 solidcraft-feature-weld = { path = "crates/feature-weld" }
 solidcraft-feature-plastic = { path = "crates/feature-plastic" }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
+# Print bridges: the one-layer floors a hole needs, found on a record through the kernel interface
+solidcraft-feature-print-bridges = { path = "crates/feature-print-bridges" }
 solidcraft-feature-contact = { path = "crates/feature-contact" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
