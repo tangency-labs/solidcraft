@@ -1758,4 +1758,47 @@ mod tests {
         // Ray through (2, 0.5, 1) along +Z misses [0, 1]^2 and must be rejected.
         assert!(map.map_point(&k, Point3::new(2.0, 0.5, 1.0)).is_err());
     }
+
+    /// Projected along a direction onto a plane, a box well inside the domain is enclosed (its
+    /// point and first-order enclosures), and a box lifted along that direction deforms: inside
+    /// the domain the clamp adds no slack. It used to add `round_up(0.0)`, which sent every box
+    /// to the miss check, so no box over a plane could be enclosed.
+    #[test]
+    fn directional_projection_encloses_a_box_inside_the_domain() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let base = xy_plane();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let map = SurfaceToSurfaceMap::new(
+            &base,
+            dom,
+            &base,
+            dom,
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                tolerance: 1e-4,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap();
+        let cell = [(2.0, 3.0), (2.0, 3.0), (0.0, 1.0)];
+        assert!(
+            map.enclose_box(&k, cell).unwrap().is_some(),
+            "box enclosure"
+        );
+        assert!(
+            map.enclose_jet(&k, cell).unwrap().is_some(),
+            "jet enclosure"
+        );
+
+        let bx = create_box(&mut k, Point3::new(2.0, 2.0, 0.0), 6.0, 6.0, 1.0).unwrap();
+        let options = DeformOptions {
+            tolerance: 1e-4,
+            faces: None,
+        };
+        let mut out = deform_brep(&mut k, &bx, &map, &options).unwrap();
+        let vol = brep_volume_default(&k, &mut out, 1e-9).unwrap();
+        assert!((vol - 36.0).abs() < 1e-6, "volume {vol}");
+    }
 }

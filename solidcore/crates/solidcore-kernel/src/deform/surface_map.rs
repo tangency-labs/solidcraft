@@ -1476,6 +1476,11 @@ fn unit_normal_jet_ivl(
 }
 
 fn clamp_linear_ivl(raw: Ivl, g: V3<Ivl>, lo: f64, hi: f64) -> (Ivl, V3<Ivl>, Ivl) {
+    // Inside the domain nothing is clamped: no slack (`round_up(0.0)` would make a tiny
+    // non-zero one, and a non-zero slack sends Direction projections to their miss check).
+    if raw.lo >= lo && raw.hi <= hi {
+        return (raw, g, IZ);
+    }
     if raw.hi <= lo {
         return (Ivl::from(lo), VZ, IZ);
     }
