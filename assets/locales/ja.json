@@ -9495,7 +9495,7 @@
   "ui.weld.new_bead": "新しい溶接ビード",
   "ui.weld.new_bead_tip": "この溶接を完了し、同じ設定で次を開始します。ツールは開いたままです",
   "ui.weld.no_mass_hint": "空欄：質量なし。部品表には「未設定」と表示します。",
-  "ui.weld.no_notices": "問題はありません。",
+  "ui.weld.no_notices": "お知らせはありません。",
   "ui.weld.notice.clash": "溶接2がブラケットと干渉しています。ビードは作成され、干渉部分は赤くなります。",
   "ui.weld.notice.depth": "開先の深さが6 mmのため、s = 8は表示しません。",
   "ui.weld.notice.fit": "脚長8 mmは面3をはみ出します。6.2 mmなら収まります。",
