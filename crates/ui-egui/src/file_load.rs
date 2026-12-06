@@ -101,9 +101,10 @@ pub struct Request {
     /// Insert the file as a mesh whatever its extension says: a PLY goes to `pointcloud.insert`
     /// unless the person chose Insert Mesh for it (then it needs its faces).
     pub mesh: bool,
-    /// Insert the board this file (a zip, or any file in its folder) belongs to: its Gerber and
-    /// Excellon files as one (`file.insert_gerber` with the file as its `set`).
-    pub gerber: bool,
+    /// Insert it as a printed circuit board: a board's fabrication files as one (a zip, a folder,
+    /// or any file in the folder: `file.insert_gerber` with the file as its `set`), or a KiCad
+    /// board, which that command inserts and links to its file.
+    pub pcb: bool,
     /// The level the caller's own `param_check` named and the warnings it found before the run:
     /// the reply says both (#9184).
     pub(crate) param_check: Option<(solidcraft_engine::schema::ParamCheck, Vec<String>)>,
@@ -162,7 +163,7 @@ impl Request {
             chat_turn: None,
             app_only: false,
             mesh: false,
-            gerber: false,
+            pcb: false,
             param_check: None,
             note: None,
             serial: crate::operations::serial(),
@@ -219,7 +220,7 @@ impl Request {
         match &self.kind {
             Kind::Open if self.plugin_import => ("file.import", self.params()),
             Kind::Open => ("doc.open", self.open_params()),
-            Kind::Insert if self.gerber => {
+            Kind::Insert if self.pcb => {
                 let mut params = self.options.clone();
                 params.insert("set".into(), json!(self.path));
                 ("file.insert_gerber", Value::Object(params))
@@ -390,6 +391,15 @@ const STAGED_THUMBNAIL_TRIANGLES: usize = 1_000_000;
 
 /// How long a frame spends on a staged STEP import.
 const STAGED_FRAME_MS: f64 = 30.0;
+
+/// Whether the design a board was picked for is no longer the one being worked in. The browser has
+/// no queue for an insert that waits, so a board picked in another design is refused there, and
+/// the window says so, instead of the board landing somewhere the person did not pick (#26309).
+/// The desktop queues the insert and lands it in its own tab, so it asks this nowhere.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code, reason = "the browser's rule, used there and tested here"))]
+fn board_tab_gone(asked: Option<u64>, active: u64) -> bool {
+    asked.is_some_and(|tab| tab != active)
+}
 
 /// Files read in stages: STEP to insert or open (not IGES, FreeCAD or Rhino, which are first
 /// restated as STEP), by the reader the request names, and designs to open (#10198).
@@ -564,6 +574,19 @@ impl FileLoad {
                     && r.request.design.as_deref().is_none_or(|d| design_path.is_some_and(|p| crate::documents::same_path(p, d)))
             })
     }
+    /// Whether an in-place reload (`UpdateLinks` or `ReloadCloud`) is running, queued, or waiting
+    /// to land on `tab`, so reading the active design's geometry waits for the updated design
+    /// instead of answering with stale geometry.
+    pub(crate) fn updating_tab(&self, tab: u64, design_path: Option<&str>) -> bool {
+        let targets_tab = |req: &Request| {
+            req.reads_again()
+                && req.tab.is_none_or(|t| t == tab)
+                && req.design.as_deref().is_none_or(|d| design_path.is_some_and(|p| crate::documents::same_path(p, d)))
+        };
+        self.running.as_ref().is_some_and(|r| !r.cancelled() && targets_tab(&r.request))
+            || self.queued.iter().any(|r| !r.request_cancelled() && !crate::control::chat_turn_cancelled(r.chat_turn.as_deref()) && targets_tab(r))
+            || self.waiting.iter().any(|r| !r.cancelled() && targets_tab(&r.request))
+    }
     /// The running load's progress: (features rebuilt, timeline length).
     pub fn features(&self) -> Option<(usize, usize)> {
         self.running.as_ref().map(Running::features)
@@ -648,6 +671,7 @@ impl FileLoad {
             steps: None,
             importer_status: None,
             percent: false,
+            text: None,
             queued: true,
             cancelled: false,
             waiting: false,
@@ -656,6 +680,7 @@ impl FileLoad {
             steps: steps(r),
             importer_status: if r.cancelled() { None } else { importer_status(&r.progress) },
             percent: r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
+            text: open_text(r),
             queued: false,
             cancelled: r.cancelled(),
             waiting: r.ready.as_ref().is_some_and(Result::is_ok),
@@ -682,6 +707,8 @@ pub(crate) struct FileOperation {
     pub importer_status: Option<String>,
     /// The steps are bytes (the file being read).
     pub percent: bool,
+    /// The count over the bar, when it says more than the steps ([`open_text`]).
+    pub text: Option<String>,
     pub queued: bool,
     pub cancelled: bool,
     /// Done, and waiting to land ([`Land::Wait`]).
@@ -705,11 +732,26 @@ fn steps(r: &Running) -> Option<(usize, usize)> {
     // As the card reads them: in the web app a design opened a few features a frame counts them
     // itself ([`Running::features`], [`Running::work`]).
     let phase = r.phase.load(Ordering::Relaxed);
-    if let Some((_, d, t)) = work(r) {
-        return Some((d, t));
-    }
     let (done, total) = r.features();
-    (total > 0).then_some(if phase == 0 { (done, total) } else { (total, total) })
+    if phase != 0 {
+        return (total > 0).then_some((total, total));
+    }
+    // An export counts its own work. An open or an import counts its features and the share of
+    // the one it is on, so its bar only moves forward ([`crate::operations::overall_steps`]).
+    if r.request.kind.exports() {
+        return work(r).map(|(_, d, t)| (d, t)).or((total > 0).then_some((done, total)));
+    }
+    crate::operations::overall_steps((done, total), work(r))
+}
+
+/// The count an open or an import shows over its bar: the feature it rebuilds of how many and
+/// how far it is through the STEP file it reads ([`crate::operations::overall_text`]). Exports,
+/// Update Links and the steps after the rebuild say theirs as before.
+fn open_text(r: &Running) -> Option<String> {
+    if r.cancelled() || r.request.kind.exports() || r.request.kind == Kind::UpdateLinks || r.phase.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    crate::operations::overall_text(r.features(), work(r))
 }
 
 impl SolveApp {
@@ -742,16 +784,28 @@ pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     let _ = begin_request(app, request);
 }
 
-/// Insert PCB: insert the board the picked `path` belongs to, beside the window. On the `web`
-/// only a zip is taken: some browsers (iPhone, iPad) don't filter the picker, and one uploaded
-/// file would be read with whatever else was uploaded before.
+/// Insert PCB: insert the board the picked `path` is, or belongs to, beside the window. A KiCad
+/// board is asked about first, with the rows File → Open shows for it, and then goes in as the
+/// board component linked to its file; a board's fabrication files go in as the one set they are.
+/// On the `web` only a zip or a board is taken: some browsers (iPhone, iPad) don't filter the
+/// picker, and an uploaded fabrication file would be read with whatever else was uploaded before.
 pub(crate) fn insert_board(app: &mut SolveApp, path: &str, web: bool) {
-    if web && !solidcraft_engine::io::is_zip_path(path) {
-        app.set_status(tr!("ui.insert_pcb.web_zip"), true);
+    let board = solidcraft_engine::io::is_kicad_path(path);
+    // A project file stands for the board beside it, which the browser does not have.
+    let project = std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("kicad_pro"));
+    if web && (project || (!board && !solidcraft_engine::io::is_zip_path(path))) {
+        let refused = if project { "ui.insert_pcb.web_project" } else { "ui.insert_pcb.web_zip" };
+        let text = solidcraft_ui_text::tr_by_id(refused).to_string();
+        app.set_status(text, true);
+        return;
+    }
+    // The board's own options (its copper, silkscreen, models...), and the dialog starts the
+    // insert itself.
+    if board && crate::import_options::ask_board_insert(app, path) {
         return;
     }
     let mut request = Request::new(path, Kind::Insert);
-    request.gerber = true;
+    request.pcb = true;
     if let Err(e) = begin_request(app, request) {
         app.set_status(e, true);
     }
@@ -834,9 +888,16 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             return Ok(());
         }
         let r = match &request.kind {
-            Kind::Insert if request.gerber => {
-                let (command, params) = request.command();
-                app.run(command, params)
+            Kind::Insert if request.pcb => {
+                // The board goes into the design whose tab asked for it, as the native queue sees to
+                // it: the browser has no queue for one that waits, so it says so instead of putting
+                // the board into a design the person did not pick (#26309).
+                if board_tab_gone(request.tab, app.docs.active_tab()) {
+                    Err(tr!("ui.insert_pcb.design_gone").to_string())
+                } else {
+                    let (command, params) = request.command();
+                    app.run(command, params)
+                }
             }
             // A failed import is the request's answer, as a staged one's is.
             Kind::Insert => app.insert_path_with(&request.path, &request.options, request.mesh).map(|()| Value::Null),
@@ -937,7 +998,16 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
         if !request.options.is_empty() && !only_auto_verify {
             return Ok(false);
         }
-        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &request.path))
+        // A drawing file whose design is open already opens on that design's tab.
+        let design = if solidcraft_engine::io::is_drawing_path(&request.path) {
+            match solidcraft_engine::cmd::drawing_file::design_of(&request.path) {
+                Some(design) => design,
+                None => return Ok(false),
+            }
+        } else {
+            request.path.clone()
+        };
+        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))
     });
     match reused {
         Ok(false) => false,
@@ -947,9 +1017,31 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
             if request.auto_verify {
                 crate::verify_job::start_after_reuse(app);
             }
+            let drawing_file = if solidcraft_engine::io::is_drawing_path(&request.path) {
+                match app.run("drawing.open_file", json!({"path": request.path})) {
+                    Ok(joined) => {
+                        if let Some(id) = joined["drawing"].as_str().and_then(solidcraft_engine::doc::ids::decode) {
+                            crate::drawing_workspace::show_drawing_file(app, id);
+                        }
+                        app.home.add_recent(&request.path);
+                        Some(joined)
+                    }
+                    Err(e) => {
+                        app.set_status(e.clone(), true);
+                        request.answer(Err(e));
+                        return true;
+                    }
+                }
+            } else {
+                None
+            };
             let s = &app.session;
-            request.answer(Ok(json!({"path": request.path, "features": s.doc.features.len(),
-                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name})));
+            let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
+                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+            if let Some(joined) = drawing_file {
+                reply["drawing_file"] = joined;
+            }
+            request.answer(Ok(reply));
             true
         }
         Err(e) => {
@@ -1049,7 +1141,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         chat_turn: req.chat_turn,
         app_only: req.app_only,
         mesh: false,
-        gerber: false,
+        pcb: false,
         param_check,
         note: None,
         serial: crate::operations::serial(),
@@ -2107,9 +2199,7 @@ fn quiet(app: &SolveApp, r: &Running) -> bool {
         && app.control_job.is_none()
         && app.chat_jobs.job.is_none()
         && !app.agent.busy()
-        && app.docs.closing.is_none()
-        && app.docs.quitting.is_none()
-        && app.docs.batch.is_none()
+        && !app.docs.save_prompt_busy()
 }
 
 fn landing(app: &SolveApp, r: &Running) -> Land {
@@ -2126,7 +2216,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     }
     // The tab list is being edited (a close prompt, a quit, Close Other/All Tabs): landing a
     // design behind would insert a slot and shift the indices those hold. Wait until it is over.
-    if app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if app.docs.save_prompt_busy() {
         return Land::Wait;
     }
     let opens_own_tab = r.request.opens_own_tab();
@@ -2459,6 +2549,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                    // A drawing file opens the design it draws on the drawing.
+                    if let Some(id) =
+                        made.result.pointer("/drawing_file/drawing").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
+                    {
+                        crate::drawing_workspace::show_drawing_file(app, id);
+                    }
                 }
                 if !request.insert() {
                     app.say_link_open_warning(&made.result);
@@ -2558,12 +2654,15 @@ fn load_steps(
     let percent = |d: usize, t: usize| Some(tr!("file_load.step_percent", percent = &(d * 100 / t.max(1)).to_string()));
     let (current, detail) = match (phase, work) {
         (1.., _) => (2, None),
-        (_, Some(("reading", d, t))) if cad => (0, percent(d, t)),
+        (_, Some(("reading", d, t))) if cad => {
+            (0, percent(d, t).map(|p| format!("{} / {} MB · {p}", crate::operations::mb(d), crate::operations::mb(t))))
+        }
         (_, Some((_, d, t))) if cad && d < t => (1, count("file_load.step_part", d, t)),
         (_, Some(_)) if cad => (2, None),
         _ if total == 0 => (0, None),
         _ if cad => (1, None),
-        _ => (1, count("file_load.step_feature", done, total)),
+        // With the STEP file a feature is reading, if any: `Feature 3 of 5 · 1.0 / 4.0 MB`.
+        _ => (1, crate::operations::overall_text((done, total), work).or_else(|| count("file_load.step_feature", done, total))),
     };
     (labels, current, detail)
 }
@@ -2710,6 +2809,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // Always there, so the card keeps its height as the phases change.
             let fraction = if cancelled {
                 0.0
+            } else if let Some((d, t)) = (!export && r.request.kind != Kind::UpdateLinks && phase == 0)
+                .then(|| crate::operations::overall_steps((done, total), work))
+                .flatten()
+            {
+                // An open or an import: the features rebuilt and the share of the one it is on (a
+                // STEP file's bytes, then its parts), so the bar only moves forward.
+                d as f32 / t.max(1) as f32
             } else if let Some((_, d, t)) = work {
                 d as f32 / t.max(1) as f32
             } else if total == 0 {
@@ -2745,6 +2851,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A board picked in a design that is no longer the one being worked in is refused, and a
+    /// board picked in the design being worked in goes in: the browser's rule, which the window
+    /// reports with `ui.insert_pcb.design_gone` (#26309).
+    #[test]
+    fn a_board_asked_for_in_another_design_is_refused() {
+        assert!(board_tab_gone(Some(2), 3));
+        assert!(!board_tab_gone(Some(3), 3), "the design that asked for it takes the board");
+        assert!(!board_tab_gone(None, 3), "an insert with no tab is the shown design's");
+    }
 
     /// A plugin answering `invalid_input` for the file is refusing it, as an importer built
     /// against the first plugin API had to: its reason reaches the window like an `unsupported`
@@ -2880,12 +2996,14 @@ mod tests {
             (current, detail)
         };
         assert_eq!(step(0, None, (0, 0)), (0, None));
-        assert_eq!(step(0, Some(("reading", 40, 80)), (0, 0)), (0, Some("50%".into())));
+        assert_eq!(step(0, Some(("reading", 40 << 20, 80 << 20)), (0, 0)), (0, Some("40.0 / 80.0 MB · 50%".into())));
         assert_eq!(step(0, Some(("converting", 11, 140)), (0, 1)), (1, Some("Part 12 of 140".into())));
         assert_eq!(step(0, Some(("converting", 140, 140)), (0, 1)), (2, None));
         assert_eq!(step(1, Some(("converting", 140, 140)), (1, 1)), (2, None));
         let (labels, current, detail) = load_steps(false, 0, None, (2, 5));
         assert_eq!((labels[1], current, detail.as_deref()), ("file_load.step_rebuild", 1, Some("Feature 3 of 5")));
+        let (_, _, detail) = load_steps(false, 0, Some(("reading", 1 << 20, 4 << 20)), (2, 5));
+        assert_eq!(detail.as_deref(), Some("Feature 3 of 5 · 1.0 / 4.0 MB"), "a design's feature with the file it reads");
     }
 
     fn completed_open(app: &mut SolveApp, request: Request, session: Session) {
@@ -3084,6 +3202,45 @@ M30
         let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
     }
 
+    /// Insert PCB takes a KiCad board as it takes its fabrication files: the same button, the same
+    /// command, and the board goes into the design being worked in, linked to its file, with no
+    /// design of its own to hold it (#26309).
+    #[test]
+    fn insert_pcb_inserts_a_picked_kicad_board_into_the_design() {
+        const BOARD: &str = r#"(kicad_pcb (general (thickness 2))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (segment (start 1 2) (end 10 2) (width 0.3) (layer "F.Cu") (net 1)))"#;
+        let dir = std::env::temp_dir().join(format!("solidcraft-insert-pcb-board-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = dir.join("amp.kicad_pcb");
+        std::fs::write(&board, BOARD).unwrap();
+        let picked = board.to_string_lossy().into_owned();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let boxes = h.app.session.doc.components.len();
+        h.app.services.pick_open = Some(Box::new(move |_| Box::pin(std::future::ready(Some(picked.clone())))));
+        h.app.start("file.insert_gerber");
+        h.frames(3);
+        // The board's own options are asked first, exactly as File → Open asks them for it.
+        let ask = h.app.import_options.clone().unwrap_or_else(|| panic!("the board was inserted without its options"));
+        assert_eq!((ask.values.format, ask.insert), ("kicad", true), "Insert PCB inserts it, beside the window");
+        assert_eq!(h.app.import_options.as_ref().and_then(|ask| ask.tab), Some(h.app.docs.active_tab()));
+        assert!(h.app.file_load.idle(), "nothing is read before the options are chosen");
+        h.step(&json!({"click": {"handle": "import_options:ok"}})).unwrap();
+        h.settle();
+        let c = h.app.session.doc.components.iter().find(|c| c.name == "amp").unwrap_or_else(|| panic!("no board: {:?}", h.app.status));
+        let link = h.app.session.doc.links.get(&c.id).unwrap_or_else(|| panic!("the board is not linked to its file: {:?}", h.app.session.doc.links));
+        assert!(link.path.ends_with("amp.kicad_pcb"), "{link:?}");
+        // In the design that was open, in one undo step of its own.
+        assert_eq!(h.app.session.doc.components.len(), boxes + 1);
+        assert!(h.app.session.path.is_none(), "the design it went into is the one that was open");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.components.len(), boxes, "one undo takes the board out again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_ply_is_a_point_cloud_unless_inserted_as_a_mesh() {
         let mut request = Request::new("scan.ply", Kind::Insert);
@@ -3091,10 +3248,15 @@ M30
         assert_eq!(Request::new("scan.ply", Kind::Open).command().0, "doc.open");
         request.mesh = true;
         assert_eq!(request.command().0, "file.insert_mesh");
-        // Insert PCB: the picked file is the board's set.
+        // Insert PCB: the picked file is the board's set, and a picked board is what that command
+        // inserts and links to its file.
         let mut request = Request::new("board.zip", Kind::Insert);
-        request.gerber = true;
+        request.pcb = true;
         assert_eq!(request.command(), ("file.insert_gerber", json!({"set": "board.zip"})));
+        let mut request = Request::new("amp.kicad_pcb", Kind::Insert);
+        request.pcb = true;
+        request.options.insert("copper".into(), json!("none"));
+        assert_eq!(request.command(), ("file.insert_gerber", json!({"set": "amp.kicad_pcb", "copper": "none"})));
     }
 
     /// A FreeCAD file comes in as its rebuilt features; with the preference off, as its solids in
@@ -4483,6 +4645,38 @@ M30
     }
 
     #[test]
+    fn update_links_holds_design_reads_but_not_metadata_queries() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let origin_tab = app.docs.active_tab();
+
+        let (measure_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+        let (inspect_req, _) = crate::control::ControlRequest::new("document.inspect", json!({}));
+        let (links_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.links", "params": {}}));
+        let (doc_list_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
+        let (rev_req, _) = crate::control::ControlRequest::new("document.revision", json!({}));
+
+        // Without an active tab reload, read-only design inspections bypass hold.
+        assert!(!app.file_load.updating_tab(origin_tab, None));
+        assert!(!app.request_must_hold(&measure_req, true, false));
+        assert!(!app.request_must_hold(&inspect_req, true, false));
+        assert!(!app.request_must_hold(&links_req, true, false));
+
+        // With UpdateLinks pending on the active tab, design-content reads hold until it lands,
+        // while metadata/status queries still pass.
+        let mut req = Request::new("", Kind::UpdateLinks);
+        req.tab = Some(origin_tab);
+        app.file_load.queued.push_back(req);
+        assert!(app.file_load.updating_tab(origin_tab, None));
+        assert!(!app.file_load.updating_tab(origin_tab + 1, None));
+        assert!(app.request_must_hold(&measure_req, true, false));
+        assert!(app.request_must_hold(&inspect_req, true, false));
+        assert!(app.request_must_hold(&links_req, true, false));
+        assert!(!app.request_must_hold(&doc_list_req, true, false));
+        assert!(!app.request_must_hold(&rev_req, true, false));
+        app.file_load.queued.clear();
+    }
+
+    #[test]
     fn running_summary_tracks_and_ticket_cancel_stops_file_load() {
         let dir = std::env::temp_dir().join(format!("solidcraft-file-load-ticket-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4506,7 +4700,14 @@ M30
         started_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         tick(&mut app, &ctx);
 
-        let summary = running_summary();
+        // This window's rows: `running_summary` lists every window's, and the other tests here
+        // that open a design run beside this one, in the same process.
+        let own = |app: &SolveApp| {
+            let all = ACTIVE_SUMMARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            all.iter().filter(|(id, _)| *id == app.file_load.summary_id).flat_map(|(_, rows)| rows.clone()).collect::<Vec<Value>>()
+        };
+        let summary = own(&app);
+        assert!(running_summary().iter().any(|row| summary.contains(row)), "this window's rows are in running_summary: {summary:?}");
         assert!(
             summary.iter().any(|row| row["job"] == "file_load" && row["command"] == "doc.open" && row["state"] == "running"),
             "active doc.open must be visible in running_summary: {summary:?}"
@@ -4520,7 +4721,7 @@ M30
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply["error"].as_str().is_some_and(|e| e.contains("cancelled")), "{reply}");
         assert!(app.file_load.idle());
-        assert!(!running_summary().iter().any(|row| row["command"] == "doc.open"), "cancelled file_load leaves running_summary");
+        assert!(!own(&app).iter().any(|row| row["command"] == "doc.open"), "cancelled file_load leaves running_summary");
 
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);

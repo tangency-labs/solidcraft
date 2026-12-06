@@ -374,6 +374,63 @@ fn a_pose_keeps_its_limits_on_reading() {
     }
 }
 
+/// A view's overlays, the other positions it draws over its own, save in its settings as a list of
+/// positions and follow down its chain until a view sets its own: `[]` is a setting of its own, as
+/// `designed` is for a position. A view that sets none saves none and draws no overlay.
+#[test]
+fn overlays_follow_their_parent_and_save_as_they_are() {
+    let (mut d, _, [front, right, top]) = three();
+    let resolved = |d: &Drawing, id: u64| d.resolve_view(id).unwrap().overlays;
+    assert_eq!(resolved(&d, top), Setting { value: Arc::from([]), set_by: SetBy::Default });
+    let opened = Pose::Joints(Arc::from([JointPose { joint: 77, values: vec![std::f64::consts::FRAC_PI_2] }]));
+    let overlays: Arc<[Pose]> = Arc::from([opened, Pose::Study(StudyStep { id: 31, step: 40 })]);
+    view_mut(&mut d, front).settings.overlays = Some(overlays.clone());
+    d.validate().unwrap();
+    assert_eq!(resolved(&d, top), Setting { value: overlays.clone(), set_by: SetBy::Parent(front) });
+    assert_eq!(resolved(&d, front), Setting { value: overlays, set_by: SetBy::This });
+    view_mut(&mut d, right).settings.overlays = Some(Arc::from([]));
+    assert_eq!(resolved(&d, top), Setting { value: Arc::from([]), set_by: SetBy::Parent(right) });
+    let v = file(&d);
+    let listed = v["views"].as_array().unwrap();
+    let saved = |id: u64| listed.iter().find(|view| view["id"] == json!(ids::encode(id))).unwrap();
+    let overlays = json!([{"joints": [{"joint": 77, "values": [std::f64::consts::FRAC_PI_2]}]}, {"study": {"id": 31, "step": 40}}]);
+    assert_eq!(saved(front)["settings"], json!({"scale": "1:2", "overlays": overlays}));
+    assert_eq!(saved(right)["settings"], json!({"visual_style": "visible_hidden", "overlays": []}));
+    assert_eq!(saved(top).get("settings"), None);
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+}
+
+/// A view's overlays keep their limits on reading: at most 8, each a position a view may hold
+/// ([`check_pose`]); `designed` is one.
+#[test]
+fn overlays_keep_their_limits_on_reading() {
+    let (d, _, _) = three();
+    let at = d.views.iter().position(|view| matches!(view.kind, ViewKind::Base { .. })).unwrap();
+    let with = |overlays: Value| {
+        refused(&d, |v| {
+            v["views"][at]["settings"]["overlays"] = overlays;
+        })
+    };
+    let posed = json!({"joints": [{"joint": 7, "values": [1]}]});
+    let cases = [
+        (json!(vec![posed.clone(); 8]), "read"),
+        (json!(vec![posed.clone(); 9]), "at most 8 overlays"),
+        (json!([]), "read"),
+        (json!(["designed", {"study": {"id": 3, "step": 2}}]), "read"),
+        (json!([{"joints": []}]), "at least one joint"),
+        (json!([{"joints": [{"joint": 7, "values": [1]}, {"joint": 7, "values": [2]}]}]), "each joint once"),
+        (json!(null), "read"),
+        (json!("designed"), ""),
+        (json!([1.5]), ""),
+    ];
+    for (overlays, says) in cases {
+        let e = with(overlays.clone());
+        assert!(if says.is_empty() { e != "read" } else { e.contains(says) }, "{}: {e}", overlays.to_string().chars().take(60).collect::<String>());
+    }
+}
+
 /// A view's configuration saves as the row's id, as an exploded view's choice saves its view, and
 /// follows down its chain until a view sets its own. "active" is a setting of its own: a child can
 /// draw the active configuration under a parent that draws another. A view that sets none saves
@@ -794,6 +851,7 @@ fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
         depth,
         spans,
         exact: true,
+        bore: None,
     };
     let candidates = vec![
         edge("a", 6.0, 0.0, &[1, 2], &[], vec![(0.0, PI)]),
@@ -818,6 +876,36 @@ fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
     let mut invalid = candidates.clone();
     invalid[0].spans[0].0 = f64::NAN;
     assert!(group_candidates(&invalid).is_err());
+}
+
+/// A keyway hole whose wall the kernel split in two: the piece with the keyway's gap is in the
+/// bore and its rim arc says so, but the bore pass left the other piece out (its rim arc has no
+/// bore). The two arcs still meet one bore and no other, so the hole gets its mark; arcs that
+/// name two bores, or none, still need a whole rim.
+#[test]
+fn a_split_keyway_bore_with_one_piece_left_out_still_gets_a_mark() {
+    use crate::drawing::auto_marks::{CircularEdge, group_candidates};
+    use crate::drawing::dimension::ModelEdge;
+    use solidcraft_kernel::api::record::Vec2;
+    use std::f64::consts::PI;
+
+    let edge = |name: &str, spans: Vec<(f64, f64)>, bore: Option<usize>| CircularEdge {
+        edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: Vec::new() },
+        index: name.as_bytes().first().copied().unwrap_or_default() as usize,
+        faces: vec![1],
+        center: Vec2::new(10.0, 20.0),
+        radius: 6.0,
+        depth: 0.0,
+        spans,
+        exact: true,
+        bore,
+    };
+    let keyway = |a: Option<usize>, b: Option<usize>| vec![edge("a", vec![(0.3, PI - 0.3)], a), edge("b", vec![(PI, PI)], b)];
+    assert_eq!(group_candidates(&keyway(Some(0), None)).unwrap().len(), 1);
+    assert_eq!(group_candidates(&keyway(None, Some(0))).unwrap().len(), 1);
+    assert_eq!(group_candidates(&keyway(Some(0), Some(0))).unwrap().len(), 1);
+    assert!(group_candidates(&keyway(Some(0), Some(1))).unwrap().is_empty(), "two bores");
+    assert!(group_candidates(&keyway(None, None)).unwrap().is_empty(), "no bore");
 }
 
 /// View `id`'s letter, if it has one.
@@ -1071,6 +1159,28 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     d.give_letter(cut).unwrap();
     assert!(d.view(cut).unwrap().needs_letter());
     assert_eq!((letter(&d, top).as_deref(), letter(&d, cut).as_deref()), (Some("A"), Some("B")));
+    d.validate().unwrap();
+}
+
+/// A section's label is named by its cutting line (ISO 128-30, #26386): its letter reads twice about a
+/// dash (`A-A`), the words a made label carries are not its name and print as none, and words of its own
+/// print before it; hiding the label hides it all, its letter stays given.
+#[test]
+fn a_sections_label_reads_its_letter_twice_about_a_dash() {
+    let (mut d, mut id_source, [front, ..]) = three();
+    let cut = add(&mut d, &mut id_source, section(front), ViewPlace::At([150.0, 60.0]), ViewOverrides::default());
+    d.validate().unwrap();
+    d.give_letter(cut).unwrap();
+    assert_eq!(d.label_text(cut).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
+    view_mut(&mut d, cut).label.as_mut().unwrap().words = "THROUGH THE HOLES".into();
+    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    view_mut(&mut d, cut).label.as_mut().unwrap().name = "BORE".into();
+    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
+    view_mut(&mut d, cut).label.as_mut().unwrap().show_letter = false;
+    assert_eq!(d.label_text(cut).as_deref(), Some("BORE"), "no letter, nothing to name the cut by");
+    let label = view_mut(&mut d, cut).label.as_mut().unwrap();
+    (label.show_letter, label.shown) = (true, false);
+    assert_eq!((d.label_text(cut), letter(&d, cut).as_deref()), (None, Some("A")), "hidden, its letter kept");
     d.validate().unwrap();
 }
 
@@ -1667,4 +1777,185 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
         let got = with(bodies.clone());
         assert!(got.contains(why), "{bodies}: {got}");
     }
+}
+
+#[test]
+fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
+    use crate::drawing::auto_marks::{CircularEdge, group_candidates};
+    use crate::drawing::dimension::ModelEdge;
+    use solidcraft_kernel::api::record::Vec2;
+    use std::f64::consts::TAU;
+
+    // A hole of radius 3 at (10, 20) with a keyway 0.6 rad wide: each rim (the top at depth 0,
+    // the bottom at depth -2) is one arc from 0.3 sweeping TAU - 0.6, which leaves a 0.6 rad gap, so
+    // neither is a full rim. Both run round the wall face 5.
+    let rim = |name: &str, depth: f64, bore: Option<usize>| CircularEdge {
+        edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: Vec::new() },
+        index: name.as_bytes().first().copied().unwrap_or_default() as usize,
+        faces: vec![5],
+        center: Vec2::new(10.0, 20.0),
+        radius: 3.0,
+        depth,
+        spans: vec![(0.3, TAU - 0.6)],
+        exact: true,
+        bore,
+    };
+    let marks = group_candidates(&[rim("a", 0.0, Some(0)), rim("b", -2.0, Some(0))]).unwrap();
+    assert_eq!(marks.len(), 1, "one hole, one mark: {marks:?}");
+    assert_eq!((marks[0].center, marks[0].radius), (Vec2::new(10.0, 20.0), 3.0));
+    assert_eq!(marks[0].sources.len(), 2);
+    // The same arcs with no bore are partial rims: no mark, as before.
+    assert!(group_candidates(&[rim("a", 0.0, None), rim("b", -2.0, None)]).unwrap().is_empty());
+}
+
+#[test]
+fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
+    use crate::drawing::auto_marks::{BoltCircles, MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
+    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+
+    let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let mark = |x: f64, y: f64, radius: f64| MarkCandidate { center: Vec2::new(x, y), radius, sources: Vec::new(), exact: true };
+    let circles = |marks: &[MarkCandidate]| bolt_circles(marks, &top).map(|found| found.circles).unwrap_or_default();
+    // Four Ø6 holes at (+-10, 0) and (0, +-10): all on the circle of radius 10 about the origin,
+    // 90 degrees apart, so diameter 20 centred on the origin, through all four marks.
+    let four = [mark(10.0, 0.0, 3.0), mark(0.0, 10.0, 3.0), mark(-10.0, 0.0, 3.0), mark(0.0, -10.0, 3.0)];
+    let found = circles(&four);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0].diameter - 20.0).abs() < 1e-9 && found[0].center.x.abs() < 1e-9 && found[0].center.y.abs() < 1e-9, "{found:?}");
+    assert_eq!(found[0].holes, vec![0, 1, 2, 3]);
+    // Three at 0, 120 and 240 degrees round (5, 5) with radius 10: neighbours are all 10*sqrt(3)
+    // apart, so the circle is diameter 20 centred on (5, 5).
+    let s = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).sin();
+    let c = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).cos();
+    let three = [mark(15.0, 5.0, 3.0), mark(5.0 + c, 5.0 + s, 3.0), mark(5.0 + c, 5.0 - s, 3.0)];
+    let found = circles(&three);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0].diameter - 20.0).abs() < 1e-9 && (found[0].center.x - 5.0).abs() < 1e-9 && (found[0].center.y - 5.0).abs() < 1e-9, "{found:?}");
+    // A row of three, two holes and a 20 x 10 rectangle (concyclic but not even: sides 20 and
+    // 10) draw nothing, and say why.
+    assert!(circles(&[mark(0.0, 0.0, 3.0), mark(10.0, 0.0, 3.0), mark(20.0, 0.0, 3.0)]).is_empty());
+    assert!(circles(&four[..2]).is_empty());
+    let rect = [mark(0.0, 0.0, 3.0), mark(20.0, 0.0, 3.0), mark(20.0, 10.0, 3.0), mark(0.0, 10.0, 3.0)];
+    let found = bolt_circles(&rect, &top).unwrap_or_default();
+    assert!(found.circles.is_empty(), "{found:?}");
+    assert_eq!(found.absent.iter().map(|a| (a.holes, a.why)).collect::<Vec<_>>(), vec![(4, UNEVEN)]);
+    // Four holes of four sizes evenly round one circle: no size has three, but all four lie on
+    // the circle of diameter 20 a quarter turn apart, so it is one bolt circle through them all.
+    let mixed = [mark(10.0, 0.0, 3.0), mark(0.0, 10.0, 4.0), mark(-10.0, 0.0, 5.0), mark(0.0, -10.0, 6.0)];
+    let found = circles(&mixed);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].holes, vec![0, 1, 2, 3]);
+    // Hostile values draw nothing and do not panic.
+    let hostile = [mark(f64::NAN, 0.0, 3.0), mark(1.0, f64::INFINITY, 3.0), mark(0.0, 0.0, -3.0)];
+    assert!(circles(&hostile).is_empty());
+    assert_eq!(bolt_circles(&[], &top).ok(), Some(BoltCircles::default()));
+    // A body of scattered holes says it has no circle.
+    let scatter = [mark(0.0, 0.0, 3.0), mark(7.0, 1.0, 3.0), mark(3.0, 9.0, 3.0), mark(1.0, 4.0, 3.0)];
+    let found = bolt_circles(&scatter, &top).unwrap_or_default();
+    assert_eq!(found.absent.iter().map(|a| a.why).collect::<Vec<_>>(), vec![ON_NO_CIRCLE], "{found:?}");
+}
+
+#[test]
+fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
+    use crate::drawing::auto_marks::{MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
+    use crate::drawing::dimension::ModelEdge;
+    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+
+    let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };
+    let mark = |body: &str, x: f64, y: f64, radius: f64| MarkCandidate {
+        center: Vec2::new(x, y),
+        radius,
+        sources: vec![edge(body, format!("hole {x} {y} {radius}"))],
+        exact: true,
+    };
+    // Four Ø6 holes a quarter turn apart round the origin on a radius of 10, in `body`.
+    let ring = |body: &str, radius: f64| -> Vec<MarkCandidate> {
+        [(10.0, 0.0), (0.0, 10.0), (-10.0, 0.0), (0.0, -10.0)].into_iter().map(|(x, y)| mark(body, x, y, radius)).collect()
+    };
+    let found = |marks: &[MarkCandidate]| bolt_circles(marks, &top).unwrap_or_default();
+
+    // Two plates bolted together, seen down the bolts: each plate's ring is the same circle,
+    // drawn once through all eight marks.
+    let stacked: Vec<_> = ring("Upper", 3.0).into_iter().chain(ring("Lower", 3.0)).collect();
+    let got = found(&stacked);
+    assert_eq!(got.circles.len(), 1, "{got:?}");
+    assert_eq!(got.circles[0].holes, (0..8).collect::<Vec<_>>());
+    assert!((got.circles[0].diameter - 20.0).abs() < 1e-9);
+    assert_eq!(got.circles[0].sources.len(), 8);
+
+    // A box section's pattern through both walls: one body, each hole's two walls on one centre
+    // in the view. The eight marks fold to four centres, one circle through all eight marks.
+    let walls: Vec<_> = ring("Box", 3.0)
+        .into_iter()
+        .chain(ring("Box", 3.0).into_iter().map(|mut m| {
+            m.sources = vec![edge("Box", format!("far {:?}", m.center))];
+            m
+        }))
+        .collect();
+    let got = found(&walls);
+    assert_eq!(got.circles.len(), 1, "{got:?}");
+    assert_eq!(got.circles[0].holes, (0..8).collect::<Vec<_>>());
+
+    // Two identical flanges side by side, 100 apart: two circles, one on each, not one
+    // scattered set of eight.
+    let flanges: Vec<_> = ring("Left", 3.0)
+        .into_iter()
+        .chain(ring("Right", 3.0).into_iter().map(|mut m| {
+            m.center.x += 100.0;
+            m
+        }))
+        .collect();
+    let got = found(&flanges);
+    assert_eq!(got.circles.len(), 2, "{got:?}");
+    let mut centres: Vec<f64> = got.circles.iter().map(|c| c.center.x).collect();
+    centres.sort_by(f64::total_cmp);
+    assert!(centres[0].abs() < 1e-9 && (centres[1] - 100.0).abs() < 1e-9, "{got:?}");
+
+    // One of four counterbored: its hole's mark (Ø6) and its counterbore's (Ø10) share a centre
+    // and fold to the hole; the circle keeps all four holes.
+    let mut counterbored = ring("Plate", 3.0);
+    counterbored.push(mark("Plate", 10.0, 0.0, 5.0));
+    let got = found(&counterbored);
+    assert_eq!(got.circles.len(), 1, "{got:?}");
+    assert_eq!(got.circles[0].holes, vec![0, 1, 2, 3, 4]);
+
+    // A counterbored hole's rim alone in a ring (its Ø10 rim only, no Ø6 mark): one circle all
+    // the same, proposed by all four centres together.
+    let mut rim_only = ring("Plate", 3.0);
+    rim_only[0].radius = 5.0;
+    let got = found(&rim_only);
+    assert_eq!(got.circles.len(), 1, "{got:?}");
+    assert_eq!(got.circles[0].holes, vec![0, 1, 2, 3]);
+
+    // Alternating Ø6 and Ø8 on one pitch circle, eight holes 45 degrees apart: each size is an
+    // even ring of four on the same circle, and the whole ring is even too. One circle, not two
+    // on top of each other, through all eight.
+    let alternating: Vec<_> = (0..8)
+        .map(|k| {
+            let angle = f64::from(k) * std::f64::consts::FRAC_PI_4;
+            mark("Plate", 20.0 * angle.cos(), 20.0 * angle.sin(), if k % 2 == 0 { 3.0 } else { 4.0 })
+        })
+        .collect();
+    let got = found(&alternating);
+    assert_eq!(got.circles.len(), 1, "{got:?}");
+    assert_eq!(got.circles[0].holes, (0..8).collect::<Vec<_>>());
+    assert!((got.circles[0].diameter - 40.0).abs() < 1e-9);
+
+    // One hole 0.01 off the circle (at radius 10.01, still a quarter turn round): far beyond the
+    // zone tolerance (1e-5 for a pattern 20 across), so the four do not lie on one circle. No
+    // circle, and the plate says why.
+    let mut off = ring("Plate", 3.0);
+    off[0].center.x = 10.01;
+    let got = found(&off);
+    assert!(got.circles.is_empty(), "{got:?}");
+    assert_eq!(got.absent.iter().map(|a| (a.holes, a.why)).collect::<Vec<_>>(), vec![(4, ON_NO_CIRCLE)]);
+    // Three equal holes left on a circle with a fourth of another size off it: the three are a
+    // circle a quarter turn apart twice and a half turn once, not evenly round it.
+    let mut uneven = ring("Plate", 3.0);
+    uneven[0].center.x = 10.01;
+    uneven[0].radius = 4.0;
+    let got = found(&uneven);
+    assert!(got.circles.is_empty(), "{got:?}");
+    assert_eq!(got.absent.iter().map(|a| a.why).collect::<Vec<_>>(), vec![UNEVEN]);
 }
