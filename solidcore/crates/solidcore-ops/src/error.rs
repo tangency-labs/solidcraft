@@ -1815,8 +1815,17 @@ pub fn passed_status(e: &SolidError) -> Option<i32> {
 /// and 4).
 #[must_use]
 pub fn is_axis_inside_face(e: &SolidError) -> bool {
-    let _ = e;
-    false
+    use solidcore::error::{primitive::PrimitiveFailure, SM_ERR_AXIS_INSIDE_FACE};
+    matches!(
+        e.primitive_failure(),
+        Some(PrimitiveFailure::AxisInsideFace)
+    ) || matches!(
+        e,
+        SolidError::Upstream {
+            code: SM_ERR_AXIS_INSIDE_FACE,
+            ..
+        }
+    )
 }
 
 /// The kernel-to-ops typing of `compute_point_parameters`' ambiguous point solve: the typed
