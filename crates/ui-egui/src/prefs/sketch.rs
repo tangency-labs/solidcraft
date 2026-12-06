@@ -667,21 +667,6 @@ fn dimension_values(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
             });
         });
     });
-    let orientation_label = tr!(app, "prefs.dimension_orientation").to_string();
-    ui_kit::settings_block_hint(ui, &orientation_label, tr!(app, "prefs.dimension_orientation_note"), label_width, |ui| {
-        let options = DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
-        let mut selected = DimensionOrientation::ALL.iter().position(|choice| *choice == app.preferences.dimension_orientation).unwrap_or(0);
-        if ui_kit::settings_segments(ui, &orientation_label, &mut selected, &options)
-            && let Some(&choice) = DimensionOrientation::ALL.get(selected)
-        {
-            app.preferences.dimension_orientation = choice;
-        }
-        for (choice, caption) in DimensionOrientation::ALL.into_iter().zip(options) {
-            if let Some(at) = crate::scenario::handle_at(&format!("dialog:{orientation_label}:{caption}")) {
-                crate::scenario::publish_handle(&format!("prefs:dimension_orientation:{}", choice.id()), at);
-            }
-        }
-    });
 }
 
 /// The size and colour of a sketch dimension's lines, arrows and value (#14121). The size is a

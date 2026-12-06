@@ -149,7 +149,7 @@ pub struct Tool {
     pub spline_degree: u8,
     /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398): Auto follows
     /// the cursor; Aligned, Horizontal, or Vertical forces that constraint kind.
-    pub dimension_orientation: crate::prefs::DimensionOrientation,
+    pub dimension_orientation: crate::dim_view::DimensionOrientation,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
@@ -858,11 +858,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     Ok(()) => {
                         tool.picks.clear();
                         tool.point_picks.clear();
-                        if !crate::dim_view::editing() {
-                            tool.dimension_orientation = app.preferences.dimension_orientation;
-                            if tool.preselected {
-                                return;
-                            }
+                        if tool.preselected && !crate::dim_view::editing() {
+                            return;
                         }
                     }
                     Err(error) => app.set_status(error, true),

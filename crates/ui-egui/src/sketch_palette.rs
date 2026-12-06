@@ -673,8 +673,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if let Some(current_orientation) = dim_orientation {
             let section = crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
-                let options = crate::prefs::DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
-                let mut selected = crate::prefs::DimensionOrientation::ALL.iter().position(|choice| *choice == current_orientation).unwrap_or(0);
+                let options = crate::dim_view::DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
+                let mut selected = crate::dim_view::DimensionOrientation::ALL.iter().position(|choice| *choice == current_orientation).unwrap_or(0);
                 let label = app.tr_by_id("sketch.dimension_orientation");
                 let row = crate::ui_kit::with_row_label_tooltip(ui, app.tr_by_id("sketch.dimension_orientation_tip"), |ui| {
                     ui.scope(|ui| {
@@ -691,7 +691,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 ..Default::default()
                             };
                             if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
-                                chosen_dim_orientation = crate::prefs::DimensionOrientation::ALL.get(selected).copied();
+                                chosen_dim_orientation = crate::dim_view::DimensionOrientation::ALL.get(selected).copied();
                             }
                         });
                     })

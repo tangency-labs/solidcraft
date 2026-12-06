@@ -3477,21 +3477,23 @@ fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_
     crate::dim_view::cancel();
 }
 
-/// #26398: default Auto orientation preserves cursor-driven inference and resets after each dimension.
+/// #26398: the Dimension tool starts in Auto (preserving cursor-driven inference), keeps a chosen
+/// orientation across consecutive dimensions during the same tool run, and starts back at Auto
+/// when the tool is started again.
 #[test]
-fn default_auto_orientation_preserves_cursor_inference_and_resets_between_dimensions() {
+fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart() {
+    use crate::dim_view::DimensionOrientation;
     use solidcraft_engine::sketch::ConstraintKind;
     crate::dim_view::cancel();
     let mut h = line([30.0, 40.0]);
     h.app.home.open = false;
-    h.app.cam.distance = 220.0;
+    h.app.cam.distance = 240.0;
     h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
     h.settle();
 
-    assert_eq!(h.app.preferences.dimension_orientation, crate::prefs::DimensionOrientation::Auto);
-
-    // Default Auto with text placed above the line infers Horizontal (`DistanceX`).
+    // Starting Sketch Dimension begins in Auto; placing text above the line infers Horizontal.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Auto);
     h.frames(2);
     h.step(&json!({"click": {"sketch": [15.0, 20.0]}})).unwrap();
     h.step(&json!({"move": {"sketch": [15.0, 65.0]}})).unwrap();
@@ -3505,20 +3507,42 @@ fn default_auto_orientation_preserves_cursor_inference_and_resets_between_dimens
     );
 
     // Choose Horizontal explicitly on the chip, place a dimension on a second line, and verify the
-    // tool resets back to Auto for the following dimension.
-    h.app.run("sketch.line", json!({"points": [[50, 0], [80, 40]], "infer": false, "connect": false})).unwrap();
+    // tool keeps Horizontal for the next dimension in the same run (even when moving the pointer
+    // to the side where Auto would infer Vertical).
+    h.app.run("sketch.line", json!({"points": [[25, 0], [55, 40]], "infer": false, "connect": false})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[55, 0], [85, 40]], "infer": false, "connect": false})).unwrap();
     h.settle();
     h.frames(2);
     h.step(&json!({"click": {"handle": "dim_orientation:horizontal"}})).unwrap();
-    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, crate::prefs::DimensionOrientation::Horizontal);
-    h.step(&json!({"click": {"sketch": [65.0, 20.0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Horizontal);
+    h.step(&json!({"click": {"sketch": [40.0, 20.0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [40.0, 65.0]}})).unwrap();
+    h.settle();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
     assert_eq!(
         h.app.tool.as_ref().unwrap().dimension_orientation,
-        crate::prefs::DimensionOrientation::Auto,
-        "each new dimension starts back in Auto"
+        DimensionOrientation::Horizontal,
+        "orientation stays Horizontal for the rest of the Dimension tool run"
     );
+
+    h.step(&json!({"click": {"sketch": [70.0, 20.0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [95.0, 20.0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Horizontal);
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::DistanceX { value, .. }) if (*value - 30.0).abs() < 1e-6),
+        "persisted Horizontal still forces DistanceX on the next dimension: {:?}",
+        sketch_dimensions(&h)
+    );
+
+    // Exiting the Dimension tool and starting it again starts back at Auto.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.tool.is_none(), "Escape exits the Dimension tool");
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Auto, "restarting the Dimension tool begins in Auto");
     h.step(&json!({"key": "Escape"})).unwrap();
     crate::dim_view::cancel();
 }
@@ -3607,36 +3631,20 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     crate::dim_view::cancel();
 }
 
-/// #26398: Preferences › Sketch › Dimension orientation configures the starting orientation
-/// for new dimensions, and `shortcut_cycles_modes` lets `D` cycle orientations.
+/// #26398: with `shortcut_cycles_modes` enabled, pressing `D` while the Dimension tool is active
+/// cycles orientations (`Auto` → `Aligned` → `Horizontal` → `Vertical` → `Auto`).
 #[test]
-fn preferences_dimension_orientation_sets_starting_mode_and_shortcut_cycles() {
+fn dimension_orientation_shortcut_cycles_when_enabled() {
+    use crate::dim_view::DimensionOrientation;
     crate::dim_view::cancel();
     let mut h = line([30.0, 40.0]);
     h.app.home.open = false;
 
-    // Select Vertical in Preferences -> Sketch -> Dimension orientation.
-    h.call("ui.prefs", json!({"language": "en", "open": "Sketch"}));
-    h.frames(3);
-    crate::prefs::reveal_preference(&mut h, "prefs:dimension_orientation:vertical");
-    h.step(&json!({"click": {"handle": "prefs:dimension_orientation:vertical"}})).unwrap();
-    h.frames(2);
-    assert_eq!(h.app.preferences.dimension_orientation, crate::prefs::DimensionOrientation::Vertical);
-    h.call("ui.prefs", json!({"open": false}));
-    h.frames(2);
-
-    // Starting Sketch Dimension now begins in Vertical.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
-    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, crate::prefs::DimensionOrientation::Vertical);
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Auto);
 
-    // With shortcut_cycles_modes enabled, pressing D cycles Vertical -> Auto -> Aligned -> Horizontal -> Vertical.
     h.app.preferences.shortcut_cycles_modes = true;
-    for expected in [
-        crate::prefs::DimensionOrientation::Auto,
-        crate::prefs::DimensionOrientation::Aligned,
-        crate::prefs::DimensionOrientation::Horizontal,
-        crate::prefs::DimensionOrientation::Vertical,
-    ] {
+    for expected in [DimensionOrientation::Aligned, DimensionOrientation::Horizontal, DimensionOrientation::Vertical, DimensionOrientation::Auto] {
         h.step(&json!({"key": "D"})).unwrap();
         assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, expected);
     }

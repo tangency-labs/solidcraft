@@ -28,12 +28,59 @@ use solidcraft_engine::sketch::{
 };
 
 use crate::SolveApp;
-use crate::prefs::DimensionOrientation;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
 mod gap;
 pub(crate) mod window;
+
+/// Orientation mode chosen for the Sketch Dimension tool before placing (#26398).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DimensionOrientation {
+    /// Straight-line length or point-to-point distance regardless of text placement.
+    Aligned,
+    /// Horizontal (X) distance regardless of text placement.
+    Horizontal,
+    /// Vertical (Y) distance regardless of text placement.
+    Vertical,
+    /// Follow where the dimension text is placed (the default, as before).
+    #[default]
+    Auto,
+}
+
+impl DimensionOrientation {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Aligned, Self::Horizontal, Self::Vertical];
+
+    /// Cycle `Auto` → `Aligned` → `Horizontal` → `Vertical` → `Auto`.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Aligned,
+            Self::Aligned => Self::Horizontal,
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Auto,
+        }
+    }
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Auto => "sketch.dimension_orientation_auto",
+            Self::Aligned => "sketch.dimension_orientation_aligned",
+            Self::Horizontal => "sketch.dimension_orientation_horizontal",
+            Self::Vertical => "sketch.dimension_orientation_vertical",
+        }
+    }
+
+    /// The `orientation` value passed to `sketch.dimension`, or `None` for `Auto`.
+    pub fn api_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Aligned => Some("aligned"),
+            Self::Horizontal => Some("horizontal"),
+            Self::Vertical => Some("vertical"),
+        }
+    }
+}
 
 /// A dimension as drawn this frame (screen space), for hit testing.
 #[derive(Clone, Debug)]
@@ -864,9 +911,9 @@ pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) ->
     }
 }
 
-/// Active Dimension tool orientation, or the default preference when no tool is running.
+/// Active Dimension tool orientation, or `Auto` when no Dimension tool is running.
 pub(crate) fn active_orientation(app: &SolveApp) -> DimensionOrientation {
-    app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension).map_or(app.preferences.dimension_orientation, |t| t.dimension_orientation)
+    app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension).map_or(DimensionOrientation::Auto, |t| t.dimension_orientation)
 }
 
 /// Cycle the active Dimension tool orientation: `Auto` → `Aligned` → `Horizontal` → `Vertical` → `Auto`.
@@ -2512,7 +2559,6 @@ fn clear_picks(app: &mut SolveApp) {
         tool.picks.clear();
         tool.point_picks.clear();
         tool.preselected = false;
-        tool.dimension_orientation = app.preferences.dimension_orientation;
     }
 }
 

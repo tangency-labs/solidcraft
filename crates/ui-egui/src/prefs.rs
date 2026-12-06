@@ -1005,66 +1005,6 @@ pub enum DimensionInput {
     Window,
 }
 
-/// Orientation a new sketch dimension starts in (Preferences › Sketch, "Dimension orientation", #26398).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DimensionOrientation {
-    /// Straight-line length or point-to-point distance regardless of text placement.
-    Aligned,
-    /// Horizontal (X) distance regardless of text placement.
-    Horizontal,
-    /// Vertical (Y) distance regardless of text placement.
-    Vertical,
-    /// Follow where the dimension text is placed (the default, as before).
-    #[default]
-    #[serde(other)]
-    Auto,
-}
-
-impl DimensionOrientation {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::Aligned, Self::Horizontal, Self::Vertical];
-
-    /// Cycle `Auto` → `Aligned` → `Horizontal` → `Vertical` → `Auto`.
-    pub fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::Aligned,
-            Self::Aligned => Self::Horizontal,
-            Self::Horizontal => Self::Vertical,
-            Self::Vertical => Self::Auto,
-        }
-    }
-
-    /// The choice as `ui.prefs` and the saved preferences spell it.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Aligned => "aligned",
-            Self::Horizontal => "horizontal",
-            Self::Vertical => "vertical",
-        }
-    }
-
-    /// The message id of the choice's label.
-    pub fn label_id(self) -> &'static str {
-        match self {
-            Self::Auto => "sketch.dimension_orientation_auto",
-            Self::Aligned => "sketch.dimension_orientation_aligned",
-            Self::Horizontal => "sketch.dimension_orientation_horizontal",
-            Self::Vertical => "sketch.dimension_orientation_vertical",
-        }
-    }
-
-    /// The `orientation` value passed to `sketch.dimension`, or `None` for `Auto`.
-    pub fn api_value(self) -> Option<&'static str> {
-        match self {
-            Self::Auto => None,
-            Self::Aligned => Some("aligned"),
-            Self::Horizontal => Some("horizontal"),
-            Self::Vertical => Some("vertical"),
-        }
-    }
-}
-
 /// The lengths (millimetres) and angles (degrees) the dimension window's arrows may step by.
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
@@ -4958,11 +4898,6 @@ fn prepare_preferences(
     {
         return Err("`dimension_input` must be view or window".into());
     }
-    if let Some(v) = p.get("dimension_orientation")
-        && !matches!(v.as_str(), Some("auto" | "aligned" | "horizontal" | "vertical"))
-    {
-        return Err("`dimension_orientation` must be auto, aligned, horizontal or vertical".into());
-    }
     if let Some(v) = p.get("isolate_others")
         && !matches!(v.as_str(), Some("hidden" | "transparent" | "wireframe"))
     {
@@ -8314,7 +8249,6 @@ mod tests {
             ("look_at_anim", json!(false), PAGE_NAVIGATION),
             ("keep_hover_while_navigating", json!(false), PAGE_NAVIGATION),
             ("selection_shift_add_only", json!(true), PAGE_SKETCH),
-            ("dimension_orientation", json!("horizontal"), PAGE_SKETCH),
             ("dimension_text_scale", json!(1.5), PAGE_SKETCH),
             ("dimension_colour", json!([18, 52, 86]), PAGE_SKETCH),
             ("select_other_hidden", json!(false), PAGE_SKETCH),
@@ -8379,28 +8313,6 @@ mod tests {
         assert_eq!(app.ui.pick_mode, solidcraft_engine::PickMode::Faces);
         assert!(app.session.auto_project);
         assert!(!app.session.project_construction, "off by default (#13142)");
-    }
-
-    #[test]
-    fn dimension_orientation_preference_defaults_to_auto_and_accepts_known_values() {
-        assert_eq!(Prefs::default().dimension_orientation, DimensionOrientation::Auto);
-        let omitted: Prefs = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(omitted.dimension_orientation, DimensionOrientation::Auto);
-        let unknown = lenient(&json!({"dimension_orientation": "diagonal", "dimension_step_mm": 2.5}));
-        assert_eq!(unknown.dimension_orientation, DimensionOrientation::Auto);
-        assert_eq!(unknown.dimension_step_mm, 2.5);
-
-        let mut app = SolveApp::new(Default::default(), Default::default());
-        for (id, want) in [
-            ("auto", DimensionOrientation::Auto),
-            ("aligned", DimensionOrientation::Aligned),
-            ("horizontal", DimensionOrientation::Horizontal),
-            ("vertical", DimensionOrientation::Vertical),
-        ] {
-            control(&mut app, &json!({"dimension_orientation": id})).unwrap();
-            assert_eq!(app.preferences.dimension_orientation, want);
-        }
-        assert!(control(&mut app, &json!({"dimension_orientation": "diagonal"})).is_err());
     }
 
     /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
