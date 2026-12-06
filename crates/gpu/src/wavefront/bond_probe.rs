@@ -201,6 +201,7 @@ pub fn probe_bonded_native_hits(
         finite_slab: false,
         authored_large: false,
         extended_placement: true,
+        tiled_placement: false,
     };
     let mut c = solidcraft_viewport::Camera::default();
     c.fov = 0.6;

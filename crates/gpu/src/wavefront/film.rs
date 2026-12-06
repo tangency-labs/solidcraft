@@ -135,7 +135,7 @@ pub fn render_linear_scanlines(
                 run.pass().map_err(device_error)?;
             }
             cancel.check()?;
-            let raw = run.snapshot().map_err(device_error)?;
+            let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
             merge_tile(plan, x, w, h, &raw, &mut band);
         }
         for j in 0..h {
@@ -227,14 +227,17 @@ fn prepare_run(
     Ok((run, studio, sun, rgb, glass))
 }
 
-pub(super) const TILED_WORK_LIMIT: u64 = 1280 << 20;
+// Tiled Final is opt-in. The shared native memory ledger, the local
+// working/encode estimate and each negotiated GPU binding still apply.
+pub(super) const TILED_WORK_LIMIT: u64 = 2048 << 20;
+pub(super) const TILED_GEOMETRY_TRIANGLES: u64 = 1_250_000;
 const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 
 /// Route a native image job to bounded film tiles without changing the
 /// registered interactive executor or the document's renderer selection.
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
-    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
     let base = Executor {
         gpu,
         caustic: None,
@@ -579,7 +582,9 @@ impl ImageWork for TiledWork {
             return Ok(self.trace_progress(s));
         }
         let w = tw.min(width - self.x);
-        let raw = run.snapshot().map_err(device_error)?;
+        let raw = run
+            .snapshot_in_tile(self.x, self.y, w, self.plan.scale)
+            .map_err(device_error)?;
         merge_tile(self.plan, self.x, w, h, &raw, &mut self.band);
         self.finished_tiles += 1;
         self.x += w;

@@ -403,7 +403,10 @@ impl Device {
         Self::open_with_storage_buffers(6)
     }
     pub(super) fn open_normal() -> Result<Self> {
-        Self::open_device(8,6)
+        Self::open_device(8,6,false)
+    }
+    pub(super) fn open_tiled_final() -> Result<Self> {
+        Self::open_device(8, 6, true)
     }
     pub(super) fn open_importance_lights() -> Result<Self> {
         let mut engine=Self::open_normal()?;
@@ -423,14 +426,24 @@ impl Device {
         Self::open_with_storage_buffers(7)
     }
     fn open_with_storage_buffers(storage_buffers: u32) -> Result<Self> {
-        Self::open_device(storage_buffers,storage_buffers)
+        Self::open_device(storage_buffers,storage_buffers,false)
     }
-    fn open_device(preferred:u32,minimum:u32) -> Result<Self> {
+    fn open_device(preferred:u32,minimum:u32,tiled_final:bool) -> Result<Self> {
         let policy = crate::env::policy()?;
         let (adapter, _) =
             solidcraft_viewport_gpu::select::pick_path(policy, |_| true).ok_or("no Vulkan or Metal device satisfies SOLIDCRAFT_GPU policy")?;
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
+        if tiled_final {
+            // Request a larger binding envelope only on the experimental Final
+            // device; this request does not allocate or relax job admission.
+            let supported = adapter.limits();
+            let binding = supported.max_storage_buffer_binding_size
+                .min(supported.max_buffer_size)
+                .min(256 << 20);
+            limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(binding);
+            limits.max_buffer_size = limits.max_buffer_size.max(binding);
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SolidCraft experimental wavefront"),
             required_limits: limits,
@@ -648,6 +661,19 @@ pub(super) struct Run {
     adaptive: Option<Arc<[u8]>>,
     pub(super) sample: u32,
 }
+/// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
+/// report both because a 2× raster has four paths per output footprint.
+fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
+    let [tile_x, tile_y, sampled_width, scale] = region.map(|v| v as usize);
+    let sample_x = tile_x * scale + index % sampled_width;
+    let sample_y = tile_y * scale + index / sampled_width;
+    format!(
+        "tile pixel {index}, full-frame sample ({sample_x}, {sample_y}), output pixel ({}, {}), tile origin ({tile_x}, {tile_y}), supersampling {scale}×",
+        sample_x / scale,
+        sample_y / scale,
+    )
+}
+
 impl Run {
     pub(super) fn new(
         gpu: Arc<Device>,
@@ -865,6 +891,12 @@ impl Run {
         Ok(())
     }
     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
+        self.snapshot_with_region(None)
+    }
+    pub(super) fn snapshot_in_tile(&self, x: u32, y: u32, width: u32, scale: u32) -> Result<Vec<[f32; 4]>> {
+        self.snapshot_with_region(Some([x, y, width * scale, scale]))
+    }
+    fn snapshot_with_region(&self, region: Option<[u32; 4]>) -> Result<Vec<[f32; 4]>> {
         if self.sample == 0 {
             return Err("wavefront film contains no completed pass".into());
         }
@@ -889,7 +921,11 @@ impl Run {
                 *value = f32::from_le_bytes(*bytes) / denom;
             }
             if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
-                return Err(format!("wavefront invalid linear film or diagnostics at pixel {i} after {} passes: {:?}", self.sample, v.map(|x| x*self.sample as f32)).into());
+                let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
+                let error = format!("wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}", self.sample, v.map(|x| x*self.sample as f32));
+                drop(mapped);
+                self.readback.unmap();
+                return Err(error.into());
             }
             debug_assert!(i < self.pixels as usize);
             image.push(v);
@@ -897,5 +933,19 @@ impl Run {
         drop(mapped);
         self.readback.unmap();
         Ok(image)
+    }
+}
+
+#[cfg(test)]
+mod tiled_diagnostic_tests {
+    use super::*;
+    #[test]
+    fn addresses_match_nonzero_tiles_and_supersampling() {
+        let p = tiled_failure_pixel(2 * 64 + 13, [256, 128, 64, 2]);
+        assert!(p.contains("full-frame sample (525, 258)"));
+        assert!(p.contains("output pixel (262, 129)"));
+        let p = tiled_failure_pixel(2 * 18 + 13, [768, 384, 18, 1]);
+        assert!(p.contains("full-frame sample (781, 386)"));
+        assert!(p.contains("output pixel (781, 386)"));
     }
 }
