@@ -1371,6 +1371,15 @@ pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) 
         return Err(invalid("extrude distance is zero"));
     }
     check_chains(chains, "extrude")?;
+    if let Some(made) = crate::route::held_make_named("extrude sheet", |k| k.extrude_sheet(plane, chains, start, end)) {
+        return made;
+    }
+    solidcore_extrude_sheet(plane, chains, lo, hi)
+}
+
+/// solidcore's [`extrude_sheet`] of checked input, from `lo` to `hi` (`lo < hi`): what the
+/// loopback kernel runs on its own.
+pub(crate) fn solidcore_extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], lo: f64, hi: f64) -> Result<Body> {
     let base = plane.offset(lo);
     let n = plane.normal().normalized().ok_or_else(|| invalid("extrude frame has no normal"))?;
     let pieces = numbered(chains)
@@ -1490,6 +1499,24 @@ fn revolved_sheet(plane: &Plane, chains: &[Vec<Seg2>], (axis_origin, axis_dir): 
         return Err(invalid("revolve angle is zero"));
     }
     check_chains(chains, "revolve")?;
+    let axis = solidcraft_kernel_api::Axis2 { origin: axis_origin, dir: axis_dir };
+    if let Some(made) = crate::route::held_make_named("revolve sheet", |k| k.revolve_sheet(plane, chains, axis, start, sweep, faced)) {
+        return made;
+    }
+    solidcore_revolve_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, faced)
+}
+
+/// solidcore's [`revolve_sheet`] (or [`revolve_sheet_legacy_sides`] when not `faced`) of
+/// checked input: what the loopback kernel runs on its own.
+pub(crate) fn solidcore_revolve_sheet(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    (axis_origin, axis_dir): (Vec2, Vec2),
+    start: f64,
+    sweep: f64,
+    faced: bool,
+) -> Result<Body> {
+    use std::f64::consts::TAU;
     let d = axis_dir.normalized().ok_or_else(|| invalid("revolve axis has no direction"))?;
     let side = |p: Vec2| d.cross(p - axis_origin);
     let on_axis = |p: Vec2| side(p).abs() < 1e-7;

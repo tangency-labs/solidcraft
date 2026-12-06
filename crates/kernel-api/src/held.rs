@@ -700,6 +700,36 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A surface body of the open or closed `chains` on `plane` extruded from `start` to `end`
+    /// along its normal, held by this kernel, with its history over no operands. `None`: the
+    /// router runs solidcore's.
+    fn extrude_sheet(
+        &self,
+        _plane: &crate::Plane,
+        _chains: &[Vec<crate::Seg2>],
+        _start: f64,
+        _end: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A surface body of `chains` on `plane` turned about `axis` (plane coordinates) from
+    /// `start` through `sweep` (radians); `faced` closes the turn's ends on a full turn's seam as
+    /// faces the way the solid revolve does, else as the older sheets did. Held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn revolve_sheet(
+        &self,
+        _plane: &crate::Plane,
+        _chains: &[Vec<crate::Seg2>],
+        _axis: crate::Axis2,
+        _start: f64,
+        _sweep: f64,
+        _faced: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The faces of `body` at the points `at` copied out as a surface body, held by this kernel,
     /// with its history over `[body]` (each face and edge the body's). `None`: the router runs
     /// solidcore's.

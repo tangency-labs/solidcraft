@@ -306,6 +306,29 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::shell(Self::own(body)?, open, thickness))
     }
 
+    fn extrude_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        start: f64,
+        end: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let (lo, hi) = if end >= start { (start, end) } else { (end, start) };
+        Self::held(crate::surfaces::solidcore_extrude_sheet(plane, chains, lo, hi))
+    }
+
+    fn revolve_sheet(
+        &self,
+        plane: &solidcore_record::Plane,
+        chains: &[Vec<solidcore_record::Seg2>],
+        axis: solidcraft_kernel_api::Axis2,
+        start: f64,
+        sweep: f64,
+        faced: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::surfaces::solidcore_revolve_sheet(plane, chains, (axis.origin, axis.dir), start, sweep, faced))
+    }
+
     fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::copy_faces(Self::own(body)?, at))
     }
@@ -1152,8 +1175,27 @@ mod tests {
                 ("stitch", sewn),
             ]
         };
-        let want = make(&solid);
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&held));
+        // Sheets made from profiles: a line extruded, and turned a quarter and a whole turn.
+        let sheets = || {
+            use solidcore_record::{Plane, Seg2, Vec2};
+            let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 10.0) }];
+            vec![
+                ("extrude_sheet", crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 10.0).unwrap()),
+                ("revolve_sheet", crate::revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
+                (
+                    "revolve_sheet_legacy_sides",
+                    crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU).unwrap(),
+                ),
+            ]
+        };
+        let mut want = make(&solid);
+        want.extend(sheets());
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let mut got = make(&held);
+            got.extend(sheets());
+            got
+        });
+        assert_eq!(got.len(), want.len());
         for ((what, got), (_, want)) in got.iter().zip(&want) {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
