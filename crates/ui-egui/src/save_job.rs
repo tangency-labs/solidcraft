@@ -201,6 +201,17 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     false
 }
 
+/// Run the same host save as [`start`], applying window preview and compression defaults.
+pub(crate) fn start_host_default(app: &mut SolveApp, command: &'static str, mut params: Value) -> Result<(), String> {
+    let level =
+        solidcraft_engine::io::saved_model_level(None, app.session.doc.metadata.cache_level(), Some(app.preferences.saved_model_compression.level()));
+    if let Some(given) = params.as_object_mut() {
+        given.entry("preview").or_insert(Value::Bool(true));
+        given.entry("cache_level").or_insert(Value::from(level));
+    }
+    start_host(app, command, params, None, None)
+}
+
 /// Run the same save command as native on a snapshot, then ask the host to persist it.
 pub(crate) fn start_host(
     app: &mut SolveApp,
@@ -267,10 +278,13 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
                 app.host_save_left_dirty.insert(owner.uid);
             }
         }
+        if let Some(path) = copy.path.as_deref() {
+            crate::edit_in_place::on_file_saved(app, path, &copy.doc);
+        }
         value
     });
     if active || result.is_err() {
-        app.finish_command(command, &result);
+        app.finish_host_command(command, &result);
         offer_container(app, &result);
     } else if let Some(path) = copy.path.as_deref() {
         app.home.add_recent(path);

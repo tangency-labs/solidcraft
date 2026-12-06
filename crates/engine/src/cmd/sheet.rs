@@ -1971,8 +1971,10 @@ fn summary_outline_shape(lp: &solidcore_record::Loop2) -> Result<FlatShape> {
     if lp.is_line_arc() {
         return Ok(loop_shape(lp));
     }
+    // proved when the work runs certified (Certify Geometry), sampled when it runs fast
+    let certify = solidcraft_kernel::rigor::rigor() == solidcraft_kernel::rigor::Rigor::Certified;
     let fitted = lp
-        .fit_arcs(solidcraft_kernel::PLANAR_FIT_TOL)
+        .fit_arcs_within(solidcraft_kernel::PLANAR_FIT_TOL, certify)
         .filter(|p| !p.segs.is_empty() && p.is_line_arc())
         .ok_or_else(|| bad("sheet.flat_pattern", "outline could not be fitted to lines and arcs within tolerance"))?;
     Ok(loop_shape(&fitted))
@@ -1987,7 +1989,7 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let sk = surfaces_named(s, str_(p, "body"), cmd)?;
     sk.flat_matches_body()?;
-    surface_flat_json_with_summary(&sk, summary)
+    at_design_rigor(s, || surface_flat_json_with_summary(&sk, summary))
 }
 
 /// `sheet.flat_pattern`'s reply for the sheet metal body `body` (else the last one): what the
@@ -1995,7 +1997,13 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<Value> {
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
-    surface_flat_json(&sk)
+    at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
+/// flat outline's and the DXF's arc fits are proved when it is on and sampled when it is off.
+fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
+    solidcraft_kernel::with_rigor(solidcraft_kernel::rigor::for_design(s.doc.certify_geometry), f)
 }
 
 /// How the flat DXF writes the curves that are neither lines nor circular arcs.
@@ -2149,6 +2157,16 @@ fn hardware_note(h: &solidcraft_doc::sheet::SheetHardware) -> String {
 /// `o.curves` says. A DXF profile writes it its own way: its layer, colour and linetype for each
 /// role, and the roles it turns off left out.
 fn surface_dxf(s: &Session, sk: &solidcraft_doc::SurfaceSheet, o: &DxfOptions, profile: Option<&solidcraft_io::DxfExportProfile>) -> Result<String> {
+    at_design_rigor(s, || surface_dxf_at(s, sk, o, profile))
+}
+
+/// [`surface_dxf`] at the thread's rigor.
+fn surface_dxf_at(
+    s: &Session,
+    sk: &solidcraft_doc::SurfaceSheet,
+    o: &DxfOptions,
+    profile: Option<&solidcraft_io::DxfExportProfile>,
+) -> Result<String> {
     let sk = &sk.shown();
     let rule = s.doc.sheet_rule(Some(&sk.rule));
     let display = sheet::AngleDisplay::parse(&rule.angle_display).unwrap_or_default();
