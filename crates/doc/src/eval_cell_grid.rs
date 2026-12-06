@@ -85,11 +85,7 @@ pub(crate) fn tools(
     if *mode == crate::CellGridMode::Raised && *through_all {
         return Err(DocError::Invalid("a raised cell grid stands `depth` high: give `depth`, not `through_all`".into()));
     }
-    let ss = constructor_profile_in_frame(
-        doc,
-        st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-        f,
-    )?;
+    let ss = constructor_profile_in_frame(doc, crate::eval::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
     let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
     let defaults = solidcraft_feature_cell_grid::route::default_cell_grid();
     let sides = match sides {
@@ -175,9 +171,7 @@ pub(crate) fn tools(
                 None => Err(DocError::Invalid(format!("a sketched cell needs `{what}`"))),
             };
             let cell = solidcraft_feature_cell_grid::data::SketchCell {
-                profile: cell_profile(
-                    st.sketch(id.0).ok_or_else(|| DocError::Unknown(format!("cell sketch {id} (it must come earlier in the timeline)")))?,
-                )?,
+                profile: cell_profile(crate::eval::require_sketch(doc, st, id.0, "cell sketch")?)?,
                 origin,
                 pitch_x: need(pitch_x, "pitch_x")?,
                 pitch_y: need(pitch_y, "pitch_y")?,
