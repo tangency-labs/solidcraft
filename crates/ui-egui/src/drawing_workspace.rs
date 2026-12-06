@@ -154,6 +154,18 @@ pub(crate) fn open_drawing(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// A drawing file just opened (`doc.open` of a `.scdwg`): Drawing shows it, fitted on its first
+/// sheet. The engine opened it already.
+pub(crate) fn show_drawing_file(app: &mut SolveApp, id: u64) {
+    if app.session.open_drawing != Some(id) {
+        open_drawing(app, id);
+    }
+    match enter(app, true) {
+        Ok(()) => crate::drawing_sheet_page::fit(app),
+        Err(error) => app.set_status(error, true),
+    }
+}
+
 /// New drawing…: closes the open drawing, which stays in the design, so the setup page shows to
 /// make another; its Back opens the drawing left again.
 pub(crate) fn new_drawing(app: &mut SolveApp) {
@@ -2377,7 +2389,7 @@ mod tests {
             &serde_json::json!({"view":"front","scale":"1:1","position_mm":[0,0],"scene":true,"chord_mm":0.1}),
         )
         .unwrap();
-        assert!(!marks.marks.is_empty());
+        assert!(marks.iter().next().is_some());
         assert_eq!(h.app.session.open_drawing, drawing);
     }
 
@@ -2753,21 +2765,51 @@ mod tests {
         }
     }
 
-    /// A template asked for as .json goes beside it as .scdwg, and the status line says so.
+    /// The drawing settings panel's Tangent edges row shows the drawing's choice, and Show sets it for
+    /// every view that doesn't choose, as one undo step.
     #[test]
-    fn a_json_template_name_is_saved_as_scdwg_and_says_so() {
+    fn the_settings_panel_sets_the_drawings_tangent_edges() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::TangentEdges;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        h.app.run("solid.box", json!({"length": 60, "width": 35, "height": 12})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(4);
+        let edges = |h: &Harness| h.app.session.drawing("test").map(|d| d.tangent_edges).ok().flatten();
+        assert_eq!(edges(&h), None, "a new drawing from a built-in hasn't chosen");
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "drawing:settings:tangent:show"}})).unwrap();
+        h.frames(2);
+        assert_eq!(edges(&h), Some(TangentEdges::Show));
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        h.step(&json!({"click": {"handle": "drawing:settings:tangent:hide"}})).unwrap();
+        h.frames(2);
+        assert_eq!(edges(&h), Some(TangentEdges::Hide));
+    }
+
+    /// A template asked for as .json, or under a .scdwg drawing name, goes beside it as .scdwgt, and
+    /// the status line says so.
+    #[test]
+    fn a_json_or_scdwg_template_name_is_saved_as_scdwgt_and_says_so() {
         use serde_json::json;
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":60,"width":35,"height":12})).unwrap();
         enter(&mut h.app, true).unwrap();
         h.app.run("drawing.create", json!({})).unwrap();
-        let path = h.dir.join("Shop.json");
-        let saved = h.app.run("drawing.template.save", json!({"path": path.to_string_lossy()})).unwrap();
-        assert!(saved["path"].as_str().is_some_and(|p| p.ends_with("Shop.scdwg")), "{saved}");
-        let (text, _, error) = h.app.status.clone().unwrap();
-        assert!(!error && text.contains("Shop.scdwg") && text.contains(".scdwg"), "{text}");
-        assert!(!path.exists() && h.dir.join("Shop.scdwg").is_file());
+        for (asked, written) in [("Shop.json", "Shop.scdwgt"), ("Older.scdwg", "Older.scdwgt")] {
+            h.app.status = None;
+            let path = h.dir.join(asked);
+            let saved = h.app.run("drawing.template.save", json!({"path": path.to_string_lossy()})).unwrap();
+            assert!(saved["path"].as_str().is_some_and(|p| p.ends_with(written)), "{saved}");
+            let (text, _, error) = h.app.status.clone().unwrap();
+            assert!(!error && text.contains(written) && text.contains(".scdwgt"), "{text}");
+            assert!(!path.exists() && h.dir.join(written).is_file(), "{asked}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

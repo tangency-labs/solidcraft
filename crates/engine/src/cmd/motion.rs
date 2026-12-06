@@ -46,6 +46,8 @@ pub(crate) mod associative;
 pub(crate) mod contact_sweep;
 #[path = "route_check.rs"]
 mod route_check;
+#[path = "routes.rs"]
+mod routes;
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -220,6 +222,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::route_check::RouteCheckParams>::new())
         .output(output_schema_for::<crate::schema::route_check::RouteChecked>)
         .params(route_check::DOC),
+    CommandSpec::new("route.create", "New Cable Route", crate::checked!("route.create", routes::create))
+        .icon("trace")
+        .contract(&TypedContract::<crate::schema::routes::RouteCreateParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteCreated>)
+        .params(routes::CREATE_DOC),
+    CommandSpec::new("route.list", "List Cable Routes", crate::checked!("route.list", routes::list))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&TypedContract::<crate::schema::routes::RouteListParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteListed>)
+        .params(routes::LIST_DOC),
+    CommandSpec::new("route.edit", "Edit Cable Route", crate::checked!("route.edit", routes::edit))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteEdited>)
+        .params(routes::EDIT_DOC),
+    CommandSpec::new("route.delete", "Delete Cable Route", crate::checked!("route.delete", routes::delete))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::routes::RouteDeleteParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteDeleted>)
+        .params(routes::DELETE_DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
@@ -1406,6 +1430,15 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         let prev = (s.doc.clone(), s.model.clone());
         let (base_doc, base_model) = match &s.study_model_baseline {
             Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => (b.base_doc.clone(), b.base_model.clone()),
+            // A route-only edit between steps keeps the pre-study baseline, with the edit
+            // carried in, so stepping back does not re-capture the study-modified state as
+            // the new baseline. Any other change still discards the baseline.
+            Some(b) if b.study_id == raw.id && s.doc.differs_only_in_routes(&b.after_doc) => {
+                let mut base = (*b.base_doc).clone();
+                base.cable_routes.clone_from(&s.doc.cable_routes);
+                base.next_id = s.doc.next_id;
+                (std::sync::Arc::new(base), b.base_model.clone())
+            }
             _ => (s.doc.clone(), s.model.clone()),
         };
         s.doc = base_doc.clone();
@@ -1465,6 +1498,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.pending_joint_bases = pending;
+    // Keep the drive's placements on refresh, as joint.drive does. A fresh solve for the
+    // same model would move the floating groups that the drive deliberately left alone.
+    s.joints_placed();
     if let Some((_, _, base_doc, base_model)) = prev_state {
         s.study_model_baseline = Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, after_doc: s.doc.clone() });
     }

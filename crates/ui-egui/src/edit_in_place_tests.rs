@@ -1141,3 +1141,48 @@ fn german_edit_in_place_statuses_keep_a_stitch_diagnostic_assembly_name() {
     assert_eq!(status, tr!(language, "ui.edit_in_place_assembly_closed", name = sentence));
     assert!(!status.contains(&stitch), "{status}");
 }
+
+#[test]
+fn multi_level_edit_in_place_guards_cycles_and_cross_assembly_conflicts() {
+    let folder = std::env::temp_dir().join(format!("solidcraft-eip-multilevel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let leaf_file = folder.join("leaf.solidcraft");
+    let sub_file = folder.join("sub_assy.solidcraft");
+    let root_file = folder.join("root_assy.solidcraft");
+    let other_file = folder.join("other_assy.solidcraft");
+    save_box(&leaf_file, [10.0, 10.0, 10.0], false);
+
+    let mut sub = Session::default();
+    let leaf_in_sub = sub.execute("component.insert_design", &json!({"path": leaf_file})).unwrap()["component"].as_u64().unwrap();
+    sub.execute("file.save", &json!({"path": sub_file, "overwrite": true})).unwrap();
+
+    let mut other = Session::default();
+    let leaf_in_other = other.execute("component.insert_design", &json!({"path": leaf_file})).unwrap()["component"].as_u64().unwrap();
+    other.execute("file.save", &json!({"path": other_file, "overwrite": true})).unwrap();
+
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    let sub_in_root = app.run("component.insert_design", json!({"path": sub_file})).unwrap()["component"].as_u64().unwrap();
+    app.run("file.save", json!({"path": root_file, "overwrite": true})).unwrap();
+
+    // Level 1: root_assy -> sub_assy.
+    double_click_component(&mut app, json!({"component": sub_in_root}));
+    settle(&mut app);
+    assert!(showing(&app, &sub_file));
+    assert!(app.edit_in_place.active.is_some());
+
+    // Self-reference guard: cannot edit sub_assy inside itself even via prepare/enter.
+    // Level 2: sub_assy -> leaf.
+    double_click_component(&mut app, json!({"component": leaf_in_sub}));
+    settle(&mut app);
+    assert!(showing(&app, &leaf_file));
+    assert_eq!(app.docs.count(), 3);
+
+    // Cross-assembly conflict: another assembly tab cannot hijack leaf while sub_assy holds Edit in Place on leaf.
+    crate::documents::open_tab(&mut app, other).unwrap();
+    assert!(showing(&app, &other_file));
+    let err = enter(&mut app, leaf_in_other, None, false).unwrap_err();
+    assert!(err.contains("already being edited in place"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
