@@ -2759,3 +2759,35 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         Err(solidcore_ops::Error::Argument)
     ));
 }
+
+#[test]
+fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
+    let mut rec = hair_step_box(3e-4, TOLS);
+    for v in &mut rec.vertices {
+        if v.point[0].abs() < 1e-9 && (v.point[1] - 5.0).abs() < 1e-9 {
+            v.tolerance = 1e-5;
+        }
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let v0 = body.volume(1e-12).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("one valid short edge should still be kept");
+    assert!(report.kept, "{report:?}");
+    assert_eq!(report.squeezed_edges, 1, "{report:?}");
+    assert_eq!(report.re_ended_edges, 4, "{report:?}");
+    assert!(!report.refused.is_empty(), "{report:?}");
+    let before = report.before.as_ref().unwrap();
+    let after = report.after.as_ref().unwrap();
+    assert!(after.failures < before.failures, "{report:?}");
+
+    let (before_rec, _) = body.to_record().unwrap();
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    assert!(
+        report.largest_bound > 0.0 && report.largest_bound <= TOLS.edge,
+        "{report:?}"
+    );
+    no_tolerance_grew(&before_rec, &after_rec, report.largest_bound);
+
+    let v1 = healed.body.volume(1e-12).unwrap();
+    assert!((v1 - v0).abs() <= 1.0, "volume drifted: {v0} -> {v1}");
+}
