@@ -4169,6 +4169,36 @@ fn a_labels_words_print_in_the_drawings_language_and_typed_ones_as_typed() {
     assert_eq!((&label["words"], &label["scale_words"]), (&json!("VIEW"), &json!({"message": "drawing.paper.view_label.scale"})), "{label}");
 }
 
+/// A zh-CN drawing prints its built-in words in Chinese, from @garatzio's report on #19884 (0.57.0
+/// printed them in English): a section of a 1:1 front view, on a sheet that also holds a 1:2 pictorial
+/// view, so its label gives its scale (`A-A` over `比例 1:1`), and the part template's title block
+/// Scale label and note: the three words the report found in English. None of them is left in English.
+#[test]
+fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "axis": "X"}));
+    run(&mut s, "drawing.create", json!({"name": "W", "template": "iso-a3-part", "language": "zh-CN"}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [120.0, 160.0]}));
+    create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:2", "position_mm": [340.0, 240.0]}));
+    let line = json!({"kind": "full", "points": [[20.0, -30.0], [20.0, 30.0]], "arrows": "left"});
+    let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [280.0, 160.0]}}));
+    assert_eq!(inspect_view(&mut s, cut)["label"]["text"], json!("A-A\n比例 1:1"));
+
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let scene = crate::drawing_scene::extract(&mut s, sheet).unwrap().scene;
+    let words: Vec<String> = scene
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None })
+        .collect();
+    for english in ["SCALE", "Scale", "Unless stated"] {
+        assert!(!words.iter().any(|word| word.contains(english)), "{english} printed in English: {words:?}");
+    }
+    assert!(words.iter().any(|word| word == "比例"), "the Scale cell's label: {words:?}");
+    assert!(words.iter().any(|word| word.starts_with("除非另有说明")), "the template's note: {words:?}");
+}
+
 /// [`three_views`] in `projection`, with a view projected above the front view and lined up at y 220:
 /// the session, and the front view's, the right view's and that view's ids.
 fn lined_up_views(projection: Projection) -> (Session, [u64; 3]) {
