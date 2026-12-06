@@ -770,6 +770,67 @@ fn frozen_right_column_stays_pinned_behind_vertical_divider_while_middle_columns
 }
 
 #[test]
+fn last_scrollable_column_before_frozen_right_remains_resizable() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let key = egui::Id::unique("frozen_right_resize_widths");
+    let draw = |ui: &mut Ui| {
+        ui.set_width(360.0);
+        let dragged: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(key).unwrap_or_default());
+        let columns = [
+            Column::new("Item", 0.0).min_content_width(90.0).manual_width(dragged.first().copied().flatten()).frozen(),
+            Column::new("Default", 1.0).flex().min_content_width(100.0).manual_width(dragged.get(1).copied().flatten()),
+            Column::new("Add", 0.0).icon_only().min_content_width(t.control_height).frozen_right(),
+        ];
+        table_custom(ui, "frozen_right_resize", &columns, "Empty", |ui, table| {
+            table.headers_resizable(ui, key, |ui, index| {
+                if index == 2 {
+                    let _ = plus_button(ui, "Add configuration");
+                    true
+                } else {
+                    false
+                }
+            });
+            table.row(ui, "width", false, |row| {
+                row.cell(|ui| crate::text(ui, "width", crate::Text::Inline));
+                row.cell(|ui| crate::text(ui, "40 mm", crate::Text::Inline));
+                row.cell(|ui| {
+                    let _ = bin_button(ui, "Remove");
+                });
+            });
+        });
+    };
+    harness::frame(&ctx, vec![], draw);
+    let default_before = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
+    let plus = registry::rect_of("dialog:button::Add configuration").unwrap();
+    let divider = registry::rect_of("dialog:column_divider:frozen_right_resize:1").unwrap();
+    assert!(registry::rect_of("dialog:column_divider:frozen_right_resize:2").is_none(), "frozen-right action column itself has no resize divider");
+    assert!(divider.right() <= plus.left(), "last scrollable column divider does not overlap plus button: {divider:?} vs {plus:?}");
+
+    // Drag the last scrollable column's divider narrower, then double-click to reset.
+    let start = divider.center();
+    let end = egui::pos2(start.x - 40.0, start.y);
+    harness::frame(&ctx, harness::pointer(start, true), draw);
+    harness::frame(&ctx, vec![egui::Event::PointerMoved(end)], draw);
+    harness::frame(&ctx, harness::pointer(end, false), draw);
+    harness::frame(&ctx, vec![], draw);
+    let default_dragged = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
+    assert!(default_dragged.width() < default_before.width() - 20.0, "Default column resized: {default_before:?} -> {default_dragged:?}");
+
+    let divider_dragged = registry::rect_of("dialog:column_divider:frozen_right_resize:1").unwrap().center();
+    harness::frame(&ctx, harness::pointer(divider_dragged, true), draw);
+    harness::frame(&ctx, harness::pointer(divider_dragged, false), draw);
+    harness::frame(&ctx, harness::pointer(divider_dragged, true), draw);
+    harness::frame(&ctx, harness::pointer(divider_dragged, false), draw);
+    harness::frame(&ctx, vec![], draw);
+    let default_reset = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
+    assert!(
+        (default_reset.width() - default_before.width()).abs() <= 1.0,
+        "double-clicking divider resets Default width: {default_before:?} -> {default_reset:?}"
+    );
+}
+
+#[test]
 fn empty_table_note_is_inset_to_align_with_column_headers() {
     let ctx = crate::test_support::context();
     let t = Tokens::get();

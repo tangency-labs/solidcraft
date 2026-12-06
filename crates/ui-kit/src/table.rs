@@ -660,11 +660,14 @@ impl<'a> Table<'a> {
                 },
             );
             solidcraft_ui_registry::publish_rect(&format!("dialog:column:{}:{}", self.id, column.label), placed.rect);
-            if index + 1 < self.columns.len().saturating_sub(trailing)
+            let is_frozen_right = index >= self.columns.len().saturating_sub(trailing);
+            if !is_frozen_right
+                && index + 1 < self.columns.len()
                 && placed.clip_left.is_none_or(|x| placed.rect.right() > x)
-                && placed.clip_right.is_none_or(|x| placed.rect.right() < x)
+                && placed.clip_right.is_none_or(|x| placed.rect.right() <= x + 0.5)
             {
-                dividers.push((index, placed.rect.right() + t.space_8 * 0.5));
+                let x = placed.rect.right() + t.space_8 * 0.5;
+                dividers.push((index, placed.clip_right.map_or(x, |right| x.min(right))));
             }
             left = at.right() + t.space_8;
         }

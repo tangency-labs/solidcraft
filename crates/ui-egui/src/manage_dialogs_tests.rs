@@ -1458,6 +1458,32 @@ fn configurations_as_columns_top_bar_and_empty_rules_margin() {
         "+ stays frozen at the right edge when columns overflow: before={plus_btn:?}, overflow={plus_overflow:?}, vp={vp_overflow:?}"
     );
 }
+
+/// Clicking the header "+" button in the same frame as leaving an edited parameter cell commits
+/// the pending edit before copying the active configuration into the new one.
+#[test]
+fn swapped_plus_button_copies_pending_same_frame_cell_edit() {
+    let mut h = configuration_cells();
+    let active = h.app.session.doc.configs.rows[0].name.clone();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    // Focus Default's width cell and type a new value without pressing Enter so the draft is still pending.
+    h.run(&json!([{"click":{"handle":format!("config:cell:{active}:param:width")}}, {"key":"A","cmd":true}, {"text":"55 mm"}, {"frames":1}]))
+        .unwrap();
+    let plus = scenario::handle_at("dialog:table:configuration_table_swapped:add").unwrap();
+    let before_count = h.app.session.doc.configs.rows.len();
+    // Same-frame press + release on "+": value_cell commits "55 mm" before config.row copies active.
+    h.frame_with(vec![
+        egui::Event::PointerMoved(plus),
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frames(2);
+    assert_eq!(h.app.session.doc.configs.rows.len(), before_count + 1, "+ added a configuration");
+    let created = h.app.session.doc.configs.rows.last().unwrap().name.clone();
+    assert_eq!(config_cell(&h, &active, 0), "55 mm", "active configuration committed its draft");
+    assert_eq!(config_cell(&h, &created, 0), "55 mm", "copied configuration includes the pending same-frame edit");
+}
 #[test]
 fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = Harness::new();

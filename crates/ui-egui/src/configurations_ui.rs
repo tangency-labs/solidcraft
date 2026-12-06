@@ -970,6 +970,7 @@ fn swapped_table(
     // A keyboard move may land in a row off screen: build every row until it has.
     let landing = names.iter().any(|name| ui_kit::landing_in_row(ui.ctx(), cells, name));
     ui_kit::table_custom(ui, "configuration_table_swapped", &columns, tr!("manage.empty"), |ui, table| {
+        let mut add_config = false;
         table.headers_resizable(ui, widths_by_index(), |ui, index| {
             if let Some(name) = names.get(index.wrapping_sub(1)) {
                 ui_kit::text(ui, name, ui_kit::Text::NameCell(true));
@@ -978,13 +979,7 @@ fn swapped_table(
                 crate::scenario::publish_handle("dialog:table:configuration_table_swapped:add", add.rect.center());
                 crate::scenario::publish_rect("dialog:table:configuration_table_swapped:add", add.rect);
                 if add.clicked() {
-                    let name =
-                        (tb.rows.len() + 1..).map(|k| format!("Configuration{k}")).find(|n| !tb.rows.iter().any(|r| &r.0 == n)).unwrap_or_default();
-                    let mut params = json!({"name":name});
-                    if let Some(active) = &tb.active {
-                        params["from"] = json!(active);
-                    }
-                    *error = app.run("config.row", params).err();
+                    add_config = true;
                 }
             }
             true
@@ -1024,6 +1019,15 @@ fn swapped_table(
                     }
                 });
             });
+        }
+        // Run after value cells so a same-frame click commits any focused draft before copying.
+        if add_config {
+            let name = (tb.rows.len() + 1..).map(|k| format!("Configuration{k}")).find(|n| !tb.rows.iter().any(|r| &r.0 == n)).unwrap_or_default();
+            let mut params = json!({"name":name});
+            if let Some(active) = &tb.active {
+                params["from"] = json!(active);
+            }
+            *error = app.run("config.row", params).err();
         }
     });
     remember_column_widths(ui.ctx(), &key_refs);
