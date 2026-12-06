@@ -2044,6 +2044,32 @@ fn double_click_on_a_body_row_renames_it_in_the_row() {
     assert!(h.app.session.model.state().body("Base").is_some());
 }
 
+/// #25147: renaming one body to a name another body has takes the next free number, as several
+/// bodies renamed at once do (#12341), so bodies can be named after their filament one after
+/// another.
+#[test]
+fn renaming_a_body_to_a_taken_name_numbers_it() {
+    let mut h = crate::scenario::Harness::new();
+    for (i, name) in ["White", "A", "B"].into_iter().enumerate() {
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20.0 * i as f64, 0, 0], "body_name": name})).unwrap();
+    }
+    let names = |h: &crate::scenario::Harness| {
+        let mut names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.sort();
+        names
+    };
+    let rename = |h: &mut crate::scenario::Harness, body: &str| {
+        context_menu::start_rename(&mut h.app, context_menu::RenameWhat::Body(body.into()), pos2(300.0, 200.0));
+        context_menu::finish_rename(&mut h.app, Some("White"), true)
+    };
+    rename(&mut h, "A").unwrap();
+    rename(&mut h, "B").unwrap();
+    assert_eq!(names(&h), ["White", "White (2)", "White (3)"]);
+    // A free name is used as it is, and a body keeps its own name.
+    rename(&mut h, "White").unwrap();
+    assert_eq!(names(&h), ["White", "White (2)", "White (3)"]);
+}
+
 /// A command's menu opens Preferences › Keyboard Shortcuts on that command, waiting for the new key.
 #[test]
 fn a_commands_menu_changes_its_keyboard_shortcut() {
@@ -3863,7 +3889,7 @@ fn opacity_of(app: &SolveApp, t: &Target) -> Item {
 }
 
 fn current(item: &Item) -> Vec<String> {
-    item.children.iter().filter(|i| i.shortcut == "current").map(|i| i.label.clone()).collect()
+    item.children.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect()
 }
 
 #[test]

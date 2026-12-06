@@ -79,6 +79,8 @@ pub(crate) struct Counts {
     pub step_joint_solves: usize,
     /// Historical states whose bodies `Model::release_left` had to scan.
     pub release_states_scanned: usize,
+    /// Timelines mapped to find the component of a body's feature ([`super::FeatureComponents`]).
+    pub feature_maps: usize,
     /// Prior feature states scanned to build `kept_before` during `Model::evaluate`.
     pub kept_before_scanned: usize,
 }
@@ -124,6 +126,7 @@ thread_local! {
             join_unions: 0,
             step_joint_solves: 0,
             release_states_scanned: 0,
+            feature_maps: 0,
             kept_before_scanned: 0,
         })
     };
@@ -232,6 +235,7 @@ pub(crate) fn add(delta: Counts) {
         join_unions,
         step_joint_solves,
         release_states_scanned,
+        feature_maps,
         kept_before_scanned,
     } = delta;
     count(|c| {
@@ -273,6 +277,7 @@ pub(crate) fn add(delta: Counts) {
         c.join_unions += join_unions;
         c.step_joint_solves += step_joint_solves;
         c.release_states_scanned += release_states_scanned;
+        c.feature_maps += feature_maps;
         c.kept_before_scanned += kept_before_scanned;
     });
 }
@@ -882,7 +887,7 @@ fn a_frame_without_turns_keeps_its_fingerprint() {
         let f = doc.feature(frame).unwrap();
         let steps = super::ImportDigests::default();
         let constructions = super::construction_indices(doc);
-        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, None, &constructions);
+        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, None, &constructions, &super::FeatureComponents::new(doc));
         // And the key its result is cached under, which leaves the chain out.
         let comps = super::ComponentDigests::of(doc);
         (fp, super::EvalKey::new(doc, &vals, f, fp, 0, 0, &ModelState::default(), &steps, &constructions, &comps).whole)
@@ -2201,7 +2206,7 @@ fn looking_bodies_up_once_keeps_every_placement_digest() {
     let cuts: Vec<&Feature> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Box { operation: Operation::Cut, .. })).collect();
     assert_eq!(cuts.len(), 5);
     for f in cuts {
-        let digest = placement_digest(&doc, f, Some(&st));
+        let digest = placement_digest(&doc, f, Some(&st), &super::FeatureComponents::new(&doc));
         assert_ne!(digest, 0);
         assert_eq!(digest, digest_searching_each_body(&doc, f, &st), "cut {}", f.id);
     }
@@ -2222,7 +2227,7 @@ fn a_mirror_of_a_cut_naming_a_further_placements_body_reads_every_placement() {
     let digests = |doc: &Document| {
         let mut model = Model::new();
         model.evaluate(doc);
-        [cut, mirror].map(|id| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id))))
+        [cut, mirror].map(|id| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(doc)))
     };
     let before = digests(&doc);
     doc.occurrences.iter_mut().find(|o| o.id == second).unwrap().transform = rigid(Vec3::new(80.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
@@ -2244,7 +2249,7 @@ fn a_mirror_of_a_cut_reads_where_the_cuts_target_is_placed() {
     let digest = |doc: &Document| {
         let mut model = Model::new();
         model.evaluate(doc);
-        placement_digest(doc, doc.feature(mirror).unwrap(), Some(&model.state_before(mirror)))
+        placement_digest(doc, doc.feature(mirror).unwrap(), Some(&model.state_before(mirror)), &super::FeatureComponents::new(doc))
     };
     let before = digest(&doc);
     assert_ne!(before, 0);
@@ -2283,7 +2288,7 @@ fn a_mirror_of_a_mirror_in_another_part_reads_where_that_part_is_placed() {
     let digest = |doc: &Document| {
         let mut model = Model::new();
         model.evaluate(doc);
-        placement_digest(doc, doc.feature(outer).unwrap(), Some(&model.state_before(outer)))
+        placement_digest(doc, doc.feature(outer).unwrap(), Some(&model.state_before(outer)), &super::FeatureComponents::new(doc))
     };
     place(&mut doc, part, rigid(Vec3::new(0.0, 0.0, 20.0), Vec3::ZERO, Vec3::Z, std::f64::consts::PI));
     let before = digest(&doc);
@@ -7425,15 +7430,19 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     assert!(initial.moved <= extras.len() + 2, "unexpected frame body transforms: {initial:?}");
 
     let tracked = [anchored_sketch, anchored_plane, pinned_link_sketch, housing_cut];
-    let digests_before: Vec<u64> =
-        tracked.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)))).collect();
+    let digests_before: Vec<u64> = tracked
+        .iter()
+        .map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(&doc)))
+        .collect();
     let state_before = model.state();
 
     // Rigidly translate Cap along Z (simulating a slider `joint.drive` stroke).
     for stroke in [-20.0_f64, -100.0, -250.0, 0.0] {
         place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, stroke), Vec3::ZERO, Vec3::Z, 0.0));
-        let digests_after: Vec<u64> =
-            tracked.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)))).collect();
+        let digests_after: Vec<u64> = tracked
+            .iter()
+            .map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(&doc)))
+            .collect();
         assert_eq!(digests_after, digests_before, "rigid stroke {stroke} must not change captured placement digests");
         let work = counted(|| model.evaluate(&doc));
         assert_eq!(model.last_recomputed, 0, "rigid stroke {stroke} must recompute zero features");
@@ -7444,8 +7453,18 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     // Breaking Cap's occurrence path must still invalidate the captured face anchor and fail cleanly.
     let mut broken = doc.clone();
     broken.occurrences.retain(|o| o.component != cap);
-    let broken_sketch_digest = placement_digest(&broken, broken.feature(anchored_sketch).unwrap(), Some(&model.state_before(anchored_sketch)));
-    let broken_plane_digest = placement_digest(&broken, broken.feature(anchored_plane).unwrap(), Some(&model.state_before(anchored_plane)));
+    let broken_sketch_digest = placement_digest(
+        &broken,
+        broken.feature(anchored_sketch).unwrap(),
+        Some(&model.state_before(anchored_sketch)),
+        &super::FeatureComponents::new(&broken),
+    );
+    let broken_plane_digest = placement_digest(
+        &broken,
+        broken.feature(anchored_plane).unwrap(),
+        Some(&model.state_before(anchored_plane)),
+        &super::FeatureComponents::new(&broken),
+    );
     assert_ne!(broken_sketch_digest, digests_before[0], "missing source occurrence must invalidate captured sketch anchor");
     assert_ne!(broken_plane_digest, digests_before[1], "missing source occurrence must invalidate captured plane anchor");
     let mut broken_model = model.clone();
@@ -7460,9 +7479,19 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     }
     let mut legacy_model = Model::new();
     legacy_model.evaluate(&legacy);
-    let legacy_before = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
+    let legacy_before = placement_digest(
+        &legacy,
+        legacy.feature(anchored_sketch).unwrap(),
+        Some(&legacy_model.state_before(anchored_sketch)),
+        &super::FeatureComponents::new(&legacy),
+    );
     place(&mut legacy, cap, rigid(Vec3::new(0.0, 0.0, -50.0), Vec3::ZERO, Vec3::Z, 0.0));
-    let legacy_after = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
+    let legacy_after = placement_digest(
+        &legacy,
+        legacy.feature(anchored_sketch).unwrap(),
+        Some(&legacy_model.state_before(anchored_sketch)),
+        &super::FeatureComponents::new(&legacy),
+    );
     assert_ne!(legacy_after, legacy_before, "uncaptured legacy FaceAnchor must stay live across motion");
 }
 
@@ -7518,7 +7547,8 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
     let unpinned = offset_sketch(false, "UnpinnedOffset", &mut doc);
     model.evaluate(&doc);
 
-    let digest = |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)));
+    let digest =
+        |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(doc));
     let (pinned_before, unpinned_before) = (digest(&doc, pinned), digest(&doc, unpinned));
     place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, -30.0), Vec3::ZERO, Vec3::Z, 0.0));
     assert_eq!(digest(&doc, pinned), pinned_before, "moving the pinned sketch's component must not rebuild the offset");
@@ -7823,7 +7853,7 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
         let comps = super::ComponentDigests::of(doc);
         let constructions = super::construction_indices(doc);
         let f = doc.feature(cut_id).unwrap();
-        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, Some(st), &constructions);
+        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, Some(st), &constructions, &super::FeatureComponents::new(doc));
         let k = super::EvalKey::new(doc, &vals, f, fp, 11, 22, st, &steps, &constructions, &comps);
         (k.reads.map(|(h, _)| h).unwrap(), k.relative.unwrap())
     };
@@ -10857,7 +10887,7 @@ fn same_component_planar_path_sketch_has_zero_placement_digest_and_preserves_cac
 
     let st = model.state();
     let f = doc.feature(sw).unwrap();
-    assert_eq!(placement_digest(&doc, f, Some(&st)), 0);
+    assert_eq!(placement_digest(&doc, f, Some(&st), &super::FeatureComponents::new(&doc)), 0);
 
     place(&mut doc, c1, rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.4));
     model.evaluate(&doc);
@@ -11940,6 +11970,26 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     model.evaluate(&doc);
     assert_eq!((model.last_recomputed, model.last_restored), (3, 1), "pattern rebuilds when target changes");
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+}
+
+#[test]
+fn a_walk_maps_the_timeline_once_however_many_features_read_bodies() {
+    // Every cut reads where the bodies of its part are placed, and finds a body's part through the
+    // feature that made it. Mapping the timeline for each cut made an evaluation of a large
+    // assembly cost its features squared, even with every feature taken from the cache.
+    let maps = |blocks: usize| {
+        let mut doc = Document::new("blocks");
+        blocks_with_cuts(&mut doc, 0, blocks, blocks);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let work = counted(|| model.evaluate(&doc));
+        assert_eq!(model.last_recomputed, 0);
+        work.feature_maps
+    };
+    let (few, many) = (maps(4), maps(24));
+    assert!(few >= 1, "the cuts found no body's part through its feature");
+    assert_eq!(few, many, "the timeline was mapped {few} times for 4 cuts, {many} for 24");
 }
 
 /// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far

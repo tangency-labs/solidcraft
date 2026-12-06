@@ -13,23 +13,32 @@
 //! **The definition.** Curve `i` of the first profile pairs with curve `i` of the second: the
 //! same degree (the lower one is raised) and the same knots, read on each curve's own interval
 //! scaled to `[0, 1]`. Each control point is read in its profile's half-plane through the axis:
-//! its distance `r` out from the axis, its height `h` along it, and its weight `w`. The wall of a
-//! pair is the tensor product of the curve (across) and a turn of rational quadratic arcs
+//! its distance `r` out from the axis, its height `h` along it, and its weight `w` over its
+//! curve's first weight (a rational curve's weights scaled alike are the same curve). The wall of
+//! a pair is the tensor product of the curve (across) and a turn of rational quadratic arcs
 //! (along), each arc at most a quarter turn (`n` spans of half angle `a`): its control column
 //! `j` (of `2 n + 1`) is at the turn `j a`, its `r`, `h` and `w` the first profile's moved
 //! `j / 2n` of the way to the second's, the middle column of each span `r / cos(a)` out with its
-//! weight times `cos(a)`. The first and the last columns are the two profiles' own control points,
-//! so the walls end exactly on the caps. Where the two profiles are the same the wall is the
-//! revolve of the curve exactly; otherwise it is this surface, a definition, not an
+//! weight times `cos(a)`, and each joint of two spans the homogeneous midpoint of its two middle
+//! neighbours (weighted by their weights), so the wall stays tangent-continuous there where the
+//! weights change round the turn. The first and the last columns are the two profiles' own
+//! control points, so the walls end exactly on the caps. Where the two profiles are the same the
+//! wall is the revolve of the curve exactly; otherwise it is this surface, a definition, not an
 //! approximation of another.
+//!
+//! Two walls meet along the turn of the vertex their curves share. Each curve's first weight is
+//! 1, so the turn of a curve's first point is the same whatever the curve; that of its last
+//! point is the same where its last weight over its first is the same in both profiles, which is
+//! asked of every pair (a pair whose end weights keep different ratios would sweep its last
+//! point on another turn than the curve after it, and the walls would part along the seam).
 //!
 //! A pair whose control points all lie on the axis (to rounding) sweeps a stretch of the axis
 //! and makes no wall (as the screw sweep's, #23809): the stitch joins the walls and caps beside
 //! it along the axis.
 //!
 //! **Refused** as invalid input: no curves or profiles of different counts, an axis without a
-//! usable length, a turn not within `(0, 2 pi)`, a pair that does not pair up (another knot
-//! layout, or a curve with no B-spline form), a profile that is not within the caller's
+//! usable length or whose point is out of the coordinates' range (1e9 mm), a turn not within `(0, 2 pi)`, a pair that does not pair up (another knot
+//! layout, end weights in another ratio, or a curve with no B-spline form), a profile that is not within the caller's
 //! tolerance of one half-plane through the axis (each turned to the half-plane at its end of the
 //! turn) or that lies on the axis. A result that is not a closed manifold solid is
 //! [`SweepFailure::SweptBodyNotManifoldSolid`].
@@ -71,12 +80,21 @@ struct Nurbs {
 }
 
 impl Nurbs {
+    /// Control point `i`'s weight over the first's (1 where the curve has none).
     fn weight(&self, i: usize) -> f64 {
-        self.weights
-            .get(i)
-            .copied()
-            .filter(|w| *w > 0.0)
-            .unwrap_or(1.0)
+        let raw = |i: usize| {
+            self.weights
+                .get(i)
+                .copied()
+                .filter(|w| *w > 0.0)
+                .unwrap_or(1.0)
+        };
+        raw(i) / raw(0)
+    }
+
+    /// The last control point's weight over the first's.
+    fn end_ratio(&self) -> f64 {
+        self.weight(self.points.len().saturating_sub(1))
     }
 }
 
@@ -138,6 +156,13 @@ fn pair(a: &Curve, b: &Curve) -> Result<(Nurbs, Nurbs)> {
             .all(|(s, t)| (s - t).abs() <= 1e-12);
     if !same {
         return Err(bad("two paired profile curves have different knots"));
+    }
+    // the last point's turn is its neighbour's only where both profiles keep one ratio (module)
+    let (ra, rb) = (na.end_ratio(), nb.end_ratio());
+    if (ra - rb).abs() > 1e-12 * ra.max(rb) {
+        return Err(bad(
+            "two paired profile curves' end weights are in different ratios",
+        ));
     }
     Ok((na, nb))
 }
@@ -231,6 +256,13 @@ pub fn blended_revolve(
     if !(0.0..=MAX_COORD).contains(&tolerance) {
         return Err(bad("the tolerance is not a length"));
     }
+    // the axis's point within the coordinates' range, as every control point: the rounding
+    // below then stays at the coordinates' own (a point far out along the axis would make it
+    // larger than a thin profile's distance from the axis)
+    if !(origin.x.abs() <= MAX_COORD && origin.y.abs() <= MAX_COORD && origin.z.abs() <= MAX_COORD)
+    {
+        return Err(bad("the axis's point is not finite or out of range"));
+    }
     let pairs = from
         .iter()
         .zip(to)
@@ -255,8 +287,17 @@ pub fn blended_revolve(
     let side = axis.cross(e0);
     let (sin, cos) = det::sin_cos(angle);
     let e1 = e0 * cos + side * sin;
-    // rounding: a pair on the axis to it makes no wall; the half-plane holds to the tolerance
-    let rounding = 1e-9 * (1.0 + reach + (origin - Point3::ZERO).length());
+    // rounding: a pair on the axis to it makes no wall; the half-plane holds to the tolerance.
+    // In the profiles' own frame: their reach off the axis, and the rounding of taking their
+    // coordinates from the axis's point, `16 eps` of the largest coordinate. Every coordinate
+    // is within `MAX_COORD` (checked above), so that term is at most a few 1e-6 mm, whatever
+    // the axis point's distance along the axis.
+    let far = pairs
+        .iter()
+        .flat_map(|(a, b)| a.points.iter().chain(&b.points))
+        .map(|&p| (p - Point3::ZERO).length())
+        .fold((origin - Point3::ZERO).length(), f64::max);
+    let rounding = 1e-9 * (1.0 + reach) + 16.0 * f64::EPSILON * far;
     let slack = rounding.max(tolerance);
     let spans = (angle / FRAC_PI_2).ceil().max(1.0);
     let half = 0.5 * angle / spans;
@@ -300,9 +341,9 @@ pub fn blended_revolve(
             cyl.iter().zip(a.points.iter().zip(&b.points)).enumerate()
         {
             let (wa, wb) = (a.weight(i), b.weight(i));
+            let weight = |j: usize| wa + (wb - wa) * (j as f64 / (columns - 1) as f64);
             for j in 0..columns {
-                let s = j as f64 / (columns - 1) as f64;
-                let w = wa + (wb - wa) * s;
+                let w = weight(j);
                 if j == 0 {
                     net.push(p);
                     weights.push(w);
@@ -314,9 +355,12 @@ pub fn blended_revolve(
                     continue;
                 }
                 // An odd column is its span's middle control point; an interior even column, the
-                // joint of two spans, sits halfway between its odd neighbours so the surface stays
-                // tangent-continuous across the double knot even where the radius or height
-                // blends (with one section that is exactly the circle's point).
+                // joint of two spans, is the homogeneous midpoint of its odd neighbours (each
+                // weighted by its weight, the joint's weight `w`): every row's three points are
+                // then one ratio of their homogeneous sum, the same in every row, so the surface
+                // stays tangent-continuous across the double knot even where the radius, the
+                // height or the weights blend (with one section that is exactly the circle's
+                // point, the neighbours' weights equal).
                 let odd = |i: usize| {
                     let s = i as f64 / (columns - 1) as f64;
                     let (r, h) = (ra + (rb - ra) * s, ha + (hb - ha) * s);
@@ -328,7 +372,8 @@ pub fn blended_revolve(
                     weights.push(w * det::cos(half));
                 } else {
                     let (before, after) = (odd(j - 1), odd(j + 1));
-                    net.push(before + (after - before) * 0.5);
+                    let (w0, w1) = (weight(j - 1), weight(j + 1));
+                    net.push(before + (after - before) * (w1 / (w0 + w1)));
                     weights.push(w);
                 }
             }
@@ -482,6 +527,125 @@ mod tests {
         let (k, mut back) = revolve(&large, &turned(&small, angle), angle);
         let mirror = brep_volume_default(&k, &mut back, 1e-10).unwrap();
         assert!((got - mirror).abs() < 1e-8 * got, "{got} {mirror}");
+    }
+
+    /// A quarter disc of radius 4 about `(2, 0)` in the plane `y = 0`: a line out along the
+    /// bottom, a rational quadratic arc from `(6, 0)` to `(2, 4)` with `weights` (`[s, s cos
+    /// 45, s]` the quarter circle) and a line back down to the start.
+    fn quarter_disc(weights: [f64; 3]) -> Vec<Curve> {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData};
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                Line::create_line_segment(
+                    3,
+                    Point3::new(a.0, 0.0, a.1),
+                    Point3::new(b.0, 0.0, b.1),
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        let arc = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[
+                Point3::new(6.0, 0.0, 0.0),
+                Point3::new(6.0, 0.0, 4.0),
+                Point3::new(2.0, 0.0, 4.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&weights),
+            trim: None,
+        })
+        .unwrap();
+        vec![
+            line((2.0, 0.0), (6.0, 0.0)),
+            Curve::from(arc),
+            line((2.0, 4.0), (2.0, 0.0)),
+        ]
+    }
+
+    /// A rational curve's weights scaled alike are the same curve, and turn the same body: a
+    /// quarter disc at both ends, the second's arc's weights tripled, is still the plain
+    /// revolve, Pappus's `angle 4 pi (2 + 16 / (3 pi))` (the disc's area and its centroid's
+    /// distance from the axis). The arc's wall and its lines' walls meet along one turn of each
+    /// shared vertex, whatever the weights' scale.
+    #[test]
+    fn a_rational_curve_s_weights_scaled_alike_turn_the_same_body() {
+        let angle = 0.5 * PI;
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let from = quarter_disc([1.0, c, 1.0]);
+        let want = angle * 4.0 * PI * (2.0 + 16.0 / (3.0 * PI));
+        for s in [1.0, 3.0] {
+            let to = turned(&quarter_disc([s, s * c, s]), angle);
+            let (k, mut b) = revolve(&from, &to, angle);
+            let got = brep_volume_default(&k, &mut b, 1e-10).unwrap();
+            assert!((got - want).abs() < 1e-8 * want, "{s}: {got} {want}");
+        }
+    }
+
+    /// #26921 review: an arc whose middle weight changes round the turn (0.3 to 1.5, the ends'
+    /// 1), turned 150 degrees (two spans): every wall has one tangent plane on either side of
+    /// the spans' joint (the joint the homogeneous midpoint; the plain midpoint creases there
+    /// where the weights change). Read from points `h` either side of the joint, the normals
+    /// agree to `1e-4`.
+    #[test]
+    fn a_wall_whose_weights_change_round_the_turn_has_no_crease_at_its_spans_joint() {
+        use crate::surface::surface::SurfaceKind;
+        let angle = 150.0_f64.to_radians();
+        let from = quarter_disc([1.0, 0.3, 1.0]);
+        let to = turned(&quarter_disc([1.0, 1.5, 1.0]), angle);
+        let (k, b) = revolve(&from, &to, angle);
+        let h = 1e-6;
+        let mut walls = 0;
+        for &f in b.face_list() {
+            let Some(s) = b.face(f).unwrap().surface.clone() else {
+                continue;
+            };
+            if !matches!(s.kind(), SurfaceKind::BSpline(_)) {
+                continue;
+            }
+            walls += 1;
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let at = |u: f64, v: f64| s.evaluate_point(&k, dom.evaluate(u, v)).unwrap();
+            for i in 1..10_u32 {
+                let u = f64::from(i) / 10.0;
+                let across = at(u + h, 0.5) - at(u - h, 0.5);
+                let before = at(u, 0.5) - at(u, 0.5 - h);
+                let after = at(u, 0.5 + h) - at(u, 0.5);
+                let n0 = across.cross(before).unitize().unwrap();
+                let n1 = across.cross(after).unitize().unwrap();
+                assert!(
+                    n0.cross(n1).length() < 1e-4,
+                    "wall {walls}, u {u}: {n0:?} {n1:?}"
+                );
+            }
+        }
+        assert!(walls >= 3, "{walls} walls");
+    }
+
+    /// #26921 review: the axis's point far along the axis (1e9 mm up it) does not size the
+    /// rounding that drops a wall lying on the axis: a ring from `r` 0.25 to 3 keeps its inner
+    /// wall, Pappus's `angle (3^2 - 0.25^2) / 2`. A point past the coordinates' range (1e14)
+    /// is refused as invalid input, not built without its inner wall.
+    #[test]
+    fn a_thin_ring_turns_about_an_axis_whose_point_lies_far_along_it() {
+        let angle = 0.5 * PI;
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let ring = polygon(&[(0.25, 0.0), (3.0, 0.0), (3.0, 1.0), (0.25, 1.0)]);
+        let to = turned(&ring, angle);
+        let mut k = Kernel::default();
+        let far = Point3::new(0.0, 0.0, 1e9);
+        let mut b = blended_revolve(&mut k, &ring, &to, far, z, angle, 0.0).unwrap();
+        let got = brep_volume_default(&k, &mut b, 1e-10).unwrap();
+        let want = angle * (9.0 - 0.0625) / 2.0;
+        assert!((got - want).abs() < 1e-6 * want, "{got} {want}");
+        let past = Point3::new(0.0, 0.0, 1e14);
+        let err = blended_revolve(&mut k, &ring, &to, past, z, angle, 0.0).unwrap_err();
+        assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
     }
 
     /// Profiles of different counts, a profile across the axis and a second profile off the
