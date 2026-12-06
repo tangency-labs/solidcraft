@@ -79,6 +79,7 @@ pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
+pub mod dialogs_gear;
 pub mod dialogs_generator;
 pub mod dialogs_gusset;
 mod dialogs_hole;
@@ -88,6 +89,7 @@ pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+mod dialogs_new_component;
 pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
@@ -294,6 +296,7 @@ pub use solidcraft_ui_kit::navigation_bar;
 mod navigation_bar_tests;
 mod navigation_bar_view;
 pub mod navigation_slots;
+mod new_linked;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
 pub mod network_prompt;
@@ -963,6 +966,12 @@ pub struct SolveApp {
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
+    /// A design file to draw and the drawing file already beside it, while New Drawing File asks
+    /// whether to open that drawing or make another (`new_linked`).
+    pub existing_drawing: Option<(String, String)>,
+    /// The design New Drawing File opens and the drawing file to keep its new drawing in, until the
+    /// design is shown (`new_linked::after_open`).
+    pub pending_drawing_file: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
@@ -1241,6 +1250,8 @@ pub struct SolveApp {
     click_dist_before_pen: Option<f32>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
+    /// The synthetic buttons held, one bit per `egui::PointerButton`.
+    synthetic_buttons: u8,
     control_rx: Option<Receiver<ControlRequest>>,
     /// The app's control channel turned on and off from the settings ([`control_switch`]).
     pub control_switch: control_switch::ControlSwitch,
@@ -1449,6 +1460,8 @@ impl SolveApp {
             last_fillet_radius: String::new(),
             params: None,
             design_properties: None,
+            existing_drawing: None,
+            pending_drawing_file: None,
             sketch_report: None,
             design_report: None,
             bom: None,
@@ -1583,6 +1596,7 @@ impl SolveApp {
             held_pen_release: None,
             held_pen_line_press: None,
             synthetic_press: false,
+            synthetic_buttons: 0,
             control_rx: None,
             control_switch: Default::default(),
             agent_chat: Default::default(),
@@ -2343,6 +2357,13 @@ impl SolveApp {
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
             Some("edit.undo" | "edit.redo") if r.is_ok() => {
                 self.agent_chat.clear_model_changes();
+                if let Some(mut tool) = self.tool.take() {
+                    crate::sketch_line_arc::rejoin(self, &mut tool);
+                    if !tool.pts.is_empty() && !tool.dims.is_empty() {
+                        tool.dims_focus = true;
+                    }
+                    self.tool = Some(tool);
+                }
                 r
             }
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
@@ -2772,13 +2793,13 @@ impl SolveApp {
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }
-                // A template asked for as .json is saved as .scdwg beside it: say so.
+                // A template asked for as .json or .scdwg is saved as .scdwgt beside it: say so.
                 if id == "drawing.template.save"
                     && v.get("renamed_from").is_some_and(|from| !from.is_null())
                     && let Some(path) = v.get("path").and_then(Value::as_str)
                 {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwg", name = &name), false);
+                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwgt", name = &name), false);
                 }
                 if matches!(id, "joint.create" | "joint.as_built" | "joint.edit" | "assembly.constraint.create" | "assembly.constraint.edit") {
                     joint_conflict_status(self, language, v);
@@ -3232,7 +3253,7 @@ impl SolveApp {
         // context menu (#17189). With none selected they say what to pick, where they used to
         // answer "`constraint` must be a dimension id".
         if matches!(id, "sketch.toggle_driven" | "sketch.toggle_diameter") {
-            let dimensions: Vec<String> = self
+            let mut dimensions: Vec<String> = self
                 .session
                 .selection
                 .iter()
@@ -3241,6 +3262,19 @@ impl SolveApp {
                     _ => None,
                 })
                 .collect();
+            if id == "sketch.toggle_diameter" && dimensions.is_empty() {
+                if let [solidcraft_engine::Sel::SketchCurve { id: curve_id, sketch }] = self.session.selection.as_slice()
+                    && sketch.is_none_or(|s| Some(s) == self.session.active_sketch)
+                    && let Some(sid) = self.session.active_sketch
+                {
+                    let state = crate::open_meshing::session_world(&self.session);
+                    if let Some(cid) = state.sketch(sid).and_then(|ss| crate::dim_view::single_radial_dimension(&ss.sketch, curve_id)) {
+                        dimensions.push(cid);
+                    }
+                } else if crate::dim_view::toggle_radial_placement(self) {
+                    return;
+                }
+            }
             if dimensions.is_empty() {
                 self.set_status(tr!(self, "ui.toggle_dimension_select_first"), false);
                 return;
@@ -4957,6 +4991,8 @@ impl SolveApp {
         }
         self.cam_anim = None;
         self.viewport.orbit_free = None;
+        // Fit frames the model afresh, as `animate_to` does: a CATIA middle click's centre goes.
+        navigation::set_centred_pivot(self, None);
         let bounds = viewport::view_bounds(self);
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
@@ -4970,6 +5006,7 @@ impl SolveApp {
     pub fn fit_bounds(&mut self, bounds: solidcraft_engine::geom::Aabb3) {
         self.cancel_view_animation();
         self.viewport.orbit_free = None;
+        navigation::set_centred_pivot(self, None);
         self.pending_fit = Some((self.cam, bounds, false, false));
         self.fit_waits = 0;
         self.cam = self.fitted_bounds(self.cam, &bounds);
@@ -5132,6 +5169,8 @@ impl SolveApp {
     pub fn animate_to(&mut self, to: Camera) {
         self.pending_fit = None;
         self.viewport.orbit_free = None;
+        // A view change (Home, Fit, a standard view) lets go of a CATIA middle click's centre.
+        navigation::set_centred_pivot(self, None);
         if !to.is_valid() {
             return;
         }
@@ -5430,7 +5469,7 @@ impl SolveApp {
         } else {
             semantic_content::ensure_session(self, ctx);
         }
-        if !self.synthetic.is_empty() || !self.held_click.is_empty() {
+        if !self.synthetic.is_empty() || !self.held_click.is_empty() || self.pointers.has_held_tool_tap() {
             ctx.request_repaint();
         }
         issue_report::tick(self, ctx);
@@ -5618,6 +5657,7 @@ impl SolveApp {
         self.hold_click_after_typing(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
+        self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
         // Over a quiet view, pointer motion asks egui for no frame after this one: the window
         // asked for this one only if the motion lit up something new
         // (`viewport::follow_pointer_without_frame`). Queued control-channel input keeps the frames
@@ -5637,12 +5677,20 @@ impl SolveApp {
             self.viewport.pen_line_press = self.viewport.pen_line_press.or(self.held_pen_line_press.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
-        if let Some(i) = button
-            && raw.events[..i].iter().any(issue_report::typing)
-        {
-            self.held_click = raw.events.split_off(i);
-            self.held_pen_release = self.pen_release.take();
-            self.held_pen_line_press = self.viewport.pen_line_press.take();
+        if let Some(i) = button {
+            let tool_tap = self.pointers.tool_tap(true).is_some() || self.pointers.has_held_tool_tap();
+            let trailing = tool_tap && raw.events[i..].iter().any(issue_report::typing);
+            if raw.events[..i].iter().any(issue_report::typing) || trailing {
+                self.held_click = raw.events.split_off(i);
+                if trailing {
+                    // A pen or finger tap waits for typing after its button too.
+                    let (typing, clicks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_click).into_iter().partition(issue_report::typing);
+                    raw.events.extend(typing);
+                    self.held_click = clicks;
+                }
+                self.held_pen_release = self.pen_release.take();
+                self.held_pen_line_press = self.viewport.pen_line_press.take();
+            }
         }
     }
 
@@ -5681,9 +5729,16 @@ impl SolveApp {
                     self.synthetic_primary_press = *button == egui::PointerButton::Primary && *pressed;
                     raw.events.push(egui::Event::PointerMoved(*pos));
                     raw.events.push(egui::Event::ModifiersChanged(*modifiers));
-                    // A drag keeps its press's modifiers until the release.
-                    self.synthetic_mods = if *pressed { *modifiers } else { egui::Modifiers::NONE };
-                    self.synthetic_press = *pressed;
+                    // A drag keeps its press's modifiers until its last button is let go: a chord's
+                    // second button (`ui.drag` `chord_tap`) coming up first keeps them.
+                    let bit = 1u8 << (*button as u8);
+                    self.synthetic_buttons = if *pressed { self.synthetic_buttons | bit } else { self.synthetic_buttons & !bit };
+                    if *pressed {
+                        self.synthetic_mods = *modifiers;
+                    } else if self.synthetic_buttons == 0 {
+                        self.synthetic_mods = egui::Modifiers::NONE;
+                    }
+                    self.synthetic_press = self.synthetic_buttons != 0;
                 }
                 egui::Event::Key { modifiers, .. } => raw.events.push(egui::Event::ModifiersChanged(*modifiers)),
                 egui::Event::PointerMoved(_) => raw.events.push(egui::Event::ModifiersChanged(self.synthetic_mods)),
@@ -5918,6 +5973,8 @@ impl SolveApp {
                 // The unit of an imported mesh is asked on the screen the import starts: the
                 // start page asks it too, or the file would wait for an answer nobody sees (#15598).
                 mesh_units::show(self, ui.ctx());
+                // New Drawing File's question about a drawing file already there, asked from the File view too.
+                new_linked::show(self, ui.ctx());
                 file_load::show_refusal(self, ui.ctx());
                 return;
             }
@@ -5945,6 +6002,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
@@ -6050,6 +6108,11 @@ impl SolveApp {
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
         shot_waits
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
+            // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
+            // after `component.finish_edit`), so follow-up design inspections wait for it to land
+            // rather than reading stale geometry.
+            || (control_job::reads_design_contents(req)
+                && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.

@@ -31,7 +31,7 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
 
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
-fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
+pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
     crate::failure::translated(e, |e| match e {
         // Offset Face has no wall: what it moves in is the picked face.
         SmError::NoRoom if op == "offset faces" => {
@@ -70,6 +70,47 @@ fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         // A face the operation cannot handle, named for what it is (a draft's face that is neither
         // a plane nor a cone or cylinder, #18541).
         SmError::Refused(solidcore_ops::Error::Unsupported(why)) => KernelError::Failed(format!("not supported yet: {op}: {why}")),
+        // Name limits already certified by the kernel; otherwise offer only qualitative
+        // advice. Keep other operations' translations and the source failure code.
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::Collapses { radius, .. }, .. })
+        | SmError::RefusedWithDiagnostic {
+            refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::Collapses { radius, .. }, .. },
+            ..
+        } if op == "offset faces" => {
+            KernelError::Invalid(format!("{op}: the moved surface would collapse; the distance must be less than {radius} mm in magnitude"))
+        }
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::PastSide { largest }, .. })
+        | SmError::RefusedWithDiagnostic {
+            refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::PastSide { largest }, .. },
+            ..
+        } if op == "offset faces" => KernelError::Invalid(format!(
+            "{op}: the face would move past the curved face beside it; keep the distance below {largest} mm in magnitude"
+        )),
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. })
+        | SmError::RefusedWithDiagnostic {
+            refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. },
+            ..
+        } if op == "offset faces" => {
+            KernelError::Invalid(format!("{op}: the face would close between its neighbours; keep the distance below {largest} mm in magnitude"))
+        }
+        SmError::Refused(solidcore_ops::Error::OffsetRefused {
+            why:
+                why @ (solidcore_ops::OffsetRefusal::FacesApart
+                | solidcore_ops::OffsetRefusal::LoopsCross { .. }
+                | solidcore_ops::OffsetRefusal::EdgeVanishes),
+            ..
+        })
+        | SmError::RefusedWithDiagnostic {
+            refusal:
+                solidcore_ops::Error::OffsetRefused {
+                    why:
+                        why @ (solidcore_ops::OffsetRefusal::FacesApart
+                        | solidcore_ops::OffsetRefusal::LoopsCross { .. }
+                        | solidcore_ops::OffsetRefusal::EdgeVanishes),
+                    ..
+                },
+            ..
+        } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -387,12 +428,15 @@ pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, 
 }
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
-/// normals, or half each way when `symmetric`.
+/// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
+/// closed single-shell sheets become hollow two-shell solids.
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
-    let (r, h) = run("thicken", b, Some(thickness.abs()), |s| s.thicken(thickness, symmetric))?;
+    let closed = !b.is_surface();
+    let (r, h) =
+        run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) })?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
@@ -417,13 +461,17 @@ fn behind_keeps_source(result: &Body, input: &Body, h: History, distance: f64) -
         let s = result.closest_to_point(&[i], &[], [centre.x, centre.y, centre.z]).ok()??.to;
         let q = input.closest_to_point(&[face], &[], s).ok()??.to;
         let n = input.face_normal_at(face, Vec3::from(q)).ok()??;
-        let reaches = |d: Vec3| -> Option<bool> {
+        let nearest = |d: Vec3| -> Option<Option<f64>> {
             let hits = result.face_hits_by_ray(q, [d.x, d.y, d.z]).ok()?;
-            Some(hits.iter().any(|hit| hit.face == i && hit.distance >= distance / 2.0))
+            Some(hits.iter().filter(|hit| hit.face == i && hit.distance >= distance * 0.5).map(|hit| hit.distance).min_by(f64::total_cmp))
         };
-        match (reaches(n)?, reaches(-n)?) {
-            (false, true) => Some(true),
-            (true, false) => Some(false),
+        match (nearest(n)?, nearest(-n)?) {
+            (None, Some(_)) => Some(true),
+            (Some(_), None) => Some(false),
+            // On a closed shell a ray along -n can cross the cavity and hit the far side of the
+            // same outer face; the side the skin actually lies on is the hit near `distance`.
+            (Some(front), Some(back)) if back <= distance * 1.5 && front > distance * 1.5 => Some(true),
+            (Some(front), Some(back)) if front <= distance * 1.5 && back > distance * 1.5 => Some(false),
             _ => None,
         }
     };

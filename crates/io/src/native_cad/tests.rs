@@ -13,6 +13,11 @@ const EDGED_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/edged_block.FCStd");
 /// One object holding a compound of the same box, a wire of 4 of the box's own edges, a line and a
 /// point clear of the box (`fixtures/make_loose_block_fcstd.py`, FreeCAD 26.3).
 const LOOSE_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/loose_block.FCStd");
+/// A PartDesign body holding one sketch and no solid, its internal faces off, so the file holds
+/// the sketch's edges and no face; and a body with nothing in it (`fixtures/make_sketch_only_fcstd.py`,
+/// FreeCAD 26.3).
+const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("fixtures/sketch_only.FCStd");
+const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("fixtures/empty_body.FCStd");
 
 /// The same box as a Rhino 7 file, written with McNeel's MIT-licensed rhino3dm package
 /// (`fixtures/make_block_3dm.py`).
@@ -1493,4 +1498,19 @@ fn step_file_schema_normalization_leaves_valid_headers_and_data_untouched() {
     ] {
         assert!(matches!(super::normalize_step_file_schema(hostile), std::borrow::Cow::Borrowed(_)));
     }
+}
+
+/// A FreeCAD file that holds no face, only a sketch (#26882), gives its sketches for the import to
+/// bring alone; one with no sketch either says none can be read. A file that holds a face (a
+/// solid) gives none, so its import's own result stands, as does a Rhino file's.
+#[test]
+fn a_file_with_no_face_gives_its_sketches_alone() {
+    let design = native_cad_shapeless_sketches(SKETCH_ONLY_FCSTD, "dir/sketch_only.FCStd").expect("no face").unwrap_or_else(|e| panic!("{e}"));
+    let sketches: Vec<&str> =
+        design.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).map(|f| f.name.as_str()).collect();
+    assert_eq!((sketches, design.doc.features.len()), (vec!["Outline"], 1));
+    let Some(Err(e)) = native_cad_shapeless_sketches(EMPTY_BODY_FCSTD, "empty_body.FCStd") else { panic!("no face and no sketch") };
+    assert!(e.contains("no sketch"), "{e}");
+    assert!(native_cad_shapeless_sketches(BLOCK_FCSTD, "block.FCStd").is_none());
+    assert!(native_cad_shapeless_sketches(BLOCK_3DM, "block.3dm").is_none());
 }

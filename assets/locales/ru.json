@@ -2374,7 +2374,6 @@
   "document.save_selected": "Сохранить выбранные",
   "document.tab_unsaved_changes": "Несохранённые изменения",
   "document.unsaved_changes": "В {name} есть несохранённые изменения. Если их не сохранить, они будут потеряны.",
-  "drawing.template_saved_as_scdwg": "Сохранено как {name} (шаблоны с изображениями сохраняются в формате .scdwg)",
   "drawing_export.cancelled": "Экспорт листа отменён",
   "drawing_export.exporting": "Экспорт листа",
   "drawing_export.progress.rows": "Отрисовка строк листа",

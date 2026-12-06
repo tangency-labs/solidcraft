@@ -1,0 +1,127 @@
+[
+  {
+    "call": {
+      "command": "sketch.drag",
+      "params": {
+        "entity": "l1",
+        "from": [
+          "$V",
+          0
+        ],
+        "to": [
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".from",
+    "note": "translation = to - from",
+    "read": {
+      "path": "curves.0.start_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": -0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.drag): invalid parameters for `sketch.drag`: `from` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              "1 in"
+            ],
+            [
+              "1 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.drag",
+      "params": {
+        "entity": "l1.end",
+        "to": [
+          "$V",
+          0
+        ]
+      }
+    },
+    "field": ".to",
+    "read": {
+      "path": "points.2.at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.drag): invalid parameters for `sketch.drag`: `to` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              0
+            ],
+            [
+              "2 in",
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

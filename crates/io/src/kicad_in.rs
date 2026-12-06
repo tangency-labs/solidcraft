@@ -540,14 +540,14 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     let mut model_count = 0usize;
     let mut pad_count = 0usize;
     let mut text_count = 0usize;
-    let mut extra_text_seen = false;
+    let mut unmodelled = UnmodelledText::default();
     for item in children(&root) {
         match head(item) {
             Some("footprint" | "module") => {
                 if board.footprints.len() >= MAX_FOOTPRINTS {
                     return Err(IoError::Invalid(format!("KiCad PCB has more than {MAX_FOOTPRINTS} footprints")));
                 }
-                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut extra_text_seen) {
+                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut unmodelled) {
                     Ok(footprint) => {
                         // Footprint graphics on Edge.Cuts are board edges, in board coordinates.
                         let transform = footprint_world(&footprint);
@@ -586,7 +586,9 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                     }
                 }
             }
-            Some("gr_text_box" | "dimension" | "table") => extra_text_seen = true,
+            Some("gr_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
+            Some("dimension") => unmodelled.dimensions = unmodelled.dimensions.saturating_add(1),
+            Some("table") => unmodelled.tables = unmodelled.tables.saturating_add(1),
             Some("segment") => {
                 if let Some(track) = parse_track(item, &mut board.warnings) {
                     if board.tracks.len() >= MAX_TRACKS {
@@ -640,8 +642,8 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     board.outlines = board.outline_profiles.iter().map(|l| l.polyline(CURVE_TOLERANCE).iter().map(|p| [p.x, p.y]).collect()).collect();
     // Drilled holes are cut from the substrate.
     board.drills = board_drills(&board);
-    if extra_text_seen {
-        board.warnings.push("text boxes, dimensions and tables are not modeled yet".into());
+    if let Some(warning) = unmodelled.warning() {
+        board.warnings.push(warning);
     }
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
@@ -3092,9 +3094,13 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
 
 /// What a stroke of `width` along `points` fills: its outline as one region, with mitered corners
 /// (bevelled where a corner is too sharp for a miter). A `closed` stroke is a ring — the region
-/// inside its outer edge with the region inside its inner edge as a hole. `None` when the points
+/// inside its outer edge with the region inside its inner edge as a hole. `round`: the outline a
+/// track has, round the outside of each corner, and with a half circle of its width round its
+/// start and its end where they are `true`, so it is every point within half its width of its
+/// centre line (#26652). An end cut off at a pad or a hole is left square. `None` when the points
 /// do not make a stroke.
-fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool) -> Option<Region2> {
+fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>) -> Option<Region2> {
+    let ([start_cap, end_cap], round) = (round.unwrap_or_default(), round.is_some());
     if !(width.is_finite() && width > 0.0) {
         return None;
     }
@@ -3132,6 +3138,17 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool) -> Option<Region
         dirs.push([dx / len, dy / len]);
     }
     let normal = |d: [f64; 2]| [-d[1], d[0]];
+    // Round ends and corners: the points of the arc of radius `half` round `p` from angle `from`,
+    // turning by `sweep`, its ends included, with chords no longer than the board's curves have.
+    let full = ((std::f64::consts::TAU * half / CURVE_TOLERANCE).ceil() as usize).clamp(8, MAX_CURVE_SEGMENTS);
+    let arc = |p: [f64; 2], from: f64, sweep: f64, out: &mut Vec<Vec2>| {
+        let steps = ((sweep.abs() / std::f64::consts::TAU * full as f64).ceil() as usize).max(1);
+        for i in 0..=steps {
+            let a = from + sweep * i as f64 / steps as f64;
+            out.push(Vec2::new(p[0] + half * a.cos(), p[1] + half * a.sin()));
+        }
+    };
+    let angle = |v: [f64; 2]| v[1].atan2(v[0]);
     let mut left: Vec<Vec2> = Vec::with_capacity(pts.len() + 4);
     let mut right: Vec<Vec2> = Vec::with_capacity(pts.len() + 4);
     for (k, &p) in pts.iter().enumerate() {
@@ -3142,6 +3159,27 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool) -> Option<Region
                 let n = normal(d);
                 left.push(Vec2::new(p[0] + n[0] * half, p[1] + n[1] * half));
                 right.push(Vec2::new(p[0] - n[0] * half, p[1] - n[1] * half));
+            }
+            (Some(d0), Some(d1)) if round && (d0[0] * d1[1] - d0[1] * d1[0]).abs() > 1e-12 => {
+                // The outside of the corner is an arc from one leg's edge to the next; the inside
+                // is where the legs' edges cross, or both edges' ends where they would cross far
+                // off, as for a miter.
+                let (n0, n1) = (normal(d0), normal(d1));
+                let turn = (d0[0] * d1[1] - d0[1] * d1[0]).atan2(d0[0] * d1[0] + d0[1] * d1[1]);
+                let (mx, my) = (n0[0] + n1[0], n0[1] + n1[1]);
+                let miter = (mx * mx + my * my).sqrt();
+                let cos = if miter > 1e-9 { (mx / miter) * n0[0] + (my / miter) * n0[1] } else { 0.0 };
+                // A left turn has its outside on the right.
+                let sign = if turn > 0.0 { -1.0 } else { 1.0 };
+                let (outside, inside) = if turn > 0.0 { (&mut right, &mut left) } else { (&mut left, &mut right) };
+                arc(p, angle([sign * n0[0], sign * n0[1]]), turn, outside);
+                if miter > 1e-9 && cos > 0.2 {
+                    let scale = half / cos;
+                    inside.push(Vec2::new(p[0] - sign * mx / miter * scale, p[1] - sign * my / miter * scale));
+                } else {
+                    inside.push(Vec2::new(p[0] - sign * n0[0] * half, p[1] - sign * n0[1] * half));
+                    inside.push(Vec2::new(p[0] - sign * n1[0] * half, p[1] - sign * n1[1] * half));
+                }
             }
             (Some(d0), Some(d1)) => {
                 let (n0, n1) = (normal(d0), normal(d1));
@@ -3172,8 +3210,25 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool) -> Option<Region
         return Some(Region2 { outer: Loop2::polygon(&right), holes: vec![inner] });
     }
     right.reverse();
-    left.extend(right);
-    (left.len() >= 3).then(|| Region2 { outer: Loop2::polygon(&left), holes: Vec::new() })
+    let (Some(&first), Some(&last), Some(&p0), Some(&p1)) = (dirs.first(), dirs.last(), pts.first(), pts.last()) else { return None };
+    let half_turn = std::f64::consts::PI;
+    let mut outline: Vec<Vec2> = Vec::with_capacity(left.len() + right.len() + 2 * full);
+    if start_cap {
+        // The start's half circle, from its right edge round behind it to its left edge; its
+        // ends are the edges' own first points.
+        arc(p0, angle(first) - half_turn / 2.0, -half_turn, &mut outline);
+        outline.pop();
+        outline.remove(0);
+    }
+    outline.extend(left);
+    if end_cap {
+        let at = outline.len();
+        arc(p1, angle(last) + half_turn / 2.0, -half_turn, &mut outline);
+        outline.pop();
+        outline.remove(at);
+    }
+    outline.extend(right);
+    (outline.len() >= 3).then(|| Region2 { outer: Loop2::polygon(&outline), holes: Vec::new() })
 }
 
 /// Points closer than this (mm) are the same point when tracks are joined.
@@ -3521,8 +3576,9 @@ impl Plate {
         self.add_region(&Region2 { outer, holes: Vec::new() }, z0, z1);
     }
 
-    fn add_track(&mut self, points: &[[f64; 2]], width: f64, closed: bool, z0: f64, z1: f64) {
-        if let Some(region) = stroke_region(points, width, closed) {
+    /// A stroke's copper; `round` for a track's round corners and the ends it rounds.
+    fn add_track(&mut self, points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>, z0: f64, z1: f64) {
+        if let Some(region) = stroke_region(points, width, closed, round) {
             self.add_shape(&region, z0, z1);
         }
     }
@@ -3622,6 +3678,20 @@ fn point_in_polygon(point: Vec2, polygon: &[[f64; 2]]) -> bool {
         }
     }
     inside
+}
+
+/// Whether a trace's own end at `end` may be round: it touches no pad or via copper (`copper`),
+/// and its half circle of radius `half` stays clear of every drilled hole (#26652).
+fn end_is_clear(end: [f64; 2], half: f64, copper: &[Vec<[f64; 2]>], drills: &[Vec<[f64; 2]>]) -> bool {
+    let point = Vec2::new(end[0], end[1]);
+    let within = |outline: &Vec<[f64; 2]>, reach: f64| {
+        if outline.len() < 3 {
+            return false;
+        }
+        let outline = Loop2::polygon(&outline.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+        outline.contains(point) || distance_to_loop(&outline, point).is_some_and(|d| d < reach)
+    };
+    !copper.iter().any(|outline| within(outline, 1e-9)) && !drills.iter().any(|outline| within(outline, half))
 }
 
 /// The middle of a drill outline: the average of its points, which is the centre of a round drill
@@ -3948,7 +4018,16 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             }
         };
         for run in trim_around_drills(&points, width, bare, copper) {
-            add(plate, &|p| p.add_track(&run, width, false, z0, z1));
+            // The trace's own ends are round; where a pad or a hole cut it, it stops square at
+            // the cut (#26652).
+            // An end that only touches a pad's or a via's edge isn't cut, so it is checked here: a
+            // round end there would cover the pad's own plate and could reach its drill.
+            let half = width * 0.5;
+            let own_end = |end: Option<&[f64; 2]>, of_points: Option<&[f64; 2]>| {
+                end.is_some_and(|end| end_is_clear(*end, half, copper, &drills)) && end == of_points
+            };
+            let caps = [own_end(run.first(), points.first()), own_end(run.last(), points.last())];
+            add(plate, &|p| p.add_track(&run, width, false, Some(caps), z0, z1));
         }
     }
     for via in &board.vias {
@@ -4043,7 +4122,7 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         if graphic.filled && points.len() >= 3 {
             add(plate, &|p| p.add_loop(&points, z0, z1));
         } else {
-            add(plate, &|p| p.add_track(&points, graphic.width, graphic.closed, z0, z1));
+            add(plate, &|p| p.add_track(&points, graphic.width, graphic.closed, None, z0, z1));
         }
     }
     let mut text_failed = false;
@@ -4189,7 +4268,7 @@ fn silkscreen_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<Stri
             add(plate, &|p| p.add_loop(&points, z0, z1));
         } else {
             let width = if stroke.width > 0.0 { stroke.width } else { 0.15 };
-            add(plate, &|p| p.add_track(&points, width, stroke.closed, z0, z1));
+            add(plate, &|p| p.add_track(&points, width, stroke.closed, None, z0, z1));
         }
     };
     for graphic in &board.graphics {
@@ -4402,13 +4481,32 @@ fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
     points
 }
 
+/// The board's items whose text is not drawn yet, counted so the warning says how many of each
+/// the board has.
+#[derive(Default)]
+struct UnmodelledText {
+    text_boxes: usize,
+    dimensions: usize,
+    tables: usize,
+}
+
+impl UnmodelledText {
+    /// One warning naming each kind the board has, with its count, or none.
+    fn warning(&self) -> Option<String> {
+        let kinds = [(self.text_boxes, "text box", "text boxes"), (self.dimensions, "dimension", "dimensions"), (self.tables, "table", "tables")];
+        let found: Vec<String> =
+            kinds.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many })).collect();
+        (!found.is_empty()).then(|| format!("not modelled yet, so their text is not drawn: {}", found.join(", ")))
+    }
+}
+
 fn parse_footprint(
     expr: &Expr<'_>,
     model_count: &mut usize,
     pad_count: &mut usize,
     text_count: &mut usize,
     warnings: &mut Vec<String>,
-    extra_text_seen: &mut bool,
+    unmodelled: &mut UnmodelledText,
 ) -> std::result::Result<KicadFootprint, String> {
     let at = field(expr, "at").ok_or_else(|| "no placement".to_string()).and_then(|e| numbers(e, 2))?;
     let mut position = [
@@ -4506,7 +4604,7 @@ fn parse_footprint(
                     texts.push(text);
                 }
             }
-            Some("fp_text_box") => *extra_text_seen = true,
+            Some("fp_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
             _ => {}
         }
     }
