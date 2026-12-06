@@ -27,6 +27,7 @@ solidcraft-profile = { path = "crates/profile" }
 solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
 solidcraft-feature-drawing = { path = "crates/feature-drawing" }
 solidcraft-feature-holes = { path = "crates/feature-holes" }
+solidcraft-feature-lighten = { path = "crates/feature-lighten" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
 solidcraft-feature-route = { path = "crates/feature-route" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }

@@ -630,7 +630,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
             },
             CommandGroup {
                 label: "Bodies",
-                ids: &["solid.shell", "solid.combine", "solid.finger_joint", "solid.split_body", "solid.scale", "solid.remove"],
+                ids: &["solid.shell", "solid.lighten", "solid.combine", "solid.finger_joint", "solid.split_body", "solid.scale", "solid.remove"],
             },
             CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
         ],
@@ -769,7 +769,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "MODEL",
         panel: "MODIFY",
         promoted: 4,
-        ids: &["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull", "sheet.convert", "solid.tab_slot"],
+        ids: &["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull", "solid.lighten", "sheet.convert", "solid.tab_slot"],
     },
     Section {
         tab: "MODEL",
@@ -2363,6 +2363,7 @@ mod tests {
                 "solid.split_face",
                 "face.delete",
                 "solid.shell",
+                "solid.lighten",
                 "solid.combine",
                 "solid.finger_joint",
                 "solid.split_body",
