@@ -44,6 +44,80 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     assert_eq!(h.app.session.analysis, before, "drawing never snaps arbitrary vectors to an axis");
 }
 
+/// Thickness Analysis's card edits its thinnest and thickest wall, in mm whatever the design's
+/// unit, and keeps the other: a bare number would be read in the design's unit.
+#[test]
+fn thickness_details_edit_each_limit_in_mm() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("inspect.thickness", json!({"min":2})).unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.settings.len(), 3);
+    assert_eq!(details.key.len(), 3);
+    // Without a thickest wall the card shows where the colours end: twice the thinnest.
+    assert!(matches!(details.settings[1].value, V::Check(false)));
+    assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
+    // Checking the limit makes that end the thickest wall.
+    assert_eq!(crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(true)).unwrap(), json!({"min": "2 mm", "max": "4 mm"}));
+    let inch = V::Length { value: 25.4, units: "in".into(), decimals: 2 };
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
+    assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
+    h.app.run(&effect.command, params).unwrap();
+    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    let effect = h.app.session.status_items().remove(0);
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
+    assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
+    // Unchecking the limit takes the thickest wall away and keeps the thinnest.
+    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
+    assert_eq!(params, json!({"min": "2 mm"}));
+    h.app.run(&effect.command, params).unwrap();
+    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+}
+
+#[test]
+fn overhang_details_keep_an_arbitrary_direction_when_the_angle_is_edited() {
+    use crate::ui_kit::DetailValue as V;
+    use solidcraft_engine::SurfaceAnalysis;
+
+    let mut h = Harness::new();
+    h.app.run("inspect.overhang", json!({"direction":[1,-2,3],"angle_tolerance_deg":0.05})).unwrap();
+    let before = h.app.session.analysis.unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.key.len(), 1);
+    assert!(details.key[0].label.contains("45.05"), "the key uses the effective angle");
+    let params =
+        crate::viewport_details::edit_params(&h.app, &effect, "angle", &V::Number { value: 60.0, min: 0.0, max: 90.0, suffix: "°".into() }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    let SurfaceAnalysis::Overhang { direction, .. } = before else { panic!("expected Overhang Analysis") };
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction: after, angle: 60.0, angle_tolerance_deg: 0.05 }) if (after - direction).len() < 1e-12
+        ),
+        "changing the angle keeps the direction and tolerance"
+    );
+
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let V::Choice { options, .. } = details.settings.into_iter().find(|field| field.id == "direction").unwrap().value else {
+        panic!("expected the six build directions")
+    };
+    let selected = options.iter().position(|option| option == "−Z").unwrap();
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "direction", &V::Choice { options, selected }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction, angle: 60.0, angle_tolerance_deg: 0.05 }) if direction == Vec3::new(0.0, 0.0, -1.0)
+        ),
+        "reversing the build direction keeps the angle and tolerance"
+    );
+}
+
 #[test]
 fn section_details_live_fields_reconstruct_arbitrary_plane_without_losing_companions() {
     use crate::ui_kit::DetailValue as V;
@@ -217,6 +291,42 @@ fn details_native_value_edits_run_real_commands_without_design_history() {
         let steps = usize::from(command == "inspect.section");
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (before.0, before.1 + steps));
         assert!(h.app.dialog.is_none());
+    }
+}
+
+/// #25933: with value stepping on, the wheel over the Section details' Offset (it holds the
+/// keyboard as the card opens) steps it as the arrow keys do, and the camera does not zoom. Off, it
+/// does nothing.
+#[test]
+fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [true, false] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        // The card opens with the Offset field holding the keyboard.
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!(offset(&h) > 4.0, "a notch up steps the focused Offset, got {}", offset(&h));
+            let up = offset(&h);
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!(offset(&h) < up, "notches down step it back");
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves the Offset");
+        }
     }
 }
 
@@ -784,6 +894,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
             }
         }
     }
+}
+
+/// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast
+/// (#25828): the refusal named every mesh, a message too tall for the toast, which then showed
+/// nothing, so the export seemed to end silently.
+#[test]
+fn a_refused_export_of_many_meshes_shows_its_refusal() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("solidcraft-many-meshes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 312 tetrahedra, an OBJ object (a mesh body) each, as a mesh model imported from 3DS.
+    let mut obj = String::new();
+    for k in 0..312 {
+        let (x, y, b) = ((k % 20) * 3, (k / 20) * 3, 4 * k);
+        obj += &format!("o Mesh{:03}\nv {x} {y} 0\nv {} {y} 0\nv {x} {} 0\nv {x} {y} 1\n", k + 1, x + 1, y + 1);
+        for [p, q, r] in [[1, 3, 2], [1, 2, 4], [2, 3, 4], [3, 1, 4]] {
+            obj += &format!("f {} {} {}\n", b + p, b + q, b + r);
+        }
+    }
+    let path = dir.join("many.obj");
+    std::fs::write(&path, obj).unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+    let refused = h.app.run("file.export", json!({"path": dir.join("many.step").to_string_lossy()})).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    h.frames(2);
+    let (text, _, error) = h.app.status.clone().unwrap();
+    assert!(error && text.contains("Convert Mesh"), "{text}");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the refusal shows in the toast: {text}");
+    assert!(refused.contains("the 312 bodies to export are all meshes") && refused.contains("and 309 more"), "{refused}");
 }
 
 #[test]
@@ -1861,6 +2000,8 @@ fn live_analysis_status_uses_session_settings_and_declared_clear_without_history
         ("inspect.environment_map", json!({}), "", false),
         ("inspect.accessibility", json!({"direction":[0,0,1]}), "from Z", true),
         ("inspect.curvature_map", json!({"radius":12}), "R 12.00 mm", true),
+        ("inspect.thickness", json!({"min":2}), "≥ 2.00 mm", true),
+        ("inspect.thickness", json!({"min":2,"max":5}), "2.00 mm … 5.00 mm", true),
         ("inspect.continuity", json!({"edges":[[5,0,0]],"samples":5}), "1 edges", false),
     ] {
         h.app.run(command, params).unwrap();
@@ -2944,6 +3085,51 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         assert!(any_popup_open(&h.ctx), "a distinct native click can reopen Summary");
         assert_eq!(h.app.session.status_items(), effects);
     }
+}
+
+#[test]
+fn section_popup_opened_beside_a_command_dialog_edits_live_and_keeps_the_dialog() {
+    use crate::ui_kit::{DetailEvent, DetailValue as V};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[10,10,10],"length":20,"width":20,"height":20,"body_name":"Cutter"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":3})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.combine");
+    h.frames(4);
+    h.step(&json!({"click": {"browser": "Block"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"click": {"browser": "Cutter"}})).unwrap();
+    h.frames(1);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.inputs[0].items.is_empty() && !d.inputs[1].items.is_empty()), "Combine took target and tool");
+    let picks = |h: &Harness| h.app.dialog.as_ref().map(|d| (d.active, d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>()));
+    let before = picks(&h);
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+    h.step(&json!({"click":{"handle":format!("viewport_status:{}:key",item.id)}})).unwrap();
+    h.frames(4);
+    assert!(h.app.viewport_status.open_key.is_some(), "the chevron opens the details beside the dialog");
+    assert!(crate::scenario::rect_of("viewport_status:card").is_some());
+    assert!(h.app.dialog.is_some());
+    assert!(!crate::ui_kit::details_field_owns_focus(&h.ctx), "opening the popup leaves the dialog's focus alone");
+    assert_eq!(picks(&h), before, "the dialog keeps its picks and active input");
+    let owner = crate::viewport_status::identity(&effect);
+    let edit = V::Length { value: 8.0, units: "mm".into(), decimals: 2 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("offset".into(), edit));
+    h.frames(2);
+    assert!((h.app.session.section[0].origin.z - 8.0).abs() < 1e-9, "the offset changed live: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some());
+    assert_eq!(picks(&h), before);
+    assert!(h.app.viewport_status.open_key.is_some());
+    // Enter in the popup's field commits that field only; the dialog is not applied or closed.
+    h.step(&json!({"click":{"handle":"details:field:offset"}})).unwrap();
+    h.step(&json!({"text":"6"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!((h.app.session.section[0].origin.z - 6.0).abs() < 1e-9, "Enter applied the offset: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some(), "Enter in the popup field must not apply the command dialog");
+    assert_eq!(picks(&h), before, "and the picks stay");
+    assert_eq!(h.app.session.doc.features.len(), 2, "Combine did not run");
 }
 
 #[test]

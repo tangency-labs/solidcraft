@@ -672,11 +672,12 @@ pub(crate) fn refuse_overlaps(
     use std::collections::{BTreeMap, BTreeSet};
 
     // A point of panel `q` as laid out before its trims and the flat's cuts: its outline's
-    // corners' mean, where the panel holds it.
+    // corners' centroid, as the kernel reads it, where the panel holds it.
     let inner = |q: usize| {
         let region = &dev.panels.get(q).and_then(Option::as_ref)?.region;
-        let corners = &region.outer.segs;
-        let mean = corners.iter().fold(Vec2::new(0.0, 0.0), |sum, s| sum + s.start()) * (1.0 / corners.len().max(1) as f64);
+        let corners: Vec<[f64; 2]> = region.outer.segs.iter().map(|s| [s.start().x, s.start().y]).collect();
+        let [x, y] = solidcraft_kernel::points::centroid_and_mean_radius(&corners).ok()?.centroid;
+        let mean = Vec2::new(x, y);
         region_holds(region, mean).then_some(mean)
     };
     // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, or
@@ -771,7 +772,8 @@ pub(crate) fn refuse_overlaps(
     for &(z, parent, child) in &tongues {
         let Some(j) = dev.zones.get(z).map(|zone| zone.joint) else { continue };
         let hang = beyond(j, child, z);
-        // A ring of bends back to the panel: the layout refuses it (`Development::loops`).
+        // A ring of bends back to the panel (strips side by side, laid out only where the ring
+        // closes, `Development::loops`): no flange hanging in the hole.
         if !hang.contains_key(&parent) {
             laid.push((z, j, parent, riding(&hang, z)));
         }

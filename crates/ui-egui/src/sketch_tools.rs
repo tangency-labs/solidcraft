@@ -15,6 +15,7 @@ use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::kernel::Continuity;
 
 use crate::SolveApp;
+use crate::selection::nearest_glyph;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::tools::{Kind, Tool};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
@@ -340,10 +341,21 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     let same = match (id, app.session.analysis) {
         ("inspect.zebra", Some(A::Zebra { .. })) => Some(true),
         ("inspect.draft", Some(A::Draft { .. })) => Some(true),
+        ("inspect.overhang", Some(A::Overhang { .. })) => Some(true),
         ("inspect.curvature_map", Some(A::Curvature { .. })) => Some(true),
         ("inspect.environment_map", Some(A::Environment)) => Some(true),
         ("inspect.accessibility", Some(A::Access { .. })) => Some(true),
-        ("inspect.zebra" | "inspect.draft" | "inspect.curvature_map" | "inspect.environment_map" | "inspect.accessibility", _) => Some(false),
+        ("inspect.thickness", Some(A::Thickness { .. })) => Some(true),
+        (
+            "inspect.zebra"
+            | "inspect.draft"
+            | "inspect.overhang"
+            | "inspect.curvature_map"
+            | "inspect.environment_map"
+            | "inspect.accessibility"
+            | "inspect.thickness",
+            _,
+        ) => Some(false),
         _ => None,
     };
     if let Some(on) = same {
@@ -810,10 +822,8 @@ pub fn refine_snap(
         }
         None => TOOL.with(|c| c.borrow().clone()),
     };
-    // With `sketch_align_points` off, a click takes the Line tool's inferences, as before.
     // The 3-Point Arc takes none of them, on hover or on click, when its tangent snap is on (#20719).
     let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;
-    let line_tool = if app.preferences.sketch_align_points { line_tool } else { app.tool.as_ref().is_none_or(|t| t.cmd == "sketch.line") };
     let line_tool = line_tool && !arc_snap;
     let prev = own.last().copied();
     let mid_only = crate::tool_modifiers::target_midpoint();
@@ -1324,13 +1334,6 @@ pub fn glyph_at(pos: Pos2) -> Option<String> {
     GLYPHS.with(|g| nearest_glyph(g.borrow().iter().map(|(id, c)| (id.as_str(), *c)), pos, reach).map(|(id, _)| id.to_owned()))
 }
 
-/// The glyph within `reach` of `pos` whose centre is nearest (its id and centre). Large glyphs'
-/// hit regions overlap, so the first one in reach could be a neighbour of the one under the
-/// pointer (#10794); hover and click both pick with this rule, and so do the plane handles.
-pub(crate) fn nearest_glyph<K>(glyphs: impl IntoIterator<Item = (K, Pos2)>, pos: Pos2, reach: f32) -> Option<(K, Pos2)> {
-    glyphs.into_iter().filter(|(_, c)| c.distance(pos) <= reach).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos)))
-}
-
 /// Constraint glyphs drawn last frame: (constraint id, screen centre).
 pub fn glyph_positions() -> Vec<(String, Pos2)> {
     GLYPHS.with(|g| g.borrow().clone())
@@ -1381,7 +1384,7 @@ fn selected_detach_curve(app: &SolveApp, sid: u64, sk: &solidcraft_engine::sketc
     })
 }
 
-fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
+pub(crate) fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
     if !sk.curves.get(ci).is_some_and(|c| c.kind.uses(pi)) {
         return false;
     }
@@ -1533,6 +1536,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_degree: 3,
         preselected: false,
         finished: false,
+        spline_handles: Vec::new(),
         brush: Default::default(),
     })
 }
@@ -2221,6 +2225,14 @@ pub(crate) fn place_point(app: &mut SolveApp, tool: &mut Tool, p: (Vec2, Option<
         app.set_status(hint(tool.cmd).unwrap_or_default(), true);
         return;
     }
+    // A spline's neighbouring points must differ: a second click on the same spot (an accidental
+    // double click) is dropped, where it used to lose the whole spline on finishing (#26644).
+    if matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && !crate::sketch3d::drawing(app)
+        && tool.pts.last().is_some_and(|last| last.0.dist(p.0) < 1e-9)
+    {
+        return;
+    }
     tool.pts.push(p);
     if n > 0 && tool.pts.len() >= n {
         if run_points(app, tool) {
@@ -2309,6 +2321,7 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
+            || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
@@ -2855,7 +2868,7 @@ fn glyph_group_visible_when_selected(
 }
 
 /// Pixels on screen for one millimetre along the sketch plane's U axis, near the plane origin.
-fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
+pub(crate) fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
     let a = proj.to_screen(plane.to_world(Vec2::ZERO))?;
     let b = proj.to_screen(plane.to_world(Vec2::new(1.0, 0.0)))?;
     Some(a.distance(b))

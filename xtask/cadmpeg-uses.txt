@@ -2,9 +2,3 @@
 # one a line: `<manifest path> -> <cadmpeg crate>  <reason, naming the issue that removes it>`. `cargo xtask layers`
 # (xtask/src/layers.rs, cadmpeg_check) fails on a use this list does not name, and on a listed use that is gone:
 # remove its line in the same pull request. Never add a line: call crates/cadmpeg's API in SolidCraft's own types.
-Cargo.toml -> cadmpeg-core  #24807 the version pins move to crates/cadmpeg
-Cargo.toml -> cadmpeg-ir  #24807 the version pins move to crates/cadmpeg
-Cargo.toml -> cadmpeg-registry  #24807 the version pins move to crates/cadmpeg
-crates/io/Cargo.toml -> cadmpeg-core  #24808 io goes through crates/cadmpeg
-crates/io/Cargo.toml -> cadmpeg-ir  #24808 io goes through crates/cadmpeg
-crates/io/Cargo.toml -> cadmpeg-registry  #24808 io goes through crates/cadmpeg

@@ -70,12 +70,15 @@ Which copy survives in each merge is decided per job, from measurements: the rig
 
 ## 3. Dependencies
 
-Allowed edges between workspace crates (a `cargo xtask layers` checker is not yet implemented):
+Allowed edges between workspace crates (`layers.toml`, checked by `cargo xtask layers`):
 
 ```
 cad-values         -> (none: serde only)
 solidcore-record   -> cad-values (no geometry crate)
-solidcore          -> solidcore-kernel (re-exports only, no code)
+solidcore          -> the kernel's own crates (re-exports only, no code)
+solidcore-offset   -> solidcore-blend, solidcore-sweep, solidcore-kernel
+solidcore-blend    -> solidcore-sweep, solidcore-kernel
+solidcore-sweep    -> solidcore-kernel
 solidcore-kernel   -> (none of the others)
 solidcore-convert  -> solidcore, solidcore-record
 solidcore-ops      -> solidcore, solidcore-record, solidcore-convert
@@ -84,7 +87,8 @@ apps               -> solidcore-ops, solidcore-record, solidcore-tess
 feature crates     -> cad-values only; a kernel through the application's kernel interface
 ```
 
-- **`solidcore` is the kernel's one public crate.** It holds no code: it re-exports `solidcore-kernel`, so every `solidcore::<module>::…` path names the same item wherever the module lives. Nothing but `solidcore` names `solidcore-kernel`.
+- **`solidcore` is the kernel's one public crate.** It holds no code: it re-exports the kernel's own crates, so every `solidcore::<module>::…` path names the same item wherever the module lives. Nothing but `solidcore` and the kernel's own crates names a crate behind it.
+- **Inside the kernel, a crate depends only on crates below it.** Its code is being cut into layered crates, from the top down: `solidcore-sweep`, `solidcore-blend` and `solidcore-offset` are cut, and `solidcore-kernel` holds what is not cut yet. `layers.toml` gives every crate its layer and assigns each module still in `solidcore-kernel` to the crate it will be cut into (numerics, base, geom, nurbs, geometry, intersect, brep, from the bottom). A reference from one of those modules up to a module of a higher layer is listed in `scripts/ci/layer-violations.tsv`; the list only shrinks, and a crate is cut once no row points into it.
 - **A feature crate** (SolidCraft's `crates/feature-*`) holds one feature's maths and names no crate of this tree but `cad-values`. When a feature needs an operation any CAD app would need and the interface lacks it, the operation is added as a pair: an entry in the kernel interface and its implementation in `solidcore-ops` over the kernel's own. Laying a developable surface flat with proved bounds is such an operation (`solidcore::develop`); what a sheet metal part is made of is the feature's.
 
 - **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.
@@ -96,7 +100,9 @@ feature crates     -> cad-values only; a kernel through the application's kernel
 
 | Rule | Check |
 |---|---|
-| The dependency edges in §3 | Review for now; `cargo xtask layers` is not yet implemented |
+| The dependency edges in §3; consumers name only `solidcore`, never a crate behind it | `cargo xtask layers`, from `cargo metadata` and `layers.toml` |
+| No new upward reference between the kernel's modules that are not cut into crates yet | `cargo xtask layers`: `scripts/ci/layer-violations.tsv` only shrinks |
+| `solidcore` holds only re-exports | `cargo xtask layers` |
 | The neutral values, the record, the conversion and ops compute no geometric quantity | clippy `disallowed-methods` in `cad-values`, `solidcore-record`, `solidcore-convert` and `solidcore-ops`: `f64::{sqrt, cbrt, hypot, sin, cos, tan, asin, acos, atan, atan2, powi, powf, exp, ln, mul_add}`, and the kernel's vector and matrix methods (`dot`, `cross`, `normalize`, `length`, `transform`, …). None of them depends on a maths crate. Comparing a returned number with a tolerance, and scaling it for display, stay allowed |
 | Apps compute nothing on a body's curves or surfaces | `cargo xtask app-geometry` in each app: a shrink-only allowlist of the remaining sites (as SolidCraft's `xtask/mesh-decisions.txt`). The list never grows; each refactor PR deletes its lines |
 | Display meshes decide nothing | SolidCraft's existing `cargo xtask mesh-decisions`, kept until the apps compute no geometry at all |

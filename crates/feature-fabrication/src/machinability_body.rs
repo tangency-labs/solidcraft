@@ -6,26 +6,26 @@
 //! - [`analyse`]: a body's rounds, sharp corners, undercuts and thin walls against the setups
 //!   (directions the cutter comes from).
 
-pub use crate::ops::machinability::{Corner, MAX_SETUPS, Report, Round, ThinWall, Undercut};
+pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut};
 
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
-/// The rounds, sharp corners, undercuts and thin walls of `body` against `setups` (directions the
-/// cutter comes from, each made a unit vector), with walls thinner than `min_wall` mm reported
-/// (see `crate::ops::machinability::analyse`). A body with too many planar faces to compare
-/// for thin walls is not refused: the pass is skipped (`Report::thin_walls_checked` is false). A
-/// body with too many faces for the shadow test, or a face a ray cannot be tested against, is
-/// judged by orientation alone (`Report::shadows` is false), and no extra setup then clears a
-/// corner or a round.
+/// The rounds, sharp corners, undercuts, thin walls and gaps of `body` against `setups` (directions
+/// the cutter comes from, each made a unit vector), with walls thinner than `min_wall` mm and air
+/// gaps up to `max_gap` mm reported (see `crate::ops::machinability::analyse`). A body with too
+/// many planar faces to compare for thin walls or gaps is not refused: the pass is skipped
+/// (`Report::thin_walls_checked` / `Report::gaps_checked` is false). A body with too many faces for
+/// the shadow test, or a face a ray cannot be tested against, is judged by orientation alone
+/// (`Report::shadows` is false), and no extra setup then clears a corner or a round.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a mesh body, no setups or more than [`MAX_SETUPS`], a setup with
-/// no direction, a wall limit outside 0 to 10⁶ mm, or a body of more than 20000 faces;
+/// no direction, a wall or gap limit outside 0 to 10⁶ mm, or a body of more than 20000 faces;
 /// [`KernelError::Internal`] for a panic in the kernel.
-pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64) -> Result<Report> {
+pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
     body.require_brep("a machinability check")?;
     guard("machinability", || {
-        crate::ops::machinability::analyse(body.record(), setups, min_wall).map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
+        crate::ops::machinability::analyse(body.record(), setups, min_wall, max_gap).map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
     })
 }

@@ -240,6 +240,9 @@ pub trait Affine: Backend {
     /// The parameters along the segment from `a` to `b` (0 at `a`, 1 at `b`) of those of
     /// `points` that lie on it within `tol`, in order along it.
     fn points_along_segment(&self, a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64>;
+    /// The mates of both endpoints on an opposing support segment, with split parameters for
+    /// projected points in the support's interior. Returns `None` when no split is needed.
+    fn opposed_segment_splits(&self, support: [Vec2; 2], mate: [Vec2; 2], existing: &[f64], tol: f64) -> Option<([Vec2; 2], [Option<f64>; 2])>;
     /// How far `region` reaches along the unit `d`: its least and greatest coordinates along
     /// it, each within `eps`. `None` for a `d` that is not of unit length, an `eps` that is
     /// not positive and finite, or a malformed region.

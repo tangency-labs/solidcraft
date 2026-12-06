@@ -107,6 +107,10 @@ pub struct ExportStepParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Add the design's provenance stamp to the header's FILE_DESCRIPTION, for
+    /// `file.verify_export`. Default: false, the header as before.
+    #[serde(default)]
+    pub stamp: Option<bool>,
 }
 
 /// Export bodies as an OBJ mesh file (`file.export_obj`), the colours of the bodies in a material
@@ -345,9 +349,10 @@ impl From<&solidcraft_io::urdf::RobotReport> for RobotExportReport {
     }
 }
 
-/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, an STL
-/// mesh for each body and, for each shown decal, its image and a textured COLLADA quad, which
-/// `model.sdf` names as the visual's mesh and its albedo map.
+/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, a
+/// `meshes/` folder with an STL mesh for each body and, for each shown decal, an OBJ quad with
+/// texture coordinates, and a `textures/` folder with each decal's image, which `model.sdf` names
+/// as the visual's mesh and its albedo map.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportSdfParams {
@@ -361,8 +366,8 @@ pub struct ExportSdfParams {
     /// Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
-    /// True names each file as `model://<name>/<file>`; false relative to `model.sdf`. Default:
-    /// false.
+    /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
+    /// `model.sdf`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
     /// The bodies to export, by name. Default: every body.
@@ -539,6 +544,11 @@ pub struct ExportParams {
     /// (every joint at its zero, moved into its limits). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// STEP (SolidCraft's own writer) only: add the design's provenance stamp to the header's
+    /// FILE_DESCRIPTION, for `file.verify_export`. Default: false, the header as before; refused
+    /// for the other formats.
+    #[serde(default)]
+    pub stamp: Option<bool>,
 }
 
 /// `expand_linked` and `pose` as the handler reads them, for the formats that take them: `null` is
@@ -560,6 +570,18 @@ fn robot_keys<E: serde::de::Error>(m: &Map<String, Value>) -> Result<(Option<boo
 
 fn export_required(schema: &mut Schema) {
     super::motion::require(schema, "path");
+}
+
+/// `stamp` as `file.export` reads it: STEP with SolidCraft's own writer only.
+pub(crate) fn step_stamp(value: Option<&Value>, format: Format, writer: Option<ExportWriter>) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(false)),
+        Some(Value::Bool(true)) if format == Format::Step && writer != Some(ExportWriter::Cadmpeg) => Ok(Some(true)),
+        Some(Value::Bool(true)) if format == Format::Step => Err("`stamp` is for SolidCraft's own STEP writer, not cadmpeg's".into()),
+        Some(Value::Bool(true)) => Err("`stamp` is for STEP here; a drawing's PDF, SVG and PNG take it in drawing.export".into()),
+        Some(_) => Err("`stamp` must be true or false".into()),
+    }
 }
 
 /// The handler's own message for a key, whole.
@@ -681,6 +703,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             kinematics: None,
             expand_linked: None,
             pose: None,
+            stamp: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -739,6 +762,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse("`exact_brep` must be true or false")),
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
+        out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
         if format == Format::Mjcf {
             // MJCF reads the robot keys alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
@@ -846,6 +870,9 @@ pub struct ExportResult {
     /// as it lies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// STEP with `stamp: true`: the provenance stamp its header carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<super::export_stamp::StampReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1137,7 +1164,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             ],
             "description": "KiCad board only: the board substrate's colour, \"#rrggbb\" or [r, g, b] with values 0-255",
         },
-        "representation": {"type": "string", "description": "KiCad board only: mesh (the board as a mesh body). A B-rep board is not supported yet and is refused"},
+        "representation": {"type": "string", "description": "KiCad board only: brep (the default: the board as a solid whose faces and edges can be picked) or mesh (the board as a mesh body)"},
     }) else {
         return Map::new();
     };

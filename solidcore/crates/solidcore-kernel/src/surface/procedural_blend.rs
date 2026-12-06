@@ -391,7 +391,7 @@ pub struct BlendDefinitionInput<'a> {
     pub supports: [&'a Surface; 2],
     /// `crSide`.
     pub sides: [f64; 2],
-    /// `crOffset`: the ball's offsets from S1 and S2, when `law` is none.
+    /// `crOffset`: radius lengths for a round and signed normal offsets for a chamfer.
     pub offsets: [f64; 2],
     /// `cpLaw`.
     pub law: Option<&'a BSplineCurve>,
@@ -707,9 +707,9 @@ impl ProceduralBlend {
     ///
     /// [`SolidError::InvalidInput`] (`SM_ERR_INVALID_INPUT`, named) for an order out of
     /// 0 to 4, inconsistent chamfer sizes or reference offsets, n >= 2 with a law or
-    /// an invalid thumbweight, sides other than +-1, offsets or a bound not finite
-    /// and positive, a circle's offsets that differ, and supports nested deeper than
-    /// [`BLEND_MAX_DEPTH`]; those of copying a support.
+    /// an invalid thumbweight, sides other than +-1, a constant round's offsets or
+    /// the bound not finite and positive, a circle's offsets that differ, and supports
+    /// nested deeper than [`BLEND_MAX_DEPTH`]; those of copying a support.
     pub fn create(
         k: &Kernel,
         net: &BSplineSurface,
@@ -727,7 +727,7 @@ impl ProceduralBlend {
         let chamfer_held = match (&input.chamfer, order, input.law) {
             (Some(c), 0, None) => {
                 c.validate()?;
-                c.holds(input.offsets)
+                c.holds_signed(input.offsets)
             }
             (None, 1..=MAX_ORDER, _) => true,
             _ => false,
@@ -752,8 +752,14 @@ impl ProceduralBlend {
                 ));
             }
         }
-        if input.law.is_none() {
-            for offset in input.offsets {
+        let lengths = if order == 0 {
+            input.offsets.map(f64::abs)
+        } else {
+            input.offsets
+        };
+        // The chamfer's signed offsets were already checked against its setbacks.
+        if order != 0 && input.law.is_none() {
+            for offset in lengths {
                 if !(offset.is_finite() && offset > 0.0) {
                     return Err(SolidError::invalid_input(
                         OP_CREATE,
@@ -794,7 +800,7 @@ impl ProceduralBlend {
             supports,
             sides: input.sides,
             offsets: if input.law.is_none() {
-                input.offsets
+                lengths
             } else {
                 [0.0, 0.0]
             },
@@ -2214,6 +2220,15 @@ impl<'a> BlendRef<'a> {
 }
 
 impl BlendDefinition {
+    /// The wire formats keep a chamfer's signed normal offsets to distinguish cuts whose
+    /// centres lie on opposite sides of a support but stand equally far from it.
+    pub(crate) fn stored_offsets(&self) -> Result<[f64; 2]> {
+        match self.chamfer {
+            Some(c) => c.signed_lengths(self.offsets),
+            None => Ok(self.offsets),
+        }
+    }
+
     /// This definition on the given supports (copies that copy the supports their own
     /// way), the identity kept.
     fn with_supports(&self, supports: [Box<Surface>; 2]) -> Self {
@@ -2548,6 +2563,58 @@ mod tests {
         assert!(chord(&k, 2, [2.0, 1.0], c).is_err());
     }
 
+    #[test]
+    fn a_chamfer_with_a_zero_normal_offset_round_trips() {
+        let k = Kernel::default();
+        let wedge = 35_f64.to_radians();
+        let (sin, cos) = det::sin_cos(wedge);
+        // The second foot is the projection of the first onto the second support's
+        // setback ray, so the centre is the first foot and its first offset is zero.
+        let chamfer =
+            ChamferDefinition::new(ChamferSize::Distances([0.5, 0.5 * cos]), wedge).unwrap();
+        let offsets = chamfer.offsets().unwrap();
+        assert_eq!(offsets[0], 0.0);
+        assert!((offsets[1] - 0.5 * sin).abs() <= 1e-14);
+
+        let blend = chord(&k, 0, offsets, Some(chamfer)).unwrap();
+        let record = convert::to_record(&k, &blend).unwrap();
+        assert_eq!(
+            record.definition.radius,
+            record::RadiusRecord::Constant { offsets }
+        );
+        let read = convert::from_record(&Kernel::default(), &record).unwrap();
+        assert_eq!(read.chamfer(), Some(&chamfer));
+        assert_eq!(read.definition().offsets, offsets);
+    }
+
+    #[test]
+    fn a_stored_chamfer_distinguishes_centres_on_opposite_sides_of_a_support() {
+        let k = Kernel::default();
+        let wedge = 35_f64.to_radians();
+        let exterior = ChamferDefinition::new(ChamferSize::Distances([0.5, 0.2]), wedge).unwrap();
+        let signed = exterior.offsets().unwrap();
+        let lengths = signed.map(f64::abs);
+        let interior = ChamferDefinition::of_offsets(lengths, wedge).unwrap();
+        assert!(signed[0] < 0.0 && signed[1] > 0.0);
+        for (original, offsets, substitute) in
+            [(exterior, signed, interior), (interior, lengths, exterior)]
+        {
+            let blend = chord(&k, 0, offsets, Some(original)).unwrap();
+            let mut record = convert::to_record(&k, &blend).unwrap();
+            assert_eq!(
+                record.definition.radius,
+                record::RadiusRecord::Constant { offsets }
+            );
+            let cold = Kernel::default();
+            let read = convert::from_record(&cold, &record).unwrap();
+            assert_eq!(read.chamfer(), Some(&original));
+            assert_eq!(read.definition().offsets, offsets.map(f64::abs));
+            record.definition.chamfer.as_mut().unwrap().size =
+                ChamferSizeRecord::Distances(substitute.setbacks());
+            assert!(convert::from_record(&Kernel::default(), &record).is_err());
+        }
+    }
+
     /// The database's chamfer codes: 0 to 3 read as before; a chamfer of setbacks (4, 6) is
     /// refused by name as not built yet (the ASCII and binary readers both decode through
     /// `chamfer_of_db`); the reserved 5 and an unknown code are refused.
@@ -2701,6 +2768,80 @@ mod tests {
             r.definition_parameters(Point2::new(0.75, 0.5)),
             Point2::new(0.75, 0.5)
         );
+    }
+
+    #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        let k = Kernel::default();
+        let s0 = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::ZERO,
+                Point3::new(0.0, 10.0, 0.0),
+                Point3::new(0.0, 0.0, 10.0),
+                Point3::new(0.0, 10.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let s1 = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::ZERO,
+                Point3::new(0.0, 0.0, 10.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let leader = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(2.0, 2.0, 10.0),
+        )
+        .unwrap();
+        let seed0 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.2, 0.0, 0.0),
+            Point3::new(0.2, 1.0, 0.0),
+        )
+        .unwrap();
+        let seed1 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.2, 0.0),
+            Point3::new(1.0, 0.2, 0.0),
+        )
+        .unwrap();
+        let input = BlendDefinitionInput {
+            supports: [&s0, &s1],
+            sides: [1.0, 1.0],
+            offsets: [2.0, 2.0],
+            law: None,
+            order: 1,
+            thumbweight: 0.0,
+            leader: &leader,
+            seeds: [&seed0, &seed1],
+            bound: 1e-6,
+            chamfer: None,
+        };
+        let blend = ProceduralBlend::create(&k, &square(0.5), &input, |_, w| w < 1.0).unwrap();
+        for u in [0.0, 0.25, 0.37, 0.75, 1.0] {
+            for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
+                let uv = Point2::new(u, v);
+                let flags = EvaluateFlags {
+                    only_upper_half: true,
+                    ..EvaluateFlags::default()
+                };
+                let a = blend.evaluate(&k, uv, 1, 1, flags).unwrap();
+                let b = blend.evaluate(&k, uv, 2, 2, flags).unwrap();
+                for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                    let a = a[i][j];
+                    let b = b[i][j];
+                    assert_eq!(
+                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                        "blend uv={uv:?}, entry=({i},{j})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
