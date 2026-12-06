@@ -3914,6 +3914,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
     }
+    // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
+    // the sections, so it carries over whatever they become.
+    let stored_continuity = match &old.kind {
+        FeatureKind::Loft { continuity, .. } if cid == "solid.loft" => Some(*continuity),
+        FeatureKind::SurfaceLoft { continuity, .. } if cid == "surface.loft" => Some(*continuity),
+        _ => None,
+    };
+    if let Some(continuity) = stored_continuity
+        && continuity != [solidcraft_kernel::Continuity::G0; 2]
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("continuity").or_insert_with(|| json!(continuity));
+    }
     // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
     // where the loft's sections stay as they were, in order: a connector's points name the curves
     // of each section by its place. A redefine that changes the sections and names none is

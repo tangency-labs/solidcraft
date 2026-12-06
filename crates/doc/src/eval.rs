@@ -18391,9 +18391,14 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } if sections.iter().any(|s| s.point.is_some()) => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. }
+            if sections.iter().any(|s| s.point.is_some()) =>
+        {
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
+            }
+            if *continuity != [kernel::Continuity::G0; 2] {
+                return Err(DocError::Invalid("not supported yet: a loft to a point whose ends are above g0".into()));
             }
             if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
                 return Err(DocError::Invalid(
@@ -18632,7 +18637,7 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -18667,6 +18672,9 @@ fn feature_tools_with_constructor(
                         "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
                     ));
                 }
+                if *continuity != [kernel::Continuity::G0; 2] {
+                    return Err(DocError::Invalid("not supported yet: a loft along a centerline whose ends are above g0".into()));
+                }
                 if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("not supported yet: a centerline on a loft whose sections have holes".into()));
                 }
@@ -18678,7 +18686,8 @@ fn feature_tools_with_constructor(
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
-                let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                // How smoothly it meets each end section's extrusion (#20545).
+                let shape = kernel::LoftShape { continuity: *continuity, ..loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 if rails.is_empty() {
                     kernel::loft_regions_shaped(&secs, &joins, &shape)?
                 } else {
