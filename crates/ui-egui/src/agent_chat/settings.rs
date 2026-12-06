@@ -785,6 +785,12 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::documents::disconnect_background_chats(app, false);
                 }
             });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_follow_opened_tabs"), &mut app.preferences.agent_follow_opened_tabs)
+                    .backing_on_hover_text(tr!("ui.agent_follow_opened_tabs_note"));
+                solidcraft_ui_registry::publish_target("prefs:agent_follow_opened_tabs", response.rect);
+                solidcraft_ui_registry::publish_handle("prefs:agent_follow_opened_tabs", response.rect.center());
+            });
             ui_kit::row(ui, tr!("ui.agent_chat_thinking"), |ui| {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_thinking_folded"), &mut app.preferences.agent_thinking_folded)
                     .backing_on_hover_text(tr!("ui.agent_thinking_folded_note"));

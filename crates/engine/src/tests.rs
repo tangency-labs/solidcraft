@@ -5083,6 +5083,41 @@ fn split_body_makes_each_piece_that_does_not_touch_a_body() {
     }
 }
 
+/// A variable round of a cone's top rim (r 3 to 0.5), 0.07 at the rim's start, 0.14 halfway
+/// round and 0.07 back at the start, builds at every height: the cone's three faces and the
+/// round as two, its volume between the constant rounds' of 0.07 and 0.14. The law's corner at
+/// the start is on the rim's seam, so the round's ends meet along the rim but not across it.
+/// The rim dropped onto the round started at whichever end the point solve gave; at heights 30
+/// and 1000 that was the end the rim leaves from, the split at the law's corners cut both faces
+/// to one side, and the round was refused ("lies on no free piece", #26782).
+#[test]
+fn a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height() {
+    for height in [30.0, 300.0, 1000.0] {
+        let cone = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.cone", json!({"radius": 3, "top_radius": 0.5, "height": height, "base": [0, 0, 0], "body_name": "C"}));
+            s
+        };
+        let rim = json!([[0.0, -0.5, height]]);
+        let vol = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("C").unwrap().body).unwrap().volume;
+        let constant = |r: f64| {
+            let mut s = cone();
+            run(&mut s, "solid.fillet", json!({"edges": rim, "radius": r}));
+            vol(&s)
+        };
+        let (v07, v14) = (constant(0.07), constant(0.14));
+        let mut s = cone();
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": rim, "radius": 0.07, "type": "variable", "radius2": 0.07, "start": [0.5, 0.0, height], "mid": [[0.5, 0.14]]}),
+        );
+        let v = vol(&s);
+        assert!(v14 < v && v < v07, "height {height}: {v} not between {v14} and {v07}");
+        assert_eq!(s.world_state().unwrap().body("C").unwrap().body.face_count(), 5, "height {height}");
+    }
+}
+
 /// Fillet types: chord length (radius from the face angle) and a radius varying along the
 /// edge; volumes from the removed material.
 #[test]
@@ -5863,9 +5898,11 @@ fn press_pull_on_curved_faces() {
     let v1 = volume(&mut s);
     assert!(rel(v1 - v0, PI * (25.0 - 16.0) * 20.0) < 1e-3, "{v0} {v1}");
     // A shell's inner wall behind a fillet (`F3:inner(F2:blend(…))`) only names the fillet: it is
-    // offset like any curved face, not taken for the shell's fillet. Pulled 0.5 into the cavity
-    // (radius 3 to 2.5), the wall alone moves, stepping in from its tangent neighbours: the
-    // quarter ring between the radii, 18 high, is added.
+    // an Offset Face, not taken for the shell's fillet. The wall is a round of 3 in the cavity's
+    // corner, tangent to the inner walls x = 38 and y = 38, its normals pointing at its axis (a
+    // fillet in a concave edge of the body): pulled 0.5 into the cavity it goes back at
+    // 3 + 0.5 = 3.5, still tangent to them (solidcraft#23043). The corner's area between the
+    // walls and the round, (1 - pi/4) r², grows from r = 3 to 3.5, 18 high.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 40, 10]], "radius": 5}));
@@ -5874,9 +5911,9 @@ fn press_pull_on_curved_faces() {
     let v0 = volume(&mut s);
     let out = run(&mut s, "solid.press_pull", json!({"face": [on.x, on.y, on.z], "distance": 0.5}));
     assert!(out["name"].as_str().is_some_and(|n| n.starts_with("OffsetFace")) && out.get("edited").is_none(), "{out}");
-    let ring = PI / 4.0 * (3.0 * 3.0 - 2.5 * 2.5) * 18.0;
+    let grown = (1.0 - PI / 4.0) * (3.5 * 3.5 - 3.0 * 3.0) * 18.0;
     // Each volume to the measure's 2e-7.
-    assert!((volume(&mut s) - v0 - ring).abs() < 4e-7 * v0, "{} vs {ring}", volume(&mut s) - v0);
+    assert!((volume(&mut s) - v0 - grown).abs() < 4e-7 * v0, "{} vs {grown}", volume(&mut s) - v0);
 }
 
 /// #4986: Press Pull on a chamfer's flat face changes the chamfer's distance, as on a fillet's

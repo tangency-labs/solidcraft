@@ -10148,6 +10148,146 @@ fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
     assert_ne!(import_fingerprint(&changed), checked);
 }
 
+/// A kept STEP import carries each body's exact mass properties and tight bounding box across
+/// validation modes, `StepReading`, and synchronous `step_import`; stale identities miss and
+/// corrupt or non-finite entries fall back cleanly to a fresh import.
+#[test]
+fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_validation_modes() {
+    use std::sync::atomic::Ordering;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(24.0, 12.0, 6.0)).unwrap();
+    let post = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 10.0).unwrap();
+    let text = step_export(&[&block, &post], "cached-measure").unwrap();
+
+    let measure_bits = |imp: &StepImport| -> Vec<([u64; 5], [u64; 6])> {
+        imp.bodies
+            .iter()
+            .map(|b| {
+                let m = crate::measure_mass(&b.body).unwrap();
+                let bb = b.body.exact_bounds().unwrap();
+                (
+                    [m.volume.to_bits(), m.area.to_bits(), m.centroid.x.to_bits(), m.centroid.y.to_bits(), m.centroid.z.to_bits()],
+                    [bb.min.x.to_bits(), bb.min.y.to_bits(), bb.min.z.to_bits(), bb.max.x.to_bits(), bb.max.y.to_bits(), bb.max.z.to_bits()],
+                )
+            })
+            .collect()
+    };
+
+    // Cold reference measured outside any store.
+    let reference = step_import(&text).unwrap();
+    let want_fp = import_fingerprint(&reference);
+    let want_measures = measure_bits(&reference);
+    let want_warnings = reference.warnings.clone();
+
+    let store = Arc::new(MemoryStore::default());
+    // Cold miss under Validation::EachFeature (as Model::evaluate runs single-import designs).
+    let (first, _) =
+        crate::validating(crate::Validation::EachFeature, || super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap());
+    assert_eq!(store.hits.load(Ordering::SeqCst), 0, "cold miss");
+    first.report.checks.wait();
+    store.wait_for(1);
+    super::wait_for_kept_imports();
+    drop(first);
+    super::forget_recent_step_imports();
+
+    // Warm hit 1: outside `validating(...)` (as file.insert_step / component_link read STEP files).
+    let warm = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1, "reused across validation modes");
+    for b in &warm.bodies {
+        assert!(b.body.has_cached_mass(), "warm body must arrive with cached mass properties");
+        assert!(b.body.has_cached_exact_bounds(), "warm body must arrive with cached exact bounds");
+    }
+    assert_eq!(import_fingerprint(&warm), want_fp);
+    assert_eq!(measure_bits(&warm), want_measures);
+    assert_eq!(warm.warnings, want_warnings);
+    drop(warm);
+    super::forget_recent_step_imports();
+
+    // Warm hit 2: staged `StepReading::new_selection` (desktop UI import/open path).
+    let mut reading = super::with_import_store(store.clone(), || StepReading::new_selection(&text, None)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 2, "StepReading reuses kept import");
+    assert!(!reading.step(), "cached StepReading has no conversion work left");
+    let (done, total) = reading.progress();
+    assert_eq!(done, total);
+    let from_reading = reading.finish_shared().unwrap();
+    for b in &from_reading.bodies {
+        assert!(b.body.has_cached_mass());
+        assert!(b.body.has_cached_exact_bounds());
+    }
+    assert_eq!(measure_bits(&from_reading), want_measures);
+    drop(from_reading);
+    super::forget_recent_step_imports();
+
+    // Warm hit 3: synchronous `step_import`.
+    let sync_warm = super::with_import_store(store.clone(), || step_import(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 3, "synchronous step_import reuses kept import");
+    for b in &sync_warm.bodies {
+        assert!(b.body.has_cached_mass());
+        assert!(b.body.has_cached_exact_bounds());
+    }
+    assert_eq!(measure_bits(&sync_warm), want_measures);
+    assert_eq!(sync_warm.warnings, want_warnings);
+    drop(sync_warm);
+    super::forget_recent_step_imports();
+
+    // Different producer / evaluation source identity must miss cleanly.
+    struct OtherIdentity(Arc<MemoryStore>);
+    impl super::ImportStore for OtherIdentity {
+        fn identity(&self) -> &str {
+            "other-evaluation-source"
+        }
+        fn read(&self, key: &str) -> Option<Vec<u8>> {
+            self.0.read(key)
+        }
+        fn write(&self, key: &str, bytes: &[u8]) {
+            self.0.write(key, bytes);
+        }
+    }
+    let other = Arc::new(OtherIdentity(store.clone()));
+    let hits_before = store.hits.load(Ordering::SeqCst);
+    let fresh_other = super::with_import_store(other, || step_import_shared(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), hits_before, "different evaluation source identity must miss");
+    fresh_other.report.checks.wait();
+    super::wait_for_kept_imports();
+    drop(fresh_other);
+    super::forget_recent_step_imports();
+
+    // Corrupt entries (stale magic, NaN mass, inverted bounds) are rejected and fall back safely.
+    assert!(super::store::decode(b"SCSTEPI2stale").is_err(), "stale format magic must be rejected");
+    let valid = super::store::encode(&reference).unwrap();
+    let rec_len = u64::from_le_bytes(valid[8..16].try_into().unwrap()) as usize;
+    let mut record: serde_json::Value = serde_json::from_slice(&valid[16..16 + rec_len]).unwrap();
+    let tail = &valid[16 + rec_len..];
+    let repack = |rec: &serde_json::Value| -> Vec<u8> {
+        let json = serde_json::to_vec(rec).unwrap();
+        let mut out = Vec::with_capacity(16 + json.len() + tail.len());
+        out.extend_from_slice(&valid[..8]);
+        out.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(tail);
+        out
+    };
+    let mut bad_mass = record.clone();
+    bad_mass["bodies"][0]["measure"]["mass_bits"] = serde_json::json!([f64::NAN.to_bits(), 1.0_f64.to_bits(), 0u64, 0u64, 0u64]);
+    assert!(super::store::decode(&repack(&bad_mass)).is_err(), "NaN mass must be rejected");
+    record["bodies"][0]["measure"]["bounds_bits"] =
+        serde_json::json!([10.0_f64.to_bits(), 0u64, 0u64, 0.0_f64.to_bits(), 1.0_f64.to_bits(), 1.0_f64.to_bits(),]);
+    assert!(super::store::decode(&repack(&record)).is_err(), "inverted bounds must be rejected");
+
+    // Corrupting stored bytes in the store falls back cleanly to a fresh import.
+    {
+        let mut entries = store.entries.lock().unwrap();
+        for bytes in entries.values_mut() {
+            *bytes = b"SCSTEPI3corrupt".to_vec();
+        }
+    }
+    let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+    recovered.report.checks.wait();
+    super::wait_for_kept_imports();
+    assert_eq!(import_fingerprint(&recovered), want_fp);
+    assert_eq!(measure_bits(&recovered), want_measures);
+    assert_eq!(recovered.warnings, want_warnings);
+}
+
 /// A unit cube whose product definition carries a part number, description, revision and
 /// properties (`drawing_number`, `material`).
 fn product_with_metadata() -> String {
