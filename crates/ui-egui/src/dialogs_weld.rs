@@ -4,14 +4,227 @@ use crate::{
     dialogs::{Dialog, Kind},
     weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
 };
+use crate::weld_panel::WeldType;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::kernel::Body;
+use solidcraft_engine::doc::{ModelBody, ModelState};
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
     pub panel: WeldPanelState,
     /// The weld this panel edits (Edit Weld): OK replaces it, keeping its id and number.
     pub editing: Option<u64>,
+    /// The type was chosen in the panel (or is the edited weld's): clicks no longer choose it.
+    pub type_chosen: bool,
+    /// The type the clicks chose last, to see the panel choose another.
+    told_type: Option<WeldType>,
+    /// The picks the type was last told from.
+    told_from: String,
+    /// The request the preview was last built for.
+    previewed: String,
+    /// The bead the panel would place, drawn in the view while it is open.
+    pub(crate) preview: Preview,
+    /// Work on the clicks running off the window thread, so the panel never waits for it.
+    jobs: Jobs,
+}
+
+/// A result coming from another thread: empty until it is done.
+type Slot<T> = Arc<Mutex<Option<T>>>;
+
+/// The work running for the panel, each with the clicks or request it was started for: the type
+/// the clicks mean, and the preview's beads.
+#[derive(Clone, Default)]
+struct Jobs {
+    tell: Option<(String, Slot<Option<&'static str>>)>,
+    build: Option<(String, Slot<Result<Vec<Body>, String>>)>,
+}
+
+impl std::fmt::Debug for Jobs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Jobs")
+    }
+}
+
+/// `work` on its own thread (in place where there are none: the web build, tests).
+fn off_thread<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(work: F) -> Slot<T> {
+    let slot: Slot<T> = Arc::new(Mutex::new(None));
+    let held = Arc::new(Mutex::new(Some(work)));
+    let run = |held: &Mutex<Option<F>>, slot: &Mutex<Option<T>>| {
+        let work = held.lock().ok().and_then(|mut w| w.take());
+        if let Some(work) = work {
+            let out = work();
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(out);
+            }
+        }
+    };
+    #[cfg(not(test))]
+    {
+        let (h, s) = (held.clone(), slot.clone());
+        if std::thread::Builder::new().name("weld-preview".into()).spawn(move || run(&h, &s)).is_ok() {
+            return slot;
+        }
+    }
+    run(&held, &slot);
+    slot
+}
+
+/// The result in `slot`, once there.
+fn take<T>(slot: &Slot<T>) -> Option<T> {
+    slot.lock().ok().and_then(|mut s| s.take())
+}
+
+/// The beads of the weld the panel would place, shared with the view.
+#[derive(Clone, Default)]
+pub(crate) struct Preview(Arc<Mutex<PreviewBeads>>);
+
+#[derive(Default)]
+struct PreviewBeads {
+    beads: Vec<ModelBody>,
+    /// Counts the changes of `beads`.
+    generation: u64,
+    /// The world last drawn with them: the world, the generation, the world with the beads.
+    shown: Option<(Weak<ModelState>, u64, Arc<ModelState>)>,
+}
+
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Preview")
+    }
+}
+
+/// The preview's colour: ghost white, a touch of weld blue (placed beads are weld blue).
+const PREVIEW_WHITE: [f32; 3] = [0.93, 0.95, 0.98];
+
+/// `world` with the bead the open Weld panel would place, if it has one.
+pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelState> {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return world };
+    let Ok(mut held) = state.preview.0.lock() else { return world };
+    if held.beads.is_empty() {
+        return world;
+    }
+    if let Some((w, generation, shown)) = &held.shown
+        && *generation == held.generation
+        && w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &world))
+    {
+        return shown.clone();
+    }
+    let mut st = (*world).clone();
+    st.bodies.extend(held.beads.iter().cloned());
+    let shown = Arc::new(st);
+    held.shown = Some((Arc::downgrade(&world), held.generation, shown.clone()));
+    shown
+}
+
+/// The weld type a name in weld.create stands for.
+fn type_named(name: &str) -> Option<WeldType> {
+    crate::weld_panel::TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(name)).map(|t| t.weld_type)
+}
+
+/// The weld type the clicks mean, told on another thread from the model `world`
+/// ([`solidcraft_engine::doc::weld_build::weld_type_for`]): the joint the clicked faces or edges
+/// name, a fillet round a rod, a plug from a hole's wall. Only points clicked: a spot weld.
+fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'static str>>> {
+    let picks: Vec<(String, usize, bool, [f64; 3])> = items
+        .iter()
+        .filter_map(|sel| match sel {
+            Sel::Face { body, index, point } => Some((body.clone(), *index, false, [point.x, point.y, point.z])),
+            Sel::Edge { body, index, point } => Some((body.clone(), *index, true, [point.x, point.y, point.z])),
+            _ => None,
+        })
+        .collect();
+    if picks.is_empty() {
+        let points = items.iter().any(|s| matches!(s, Sel::Vertex { .. }));
+        return points.then(|| Arc::new(Mutex::new(Some(Some("spot")))));
+    }
+    Some(off_thread(move || {
+        let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let picks: Vec<(&str, usize, bool, [f64; 3])> = picks.iter().map(|(n, i, e, p)| (n.as_str(), *i, *e, *p)).collect();
+        solidcraft_engine::doc::weld_build::weld_type_for(&parts, &picks)
+    }))
+}
+
+/// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
+/// placed in red under the panel.
+fn show_preview(state: &WeldDialog, error: &mut Option<String>, built: Result<Vec<Body>, String>) {
+    let beads = match built {
+        Ok(beads) => {
+            *error = None;
+            beads
+        }
+        Err(why) => {
+            *error = Some(why);
+            Vec::new()
+        }
+    };
+    if let Ok(mut held) = state.preview.0.lock() {
+        held.beads = beads
+            .into_iter()
+            .enumerate()
+            .map(|(k, bead)| ModelBody::new(format!("{} preview {}", state.panel.number, k + 1), bead.with_color(Some(PREVIEW_WHITE)), 0))
+            .collect();
+        held.generation = held.generation.wrapping_add(1);
+        held.shown = None;
+    }
+}
+
+/// As the picks change: the type they mean, unless one was chosen in the panel (before or after
+/// the clicks); then the bead the panel would place, drawn as its preview, or why it cannot be
+/// placed, shown in red. Both are worked out off the window thread; true while they still run.
+fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
+    let items: Vec<Sel> = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    if state.editing.is_some() {
+        state.type_chosen = true;
+    }
+    if state.told_type.is_some_and(|t| t != state.panel.weld_type) {
+        state.type_chosen = true;
+    }
+    let from = format!("{items:?}");
+    if !state.type_chosen && from != state.told_from {
+        state.told_from = from.clone();
+        state.jobs.tell = app.session.world_state().ok().and_then(|world| start_telling(world, &items)).map(|slot| (from, slot));
+    }
+    let told = state.jobs.tell.as_ref().and_then(|(key, slot)| take(slot).map(|t| (key.clone(), t)));
+    if let Some((key, told)) = told {
+        state.jobs.tell = None;
+        if key == state.told_from
+            && !state.type_chosen
+            && let Some(kind) = told.and_then(type_named)
+        {
+            state.panel.pick_type(kind);
+            state.told_type = Some(kind);
+        }
+    }
+    if state.jobs.tell.is_some() {
+        // the preview waits for the type
+        return true;
+    }
+    let Ok(p) = request(d) else { return false };
+    let key = p.to_string();
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    if key != state.previewed {
+        state.previewed = key.clone();
+        state.jobs.build = None;
+        let plan = if items.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
+        match plan {
+            Ok(Some((settings, world))) => {
+                state.jobs.build = Some((key, off_thread(move || solidcraft_engine::weld_beads::build_weld_preview(&settings, &world))));
+            }
+            Ok(None) => show_preview(state, &mut d.error, Ok(Vec::new())),
+            Err(why) => show_preview(state, &mut d.error, Err(why)),
+        }
+    }
+    let built = state.jobs.build.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
+    if let Some((key, built)) = built {
+        state.jobs.build = None;
+        if key == state.previewed {
+            show_preview(state, &mut d.error, built);
+        }
+    }
+    state.jobs.build.is_some()
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::SelInput>)> {
@@ -23,6 +236,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         } else {
             "iso2553_2019_a".into()
         };
+        // the type the panel opens with counts as told: choosing another before clicking keeps it
+        state.told_type = Some(state.panel.weld_type);
         // The faces, edges and vertices picked in the view are the weld's picks.
         use crate::selection::{EDGES, FACES, SelInput, VERTICES};
         (Kind::Weld(Box::new(state)), vec![SelInput::new("Weld picks", FACES | EDGES | VERTICES, true)])
@@ -338,6 +553,11 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             Sel::Face { body, .. } | Sel::Edge { body, .. } => world.body(body).is_some(),
             _ => true,
         });
+    }
+    chips(d, false);
+    if follow_picks(app, d) {
+        // look again for the type or the preview's beads worked out off the window thread
+        host.request_frame_after(std::time::Duration::from_millis(30));
     }
     chips(d, false);
     if let Kind::Weld(state) = &mut d.kind {

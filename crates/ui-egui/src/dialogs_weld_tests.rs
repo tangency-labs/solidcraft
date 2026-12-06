@@ -96,6 +96,60 @@ fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
 }
 
 #[test]
+fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
+    use crate::weld_panel::WeldType;
+    let mut app = app();
+    app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    app.run("solid.box", json!({"length":8,"width":40,"height":30,"corner":[-4,-20,0],"operation":"new","body_name":"Web"})).unwrap();
+    app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":[60,-20,-8],"operation":"new","body_name":"Left"})).unwrap();
+    app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":[102,-20,-8],"operation":"new","body_name":"Right"})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &state.body(name).unwrap().body;
+        let index = (0..body.face_count())
+            .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+            .unwrap();
+        Sel::Face { body: name.into(), index, point: solidcore_record::Vec3::new(p[0], p[1], p[2]) }
+    };
+    let t = vec![face("Base", [0.0, 0.0, 1.0], [15.0, 0.0, 0.0]), face("Web", [1.0, 0.0, 0.0], [4.0, 0.0, 15.0])];
+    let plates = vec![face("Left", [0.0, 0.0, 1.0], [80.0, 0.0, 0.0]), face("Right", [0.0, 0.0, 1.0], [120.0, 0.0, 0.0])];
+    let t_again = t.clone();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    // the faces of a T: a fillet, its bead previewed in the view before it is placed
+    d.inputs[0].items = t.clone();
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.weld_type, WeldType::Fillet, "{:?}", d.error);
+    let beads = state.preview.0.lock().unwrap().beads.len();
+    assert!(beads > 0, "the fillet is previewed: {:?}", d.error);
+    assert!(app.session.doc.welds.is_empty(), "a preview places nothing");
+    // two plates side by side: a butt weld
+    d.inputs[0].items = plates;
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!(state.panel.weld_type, WeldType::Butt);
+    // a type chosen in the panel stays when the clicks change
+    state.panel.pick_type(WeldType::Tack);
+    d.inputs[0].items = t;
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.weld_type, WeldType::Tack);
+    // no picks: no preview
+    d.inputs[0].items.clear();
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert!(state.preview.0.lock().unwrap().beads.is_empty());
+    // a type chosen before the first click stays too
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(WeldType::Stud);
+    d.inputs[0].items = t_again;
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.weld_type, WeldType::Stud);
+}
+
+#[test]
 fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();

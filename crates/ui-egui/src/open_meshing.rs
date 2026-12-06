@@ -312,11 +312,18 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
         return w;
     }
     let world = session_world(&app.session);
-    let Some(m) = app.open_meshing.as_ref() else { return app.session.with_weld_beads(world) };
+    let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, app.session.with_weld_beads(w));
+    let Some(m) = app.open_meshing.as_ref() else { return welded(world) };
     if !Arc::ptr_eq(&world, &m.world) {
-        return app.session.with_weld_beads(world);
+        return welded(world);
     }
-    m.shown.as_ref().map(|(_, st)| st.clone()).unwrap_or_else(|| Arc::new(ModelState::default()))
+    // A weld changes no body, so an opened design keeps its picture: its beads are added to it
+    // once every body is shown.
+    match &m.shown {
+        Some((_, st)) if m.complete => welded(st.clone()),
+        Some((_, st)) => st.clone(),
+        None => Arc::new(ModelState::default()),
+    }
 }
 
 /// Remake the picture so far, at most every [`REFRESH`] seconds and no sooner than

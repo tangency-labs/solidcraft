@@ -17,7 +17,23 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>).params("id: weld graphic identity → deleted"),
 ];
+/// What a symbol drawing saves with a weld.
+type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.create";
+    let (settings, symbol, replace) = parse(s, p)?;
+    create_parsed(s, settings, symbol, replace)
+}
+
+/// The weld settings `weld.create` with `p` saves (sizes evaluated, checked), without building
+/// its bead: the Weld panel's preview builds them as it is filled in.
+pub(crate) fn settings_of(s: &Session, p: &Value) -> Result<WeldSettings> {
+    parse(s, p).map(|(settings, ..)| settings)
+}
+
+/// `p` as weld.create's settings, its symbol and the weld it replaces.
+fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option<u64>)> {
     const CMD: &str = "weld.create";
     // Deserialize the contract even in schema-off mode: wrong types must never turn into defaults.
     let _: WeldCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
@@ -25,7 +41,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let symbol = raw
         .remove("symbol")
         .filter(|v| !v.is_null())
-        .map(serde_json::from_value::<solidcraft_feature_weld::symbol_drawing::Weld>)
+        .map(serde_json::from_value::<Symbol>)
         .transpose()
         .map_err(|e| bad(CMD, e.to_string()))?;
     if let Some(symbol) = &symbol {
@@ -113,6 +129,11 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     // The form may contain expressions it cannot evaluate locally. Build the same supported
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
     let symbol = symbol.or_else(|| settings.symbol().ok());
+    Ok((settings, symbol, replace))
+}
+
+fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
+    const CMD: &str = "weld.create";
     // Validate saved references against exact topology, never the display mesh.
     if settings.picks.values().flatten().any(|pick| pick.body.is_some()) {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;

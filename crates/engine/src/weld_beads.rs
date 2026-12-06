@@ -40,7 +40,34 @@ pub(crate) fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<
     solidcraft_doc::weld_build::build_weld(settings, parts).map(|built| built.bodies).map_err(|e| e.to_string())
 }
 
+/// The beads of `settings` on the model `world` (the slow half of [`Session::weld_preview`], which
+/// may run off the window thread).
+pub fn build_weld_preview(settings: &WeldSettings, world: &ModelState) -> Result<Vec<Body>, String> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    build(settings, &parts)
+}
+
 impl Session {
+    /// The beads `weld.create` with `params` would place on the model as it is now (the Weld
+    /// panel's preview while it is filled in), or why it would place none. No picks: no beads.
+    pub fn weld_preview(&self, params: &serde_json::Value) -> Result<Vec<Body>, String> {
+        match self.weld_preview_plan(params)? {
+            Some((settings, world)) => build_weld_preview(&settings, &world),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// What [`Session::weld_preview`] builds, read quickly: the weld's settings and the model, or
+    /// None when it has no picks; why not when `params` are not a weld.
+    pub fn weld_preview_plan(&self, params: &serde_json::Value) -> Result<Option<(WeldSettings, Arc<ModelState>)>, String> {
+        let settings = crate::cmd::weld::settings_of(self, params).map_err(|e| e.to_string())?;
+        if settings.picks.values().all(Vec::is_empty) {
+            return Ok(None);
+        }
+        let world = self.world_state().map_err(|e| e.to_string())?;
+        Ok(Some((settings, world)))
+    }
+
     /// `world` with the beads of the shown welds added, weld blue, each named after its weld
     /// ("W1 fillet 1"). A weld that cannot be built adds nothing ([`Session::weld_problem`]).
     pub fn with_weld_beads(&self, world: Arc<ModelState>) -> Arc<ModelState> {

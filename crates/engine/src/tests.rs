@@ -193,6 +193,13 @@ mod weld_tests {
         assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
         s.set_welds_folder_hidden(false);
         assert_eq!(s.with_weld_beads(world).bodies.len(), shown.bodies.len());
+        // The panel's preview builds the same bead and saves nothing; a butt on a T is refused.
+        let before = s.doc.clone();
+        let preview = s.weld_preview(&json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        assert_eq!(preview.len(), beads.len());
+        assert_eq!(s.doc, before);
+        assert!(s.weld_preview(&json!({"weld_type":"butt","picks":{"groove":line}})).is_err());
+        assert!(s.weld_preview(&json!({"weld_type":"fillet"})).unwrap().is_empty(), "no picks: no preview");
     }
     #[test]
     fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {

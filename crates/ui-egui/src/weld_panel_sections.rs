@@ -1,7 +1,7 @@
 //! Compositions of kit controls using the weld board's spacing, expressed in theme metrics.
 use super::*;
 use crate::dialogs::tool_body::{FieldsSink, ToolBody};
-use crate::tool_form::{Content, Control, Field, Report};
+use crate::tool_form::{Content, Field, Report};
 use crate::ui_kit::{self as kit, BackingTooltipExt as _, Button, Container};
 use crate::weld_figures::SizeFigure;
 use egui::{Sense, vec2};
@@ -52,7 +52,9 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
                 label: tr(info.label),
                 icon: info.icon,
                 group: groups.get(info.family).map_or("", |key| tr(key)),
-                featured: info.visible,
+                // weld playground: every type in the row, none behind "More types", so the type
+                // the clicks chose is always seen lit
+                featured: true,
                 badge: if info.look_tbd {
                     Some(tr!("ui.weld.look_tbd"))
                 } else if info.soon {
@@ -82,7 +84,9 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
             *event = WeldPanelEvent::TypePicked(info.weld_type);
         }
         let description = format!("{}.desc", state.weld_type.info().label);
-        let rows = [Report::Note("type_description".into(), solidcraft_ui_text::tr_by_id(&description).into())];
+        // the chosen type by name first, as the row's icons have no words
+        let named = format!("{}: {}", tr(state.weld_type.info().label), solidcraft_ui_text::tr_by_id(&description));
+        let rows = [Report::Note("type_description".into(), named)];
         render(sink, [Field::content("type_description", Content::Report(&rows))]);
     });
 }
@@ -201,25 +205,32 @@ fn face(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         return;
     }
     group(host, "face", |sink| {
-        let faces = [Face::Standard, Face::Flat, Face::Convex, Face::Concave];
-        let count = if state.weld_type == WeldType::Butt { 3 } else { 4 };
-        let current = faces.iter().position(|face| *face == state.face).unwrap_or(0);
+        // only the finishes this type's bead can be built with, as named buttons, the chosen one
+        // lit (the finish icons have no pictures yet); an edge weld is flat or standard only
+        let all = [
+            (Face::Standard, "ui.weld.face.standard"),
+            (Face::Flat, "ui.weld.face.flat_flush"),
+            (Face::Convex, "ui.weld.convex"),
+            (Face::Concave, "ui.weld.concave"),
+        ];
+        let count = match state.weld_type {
+            WeldType::Edge => 2,
+            WeldType::Butt => 3,
+            _ => 4,
+        };
+        let faces = &all[..count];
+        // (a butt weld's concave root side is its own tick box below)
+        let below = state.weld_type == WeldType::Butt && state.face == Face::Concave;
+        if !below && !faces.iter().any(|(face, _)| *face == state.face) {
+            state.face = if state.weld_type == WeldType::Edge { Face::Flat } else { Face::Standard };
+        }
+        let current = faces.iter().position(|(face, _)| *face == state.face).unwrap_or(0);
         let mut selected = current;
-        render(
-            sink,
-            [Field::control(
-                "face_profile",
-                Control::Icons {
-                    leading: None,
-                    label: tr!("ui.weld.section.face"),
-                    labels: &["ui.weld.face.standard", "ui.weld.face.flat_flush", "ui.weld.convex", "ui.weld.concave"][..count],
-                    icons: &["weld_face_standard", "weld_face_flat", "weld_face_convex", "weld_face_concave"][..count],
-                    selected: &mut selected,
-                },
-            )],
-        );
+        let keys: Vec<&str> = faces.iter().map(|(_, key)| *key).collect();
+        let labels: Vec<&str> = keys.iter().map(|key| tr(key)).collect();
+        render(sink, [Field::segments("face_profile", tr!("ui.weld.section.face"), &mut selected, &labels, &keys)]);
         if selected != current
-            && let Some(face) = faces.get(selected)
+            && let Some((face, _)) = faces.get(selected)
         {
             state.face = *face;
         }

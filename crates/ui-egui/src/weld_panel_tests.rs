@@ -666,7 +666,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
     let expected = [
         (WeldType::Fillet, Face::Standard, "135", vec!["111", "121", "131", "135", "136", "138", "141", "311", "51", "52"]),
         (WeldType::Butt, Face::Standard, "135", vec!["111", "121", "131", "135", "136", "138", "141", "311", "51", "52", "42", "43", "185"]),
-        (WeldType::Edge, Face::Standard, "141", vec!["141", "131", "135", "311", "15", "52"]),
+        (WeldType::Edge, Face::Flat, "141", vec!["141", "131", "135", "311", "15", "52"]),
         (WeldType::Plug, Face::Standard, "135", vec!["111", "131", "135", "141"]),
         (WeldType::Spot, Face::Standard, "21", vec!["21", "23", "52", "51", "41", "135", "141"]),
         (WeldType::Seam, Face::Standard, "22", vec!["22", "23", "52", "51", "41", "43", "135", "141"]),

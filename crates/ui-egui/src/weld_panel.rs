@@ -306,8 +306,9 @@ impl WeldPanelState {
                 self.size.e = "40".into();
             }
         }
-        // "Standard" (no surface finish given) is every type's default (30 Nov, weld playground).
-        self.face = Face::Standard;
+        // "Standard" (no surface finish given) is every type's default (30 Nov, weld playground);
+        // an edge weld's is flat, flush with the plates (7 Dec).
+        self.face = if weld_type == WeldType::Edge { Face::Flat } else { Face::Standard };
         self.process = match weld_type {
             WeldType::Edge => "141",
             WeldType::Spot => "21",

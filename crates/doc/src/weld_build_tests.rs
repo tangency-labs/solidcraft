@@ -256,6 +256,47 @@ fn tacks_build_from_their_record() {
 }
 
 #[test]
+fn a_fillet_from_the_edge_where_two_parts_meet_builds_from_its_record() {
+    // the web's foot edge, clicked on the web only: the base it stands on is found
+    let (web, base, far) =
+        (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), block([100.0, 0.0, 0.0], [110.0, 10.0, 10.0]));
+    let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0) };
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
+    assert!(!built(&s, &[("web", &web), ("base", &base), ("far", &far)]).is_empty());
+}
+
+#[test]
+fn the_weld_type_is_told_from_the_faces_clicked_on_two_parts() {
+    use super::joint_weld_type;
+    let x = [1.0, 0.0, 0.0];
+    // a T: the web's side and the base's top, an inside corner: a fillet
+    let (web, base) = (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
+    let (side, top) = (face_at(&web, x, [4.0, 0.0, 20.0]), face_at(&base, UP, [15.0, 0.0, 8.0]));
+    assert_eq!(joint_weld_type([&web, &base], &[(0, side, false), (1, top, false)]), Some("fillet"));
+    // two plates side by side, a gap between: a butt weld from their top faces
+    let (left, right) = (block([-40.0, -20.0, -8.0], [-1.0, 20.0, 0.0]), block([1.0, -20.0, -8.0], [40.0, 20.0, 0.0]));
+    let (l, r) = (face_at(&left, UP, [-20.0, 0.0, 0.0]), face_at(&right, UP, [20.0, 0.0, 0.0]));
+    assert_eq!(joint_weld_type([&left, &right], &[(0, l, false), (1, r, false)]), Some("butt"));
+    // the same with a gap too wide for a joint to be found: still a butt weld, not lapped sheets
+    let wide = block([7.0, -20.0, -8.0], [46.0, 20.0, 0.0]);
+    let w = face_at(&wide, UP, [20.0, 0.0, 0.0]);
+    assert_eq!(joint_weld_type([&left, &wide], &[(0, l, false), (1, w, false)]), Some("butt"));
+    // one face of the T's web, by itself: the base beside it is found, a fillet
+    let parts = [("web", &web), ("base", &base), ("left", &left)];
+    assert_eq!(super::weld_type_for(&parts, &[("web", side, false, [4.0, 0.0, 12.0])]), Some("fillet"));
+    // two sheets standing face to face, their ends flush: an edge weld
+    let (a, b) = (block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0]));
+    let (ta, tb) = (face_at(&a, UP, [1.5, 15.0, 0.0]), face_at(&b, UP, [4.5, 15.0, 0.0]));
+    assert_eq!(joint_weld_type([&a, &b], &[(0, ta, false), (1, tb, false)]), Some("edge"));
+    // lapped sheets, the upper's top and the lower's underside clicked: a spot weld
+    let [lower, upper] = sheets(false);
+    let (lt, ut) = (face_at(&lower, UP, [0.0, 0.0, 0.0]), face_at(&upper, UP, [2.0, 3.0, 2.5]));
+    assert_eq!(joint_weld_type([&lower, &upper], &[(0, lt, false), (1, ut, false)]), Some("spot"));
+    // one face alone names no joint
+    assert_eq!(joint_weld_type([&web, &base], &[(1, top, false)]), None);
+}
+
+#[test]
 fn an_edge_weld_builds_from_its_record() {
     let build = |there: bool| {
         let [a, b] = placed([block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0])], there);

@@ -270,7 +270,15 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
     if first_face.is_some() || picks.is_empty() {
         return Err(WeldBuildRefusal::Picks("a fillet needs edge picks or pairs of face picks in `line`"));
     }
-    let order = named(&[&line]);
+    let mut order = named(&[&line]);
+    // edges of one part only: the parts touching them are the ones it is welded to (an edge
+    // where two separate parts meet names only the part it was clicked on)
+    if let [first] = order[..]
+        && line.iter().all(|p| p.edge)
+    {
+        let points: Vec<[f64; 3]> = line.iter().filter_map(|p| p.at).collect();
+        order.extend((0..parts.len()).filter(|&i| i != first && points.iter().any(|&q| distance(parts[i].1, q) <= BELOW_REACH)));
+    }
     let one_pick = picks.len() == 1;
     // the size the weld is given by (`size_by_leg`: z, else a), the other one when only it is saved
     let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
@@ -844,6 +852,133 @@ fn stud(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
         _ => return Err(WeldBuildRefusal::Picks("a stud weld takes one pick of its stud in `ring`")),
     };
     Ok(BuiltWeld { bodies: vec![stud.body], notices: stud.notices.into_iter().map(WeldNotice::Stud).collect() })
+}
+
+/// The weld type picks on two parts mean, from the joints found between them (the Weld panel
+/// picks it as the parts are clicked): the face rising from an inside corner, or its edge, a
+/// fillet; a face beside a flush joint, or its edge, a butt weld when the parts lie side by side
+/// and an edge weld when they stand face to face; flat faces of both, square to one direction and
+/// at no joint picked, a spot weld on lapped sheets. `picked`: (part 0 or 1, record index, edge).
+/// None: the picks name none of these.
+pub fn joint_weld_type(parts: [&Body; 2], picked: &[(usize, usize, bool)]) -> Option<&'static str> {
+    let has = |part: usize, index: usize, edge: bool| picked.iter().any(|&p| p == (part, index, edge));
+    let joints = find_joints(parts, DEFAULT_REACH_MM).ok()?;
+    for j in joints.iter().filter(|j| j.kind == JointKind::InsideCorner) {
+        let rising = j.faces[1];
+        if has(rising.part, rising.face, false) || has(j.edge.0, j.edge.1, true) {
+            return Some("fillet");
+        }
+    }
+    for j in joints.iter().filter(|j| j.kind == JointKind::Flush) {
+        if j.faces.iter().any(|f| has(f.part, f.face, false)) || has(j.edge.0, j.edge.1, true) {
+            return Some(if standing_face_to_face(parts[j.faces[0].part], j) { "edge" } else { "butt" });
+        }
+    }
+    // flat faces of both parts square to one direction: level with each other, plates side by
+    // side (a butt weld across a gap too wide for a joint to be found); at different levels,
+    // lapped sheets (a spot weld)
+    let plane = |part: usize, index: usize| {
+        let p = parts.get(part)?.planar_face(index)?;
+        let n = cross([p.x.x, p.x.y, p.x.z], [p.y.x, p.y.y, p.y.z]);
+        let len = dot(n, n).sqrt();
+        (len > 0.0).then(|| (n.map(|c| c / len), [p.origin.x, p.origin.y, p.origin.z]))
+    };
+    if picked.iter().any(|p| p.2) {
+        return None;
+    }
+    let faces: Vec<_> = picked.iter().map(|&(part, index, _)| (part, plane(part, index))).collect();
+    let both = faces.iter().any(|f| f.0 == 0) && faces.iter().any(|f| f.0 == 1);
+    let (n, o) = faces.first().and_then(|f| f.1)?;
+    let square = faces.iter().all(|f| f.1.is_some_and(|(m, _)| dot(n, m).abs() > 0.999));
+    if !(both && square) {
+        return None;
+    }
+    let level = faces.iter().all(|f| f.1.is_some_and(|(_, q)| dot(n, [q[0] - o[0], q[1] - o[1], q[2] - o[2]]).abs() <= TOUCH));
+    Some(if level { "butt" } else { "spot" })
+}
+
+/// How far from a single pick the parts it may be welded to are looked for (mm).
+const NEIGHBOUR_REACH: f64 = 25.0;
+
+/// The weld type the picks mean ([`joint_weld_type`]): `picks` are (part name, record index,
+/// edge, point picked) among `parts`. Picks on one part only: the joint they name with a part
+/// near the first pick, if any.
+pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<&'static str> {
+    let part_of = |name: &str| parts.iter().position(|(n, _)| *n == name);
+    let mut named: Vec<usize> = Vec::new();
+    for p in picks {
+        let i = part_of(p.0)?;
+        if !named.contains(&i) {
+            named.push(i);
+        }
+    }
+    let on = |a: usize, b: usize| -> Vec<(usize, usize, bool)> {
+        picks
+            .iter()
+            .filter_map(|p| match part_of(p.0) {
+                Some(i) if i == a => Some((0, p.1, p.2)),
+                Some(i) if i == b => Some((1, p.1, p.2)),
+                _ => None,
+            })
+            .collect()
+    };
+    let found = match named[..] {
+        [a, b, ..] => joint_weld_type([parts[a].1, parts[b].1], &on(a, b)),
+        [a] => {
+            let at = picks.first()?.3;
+            (0..parts.len())
+                .filter(|&o| o != a && distance(parts[o].1, at) <= NEIGHBOUR_REACH)
+                .find_map(|o| joint_weld_type([parts[a].1, parts[o].1], &on(a, o)))
+        }
+        [] => None,
+    };
+    // no joint named: a curved face (a rod's side) and a face of another part, a fillet around
+    // it; a curved face of one part alone (a hole's wall), a plug weld; edges of one part alone,
+    // a fillet in its inside corner. Flat faces of one part alone name no type (spot, seam and
+    // surfacing all start so): the type chosen stays.
+    found.or_else(|| {
+        let curved = picks.iter().any(|p| !p.2 && part_of(p.0).is_some_and(|i| parts[i].1.planar_face(p.1).is_none()));
+        match (named.len(), curved) {
+            (0, _) => None,
+            (1, true) => Some("plug"),
+            (_, true) => Some("fillet"),
+            (1, false) if picks.iter().any(|p| p.2) => Some("fillet"),
+            _ => None,
+        }
+    })
+}
+
+/// Whether the part at flush joint `j` stands face to face with the other (edge joint: it is
+/// deeper along the joint's open side than it is wide across the joint) rather than side by side
+/// (butt joint), from where its flat faces lie along those two directions. Exact, no mesh.
+fn standing_face_to_face(part: &Body, j: &FoundJoint) -> bool {
+    let along = [j.path[1][0] - j.path[0][0], j.path[1][1] - j.path[0][1], j.path[1][2] - j.path[0][2]];
+    let across = cross(along, j.air);
+    let len = dot(across, across).sqrt();
+    if len <= 0.0 {
+        return false;
+    }
+    let across = across.map(|c| c / len);
+    let spread = |dir: [f64; 3]| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for f in 0..part.face_count() {
+            if let Ok(Some(l)) = part.face_square_level(f, dir.into(), j.path[0].into()) {
+                lo = lo.min(l.level);
+                hi = hi.max(l.level);
+            }
+        }
+        if hi >= lo { hi - lo } else { 0.0 }
+    };
+    let (deep, wide) = (spread(j.air), spread(across));
+    deep > wide
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[cfg(test)]
