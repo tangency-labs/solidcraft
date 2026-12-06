@@ -387,7 +387,7 @@ and zipped alone as `solidcraft-cli.exe`.
 | `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
 | `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
 | `packaging/windows/package.ps1` | `solidcraft-cli-<version>-windows-<arch>.zip` |
-| the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
+| the macOS jobs | `solidcraft-cli-<version>-macos-<arch>.zip`, as it is |
 
 `wheels.sh` copies the Linux, FreeBSD and Windows archives and generates the bindings from the
 Linux x86_64 one.
@@ -428,7 +428,7 @@ The workflow does nothing until the owner turns it on, once:
 3. Set the repository variable: `gh variable set PYTHON_PUBLISH -R tangency-labs/solidcraft --body true`.
 
 A platform wheel holds the whole `solidcraft-cli`. PyPI's default limit is 100 MB per file, and the
-universal macOS binary may come close to it: the `python` job's log lists every wheel's size. If one
+macOS binary may come close to it: the `python` job's log lists every wheel's size. If one
 is over the limit, ask PyPI for a larger limit for the project
 (<https://github.com/pypi/support>), and upload the wheels again with `pypi.yml` once it is granted.
 
@@ -474,7 +474,10 @@ and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSU
 
 The Mac App Store flavour (issue #26091) is built by `.github/workflows/mas-build.yml`, by hand
 only (`gh workflow run mas-build.yml --ref main`), never on a push or a release.
-`packaging/macos/mas.sh` builds the app with the `mas` feature (no updater), signs it sandboxed with
+The workflow builds each architecture with `packaging/macos/mas.sh --build-only <target>` on its own
+runner, as the release workflow builds the DMG's halves, then joins them with
+`packaging/macos/mas.sh --skip-build`. `packaging/macos/mas.sh` builds the app with the `mas` feature
+(no updater), signs it sandboxed with
 `packaging/macos/mas-entitlements.plist` (the bundled CLI with `mas-helper-entitlements.plist`),
 embeds the provisioning profiles and wraps it in an installer package with `productbuild`. The
 `upload` input validates the package and uploads it to App Store Connect (TestFlight); the `adhoc`
@@ -526,8 +529,9 @@ macOS users install with `brew install --cask tangency-labs/tap/solidcraft` from
 Homebrew's own cask repository only takes signed and notarized apps, so the tap stays until the
 macOS signing work lands.
 
-After publishing a stable release, bump the cask: set `version` and the `sha256` of
-`solidcraft-<version>-macos-universal.dmg` (the line for that file in the release's
+After publishing a stable release, bump the cask: set `version`, and the `sha256` of
+`solidcraft-<version>-macos-aarch64.dmg` under `on_arm` and of
+`solidcraft-<version>-macos-x86_64.dmg` under `on_intel` (their lines in the release's
 `SHA256SUMS.txt`), run `brew style Casks/solidcraft.rb`, and push to the tap's `main`. The cask's
 `livecheck` follows the latest GitHub release, so `brew livecheck --cask tangency-labs/tap/solidcraft`
 shows when the tap is behind. Skip prereleases and nightlies.

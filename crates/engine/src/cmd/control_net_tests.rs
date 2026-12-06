@@ -211,3 +211,100 @@ fn control_nets_show_beside_the_other_analyses() {
     let ids: Vec<StatusId> = s.status_items().into_iter().map(|i| i.id).collect();
     assert!(ids.contains(&StatusId::SurfaceAnalysis) && ids.contains(&StatusId::ControlNet), "{ids:?}");
 }
+
+/// A sheet extruded 20 up from a control-point spline in the XY plane, named `name`.
+fn sheet_through(s: &mut Session, points: Value, name: &str) {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    let r = run(s, "sketch.spline.control_point", json!({ "points": points }));
+    let spline = r["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"distance": 20, "curves": [spline], "body_name": name}));
+}
+
+fn num(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(f64::NAN)
+}
+
+/// The extruded cubic's net is clean: its points are evenly spread, no two lines run close, and
+/// a Bézier has no inner knot to remove. The tolerance is the print preset unless asked; the
+/// design is untouched.
+#[test]
+fn a_clean_net_checks_with_no_findings() {
+    let mut s = Session::default();
+    sheet(&mut s);
+    let r = run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10]}));
+    assert_eq!((r["version"].as_u64(), r["body"].as_str()), (Some(1), Some("Sheet")), "{r}");
+    assert_eq!(r["findings"], json!([]), "{r}");
+    assert_eq!((r["skipped"].clone(), r["near_truncated"].as_bool()), (json!([]), Some(false)), "{r}");
+    assert_eq!(r["tolerance"], json!({"mm": 0.2, "preset": "print"}), "{r}");
+    assert_eq!(n(&r["net"]["count"]["u"]) * n(&r["net"]["count"]["v"]), 8, "{r}");
+    let t = &r["thresholds"];
+    assert!(num(&t["typical_spacing_mm"]) > 0.0, "{r}");
+    assert!((num(&t["near_mm"]) - 0.05 * num(&t["typical_spacing_mm"])).abs() < 1e-12, "{r}");
+    assert!((num(&t["crease_gap_mm"]) - 0.25 * num(&t["typical_spacing_mm"])).abs() < 1e-12, "{r}");
+    let machine = run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "preset": "machine"}));
+    assert_eq!(machine["tolerance"], json!({"mm": 0.05, "preset": "machine"}), "{machine}");
+    let typed = run(&mut s, "inspect.control_net_check", json!({"face": {"index": 0}, "body": "Sheet", "tolerance_mm": 0.1}));
+    assert_eq!(typed["tolerance"], json!({"mm": 0.1, "preset": null}), "{typed}");
+}
+
+/// Two control points of the spline 0.02 apart are a pair at both ends of the extrusion: the
+/// pair's indices, its distance, its midpoint in the world and how far joining it moves the
+/// surface (half the distance, inside both presets). The ids stay the same on a second call.
+#[test]
+fn two_points_0_02_apart_are_found_with_stable_ids() {
+    let mut s = Session::default();
+    sheet_through(&mut s, json!([[0, 0], [10, 10], [10.02, 10], [30, 0]]), "Slip");
+    let r = run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "preset": "machine"}));
+    let near: Vec<&Value> = r["findings"].as_array().into_iter().flatten().filter(|f| f["kind"] == "near_coincident").collect();
+    assert_eq!(near.len(), 2, "{r}");
+    for f in &near {
+        assert!((num(&f["distance_mm"]) - 0.02).abs() < 1e-9, "{f}");
+        assert!((num(&f["join_moves_at_most_mm"]) - 0.01).abs() < 1e-9, "{f}");
+        assert_eq!(f["within_tolerance"].as_bool(), Some(true), "{f}");
+        let at = &f["at"];
+        assert!((num(&at[0]) - 10.01).abs() < 1e-9 && (num(&at[1]) - 10.0).abs() < 1e-9, "{f}");
+        assert!(num(&at[2]).abs() < 1e-9 || (num(&at[2]) - 20.0).abs() < 1e-9, "{f}");
+        assert!(f["id"].as_str().is_some_and(|id| id.starts_with("near_coincident:")), "{f}");
+    }
+    assert!(r["findings"].as_array().into_iter().flatten().all(|f| f["kind"] != "uneven_crease"), "two points across: no run: {r}");
+    let again = run(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "preset": "machine"}));
+    assert_eq!(again["findings"], r["findings"]);
+}
+
+/// Bad tolerances, both a preset and a typed one, faces with no net and hostile picks are each
+/// refused with their reason, and nothing panics.
+#[test]
+fn a_control_net_check_refuses_bad_tolerances_and_faces() {
+    let mut s = Session::default();
+    sheet(&mut s);
+    let e = error(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "preset": "print", "tolerance_mm": 0.1}));
+    assert!(e.contains("not both"), "{e}");
+    for bad in [json!("fine"), json!(1), json!(true)] {
+        let e = error(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "preset": bad}));
+        assert!(e.contains("print") && e.contains("machine"), "{e}");
+    }
+    for bad in [json!(0), json!(-1), json!(100.5), json!(1e308), json!("0.2"), json!([0.2])] {
+        let e = error(&mut s, "inspect.control_net_check", json!({"face": [0, 0, 10], "tolerance_mm": bad}));
+        assert!(e.contains("tolerance_mm"), "{e}");
+    }
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    let e = error(&mut s, "inspect.control_net_check", json!({"body": "Box", "face": {"index": 0}}));
+    assert!(e.contains("plane") && e.contains("control net"), "{e}");
+    assert!(error(&mut s, "inspect.control_net_check", json!({"body": "Box", "face": {"index": 6}})).contains("no face 6"));
+    assert!(error(&mut s, "inspect.control_net_check", json!({"face": [500, 500, 500]})).contains("no face there"));
+    for hostile in [
+        json!({}),
+        json!({"face": null}),
+        json!({"face": [1, 2]}),
+        json!({"face": [1e308, -1e308, 1e308]}),
+        json!({"face": {"index": -1}}),
+        json!({"face": {"index": 0}}),
+        json!({"face": {"name": ""}}),
+        json!({"face": [0, 0, 10], "body": 5}),
+        json!({"face": [0, 0, 10], "tolerance_mm": null, "preset": null, "extra": 1}),
+        json!([1, 2, 3]),
+    ] {
+        let _ = s.execute("inspect.control_net_check", &hostile);
+    }
+}

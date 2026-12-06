@@ -73,7 +73,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.pipe", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.bounding_solid", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "construct.plane.offset", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
-    ToolModifiers { tool: "construct.plane.along_path", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "construct.plane.along_path", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "construct.plane.at_angle", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.split_body", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.scale", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -431,6 +431,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 sketch: Option<u64>,
                 /// An edge path brings the edges that continue it tangentially (#26900).
                 chain: bool,
+                /// The plane lies along the path, against the wall at a body's edge, instead of
+                /// across it.
+                lie_along: bool,
             },
             /// Split a body by a plane, a sketch line or a face. With a face: what of the tool body
             /// cuts, as `SPLIT_SHEETS` lists it (#9305).
@@ -980,6 +983,11 @@ pub struct Dialog {
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
+    /// Plane Along Path: the handle's grip as this frame draws it, so a press there drags the
+    /// handle rather than navigating or picking, and where its position box last stood
+    /// (#26900). UI state only, never saved or sent.
+    pub(crate) path_plane_grip: Option<egui::Rect>,
+    pub(crate) path_plane_box: Option<egui::Pos2>,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1366,6 +1374,8 @@ impl Dialog {
             new_sketch: false,
             drag_undo: Default::default(),
             loft_shape: Default::default(),
+            path_plane_grip: None,
+            path_plane_box: None,
             opened: next_opened(),
         }
     }
@@ -1582,9 +1592,10 @@ impl Dialog {
                 let chain = along.then_some(false);
                 Dialog::new(Kind::Construct { command, title, keys, t, chain }, inputs)
             }
-            "construct.plane.along_path" => {
-                Dialog::new(Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false }, vec![SelInput::new("Path", CURVES | EDGES, false)])
-            }
+            "construct.plane.along_path" => Dialog::new(
+                Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
+                vec![SelInput::new("Path", CURVES | EDGES, false)],
+            ),
             "solid.split_body" => Dialog::new(
                 Kind::Split { sheet: 0 },
                 vec![SelInput::new("Body to split", BODIES, false), SelInput::new("Splitting tool", PLANES | FACES | AXES | CURVES, false)],
@@ -9749,7 +9760,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             (*command, Value::Object(p))
         }
         Kind::ConstructAuto { .. } => return Err(auto::refusal(d)),
-        Kind::PathPlane { t, sketch, chain } => {
+        Kind::PathPlane { t, sketch, chain, lie_along } => {
             need(0, "a path")?;
             let path = match sels(d, 0).first() {
                 Some(Sel::SketchCurve { id, sketch: Some(named) }) => json!({"sketch": named, "curve": id}),
@@ -9774,6 +9785,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let mut p = json!({"path": path, "t": t});
             if *chain {
                 p["chain"] = json!(true);
+            }
+            if *lie_along {
+                p["orientation"] = json!("along");
             }
             ("construct.plane.along_path", p)
         }
@@ -10645,6 +10659,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
+                continue;
+            }
+            // The Component name goes with New Component only (`dialogs_new_component::apply`).
+            if k == crate::dialogs_new_component::NAME {
                 continue;
             }
             // Saved selection mode is editor state, not a command parameter.
@@ -11879,13 +11897,14 @@ pub(crate) fn pt_expr(p: &solidcraft_engine::doc::PointExpr) -> Value {
     Value::Array(p.iter().map(|e| e.parse::<f64>().ok().filter(|x| x.is_finite()).map_or_else(|| json!(e), |x| json!(x))).collect())
 }
 
-/// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
-/// before the feature, so its references show on the geometry they refer to.
 /// The edge a saved Plane or Point Along Path reopens with picked: the edge the feature finds by
 /// its saved reference, so it (and with Tangent chain on, its whole chain) lights up as when it
 /// was picked (#26900). The saved reference in `extra["path"]` is still what is sent until
 /// another edge is picked. A reference that finds no edge keeps an empty pick in its place.
-fn saved_path_pick(st: &solidcraft_engine::doc::ModelState, at: Vec3, name: &Option<String>) -> Sel {
+/// The saved point is in the frame of the feature's `component`, and `st` is the model placed in
+/// the world, as the handle reads it.
+fn saved_path_pick(s: &Session, st: &solidcraft_engine::doc::ModelState, component: u64, at: Vec3, name: &Option<String>) -> Sel {
+    let at = if component == 0 { at } else { solidcraft_engine::doc::apply_point(&feature_frame(s, component), at) };
     match solidcraft_engine::doc::construct::saved_edge(st, at, name) {
         Some((body, index)) => {
             let point = st.body(&body).and_then(|b| b.mesh().edges.get(index).map(|e| polyline_mid(e))).unwrap_or(at);
@@ -11895,6 +11914,8 @@ fn saved_path_pick(st: &solidcraft_engine::doc::ModelState, at: Vec3, name: &Opt
     }
 }
 
+/// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
+/// before the feature, so its references show on the geometry they refer to.
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
@@ -13024,7 +13045,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, chain } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, chain, lie_along } } => {
             let mut d = start("construct.plane.along_path")?;
             let (item, sketch) = match path.as_ref() {
                 solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve } => {
@@ -13033,11 +13054,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
                     d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
-                    (saved_path_pick(&st, *at, name), None)
+                    (saved_path_pick(s, &st, f.component, *at, name), None)
                 }
                 _ => return None,
             };
-            d.kind = Kind::PathPlane { t: t.to_string(), sketch, chain: *chain };
+            d.kind = Kind::PathPlane { t: t.to_string(), sketch, chain: *chain, lie_along: *lie_along };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = vec![item];
             }
@@ -13053,7 +13074,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
                     d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
-                    saved_path_pick(&st, *at, name)
+                    saved_path_pick(s, &st, f.component, *at, name)
                 }
                 _ => return None,
             };
