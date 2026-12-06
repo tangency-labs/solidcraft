@@ -100,6 +100,8 @@ pub(crate) struct Lattice {
     struts: Vec<HalfStrut>,
     /// Each strut's ends and direction in cell coordinates, and its squared length.
     local: Vec<([f64; 3], [f64; 3], [f64; 3], Ivl)>,
+    /// Each strut's bounding box in cell coordinates.
+    bounds: Vec<([f64; 3], [f64; 3])>,
     radius: Grade,
     rmax: f64,
     lipschitz: f64,
@@ -114,7 +116,7 @@ impl Lattice {
         let lipschitz = (Ivl::from(1.0) + Ivl::from(radius.slope())).hi;
         let struts = cell.struts();
         let half = 0.5 * size;
-        let local = struts
+        let local: Vec<([f64; 3], [f64; 3], [f64; 3], Ivl)> = struts
             .iter()
             .map(|[a, b]| {
                 let a = a.map(|h| half * f64::from(h));
@@ -123,7 +125,8 @@ impl Lattice {
                 (a, b, d, dot(&point(d), &point(d)))
             })
             .collect();
-        Self { size, anchor, struts, local, radius, rmax: radius.range().1, lipschitz }
+        let bounds = local.iter().map(|(a, b, _, _)| (std::array::from_fn(|i| a[i].min(b[i])), std::array::from_fn(|i| a[i].max(b[i])))).collect();
+        Self { size, anchor, struts, local, bounds, radius, rmax: radius.range().1, lipschitz }
     }
 
     fn node_exact(&self, m: [i64; 3], h: [i32; 3]) -> Result<Q3, LatticeError> {
@@ -209,11 +212,30 @@ impl Lattice {
         Ivl::new(perp.lo.max(0.0), ww.hi.min(ee.hi))
     }
 
-    /// An enclosure of the distance to the nearest strut of `cells`, or `None` when they hold none.
-    fn nearest(&self, cells: &[([i64; 3], P3)]) -> Option<Ivl> {
+    /// Whether the strut `s`'s bounding box is surely farther than `cap` from `q` (cell
+    /// coordinates). The box's corners are exact; the gaps are rounded, so a margin far past their
+    /// rounding is taken off first.
+    fn beyond(&self, q: &P3, s: usize, cap: f64) -> bool {
+        let Some((lo, hi)) = self.bounds.get(s) else { return false };
+        let margin = SKIP_MARGIN * (self.size + cap);
+        let gap2: f64 = (0..3)
+            .map(|i| {
+                let g = (lo[i] - q[i].hi).max(q[i].lo - hi[i]) - margin;
+                if g > 0.0 { g * g } else { 0.0 }
+            })
+            .sum();
+        gap2 > cap * cap
+    }
+
+    /// An enclosure of the distance to the nearest strut of `cells` that may lie within `cap`, or
+    /// `None` when none may. The struts left out are farther than `cap`.
+    fn nearest(&self, cells: &[([i64; 3], P3)], cap: f64) -> Option<Ivl> {
         let mut best: Option<Ivl> = None;
         for (_, q) in cells {
-            for s in &self.local {
+            for (k, s) in self.local.iter().enumerate() {
+                if self.beyond(q, k, cap) {
+                    continue;
+                }
                 let d = self.strut_sq(q, s);
                 best = Some(match best {
                     Some(v) => Ivl::new(v.lo.min(d.lo), v.hi.min(d.hi)),
@@ -235,10 +257,13 @@ impl Lattice {
         let Some((cells, gap)) = self.nearby(m, cap) else {
             return BoxState::Unknown;
         };
-        // Every strut not in `cells` is at least `gap` from the centre, so the nearest strut of all
-        // is at least the smaller of `gap` and the nearest found.
-        let beta = self.nearest(&cells).unwrap_or(Ivl::new(gap, f64::INFINITY));
-        let low = (Ivl::from(beta.lo.min(gap)) - Ivl::from(rho.hi) - Ivl::from(lh)).lo;
+        // Every strut not in `cells` is at least `gap` from the centre, and every strut skipped in
+        // them farther than `cap`, so the nearest strut of all is at least the smallest of those and
+        // the nearest found. With none found, every point of the box is more than
+        // `cap - L h = rmax + L h` from struts whose radius is at most `rmax`.
+        let floor = gap.min(cap);
+        let beta = self.nearest(&cells, cap).unwrap_or(Ivl::new(floor, f64::INFINITY));
+        let low = (Ivl::from(beta.lo.min(floor)) - Ivl::from(rho.hi) - Ivl::from(lh)).lo;
         let high = (Ivl::from(beta.hi) - Ivl::from(rho.lo) + Ivl::from(lh)).hi;
         if low > 0.0 {
             BoxState::Outside
@@ -246,6 +271,15 @@ impl Lattice {
             BoxState::Inside
         } else {
             BoxState::Unknown
+        }
+    }
+
+    fn estimate(&self, p: [f64; 3]) -> f64 {
+        let rho = self.radius.at(&point(p)).mid();
+        let cap = self.rmax + 0.5 * self.size;
+        match self.nearby(p, cap).and_then(|(cells, _)| self.nearest(&cells, cap)) {
+            Some(beta) => beta.mid() - rho,
+            None => self.size,
         }
     }
 
@@ -259,7 +293,11 @@ impl Lattice {
         }
         let mut undecided = Vec::new();
         for (m, q) in &cells {
-            for (s, strut) in self.local.iter().zip(&self.struts) {
+            for (k, (s, strut)) in self.local.iter().zip(&self.struts).enumerate() {
+                // A strut surely farther than the largest radius cannot hold the point.
+                if self.beyond(q, k, self.rmax) {
+                    continue;
+                }
                 let d = self.strut_sq(q, s);
                 if d.hi <= rho2.lo {
                     return Ok(true);
@@ -350,6 +388,17 @@ impl Gyroid {
         } else {
             BoxState::Unknown
         }
+    }
+
+    fn estimate(&self, p: [f64; 3]) -> f64 {
+        let mut sc = [(Ivl::from(0.0), Ivl::from(0.0)); 3];
+        for (i, s) in sc.iter_mut().enumerate() {
+            match self.series.sin_cos(self.turns(Ivl::from(p[i]), i)) {
+                Some(v) => *s = v,
+                None => return 0.0,
+            }
+        }
+        (Self::g(&sc) - self.level.at(&point(p))).mid()
     }
 
     /// The exact number of eighth turns on one axis, when it is a whole number.
@@ -510,6 +559,17 @@ impl Solid {
             (BoxState::Inside, BoxState::Inside) => BoxState::Inside,
             _ => BoxState::Unknown,
         }
+    }
+
+    /// An estimate of the field at `p`, negative inside: the field less its level, or the distance
+    /// outside the region where that is larger. It decides nothing: it places mesh vertices along
+    /// edges whose ends [`Solid::inside`] has already put on opposite sides.
+    pub(crate) fn estimate(&self, p: [f64; 3]) -> f64 {
+        let field = match &self.field {
+            Field::Struts(l) => l.estimate(p),
+            Field::Gyroid(g) => g.estimate(p),
+        };
+        (0..3).map(|i| (self.region.min[i] - p[i]).max(p[i] - self.region.max[i])).fold(field, f64::max)
     }
 
     /// Whether the point `p` is in the closed solid.

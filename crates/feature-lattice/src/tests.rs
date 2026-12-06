@@ -151,9 +151,9 @@ fn a_finer_tolerance_narrows_the_volume() {
     assert!(fine.deviation < coarse.deviation);
 }
 
-/// Grid points on the surface itself: with a radius of eight grid edges, points such as
-/// `(1, 0.5, 0)` are exactly a radius from a strut, so intervals cannot decide them and the exact
-/// rationals do. The closed point is inside; a point a grid edge further out is not.
+/// Points on the surface itself: `(1, 0.5, 0)` is exactly a radius from the strut along X, so
+/// intervals cannot decide it and the exact rationals do. The closed point is inside; a point
+/// 1/16 mm further out is not.
 #[test]
 fn points_on_the_surface_are_decided_exactly() {
     let spec = struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25);
