@@ -472,6 +472,53 @@ pub struct SphereParams {
     pub common: FeatureCommon,
 }
 
+/// Add a wedge primitive (#23228): the box `length` × `width` × `height` from `corner`, its face at
+/// y = `width` spanning x from `top_x_min` to `top_x_max` and z from `top_z_min` to `top_z_max`,
+/// measured from the corner. A span past the box flares that face outward; a span of no length
+/// collapses the face to an edge; both spans of no length is refused. Its corner is in world
+/// coordinates, also while a moved component is active: the wedge goes into that component. Its
+/// sizes and spans lie along the active component's own axes (the world's when it is not turned).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WedgeParams {
+    /// Size along the component's X axis.
+    pub length: LengthExpr,
+    /// Size along the component's Y axis: the face over the spans is at this distance from the corner.
+    pub width: LengthExpr,
+    /// Size along the component's Z axis.
+    pub height: LengthExpr,
+    /// Where the face over the spans starts along X, from the corner. May lie outside 0..`length`.
+    pub top_x_min: LengthExpr,
+    /// Where the face over the spans ends along X, from the corner; not below `top_x_min`.
+    pub top_x_max: LengthExpr,
+    /// Where the face over the spans starts along Z, from the corner. May lie outside 0..`height`.
+    pub top_z_min: LengthExpr,
+    /// Where the face over the spans ends along Z, from the corner; not below `top_z_min`.
+    pub top_z_max: LengthExpr,
+    /// The box's minimum corner. Default: the origin.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointExpr3")]
+    pub corner: Option<PointExpr3>,
+    /// How the wedge combines with existing bodies. Default: new.
+    #[serde(default)]
+    pub operation: Option<OperationParam>,
+    /// What a join makes of pieces that share no face. Default: separate.
+    #[serde(default)]
+    pub touching: Option<TouchingParam>,
+    /// The bodies a join, cut or intersect works on. Default: every body in the active
+    /// component (an intersect removes those the wedge doesn't meet).
+    /// Ignored when `participants` lists bodies.
+    #[serde(default)]
+    pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// Add a torus primitive, around the Z axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
