@@ -17,7 +17,7 @@ fn view_at(scale: &str) -> ViewFrame {
 }
 
 fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension {
-    Dimension { id: 7, view: 8, kind, offset_mm, text, decimals: 2, override_text: None, last_good: None, from_model: None }
+    Dimension { id: 7, view: 8, kind, offset_mm, text, decimals: 2, override_text: None, tolerance: None, last_good: None, from_model: None }
 }
 
 fn edge() -> ModelEdge {
@@ -39,6 +39,8 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         text: Some(text.into()),
         number: None,
         label: None,
+        tolerance: None,
+        warnings: Vec::new(),
         members: Vec::new(),
         exact: true,
         // Front view: x along X and y along Z.
@@ -1095,4 +1097,56 @@ fn a_line_inside_a_longer_one_is_drawn_once_whichever_comes_first() {
         assert_eq!(drawn.lines, std::slice::from_ref(&long));
         assert_eq!(drawn.laid.lines, [(LineRole::Extension, long.clone())], "the layout keeps the longer line too");
     }
+}
+
+/// ISO 129-1 stacked deviations, stacked limits, and inline fit codes lay out cleanly into valid
+/// paper scenes: stacked runs use smaller lettering, stack upper above lower to the right of any
+/// nominal or indicator prefix, and keep the overall box centred above the dimension line.
+#[test]
+fn iso_129_1_stacked_deviations_and_limits_lay_out_in_smaller_stacked_runs() {
+    use solidcraft_doc::drawing::dimension::ResolvedTolerance;
+
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let points = [[0.0, 0.0], [40.0, 0.0]];
+
+    // Unequal deviations: nominal at TEXT_MM, upper above lower at TOL_MM to the right.
+    let stacked = Resolved {
+        tolerance: Some(ResolvedTolerance::Stacked { before: "40.00".into(), upper: "+0.20".into(), lower: "−0.10".into(), after: String::new() }),
+        ..read(&points, "40.00 +0.20/−0.10")
+    };
+    let on = laid(&d, &stacked, &view_at("1:1")).unwrap();
+    let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("40.00", "+0.20", "−0.10"));
+    assert!(runs[1].scale < runs[0].scale && (runs[1].scale - runs[2].scale).abs() < 1e-12);
+    assert!(runs[1].origin.x > runs[0].origin.x && runs[2].origin.x > runs[0].origin.x);
+    assert!(runs[1].origin.y > runs[2].origin.y);
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
+    scene.add_fonts(on.fonts);
+    scene.validate().unwrap();
+
+    // Limits with Ø indicator prefix: Ø at TEXT_MM, upper limit above lower limit.
+    let limits = Resolved {
+        label: Some(LabelKind::Diameter),
+        tolerance: Some(ResolvedTolerance::Limits { before: "Ø".into(), upper: "12.018".into(), lower: "12.000".into(), after: String::new() }),
+        ..read(&points, "Ø12.018/Ø12.000")
+    };
+    let on = laid(&d, &limits, &view_at("1:1")).unwrap();
+    let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("Ø", "12.018", "12.000"));
+    assert!(runs[1].origin.x > runs[0].origin.x && runs[1].origin.y > runs[2].origin.y);
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
+    scene.add_fonts(on.fonts);
+    scene.validate().unwrap();
+
+    // Inline fit code renders on one baseline and validates cleanly.
+    let fit = Resolved { tolerance: Some(ResolvedTolerance::Inline("H7".into())), ..read(&points, "Ø12.00 H7") };
+    let on = laid(&d, &fit, &view_at("1:1")).unwrap();
+    let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].text, "Ø12.00 H7");
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
+    scene.add_fonts(on.fonts);
+    scene.validate().unwrap();
 }
