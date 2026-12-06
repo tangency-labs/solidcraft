@@ -3158,7 +3158,7 @@ M30
         assert!(link.path.ends_with("amp.kicad_pcb"), "{link:?}");
         // In the design that was open, in one undo step of its own.
         assert_eq!(h.app.session.doc.components.len(), boxes + 1);
-        assert!(h.app.session.doc.path.is_none(), "the design it went into is the one that was open");
+        assert!(h.app.session.path.is_none(), "the design it went into is the one that was open");
         h.app.run("edit.undo", json!({})).unwrap();
         h.settle();
         assert_eq!(h.app.session.doc.components.len(), boxes, "one undo takes the board out again");

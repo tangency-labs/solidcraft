@@ -1708,12 +1708,7 @@ mod web {
                             pick_open: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
                                 // The browser offers the files of every group the command names: its
                                 // dialog has one list of types, not a filter per kind of file.
-                                let mut offered: Vec<String> = Vec::new();
-                                for extension in filters.iter().flat_map(|filter| filter.extensions.iter()) {
-                                    if !offered.contains(extension) {
-                                        offered.push(extension.clone());
-                                    }
-                                }
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
                                 let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
                                 match disk::open_route(disk::supported(), &exts) {
                                     disk::OpenRoute::Disk => Box::pin(disk::pick_open(&opener)),

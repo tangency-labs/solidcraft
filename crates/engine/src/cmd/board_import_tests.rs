@@ -562,23 +562,26 @@ fn a_kicad_board_is_inserted_and_linked_to_its_file() {
     let shown = path.to_string_lossy().into_owned();
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let components = s.doc.components.len();
     let r = s.execute("file.insert_gerber", &json!({"set": shown})).unwrap_or_else(|e| panic!("{e}"));
     // The board is a component of its own, with the substrate as its own solid feature.
     assert_eq!(r["component_name"], json!("amp"), "{r}");
     assert_eq!(r["board_path"], json!(shown), "{r}");
     assert_eq!(r["board_solid"], json!(true), "{r}");
-    assert!(r["bodies"].as_array().is_some_and(|b| b.iter().any(|b| b == "board")), "{r}");
+    // The board is the substrate (named after the board) with its copper on top.
+    let bodies: Vec<&str> = r["bodies"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(bodies.contains(&"amp") && bodies.contains(&"Copper F.Cu"), "{r}");
     let component = r["component"].as_u64().expect("a component");
     let link = s.doc.links.get(&component).unwrap_or_else(|| panic!("no link for {component}"));
     assert_eq!(link.importer.as_ref().map(|i| i.format.as_str()), Some("kicad"), "{link:?}");
     assert!(link.path.ends_with("amp.kicad_pcb"), "{link:?}");
-    // It is in the design that was open, both boxes are in it, and the board's own 2 mm thickness
-    // is what was read.
-    assert_eq!(s.doc.components.len(), 2);
+    // It is in the design that was open, beside the box, and the board's own 2 mm thickness is what
+    // was read.
+    assert_eq!(s.doc.components.len(), components + 1);
     near(volume(&mut s), 1000.0 + 20.0 * 10.0 * 2.0);
     // One undo takes the board out again, link and all.
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.doc.components.len(), 1);
+    assert_eq!(s.doc.components.len(), components);
     assert!(s.doc.links.is_empty(), "{:?}", s.doc.links);
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
 }

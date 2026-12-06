@@ -30,6 +30,18 @@ impl OpenFilter {
     pub(crate) fn named(label: &str, extensions: &[&str]) -> Self {
         OpenFilter { label: label.to_string(), extensions: extensions.iter().map(|e| e.to_string()).collect() }
     }
+
+    /// Every extension the groups offer, in order, each once: what a host whose dialog has one list
+    /// of types rather than a filter per kind of file offers (the browser).
+    pub fn every(filters: &[OpenFilter]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for extension in filters.iter().flat_map(|filter| filter.extensions.iter()) {
+            if !out.contains(extension) {
+                out.push(extension.clone());
+            }
+        }
+        out
+    }
 }
 
 /// A host picker answer: a selected path, or `None` when cancelled.

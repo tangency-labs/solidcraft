@@ -485,7 +485,8 @@ pub fn kicad_board_path(path: &Path) -> Result<PathBuf> {
     let extension = path.extension().and_then(|e| e.to_str());
     match extension.map(str::to_ascii_lowercase).as_deref() {
         Some("kicad_pro") => {
-            let board = if extension.is_some_and(|e| e.chars().all(char::is_uppercase)) { "KICAD_PCB" } else { "kicad_pcb" };
+            // The underscore is not a letter, so the case is read from the extension as written.
+            let board = if extension == Some("KICAD_PRO") { "KICAD_PCB" } else { "kicad_pcb" };
             Ok(path.with_extension(board))
         }
         Some("kicad_pcb") => Ok(path.to_path_buf()),
