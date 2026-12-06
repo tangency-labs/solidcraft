@@ -165,18 +165,40 @@ fn main() -> R<()> {
         support_name: m.name.clone(),
         conductor: model,
     };
+    let capture_only = match std::env::var("PEN_CONTACT_FIXTURE_CAPTURE_ONLY").as_deref() {
+        Ok("1") if args.len() >= 3 => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("PEN_CONTACT_FIXTURE_CAPTURE_ONLY=1 requires retained packets".into()),
+    };
+    let fov = match std::env::var("PEN_CONTACT_FIXTURE_FOV") {
+        Ok(value) => value.parse::<f32>()?,
+        Err(std::env::VarError::NotPresent) => 0.48,
+        Err(error) => return Err(error.into()),
+    };
+    if !(0.25..=0.75).contains(&fov) {
+        return Err("PEN_CONTACT_FIXTURE_FOV must be in 0.25..=0.75 radians".into());
+    }
     let bounds = g.mesh.bounds().union(&m.mesh.bounds());
     let center = (bounds.min + bounds.max) * 0.5;
     let span = bounds.max - bounds.min;
     let radius = span.dot(span).sqrt() * 0.5;
     let mut r: ImageRequest = serde_json::from_value(json!({
         "width":273,"height":167,"background":[23,28,38],"transparent_background":false,
-        "camera":{"target":[center.x,center.y,center.z],"yaw":-0.63275,"pitch":0.82142,"distance":3.*radius,"fov":0.48}
+        "camera":{"target":[center.x,center.y,center.z],"yaw":-0.63275,"pitch":0.82142,"distance":3.*radius,"fov":fov}
     }))?;
-    let samples = std::env::var("PEN_CONTACT_FIXTURE_SAMPLES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(4);
+    let fixture_u32 = |key: &str, default| -> R<u32> {
+        match std::env::var(key) {
+            Ok(value) => value.parse().map_err(|error| format!("{key}: {error}").into()),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(format!("{key}: {error}").into()),
+        }
+    };
+    let samples = fixture_u32("PEN_CONTACT_FIXTURE_SAMPLES", 4)?;
+    let seed = fixture_u32("PEN_CONTACT_FIXTURE_SEED", 1371)?;
+    let timeout_seconds = fixture_u32("PEN_CONTACT_FIXTURE_TIMEOUT_SECONDS", 90)?;
+    if !(1..=900).contains(&timeout_seconds) {
+        return Err("PEN_CONTACT_FIXTURE_TIMEOUT_SECONDS must be in 1..=900".into());
+    }
     let mut light_rig = json!({"environment":[0.8,0.85,0.96]});
     let mut original_delta = None;
     if let Some(path) = args.get(3) {
@@ -206,7 +228,7 @@ fn main() -> R<()> {
         );
     }
     let opt: JobOptions = serde_json::from_value(json!({
-         "samples":samples,"seed":1371,"max_depth":12,"linear_exr":true,
+         "samples":samples,"seed":seed,"max_depth":12,"linear_exr":true,
          "lighting":light_rig
     }))?;
     let scene = |reversed| ProductScene {
@@ -286,7 +308,13 @@ fn main() -> R<()> {
             1,
             ready,
         )?;
-        let status = job.wait_timeout(Duration::from_secs(90))?;
+        let status = match job.wait_timeout(Duration::from_secs(u64::from(timeout_seconds))) {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = job.cancel();
+                return Err(format!("{name}: {error}").into());
+            }
+        };
         if status.progress.phase != Phase::Completed {
             return Err(format!("{name}: {:?}", status.error).into());
         }
@@ -421,6 +449,13 @@ fn main() -> R<()> {
         return Ok(());
     }
     let exact = render(&test, 1, "contact", scene(false), &r, opt)?;
+    if capture_only {
+        println!(
+            "CURVED_CONTACT_CAPTURE {}x{} at {samples} spp, seed {seed}, {} B of EXR (no qualification controls)",
+            r.width, r.height, exact.len()
+        );
+        return Ok(());
+    }
     let reverse = render(&test, 2, "reversed", scene(true), &r, opt)?;
     let control = render(&different, 3, "index-control", scene(false), &r, opt)?;
     assert_eq!(
@@ -538,7 +573,7 @@ fn main() -> R<()> {
         println!("SCOPED_MAPS_PASS unrelated_target_rendered=true support_refused=true");
     }
     println!(
-        "TILED_CURVED_CONTACT_PASS {}x{} at {samples} spp, {} B of EXR",
+        "TILED_CURVED_CONTACT_PASS {}x{} at {samples} spp, seed {seed}, {} B of EXR",
         r.width,
         r.height,
         exact.len()

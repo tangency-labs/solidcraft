@@ -57,6 +57,22 @@ cargo run -p solidcraft-gpu --example penumbra_tiled_delta_mesh -- \
   NEW_WITNESS_OUTPUT GLASS_PACKET SUPPORT_PACKET WITNESS_RIG_JSON
 ```
 
+For a high-sample diagnostic, set `PEN_CONTACT_FIXTURE_WIDTH`,
+`PEN_CONTACT_FIXTURE_HEIGHT`, and `PEN_CONTACT_FIXTURE_SAMPLES`. The
+isolated fixture runs three jobs (declared spectrum, reversed order,
+alternate index). `PEN_CONTACT_FIXTURE_TIMEOUT_SECONDS` bounds each
+wait (90 by default, up to 900), and a failed wait requests cancellation;
+it does not relax admission or sample limits. Set
+`PEN_CONTACT_FIXTURE_SEED` to an independent value for denoising
+comparisons (default 1371). Keep framing, lighting, and the linear
+coverage contract identical; two seeds are not a substitute for an
+analytical lighting reference. To leave space around the whole support,
+set `PEN_CONTACT_FIXTURE_FOV` in radians (default 0.48). A value of 0.55
+keeps the existing viewing angle while widening the framing. For retained
+inputs only, `PEN_CONTACT_FIXTURE_CAPTURE_ONLY=1` writes one image after
+admission checks; it expressly skips the order and alternate-index
+controls and does not report fixture qualification.
+
 Choose the Radeon adapter with `DRI_PRIME` on a multi-GPU machine.
 For software Vulkan set `SOLIDCRAFT_GPU=software` with the software ICD
 available. The witness config accepts `receiver_partitions: 1, 2, or 4`,
@@ -87,3 +103,23 @@ the default admission unchanged.
 - A 64-spp Radeon replay of the same isolated pair also passed; its
   master is identical when body order is reversed (SHA-256
   `6f7eb4360e9dcfdc5a83ddf8ebc450a6a125b57602c4a8ce870dc925a02a493b`). No denoiser was applied.
+- At 576×352 and 512 spp (seed 1371), Radeon completes all three
+  isolated diagnostic jobs. The forward and reversed raw EXRs match
+  byte for byte; the alternate optical constants change the image.
+  Raw SHA-256:
+  `de0256c0e72c1118724e457dfedef1fd64cbbc2a0cebca1f0680337e26f4206a`.
+  No zero-coverage RGB leaks or non-finite channels were found.
+- Against that independent-seed, higher-sample comparison, a 96-spp
+  capture (seed 94031) with edge-protected OIDN 2.5.1 CPU improved
+  linear RGB RMSE by 1.80% (below the 10% gate) and failed the
+  contrast/false-color checks. Alpha and raw masters were unchanged.
+  The higher-sample image is not ground truth and the failure does
+  not isolate the source of the remaining error. Do not select this
+  denoised derivative or change the default.
+- A separate 480×294, 384-spp one-image capture at 0.55 radians
+  shows the entire support. Nonzero EXR coverage has a nine-pixel
+  lower margin; the tighter diagnostic had coverage on the bottom
+  row. No light, geometry, viewing direction, or material was
+  changed. Capture-only is not an additional qualification run.
+  Raw SHA-256:
+  `012598f99d7ce8aa45aacc1d85cbcf1b26bdc7e615604fe2cedd8236c8ef3bc5`.
