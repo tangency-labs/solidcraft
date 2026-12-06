@@ -73,7 +73,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.pipe", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.bounding_solid", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "construct.plane.offset", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
-    ToolModifiers { tool: "construct.plane.along_path", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "construct.plane.along_path", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "construct.plane.at_angle", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.split_body", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.scale", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -983,6 +983,11 @@ pub struct Dialog {
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
+    /// Plane Along Path: the handle's grip as this frame draws it, so a press there drags the
+    /// handle rather than navigating or picking, and where its position box last stood
+    /// (#26900). UI state only, never saved or sent.
+    pub(crate) path_plane_grip: Option<egui::Rect>,
+    pub(crate) path_plane_box: Option<egui::Pos2>,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1369,6 +1374,8 @@ impl Dialog {
             new_sketch: false,
             drag_undo: Default::default(),
             loft_shape: Default::default(),
+            path_plane_grip: None,
+            path_plane_box: None,
             opened: next_opened(),
         }
     }
@@ -11886,13 +11893,14 @@ pub(crate) fn pt_expr(p: &solidcraft_engine::doc::PointExpr) -> Value {
     Value::Array(p.iter().map(|e| e.parse::<f64>().ok().filter(|x| x.is_finite()).map_or_else(|| json!(e), |x| json!(x))).collect())
 }
 
-/// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
-/// before the feature, so its references show on the geometry they refer to.
 /// The edge a saved Plane or Point Along Path reopens with picked: the edge the feature finds by
 /// its saved reference, so it (and with Tangent chain on, its whole chain) lights up as when it
 /// was picked (#26900). The saved reference in `extra["path"]` is still what is sent until
 /// another edge is picked. A reference that finds no edge keeps an empty pick in its place.
-fn saved_path_pick(st: &solidcraft_engine::doc::ModelState, at: Vec3, name: &Option<String>) -> Sel {
+/// The saved point is in the frame of the feature's `component`, and `st` is the model placed in
+/// the world, as the handle reads it.
+fn saved_path_pick(s: &Session, st: &solidcraft_engine::doc::ModelState, component: u64, at: Vec3, name: &Option<String>) -> Sel {
+    let at = if component == 0 { at } else { solidcraft_engine::doc::apply_point(&feature_frame(s, component), at) };
     match solidcraft_engine::doc::construct::saved_edge(st, at, name) {
         Some((body, index)) => {
             let point = st.body(&body).and_then(|b| b.mesh().edges.get(index).map(|e| polyline_mid(e))).unwrap_or(at);
@@ -11902,6 +11910,8 @@ fn saved_path_pick(st: &solidcraft_engine::doc::ModelState, at: Vec3, name: &Opt
     }
 }
 
+/// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
+/// before the feature, so its references show on the geometry they refer to.
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
@@ -13040,7 +13050,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
                     d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
-                    (saved_path_pick(&st, *at, name), None)
+                    (saved_path_pick(s, &st, f.component, *at, name), None)
                 }
                 _ => return None,
             };
@@ -13060,7 +13070,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
                     d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
-                    saved_path_pick(&st, *at, name)
+                    saved_path_pick(s, &st, f.component, *at, name)
                 }
                 _ => return None,
             };
