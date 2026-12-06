@@ -1634,6 +1634,47 @@ fn a_spheres_size_is_its_diameter_when_whole_and_its_radius_when_part() {
 /// 90.00°, with the 2 decimals every dimension starts with, saved by its face's name. Chamfered 1 across and 3 down it reads 2·atan(1/3), 36.87°;
 /// 3 across and 1 down, 2·atan(3), 143.13°. It takes no settings. A flat face is refused, and a
 /// cone named as a cylinder keeps the cylinder's own words, with the drawing unchanged.
+/// The outline a view draws of a curved face, read for the Dimension tool (#27328): on the Sample
+/// Plate's front view, a rounded corner (a fillet's quarter round) shows only its outer
+/// silhouette, the boss both of its. Between the two corners both silhouettes are far; from a
+/// corner to the boss's left side, the corner's far and the boss's near. Picks that name nothing,
+/// or a point that isn't a number, read nothing and never panic.
+#[test]
+fn an_outline_on_the_sheet_reads_its_cylinder_and_side() {
+    let mut s = Session::default();
+    s.run_script(&crate::sample::script()).unwrap();
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(view["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    // At 1:1 the part's box (x 0..80, z 0..22) is centred on (200, 150).
+    let mut outline_at = |at: Vec2| {
+        let hit = crate::drawing_scene::line_at(&mut s, sheet, at, 1.0).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
+        let solidcraft_kernel::hlr::Source::Silhouette { face } = hit.source else { panic!("not an outline at {at:?}: {:?}", hit.source) };
+        (face, outline(&s, view, &hit.body.body, face, &hit.body.path, at).unwrap_or_else(|| panic!("no outline at {at:?}")))
+    };
+    let ((left_face, left), (_, right), (_, boss)) =
+        (outline_at(Vec2::new(160.0, 143.0)), outline_at(Vec2::new(240.0, 143.0)), outline_at(Vec2::new(188.0, 155.0)));
+    assert!(!left.whole() && !right.whole() && boss.whole(), "{left:?} {right:?} {boss:?}");
+    use SilhouetteSide::{Far, Near};
+    assert_eq!(left.sides(&right), Some([Far, Far]));
+    assert_eq!(right.sides(&left), Some([Far, Far]));
+    assert_eq!(left.sides(&boss), Some([Far, Near]));
+    assert_eq!(left.sides(&left), None, "one cylinder's axis is one line with itself");
+
+    let at = Vec2::new(160.0, 143.0);
+    for (body, face, path, at) in [
+        ("Plate", 100_000, &[][..], at),
+        ("Nothing", left_face, &[][..], at),
+        ("Plate", left_face, &[7u64][..], at),
+        ("Plate", left_face, &[][..], Vec2::new(f64::NAN, f64::INFINITY)),
+    ] {
+        let read = outline(&s, view, body, face, path, at);
+        assert!(read.is_none() || at.x.is_nan(), "{body} {face} {path:?}: {read:?}");
+    }
+    assert_eq!(outline(&s, view + 1, "Plate", left_face, &[], at), None, "no such view");
+}
+
 #[test]
 fn a_cones_angle_is_read_between_its_silhouettes() {
     let (mut s, view) = front_view();
