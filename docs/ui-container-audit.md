@@ -31,7 +31,8 @@ windows use the shared composition, including its header and fixed outer frame.
 
 ## Inventory and migration
 
-The desktop host in `crates/ui-egui/src/module_host.rs` places each described module by role.
+The Classic desktop host in `crates/ui-egui/src/module_host.rs` currently places only
+status-line modules. It logs each other role once and skips modules with that role.
 For the Classic status line, the kit's role presenter draws the module's actions and status
 items in the bottom application bar, publishes their existing handles, and posts activations
 to the runtime. The module handles those activations through the same Units and Navigation menus.

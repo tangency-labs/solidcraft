@@ -2,7 +2,7 @@
 use crate::{BackingTooltipExt as _, Container, Edge, Surface};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_intent::{Act, Action, Described, Intent, IntentSink, Node, NodeKind, Phase};
+use solidcraft_ui_intent::{Act, Action, Availability, Described, Intent, IntentSink, Node, NodeKind, Phase};
 
 use super::super::text::resolve;
 
@@ -99,21 +99,24 @@ fn menu_button(ui: &mut egui::Ui, right: f32, node: &Node, action: &Action, spok
     let t = Tokens::get();
     let r = ui.max_rect();
     let painter = ui.painter();
-    let galley = painter.layout_no_wrap(text, FontId::proportional(t.font_body), t.text);
+    let enabled = action.availability == Availability::Enabled;
+    let colour = if enabled { t.text } else { t.text_dim };
+    let galley = painter.layout_no_wrap(text, FontId::proportional(t.font_body), colour);
     let chevron = t.space_10;
     let width = t.space_6 + galley.size().x + t.space_4 + chevron + t.space_6;
     let button = Rect::from_min_max(pos2(right - width, r.top() + t.space_3), pos2(right, r.bottom() - t.space_3));
-    let response = ui.interact(button, egui::Id::unique(("sc_status_menu", handle)), Sense::click());
-    if response.hovered() || action.pressed {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(button, egui::Id::unique(("sc_status_menu", handle)), sense);
+    if enabled && (response.hovered() || action.pressed) {
         painter.rect_filled(button, t.control_radius, t.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let text_at = pos2(button.left() + t.space_6, button.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(painter, &galley));
-    painter.galley(text_at, galley, t.text);
+    painter.galley(text_at, galley, colour);
     let chevron_rect = Rect::from_center_size(pos2(button.right() - t.space_6 - chevron / 2.0, button.center().y), vec2(chevron, chevron));
     crate::dropdown_indicator(painter, chevron_rect, t.text_dim);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
     solidcraft_ui_registry::publish_target(handle, button);
     let response = if let Some(help) = &action.help { response.backing_on_hover_text(resolve(help)) } else { response };
-    (button, response.clicked())
+    (button, enabled && response.clicked())
 }

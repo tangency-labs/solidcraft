@@ -120,6 +120,32 @@ fn sections_keep_their_left_edge_after_exit_actions_and_modal_contents_are_inset
 }
 
 #[test]
+fn status_line_only_activates_enabled_actions() {
+    let mut disabled = action();
+    disabled["action"]["availability"] = json!({"disabled":{"user":"Unavailable"}});
+    let mut test = Test::new(json!({"group":{"purpose":"section","children":[
+        {"id":"test/enabled","kind":action()}, {"id":"test/disabled","kind":disabled}
+    ]}}));
+    let sink = test.queue.sink(HostInstance::default());
+    let frame = |events| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
+        raw_frame(&test.ctx, egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
+            roles::status_line::show(ui, &test.d, &sink, &|_, _| None);
+        });
+    };
+    frame(vec![]);
+    for id in ["test/disabled", "test/enabled"] {
+        let center = solidcraft_ui_registry::rect_of(id).unwrap().center();
+        frame(pointer(center, true));
+        frame(pointer(center, false));
+    }
+    let intents = test.queue.drain();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].intent.node.as_str(), "test/enabled");
+    assert_eq!(intents[0].intent.act, Act::Activate);
+}
+
+#[test]
 fn action_click_and_accessible_name() {
     let mut test = Test::new(action());
     test.frame(vec![]);
