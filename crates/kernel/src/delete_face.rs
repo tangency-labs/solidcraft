@@ -14,7 +14,9 @@
 //! faces on the plane become one. If the planes cannot close the gap, a chain of curved fillet
 //! faces can also be taken off together where the kernel can restore their sharp edges, and a
 //! flat face whose curved neighbour cannot move (a top between a groove's wall and a round or
-//! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet.
+//! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet. So
+//! does a round that fillet removal cannot take (the middle of a tangent chain of rounds, whose
+//! rounds either side stretch along their length to meet each other and the faces beyond).
 //!
 //! A cone beside the gap (a countersink's end, when one of its flat strips goes) stretches as a
 //! cylinder does: its corners slide round it to where the planes across the gap meet it, and
@@ -45,14 +47,25 @@ fn fail(m: impl Into<String>) -> KernelError {
 /// Extend the supports of a recognized feature. Carry the original face and edge names into the repaired body.
 /// `one_loop`: the selection has one boundary loop ([`solidcore_ops::trim::remove_extending_neighbours`]);
 /// else two whose extensions cross ([`solidcore_ops::trim::remove_feature_with_crossing_patches`]).
-fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeSet<usize>, one_loop: bool) -> Result<Option<Body>> {
+/// `distance`: how far a one-loop selection's neighbours extend (`None`: solidcore's automatic
+/// twice the loop's size).
+fn heal_from_extensions(
+    body: &Body,
+    selected: &BTreeSet<usize>,
+    neighbours: &BTreeSet<usize>,
+    one_loop: bool,
+    distance: Option<f64>,
+) -> Result<Option<Body>> {
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (operand, order) = &*form;
     let picks: Vec<_> = selected.iter().copied().collect();
     drop(solidcore_ops::session::take_failure_detail());
     let heal = || -> solidcore_ops::Result<_> {
         let removed = if one_loop {
-            solidcore_ops::trim::remove_extending_neighbours(operand, order, &picks)?
+            match distance {
+                Some(d) => solidcore_ops::trim::remove_extending_neighbours_by(operand, order, &picks, d)?,
+                None => solidcore_ops::trim::remove_extending_neighbours(operand, order, &picks)?,
+            }
         } else {
             solidcore_ops::trim::remove_feature_with_crossing_patches(operand, order, &picks)?
         };
@@ -772,7 +785,16 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
             return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
         }
-        return delete_rounds(body, &del, refused);
+        // Rounds fillet removal cannot take (one round in the middle of a tangent chain, its
+        // neighbours rounds that must grow along their length): every neighbour extends on its
+        // own surface to meet, as for a flat face.
+        return match delete_rounds(body, &del, refused) {
+            Err(e @ KernelError::Invalid(_)) => {
+                let healed = guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(e)?;
+                without_slits(body, healed)
+            }
+            outcome => outcome,
+        };
     }
     match guard("delete face", || heal(gap?, &rec, &del, size, body)) {
         Err(e @ KernelError::Invalid(_)) if round_chain(&rec, &del) => delete_fillet_chain(body, &del)?.ok_or(e),
@@ -1008,14 +1030,21 @@ fn delete_rounds(body: &Body, del: &BTreeSet<usize>, refused: KernelError) -> Re
 fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
     let neighbours: BTreeSet<usize> =
         rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect();
-    let healed = match heal_from_extensions(body, del, &neighbours, true) {
-        Ok(healed) => healed,
-        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
-        Err(e) => {
-            log::debug!("delete_faces: extending the curved neighbours failed: {e}");
-            None
+    // Solidcore's own distance first; where that leaves the patch open (a long round's loop
+    // extends a curved neighbour round past where it meets the others), shorter ones.
+    let size = body.size().max(1e-9);
+    let mut healed = None;
+    for distance in [None, Some(size / 4.0), Some(size / 16.0), Some(size / 64.0)] {
+        match heal_from_extensions(body, del, &neighbours, true, distance) {
+            Ok(Some(h)) => {
+                healed = Some(h);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+            Err(e) => log::debug!("delete_faces: extending the curved neighbours by {distance:?} failed: {e}"),
         }
-    };
+    }
     let Some(healed) = healed else { return Ok(None) };
     let Some(history) = healed.history() else { return Ok(None) };
     let kept: BTreeSet<usize> = history
@@ -1028,6 +1057,44 @@ fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Resu
         })
         .collect();
     Ok((0..rec.faces.len()).all(|f| del.contains(&f) || kept.contains(&f)).then_some(healed))
+}
+
+/// Does a loop of a face of `rec` run along one edge both ways (a slit into the face, not a
+/// periodic surface's seam: a seam's two uses lie at the two ends of the surface's period)?
+fn has_slit(rec: &Brep) -> bool {
+    rec.faces.iter().any(|f| {
+        f.loops.iter().any(|l| {
+            let Loop::Edges { edges } = l else { return false };
+            let mut seen: HashMap<u32, bool> = HashMap::new();
+            edges.iter().any(|u| match seen.insert(u.edge, u.forward) {
+                Some(was) => was != u.forward && slit_end_dangles(rec, u.edge),
+                None => false,
+            })
+        })
+    })
+}
+
+/// Does an end of edge `e` belong to no other edge of `rec` (the inner end of a slit)?
+fn slit_end_dangles(rec: &Brep, e: u32) -> bool {
+    let Some(edge) = rec.edges.get(e as usize) else { return false };
+    edge.vertices.iter().any(|&v| rec.edges.iter().enumerate().all(|(i, o)| i == e as usize || !o.vertices.contains(&v)))
+}
+
+/// SolidCore's extension heal can leave a stretched face with a slit along part of the old
+/// boundary it grew across: an edge both of whose sides are that face, ending inside it. It
+/// draws as nothing, but the next edit of the face reads it as a boundary and opens the body
+/// there. Merging the faces again (as after a join) takes it out; the merged body stands only
+/// where no slit is left, with its history through both steps over `[input]`.
+fn without_slits(input: &Body, healed: Body) -> Result<Body> {
+    if !has_slit(&crate::native::brep_record(&healed)?) {
+        return Ok(healed);
+    }
+    let Ok(merged) = crate::heal::heal(&healed, healed.split_keep()) else { return Ok(healed) };
+    if has_slit(&crate::native::brep_record(&merged)?) {
+        return Ok(healed);
+    }
+    let history = crate::boolean_record::through(&merged, 0, healed.history());
+    Ok(merged.with_checked_history(history, &crate::record::counts(&[input])))
 }
 
 /// Main's feature heals, tried in its order before the planes: a ring groove between two
@@ -1053,12 +1120,12 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
     };
     if let Some(removed) = round_junction_faces(rec, del, &adjacent) {
         let supports = removed.iter().flat_map(|&face| adjacent(face)).filter(|f| !removed.contains(f)).collect();
-        if let Some(healed) = heal_from_extensions(body, &removed, &supports, true)? {
+        if let Some(healed) = heal_from_extensions(body, &removed, &supports, true, None)? {
             return Ok(Some(healed));
         }
     }
     if neighbours.len() == 2 && neighbours.iter().any(|f| matches!(surf_of(rec, *f), Some(Surf::Sphere { .. }))) && neighbours.iter().any(plane) {
-        return heal_from_extensions(body, del, neighbours, false);
+        return heal_from_extensions(body, del, neighbours, false, None);
     }
     Ok(None)
 }
@@ -1438,7 +1505,16 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| fail("edge"))?;
         let extent = solidcraft_geom::brep::form::extent(&face.surface, &boundary).ok_or_else(no_form)?;
-        let (nurbs, domain) = solidcraft_geom::brep::form::surface(&face.surface, extent).ok_or_else(no_form)?;
+        // A face reaching a quarter's end within the edges' tolerance ends its form there: an
+        // unused quarter of exact cylinder past it would be extended round the back of the
+        // cylinder by the next heal that extends this face (its second meeting with a round
+        // beside it then leaves that heal's patch open).
+        let (nurbs, domain) = if sectioned {
+            solidcraft_geom::brep::form::surface_on_own_arcs(&face.surface, extent, q * 10.0)
+        } else {
+            solidcraft_geom::brep::form::surface(&face.surface, extent)
+        }
+        .ok_or_else(no_form)?;
         let on = solidcraft_geom::brep::eval::SurfaceEval::new(&nurbs).map_err(|_| no_form())?;
         // The cone's old form may run the other way round: which side of the new one is out, by
         // the old face's outward normal at a point of its boundary.
@@ -3798,6 +3874,54 @@ mod tests {
         assert!(healed.contains(Vec3::new(8.0, 0.05, 0.05)));
         assert!(healed.contains(Vec3::new(20.0, 0.05, 0.05)));
         assert!(!healed.contains(Vec3::new(6.0, 0.05, 0.05)));
+    }
+
+    /// A block's bottom edge chamfered and the chamfer's top edge rounded (r10 about x 10,
+    /// z 10 + 10 tan 22.5°), then the front face's edges along the side, that round and the
+    /// chamfer rounded in one tangent chain (r1.5). Deleting the middle round of the chain, a
+    /// torus that fillet removal cannot take: the side's round and the chamfer's round, stretched
+    /// along their length, meet each other in a mitre on the front face before either reaches the
+    /// big round, and the big round grows to the front between them.
+    #[test]
+    fn deleting_the_middle_round_of_a_tangent_chain_stretches_the_rounds_either_side() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 20.0)).unwrap();
+        let chamfered = chamfer(&block, &[Vec3::new(0.0, 10.0, 0.0)], 10.0).unwrap();
+        let rounded = fillet(&chamfered, &[Vec3::new(0.0, 10.0, 10.0)], 10.0).unwrap();
+        let mut chain = crate::tangent_chain(&rounded, &[Vec3::new(0.0, 0.0, 17.0)]).unwrap();
+        // The front's bottom edge too, its round mitred to the chamfer's.
+        chain.push(Vec3::new(20.0, 0.0, 0.0));
+        let input = fillet(&rounded, &chain, 1.5).unwrap();
+        let torus = input.nearest_face(Vec3::new(1.168, 0.44, 10.48)).unwrap().1;
+        let added = Vec3::new(1.223, 0.2, 10.5);
+        assert!(!input.contains(added), "the torus is there before");
+
+        let healed = delete_faces(&input, &[torus]).unwrap();
+        // The big round's grown part is the big round: one face fewer, and no slit left of the
+        // torus's old boundary in either stretched round.
+        assert_eq!(healed.face_count() + 1, input.face_count());
+        assert!(!super::has_slit(&crate::native::brep_record(&healed).unwrap()));
+        assert_eq!(healed.unmeshed_display_faces(), 0);
+        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
+        // Within the big round's surface, outside where the torus cut: material now.
+        assert!(healed.contains(added));
+        // Within the big round's surface but in the side's round, stretched down: still air (a
+        // sharp corner there would have filled it).
+        assert!(!healed.contains(Vec3::new(0.5, 0.1, 12.0)));
+        // Then the bottom round: a sound body (a slit left in the chamfer's round, read as a
+        // boundary, opened it), the chamfer's round stretched down to the floor.
+        let bottom_round = healed.nearest_face(Vec3::new(20.0, 0.44, 0.44)).unwrap().1;
+        let again = delete_faces(&healed, &[bottom_round]).unwrap();
+        assert!(crate::validation::failing_check(&again).unwrap().is_none());
+        assert_eq!(again.unmeshed_display_faces(), 0);
+        assert!(again.volume_at(1e-8).unwrap() > healed.volume_at(1e-8).unwrap());
+        // Then the side's round, all the way up: the chamfer's round, extended round its own
+        // cylinder past its face, met the big round a second time and the heal was refused.
+        let side_round = again.nearest_face(Vec3::new(0.44, 0.44, 18.0)).unwrap().1;
+        let last = delete_faces(&again, &[side_round]).unwrap();
+        assert!(crate::validation::failing_check(&last).unwrap().is_none());
+        assert_eq!(last.unmeshed_display_faces(), 0);
+        assert!(last.contains(Vec3::new(0.05, 0.05, 18.0)), "the side's corner is sharp");
     }
 
     /// A short slot (2.5 between its end centres, r2) countersunk 2 deep, saved and read back as a

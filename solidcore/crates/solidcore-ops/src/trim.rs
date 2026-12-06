@@ -716,7 +716,7 @@ pub fn remove_feature_with_crossing_patches(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, true)
+    remove_extended_feature(body, order, faces, true, None)
 }
 
 /// Remove a connected group of faces bounded by a single loop by extending their
@@ -733,7 +733,28 @@ pub fn remove_extending_neighbours(
     order: &Order,
     faces: &[usize],
 ) -> Result<Option<(Body, History)>> {
-    remove_extended_feature(body, order, faces, false)
+    remove_extended_feature(body, order, faces, false, None)
+}
+
+/// [`remove_extending_neighbours`] with the neighbours extended by `distance` (mm) instead of
+/// the automatic twice the loop's box size. A long loop around a small corner (a long round
+/// ending in a tangent chain) extends its neighbours far past where they meet, where a
+/// curved one can cross the others again and leave the patch open; a distance near the
+/// corner's size closes it.
+///
+/// # Errors
+/// [`Error::Argument`] for a distance not finite and positive; as
+/// [`remove_extending_neighbours`] otherwise.
+pub fn remove_extending_neighbours_by(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: f64,
+) -> Result<Option<(Body, History)>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    remove_extended_feature(body, order, faces, false, Some(distance))
 }
 
 fn remove_extended_feature(
@@ -741,6 +762,7 @@ fn remove_extended_feature(
     order: &Order,
     faces: &[usize],
     crossing_pair: bool,
+    distance: Option<f64>,
 ) -> Result<Option<(Body, History)>> {
     if faces.is_empty() || faces.len() > MAX_FACES {
         return Err(Error::Argument);
@@ -781,6 +803,10 @@ fn remove_extended_feature(
                     && feature.faces.iter().all(|face| selection.contains(face))
             }) {
                 return Ok(false);
+            }
+            if let Some(d) = distance {
+                executive.set_base_ext_dist(d);
+                executive.set_feature_ext_dist(d);
             }
             if !executive.do_defeature(k)?.is_empty() {
                 return Ok(false);
