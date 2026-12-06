@@ -2118,16 +2118,17 @@ impl Dialog {
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active.
     fn advance(&mut self) {
-        let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
+        let count = self.visible_input_count();
+        let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
-        if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
+        if let Some(i) = self.inputs.iter().take(count).enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
         } else {
-            self.active = self.active.min(self.inputs.len().saturating_sub(1));
+            self.active = self.active.min(count.saturating_sub(1));
         }
     }
 
@@ -2218,6 +2219,10 @@ impl Dialog {
 
     /// The main value (shown on the canvas too): label, kind and the expression.
     pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
+        if matches!(self.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. })) && crate::sketch_move_ui::enabled(&self.extra) {
+            // The spatial canvas box reads its own world-axis fields.
+            return None;
+        }
         let move_field = crate::dialogs_move::value_field(self);
         let through_point = offset_through_point(self).is_some();
         let pattern_reference = self.pattern_reference_input(0).is_some();
@@ -2302,6 +2307,16 @@ impl Dialog {
             Kind::SketchModify(k) => return k.primary(move_field),
             _ => return None,
         })
+    }
+
+    /// From and To belong to sketch-relative Move. Keep their picks on toggling modes,
+    /// but leave them out of the spatial form's selection flow.
+    fn visible_input_count(&self) -> usize {
+        if matches!(self.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. })) && crate::sketch_move_ui::enabled(&self.extra) {
+            self.inputs.len().min(2)
+        } else {
+            self.inputs.len()
+        }
     }
 
     pub fn wants_picks(&self) -> bool {
@@ -2880,6 +2895,7 @@ impl Dialog {
         // A body picked into Target Bodies is a choice by hand.
         targets::stop_choosing(self);
         clear_hole_saved_targets(self, self.active);
+        let count = self.visible_input_count();
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if is_fillet {
             self.chain_applied = chain;
@@ -2902,7 +2918,7 @@ impl Dialog {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
         }
-        if !inp.multi && !inp.items.is_empty() && self.active + 1 < self.inputs.len() {
+        if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
             self.advance();
         }
         // Move by points or about an axis: once a body is in, go on to the empty From, Point or
@@ -4798,8 +4814,6 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
     }
 }
 
-/// Selection input rows: label, "N selected" (or a hint) and a clear button; clicking a row
-/// makes it the active input.
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
@@ -7367,7 +7381,8 @@ pub(crate) fn right_click(app: &mut SolveApp) {
         // Coil can use its own section and direction, so empty pick fields do not stop OK.
         let coil = matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. });
         let empty = |i: &usize| !coil && d.inputs.get(*i).is_some_and(|input| input.items.is_empty());
-        let next = (d.active.saturating_add(1)..d.inputs.len()).chain(0..d.active.min(d.inputs.len())).find(empty);
+        let count = d.visible_input_count();
+        let next = (d.active.saturating_add(1)..count).chain(0..d.active.min(count)).find(empty);
         match d.active_input().filter(|input| input.items.is_empty()) {
             // An empty input is optional when the dialog makes its feature without it.
             Some(input) if apply_commands(app, &d).is_err() => app.set_status(pick_first(input), false),

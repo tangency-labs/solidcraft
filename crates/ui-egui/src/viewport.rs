@@ -11125,7 +11125,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
         {
-            if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
+            if crate::sketch_move_ui::anchor_click(app, &proj, p) {
+                // Setting the anchor must never replace the entity selection.
+            } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
@@ -11136,7 +11138,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::tools::on_click(app, &proj, p, mods.shift);
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
                 let copy_free_3d_move = app.dialog.as_ref().is_some_and(|d| {
-                    matches!(d.kind, crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, copy: false, .. }))
+                    matches!(d.kind, crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d, copy: false, .. })
+                        if three_d || crate::sketch_move_ui::enabled(&d.extra))
                 });
                 let drawn = (copy_free_3d_move && app.applying.is_none()).then(|| crate::sketch3d::drawn_at(app, &proj, p)).flatten();
                 if add && crate::dialogs_move::add_body_click(app, &hits, allow_toggle) {
@@ -11729,8 +11732,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::plane_resize::drag_end(app);
     }
     // Box selection: a primary drag on the model when no navigation mode is on, or a pen's or a
-    // finger's moved on after a hold (in a tool too).
+    // finger's moved on after a hold (in a tool too). The anchor placement mode never adds or
+    // removes entity picks.
     if (hold_box || app.tool.is_none() && !ink_drag && !held)
+        && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
@@ -11815,6 +11820,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::insert_handles::show(app, ui, &proj, (mode.is_some() || primary_nav.is_some()).then_some(resp.id));
     crate::sketch_transform_ui::refresh(app);
     crate::sketch_modify_ui::refresh_move(app);
+    crate::sketch_move_ui::refresh(app);
     crate::sketch_transform_ui::show(app, ui, &proj);
     hover_highlight(app, &painter, &proj);
     crate::drag_extrude::tick(app);
@@ -19861,33 +19867,62 @@ mod tests {
 
     #[test]
     fn touchpad_motion_does_not_move_the_camera_under_a_canvas_triad() {
-        let ctx = crate::fonts::test_context();
-        let mut s = solidcraft_engine::Session::default();
-        s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
-        s.selection = vec![Sel::Body { name: "Body1".into() }];
-        let mut app = SolveApp::new(s, crate::Services::default());
-        app.preferences.nav = "touchpad".into();
-        app.start("solid.move");
-        app.dialog.as_mut().unwrap().focus = false;
-        let p = pos2(100.0, 100.0);
-        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
-        ctx.memory_mut(|m| {
-            if let Some(id) = m.focused() {
-                m.surrender_focus(id);
+        for anchor in [None, Some(false), Some(true)] {
+            for grip in ["ball", "x"] {
+                let ctx = crate::fonts::test_context();
+                let mut s = solidcraft_engine::Session::default();
+                let command = if anchor.is_some() {
+                    s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+                    s.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+                    s.selection = s
+                        .doc
+                        .sketch(s.active_sketch.unwrap())
+                        .unwrap()
+                        .curves
+                        .iter()
+                        .map(|c| Sel::SketchCurve { id: c.id.clone(), sketch: None })
+                        .collect();
+                    "sketch.move"
+                } else {
+                    s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
+                    s.selection = vec![Sel::Body { name: "Body1".into() }];
+                    "solid.move"
+                };
+                let mut app = SolveApp::new(s, crate::Services::default());
+                app.preferences.nav = "touchpad".into();
+                app.start(command);
+                let d = app.dialog.as_mut().unwrap();
+                d.focus = false;
+                if let Some(anchor) = anchor {
+                    d.extra.insert("spatial_mode".into(), json!(true));
+                    d.extra.insert("spatial_anchor_mode".into(), json!(anchor));
+                }
+                let p = pos2(100.0, 100.0);
+                hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                let triad = if anchor.is_some() {
+                    crate::sketch_move_ui::triad(&app, app.dialog.as_ref().unwrap()).unwrap()
+                } else {
+                    crate::dialogs_move::triad(&app, app.dialog.as_ref().unwrap()).unwrap()
+                };
+                let point = if grip == "ball" { triad.center } else { crate::gizmo::handle_point(grip, Vec3::ZERO, 60.0).unwrap() };
+                let handle = projection(&app, app.viewport.rect.unwrap()).to_screen(point).unwrap();
+                let mods = egui::Modifiers { alt: true, ..Default::default() };
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(mods)]);
+                assert!(!ctx.egui_wants_keyboard_input());
+                let before = app.cam;
+                hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(handle)]);
+                assert_eq!(app.cam, before, "{command}, anchor {anchor:?}, {grip}: the handle owns its input before the camera changes");
+                hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+                assert_eq!(app.cam, before, "{command}, anchor {anchor:?}, {grip}: leaving the handle rearms without a jump");
+                hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p + vec2(5.0, 0.0))]);
+                assert_ne!(app.cam.yaw, before.yaw, "{command}, anchor {anchor:?}, {grip}: the exposed viewport remains navigable with Move open");
             }
-        });
-        let triad = crate::dialogs_move::triad(&app, app.dialog.as_ref().unwrap()).unwrap();
-        let handle = projection(&app, app.viewport.rect.unwrap()).to_screen(triad.center).unwrap();
-        let mods = egui::Modifiers { alt: true, ..Default::default() };
-        hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(mods)]);
-        assert!(!ctx.egui_wants_keyboard_input());
-        let before = app.cam;
-        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(handle)]);
-        assert_eq!(app.cam, before, "a triad handle owns its input before the camera changes");
-        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
-        assert_eq!(app.cam, before, "leaving the handle rearms without a jump");
-        hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p + vec2(5.0, 0.0))]);
-        assert_ne!(app.cam.yaw, before.yaw, "the exposed viewport remains navigable with Move open");
+        }
     }
 
     #[test]
