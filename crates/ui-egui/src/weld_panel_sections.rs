@@ -591,7 +591,7 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     state.spans = false;
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);
-    size::show(host, state);
+    size::show(host, state, &mut event);
     finish(host, state);
     advanced(host, state);
     notices(host, state, &mut event);

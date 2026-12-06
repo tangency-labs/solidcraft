@@ -510,6 +510,8 @@ pub enum WeldPanelEvent {
     PickAgain(usize),
     InspectNotice(usize),
     WeldStretch(usize, usize),
+    /// The fillet's size measured up to the last pick.
+    SizeUpTo,
 }
 
 pub(super) fn tr(id: &str) -> &str {

@@ -771,6 +771,54 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     app.dialog = Some(d);
 }
 
+/// The fillet's size measured once up to the last pick (an edge or a face the weld should
+/// reach): the picks before it name the joint, the number goes into the size box and the last
+/// pick is taken out of the weld's picks again. A refusal is shown in the builder's words and
+/// the pick stays.
+fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
+    let target = d.inputs.first_mut().and_then(|input| if input.items.len() >= 2 { input.items.pop() } else { None });
+    let Some(target) = target else {
+        d.refuse(app, "Size up to: click the joint first, then the edge or face the weld should reach.".into());
+        return;
+    };
+    let key = match &d.kind {
+        Kind::Weld(state) if state.panel.legs_unequal() || state.panel.unequal_legs => "z1",
+        Kind::Weld(state) if state.panel.size_by_leg => "z",
+        _ => "a",
+    };
+    let measured = request(d).and_then(|mut weld| {
+        if let Some(raw) = weld.as_object_mut() {
+            for key in ["replace", "size", "symbol"] {
+                raw.remove(key);
+            }
+        }
+        let pick = pick_of(&target).ok_or_else(|| "Size up to: the last pick is no edge or face.".to_owned())?;
+        app.run("weld.size_up_to", json!({"weld": weld, "size": key, "target": pick}))
+    });
+    let value = measured.as_ref().ok().and_then(|v| v.get("value_mm")).and_then(Value::as_f64);
+    match value {
+        Some(value) => {
+            if let Kind::Weld(state) = &mut d.kind {
+                let text = format!("{value:.2}");
+                let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+                match key {
+                    "z1" => state.panel.size.z1 = text,
+                    "z" => state.panel.size.z = text,
+                    _ => state.panel.size.a = text,
+                }
+            }
+            d.error = None;
+        }
+        None => {
+            if let Some(input) = d.inputs.first_mut() {
+                input.items.push(target);
+            }
+            d.refuse(app, measured.err().unwrap_or_else(|| "Size up to: no size was measured.".to_owned()));
+        }
+    }
+    chips(d, false);
+}
+
 /// Handle the same events for the live host and headless lifecycle tests.
 pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -> bool {
     match event {
@@ -795,6 +843,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::DefineSymbol => d.refuse(app, tr!(app, "ui.weld.create.symbol_unavailable").into()),
         WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false),
         WeldPanelEvent::PicksChanged => chips(d, true),
+        WeldPanelEvent::SizeUpTo => size_up_to(app, d),
         _ => {}
     }
     true

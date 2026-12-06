@@ -193,7 +193,7 @@ fn surfacing_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
 }
 
-pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
     group(host, "size", |sink| {
         match state.weld_type {
             WeldType::Fillet => fillet_mode(sink, state),
@@ -235,6 +235,19 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             WeldType::Fillet => {
                 if state.legs_unequal() {
                     render(sink, [Field::hint("legs_hint", "A leg left empty takes the equal size shown in its box.")]);
+                }
+                // the size measured once up to an edge or a face: the last thing clicked
+                let mut up_to = false;
+                render(sink, [Field::labeled_action("size_up_to", "Size up to", "The last pick", true, &mut up_to)]);
+                render(
+                    sink,
+                    [Field::hint(
+                        "size_up_to_hint",
+                        "Click the joint, then the edge or face the weld should reach, then press this. The size is measured once; that last pick is taken out again.",
+                    )],
+                );
+                if up_to {
+                    *event = crate::weld_panel::WeldPanelEvent::SizeUpTo;
                 }
             }
             WeldType::Butt => {
