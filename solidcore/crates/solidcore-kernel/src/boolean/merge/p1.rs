@@ -973,12 +973,22 @@ pub fn boolean_post_process_with_notifications(
         // the merged face is the periodic face whose seam runs on through that part. Add
         // the missing piece of the seam, splitting the edges that cross it, as a face on a
         // periodic surface has it.
+        let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
         crate::topology::face::p1::complete_merged_face_seam(
             k,
             brep,
             notifications.as_deref_mut(),
             keep,
         )?;
+        // #26436: the seam the completion has just put in has the merged face on both its
+        // sides too, but it is the face's own seam, not an operand edge left inside it.
+        // Queued, it was removed again (the loop split, its orientation walked), the
+        // completion put a new one back, and that one was queued in its turn, without end.
+        for face_edge in face_edges(brep, keep)? {
+            if !before_seam.contains(&face_edge) && edge::faces(brep, face_edge, None)?.len() == 1 {
+                queued.insert(face_edge);
+            }
+        }
         // WR-304: an operand edge between two faces that are now one bounds the
         // merged face on both sides (a slit); check it by the same test.
         for face_edge in face_edges(brep, keep)? {

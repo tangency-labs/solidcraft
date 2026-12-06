@@ -22,7 +22,7 @@ pub(super) fn run(executable: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     let scene = product_scene::extract(&cad)?;
     let cancel = CancelToken::default();
     let preview = wavefront::capture_matched_matte_preview(&scene, &request, options, &cancel)?;
-    assert!(preview.has_resolvable_rgb_variation());
+    assert!(has_resolvable_rgb_variation(preview.master()));
     let filtered = filter_if_useful(&preview, &cancel, executable)?;
     let reference = wavefront::capture_matched_matte_preview(&scene, &request, JobOptions { samples:32,..options }, &cancel)?;
     let changed = filtered.iter().zip(preview.master()).filter(|(p, q)| p[..3] != q[..3]).count();
@@ -38,4 +38,30 @@ pub(super) fn run(executable: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
         "changed_rgb_pixels":changed,"fixture":"two matte CAD bodies and area-light soft shadows"
     }))?)?;
     Ok(())
+}
+
+pub(super) fn has_resolvable_rgb_variation(pixels: &[[f32; 4]]) -> bool {
+    // Don't mistake transparent or fractional coverage for shading variation.
+    let mut opaque = pixels.iter().filter(|pixel| pixel[3] == 1.0);
+    let Some(reference) = opaque.next() else { return false };
+    opaque.any(|pixel| {
+        pixel[..3].iter().zip(&reference[..3]).any(|(&a, &b)| {
+            let tolerance = 32.0 * f32::EPSILON * a.abs().max(b.abs()).max(1.0);
+            (a - b).abs() > tolerance
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_resolvable_rgb_variation;
+
+    #[test]
+    fn only_resolvable_opaque_shading_varies() {
+        let base = [0.25, 0.5, 1.0, 1.0];
+        let flat = [[0.0; 4], base, [0.125, 0.25, 0.5, 0.5], [0.25 + f32::EPSILON, 0.5, 1.0, 1.0]];
+        assert!(!has_resolvable_rgb_variation(&flat));
+        assert!(!has_resolvable_rgb_variation(&[[0.0; 4]; 2]));
+        assert!(has_resolvable_rgb_variation(&[base, [0.25, 0.4, 1.0, 1.0]]));
+    }
 }

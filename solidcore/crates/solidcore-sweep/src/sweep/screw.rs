@@ -66,7 +66,9 @@
 //! - **A profile across the axis (#23808, not the fork's).** A profile on a plane through the
 //!   axis that crosses it is refused (`refuse_crossing`): its two sides' coils meet along the
 //!   axis alone near the ends, which no solid holds. The port built the walls, a body whose
-//!   volume could not be measured.
+//!   volume could not be measured. A side the exact search leaves undecided within its bound
+//!   is never taken as clear: the sweep is refused, naming the bound
+//!   ([`SweepFailure::AxisSideUndecided`], #25645).
 
 // The fork's range tests are NaN-safe negations (`!(x > y)`); kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -293,7 +295,7 @@ impl Stations {
 /// How far, in radians of turn, the rational quadratic lift of a span of half-angle
 /// `half` leads or lags the true lift, at most (sampled: the difference is smooth, odd
 /// and nought at the span's middle and ends, about `0.008 h^3`).
-fn lift_error(half: f64) -> f64 {
+pub(crate) fn lift_error(half: f64) -> f64 {
     let mut worst: f64 = 0.0;
     for i in 0..=2048 {
         let s = f64::from(i) / 2048.0;
@@ -361,6 +363,10 @@ struct Nurbs {
     mult: Vec<usize>,
     unique: Vec<f64>,
     weights: Vec<f64>,
+    /// The parameter interval of the curve the axis-side search reads (`None`: the whole
+    /// NURBS, as the screw sweep's walls are built). A revolution sweeps each curve over its
+    /// natural interval ([`refuse_overlapping_revolution`]).
+    active: Option<(f64, f64)>,
 }
 
 /// The `SmBSplineCurve` part of a profile curve (`SM_CAST_PTR(SmBSplineCurve, ..)`).
@@ -407,6 +413,7 @@ fn nurbs_of(curve: &Curve) -> Result<Nurbs> {
         mult: c.knot_multiplicities,
         unique: c.knots,
         weights: c.weights,
+        active: None,
     })
 }
 
@@ -933,7 +940,8 @@ fn axis_reach(walls: &[Nurbs], o: Point3, k: Vec3) -> (f64, Vec3) {
 /// # Errors
 /// [`SolidError::InvalidInput`] for an axis without a usable length, a curve the sweep cannot
 /// read, a profile on the axis, or one that crosses the axis on a plane through it (the sweep
-/// refuses it: its two sides' coils meet along the axis alone, #23808).
+/// refuses it: its two sides' coils meet along the axis alone, #23808);
+/// [`SweepFailure::AxisSideUndecided`] when the crossing search's bound runs out first.
 pub fn holds_axis(profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool> {
     let dir = unit_axis(axis)?;
     let walls = profile.iter().map(nurbs_of).collect::<Result<Vec<_>>>()?;
@@ -967,8 +975,63 @@ const CROSSING_PIECES: usize = 1 << 12;
 /// is.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a profile that crosses the axis; the Bézier decomposition's.
+/// [`SolidError::InvalidInput`] for a profile that crosses the axis;
+/// [`SweepFailure::AxisSideUndecided`] when the search's bound runs out first; the Bézier
+/// decomposition's.
 fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -> Result<()> {
+    if crosses_axis(walls, o, dir, e, reach)? {
+        return Err(bad(
+            "the profile crosses the axis on a plane through it: each side of the axis sweeps a coil reaching the axis, and where the sweep starts and ends the two meet along the axis alone, so the result would not be a solid; keep the profile to one side of the axis (an edge on the axis is fine)",
+        ));
+    }
+    Ok(())
+}
+
+/// A whole revolution must not turn both sides of an axial section into overlapping
+/// sheets (#25645). Reuse the screw sweep's certified curve-side test, including for open
+/// wires, on the part of each curve the revolution sweeps: its natural interval (the
+/// primitive's `natural_interval`), which for every curve kind is its NURBS's own, since a
+/// trim rebuilds the NURBS. The search reads only that interval in any case, so an arc whose
+/// whole circle would cross the axis is decided on the arc alone.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a profile that crosses the axis or a curve the sweep
+/// cannot read; [`SweepFailure::AxisSideUndecided`] when the search's bound runs out first.
+pub(crate) fn refuse_overlapping_revolution(
+    profile: &[Curve],
+    origin: Point3,
+    axis: Vec3,
+) -> Result<()> {
+    let dir = unit_axis(axis)?;
+    let walls = profile
+        .iter()
+        .map(|c| {
+            let mut w = nurbs_of(c)?;
+            let ivl = c.natural_interval();
+            w.active = Some((ivl.min(), ivl.max()));
+            Ok(w)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (reach, farthest) = axis_reach(&walls, origin, dir);
+    if reach > 1e-6 && crosses_axis(&walls, origin, dir, farthest * (1.0 / reach), reach)? {
+        return Err(SolidError::invalid_input(
+            "sweep::rotational",
+            "the profile crosses the revolution axis: a full turn would overlap itself; keep the profile to one side of the axis (touching the axis is fine)",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the curves `walls`, on the plane through the axis (`o`, unit `dir`) along `e`,
+/// reach beyond `1e-9 (1 + reach)` on both sides of it ([`refuse_crossing`]). A curve off that
+/// plane crosses nothing. Each side is proved or ruled out piece by piece ([`reaches_past`]);
+/// one side ruled out on every curve decides "no" whatever the other, both proved decide
+/// "yes", and anything else leaves a piece undecided, which is never taken as proof.
+///
+/// # Errors
+/// [`SweepFailure::AxisSideUndecided`] when the search's [`CROSSING_PIECES`] run out before
+/// the answer is decided; the Bézier decomposition's.
+fn crosses_axis(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -> Result<bool> {
     let bound = 1e-9 * (1.0 + reach);
     let n = dir.cross(e);
     if walls
@@ -976,20 +1039,50 @@ fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -
         .flat_map(|w| &w.points)
         .any(|&p| !((p - o).dot(n).abs() <= bound))
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut budget = CROSSING_PIECES;
-    let (mut near, mut far) = (false, false);
+    let (mut near, mut far) = (Reach::No, Reach::No);
     for w in walls {
-        near = near || reaches_past(w, o, e * -1.0, bound, &mut budget)?;
-        far = far || reaches_past(w, o, e, bound, &mut budget)?;
+        if near != Reach::Yes {
+            near = near.or(reaches_past(w, o, e * -1.0, bound, &mut budget)?);
+        }
+        if far != Reach::Yes {
+            far = far.or(reaches_past(w, o, e, bound, &mut budget)?);
+        }
     }
-    if near && far {
-        return Err(bad(
-            "the profile crosses the axis on a plane through it: each side of the axis sweeps a coil reaching the axis, and where the sweep starts and ends the two meet along the axis alone, so the result would not be a solid; keep the profile to one side of the axis (an edge on the axis is fine)",
-        ));
+    match (near, far) {
+        (Reach::No, _) | (_, Reach::No) => Ok(false),
+        (Reach::Yes, Reach::Yes) => Ok(true),
+        _ => Err(SolidError::sweep(
+            OP,
+            SweepFailure::AxisSideUndecided {
+                pieces: CROSSING_PIECES,
+            },
+        )),
     }
-    Ok(())
+}
+
+/// What [`reaches_past`] decided for a curve's side of the axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// A piece reaches past the bound (proved).
+    Yes,
+    /// No piece reaches past the bound beyond its rounding (proved).
+    No,
+    /// Neither: the search's piece bound ran out with a piece undecided.
+    Undecided,
+}
+
+impl Reach {
+    /// The side over two curves: proved past by either, ruled out only by both.
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Yes, _) | (_, Self::Yes) => Self::Yes,
+            (Self::No, Self::No) => Self::No,
+            _ => Self::Undecided,
+        }
+    }
 }
 
 /// Whether the curve `w` reaches more than `bound` past the axis's point `o` along the unit `e`.
@@ -998,11 +1091,17 @@ fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -
 /// homogeneous coefficients `(X, W)`, `W > 0`: `h` is a polynomial whose Bernstein coefficients
 /// enclose it (the convex hull). A piece whose end coefficient (a value of `h`) exceeds the
 /// rounding `err` proves the reach; one whose coefficients are all at most `err` has none
-/// beyond its rounding; any other is halved (de Casteljau, whose coefficients close on `h`), at
-/// most [`CROSSING_HALVINGS`] times and [`CROSSING_PIECES`] pieces in all, past which it counts
-/// as not reaching. `err` charges `gamma_(16 p + 2 CROSSING_HALVINGS + 8)` of the largest
-/// coefficient's terms: the knot insertion, the products and each halving's averaging.
-fn reaches_past(w: &Nurbs, o: Point3, e: Vec3, bound: f64, budget: &mut usize) -> Result<bool> {
+/// beyond its rounding; any other is halved (de Casteljau, whose coefficients close on `h`).
+/// A piece halved [`CROSSING_HALVINGS`] times is `2^-40` of its span wide, so its coefficients
+/// are within `2^-80` of its second difference of its values, its ends among them at most
+/// `err`: it has no reach beyond the rounding. A piece still undecided when the shared
+/// `budget` of [`CROSSING_PIECES`] halvings is spent leaves the answer [`Reach::Undecided`],
+/// unless another piece proves the reach. With `w.active` the pieces are first cut to that
+/// interval (the two splits' rounding is charged, `8 (p + 1)` more; their ends are within
+/// an ulp of the interval's); pieces outside it are dropped. `err` charges
+/// `gamma_(16 p + 2 CROSSING_HALVINGS + 8)` of the largest coefficient's terms: the knot
+/// insertion, the products and each halving's averaging.
+fn reaches_past(w: &Nurbs, o: Point3, e: Vec3, bound: f64, budget: &mut usize) -> Result<Reach> {
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{gamma, CPoint};
     let mut net = Vec::new();
@@ -1027,37 +1126,90 @@ fn reaches_past(w: &Nurbs, o: Point3, e: Vec3, bound: f64, budget: &mut usize) -
     let eo = e.dot(o - Point3::ZERO);
     let terms = |c: &CPoint| c.x.abs() + c.y.abs() + c.z.abs() + (eo.abs() + bound) * c.w;
     let size = net.iter().map(terms).fold(0.0, max2);
-    let err = gamma(16 * w.degree + 2 * CROSSING_HALVINGS + 8) * size;
+    let beziers = NurbCurve::new(net, w.degree, knots)?.decompose_bez()?;
+    // Each Bézier piece of a clamped curve spans the next two unique knots (all of positive
+    // length). A curve whose pieces do not pair up so is read whole, the NURBS the screw sweep
+    // reads, which its natural interval spans.
+    let spans: Vec<(f64, f64)> = w
+        .unique
+        .iter()
+        .zip(w.unique.iter().skip(1))
+        .map(|(&a, &b)| (a, b))
+        .collect();
+    let active = w.active.filter(|_| spans.len() == beziers.len());
+    let cut = if active.is_some() {
+        8 * (w.degree + 1)
+    } else {
+        0
+    };
+    let err = gamma(16 * w.degree + 2 * CROSSING_HALVINGS + 8 + cut) * size;
     let mut pieces: Vec<(Vec<f64>, usize)> = Vec::new();
-    for piece in NurbCurve::new(net, w.degree, knots)?.decompose_bez()? {
-        let h = piece
+    for (i, piece) in beziers.iter().enumerate() {
+        let h: Vec<f64> = piece
             .cpts()
             .iter()
             .map(|c| e.x * c.x + e.y * c.y + e.z * c.z - (eo + bound) * c.w)
             .collect();
+        let h = match (active, spans.get(i)) {
+            (Some((lo, hi)), Some(&(a, b))) => match clip(h, a, b, lo, hi) {
+                Some(h) => h,
+                None => continue,
+            },
+            _ => h,
+        };
         pieces.push((h, 0));
     }
+    let mut undecided = false;
     while let Some((h, halvings)) = pieces.pop() {
         let (Some(&first), Some(&last)) = (h.first(), h.last()) else {
             continue;
         };
         if first > err || last > err {
-            return Ok(true);
+            return Ok(Reach::Yes);
         }
-        if h.iter().all(|&c| c <= err) || halvings >= CROSSING_HALVINGS || *budget == 0 {
+        if h.iter().all(|&c| c <= err) || halvings >= CROSSING_HALVINGS {
+            continue;
+        }
+        if *budget == 0 {
+            undecided = true;
             continue;
         }
         *budget -= 1;
-        let (left, right) = halve(&h);
+        let (left, right) = split(&h, 0.5);
         pieces.push((left, halvings + 1));
         pieces.push((right, halvings + 1));
     }
-    Ok(false)
+    Ok(if undecided {
+        Reach::Undecided
+    } else {
+        Reach::No
+    })
 }
 
-/// The Bernstein coefficients `c` of a polynomial on `[0, 1]` split at `1/2` (de Casteljau):
-/// those of its halves, each on `[0, 1]`.
-fn halve(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
+/// The Bernstein coefficients `h` of a piece spanning `[a, b]` cut to `[lo, hi]`: `None`
+/// when the two meet in no more than a point, the piece itself when it lies inside.
+fn clip(h: Vec<f64>, a: f64, b: f64, lo: f64, hi: f64) -> Option<Vec<f64>> {
+    if !(b > lo && a < hi && b > a) {
+        return None;
+    }
+    let mut h = h;
+    let (mut from, to) = (a, b);
+    if lo > a {
+        let (_, right) = split(&h, (lo - a) / (b - a));
+        h = right;
+        from = lo;
+    }
+    if hi < to {
+        let (left, _) = split(&h, (hi - from) / (to - from));
+        h = left;
+    }
+    Some(h)
+}
+
+/// The Bernstein coefficients `c` of a polynomial on `[0, 1]` split at `t` (de Casteljau):
+/// those of its two parts, each on `[0, 1]`. At `t = 1/2` each average is `(a + b) / 2`
+/// rounded once.
+fn split(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
     let mut row = c.to_vec();
     let mut left = Vec::new();
     let mut right = Vec::new();
@@ -1069,7 +1221,7 @@ fn halve(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
         row = row
             .iter()
             .zip(row.iter().skip(1))
-            .map(|(a, b)| 0.5 * (a + b))
+            .map(|(a, b)| (1.0 - t) * a + t * b)
             .collect();
     }
     right.reverse();

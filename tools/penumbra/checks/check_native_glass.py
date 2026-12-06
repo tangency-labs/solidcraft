@@ -21,7 +21,7 @@ assert max(abs(c[32,32,:3]-1.))<1e-4
 expected=np.exp(-np.array([.03,.015,0.])*32.)
 ratio=t[32,32,:3]/c[32,32,:3]
 assert np.max(abs(ratio-expected))<.003,(ratio,expected)
-a=read("glass-clear",(192,256,4)); b=read("glass-tinted",(192,256,4))
+a=read("glass-clear",(144,192,4)); b=read("glass-tinted",(144,192,4))
 assert np.count_nonzero(np.max(abs(a[:,:,:3]-b[:,:,:3]),axis=2)>.02)>100
 print(json.dumps({"beer_measured":ratio.tolist(),"beer_expected":expected.tolist(),
     "max_abs_error":float(max(abs(ratio-expected))),"native_clear_and_tinted_verified":True},indent=2))

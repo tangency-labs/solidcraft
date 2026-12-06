@@ -1068,6 +1068,7 @@ fn scramble(br: &mut Brep) {
 /// ([`Error::Empty`]), a solid's result that is no solid ([`Error::NotSolidBecause`]), and a kernel
 /// error after the body was edited. Each edit first changes what the body carries.
 #[test]
+#[allow(deprecated)] // the refusal is a bare status
 fn a_refused_edit_leaves_the_body_as_it_was() {
     all_fixes();
     let b = kept_body();
@@ -2037,6 +2038,7 @@ fn pcurves_of_malformed_records_are_refused_as_invalid() {
 /// The public reducer must carry the new Core orientation refusal through Ops,
 /// rather than flattening its typed cause into an unexplained `SM_ERR` status.
 #[test]
+#[allow(deprecated)] // the other mass failures keep their bare status
 fn mesh_reduction_preserves_the_uncertified_orientation_reason() {
     use solidcore::error::mass::MassFailure;
     let positions = [[0., 0., 0.], [2., 0., 0.], [0., 2., 0.], [0.5, 0.5, 0.]];

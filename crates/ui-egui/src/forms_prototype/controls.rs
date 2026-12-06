@@ -1055,6 +1055,69 @@ mod soft_transform_tests {
     }
 
     #[test]
+    fn soft_sculpt_on_a_trimmed_form_keeps_skin_weights_and_refuses_wall_rim_targets() {
+        let mut app = plane();
+        app.session.execute("form.prototype.refine", &json!({"faces":[5],"counts":[2,2]})).unwrap();
+        let child = app.session.forms_prototype.as_ref().unwrap().logical.faces[16].clone();
+        app.session.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[16]})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let hierarchy = form.hierarchy.as_ref().unwrap();
+        let edge = child
+            .iter()
+            .zip(child.iter().cycle().skip(1))
+            .take(child.len())
+            .find_map(|(&a, &b)| hierarchy.trim_attachments(&[[a, b]]).ok()?.into_iter().find(|t| t.root == 5).map(|t| t.edge))
+            .unwrap();
+        let attachment = form.surface.vertices[edge[0]];
+        let seed = form
+            .logical
+            .faces
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&id| form.selectable_control(id))
+            .max_by(|&a, &b| form.surface.vertices[a].dist(attachment).total_cmp(&form.surface.vertices[b].dist(attachment)))
+            .unwrap();
+        app.forms_prototype.selected = BTreeSet::from([seed]);
+        app.forms_prototype.elements = BTreeSet::from([Element::Vertex(seed)]);
+        app.forms_prototype.soft.radius = "7.5 mm".into();
+        let original = soft_selection::targets(&app, false).unwrap();
+        assert!(original.weights.iter().any(|&w| w > 0.0 && w < 1.0));
+
+        app.session.execute("form.prototype.extrude_drag", &json!({"edges":[edge],"displacement":[0,0,2]})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let before = form.definition();
+        let undo = form.inspect()["undo"].as_u64().unwrap();
+        let rim = form.extruded_edges()[0];
+        let targets = soft_selection::targets(&app, false).unwrap();
+        assert_eq!(targets.influence, original.influence);
+        transform(&mut app, &egui::Context::default());
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        for ((&id, &p), &w) in targets.indices.iter().zip(&targets.points).zip(&targets.weights) {
+            assert!(form.surface.vertices[id].dist(p + Vec3::Z * (2.0 * w)) < 1e-6);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+        assert_eq!(
+            form.hierarchy.as_ref().unwrap().validated_trim_wall().unwrap(),
+            before.hierarchy.as_ref().unwrap().validated_trim_wall().unwrap()
+        );
+        app.session.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
+
+        for (point, radius) in [(seed, "100 mm"), (rim[0], "0.1 mm"), (rim[1], "0.1 mm")] {
+            app.forms_prototype.selected = BTreeSet::from([point]);
+            app.forms_prototype.elements = BTreeSet::from([Element::Vertex(point)]);
+            app.forms_prototype.soft.radius = radius.into();
+            assert_eq!(soft_selection::targets(&app, false).err().as_deref(), Some(solidcraft_ui_text::tr_by_id("forms.soft.trim_wall")));
+            transform(&mut app, &egui::Context::default());
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            assert_eq!(form.definition(), before);
+            assert_eq!(form.inspect()["undo"].as_u64(), Some(undo));
+            assert_eq!(app.forms_prototype.elements, BTreeSet::from([Element::Vertex(point)]));
+        }
+    }
+
+    #[test]
     fn invalid_soft_numeric_edit_is_atomic_and_disabled_soft_preserves_sharp_editing() {
         let mut app = plane();
         app.forms_prototype.soft.radius = "-1 mm".into();

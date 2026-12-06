@@ -57,6 +57,13 @@
 //! - **UB-290** (unconditional, the fork's tangency-labs/smlib@8d0fbff): [`is_topological`]
 //!   refuses an edge with one face on both sides whose primary edge use and its radial
 //!   are in two loop uses, which `SmBrep::DeleteEdge` would merge into itself.
+//! - **A plane on either side** (not upstream, tangency-labs/solidcore#3540).
+//!   `SmEdge::IsTopological` covers "within a much tighter tolerance" where a face is a plane,
+//!   "for cases where there are small polygons", but tests only the face of the edge's first
+//!   edge use, so one edge got two answers by the order of its uses. [`is_topological`] takes
+//!   the plane's tolerance where either face is a plane: a flat strip 0.001 long, tangent to
+//!   a cylinder of radius 5 and 1e-7 off it at its far end, was covered by the cylinder from
+//!   one side only, and merged into it there.
 //! - **A clear point first** (not upstream). [`find_radial_sector_between`] looks first for a
 //!   point of the edge where every candidate classifies from the faces' binormals at the
 //!   edge (`query::edge::radial_sector_classify_at_edge`), in upstream's order of points,
@@ -145,8 +152,8 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::edge::{
-    radial_sector_classify_at_edge, radial_sector_of_curve_classify, CurveSectorClass,
-    RadialSectorClass,
+    lamina_side_classify_at_edge, radial_sector_classify_at_edge, radial_sector_of_curve_classify,
+    CurveSectorClass, RadialSectorClass,
 };
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::Surface;
@@ -1007,6 +1014,47 @@ fn sector_at_edge(
     }
 
     Ok(None)
+}
+
+/// Not upstream (#20838): the side of the face of the lamina edge `e` that the face of
+/// `classify_eu` (in `other`) leaves the edge on: `Some(true)` the side the face use of
+/// `lamina_eu` faces, `Some(false)` its mate's. A lamina edge's one sector is the whole turn
+/// round the edge, from one side of its face to the other, so the sector
+/// [`find_radial_sector_between`] finds there tells no side. Read from the binormals at the
+/// first of its points where the classified face leaves the edge at least 10° off the lamina
+/// face (`lamina_side_classify_at_edge`); `None` where a point was read and none decides that
+/// way: the face lies back on the lamina face or runs on past its edge all along it.
+///
+/// # Errors
+///
+/// The first point's error when no point of the edge could be read; unported dependencies and
+/// cancellations.
+pub fn lamina_side_at_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    lamina_eu: EdgeuseId,
+    other: &mut Brep,
+    classify_eu: EdgeuseId,
+) -> Result<Option<bool>> {
+    let mut undecided = false;
+    let mut failure = None;
+    for ii in 0u32..10 {
+        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        match lamina_side_classify_at_edge(k, b, e, param, lamina_eu, other, classify_eu) {
+            Ok(Some(side)) => return Ok(Some(side)),
+            Ok(None) => undecided = true,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            // as the sector search, a point that cannot be read leaves it to the next
+            Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
+    }
+    match failure {
+        Some(err) if !undecided => Err(err),
+        _ => Ok(None),
+    }
 }
 
 /// Not upstream (#23570): [`find_radial_sector_between`]'s sector where the faces' binormals
@@ -2062,7 +2110,8 @@ fn may_cover(cover_spline_by_analytic: bool, analytic: [bool; 2], extendable: [b
 /// faces: the faces are tangent and coincident along the edge at three samples, the
 /// edge does not run along a seam of a closed surface, and either both sides are one
 /// surface or (analytic or planar surfaces) one covers the other within
-/// `approx_tol_3d_gain` times the smaller face approximation tolerance. As upstream,
+/// `approx_tol_3d_gain` times the smaller face approximation tolerance, a ten-thousandth of
+/// that where either face is a plane. As upstream,
 /// the covering face's surface may be expanded in place by the coverage test.
 ///
 /// # Errors
@@ -2117,7 +2166,7 @@ impl CoverTolerance {
         }
     }
 
-    /// The cover tolerance where the first face's surface is a plane.
+    /// The cover tolerance where either face's surface is a plane.
     fn plane(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min / 10000.0,
@@ -2351,8 +2400,10 @@ fn is_topological_with(
             return Ok(out);
         }
 
-        // If we have planes use a much tighter coincidence check tolerance
-        if surf1.is_kind_of(PLANE_TYPE)? {
+        // If we have planes use a much tighter coincidence check tolerance. Not upstream
+        // (tangency-labs/solidcore#3540): a plane on either side, not only the first edge
+        // use's face, so the edge's answer does not depend on the order of its uses.
+        if surf1.is_kind_of(PLANE_TYPE)? || surf2.is_kind_of(PLANE_TYPE)? {
             approx_tol = gain.plane(half_min);
         }
 
