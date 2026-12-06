@@ -2143,6 +2143,30 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std
     step_import_selection_with_workers(text, workers, None)
 }
 
+/// A cache-hit import refreshed to the time stamp of the file being read now: the geometry is
+/// the same file, only the header date moved, so the import reports the current file's stamp
+/// rather than the one it was first read from. Clones the import only when the stamp changed
+/// (the bodies share their storage, so the clone is shallow).
+fn with_file_time_stamp(imp: Arc<StepImport>, text: &str) -> Arc<StepImport> {
+    let Some(time_stamp) = solidcraft_geom::step_text::file_name_timestamp(text.as_bytes()) else {
+        return imp;
+    };
+    if imp.time_stamp == time_stamp {
+        return imp;
+    }
+    match Arc::try_unwrap(imp) {
+        Ok(mut imp) => {
+            imp.time_stamp = time_stamp;
+            Arc::new(imp)
+        }
+        Err(shared) => {
+            let mut imp = (*shared).clone();
+            imp.time_stamp = time_stamp;
+            Arc::new(imp)
+        }
+    }
+}
+
 /// The STEP text with the header's volatile timestamps pinned to a fixed sentinel, for cache
 /// keys only: the parser always sees the original text. Borrows the input when nothing needs
 /// pinning (a header already pinned, or no header at all).
@@ -2160,7 +2184,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     let pinned = pinned_text(text);
     let (key, heal) = (text_key(pinned.as_ref(), body_index), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
-        return Ok(imp);
+        return Ok(with_file_time_stamp(imp, text));
     }
     let _span = solidcraft_profile::span("import", "step.import");
     // The same bytes read under the same settings by this build before, checked: taken as kept
@@ -2169,7 +2193,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
-        let imp = Arc::new(imp);
+        let imp = with_file_time_stamp(Arc::new(imp), text);
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
@@ -2358,13 +2382,13 @@ impl StepReading {
         let pinned = pinned_text(text);
         let (key, heal) = (text_key(pinned.as_ref(), body_index), crate::heals_tolerance_defects());
         if let Some(imp) = recent(key, heal) {
-            return Ok(StepReading { state: ReadingState::Cached(imp) });
+            return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
         let stored = store::find(pinned.as_ref(), body_index, heal);
         if let Some((store, stored_key)) = &stored
             && let Some(imp) = store::load(store.as_ref(), stored_key)
         {
-            let imp = Arc::new(imp);
+            let imp = with_file_time_stamp(Arc::new(imp), text);
             remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
             return Ok(StepReading { state: ReadingState::Cached(imp) });
         }

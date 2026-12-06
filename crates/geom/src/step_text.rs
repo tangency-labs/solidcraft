@@ -56,17 +56,9 @@ pub fn normalize_header_timestamps(bytes: &[u8]) -> Cow<'_, [u8]> {
             }
         }
         // One single-quoted string; a doubled quote inside is an escaped quote.
-        let content_start = i + 1;
-        let mut j = content_start;
-        loop {
-            match header.get(j) {
-                None => return Cow::Borrowed(bytes),
-                Some(b'\'') if header.get(j + 1) == Some(&b'\'') => j += 2,
-                Some(b'\'') => break,
-                Some(_) => j += 1,
-            }
-        }
-        let close_quote = j;
+        let Some((content_start, close_quote, _)) = scan_quoted(header, i) else {
+            return Cow::Borrowed(bytes);
+        };
         let content = &header[content_start..close_quote];
         if is_iso_datetime(content) && content != PINNED_TIMESTAMP {
             let out = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
@@ -161,6 +153,93 @@ fn section_keyword_end(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
             _ => return None,
         }
     }
+}
+
+/// Scan a single-quoted string starting at `start` (the opening quote). Returns
+/// `(content_start, content_end, next)`, where `next` is just past the closing quote.
+fn scan_quoted(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+    let mut j = start + 1;
+    loop {
+        match bytes.get(j)? {
+            b'\'' => {
+                if bytes.get(j + 1) == Some(&b'\'') {
+                    j += 2;
+                } else {
+                    return Some((start + 1, j, j + 1));
+                }
+            }
+            _ => j += 1,
+        }
+    }
+}
+
+/// Index just past `start`, skipping whitespace and whole comments.
+fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        match bytes.get(i) {
+            Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) => i += 1,
+            Some(b'/') if bytes.get(i + 1) == Some(&b'*') => match skip_comment(bytes, i) {
+                Some(next) => i = next,
+                None => return i,
+            },
+            _ => return i,
+        }
+    }
+}
+
+/// The FILE_NAME `time_stamp` string of a STEP file, if it has one. Doubled quotes are
+/// unescaped. Reads only the header; anything it cannot parse answers `None`.
+///
+/// Cache hits use this to report the time stamp of the file being read, rather than the one
+/// the cached import happened to be built from.
+pub fn file_name_timestamp(bytes: &[u8]) -> Option<String> {
+    let header = &bytes[..header_end(bytes)?];
+    let mut i = 0;
+    while i < header.len() {
+        match header[i] {
+            b'/' if header.get(i + 1) == Some(&b'*') => {
+                i = skip_comment(header, i)?;
+                continue;
+            }
+            b'\'' => {
+                i = scan_quoted(header, i)?.2;
+                continue;
+            }
+            _ => {}
+        }
+        if header.len() >= i + b"FILE_NAME".len()
+            && header[i..i + b"FILE_NAME".len()].eq_ignore_ascii_case(b"FILE_NAME")
+            && (i == 0 || !is_ident_continue(header[i - 1]))
+        {
+            let mut j = skip_ws_comments(header, i + b"FILE_NAME".len());
+            if header.get(j) != Some(&b'(') {
+                return None;
+            }
+            j = skip_ws_comments(header, j + 1);
+            // First argument (the file name); skip it.
+            let (_, _, after_name) = scan_quoted(header, j)?;
+            j = skip_ws_comments(header, after_name);
+            if header.get(j) != Some(&b',') {
+                return None;
+            }
+            j = skip_ws_comments(header, j + 1);
+            let (content_start, content_end, _) = scan_quoted(header, j)?;
+            let mut out = Vec::with_capacity(content_end - content_start);
+            let mut k = content_start;
+            while k < content_end {
+                if header[k] == b'\'' && header.get(k + 1) == Some(&b'\'') {
+                    out.push(b'\'');
+                    k += 2;
+                } else {
+                    out.push(header[k]);
+                    k += 1;
+                }
+            }
+            return String::from_utf8(out).ok();
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Index just past a `/* ... */` comment starting at `start`.
@@ -427,6 +506,74 @@ mod tests {
         let out = normalize_header_timestamps(input);
         let text = String::from_utf8(out.into_owned()).unwrap();
         assert!(text.contains("'1980-01-01T00:00:00'"), "{text}");
+        assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod file_name_timestamp_tests {
+    use super::*;
+
+    const PREFIX: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_NAME('part.step','";
+    const SUFFIX: &[u8] = b"',('a'),('o'),'p','s','n');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    fn file_with(ts: &str) -> Vec<u8> {
+        [PREFIX, ts.as_bytes(), SUFFIX].concat()
+    }
+
+    #[test]
+    fn reads_the_timestamp() {
+        assert_eq!(file_name_timestamp(&file_with("2026-12-06T14:12:52")), Some("2026-12-06T14:12:52".into()));
+    }
+
+    #[test]
+    fn empty_timestamp_is_empty_string() {
+        assert_eq!(file_name_timestamp(&file_with("")), Some(String::new()));
+    }
+
+    #[test]
+    fn timestamp_may_be_on_a_later_line() {
+        let input = b"ISO-10303-21;\nHEADER;\nFILE_NAME(\n  'part.step',\n  '2026-12-06T14:12:52',\n  ('a'),\n  ('o'),\n  'p',\n  's',\n  'n'\n);\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert_eq!(file_name_timestamp(input).as_deref(), Some("2026-12-06T14:12:52"));
+    }
+
+    #[test]
+    fn escaped_quotes_in_the_name_do_not_confuse_the_scan() {
+        let input = b"ISO-10303-21;\nHEADER;\nFILE_NAME('it''s a part','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert_eq!(file_name_timestamp(input).as_deref(), Some("2026-12-06T14:12:52"));
+    }
+
+    #[test]
+    fn crlf_line_endings() {
+        let input = b"ISO-10303-21;\r\nHEADER;\r\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\r\nENDSEC;\r\nDATA;\r\nENDSEC;\r\nEND-ISO-10303-21;\r\n";
+        assert_eq!(file_name_timestamp(input).as_deref(), Some("2026-12-06T14:12:52"));
+    }
+
+    #[test]
+    fn no_file_name_or_not_step() {
+        assert_eq!(file_name_timestamp(b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"), None);
+        assert_eq!(file_name_timestamp(br#"{"name": "HEADER; '2026-01-02T00:00:00' ENDSEC;"}"#), None);
+        assert_eq!(file_name_timestamp(b"not a step file"), None);
+    }
+
+    #[test]
+    fn date_in_data_is_not_read() {
+        let input = b"ISO-10303-21;\nHEADER;\nFILE_NAME('p.step','',('a'),('o'),'p','s','n');\nENDSEC;\nDATA;\n#1=PRODUCT('2026-01-02T03:04:05','x');\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert_eq!(file_name_timestamp(input).as_deref(), Some(""));
+    }
+}
+
+#[cfg(test)]
+mod endsec_comment_tests {
+    use super::*;
+
+    #[test]
+    fn comment_between_endsec_and_its_semicolon() {
+        let input = b"ISO-10303-21;\nHEADER;\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\nENDSEC /* end of header */;\nDATA;\n#1=PRODUCT('2026-01-02','x');\nENDSEC;\nEND-ISO-10303-21;\n";
+        let out = normalize_header_timestamps(input);
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        // Header is pinned, the DATA date is untouched.
+        assert!(text.contains("FILE_NAME('p.step','1980-01-01T00:00:00'"), "{text}");
         assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
     }
 }
