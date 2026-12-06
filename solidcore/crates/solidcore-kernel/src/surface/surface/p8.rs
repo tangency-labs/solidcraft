@@ -21,6 +21,8 @@
 //! upstream makes them again for every check. The curves are a function of the surface
 //! value, the domain and the kernel's tolerances, so a hit gives what a fresh build
 //! gives; `Kernel::memoize_curve_caches` turns it off with the curve cache memo.
+//! The partial coincidence check distinguishes cones and tori by their analytic
+//! definitions, including at a contact where the second-order shapes agree.
 //! [`SpGlobalSolver::local_solve_branch`] counts the leaves it solves or skips without
 //! an enclosure excluding them ([`SpGlobalSolver::leaves_solved`], #23057).
 //!
@@ -108,7 +110,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{line_closest_point, line_plane_intersect_uv};
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{GlobalSolve, SolutionRequested, SolveRequest, SolverOperation};
-use crate::geom::interval_vector::{cross, norm};
+use crate::geom::interval_vector::{cross, dot};
 use crate::geom::local_solve_nd::TerminationReason;
 use crate::geom::polar_box::{PolarBox, PolarBoxState};
 use crate::geom::solution_array::{
@@ -525,13 +527,12 @@ fn boundary_intersections(
 /// A regular cone's rulings preclude a shared open patch with a torus. This also covers
 /// cylinders: their rulings are parallel to the axis. For a cone, the direction of each
 /// ruling has a unit axial component and a radial component in the placement's XY plane.
-/// The outward-rounded norm of X × Y certifies that this frame defines an axis.
+/// Outward-rounded determinants certify that neither placement collapses its surface.
 ///
-/// Substituting any such line `P + t D` into the torus implicit equation leaves
-/// `|D|^4` as the coefficient of `t^4`: only the squared norm squared contributes
-/// to that degree. Since the axial component has length one, the coefficient is
-/// at least one, even when the contact has matching curvatures. Hence no interval
-/// of a ruling lies on the torus.
+/// In the torus frame the ruling is still a line `P + t D` with `D != 0`.
+/// Substitution into the torus implicit equation leaves `|D|^4` as the coefficient
+/// of `t^4`. The coefficient stays positive when the contact has matching curvatures,
+/// so no interval of a ruling lies on the torus.
 fn cone_and_torus_are_distinct(a: &Surface, b: &Surface) -> bool {
     let (cone, torus) = match (a.kind(), b.kind()) {
         (SurfaceKind::Cone(c), SurfaceKind::Torus(t))
@@ -541,10 +542,14 @@ fn cone_and_torus_are_distinct(a: &Surface, b: &Surface) -> bool {
     if !(cone.rev.planar_generator && torus.base.planar_generator) {
         return false;
     }
-    let frame = &cone.rev.position;
     let enclosed = |v: Vec3| [v.x, v.y, v.z].map(Ivl::from);
-    let axis_length = norm(cross(enclosed(frame.x_axis()), enclosed(frame.y_axis())));
-    axis_length.is_finite() && axis_length.lo > 0.0
+    [&cone.rev.position, &torus.base.position]
+        .into_iter()
+        .all(|frame| {
+            let normal = cross(enclosed(frame.x_axis()), enclosed(frame.y_axis()));
+            let determinant = dot(normal, enclosed(frame.z_axis()));
+            determinant.is_finite() && determinant.mig() > 0.0
+        })
 }
 
 /// Not upstream: a cone (a cylinder is a cone of semi-angle 0) or a sphere as the points
