@@ -142,6 +142,10 @@ pub(crate) fn toggle_menu(app: &mut SolveApp, target: Target) {
         Target::Navigation => "status:navigation",
         _ => return,
     };
+    if app.viewport.context_menu.is_some() && app.menu.target == target {
+        crate::context_menu::close(app);
+        return;
+    }
     let button = solidcraft_ui_registry::rect_of(handle).unwrap_or(egui::Rect::ZERO);
     crate::context_menu::toggle_for(app, button, button.right_top(), target);
 }

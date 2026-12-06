@@ -31,6 +31,7 @@ pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink, spoken:
             let mut right = r.right() - t.space_6;
             for node in children {
                 match &node.kind {
+                    NodeKind::Action(action) if action.availability == Availability::Hidden => {}
                     NodeKind::Action(action) => {
                         let (button, clicked) = menu_button(ui, right, node, action, spoken);
                         if clicked
