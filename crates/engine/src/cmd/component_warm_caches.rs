@@ -676,7 +676,7 @@ pub fn warm_linked_caches_silently(s: &mut Session, include_active: &AtomicBool,
         if !exclude.is_empty() && exclude.contains(&canonical_key(&entry.abs)) {
             continue;
         }
-        if solidcraft_io::inspect_design_cache_status(&entry.shown) == Ok(DesignCacheStatus::NeedsWarm)
+        if matches!(solidcraft_io::inspect_design_cache_status(&entry.shown), Ok(DesignCacheStatus::NeedsWarm))
             && check_writable_target(&entry.shown, &entry.abs).is_ok()
         {
             any_dep_needs = true;
@@ -691,7 +691,8 @@ pub fn warm_linked_caches_silently(s: &mut Session, include_active: &AtomicBool,
             solidcraft_io::is_design_path(raw) && solidcraft_io::vfs::remote(raw).is_none() && {
                 let abs = absolute(Path::new(raw));
                 let shown = abs.to_string_lossy();
-                solidcraft_io::inspect_design_cache_status(&shown) == Ok(DesignCacheStatus::NeedsWarm) && check_writable_target(&shown, &abs).is_ok()
+                matches!(solidcraft_io::inspect_design_cache_status(&shown), Ok(DesignCacheStatus::NeedsWarm))
+                    && check_writable_target(&shown, &abs).is_ok()
             }
         });
 
