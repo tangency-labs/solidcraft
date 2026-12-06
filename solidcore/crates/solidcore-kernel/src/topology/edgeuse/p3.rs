@@ -3266,6 +3266,7 @@ pub(crate) fn cover_joined_faces(
     e: EdgeId,
     faces: &[FaceId],
 ) -> Result<()> {
+    k.work_counters.add_cover_joined_faces_call();
     let mut trimmed: Vec<FaceId> = Vec::new();
     for &x in &b.edge(e)?.edgeuses {
         if b.edgeuse(x)?.uv_trim_curve.is_none() {
@@ -3887,10 +3888,12 @@ pub fn curve_face_gap_bound(
     let enough = within / (1.0 + 4.0 * f64::EPSILON) - slack;
     // (#21124: a corner patch of a round's ball answers in closed form where its witness shows
     // the gap within `enough`; the bisection below is the answer otherwise, unchanged)
-    if let Some(surface) = b.face(f)?.surface.as_ref() {
+    let face = b.face(f)?;
+    if let Some(surface) = face.surface.as_ref() {
         let (shown, pieces) = crate::query::ball_patch_gap::ball_patch_gap_bound(
             k,
             surface,
+            &face.uv_domain,
             bs,
             [ivl.min(), ivl.max()],
             [enough, over],

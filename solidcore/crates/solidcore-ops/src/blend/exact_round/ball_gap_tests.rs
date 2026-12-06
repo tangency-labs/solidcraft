@@ -194,6 +194,11 @@ fn sampled_gap(k: &Kernel, surface: &KSurface, curve: &BSplineCurve, samples: us
     most
 }
 
+/// A face domain that holds the net's whole box.
+fn everywhere() -> solidcore::geom::extent2d::Extent2d {
+    solidcore::geom::extent2d::Extent2d::from_bounds(-1.0e9, -1.0e9, 1.0e9, 1.0e9)
+}
+
 fn interval(curve: &BSplineCurve) -> [f64; 2] {
     let (knots, _) = curve.knots(None).unwrap();
     [knots[0], *knots.last().unwrap()]
@@ -217,9 +222,15 @@ fn a_patchs_own_sides_are_within_the_tolerance_in_a_few_pieces() {
         let (knots, h) =
             arc_spline(c, radius, at(c, radius, dirs[i]), at(c, radius, dirs[j])).unwrap();
         let curve = spline(&knots, &h, c, 1.0);
-        let (bound, pieces) =
-            ball_patch_gap_bound(&k, &s, &curve, interval(&curve), [2.0e-7, f64::INFINITY])
-                .unwrap();
+        let (bound, pieces) = ball_patch_gap_bound(
+            &k,
+            &s,
+            &everywhere(),
+            &curve,
+            interval(&curve),
+            [2.0e-7, f64::INFINITY],
+        )
+        .unwrap();
         let bound = bound.expect("a side of the patch is shown within the tolerance");
         assert!(bound <= 2.0e-7, "bound {bound}");
         assert!(pieces <= 12, "pieces {pieces}");
@@ -231,6 +242,50 @@ fn a_patchs_own_sides_are_within_the_tolerance_in_a_few_pieces() {
             "side {i}-{j}: bound {bound} below the sampled gap {seen}"
         );
     }
+}
+
+/// A face whose parameters are the half of the net's box (a face split on the same net): the
+/// bound measures the gap to that half, so a side of the patch off the half is not shown within
+/// the tolerance by its being on the net, and a side in the half still is.
+#[test]
+fn a_face_on_half_of_the_net_is_measured_to_that_half() {
+    use solidcore::geom::extent2d::Extent2d;
+    let k = Kernel::default();
+    let c = [1.0, -2.0, 3.0];
+    let radius = 2.0;
+    let dirs = [
+        unit([1.0, 0.1, 0.0]),
+        unit([0.0, 1.0, 0.2]),
+        unit([0.1, 0.0, 1.0]),
+    ];
+    let s = patch(&k, c, radius, dirs);
+    let half = Extent2d::from_bounds(0.0, 0.0, 0.5, 1.0);
+    let (mut inside, mut refused) = (0, 0);
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let (knots, h) =
+            arc_spline(c, radius, at(c, radius, dirs[i]), at(c, radius, dirs[j])).unwrap();
+        let curve = spline(&knots, &h, c, 1.0);
+        let target = [2.0e-7, f64::INFINITY];
+        let (whole, _) =
+            ball_patch_gap_bound(&k, &s, &everywhere(), &curve, interval(&curve), target).unwrap();
+        assert!(whole.is_some(), "side {i}-{j} of the whole patch");
+        let (part, _) =
+            ball_patch_gap_bound(&k, &s, &half, &curve, interval(&curve), target).unwrap();
+        if part.is_some() {
+            inside += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    // (one side of the triangle is the half's edge u = 0; the others leave the half)
+    assert_eq!((inside, refused), (1, 2));
+    // a domain off the box, or empty: no answer
+    let off = Extent2d::from_bounds(2.0, 2.0, 3.0, 3.0);
+    let (knots, h) = arc_spline(c, radius, at(c, radius, dirs[0]), at(c, radius, dirs[1])).unwrap();
+    let curve = spline(&knots, &h, c, 1.0);
+    let (none, _) =
+        ball_patch_gap_bound(&k, &s, &off, &curve, interval(&curve), [1.0, f64::INFINITY]).unwrap();
+    assert!(none.is_none());
 }
 
 /// A side lifted off the sphere by a known offset: the bound majorizes the gap (the offset along
@@ -255,9 +310,15 @@ fn the_bound_majorizes_a_lifted_side_and_refuses_one_past_the_tolerance() {
     ] {
         let curve = spline(&knots, &h, c, 1.0 + lift);
         let gap = radius * lift;
-        let (bound, _) =
-            ball_patch_gap_bound(&k, &s, &curve, interval(&curve), [2.0e-7, f64::INFINITY])
-                .unwrap();
+        let (bound, _) = ball_patch_gap_bound(
+            &k,
+            &s,
+            &everywhere(),
+            &curve,
+            interval(&curve),
+            [2.0e-7, f64::INFINITY],
+        )
+        .unwrap();
         assert_eq!(bound.is_some(), within, "lift {lift}: {bound:?}");
         if let Some(b) = bound {
             assert!(b >= gap * (1.0 - 1.0e-9), "bound {b} below the gap {gap}");
@@ -331,9 +392,15 @@ fn the_bound_majorizes_the_sampled_gap_of_random_arcs() {
         };
         let lift = [0.0, 1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6][(rng.next() * 5.0) as usize];
         let curve = spline(&knots, &h, c, 1.0 + lift * (rng.next() * 2.0 - 1.0));
-        let (bound, _) =
-            ball_patch_gap_bound(&k, &s, &curve, interval(&curve), [1.0e-3, f64::INFINITY])
-                .unwrap();
+        let (bound, _) = ball_patch_gap_bound(
+            &k,
+            &s,
+            &everywhere(),
+            &curve,
+            interval(&curve),
+            [1.0e-3, f64::INFINITY],
+        )
+        .unwrap();
         let Some(b) = bound else { continue };
         answered += 1;
         let seen = sampled_gap(&k, &s, &curve, 300);
@@ -418,8 +485,15 @@ fn gap_work(k: &Kernel, b: &Brep) -> GapWork {
                 .unwrap();
             w.bisection_time += t.elapsed();
             let t = std::time::Instant::now();
-            let (shown, after) =
-                ball_patch_gap_bound(k, surface, bs, range, [enough, f64::INFINITY]).unwrap();
+            let (shown, after) = ball_patch_gap_bound(
+                k,
+                surface,
+                &b.face(f).unwrap().uv_domain,
+                bs,
+                range,
+                [enough, f64::INFINITY],
+            )
+            .unwrap();
             w.closed_time += t.elapsed();
             w.bisection_pieces += before;
             w.closed_pieces += after;

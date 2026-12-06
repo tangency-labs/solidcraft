@@ -31,7 +31,8 @@
 //!
 //! over the Bernstein coefficients `G_m` of `X H_w - H X_w` and `D_m` of `X_w H_w` (the basis
 //! is non-negative with sum 1), where `min_m D_m > 0`. Every coefficient is an outward-rounded
-//! interval ([`Ivl`]) from the stored data, each point first moved by the piece's first point
+//! interval ([`Ivl`]) from the stored data (the curve's control points as the NURB holds them, the
+//! net's from its NURB), each point first moved by the piece's first point
 //! (which changes no difference). A piece whose bound is above the target is halved, down to
 //! [`MAX_DEPTH`], within [`MAX_PIECES`]: the witness' error falls as `h^(r + 1)`, not `h^2`.
 //!
@@ -64,6 +65,7 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::math::{NOW, NOZ};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -451,7 +453,7 @@ fn free_collapsed_parameter(patch: &Patch<'_>, uvs: &mut [Point2]) {
                 .flat_map(|d| [n.checked_sub(d), Some(n + d)])
                 .flatten()
                 .find(|&m| m < uvs.len() && !free.get(m).copied().unwrap_or(true));
-            if let (Some(m), true) = (donor, true) {
+            if let Some(m) = donor {
                 let from = uvs.get(m).copied();
                 if let (Some(from), Some(w)) = (from, uvs.get_mut(n)) {
                     if *along_u {
@@ -465,6 +467,31 @@ fn free_collapsed_parameter(patch: &Patch<'_>, uvs: &mut [Point2]) {
     }
 }
 
+/// The curve's NURB as stored: its knots and homogeneous control points `(x w, y w, z w, w)` as
+/// the kernel holds them and evaluates them, not divided by the weights and multiplied again
+/// (which would move each coordinate by a few ulps that the bound would not count). `None` for a
+/// curve without NURB data, of degree 0, with knots that do not number its points plus its order,
+/// or with a weight not positive and finite.
+fn stored_curve(c: &BSplineCurve) -> Option<NurbsCurve> {
+    let nurb = c.nurb.as_ref()?;
+    let u = nurb.knots().to_vec();
+    let cpts = nurb.cpts();
+    let (p, n) = (c.degree().ok()?, cpts.len());
+    if p < 1 || u.len() != n + p + 1 {
+        return None;
+    }
+    let mut pw = Vec::with_capacity(4 * n);
+    for cp in cpts {
+        let w = if cp.w == NOW { 1.0 } else { cp.w };
+        let z = if cp.z == NOZ { 0.0 } else { cp.z };
+        if !(w > 0.0 && w.is_finite() && cp.x.is_finite() && cp.y.is_finite() && z.is_finite()) {
+            return None;
+        }
+        pw.extend_from_slice(&[cp.x, cp.y, z, w]);
+    }
+    Some(NurbsCurve { p, n, u, pw })
+}
+
 /// A proved bound on the distance from `curve` over `range` to the ball patch `surface`, when
 /// it is at most `enough` (and `over`), with the number of pieces bounded; `(None, n)` where
 /// the structure is not met or the bound is not reached within the pieces allowed (the caller
@@ -476,6 +503,7 @@ fn free_collapsed_parameter(patch: &Patch<'_>, uvs: &mut [Point2]) {
 pub fn ball_patch_gap_bound(
     k: &Kernel,
     surface: &Surface,
+    face_domain: &Extent2d,
     curve: &BSplineCurve,
     [lo, hi]: [f64; 2],
     [enough, over]: [f64; 2],
@@ -493,7 +521,7 @@ pub fn ball_patch_gap_bound(
     let Some(patch) = bezier_patch(&net) else {
         return Ok(none);
     };
-    let Ok(cn) = NurbsCurve::of(curve) else {
+    let Some(cn) = stored_curve(curve) else {
         return Ok(none);
     };
     let d = cn.p;
@@ -514,7 +542,20 @@ pub fn ball_patch_gap_bound(
         return Ok(none);
     }
     let surface = surface.clone_for_evaluation()?;
-    let domain = Extent2d::from_bounds(patch.u[0], patch.v[0], patch.u[1], patch.v[1]);
+    // (the witness lies in the face's part of the net's box: the gap to a face whose parameters
+    // are a part of the net's is not the gap to the whole patch)
+    let win_u = [
+        patch.u[0].max(face_domain.u_min()),
+        patch.u[1].min(face_domain.u_max()),
+    ];
+    let win_v = [
+        patch.v[0].max(face_domain.v_min()),
+        patch.v[1].min(face_domain.v_max()),
+    ];
+    if !(win_u[0] < win_u[1] && win_v[0] < win_v[1]) {
+        return Ok(none);
+    }
+    let domain = Extent2d::from_bounds(win_u[0], win_v[0], win_u[1], win_v[1]);
     let evaluated = Curve::from(curve.clone_exact());
     // (the nearest point of the curve's point at `t` from `guess`: only the witness' quality
     // depends on it)
@@ -572,10 +613,10 @@ pub fn ball_patch_gap_bound(
     let mut pieces = 0_usize;
     while let Some(piece) = stack.pop() {
         k.check_cancelled(OP)?;
-        pieces += 1;
-        if pieces > MAX_PIECES {
+        if pieces >= MAX_PIECES {
             return Ok((None, pieces));
         }
+        pieces += 1;
         let [ta, tb] = piece.range;
         // the witness: the nearest points at the nodes, a polynomial through them
         let mut uvs: Vec<Point2> = Vec::with_capacity(nodes.len());
@@ -598,14 +639,8 @@ pub fn ball_patch_gap_bound(
             match (interpolate(&nodes, &us), interpolate(&nodes, &vs)) {
                 (Some(cu), Some(cv)) => {
                     // (clamped into the box: the witness is in the patch)
-                    let cu: Vec<f64> = cu
-                        .iter()
-                        .map(|&x| x.max(patch.u[0]).min(patch.u[1]))
-                        .collect();
-                    let cv: Vec<f64> = cv
-                        .iter()
-                        .map(|&x| x.max(patch.v[0]).min(patch.v[1]))
-                        .collect();
+                    let cu: Vec<f64> = cu.iter().map(|&x| x.max(win_u[0]).min(win_u[1])).collect();
+                    let cv: Vec<f64> = cv.iter().map(|&x| x.max(win_v[0]).min(win_v[1])).collect();
                     piece_bound(&patch, &piece.points, &cu, &cv)
                 }
                 _ => None,
