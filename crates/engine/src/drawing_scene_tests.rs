@@ -13,6 +13,7 @@ use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{NoPictures, ObjectKind};
 use solidcraft_geom::pixel_grid::GridWindow;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::*;
 use crate::schema::drawing_scene::{SheetPaperScene, SheetSceneResult};
@@ -1212,6 +1213,22 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     assert!(!extract(&mut s, sheet).unwrap().stale.is_empty());
     assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a click draws the view first");
     assert!(s.drawing_scenes.projections > projections);
+    // A drawing held until it is updated keeps the lines it shows, for a click and under the
+    // pointer alike, as nothing will draw it meanwhile.
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [300, 200, 0], "operation": "new"}));
+    let d = s.drawing("test").unwrap().clone();
+    assert!(super::held(&s, &d), "the test needs a held drawing");
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, under the pointer");
+    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, for a click");
+    // Updating the held drawing draws its views again: the sheet's drawn serial moves, so a line
+    // picked before it is picked again.
+    let before = drawn_serial(&s);
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    assert_ne!(drawn_serial(&s), before, "a view drawn again moves the serial");
 }
 
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
@@ -6053,6 +6070,140 @@ fn automatic_scene_groups(scene: &Scene, view: u64) -> Vec<Group> {
     scene.groups.iter().filter(|group| group.kind == ObjectKind::CentreMark && group.object == view).cloned().collect()
 }
 
+/// The automatic centre lines a view's rule draws: its automatic groups of one straight stroke.
+fn automatic_lines(scene: &Scene, view: u64) -> Vec<[Vec2; 2]> {
+    automatic_scene_groups(scene, view)
+        .iter()
+        .filter_map(|group| match group.items.as_slice() {
+            [Item::Stroke { path, pattern: Some(_), .. }] => match path.as_slice() {
+                [Seg2::Line { a, b }] => Some([*a, *b]),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where view `view` draws model point `p` on the settled sheet.
+fn paper_of(s: &Session, sheet: u64, view: u64, p: Vec3) -> Vec2 {
+    let d = s.drawing("test").unwrap().clone();
+    let centre = views_on(s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == view).unwrap().2;
+    s.drawing_scenes.views[&view].drawn.frame.unwrap().to_paper(p) + centre
+}
+
+/// The one automatic centre line of `view` runs from model point `a` to `b` as the view draws them,
+/// 2 mm further at each end.
+fn assert_one_axis_line(s: &mut Session, sheet: u64, view: u64, a: Vec3, b: Vec3) {
+    let scene = settled(s, sheet).scene;
+    let lines = automatic_lines(&scene, view);
+    assert_eq!(lines.len(), 1, "one centre line: {lines:?}");
+    let (pa, pb) = (paper_of(s, sheet, view, a), paper_of(s, sheet, view, b));
+    let way = (pb - pa) * (1.0 / (pb - pa).len());
+    let want = [pa - way * 2.0, pb + way * 2.0];
+    let [p, q] = lines[0];
+    let near = |x: Vec2, y: Vec2| x.dist(y) < 1e-9;
+    assert!((near(p, want[0]) && near(q, want[1])) || (near(p, want[1]) && near(q, want[0])), "{:?} vs {want:?}", lines[0]);
+    assert_eq!(bytes(&scene), bytes(&built(s, sheet).scene), "the accepted scene is the one-shot one");
+}
+
+/// A shaft along X: radius 10, from x 0 to 80, its body `Shaft`.
+fn shaft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 80, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft", "operation": "new"}));
+    s
+}
+
+/// A shaft seen from the side draws one centre line along its axis, overshooting each end; the
+/// front and the top both see it side-on, and neither draws a centre mark.
+#[test]
+fn a_shafts_side_view_draws_one_centre_line_along_its_axis() {
+    let (mut s, sheet, [front, top]) = front_and_top_of(shaft());
+    for view in [front, top] {
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
+    }
+    for view in [front, top] {
+        assert_one_axis_line(&mut s, sheet, view, Vec3::new(0.0, 0.0, 0.0), Vec3::new(80.0, 0.0, 0.0));
+        assert_eq!(automatic_scene_groups(&settled(&mut s, sheet).scene, view).len(), 1, "a line and no mark");
+    }
+}
+
+/// A stepped shaft's two diameters on one axis share one centre line over their whole length.
+#[test]
+fn a_stepped_shaft_shares_one_centre_line() {
+    let mut s = shaft();
+    let step = json!({"radius": 6, "height": 30, "base": [80, 0, 0], "axis": "X", "operation": "join", "targets": ["Shaft"]});
+    run(&mut s, "solid.cylinder", step);
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    assert_one_axis_line(&mut s, sheet, front, Vec3::new(0.0, 0.0, 0.0), Vec3::new(110.0, 0.0, 0.0));
+}
+
+/// A hole seen end-on keeps its centre mark and draws no line; the top sees it from the side and
+/// draws its centre line through the block, and so does a section view cut along its axis.
+#[test]
+fn a_hole_seen_side_on_draws_its_centre_line_and_end_on_its_mark() {
+    let (mut s, sheet, front, _, _) = holed();
+    let top = s.drawing("test").unwrap().views.iter().find(|v| v.id != front).unwrap().id;
+    let section = add_full_section(&mut s, front, 50.0);
+    for view in [front, top, section] {
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
+    }
+    let scene = settled(&mut s, sheet).scene;
+    assert_eq!((automatic_scene_groups(&scene, front).len(), automatic_lines(&scene, front).len()), (1, 0), "end-on: a mark, no line");
+    for view in [top, section] {
+        assert_one_axis_line(&mut s, sheet, view, Vec3::new(50.0, 0.0, 10.0), Vec3::new(50.0, 50.0, 10.0));
+    }
+}
+
+/// Excluding a rim of one shaft drops that shaft's centre line only; including it brings it back.
+#[test]
+fn excluding_a_shafts_rim_drops_its_centre_line_only() {
+    let mut s = shaft();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 60, "base": [0, 0, 40], "axis": "X", "body_name": "Pin", "operation": "new"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let view = ids::encode(front);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true}));
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 2);
+    let excluded = run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [0.0, 7.0710678118654755, 7.0710678118654755]}));
+    assert_eq!(excluded["exclusions"][0]["status"], "ok", "{excluded}");
+    assert_one_axis_line(&mut s, sheet, front, Vec3::new(0.0, 0.0, 40.0), Vec3::new(60.0, 0.0, 40.0));
+    let reference = excluded["exclusions"][0]["reference"].clone();
+    run(&mut s, "drawing.auto_center_mark.include", json!({"view": view, "reference": reference}));
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 2);
+}
+
+/// A turned view turns the centre line with its shaft: it stays on the axis as the view draws it.
+#[test]
+fn a_turned_view_keeps_its_centre_line_on_the_axis() {
+    let (mut s, sheet, [front, _]) = front_and_top_of(shaft());
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    for degrees in [30.0, 90.0] {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": degrees}}));
+        assert_one_axis_line(&mut s, sheet, front, Vec3::new(0.0, 0.0, 0.0), Vec3::new(80.0, 0.0, 0.0));
+    }
+}
+
+/// Shafts of hostile sizes draw their line or say why, and never panic.
+#[test]
+fn hostile_shaft_sizes_never_panic() {
+    for (radius, height) in [(1e-4, 1e-4), (1e-3, 5e4), (4e4, 1e-3), (1e5, 1e5)] {
+        let mut s = Session::default();
+        let made = s.execute(
+            "solid.cylinder",
+            &json!({"radius": radius, "height": height, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft", "operation": "new"}),
+        );
+        if made.is_err() {
+            continue;
+        }
+        let (mut s, sheet, [front, top]) = front_and_top_of(s);
+        for view in [front, top] {
+            run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": true}));
+        }
+        let scene = settled(&mut s, sheet).scene;
+        assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene), "{radius} {height}");
+    }
+}
+
 #[test]
 fn automatic_marks_follow_only_the_accepted_view_job() {
     let (mut s, sheet, front, _, _) = holed();
@@ -8625,8 +8776,9 @@ fn automatic_marks_skip_flat_views_but_scan_ordinary_views() {
     let base =
         ids::decode(run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:2","position_mm":[100,150]}))["view"].as_str().unwrap())
             .unwrap();
-    assert!(automatic_mark_candidates(&s, flat).unwrap().is_empty());
-    assert!(!automatic_mark_candidates(&s, base).unwrap().is_empty());
+    let (marks, lines) = automatic_mark_candidates(&s, flat).unwrap();
+    assert!(marks.is_empty() && lines.is_empty());
+    assert!(!automatic_mark_candidates(&s, base).unwrap().0.is_empty());
     run(&mut s, "drawing.auto_center_mark.set", json!({"view":ids::encode(base),"enabled":true}));
     assert!(s.execute("drawing.auto_center_mark.set", &json!({"view":ids::encode(flat),"enabled":true})).is_err());
     // A previously saved rule can remain when a view becomes flat.
