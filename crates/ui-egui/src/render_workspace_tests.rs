@@ -8761,7 +8761,7 @@ fn shot_card_export_uses_the_named_completed_image_and_never_the_selected_global
 
     h.step(&json!({"click":{"handle":"render:shots:setup:Front"},"button":"right"})).unwrap();
     h.step(&json!({"click":{"handle":"render:shots:delete:Front"}})).unwrap();
-    assert!(h.app.render_workspace.view.inspector.pending.is_some(), "card deletion goes through the guarded confirmation");
+    assert!(inspector::confirmation_open(&h.app), "card deletion goes through the guarded confirmation");
     assert!(h.app.session.doc.render.setups.contains_key("Front"), "clicking Delete alone must not change the document");
 }
 
