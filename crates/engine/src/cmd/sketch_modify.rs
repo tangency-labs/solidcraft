@@ -4,8 +4,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use cad_values::{Plane, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::ProfileSel;
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within};
 
@@ -396,6 +396,8 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
             if pts.len() < 2 {
                 return Err(bad(cmd, "a circle needs two points to split at"));
             }
+            // An arc has no radius of its own for a pattern relation to follow (#27474).
+            sk.release_pattern_radius(ci);
             let mut chain = pts.clone();
             if let Some(f) = pts.first() {
                 chain.push(*f);
