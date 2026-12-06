@@ -2229,7 +2229,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         for d in &mut out.buttons {
             let deferred = d.deferred.take();
             if let Some(b) = panels.plugin_button(d) {
-                let _ = d.response.clone().backing_on_hover_text(&b.name);
+                let _ = plugin_tooltip(app, d.response.clone(), b);
                 if d.split.as_ref().is_some_and(|arrow| arrow.clicked()) {
                     out.actions.push(ribbon::Action::Run { id: b.id.clone(), rect: d.whole, place: ribbon::Place::Button });
                 }
@@ -2813,6 +2813,28 @@ fn menu_drop(
 /// where present; other commands intentionally show only their name and registered shortcut.
 /// The command's icon in a ribbon tooltip.
 const TOOLTIP_ICON: f32 = 32.0;
+
+/// A plugin command's tooltip, laid out as a built-in command's: its icon and name, then its
+/// description (left out with the tool descriptions, Preferences › Layout › Tooltips). A button
+/// without a description (a group's) keeps its name alone.
+fn plugin_tooltip(app: &SolveApp, response: egui::Response, button: &crate::plugin_menu::RibbonButton) -> egui::Response {
+    let Some(description) = button.description.as_deref().filter(|_| app.preferences.ribbon_help) else {
+        return response.backing_on_hover_text(&button.name);
+    };
+    response.backing_on_hover_ui(|ui| {
+        let t = Tokens::get();
+        let name_width = ui.painter().layout_no_wrap(button.name.clone(), crate::ui_kit::type_face::semibold(t.font_heading), t.text).size().x;
+        ui.set_width(280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + 12.0));
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(vec2(TOOLTIP_ICON, TOOLTIP_ICON), Sense::hover());
+            crate::icons::paint_icon(ui.painter(), icon, &button.icon, 1.0);
+            ui.add_space(4.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(name_width, 20.0), Sense::hover());
+            ribbon::text(ui, rect.center(), &button.name, t.font_heading, t.text, true);
+        });
+        ui.add(egui::Label::new(description).wrap());
+    })
+}
 
 fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft_engine::CommandSpec, disabled: Option<&str>) -> egui::Response {
     if let Some(hint) = persistent_hint(app, command, disabled.is_none() && response.enabled() && command.info(&app.session).enabled) {
