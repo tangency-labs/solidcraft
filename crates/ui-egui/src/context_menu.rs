@@ -4313,7 +4313,6 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(item) = crate::pen_wheel::show(app, ctx, at, &list) {
             run_item(app, &item, at);
         }
-        // More… shows the list from the next frame on.
         app.menu.shown = false;
         return;
     }

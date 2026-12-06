@@ -16,7 +16,7 @@ const SLOTS: usize = 8;
 pub(crate) const EDITABLE_SLOTS: usize = SLOTS - 1;
 /// Travel shorter than this leaves the wheel open for a tap.
 const DEAD_ZONE: f32 = 36.0;
-/// The ring's hole, where a tap closes the wheel.
+/// The centre closes the root wheel on a tap and goes Back in inner rings.
 const HOLE: f32 = 56.0;
 /// The More wedge opens categories or the next page.
 pub(crate) const MORE: &str = "ui.penWheelMore";
