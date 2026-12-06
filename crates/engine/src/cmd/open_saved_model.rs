@@ -26,7 +26,11 @@ const LABEL: &str = "Keep Saved Model";
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
 /// How many rim points of a face its inside points are spread towards.
-const MAX_SPREAD: usize = 6;
+const MAX_SPREAD: usize = 4;
+/// How many nearby members a point is put to the exact solve against, one at a time, before all.
+const NEAREST: usize = 4;
+/// How many rings of grid cells around a point are searched for nearby members.
+const MAX_RINGS: i64 = 2;
 
 /// How the rebuilt body `rebuilt` differs from `saved`, in plain words; `None` when it is the
 /// same shape within tolerance.
@@ -78,14 +82,143 @@ fn edge_points(body: &solidcraft_kernel::Body, edge: usize) -> Vec<[f64; 3]> {
     [0.25, 0.5, 0.75].into_iter().filter_map(|f| curve.point(t0 + f * (t1 - t0))).filter(|p| p.is_finite()).map(|p| [p.x, p.y, p.z]).collect()
 }
 
-/// Whether `p` lies within `tol` of `body`'s `faces` (as trimmed) or `edges` (over their
-/// intervals), by the kernel's exact closest-point solve. A solve that finds nothing or fails
-/// cannot tell, and is taken as lying on it: only a measured distance says a shape changed.
-fn lies_on(body: &solidcraft_kernel::Body, faces: &[usize], edges: &[usize], p: [f64; 3], tol: f64) -> bool {
-    match body.closest_to_point(faces, edges, p) {
-        Ok(Some(c)) => !(c.distance > tol + BASE_TOL),
-        _ => true,
+/// What a point is measured against: the faces (as trimmed) or the edges (over their intervals)
+/// of one body, with each member's sample points in a grid. A point is put to the exact solve
+/// against the members with samples nearest it first, one at a time, and against all of them
+/// only when none of those holds it: a body that matches costs a few solves a point, however
+/// many members it has, and the answer is always the exact solve's.
+struct Target<'a> {
+    body: &'a solidcraft_kernel::Body,
+    faces: bool,
+    members: usize,
+    cell: f64,
+    grid: std::collections::HashMap<[i64; 3], Vec<(usize, [f64; 3])>>,
+}
+
+impl<'a> Target<'a> {
+    fn faces(body: &'a solidcraft_kernel::Body, edges_of: &[Vec<usize>]) -> Target<'a> {
+        let samples = (0..body.face_count()).map(|f| (f, face_marks(body, f, edges_of))).collect();
+        Target::with(body, true, body.face_count(), samples)
     }
+
+    fn edges(body: &'a solidcraft_kernel::Body) -> Target<'a> {
+        let samples = (0..body.edge_count()).map(|e| (e, edge_points(body, e))).collect();
+        Target::with(body, false, body.edge_count(), samples)
+    }
+
+    fn with(body: &'a solidcraft_kernel::Body, faces: bool, members: usize, samples: Vec<(usize, Vec<[f64; 3]>)>) -> Target<'a> {
+        let points: Vec<(usize, [f64; 3])> = samples.into_iter().flat_map(|(m, ps)| ps.into_iter().map(move |p| (m, p))).collect();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for (_, p) in &points {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        // About one sample a cell over the samples' box.
+        let extent = (0..3).map(|k| hi[k] - lo[k]).filter(|d| d.is_finite()).fold(0.0_f64, f64::max);
+        let cell = (extent / (points.len().max(1) as f64).cbrt()).max(1e-3);
+        let mut grid: std::collections::HashMap<[i64; 3], Vec<(usize, [f64; 3])>> = std::collections::HashMap::new();
+        for (m, p) in points {
+            grid.entry(key(p, cell)).or_default().push((m, p));
+        }
+        Target { body, faces, members, cell, grid }
+    }
+
+    /// The members with samples nearest `p`, nearest first: those in the cells around it, a
+    /// ring at a time, until [`NEAREST`] are found or [`MAX_RINGS`] rings are searched.
+    fn near(&self, p: [f64; 3]) -> Vec<usize> {
+        let c = key(p, self.cell);
+        let mut found: Vec<(f64, usize)> = Vec::new();
+        for ring in 0..=MAX_RINGS {
+            for dx in -ring..=ring {
+                for dy in -ring..=ring {
+                    for dz in -ring..=ring {
+                        if dx.abs().max(dy.abs()).max(dz.abs()) != ring {
+                            continue;
+                        }
+                        for (m, q) in self.grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]).into_iter().flatten() {
+                            found.push((dist(p, *q), *m));
+                        }
+                    }
+                }
+            }
+            let mut members: Vec<usize> = found.iter().map(|(_, m)| *m).collect();
+            members.sort_unstable();
+            members.dedup();
+            if members.len() >= NEAREST {
+                break;
+            }
+        }
+        found.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut out = Vec::new();
+        for (_, m) in found {
+            if !out.contains(&m) {
+                out.push(m);
+                if out.len() >= NEAREST {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `p` lies within `tol` of the body's faces or edges, by the kernel's exact
+    /// closest-point solve. A solve that finds nothing or fails cannot tell, and is taken as lying
+    /// on it: only a measured distance says a shape changed.
+    fn holds(&self, p: [f64; 3], tol: f64) -> bool {
+        #[cfg(test)]
+        PROBES.with(|n| n.set(n.get() + 1));
+        let solve = |members: &[usize]| -> Option<bool> {
+            #[cfg(test)]
+            SOLVES.with(|n| n.set(n.get() + 1));
+            let found = if self.faces { self.body.closest_to_point(members, &[], p) } else { self.body.closest_to_point(&[], members, p) };
+            match found {
+                Ok(Some(c)) => Some(!(c.distance > tol + BASE_TOL)),
+                _ => None,
+            }
+        };
+        for m in self.near(p) {
+            if solve(&[m]) != Some(false) {
+                return true;
+            }
+        }
+        let all: Vec<usize> = (0..self.members).collect();
+        solve(&all) != Some(false)
+    }
+}
+
+fn key(p: [f64; 3], cell: f64) -> [i64; 3] {
+    let k = |x: f64| (x / cell).floor().clamp(-1e15, 1e15) as i64;
+    [k(p[0]), k(p[1]), k(p[2])]
+}
+
+/// Where face `face` of `body` is, for finding it near a point: its edges' points and its
+/// centre put on its surface (not checked on the face: this only orders the exact solves).
+fn face_marks(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>]) -> Vec<[f64; 3]> {
+    let mut marks: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
+    if marks.is_empty() {
+        return marks;
+    }
+    let k = marks.len() as f64;
+    let sum = marks.iter().fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
+    let centre = [sum[0] / k, sum[1] / k, sum[2] / k];
+    let query = solidcraft_kernel::query::Query::of(body);
+    if let Ok(surface) = solidcraft_kernel::query::FaceSurface::of(query.record(), face) {
+        let [[u0, u1], [v0, v1]] = surface.domain();
+        if let Ok(on) = surface.closest_point(centre, [0.5 * (u0 + u1), 0.5 * (v0 + v1)]) {
+            marks.push(on.point);
+        }
+    }
+    marks
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many exact closest-point solves the comparison asked for (tests count them).
+    pub(crate) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many points the comparison put to them.
+    pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An edge of either body held otherwise than the other's in its place, with a point off all the
@@ -96,13 +229,14 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
         let (pa, pb) = (edge_points(a, i), edge_points(b, i));
         !pa.is_empty() && pa.len() == pb.len() && pa.iter().zip(&pb).all(|(p, q)| dist(*p, *q) <= tol + BASE_TOL)
     };
-    let (all_a, all_b): (Vec<usize>, Vec<usize>) = ((0..a.edge_count()).collect(), (0..b.edge_count()).collect());
+    let mut targets: Option<(Target, Target)> = None;
     for i in 0..a.edge_count() {
         if same_place(i) {
             continue;
         }
-        for (from, to, edges) in [(a, b, &all_b), (b, a, &all_a)] {
-            if let Some(p) = edge_points(from, i).into_iter().find(|p| !lies_on(to, &[], edges, *p, tol)) {
+        let (on_a, on_b) = targets.get_or_insert_with(|| (Target::edges(a), Target::edges(b)));
+        for (from, to) in [(a, &*on_b), (b, &*on_a)] {
+            if let Some(p) = edge_points(from, i).into_iter().find(|p| !to.holds(*p, tol)) {
                 return Some(format!("its edge through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
@@ -110,7 +244,7 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
     None
 }
 
-/// Points inside face `face` of `body`, exactly: up to 19 points spread between its centre and
+/// Points inside face `face` of `body`, exactly: up to 13 points spread between its centre and
 /// its edges' points (a quarter, half and three quarters along each), put on its surface and
 /// kept when they lie on the face itself; its edges' points when none does.
 fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
@@ -124,7 +258,7 @@ fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usiz
     let centre = [sum[0] / k, sum[1] / k, sum[2] / k];
     let between = |p: [f64; 3], q: [f64; 3], t: f64| [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2])];
     // The centre, points a third and two thirds of the way from it to rim points spread around
-    // the face, and points between rim points across it: up to 1 + 2 x 6 + 6 guesses.
+    // the face, and points between rim points across it: up to 1 + 2 x 4 + 4 guesses.
     let mut guesses = vec![centre];
     let spread: Vec<usize> = (0..n.min(MAX_SPREAD)).map(|i| i * n / n.min(MAX_SPREAD)).collect();
     for &i in &spread {
@@ -241,16 +375,17 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Opt
 /// off all the other's faces, said in plain words: a face moved or bulging another way.
 fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
     let surface_tol = body_tolerance(a);
-    let mut edges: Option<(Vec<Vec<usize>>, Vec<Vec<usize>>)> = None;
-    let (all_a, all_b): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
+    let mut targets: Option<(Vec<Vec<usize>>, Vec<Vec<usize>>)> = None;
+    let mut on: Option<(Target, Target)> = None;
     for i in 0..a.face_count() {
         let same_place = a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
         if same_place {
             continue;
         }
-        let (edges_a, edges_b) = edges.get_or_insert_with(|| (face_edges(a), face_edges(b)));
-        for (from, from_edges, to, faces) in [(a, &*edges_a, b, &all_b), (b, &*edges_b, a, &all_a)] {
-            if let Some(p) = face_points(from, i, from_edges, tol).into_iter().find(|p| !lies_on(to, faces, &[], *p, tol)) {
+        let (edges_a, edges_b) = targets.get_or_insert_with(|| (face_edges(a), face_edges(b)));
+        let (on_a, on_b) = on.get_or_insert_with(|| (Target::faces(a, edges_a), Target::faces(b, edges_b)));
+        for (from, from_edges, to) in [(a, &*edges_a, &*on_b), (b, &*edges_b, &*on_a)] {
+            if let Some(p) = face_points(from, i, from_edges, tol).into_iter().find(|p| !to.holds(*p, tol)) {
                 return Some(format!("its face through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
@@ -434,4 +569,68 @@ fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &F
     map.retain(|_, new| new.is_some());
     *doc = next;
     Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{PROBES, SOLVES, difference};
+    use crate::Session;
+
+    /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same
+    /// shape with its faces numbered in another order.
+    fn plate(n: usize, reversed: bool) -> Session {
+        let mut s = Session::default();
+        let size = 10.0 * n as f64 + 10.0;
+        s.execute("solid.box", &json!({"body_name": "Plate", "length": size, "width": size, "height": 5})).unwrap();
+        let (seed, dir) = if reversed { (size - 10.0, -1.0) } else { (10.0, 1.0) };
+        s.execute("solid.cylinder", &json!({"radius": 2, "height": 20, "base": [seed, seed, -5], "operation": "cut", "name": "Hole"})).unwrap();
+        s.execute(
+            "solid.pattern.rectangular",
+            &json!({"features": ["Hole"], "dir1": [dir, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, dir, 0], "count2": n, "spacing2": 10}),
+        )
+        .unwrap();
+        s
+    }
+
+    /// The same plate with its faces in another order compares as the same, with a bounded
+    /// number of exact solves a point (the nearest members first), not one against every face.
+    #[test]
+    fn reordered_faces_compare_equal_in_a_few_solves_a_point() {
+        let (a, b) = (plate(12, false), plate(12, true));
+        let (sa, sb) = (a.model.state(), b.model.state());
+        let (pa, pb) = (sa.body("Plate").unwrap(), sb.body("Plate").unwrap());
+        assert!(pa.body.face_count() > 100, "{}", pa.body.face_count());
+        SOLVES.with(|n| n.set(0));
+        PROBES.with(|n| n.set(0));
+        assert_eq!(difference(pa, Some(pb)), None);
+        let (solves, probes) = (SOLVES.with(std::cell::Cell::get), PROBES.with(std::cell::Cell::get));
+        assert!(probes > 0, "the faces come back in another order: points are compared");
+        assert!(solves <= 2 * probes, "{solves} solves for {probes} points");
+    }
+
+    /// Manual timing up to about 2000 reordered faces (44 x 44 holes): `cargo test --profile ci -p solidcraft-engine
+    /// --lib reordered_faces_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual timing of the comparison on a large reordered body"]
+    fn reordered_faces_timing() {
+        for n in [8, 16, 32, 44] {
+            let (a, b) = (plate(n, false), plate(n, true));
+            let (sa, sb) = (a.model.state(), b.model.state());
+            let (pa, pb) = (sa.body("Plate").unwrap(), sb.body("Plate").unwrap());
+            SOLVES.with(|c| c.set(0));
+            PROBES.with(|c| c.set(0));
+            let t = std::time::Instant::now();
+            let same = difference(pa, Some(pb));
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "faces={} ms={ms:.1} probes={} solves={} same={}",
+                pa.body.face_count(),
+                PROBES.with(std::cell::Cell::get),
+                SOLVES.with(std::cell::Cell::get),
+                same.is_none()
+            );
+        }
+    }
 }
