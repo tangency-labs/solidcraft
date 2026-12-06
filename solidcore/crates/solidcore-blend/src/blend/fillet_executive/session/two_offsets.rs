@@ -288,6 +288,36 @@ fn exact_section(faces: [Symmetry; 2], at: Point3, span: f64, tol: f64) -> bool 
     turns || slides()
 }
 
+/// Whether the section across edge `id` (its edge uses `u0`, `u1`) is exact by its faces' kinds
+/// ([`exact_section`]): read at the edge's middle, over its span (a closed edge's ends meet, so
+/// its middle too). `false` for a face of no plane, cylinder, cone, sphere or torus kind.
+fn section_is_exact(
+    k: &Kernel,
+    target: &mut crate::Brep,
+    id: EdgeId,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+) -> Result<bool> {
+    let (Some(a), Some(b)) = (symmetry(target, u0)?, symmetry(target, u1)?) else {
+        return Ok(false);
+    };
+    let interval = target.edge(id)?.interval;
+    let tol = target.tolerance();
+    let o = BinormalOptions::default();
+    let mut point =
+        |t: f64| -> Result<Point3> { Ok(evaluate_binormal(k, target, u0, t, false, &o)?.point) };
+    let (start, at, end) = (
+        point(interval.evaluate(0.0))?,
+        point(interval.evaluate(0.5))?,
+        point(interval.evaluate(1.0))?,
+    );
+    let span = (end - start)
+        .length()
+        .max((at - start).length())
+        .max((end - at).length());
+    Ok(exact_section([a, b], at, span, tol))
+}
+
 /// Whether a tangent chain whose edges' offsets on curves are `members` (in the sizes' frame,
 /// `None` for an edge that keeps its straight section) takes them: one decision for the whole
 /// chain, the same from each of its edges. Every edge has them and they agree: each offset's
@@ -1224,6 +1254,35 @@ impl FilletSession<'_> {
         self.objects.setbacks_routed.truncate(recorded);
         self.objects.setbacks_routed.extend(routed_chains(&routed));
         self.objects.setbacks_kept.extend(kept_here);
+        // (#13710, #25592) a candidate chain whose every edge's section is exact by its faces'
+        // kinds (`section_is_exact`), none between planes, may be one the exact section's
+        // offsets take (`chain_takes_curved`), with the feet at the same distances in closed
+        // form: then it is not routed, decided below from the very offsets that build it. Its
+        // wedges are measured as an unrouted chain's, so that decision is read at the wedge
+        // it is built at. Every other routed chain has no wedge (`wedge_free`).
+        let mut exact_kind = Vec::with_capacity(edges.len());
+        for index in 0..edges.len() {
+            let (Some(&id), Some(&[u0, u1])) = (edges.get(index), uses.get(index)) else {
+                return Err(defect(OP_ALONG, ONE_PER_EDGE));
+            };
+            let exact = routed.get(index).copied().unwrap_or(false)
+                && !between_planes.get(index).copied().unwrap_or(true)
+                && match section_is_exact(k, target, id, u0, u1) {
+                    Ok(exact) => exact,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // a section not read stays routed: no new refusal
+                    Err(_) => false,
+                };
+            exact_kind.push(exact);
+        }
+        let wedge_free: Vec<bool> = (0..edges.len())
+            .map(|index| {
+                routed.get(index).copied().unwrap_or(false)
+                    && !(0..edges.len())
+                        .filter(|&other| chains.get(other) == chains.get(index))
+                        .all(|other| exact_kind.get(other).copied().unwrap_or(false))
+            })
+            .collect();
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
@@ -1254,7 +1313,7 @@ impl FilletSession<'_> {
             if anchored
                 || !closed
                 || knife.get(index).copied().unwrap_or(false)
-                || routed.get(index).copied().unwrap_or(false)
+                || wedge_free.get(index).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -1314,7 +1373,7 @@ impl FilletSession<'_> {
             let planes = |i: &usize| between_planes.get(*i).copied().unwrap_or(false);
             let setbacks = ChamferDefinition::new(size, wedge).map(|c| c.setbacks());
             // (a routed chain holds its setbacks at every station: no wedge to move up)
-            let routed_here = routed.get(index).copied().unwrap_or(false);
+            let routed_here = wedge_free.get(index).copied().unwrap_or(false);
             if let (false, false, Ok([d1, d2])) =
                 (routed_here, on_chain.iter().any(planes), setbacks)
             {
@@ -1358,6 +1417,8 @@ impl FilletSession<'_> {
         }
         // each edge's chamfers (`None` for a knife)
         let mut built: Vec<Option<Prepared>> = Vec::new();
+        // each candidate edge's chamfer of setbacks, for where its chain stays routed
+        let mut setbacks_of: Vec<Option<ChamferDefinition>> = vec![None; edges.len()];
         let mut knife_sizes: Vec<Option<f64>> = Vec::new();
         let mut knives = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
@@ -1434,13 +1495,19 @@ impl FilletSession<'_> {
             if routed.get(index).copied().unwrap_or(false) {
                 // a chamfer of setbacks: the distances as asked, swapped onto the supports
                 let d = if on_second { [b, a] } else { [a, b] };
-                built.push(Some(Prepared {
-                    straight: ChamferDefinition::of_setbacks(ChamferSize::Distances(d))?,
-                    curved: None,
-                    stationwise: false,
-                }));
-                knife_sizes.push(None);
-                continue;
+                let setbacks = ChamferDefinition::of_setbacks(ChamferSize::Distances(d))?;
+                if let Some(slot) = setbacks_of.get_mut(index) {
+                    *slot = Some(setbacks);
+                }
+                if wedge_free.get(index).copied().unwrap_or(false) {
+                    built.push(Some(Prepared {
+                        straight: setbacks,
+                        curved: None,
+                        stationwise: false,
+                    }));
+                    knife_sizes.push(None);
+                    continue;
+                }
             }
             let chamfer = if on_second {
                 let size = match asked.size {
@@ -1462,19 +1529,8 @@ impl FilletSession<'_> {
             };
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
-                let interval = self.objects.target.edge(id)?.interval;
+                let middle = self.objects.target.edge(id)?.interval.evaluate(0.5);
                 let target: &mut crate::Brep = &mut *self.objects.target;
-                let tol = target.tolerance();
-                let o = BinormalOptions::default();
-                let middle = interval.evaluate(0.5);
-                let mut point = |t: f64| -> Result<Point3> {
-                    Ok(evaluate_binormal(k, target, u0, t, false, &o)?.point)
-                };
-                let (start, at, end) = (
-                    point(interval.evaluate(0.0))?,
-                    point(middle)?,
-                    point(interval.evaluate(1.0))?,
-                );
                 // A face that bends in the section: the sizes are measured along its curve, not
                 // on the straight section the planar offsets read, where that section is exactly
                 // a circle or a line on each face and the same all along the edge
@@ -1482,18 +1538,7 @@ impl FilletSession<'_> {
                 // wedge. Elsewhere (a face of another kind, a section that is no circle or that
                 // varies along the edge, an edge measured at its chain's wedge) the sizes are
                 // read on the straight section at the measured wedge, as before.
-                let exact = (own - wedge).abs() <= 1e-5
-                    && match (symmetry(target, u0)?, symmetry(target, u1)?) {
-                        (Some(a), Some(b)) => {
-                            // the edge's span: a closed edge's ends meet, so its middle too
-                            let span = (end - start)
-                                .length()
-                                .max((at - start).length())
-                                .max((end - at).length());
-                            exact_section([a, b], at, span, tol)
-                        }
-                        _ => false,
-                    };
+                let exact = (own - wedge).abs() <= 1e-5 && section_is_exact(k, target, id, u0, u1)?;
                 let bends = if exact {
                     section_bends(k, target, u0, u1, middle)?
                 } else {
@@ -1559,6 +1604,23 @@ impl FilletSession<'_> {
                 .and_then(|p| p.curved)
                 .map(|(_, r)| r)
         };
+        // (#13710) a candidate chain the exact section's offsets take is not routed: they put
+        // its feet at the asked distances in closed form; the rest stay routed
+        let takes_curved: Vec<bool> = (0..edges.len())
+            .map(|index| {
+                chain_takes_curved(
+                    (0..edges.len())
+                        .filter(|&other| chains.get(other) == chains.get(index))
+                        .map(curved_offsets),
+                    chain_tol,
+                )
+            })
+            .collect();
+        for (r, &takes) in routed.iter_mut().zip(&takes_curved) {
+            *r &= !takes;
+        }
+        self.objects.setbacks_routed.truncate(recorded);
+        self.objects.setbacks_routed.extend(routed_chains(&routed));
         let mut chamfers = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
@@ -1586,18 +1648,18 @@ impl FilletSession<'_> {
             // (#13710) a routed edge's chamfer of setbacks: its distances as they are, held at
             // every station; it has no offsets
             if routed.get(index).copied().unwrap_or(false) {
-                let [d1, d2] = straight.setbacks();
+                let setbacks = setbacks_of
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| defect(OP_ALONG, "a routed edge's setbacks were kept"))?;
+                let [d1, d2] = setbacks.setbacks();
                 first.push(d1);
                 second.push(d2);
-                chamfers.push(Some(straight));
+                chamfers.push(Some(setbacks));
                 continue;
             }
-            let whole_chain = chain_takes_curved(
-                (0..edges.len())
-                    .filter(|&other| chains.get(other) == chains.get(index))
-                    .map(curved_offsets),
-                chain_tol,
-            );
+            let whole_chain = takes_curved.get(index).copied().unwrap_or(false);
             let chamfer = match curved {
                 Some((c, _)) if whole_chain => c,
                 _ => straight,

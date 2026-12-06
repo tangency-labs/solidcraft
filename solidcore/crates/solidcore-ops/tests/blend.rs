@@ -7775,19 +7775,14 @@ fn both_flat_face_rims_of_a_large_half_torus_blend_to_their_closed_forms() {
             assert!(report.is_valid(), "{}", report.text);
             assert_eq!(body.solid_count().unwrap(), 1);
             let chamfer = kind == Blend::Chamfer;
-            // (#13710) the chamfer holds its setbacks at every station, except on the Ø1000 /
-            // Ø1 ring, whose setback path refuses both rims (`OutsideDomain`): they are built as
-            // the chamfer of offsets, which on this exact section (a turn about the axis) puts
-            // its feet at the same distances, and the result says so
-            let kept = chamfer && b < 1.0;
-            let warned: Vec<_> = result.setbacks_kept.iter().map(|&(_, why)| why).collect();
-            if kept {
-                let outside =
-                    SetbacksKept::Refused(Some(solidcore::error::ErrorKind::OutsideDomain));
-                assert_eq!(warned, [outside; 2], "{kind:?} a {a} b {b}");
-            } else {
-                assert!(warned.is_empty(), "{kind:?} a {a} b {b}: {warned:?}");
-            }
+            // (#13710, #25592) the rims' sections are exact (a turn about the axis): the
+            // exact section's offsets put the chamfer's feet at its distances in closed form, so
+            // no chain is routed to setbacks and none is kept with a warning
+            assert!(
+                result.setbacks_kept.is_empty(),
+                "{kind:?} a {a} b {b}: {:?}",
+                result.setbacks_kept
+            );
             let expected = PI * PI * a * b * b
                 - half_torus_rim_blend_takes(a, b, r, 1.0, chamfer)
                 - half_torus_rim_blend_takes(a, b, r, -1.0, chamfer);
