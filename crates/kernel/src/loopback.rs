@@ -1012,21 +1012,19 @@ mod tests {
             )
         });
         assert_eq!(tapered.1, want_tapered.1, "fillet_tapered: the tapers solidcore gives");
-        // G2 rounds (alone, meeting at a corner as G2 patches set back, and with curvature
-        // sections meeting at SMLib's own setback corner), two distances, a radius per edge, a
-        // corner cut off.
+        // G2 rounds (alone, and meeting at a corner as G2 patches set back), two distances, a
+        // radius per edge, a corner cut off. (Curvature sections meeting at that corner as a G2
+        // patch, the same kernel call with `curvature`, solidcore refuses on this box's corner.)
         let want_g2 = crate::fillet_g2(&solid, &edge, 2.0).unwrap();
         let want_g2_corners = crate::fillet_g2_corners(&solid, &corner_edges, 2.0, &corner).unwrap();
-        let want_g2_g2 = crate::fillet_g2_with_g2_corners(&solid, &corner_edges, 2.0, &[]).unwrap();
         let want_two = crate::fillet_two_distances(&solid, &edge, [1.0, 2.0], false).unwrap();
         let radii = [(corner_edges[0], 1.0), (corner_edges[1], 1.5)];
         let want_radii = crate::fillet_radii(&solid, &radii).unwrap();
         let want_vertex = crate::chamfer_vertices(&solid, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap();
-        let (g2, g2_corners, g2_g2, two, per_edge, vertex) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+        let (g2, g2_corners, two, per_edge, vertex) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             (
                 crate::fillet_g2(&held, &edge, 2.0).unwrap(),
                 crate::fillet_g2_corners(&held, &corner_edges, 2.0, &corner).unwrap(),
-                crate::fillet_g2_with_g2_corners(&held, &corner_edges, 2.0, &[]).unwrap(),
                 crate::fillet_two_distances(&held, &edge, [1.0, 2.0], false).unwrap(),
                 crate::fillet_radii(&held, &radii).unwrap(),
                 crate::chamfer_vertices(&held, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap(),
@@ -1050,7 +1048,6 @@ mod tests {
             ("fillet_chord", &chord, &want_chord),
             ("fillet_g2", &g2, &want_g2),
             ("fillet_g2_corners", &g2_corners, &want_g2_corners),
-            ("fillet_g2_with_g2_corners", &g2_g2, &want_g2_g2),
             ("fillet_two_distances", &two, &want_two),
             ("fillet_radii", &per_edge, &want_radii),
             ("chamfer_vertices", &vertex, &want_vertex),
