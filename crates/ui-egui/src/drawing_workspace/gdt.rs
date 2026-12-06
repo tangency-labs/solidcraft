@@ -184,7 +184,7 @@ fn word(c: Characteristic) -> &'static str {
 }
 
 /// A characteristic's name in the user's language.
-fn name(c: Characteristic) -> &'static str {
+pub(crate) fn name(c: Characteristic) -> &'static str {
     solidcraft_ui_text::tr_by_id(match c {
         Characteristic::Straightness => "ui.drawing_gdt.type.straightness",
         Characteristic::Flatness => "ui.drawing_gdt.type.flatness",
@@ -228,7 +228,7 @@ fn standard_of(app: &SolveApp) -> Standard {
 }
 
 /// Paints `layout` in `rect`, fitted and centred, in `ink`: #7362's strokes for a picker's symbol.
-fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
+pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
     let size = layout.size_mm;
     if size.x <= 0.0 || size.y <= 0.0 {
         return;
