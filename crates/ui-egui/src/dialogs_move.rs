@@ -103,8 +103,12 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 
 /// Change the Move Type to `m`, keeping the move made so far.
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
+    // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
+    // so a parameter they name still drives the move. Folded into `chain` they would be numbers.
+    let carried = if m == TRANSLATE { unturned_free_translation(app, d) } else { None };
     // A type whose picks are missing or whose values don't evaluate adds nothing.
-    if let Ok(Step::Made(p)) = step(app, d)
+    if carried.is_none()
+        && let Ok(Step::Made(p)) = step(app, d)
         && let Ok(made) = transform(app, &p)
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
@@ -112,6 +116,9 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     d.kind = kind(m, &app.session.doc);
+    if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
+        (*x, *y, *z) = (cx, cy, cz);
+    }
     d.inputs = inputs(m);
     if let Some(i) = d.inputs.first_mut() {
         i.items = bodies;
@@ -121,6 +128,15 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
+}
+
+/// Free Move's X, Y and Z as typed, when it turns nothing: no angle that is or could become
+/// (a parameter) other than zero, and no turn kept from an edited move.
+fn unturned_free_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
+    let Kind::Move { mode: FREE, x, y, z, rx, ry, rz, .. } = &d.kind else { return None };
+    let still = |a: &String| solidcraft_engine::doc::expr::references(a).is_empty() && ang(app, a).is_ok_and(|v| v.abs() <= 1e-12);
+    let kept_turn = ["axis", "angle"].iter().any(|k| d.extra.contains_key(*k));
+    ([rx, ry, rz].into_iter().all(still) && !kept_turn).then(|| [x.clone(), y.clone(), z.clone()])
 }
 
 /// What the dialog moves ([`OBJECTS`]): an edited Move feature moves bodies.
@@ -1815,7 +1831,15 @@ pub fn for_feature(
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
     // dialog works in world space while the reference stays as saved, so it is not carried there.
     let about = rotate_about.as_ref().filter(|_| solidcraft_engine::doc::is_identity(frame)).and_then(|g| serde_json::to_value(g).ok());
-    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still { ROTATE } else { FREE };
+    // A move that only translates reopens in Translate, whichever type made it: the move keeps no
+    // type, and Free Move would show the same values beside angles it doesn't have.
+    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {
+        ROTATE
+    } else if angle.is_none() && origin.is_none() {
+        TRANSLATE
+    } else {
+        FREE
+    };
     let [x, y, z] = translate.map(String::from);
     let mut k = kind(mode, doc);
     if let (Some(a), Kind::Move { angle: ka, .. }) = (angle, &mut k)

@@ -31,6 +31,7 @@ body.edge_lines                   display only: which bodies draw their edge lin
 body.print_faces                  reports which bodies have a print face; crates/engine/src/cmd/print_face.rs tests
 body.remove_history               timeline bookkeeping: the body's B-rep kept as a base feature (crates/engine/src/cmd/edit_tests.rs)
 body.rename                       a body name
+body.triangle_edges               display only: which mesh bodies draw their triangle edges (crates/engine/src/cmd/component_properties_tests.rs)
 browser.collapse_all              the browser tree: order, groups and folding
 browser.expand_all                the browser tree: order, groups and folding
 browser.find                      the browser tree: search by name; crates/engine/src/browser_find_tests.rs
@@ -314,6 +315,8 @@ inspect.analysis                  display analysis: which one is on
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs
 inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline
+inspect.control_net               display of a read query: crates/engine/src/cmd/control_net_tests.rs
+inspect.control_net_check         exact read query: crates/engine/src/cmd/control_net_tests.rs, crates/engine/src/schema/control_net_tests.rs, solidcore-kernel nurbs::net_check and solidcore-ops surface_cvs tests
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
 inspect.fastener_rationalize      read-only query: tested in crates/engine/src/cmd/fastener_rationalize_tests.rs
@@ -351,6 +354,7 @@ material.properties.validate      materials and their properties
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
+model.control_net                 exact read query: crates/engine/src/cmd/control_net_tests.rs and solidcore-ops surface_cvs tests
 model.edges                       a listing of the model's topology
 model.faces                       a listing of the model's topology
 model.mesh                        a plugin's bounded copy of a body's display mesh; crates/engine/src/plugin/tests.rs
@@ -670,6 +674,7 @@ solid.loft.handles                read-only query of what the app draws to edit 
 solid.tab_slot                    kernel cases in solidcore's corpus (booleans/17422-tab-slot-*), engine tests in crates/engine/src/cmd/tab_slot_tests.rs
 solid.transform_face              crates/engine/src/cmd/face_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/shell/transform-face-tilt.json (tilted top, exact corner positions and volume)
 solid.vertex_chamfer              crates/kernel/tests/vertex_chamfer.rs (closed-form volumes and areas) and crates/engine/src/cmd/vertex_chamfer_tests.rs
+solid.wedge                       crates/engine/src/tests/primitive_points.rs: wedge_measures_its_prismatoid_and_follows_parameters (prismatoid volume, counts) and solidcore-ops tests/wedge.rs
 storage.delete_blob               plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.get                       plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.list                      plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs

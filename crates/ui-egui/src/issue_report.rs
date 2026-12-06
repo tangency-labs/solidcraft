@@ -3061,7 +3061,9 @@ mod tests {
             app.preferences.report_include_design = saved;
             app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
             frames_until(&mut app, &ctx, |_| true);
-            let mut params = json!({"title": "Fillet refuses 2 mm"});
+            // No screenshot: another test may have installed a process-wide renderer, and its
+            // picture would add uploads unrelated to the design consent this test checks.
+            let mut params = json!({"title": "Fillet refuses 2 mm", "screenshot": false});
             if let Some(design) = design {
                 params["design"] = json!(design);
             }
@@ -3117,22 +3119,60 @@ mod tests {
         assert!(ticket::evidence(&app, None, None, None).design.is_some());
     }
 
-    /// Frames until `done` says stop, collecting the addresses opened in the browser.
-    fn frames_until(app: &mut SolveApp, ctx: &egui::Context, mut done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
+    /// One ticket frame, appending any browser address it opened.
+    fn pump_frame(app: &mut SolveApp, ctx: &egui::Context, opened: &mut Vec<String>) {
+        let mut out = ctx.run_ui(Default::default(), |ui| tickets::tick(app, ui.ctx()));
+        // No painter takes the font atlas: drop it on purpose (egui asserts otherwise).
+        out.textures_delta.clear();
+        opened.extend(out.platform_output.commands.into_iter().filter_map(|c| match c {
+            egui::OutputCommand::OpenUrl(u) => Some(u.url),
+            _ => None,
+        }));
+    }
+
+    /// A fixed count of frames. Does not sleep, and does not fail if nothing finishes.
+    fn pump_frames(app: &mut SolveApp, ctx: &egui::Context, count: usize) -> Vec<String> {
         let mut opened = Vec::new();
-        for _ in 0..400 {
-            let mut out = ctx.run_ui(Default::default(), |ui| tickets::tick(app, ui.ctx()));
-            // No painter takes the font atlas: drop it on purpose (egui asserts otherwise).
-            out.textures_delta.clear();
-            opened.extend(out.platform_output.commands.into_iter().filter_map(|c| match c {
-                egui::OutputCommand::OpenUrl(u) => Some(u.url),
-                _ => None,
-            }));
+        for _ in 0..count {
+            pump_frame(app, ctx, &mut opened);
+        }
+        opened
+    }
+
+    /// Frames until `done` says stop, collecting the addresses opened in the browser.
+    /// A condition that is still false after 30 seconds (an upload on a loaded test host takes
+    /// well under one) fails in the open at the caller's line.
+    #[track_caller]
+    fn frames_until(app: &mut SolveApp, ctx: &egui::Context, done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
+        frames_within(app, ctx, std::time::Duration::from_secs(30), done)
+    }
+
+    /// [`frames_until`] with its own time limit.
+    #[track_caller]
+    fn frames_within(app: &mut SolveApp, ctx: &egui::Context, limit: std::time::Duration, mut done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
+        let mut opened = Vec::new();
+        let started = std::time::Instant::now();
+        loop {
+            pump_frame(app, ctx, &mut opened);
             if done(app) {
                 break;
             }
+            if started.elapsed() >= limit {
+                panic!("the frame condition never became true within {limit:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         opened
+    }
+
+    /// A frame wait that gives up while its condition is still false must fail in the open.
+    /// Falling through lets a report test read "sending" after the upload has not finished.
+    #[test]
+    #[should_panic(expected = "never became true")]
+    fn a_report_frame_wait_fails_in_the_open_when_its_condition_never_arrives() {
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        frames_within(&mut app, &ctx, std::time::Duration::from_millis(100), |_| false);
     }
 
     fn agent_status(app: &mut SolveApp, id: &str) -> serde_json::Value {
@@ -3219,7 +3259,7 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 2, "the draft is asked for twice, then the report waits");
         assert_eq!(tickets::queue::list(&dir).len(), 1, "one report kept");
         let sent = requests.lock().unwrap().len();
-        frames_until(&mut app, &ctx, |_| false);
+        pump_frames(&mut app, &ctx, 400);
         assert_eq!(requests.lock().unwrap().len(), sent, "nothing goes by itself");
 
         online.store(true, std::sync::atomic::Ordering::SeqCst);

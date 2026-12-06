@@ -861,7 +861,9 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             });
             for ((k, p), value) in t.iter().zip([a, b, c]).zip(values.map_or([None; 3], |v| v.map(Some))) {
                 let n = mesh.normals.get(*k as usize).copied().filter(|n| n.is_finite() && n.len() > 0.5).unwrap_or(flat);
+                // A closed see-through body's cut is capped as a solid one's (#20870).
                 match value {
+                    _ if m.glass() && m.closed && !scene.clip.is_empty() => sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, value),
                     Some(value) if m.glass() => sc.glass_tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) if m.closed => sc.tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) => sc.open_tri_value(p.to_f32(), n.to_f32(), col, value),

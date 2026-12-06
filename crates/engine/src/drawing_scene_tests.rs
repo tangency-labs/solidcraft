@@ -251,7 +251,13 @@ fn bytes(scene: &Scene) -> String {
 fn labels(record: &Sheet) -> Set {
     block_text(
         record,
-        &Lettering { units: String::new(), length_format: Default::default(), language: String::new(), font: String::new() },
+        &Lettering {
+            units: String::new(),
+            length_format: Default::default(),
+            language: String::new(),
+            font: String::new(),
+            text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
+        },
         &[],
         true,
     )
@@ -1189,6 +1195,41 @@ fn a_title_block_reads_name_split_properties_through_rename_undo_and_reopen() {
     shown(&mut s, ["", ""]);
 }
 
+/// A pick that follows the pointer reads the sheet as it shows, drawing nothing: with the views out
+/// of date after a change to the model it finds no line and draws no view, while a click's pick
+/// draws them first and finds the line.
+#[test]
+fn a_line_picked_under_the_pointer_draws_no_view() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    let d = s.drawing("test").unwrap().clone();
+    let centre = super::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == front).map(|(.., c)| c).unwrap();
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a drawn view's line is found as it shows");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 200, 0], "operation": "new"}));
+    let projections = s.drawing_scenes.projections;
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_none(), "a view out of date has no lines yet");
+    assert_eq!(s.drawing_scenes.projections, projections, "following the pointer draws no view");
+    assert!(!extract(&mut s, sheet).unwrap().stale.is_empty());
+    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a click draws the view first");
+    assert!(s.drawing_scenes.projections > projections);
+    // A drawing held until it is updated keeps the lines it shows, for a click and under the
+    // pointer alike, as nothing will draw it meanwhile.
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [300, 200, 0], "operation": "new"}));
+    let d = s.drawing("test").unwrap().clone();
+    assert!(super::held(&s, &d), "the test needs a held drawing");
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, under the pointer");
+    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, for a click");
+    // Updating the held drawing draws its views again: the sheet's drawn serial moves, so a line
+    // picked before it is picked again.
+    let before = drawn_serial(&s);
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    assert_ne!(drawn_serial(&s), before, "a view drawn again moves the serial");
+}
+
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
 /// a script the drawing's font lacks is off the sheet until the search answers, `step` says there
 /// is more to do though no view is waiting, and the settled sheet is the one `build` gives (which
@@ -1699,6 +1740,153 @@ fn views_at_one_study_step_share_one_copy() {
     }
     assert_eq!(sessions.copies(), 2);
     built(&s, sheet);
+}
+
+/// View `id`'s strokes in `scene`: each path, its width and its dashes' lengths.
+fn strokes_of(scene: &Scene, id: u64) -> Vec<(Vec<Seg2>, f64, Option<Vec<f64>>)> {
+    let items = scene.groups.iter().filter(|g| g.object == id && g.kind == ObjectKind::View).flat_map(|g| &g.items);
+    let stroke = |item: &Item| match item {
+        Item::Stroke { path, width_mm, pattern, .. } => Some((path.clone(), *width_mm, pattern.as_ref().map(|p| p.lengths_mm.clone()))),
+        _ => None,
+    };
+    items.filter_map(stroke).collect()
+}
+
+/// The box round `strokes`' paths.
+fn stroke_box(strokes: &[(Vec<Seg2>, f64, Option<Vec<f64>>)]) -> Aabb2 {
+    strokes.iter().flat_map(|(path, ..)| path).fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()))
+}
+
+/// [`hinge_pair`]'s view with an overlay of the leaf turned up (#13048): the session, the sheet and
+/// the view.
+fn overlaid_hinge() -> (Session, u64, u64) {
+    let (mut s, view, _) = hinge_pair();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"overlays": [[{"joint": "Hinge", "values": [90]}]]}}));
+    (s, sheet, view)
+}
+
+/// An overlay of the hinge with its leaf turned up (#13048): the view draws its own lines as they were,
+/// then the leaf a second time, turned up, in narrow long-dashed double-dotted lines (ISO 128-20
+/// type 05). The plate, which the overlay doesn't move, is drawn once. Built at once and drawn by the
+/// provider, the sheet is the same bytes.
+#[test]
+fn an_overlay_draws_the_parts_its_position_moves_in_phantom_lines() {
+    let (mut s, view, _) = hinge_pair();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let before = strokes_of(&built(&s, sheet).scene, view);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"overlays": [[{"joint": "Hinge", "values": [90]}]]}}));
+    let (own, phantom): (Vec<_>, Vec<_>) = strokes_of(&built(&s, sheet).scene, view).into_iter().partition(|(.., dashes)| dashes.is_none());
+    assert_eq!(own, before, "the view's own lines are as they were");
+    let group = LineGroup::DEFAULT;
+    assert!(!phantom.is_empty());
+    // ISO 128-20 Table 3: a long dash of 24 narrow-line widths, then two dots of half a width, each
+    // after a gap of 3, and a gap of 3 to end.
+    let d = LineKind::Thin.width_mm(group);
+    let type_05 = vec![24.0 * d, 3.0 * d, 0.5 * d, 3.0 * d, 0.5 * d, 3.0 * d];
+    for (_, width, dashes) in &phantom {
+        assert_eq!((*width, dashes.clone()), (LineKind::Thin.width_mm(group), Some(type_05.clone())));
+    }
+    // The leaf turned up, seen from above: 40 mm along its hinge, 2 mm across, inside the plate's
+    // and leaf's 40 x 40; the plate's own 40 x 20 isn't drawn again.
+    let (leaf, all) = (stroke_box(&phantom), stroke_box(&own));
+    assert!((leaf.size().x - 40.0).abs() < 1e-6 && (leaf.size().y - 2.0).abs() < 1e-6, "{leaf:?}");
+    assert!(all.inflated(1e-6).contains(leaf.min) && all.inflated(1e-6).contains(leaf.max), "{leaf:?} {all:?}");
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A view read alone, as a dimension laid out on its own reads it ([`super::view_shape_now`]), holds
+/// its overlays as on its sheet (#13048): the hinge posed with its leaf up, with an overlay of the
+/// design's placement (the leaf flat beyond it), is taller than the posed hinge alone.
+#[test]
+fn a_view_read_alone_holds_its_overlays() {
+    let (mut s, view, _) = hinge_pair();
+    let height = |s: &mut Session, set: Value| {
+        run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": set}));
+        let d = s.drawing("test").unwrap().clone();
+        super::view_shape_now(s, &d, view).and_then(|shape| shape.boundary).map(|b| b.size().y)
+    };
+    let posed = height(&mut s, json!({"pose": [{"joint": "Hinge", "values": [90]}]})).unwrap();
+    let overlaid = height(&mut s, json!({"overlays": ["designed"]})).unwrap();
+    assert!(overlaid > posed * 1.5, "{overlaid} {posed}");
+}
+
+/// The provider draws an overlaid view again when only its overlay moves: a limit on the hinge, set
+/// while the drawing is closed, holds the overlay's leaf at 60°, and the view's kept lines aren't
+/// taken for it, though the view's own parts are where they were.
+#[test]
+fn an_overlay_that_moves_alone_draws_its_view_again() {
+    let (mut s, sheet, view) = overlaid_hinge();
+    let height = |s: &mut Session| {
+        let strokes = strokes_of(&settled(s, sheet).scene, view);
+        stroke_box(&strokes.into_iter().filter(|(.., dashes)| dashes.is_some()).collect::<Vec<_>>()).size().y
+    };
+    assert!((height(&mut s) - 2.0).abs() < 1e-6);
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 60}));
+    run(&mut s, "drawing.open", drawing);
+    // At 60°: 20 cos 60° across the plate, and 2 sin 60° of its thickness.
+    let at_60 = 20.0 * 60f64.to_radians().cos() + 2.0 * 60f64.to_radians().sin();
+    assert!((height(&mut s) - at_60).abs() < 1e-6, "{}", height(&mut s));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+}
+
+/// An overlay naming a joint the design no longer has draws without it, here the design's own
+/// placement, so it moves nothing and draws nothing; the sheet's entry for the view says so.
+#[test]
+fn an_overlay_naming_a_gone_joint_says_so() {
+    let (mut s, sheet, view) = overlaid_hinge();
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+    run(&mut s, "drawing.open", drawing);
+    let built = built(&s, sheet);
+    assert!(strokes_of(&built.scene, view).iter().all(|(.., dashes)| dashes.is_none()));
+    let state = built.views.iter().find(|v| v.view == view).unwrap();
+    assert_eq!(state.why.as_deref(), Some("its overlay 1 names 1 joint the design no longer has"));
+}
+
+/// Views share the copy an overlay draws from: the overlay's key is its view's own choice in the
+/// overlay's position, so a second view with the same overlay, and a view drawn in that position,
+/// make no copy of their own.
+#[test]
+fn overlays_share_their_copies() {
+    let (mut s, sheet, first) = overlaid_hinge();
+    let p = json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [60, 250], "overlays": [[{"joint": "Hinge", "values": [90]}]]});
+    let second = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let p =
+        json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [250, 250], "pose": [{"joint": "Hinge", "values": [90]}]});
+    let posed = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let mut sessions = crate::drawing_view::ViewSessions::new(&s);
+    for view in [first, second] {
+        let view = crate::drawing_view::drawn_view(&s, &d, view).unwrap();
+        let own = crate::drawing_view::shown_by(&mut sessions, &view).unwrap();
+        let drawn = crate::drawing_view::overlays(&mut sessions, &view, &own);
+        assert!(drawn.iter().all(|(_, set)| set.as_ref().is_ok_and(|set| set.bodies.len() == 1)), "the leaf alone moves");
+    }
+    sessions.of(&d.resolve_view(posed).unwrap()).unwrap();
+    assert_eq!(sessions.copies(), 1);
+}
+
+/// A detail view of an overlaid view draws the overlay too, cut to its window like its own lines: a
+/// circle of 5 mm round the hinge's corner, (40, 20) on the top view's plane, at twice the view's 1:1.
+/// Uncut, the turned-up leaf's phantom lines would run 80 mm across the sheet.
+#[test]
+fn a_detail_of_an_overlaid_view_cuts_the_overlay_to_its_window() {
+    let (mut s, sheet, view) = overlaid_hinge();
+    let p = json!({"parent": ids::encode(view), "boundary": {"circle": {"centre": [40.0, 20.0], "radius": 5.0}}, "place": {"at": [300.0, 100.0]}});
+    let made = run(&mut s, "drawing.view.detail", p);
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    assert_eq!(made["scale"]["text"].as_str(), Some("2:1"), "{made}");
+    let built = built(&s, sheet);
+    assert_eq!(built.views.iter().find(|v| v.view == detail).map(|v| v.status.clone()), Some(Status::Drawn));
+    let phantom: Vec<_> = strokes_of(&built.scene, detail).into_iter().filter(|(.., dashes)| dashes.is_some()).collect();
+    assert!(!phantom.is_empty(), "the overlay's leaf crosses the region");
+    let centre = Vec2::new(300.0, 100.0);
+    let points = phantom.iter().flat_map(|(path, ..)| path.iter().flat_map(|seg| [seg.start(), seg.end()]));
+    assert!(points.into_iter().all(|p| (p - centre).len() <= 10.0 + 1e-6), "inside the window: {phantom:?}");
 }
 
 /// How wide view `id` is on sheet `sheet` built at once, round what it draws, in paper millimetres.
@@ -2442,7 +2630,7 @@ fn a_deleted_drawings_lines_are_not_kept() {
 /// A set with nothing to show has no key, so a view drawn from it always draws again.
 #[test]
 fn nothing_to_show_has_no_source_key() {
-    assert_eq!(SourceKey::of(&Err(Unmeasured::NoBodies)), None);
+    assert_eq!(SourceKey::of(&Err(Unmeasured::NoBodies), std::iter::empty()), None);
 }
 
 /// A view whose lines would take the sheet past a paper scene's records fails and is left out;
@@ -3316,7 +3504,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (text, _) = block_text(record, &lettering, &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
-    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &mut prepared, None, *id, view)));
+    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &mut prepared, None, *id, view)));
     let mut assembly = assemble_for_test(record, d.projection, &text, &[], &[], drawn).unwrap();
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
@@ -3528,6 +3716,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 text: TextPlace::Centred,
                 decimals: 2,
                 override_text: None,
+                tolerance: None,
                 last_good: None,
                 from_model: None,
             };
@@ -3538,13 +3727,23 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 text: Some("Ø1.00 THRU".into()),
                 number: Some("Ø1.00".into()),
                 label: Some(LabelKind::Diameter),
+                tolerance: None,
+                warnings: vec![],
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
             };
-            let paper =
-                crate::drawing_dimension_paper::paper_group(&dimension, &resolved, &frame, 0.0, LineGroup::DEFAULT, &lettering, Default::default())
-                    .unwrap();
+            let paper = crate::drawing_dimension_paper::paper_group(
+                &dimension,
+                &resolved,
+                &frame,
+                0.0,
+                LineGroup::DEFAULT,
+                crate::drawing_dimension_paper::TextDirection::of(drawing),
+                &lettering,
+                Default::default(),
+            )
+            .unwrap();
             DrawnDimension {
                 dimension: id,
                 view: top,
@@ -4272,6 +4471,32 @@ fn views_drawn_beside_the_window_prepare_each_body_once() {
     assert_eq!(drawn(&mut s), [(0, 0), (0, 0)]);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Cube", "operation": "new"}));
     assert_eq!(drawn(&mut s), [(1, 1), (0, 1)]);
+}
+
+/// After a change to the design, a section view cuts and prepares again only the bodies the change
+/// made anew: a body the change left as it was takes its earlier cut, the same cut body, so what was
+/// prepared of it is kept. The cuts are the same as cutting every body again.
+#[test]
+fn a_section_view_prepares_again_only_the_bodies_a_change_made_anew() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 30, 0], "body_name": "B", "operation": "new"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let section = add_full_section(&mut s, front, 10.0);
+    // Per view, the bodies it prepared.
+    let prepared = |s: &mut Session| -> std::collections::BTreeMap<u64, usize> {
+        extract(s, sheet).unwrap();
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats.map(|stats| (view.view, stats.prepared))).collect()
+    };
+    assert_eq!(prepared(&mut s)[&section], 2, "the section prepares both cut bodies once");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "25 mm"}));
+    assert_eq!(prepared(&mut s)[&section], 1, "only the box the change made anew is cut and prepared again");
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(bytes(&as_shown(&mut s, &d, sheet).unwrap().scene), bytes(&built(&s, sheet).scene), "the same as cutting every body again");
 }
 
 /// A command that reads a sheet the window has drawn draws no view again (#25781): it takes each
@@ -5044,7 +5269,7 @@ fn manual_centre_mark_is_shared_by_one_shot_and_cached_scenes() {
         assert!((path[0].length() - 10.0).abs() < 1e-6);
         let pattern = pattern.as_ref().unwrap();
         let middle = (pattern.phase_mm + path[0].length() / 2.0).rem_euclid(pattern.lengths_mm.iter().sum());
-        assert!((middle - 2.5).abs() < 1e-6);
+        assert!((middle - 3.0).abs() < 1e-6);
     }
     let exported = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}));
     assert!(exported["svg"].as_str().unwrap().contains("stroke-dasharray="));
@@ -5220,7 +5445,7 @@ fn centre_marks_and_lines_follow_view_line_group() {
     run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
     let check_group = |group: &Group, expected: LineGroup| {
         let want = LineKind::Centre.width_mm(expected);
-        let want_pattern = [20.0 * want, 3.0 * want, want, 3.0 * want];
+        let want_pattern = [24.0 * want, 3.0 * want, 0.5 * want, 3.0 * want];
         assert!(!group.items.is_empty());
         for item in &group.items {
             let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("expected dashed stroke: {item:?}") };
@@ -6088,6 +6313,7 @@ fn automatic_marks_skip_mesh_bodies_and_export_sheet_successfully() {
                 positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
                 color: None,
             }],
         },
@@ -6756,6 +6982,69 @@ fn a_views_label_sits_above_it_and_moves_with_it() {
     edit(&mut s, json!({"label": {"shown": false}}));
     let hidden = built(&s, sheet);
     assert_eq!((label_box(&hidden), state(&hidden, top)), (None, None));
+}
+
+/// View and detail labels follow the drawing's drafting standard: 5.0 mm on ISO A-size sheets
+/// (ISO 3098-2, >= 3.5 mm) and 6.0 mm on ASME sheets (ASME Y14.2-2014 Table 1, >= 6 mm / 0.24 in),
+/// and the cached sheet provider updates when the sheet switches between ISO and ASME.
+#[test]
+fn view_label_height_follows_the_drawings_drafting_standard() {
+    let cap_heights = |scene: &Scene| -> Vec<(String, f64)> {
+        scene
+            .groups
+            .iter()
+            .filter(|g| g.kind == ObjectKind::ViewLabel)
+            .flat_map(|g| {
+                g.items.iter().filter_map(|item| match item {
+                    Item::Text(run) => {
+                        let font = scene.fonts.iter().find(|f| f.id == run.font)?;
+                        Some((run.text.clone(), f64::from(font.metrics.cap_height) * run.scale))
+                    }
+                    _ => None,
+                })
+            })
+            .collect()
+    };
+
+    let (mut s, sheet, [front, top]) = front_and_top();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"place": {"at": [300.0, 220.0]}}}));
+    run(
+        &mut s,
+        "drawing.view.detail",
+        json!({
+            "parent": ids::encode(front),
+            "boundary": {"circle": {"centre": [5.0, 5.0], "radius": 8.0}},
+            "place": {"at": [180.0, 120.0]},
+            "scale": "2:1",
+        }),
+    );
+
+    // ISO A3 sheet: 5.0 mm capitals.
+    let iso_scene = built(&s, sheet).scene;
+    let iso_caps = cap_heights(&iso_scene);
+    assert!(iso_caps.len() >= 2, "{iso_caps:?}");
+    for (text, cap) in &iso_caps {
+        assert!((cap - 5.0).abs() < 1e-6, "ISO label `{text}` expected 5.0 mm, got {cap}");
+    }
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&iso_scene));
+
+    // Switch sheet to ANSI B (ASME Y14.2-2014 Table 1): 6.0 mm capitals for both view and detail labels.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "size": {"standard": "ansi_b"}}));
+    let asme_scene = built(&s, sheet).scene;
+    let asme_caps = cap_heights(&asme_scene);
+    assert!(asme_caps.len() >= 2, "{asme_caps:?}");
+    for (text, cap) in &asme_caps {
+        assert!((cap - 6.0).abs() < 1e-6, "ASME label `{text}` expected 6.0 mm, got {cap}");
+    }
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&asme_scene));
+
+    // An explicit standard choice overrides the sheet-size default.
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "iso"}));
+    let explicit_iso = built(&s, sheet).scene;
+    for (text, cap) in cap_heights(&explicit_iso) {
+        assert!((cap - 5.0).abs() < 1e-6, "explicit ISO label `{text}` expected 5.0 mm, got {cap}");
+    }
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&explicit_iso));
 }
 
 fn cached_sketch_group(scene: &Scene, id: u64) -> &Group {
@@ -8102,10 +8391,10 @@ fn centre_line_gaps_follow_dimension_edits_and_survive_svg_export() {
     let Item::Stroke { path, .. } = &cut.items[0] else { panic!("expected stroke") };
     let x = path[0].start().x;
     // The A3 sheet is 297 mm high, and SVG reverses the paper y axis. In line group 0.5 (d = 0.25 mm,
-    // pattern [5.0, 0.75, 0.25, 0.75], period 6.75 mm), the pieces start 1.25 mm and 5.0 mm into the
-    // pattern. Under the round caps each dash is stroked a line width (0.25 mm) shorter about its
-    // middle, so the offsets written are 0.125 mm less: 1.125 and 4.875.
-    for (d, phase) in [(format!("M{x} 182L{x} 133"), "1.125"), (format!("M{x} 131L{x} 112"), "4.875")] {
+    // pattern [6.0, 0.75, 0.125, 0.75], period 7.625 mm), the pieces start 6.125 mm and 3.75 mm into
+    // the pattern. Round caps shorten the first dash by one line width about its middle, so the
+    // offsets written are 0.125 mm less: 6.0 and 3.625.
+    for (d, phase) in [(format!("M{x} 182L{x} 133"), "6"), (format!("M{x} 131L{x} 112"), "3.625")] {
         assert!(
             xml.split("<path ")
                 .filter_map(|path| path.split_once('>'))
@@ -8176,7 +8465,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
         for row in 0..20 {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
-                let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group).unwrap();
+                let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group, is_iso_a_sheet(sheet)).unwrap();
                 annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
@@ -8196,7 +8485,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
 #[test]
 fn centre_gap_pieces_keep_the_original_dash_phase() {
     use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
-    let original = marks::group(42, Vec2::ZERO, 5.0, 2.0, LineGroup::DEFAULT).unwrap();
+    let original = marks::group(42, Vec2::ZERO, 5.0, 2.0, LineGroup::DEFAULT, true).unwrap();
     let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0))], boxes: Vec::new() };
     let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
     assert_eq!(cut.items.len(), 3);
@@ -8255,17 +8544,17 @@ fn automatic_centre_mark_gaps_follow_dimension_and_export_the_same_pattern() {
     assert!((vertical[0].0.end().y - 151.0).abs() < 1e-8);
     assert!((vertical[1].0.start().y - 153.0).abs() < 1e-8);
     assert!((vertical[1].0.end().y - 155.0).abs() < 1e-8);
-    assert!((vertical[0].1.phase_mm - 4.25).abs() < 1e-8);
-    assert!((vertical[1].1.phase_mm - 5.5).abs() < 1e-8);
+    assert!((vertical[0].1.phase_mm - 5.625).abs() < 1e-8);
+    assert!((vertical[1].1.phase_mm - 6.0).abs() < 1e-8);
     assert_eq!(bytes(&crossing.scene), bytes(&built(&s, sheet).scene));
     let svg = run(&mut s, "drawing.export", json!({"sheet":ids::encode(sheet)}));
     let svg = svg["svg"].as_str().unwrap();
     let marker = format!("<g data-object=\"{front}\" data-kind=\"centre_mark\">");
     let xml = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
     assert!(xml.contains("M150 152L150 146") && xml.contains("M150 144L150 142"), "{xml}");
-    // Under the round caps each dash is stroked a line width (0.25 mm in line group 0.5) shorter
-    // about its middle, so the offsets written are 0.125 mm less than the pattern's 4.25 and 5.5.
-    assert!(xml.contains("stroke-dashoffset=\"4.125\"") && xml.contains("stroke-dashoffset=\"5.375\""), "{xml}");
+    // Round caps shorten the first dash by 0.25 mm about its middle, so the offsets written
+    // are 0.125 mm less than the pattern's 5.625 and 6.0.
+    assert!(xml.contains("stroke-dashoffset=\"5.5\"") && xml.contains("stroke-dashoffset=\"5.875\""), "{xml}");
     run(&mut s, "drawing.dimension.edit", json!({"dimension":ids::encode(dimension),"set":{"offset_mm":-4.0}}));
     let moved = settled(&mut s, sheet);
     assert_ne!(automatic_scene_groups(&moved.scene, front), groups);
@@ -9510,7 +9799,7 @@ fn four_equal_holes_round_one_circle_get_marks_and_a_bolt_circle() {
         let want = LineKind::Centre.width_mm(LineGroup::Mm0_5);
         assert_eq!(*width_mm, want);
         let Some(pattern) = pattern else { panic!("dashed bolt circle") };
-        assert_eq!(pattern.lengths_mm, vec![20.0 * want, 3.0 * want, want, 3.0 * want]);
+        assert_eq!(pattern.lengths_mm, vec![24.0 * want, 3.0 * want, 0.5 * want, 3.0 * want]);
     }
     assert_eq!(circles[0].items.len(), 2);
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
@@ -9519,7 +9808,7 @@ fn four_equal_holes_round_one_circle_get_marks_and_a_bolt_circle() {
         for item in &group.items {
             let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("a dashed stroke") };
             assert_eq!(*width_mm, wide);
-            assert_eq!(pattern.lengths_mm, vec![20.0 * wide, 3.0 * wide, wide, 3.0 * wide]);
+            assert_eq!(pattern.lengths_mm, vec![24.0 * wide, 3.0 * wide, 0.5 * wide, 3.0 * wide]);
         }
     }
 }
@@ -9699,7 +9988,7 @@ fn a_detail_view_cuts_its_bolt_circle_and_marks_to_its_window() {
 #[test]
 fn bolt_circle_gaps_keep_the_arcs_dash_phase() {
     use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
-    let original = marks::bolt_circle_group(42, Vec2::ZERO, 10.0, LineGroup::DEFAULT);
+    let original = marks::bolt_circle_group(42, Vec2::ZERO, 10.0, LineGroup::DEFAULT, true);
     let obstacles = GapObstacles { lines: vec![(Vec2::new(0.0, 9.0), Vec2::new(0.0, 11.0))], boxes: Vec::new() };
     let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
     assert_eq!(cut.items.len(), 3, "{cut:?}");
@@ -9908,4 +10197,80 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
         })
         .sum();
     assert_eq!(view_segs_big, 2);
+}
+
+// Count materialized candidate leaders by compiling the same layout module with a scoped vec!.
+// The probe can also compile the layout from main with only this test file copied over.
+#[path = "."]
+mod ordinate_layout_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static LEADERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    macro_rules! vec {
+        ($first:expr, $second:expr $(, $rest:expr)* $(,)?) => {{
+            $crate::drawing_scene::tests::ordinate_layout_probe::LEADERS.with(|count| count.set(count.get() + 1));
+            ::std::vec![$first, $second $(, $rest)*]
+        }};
+        ($($tokens:tt)*) => { ::std::vec![$($tokens)*] };
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::duplicate_mod, reason = "The regression overlays this test file on main and counts allocations in the layout source")]
+    #[path = "drawing_dimension_paper.rs"]
+    pub(super) mod paper;
+}
+
+/// An A3 sheet with a row of blocks almost touching its left edge. The spread numbers reach past
+/// that edge on either side of the view, so the search tries shorter offsets and keeps its original
+/// offset. In both the short and the long set only the final leaders need to be built.
+#[test]
+fn ordinate_search_builds_one_leader_per_member() {
+    use ordinate_layout_probe::{LEADERS, paper};
+
+    let mut s = Session::default();
+    for i in 0..36 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 2, "width": 6, "height": 8, "corner": [3 * i, 0, 0], "body_name": format!("Block {}", i + 1), "operation": "new"}),
+        );
+    }
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let placed = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [56, 120]}));
+    let view = ids::decode(placed["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+
+    for target_count in [8, 35] {
+        let targets: Vec<_> = (1..=target_count).map(|i| [3 * i, 0, 8]).collect();
+        let added = run(
+            &mut s,
+            "drawing.dimension.add",
+            json!({
+                "view": ids::encode(view),
+                "kind": {"ordinate": {"origin": [0, 0, 8], "targets": targets, "direction": "horizontal"}},
+                "offset_mm": 90,
+            }),
+        );
+        assert_eq!(added["status"], "ok");
+        assert_eq!(added["members"].as_array().unwrap().len(), target_count);
+        let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+        let d = s.drawing("test").unwrap();
+        let dimension = d.dimension(id).unwrap();
+        let resolved = s.doc.resolve_dimensions(&s.model, d, &[id]).unwrap();
+        let on = crate::drawing_view::view_on_sheet(&s, d, view, true, "test").unwrap();
+        let shape = view_shape_now(&s, d, view).unwrap();
+        assert_eq!(shape.neighbours.len(), 4, "only the ISO sheet edges bound the view");
+        let fonts = PaperFonts::new(&d.font, &d.language, true);
+        let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
+
+        LEADERS.with(|count| count.set(0));
+        let laid =
+            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, on.line_group, paper::TextDirection::of(d), &fonts, local).unwrap();
+        let built = LEADERS.with(std::cell::Cell::get);
+        assert_eq!(laid.layout.lines.len(), target_count + 1);
+        assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");
+    }
 }

@@ -558,6 +558,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // plane gets a construction rectangle in it to follow. A tool's mode, so it is here and not
     // in Preferences; it is kept for the next time either tool runs.
     let image_tool = image_tool(app);
+    let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
+    let mut chosen_dim_orientation = None;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
@@ -668,6 +670,42 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if image_tool {
             frame_image = frame_mode_row(ui, framing);
             ui.add_space(t.space_6);
+        }
+        if let Some(current_orientation) = dim_orientation {
+            let section = crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                let options = crate::dim_view::DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
+                let mut selected = crate::dim_view::DimensionOrientation::ALL.iter().position(|choice| *choice == current_orientation).unwrap_or(0);
+                let label = app.tr_by_id("sketch.dimension_orientation");
+                let row = crate::ui_kit::with_row_label_tooltip(ui, app.tr_by_id("sketch.dimension_orientation_tip"), |ui| {
+                    ui.scope(|ui| {
+                        crate::ui_kit::row(ui, label, |ui| {
+                            let segments = crate::ui_kit::Segments {
+                                targets: &[
+                                    "sketch_palette:dim_orientation:auto",
+                                    "sketch_palette:dim_orientation:aligned",
+                                    "sketch_palette:dim_orientation:horizontal",
+                                    "sketch_palette:dim_orientation:vertical",
+                                ],
+                                small: true,
+                                compact: true,
+                                ..Default::default()
+                            };
+                            if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                                chosen_dim_orientation = crate::dim_view::DimensionOrientation::ALL.get(selected).copied();
+                            }
+                        });
+                    })
+                    .response
+                });
+                crate::dim_view::set_palette_orientation_rect(Some(row.rect));
+            });
+            if section.is_none() {
+                crate::dim_view::set_palette_orientation_rect(None);
+            }
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            ui.add_space(t.space_6);
+        } else {
+            crate::dim_view::set_palette_orientation_rect(None);
         }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
@@ -851,6 +889,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         app.ui.spline_degree = degree_text;
+    }
+    if let Some(choice) = chosen_dim_orientation {
+        crate::dim_view::set_dimension_orientation(app, choice);
+        crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(id) = start {
         app.start(id);

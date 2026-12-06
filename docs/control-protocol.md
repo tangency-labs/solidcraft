@@ -929,6 +929,14 @@ closes or is saved (#21184):
 - Lines are coalesced, not sent per frame: at most about ten a second, and changes made faster
   (a parameter dragged) are followed by one line with the latest. Once the design stops
   changing, the last line names it as it is.
+- While a sketch drag is open, each `design.changed` line also has `"in_progress": true` (#25965).
+  A drag is open from its first `sketch.drag` frame with `live: true` until `sketch.drag_end`.
+  A drag in the window and one sent over the channel both count. Another command that changes
+  the design also ends the drag. During a drag, the features after the sketch are as last
+  evaluated. When the drag ends, the app evaluates the model and sends one more line without
+  `in_progress`, even when `revision` did not move. Act on that line to act on finished edits only.
+  A client that ignores `in_progress` gets the same lines, plus that last one. The
+  `control.subscribe` reply also has `"in_progress": true` when it comes during a drag.
 - An event has `event` and `params` and no `id`; every reply still has its request's `id`. Each
   event is a whole line of its own, between replies, never inside one. Ignore events you don't
   know.
@@ -1357,7 +1365,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `browser_hover_shows_origin` (default true: an Origin plane, axis or point row under the pointer in the browser, the design's or a part's, shows that item in the view, and a hidden one only while the pointer is on its row, its eye and saved visibility unchanged and not pickable, #15658; false: only an origin plane already drawn lights up, as before; Preferences › Design › Origin)
 - `browser_scroll_wheel` (`automatic` default, `always_zoom` or `always_pan`; browser only; small vertical steps pan in automatic and always pan, and automatic shows a one-time notice offering always zoom when the first scrolls look like a steady smooth-scroll mouse wheel; always zoom treats unmodified vertical scroll as a wheel, so two-finger pan needs Shift or the navigation modifiers)
 - `browser_wheel_hint_dismissed` (default false; browser only: true once the one-time scroll-wheel notice was answered "Don't ask again"; no control in Preferences)
-- `check_updates` (default true; [updates](book/src/guide/updates.md)). When the organization's policy sets it ([managed deployment](book/src/guide/managed-deployment.md)), the reply has `policy: {locked: ["check_updates"], check_updates: bool, settings: {check_updates: bool}}` with the value in force (any policy adds that object, with `organization` when it names one; `locked` lists every setting it sets, `settings` their values in force and `off` the features it turns off: `easyprint`, `problem_reports`), `check_updates` itself stays the person's stored choice, and a request that changes it is refused
+- `check_updates` (default true; [updates](book/src/guide/updates.md)). When the organization's policy sets it ([managed deployment](book/src/guide/managed-deployment.md)), the reply has `policy: {locked: ["check_updates"], check_updates: bool, settings: {check_updates: bool}}` with the value in force (any policy adds that object, with `organization` when it names one; `locked` lists every setting it sets, `settings` their values in force and `off` the features it turns off: `crash_reports`, `easyprint`, `problem_reports`), `check_updates` itself stays the person's stored choice, and a request that changes it is refused
 - `color_vision` (`off` (default), `protan`, `deutan`, `tritan`: colour vision modes, #778)
 - `constraint_glyph_scale` (1…3, default 1: how large the open sketch's constraint glyphs are drawn, a multiple of their 15-pixel badge, letter and icon included; Preferences › Sketch › Constraint glyph size, #10794)
 - `default_units`

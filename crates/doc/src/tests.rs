@@ -87,7 +87,15 @@ mod weld_tests {
             assert!(bad.validate().is_err(), "{field}={value}");
         }
         // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
-        let face = crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3) };
+        let face = crate::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0., -8., 60.]),
+            body: Some("strip".into()),
+            index: Some(3),
+            name: None,
+            from_edges: None,
+        };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();
             (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
@@ -4287,6 +4295,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -4365,6 +4374,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -7557,6 +7567,62 @@ fn a_box_moved_through_a_turn_still_turns_about_its_corner() {
     }
     assert_same_points(&box_vertices(&turned), &expected, "a quarter turn");
     assert!(box_turn(&turned).is_some());
+}
+
+/// A wedge (#23228) moved through a turn, a mirror off the origin, or a turn and then a mirror
+/// keeps its world geometry: its vertices are the original vertices mapped by the move, the
+/// mirrored one stored with a proper rotation, and so after a save and reopen.
+#[test]
+fn a_wedge_moved_through_a_turn_or_a_mirror_keeps_its_vertices_mapped() {
+    let e = |x: f64| Expr::new(x.to_string());
+    let mut doc = Document::new("moved wedge");
+    let kind = FeatureKind::Wedge {
+        corner: point_expr(Vec3::new(5.0, 1.0, 0.0)),
+        length: e(4.0),
+        width: e(3.0),
+        height: e(2.0),
+        top_x_min: e(1.0),
+        top_x_max: e(3.0),
+        top_z_min: e(0.0),
+        top_z_max: e(2.0),
+        operation: Operation::NewBody,
+        turn: None,
+    };
+    doc.add_feature(kind, None).unwrap();
+    let original = box_vertices(&doc);
+    assert_eq!(original.len(), 8);
+    let quarter = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    let thirty = rigid(Vec3::new(1.0, 2.0, 0.0), Vec3::new(0.5, -1.0, 2.0), Vec3::new(1.0, 1.0, 1.0), 30.0_f64.to_radians());
+    let turn_then_mirror = crate::mat_mul(&mirror_x(3.0), &thirty);
+    for (m, what) in
+        [(quarter, "a quarter turn"), (thirty, "a turn off the origin"), (mirror_x(3.0), "a mirror"), (turn_then_mirror, "a turn then a mirror")]
+    {
+        let moved = mapped_by(&doc, &m);
+        let expected: Vec<[f64; 3]> = original
+            .iter()
+            .map(|p| {
+                let q = apply_point(&m, Vec3::new(p[0], p[1], p[2]));
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        assert_points_match(&box_vertices(&moved), &expected, what);
+        if let FeatureKind::Wedge { turn: Some(t), .. } = &moved.features[0].kind {
+            assert!((crate::assembly::linear_determinant(t) - 1.0).abs() < 1e-9, "{what}: the stored turn is a proper rotation");
+        }
+        let reopened = Document::from_json(&moved.to_json()).unwrap();
+        assert_points_match(&box_vertices(&reopened), &expected, &format!("{what}, reopened"));
+    }
+}
+
+/// Each of `expected` within 1e-9 of a point of `actual`, as many of each: a match that does not
+/// depend on how rounding orders points that are equal to it.
+fn assert_points_match(actual: &[[f64; 3]], expected: &[[f64; 3]], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}: {actual:?}");
+    let mut left = actual.to_vec();
+    for e in expected {
+        let i = left.iter().position(|a| (0..3).all(|k| (a[k] - e[k]).abs() < 1e-9)).unwrap_or_else(|| panic!("{what}: {e:?} not in {actual:?}"));
+        left.swap_remove(i);
+    }
 }
 
 #[test]
