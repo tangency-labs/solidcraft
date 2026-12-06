@@ -848,6 +848,42 @@ fn hit_analytic_rect(origin:vec3<f32>,d:vec3<f32>,light:Light)->vec4<f32> {
     return vec4(p,select(0.0,1.0,abs(u)<=1.0 && abs(v)<=1.0));
 }
 
+// Only delta continuations carry a second origin word here. Evaluate the
+// aperture in panel-local coordinates before rounding the world-space hit,
+// and keep the ray parameter in the same units as the geometry trace.
+fn hit_split_analytic_rect(origin:vec3<f32>,low:vec3<f32>,d:vec3<f32>,light:Light)->vec4<f32> {
+    let light_n=normalize(cross(light.u.xyz,light.v.xyz));
+    let dn=dot(light_n,d);
+    if dn>=-1e-6 {return vec4(0.0,0.0,0.0,FAR);}
+    var local:array<vec2<f32>,3>;
+    var normal:array<vec2<f32>,3>;
+    var u_axis:array<vec2<f32>,3>;
+    var v_axis:array<vec2<f32>,3>;
+    for (var k=0u;k<3u;k++) {
+        local[k]=shell_precise_dp_sub(vec2(origin[k],low[k]),vec2(light.position[k],0.0));
+        normal[k]=vec2(light_n[k],0.0);
+        u_axis[k]=vec2(light.u[k],0.0);
+        v_axis[k]=vec2(light.v[k],0.0);
+    }
+    let numerator=-shell_precise_dp_dot(local,normal);
+    let hi=numerator.x/dn;
+    let rem=shell_precise_dp_sub(numerator,shell_precise_dp_mul(vec2(dn,0.0),vec2(hi,0.0)));
+    let travel=shell_precise_dp_sum(hi,(rem.x+rem.y)/dn);
+    if !(travel.x>8.0*EPS && travel.x<FAR) {return vec4(0.0,0.0,0.0,FAR);}
+    for (var k=0u;k<3u;k++) {
+        local[k]=shell_precise_dp_add(local[k],shell_precise_dp_mul(vec2(d[k],0.0),travel));
+    }
+    let u=shell_precise_dp_dot(u_axis,local);
+    let v=shell_precise_dp_dot(v_axis,local);
+    let u_max=shell_precise_dp_dot(u_axis,u_axis);
+    let v_max=shell_precise_dp_dot(v_axis,v_axis);
+    if shell_precise_dp_sub(u,u_max).x>0.0 || shell_precise_dp_sub(-u,u_max).x>0.0
+        || shell_precise_dp_sub(v,v_max).x>0.0 || shell_precise_dp_sub(-v,v_max).x>0.0 {
+        return vec4(0.0,0.0,0.0,FAR);
+    }
+    return vec4(curved_point(origin,low,d,travel).hi,travel.x);
+}
+
 fn dispersive() -> bool { return (camera.optical_meta.y&1u)!=0u; }
 fn full_film_xy(tile_pixel: u32) -> vec2<u32> {
     return vec2(tile_pixel%camera.dims.x,tile_pixel/camera.dims.x)+camera.film_window.zw;
@@ -912,11 +948,18 @@ fn install_intersection(incoming_ray: Ray, h: Hit) -> Ray {
         for (var k=0u;k<u32(camera.back.w);k++) {
             let light=studio.lights[k];
             if light.position.w<=0.0 {continue;}
-            let rect=hit_analytic_rect(ray.o.xyz,ray.d.xyz,light);
-            let d=dot(rect.xyz-ray.o.xyz,ray.d.xyz);
-            if rect.w>0.0 && d<ray.hit.w {
+            var rect=vec4(0.0,0.0,0.0,FAR);
+            let low=ray.transport_low.xyz;
+            if any(low!=vec3(0.0)) {
+                rect=hit_split_analytic_rect(ray.o.xyz,low,ray.d.xyz,light);
+            } else {
+                // Preserve the established no-low path, including its rounding.
+                let legacy=hit_analytic_rect(ray.o.xyz,ray.d.xyz,light);
+                if legacy.w>0.0 {rect=vec4(legacy.xyz,dot(legacy.xyz-ray.o.xyz,ray.d.xyz));}
+            }
+            if rect.w<ray.hit.w {
                 ray.state.y=EMITTER;
-                ray.hit=vec4(rect.xyz,d);
+                ray.hit=rect;
                 ray.shadow=vec4(light.rgb.xyz,0);
             }
         }
