@@ -421,15 +421,16 @@ fn text_value(
 }
 
 /// A text's values as `text_source` works on them: text, place, height, angle (radians), font,
-/// style and the expressions behind the numbers.
-type TextValues = (String, Vec2, f64, f64, Option<String>, TextStyle, TextExprs);
+/// custom RGB colour, style and the expressions behind the numbers.
+type TextValues = (String, Vec2, f64, f64, Option<String>, Option<[u8; 3]>, TextStyle, TextExprs);
 
 /// A text's source from a command's parameters: what is given replaces what `old` has (the
 /// defaults, for a new text); what is left out stays, an expression with its number. A number
 /// replaces an expression. An input that is not understood is refused, not ignored.
 fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, cmd: &str, old: Option<TextValues>) -> Result<LinkSource> {
-    let (t0, mut at, mut height, mut angle, f0, s0, mut exprs) =
-        old.unwrap_or((String::new(), Vec2::ZERO, 5.0, 0.0, None, TextStyle::default(), TextExprs::default()));
+    let (t0, mut at, mut height, mut angle, f0, c0, s0, mut exprs) =
+        old.unwrap_or((String::new(), Vec2::ZERO, 5.0, 0.0, None, None, TextStyle::default(), TextExprs::default()));
+
     let text = match (p.get("text").filter(|v| !v.is_null()), p.get("text_expression").filter(|v| !v.is_null())) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `text` or `text_expression`, not both")),
         (None, None) => t0,
@@ -481,6 +482,19 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
         Some(Value::String(f)) => Some(super::design_link::whole_font(design, f).unwrap_or_else(|| f.trim().to_string())),
         Some(_) => return Err(bad(cmd, "`font` must be a font family name or a font file path")),
     };
+    let color = match p.get("color") {
+        None => c0,
+        Some(Value::Null) => None,
+        Some(Value::Array(a)) if a.len() == 3 => {
+            let mut rgb = [0u8; 3];
+            for (i, v) in a.iter().enumerate() {
+                let n = v.as_u64().filter(|n| *n <= 255).ok_or_else(|| bad(cmd, "`color` must be three RGB values from 0 to 255"))?;
+                rgb[i] = n as u8;
+            }
+            Some(rgb)
+        }
+        Some(_) => return Err(bad(cmd, "`color` must be three RGB values from 0 to 255")),
+    };
     let mut style = text_style(p, cmd, s0)?;
     // The spacing: a number replaces an expression, a string is one (in the design's units for
     // the letter spacing; the line spacing is a factor).
@@ -518,7 +532,7 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
     // An unknown font, an unreadable file or a style the font lacks is an error now, not a lost
     // link later; so is a font file outside an agent's folders (the font reader asks `vfs`).
     solidcraft_sketch::font_data_styled(font.as_deref(), style.bold, style.italic).map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(LinkSource::Text { text, at, height, angle, font, style, exprs: Box::new(exprs) })
+    Ok(LinkSource::Text { text, at, height, angle, font, color, style, exprs: Box::new(exprs) })
 }
 
 /// The expressions behind a text's numbers, for a command's reply (`{"height": "plate_h / 10"}`).
@@ -607,7 +621,7 @@ pub(super) fn transform_text(
     factor: f64,
     copy: bool,
 ) -> Result<Vec<usize>> {
-    let Some(LinkSource::Text { text, at, height, angle, font, style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
+    let Some(LinkSource::Text { text, at, height, angle, font, color, style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
         return Err(bad(cmd, "the selected source is not text"));
     };
     if style.path.is_some() {
@@ -629,7 +643,7 @@ pub(super) fn transform_text(
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
     let geom = solidcraft_sketch::text_geometry_styled(font.as_deref(), &text, at, height, angle, &style, None)?;
-    let source = LinkSource::Text { text, at, height, angle, font, style, exprs };
+    let source = LinkSource::Text { text, at, height, angle, font, color, style, exprs };
     let link = if copy {
         sk.add_link(LinkKind::Text, source, &geom)?
     } else {
@@ -700,7 +714,9 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
         _ => return Err(bad(cmd, "give `link` or `entity`")),
     };
     let old = match sk.link(&l).map(|x| (x.kind, x.source.clone())) {
-        Some((LinkKind::Text, LinkSource::Text { text, at, height, angle, font, style, exprs })) => (text, at, height, angle, font, style, *exprs),
+        Some((LinkKind::Text, LinkSource::Text { text, at, height, angle, font, color, style, exprs })) => {
+            (text, at, height, angle, font, color, style, *exprs)
+        }
         _ => return Err(bad(cmd, format!("`{l}` is not text"))),
     };
     let src = text_source(doc, design, p, cmd, Some(old))?;

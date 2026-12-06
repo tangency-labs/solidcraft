@@ -136,7 +136,9 @@ pub enum LinkSource {
         angle: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font: Option<String>,
-        /// Bold or italic, alignment, spacing and the curve the text follows.
+        /// Custom text colour in RGB (none: use the current theme colour).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<[u8; 3]>,
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
         /// The expressions behind the numbers above that were typed as expressions (boxed: most

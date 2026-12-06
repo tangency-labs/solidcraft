@@ -4601,7 +4601,22 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let segs = sketch_segments(&pts, mode, unit, phase);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED);
-            let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
+
+            let custom_color = owners.get(k).and_then(|&curve| {
+                ss.sketch.curves.get(curve).and_then(|c| c.link.as_deref()).and_then(|id| ss.sketch.link(id)).and_then(|link| match &link.source {
+                    solidcraft_sketch::LinkSource::Text { color, .. } => *color,
+                    _ => None,
+                })
+            });
+
+            let colour = if conflicting {
+                c4(tk.sketch_conflict)
+            } else if let Some([r, g, b]) = custom_color {
+                [r, g, b, 255]
+            } else {
+                sketch_color(&tk, col)
+            };
+
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));

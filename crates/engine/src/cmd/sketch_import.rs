@@ -649,7 +649,16 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                 id,
                 &mut sk,
                 LinkKind::Text,
-                LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() },
+                LinkSource::Text {
+                    text,
+                    at,
+                    height,
+                    angle: own + angle,
+                    font: None,
+                    color: None,
+                    style: Default::default(),
+                    exprs: Default::default(),
+                },
                 None,
             )
             .is_ok()

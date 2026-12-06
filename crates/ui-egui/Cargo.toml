@@ -41,6 +41,7 @@ solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-views = { workspace = true }
+solidcraft-sketch = { workspace = true }
 solidcore-record = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }

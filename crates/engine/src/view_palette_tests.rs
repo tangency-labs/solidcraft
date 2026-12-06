@@ -269,6 +269,7 @@ fn each_sketch_state_takes_its_palette_colour() {
         height: 2.,
         angle: 0.,
         font: None,
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };

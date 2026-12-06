@@ -31,6 +31,7 @@ fn sampler_keeps_style_precedence_hidden_references_text_and_disjoint_parts() {
                 height: 2.,
                 angle: 0.,
                 font: None,
+                color: None,
                 style: Default::default(),
                 exprs: Default::default(),
             },
