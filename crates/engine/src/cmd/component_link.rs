@@ -2655,6 +2655,7 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
             .filter_map(|(i, c)| matches!(c, solidcraft_doc::config::Column::Material(_)).then_some(i))
             .collect();
         for row in &mut doc.configs.rows {
+            let row = std::sync::Arc::make_mut(row);
             for &ci in &material_cols {
                 if let Some(cell) = row.cells.get_mut(ci)
                     && let Some((canon, ..)) = remap.get(&cell.trim().to_ascii_lowercase())

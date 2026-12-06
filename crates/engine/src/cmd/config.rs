@@ -238,6 +238,7 @@ fn add_column(s: &mut Session, c: Column, cmd: &str) -> Result<()> {
     let t = &mut s.doc_mut().configs;
     t.columns.push(c);
     for r in &mut t.rows {
+        let r = std::sync::Arc::make_mut(r);
         r.cells.push(cur.clone());
     }
     Ok(())
@@ -350,6 +351,7 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.columns.iter().position(|x| *x == c).ok_or_else(|| bad(cmd, "not a column of the table"))?;
         t.columns.remove(i);
         for r in &mut t.rows {
+            let r = std::sync::Arc::make_mut(r);
             if i < r.cells.len() {
                 r.cells.remove(i);
             }
@@ -384,7 +386,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
-        t.row_identities.remove(&removed.id);
+        std::sync::Arc::make_mut(&mut t.row_identities).remove(&removed.id);
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
@@ -502,6 +504,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             let t = &mut s.doc_mut().configs;
             let mut renamed_config = None;
             if let Some(r) = t.rows.get_mut(i) {
+                let r = std::sync::Arc::make_mut(r);
                 r.cells = cells;
                 if let Some(n) = rename {
                     let old_name = r.name.clone();
@@ -808,6 +811,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     if !t.rules.is_empty() {
         let mut trial = (*s.doc).clone();
         if let Some(r) = trial.configs.rows.get_mut(index) {
+            let r = std::sync::Arc::make_mut(r);
             r.cells = cells.clone();
         }
         let trace = trial.apply_configuration_with_trace(row.id).map_err(|e| bad(cmd, e.to_string()))?;
@@ -833,6 +837,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let name = row.name.clone();
     let configs = &mut s.doc_mut().configs;
     if let Some(r) = configs.rows.get_mut(index) {
+        let r = std::sync::Arc::make_mut(r);
         r.cells = cells;
     }
     configs.active = Some(name.clone());
@@ -1936,7 +1941,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "config.configure", json!({"features":["TestSketch"]}));
         // A row saved by an older reader may already contain invalid suppression text.
-        s.doc_mut().configs.rows[0].cells[0] = "banana".into();
+        std::sync::Arc::make_mut(&mut s.doc_mut().configs.rows[0]).cells[0] = "banana".into();
         let before = s.doc.clone();
         let undo_len = s.undo.len();
         for params in [json!({"name":"Copy", "from":"Default"}), json!({"name":"Default", "rename":"Renamed"})] {
@@ -2157,7 +2162,7 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "Other"}));
         assert!(s.execute("config.row", &json!({"name": "Other", "rename": "Default"})).is_err());
         // A malformed persisted row must fail atomically rather than silently apply its prefix.
-        s.doc_mut().configs.rows.first_mut().unwrap().cells.pop();
+        std::sync::Arc::make_mut(s.doc_mut().configs.rows.first_mut().unwrap()).cells.pop();
         let before = s.doc.clone();
         assert!(s.execute("config.activate", &json!({"row": "Default"})).is_err());
         assert_eq!(s.doc, before);

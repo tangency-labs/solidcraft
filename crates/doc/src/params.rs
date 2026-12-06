@@ -1701,6 +1701,7 @@ impl Document {
         // A text parameter's cells are texts, not expressions.
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
         for r in &mut self.configs.rows {
+            let r = std::sync::Arc::make_mut(r);
             for (column, cell) in self.configs.columns.iter().zip(&mut r.cells) {
                 if !text && matches!(column, crate::config::Column::Param(c) if !texts.contains(c)) {
                     *cell = rename(cell, old, new);

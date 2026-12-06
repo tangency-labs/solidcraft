@@ -392,7 +392,7 @@ fn hostile_callout_input_is_refused_without_a_panic() {
     let doc = std::sync::Arc::make_mut(&mut s.doc);
     let (group, row) = (doc.allocate_id().unwrap_or_default(), doc.allocate_id().unwrap_or_default());
     doc.assembly.rigid_groups.push(solidcraft_doc::joints::RigidGroup { id: group, name: "Kit".into(), component, members: vec![occurrence] });
-    doc.configs.rows.push(solidcraft_doc::config::ConfigRow { id: row, name: "Short".into(), cells: Vec::new() });
+    doc.configs.rows.push(std::sync::Arc::new(solidcraft_doc::config::ConfigRow { id: row, name: "Short".into(), cells: Vec::new() }));
     // Ids: unknown, malformed, of another kind of feature or of an item that is no feature; each
     // refused for its own reason.
     for (p, why) in [

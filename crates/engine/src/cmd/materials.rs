@@ -273,6 +273,7 @@ fn move_uses(s: &mut Session, from: &str, to: &str) {
         }
     }
     for row in &mut d.configs.rows {
+        let row = std::sync::Arc::make_mut(row);
         for (cell, material) in row.cells.iter_mut().zip(&columns) {
             if *material && cell.trim().eq_ignore_ascii_case(from) {
                 *cell = to.to_string();

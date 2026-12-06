@@ -467,6 +467,7 @@ impl Document {
         let mut mask = keep.iter();
         self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
         for row in &mut self.configs.rows {
+            let row = std::sync::Arc::make_mut(row);
             let mut mask = keep.iter();
             row.cells.retain(|_| mask.next().copied().unwrap_or(false));
         }
