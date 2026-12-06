@@ -86,6 +86,7 @@ pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
+mod animation_workspace;
 pub mod dialogs_move;
 pub mod dialogs_package;
 pub mod dialogs_part_size;
@@ -5856,6 +5857,8 @@ impl SolveApp {
             self.viewport.rect = Some(ui.max_rect());
             let t = solidcraft_theme::Tokens::get();
             solidcraft_viewport_egui::paint_background(ui.painter(), ui.max_rect(), t.viewport_top, t.viewport_middle, t.viewport_bottom);
+        } else if animation_workspace::active(self) {
+            animation_workspace::show(self, ui);
         } else if render_workspace::active(self) {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
