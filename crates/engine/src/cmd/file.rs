@@ -72,7 +72,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OPEN_CONTRACT)
         .output(output_schema_for::<OpenResult>)
         .params(concat!(
-            "path: .sc design (or a .solidcraft design from an earlier release), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
+            "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
             "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
             "up?: z|y for a STEP, IGES, FreeCAD, Rhino or glTF file (see file.insert_step and file.insert_mesh); ",
@@ -2257,6 +2257,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("doc.open", "`origin` applies to 3MF, STL, OBJ and glTF files only"));
     }
     let geometry = usd_geometry(p, path, "doc.open")?;
+    if solidcraft_io::is_drawing_path(path) {
+        return open_drawing_file(s, p, path);
+    }
     if let Some(command) = super::drawing_import_command(path) {
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
         let mut fresh = Session::new(Document::new(&stem));
@@ -2415,6 +2418,26 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     opened_design(s, opened, path, read_only, disk, checked, linked)
 }
 
+/// `doc.open` with a drawing file (`.scdwg`): the design it draws opens as `doc.open` opens it,
+/// with the drawing in it and open (`drawing.open_file`); the reply says so as `drawing_file`.
+fn open_drawing_file(s: &mut Session, p: &Value, path: &str) -> Result<Value> {
+    let cmd = "doc.open";
+    let drawing = super::drawing_file::read(cmd, path)?;
+    let design = super::drawing_file::drawn_design(&drawing, path)
+        .filter(|design| solidcraft_io::is_design_path(design))
+        .ok_or_else(|| bad(cmd, format!("{path}: the drawing names no design file to draw")))?;
+    let mut again = p.clone();
+    if let Some(params) = again.as_object_mut() {
+        params.insert("path".into(), json!(design));
+    }
+    let mut result = open(s, &again)?;
+    let joined = super::drawing_file::attach(cmd, s, path, drawing)?;
+    if let Some(reply) = result.as_object_mut() {
+        reply.insert("drawing_file".into(), serde_json::to_value(joined).map_err(|e| bad(cmd, e.to_string()))?);
+    }
+    Ok(result)
+}
+
 /// Whether running `command` with `params` runs an installed importer plugin's code:
 /// `file.import` always does; `doc.open` does for a file an installed, enabled importer opens
 /// (one SolidCraft doesn't read itself, or any file with `format`). Reads manifests only.
@@ -2464,7 +2487,9 @@ fn reads_natively(path: &str) -> bool {
     super::drawing_import_command(path).is_some()
         || solidcraft_io::is_kicad_path(path)
         || solidcraft_io::formats::open_extensions(true).iter().any(|e| e.eq_ignore_ascii_case(&extension))
-        || matches!(extension.as_str(), "sc" | "solidcraft" | "json")
+        || extension == "json"
+        || solidcraft_io::is_design_ext(&extension)
+        || solidcraft_io::is_drawing_path(path)
 }
 
 /// For SolidCraft's own lock file (`.~<design>.lock`, #5467): what it is and which design to open,
@@ -2574,6 +2599,7 @@ fn opened_design(
         ),
         link_warning: checked.link_warning,
         signature: s.provenance.as_ref().map(signature_report),
+        drawing_file: None,
         param_warnings: Vec::new(),
     }))
 }
@@ -2773,6 +2799,8 @@ fn other_file_kind(path: &str) -> Option<&'static str> {
         Some("a point cloud")
     } else if solidcraft_io::is_drawing_path(path) {
         Some("a SolidCraft drawing")
+    } else if solidcraft_io::is_template_path(path) {
+        Some("a SolidCraft drawing template")
     } else {
         None
     }
@@ -2967,6 +2995,11 @@ fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String>
     Some(format!("{reason} {}", solidcraft_io::limits::how_to_raise()))
 }
 
+/// Whether a host's save of `s` (a browser's) is under way: the host writes the bytes.
+fn host_saving(s: &Session) -> bool {
+    HOST_SAVE.with(|slot| slot.borrow().as_ref().is_some_and(|save| save.uid == s.uid))
+}
+
 fn write_bytes(
     s: &mut Session,
     path: &str,
@@ -3039,7 +3072,12 @@ fn write_bytes(
     }
     // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
     // the write is and stops on Cancel until the file is replaced.
-    let host_save = HOST_SAVE.with(|slot| slot.borrow().as_ref().is_some_and(|save| save.uid == s.uid));
+    let host_save = host_saving(s);
+    // The drawings kept in files of their own go first: a drawing file that can't be written
+    // stops the save, so the design's file never leaves out a drawing that is nowhere.
+    if !host_save {
+        super::drawing_file::write_all(s, path)?;
+    }
     let disk = if host_save {
         None
     } else {
@@ -3492,6 +3530,11 @@ impl Session {
         let mut design = self.design_at(path);
         if !self.linked_bodies {
             super::component_link::leave_out_linked_bodies(&mut design, &self.doc, self.path.as_deref());
+        }
+        // A drawing kept in a drawing file of its own is written there, not here. A browser's
+        // save writes the design alone, so the design keeps it there.
+        if !host_saving(self) && design.drawings.iter().any(|d| self.drawing_files.contains_key(&d.id)) {
+            design.to_mut().drawings.retain(|d| !self.drawing_files.contains_key(&d.id));
         }
         design
     }
@@ -7915,15 +7958,88 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `.scprt` and `.scasm` are the `.sc` design file under another name (a Linked design's
+    /// parts and assemblies): each saves as a container, reopens as the same design, saves again
+    /// under its own name, and renamed to `.sc` opens as the same design, byte for byte.
+    #[test]
+    fn a_part_or_an_assembly_file_is_a_design_file_under_another_name() {
+        let dir = name_dir("linked-kinds");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":20,"height":30,"body_name":"Block"})).unwrap();
+        let volume = |s: &Session| s.model.state().body("Block").and_then(|b| b.volume());
+        let built = volume(&s);
+        assert!(built.is_some_and(|v| (v - 6000.0).abs() < 1e-6), "{built:?}");
+        for ext in ["sc", "scprt", "scasm", "SCPRT"] {
+            let path = dir.join(format!("block.{ext}"));
+            s.execute("file.save_as", &json!({"path":path})).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(solidcraft_io::read_design(&bytes).is_ok(), ".{ext} holds a design container");
+            let mut opened = Session::default();
+            let r = opened.execute("doc.open", &json!({"path":path})).unwrap();
+            assert_eq!((r["path"].as_str(), opened.doc.features.len()), (path.to_str(), s.doc.features.len()), ".{ext}");
+            assert_eq!(volume(&opened), built, ".{ext}");
+            opened.execute("solid.box", &json!({"length":1,"width":1,"height":1,"base":[50,0,0]})).unwrap();
+            opened.execute("file.save", &json!({})).unwrap();
+            assert_eq!(opened.path.as_deref(), path.to_str(), ".{ext} saves under its own name");
+        }
+        // Renaming between the extensions loses nothing.
+        let part = dir.join("renamed.scprt");
+        s.execute("file.save_as", &json!({"path":part})).unwrap();
+        let renamed = dir.join("renamed.sc");
+        std::fs::rename(&part, &renamed).unwrap();
+        let mut from_part = Session::default();
+        from_part.execute("doc.open", &json!({"path":renamed})).unwrap();
+        assert_eq!(*from_part.doc, *s.doc, "the same design");
+        assert_eq!(volume(&from_part), built);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A `.scasm` links a `.scprt` as it links a `.sc`: the link keeps the part file's name and
+    /// reopens with the part's body.
+    #[test]
+    fn an_assembly_file_links_a_part_file() {
+        let dir = name_dir("linked-assembly");
+        let part = dir.join("bracket.scprt");
+        let mut p = Session::default();
+        p.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Bracket"})).unwrap();
+        p.execute("file.save_as", &json!({"path":part})).unwrap();
+        let assembly = dir.join("frame.scasm");
+        let mut a = Session::default();
+        a.execute("file.save_as", &json!({"path":assembly})).unwrap();
+        a.execute("component.insert_design", &json!({"path":part})).unwrap();
+        a.execute("file.save", &json!({})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path":assembly})).unwrap();
+        let links: Vec<String> = opened.doc.links.values().map(|l| l.path.clone()).collect();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert!(links[0].ends_with("bracket.scprt"), "{links:?}");
+        let saved = solidcraft_io::read_design(&std::fs::read(&assembly).unwrap()).unwrap();
+        assert_eq!(saved.links.values().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["bracket.scprt"], "kept relative to the assembly's folder");
+        let world = opened.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 1, "the part's body");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_design_is_not_saved_under_a_name_that_opens_as_another_file() {
         // #9745: a design saved as `part.step` or `part.stl` was refused or opened as a broken mesh.
         let dir = name_dir("other-kind");
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
-        for name in
-            ["part.step", "part.STP", "part.igs", "part.stl", "part.obj", "part.3mf", "part.glb", "part.dxf", "part.svg", "part.ply", "part.scdwg"]
-        {
+        for name in [
+            "part.step",
+            "part.STP",
+            "part.igs",
+            "part.stl",
+            "part.obj",
+            "part.3mf",
+            "part.glb",
+            "part.dxf",
+            "part.svg",
+            "part.ply",
+            "part.scdwg",
+            "part.scdwgt",
+        ] {
             let path = dir.join(name);
             for command in ["file.save_as", "file.save"] {
                 let e = s.execute(command, &json!({"path":path})).unwrap_err().to_string();
