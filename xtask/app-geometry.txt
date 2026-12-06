@@ -883,6 +883,8 @@ crates/kernel/src/body.rs:Body::fire_rays dot,normalized
 crates/kernel/src/body.rs:Body::projected_on_cylinder cross,dot
 crates/kernel/src/body.rs:Body::retained_bytes triangles
 crates/kernel/src/body.rs:Body::transformed_sources cross,dot
+crates/kernel/src/body.rs:mesh_retained_bytes triangles
+crates/kernel/src/body.rs:tess_plan_retained_bytes triangles
 crates/kernel/src/boundary.rs:check_input normalized
 crates/kernel/src/bridge.rs:ChainLine::nearest_with_distance dot
 crates/kernel/src/bridge.rs:Support::station cross,dot,normalized
