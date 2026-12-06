@@ -165,6 +165,7 @@ pub use model::MAX_CURVES;
 pub use model::MAX_POINTS;
 pub use model::PointExprs;
 pub use model::SPoint;
+pub use model::SharedVec;
 pub use model::Sketch;
 pub use model::SketchBatch;
 pub use model::SketchError;
