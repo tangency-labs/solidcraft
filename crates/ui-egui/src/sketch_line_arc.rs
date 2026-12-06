@@ -42,8 +42,7 @@ pub(crate) struct PenWiggle {
     contact: Option<i64>,
     origin: Option<(Pos2, f64)>,
     axis: Option<egui::Vec2>,
-    extreme: f32,
-    direction: f32,
+    extreme: Pos2,
     reversals: u8,
     latest: Option<(Pos2, f64)>,
     quiet_until: f64,
@@ -53,8 +52,7 @@ impl PenWiggle {
     fn seed(&mut self, p: Pos2, time: f64) {
         self.origin = Some((p, time));
         self.axis = None;
-        self.extreme = 0.0;
-        self.direction = 1.0;
+        self.extreme = p;
         self.reversals = 0;
     }
 
@@ -79,41 +77,56 @@ impl PenWiggle {
         }
         let Some(mut axis) = self.axis else {
             if delta.length() >= WIGGLE_DIRECTION {
-                self.axis = Some(delta.normalized());
+                self.axis = Some(delta);
                 self.origin = Some((p, time));
-                self.extreme = 0.0;
+                self.extreme = p;
             }
             return false;
         };
-        if (delta.x * axis.y - delta.y * axis.x).abs() > WIGGLE_CORRIDOR {
-            if self.reversals == 0 && delta.dot(axis) < 0.0 {
-                // The incoming stroke need not point along the shake. Use the backtrack from
-                // its last forward point to establish the shake's axis.
-                axis = (-delta).normalized();
+        // Follow signed travel on both screen axes. A direction seeded during a corner can
+        // include the incoming axis, so a stationary coordinate must not mask a reversal.
+        let signed_travel = |step: egui::Vec2, axis: egui::Vec2| {
+            let x = if axis.x > 0.0 {
+                step.x
+            } else if axis.x < 0.0 {
+                -step.x
+            } else {
+                0.0
+            };
+            let y = if axis.y > 0.0 {
+                step.y
+            } else if axis.y < 0.0 {
+                -step.y
+            } else {
+                0.0
+            };
+            x + y
+        };
+        let corridor = delta.x * axis.y - delta.y * axis.x;
+        if corridor * corridor > WIGGLE_CORRIDOR * WIGGLE_CORRIDOR * axis.length_sq() {
+            if self.reversals == 0 && signed_travel(delta, axis) < 0.0 {
+                axis = -delta;
                 self.axis = Some(axis);
             } else {
                 let step = previous.map(|(at, _)| p - at);
                 self.seed(p, time);
                 if let Some(step) = step.filter(|step| step.length() > 0.0 && step.length() <= WIGGLE_RADIUS) {
-                    self.axis = Some(step.normalized());
+                    self.axis = Some(step);
                 }
                 return false;
             }
         }
-        let along = delta.dot(axis);
-        if (along - self.extreme) * self.direction >= 0.0 {
-            self.extreme = along;
-            if self.reversals == 0 && along > 0.0 {
-                // Follow the current end until it turns back, rather than an older stroke point.
+        let travel = p - self.extreme;
+        if signed_travel(travel, axis) >= 0.0 {
+            self.extreme = p;
+            if self.reversals == 0 && signed_travel(delta, axis) > 0.0 {
                 self.origin = Some((p, time));
-                self.extreme = 0.0;
             }
-        } else if (along - self.extreme).abs() >= WIGGLE_LEG {
-            self.direction = -self.direction;
-            self.extreme = along;
+        } else if travel.length() >= WIGGLE_LEG {
+            self.axis = Some(-axis);
+            self.extreme = p;
             self.reversals += 1;
             if self.reversals == 1 {
-                // Count the turns, rather than time spent drawing or resting before the shake.
                 self.origin = Some((origin, time));
             }
             if self.reversals >= 2 {

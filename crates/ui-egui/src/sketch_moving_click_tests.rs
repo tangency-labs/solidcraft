@@ -967,11 +967,9 @@ fn pen_wiggle_changes_the_live_chain_and_mode_chip_then_lift_places_one_arc() {
     let b = screen(&mut h, [20., 15.]);
     pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
     pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
-    pen_wiggle_evidence(&mut h, b, "before-line");
     for (i, x) in [6., 0., 6.].into_iter().enumerate() {
         pen_wiggle_frame(&mut h, Phase::Move, b + egui::vec2(x, 0.), 0.1 + i as f64 * 0.05);
     }
-    pen_wiggle_evidence(&mut h, b, "after-arc");
     assert_eq!(tool(&h), Some("sketch.arc.tangent"));
     assert_eq!(h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label), Some("Tangent Arc"));
     assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), Some(1.0));
@@ -984,9 +982,6 @@ fn pen_wiggle_changes_the_live_chain_and_mode_chip_then_lift_places_one_arc() {
         }
         assert_eq!(h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label), Some(expected));
         assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), Some(if n == 1 { 2.0 } else { 1.0 }));
-        if n == 1 {
-            pen_wiggle_evidence(&mut h, b, "after-line");
-        }
     }
     let mut e = wiggle_event(Source::Pen, Phase::Up, b, 2.3);
     e.buttons = 0;
@@ -1048,38 +1043,6 @@ fn pen_wiggle_frame(h: &mut Harness, phase: crate::input_sources::Phase, p: egui
         events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: phase == Phase::Down, modifiers: Default::default() });
     }
     h.frame_with_input(events, PointerFrame { events: vec![e], ..Default::default() });
-}
-
-/// Optional evidence from the production UI renderer; no files are needed to run the test.
-fn pen_wiggle_evidence(h: &mut Harness, pointer: egui::Pos2, name: &str) {
-    let Ok(dir) = std::env::var("SOLIDCRAFT_WIGGLE_EVIDENCE") else { return };
-    let ctx = crate::fonts::test_context();
-    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 720.));
-    let mut textures = std::collections::HashMap::new();
-    let mut last = None;
-    for frame in 0..4 {
-        let mut events = vec![egui::Event::PointerMoved(pointer)];
-        if frame == 0 {
-            events.push(egui::Event::PointerButton {
-                pos: pointer,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            });
-        }
-        let raw = egui::RawInput { screen_rect: Some(bounds), focused: true, events, ..Default::default() };
-        let output = ctx.run_ui(raw, |ui| {
-            h.app.logic(ui.ctx());
-            h.app.ui(ui);
-        });
-        crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
-        last = Some(output);
-    }
-    let output = last.unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures)
-        .save(std::path::Path::new(&dir).join(format!("{name}-1280x720.png")))
-        .unwrap();
 }
 
 #[test]
