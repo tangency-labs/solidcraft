@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcraft#24512",
+  "reason": "obstacle W: the tangent end where the ring's wall leaves the disc's wall inwards is never certified ('the blend could not be certified within its tolerance in the work allowed (1016 spans halved, 1025 stations)')",
+  "fails": "call 5 (blend_dropping) refused: the blend could not be certified within its tolerance in the work allowed (1016 spans halved, 1025 stations)"
+}
