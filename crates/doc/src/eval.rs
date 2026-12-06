@@ -26965,7 +26965,17 @@ fn eval_feature_kind(
             // off the material) has no wall to thread: it is told so by the warning above, as the
             // untapped hole is, and threads only the bore that is already there, as a copy does.
             // When material was removed, a thread that cannot be placed still fails the hole.
-            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
+            // as the copies of a tapped hole do.
+            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            if unthreaded > 0 {
+                let note = if unthreaded == 1 {
+                    "the hole is not threaded: its wall cannot take the thread".to_string()
+                } else {
+                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                };
+                append_warning(warning, note);
+            }
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
