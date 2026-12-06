@@ -2,7 +2,7 @@
 //! lines, rendered at 2× and downsampled for anti-aliasing.
 
 use crate::vec::Vec3Ops;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use crate::Camera;
 use crate::scene::{Rgb, SECTION_CAP, Scene, png};
@@ -104,17 +104,24 @@ pub fn shade(n: Vec3, view_dir: Vec3, base: [f64; 3]) -> [f64; 3] {
 
 /// Render a scene with the camera into an RGBA canvas of `w × h` pixels.
 pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Canvas {
-    render_over(scene, cam, w, h, scene.background.unwrap_or((Rgb(236, 240, 245), Rgb(205, 212, 222))))
+    let background = scene.background.unwrap_or((Rgb(236, 240, 245), Rgb(205, 212, 222)));
+    render_over(scene, cam, w, h, background, scene.background_middle)
 }
 
-/// [`render`] over the `(top, bottom)` gradient instead of the scene's own background.
-fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb, Rgb)) -> Canvas {
+/// [`render`] over the `(top, bottom)` gradient, through `middle` if given, instead of the
+/// scene's own background.
+fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb, Rgb), middle: Option<Rgb>) -> Canvas {
     let (w, h) = (w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM));
     let (sw, sh) = (w * SS, h * SS);
     let mut c = Canvas::new(sw, sh);
     for y in 0..sh {
         let t = y as f64 / sh.max(1) as f64;
-        let (a, b) = (top.f(), bot.f());
+        // With a middle colour (#9230) two bands: top → middle, middle → bottom.
+        let ((a, b), t) = match middle {
+            Some(mid) if t < 0.5 => ((top.f(), mid.f()), t * 2.0),
+            Some(mid) => ((mid.f(), bot.f()), t * 2.0 - 1.0),
+            None => ((top.f(), bot.f()), t),
+        };
         let col = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
         for x in 0..sw {
             c.put(x, y, col, 1.0);
@@ -206,7 +213,7 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
             let inv_w: Vec<f64> = m.positions.iter().map(|p| 1.0 / vp.apply(*p)[3].max(1e-9)).collect();
             for (ti, t) in m.triangles.iter().enumerate() {
                 let face = m.tri_face.get(ti).copied();
-                let base = sm.face_colors.iter().find(|(f, _)| Some(*f) == face).map_or(body, |(_, c)| c.f());
+                let base = sm.face_colors.iter().find(|(f, _, _)| Some(*f) == face).map_or(body, |(_, c, _)| c.f());
                 let wp = t.map(|k| m.positions.get(k as usize).copied().unwrap_or_default());
                 // Seen from inside: where a section cuts a solid body open, and the far side of
                 // a see-through one (drawn in the pass before its near side).
@@ -515,8 +522,8 @@ pub fn render_png(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Option<Vec
 /// Render on a transparent background: the scene drawn over black and over white, and the
 /// alpha recovered from the difference (exact for the anti-aliased edges).
 pub fn render_transparent(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Canvas {
-    let black = render_over(scene, cam, w, h, (Rgb(0, 0, 0), Rgb(0, 0, 0)));
-    let mut out = render_over(scene, cam, w, h, (Rgb(255, 255, 255), Rgb(255, 255, 255)));
+    let black = render_over(scene, cam, w, h, (Rgb(0, 0, 0), Rgb(0, 0, 0)), None);
+    let mut out = render_over(scene, cam, w, h, (Rgb(255, 255, 255), Rgb(255, 255, 255)), None);
     unblend(&mut out.rgba, &black.rgba);
     out
 }
@@ -626,6 +633,29 @@ mod tests {
         assert_eq!(render_picture(&clear, &cam, 64, 64).rgba, render(&clear, &cam, 64, 64).rgba);
     }
 
+    /// A middle colour (#9230) makes the background two bands: top → middle → bottom, the middle
+    /// colour itself halfway down. A transparent picture has no background, middle colour or not.
+    #[test]
+    fn the_background_passes_through_its_middle_colour() {
+        let (top, middle, bottom) = (Rgb(240, 0, 0), Rgb(0, 240, 0), Rgb(0, 0, 240));
+        let scene = Scene { background: Some((top, bottom)), background_middle: Some(middle), radius: 10.0, ..Default::default() };
+        let cam = Camera::default();
+        let c = render(&scene, &cam, 4, 64);
+        let px = |row: usize| -> [i32; 3] { std::array::from_fn(|k| i32::from(c.rgba[(row * 4 + 2) * 4 + k])) };
+        let near = |row: usize, want: [i32; 3]| {
+            let got = px(row);
+            assert!((0..3).all(|k| (got[k] - want[k]).abs() <= 12), "row {row}: {got:?}, want about {want:?}");
+        };
+        near(0, [240, 0, 0]);
+        near(16, [120, 120, 0]);
+        near(32, [0, 240, 0]);
+        near(48, [0, 120, 120]);
+        near(63, [0, 0, 240]);
+
+        let t = render_transparent(&scene, &cam, 4, 64);
+        assert!(t.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0), "no band shows through a transparent picture");
+    }
+
     /// A square panel facing the front camera (which looks along +Y), 20 × 20 about the origin
     /// at `y`: nearer the eye the smaller `y` is.
     fn panel(y: f64) -> Mesh {
@@ -645,10 +675,13 @@ mod tests {
             mesh: Arc::new(panel(-5.0)),
             color: Rgb(255, 0, 0),
             face_colors: Vec::new(),
+            finish: None,
             opacity: front_opacity,
+            shown: 1.0,
             closed: true,
             hatch: Default::default(),
             values: None,
+            motion_slot: 0,
         };
         let scene = Scene {
             meshes: vec![SceneMesh::solid(Arc::new(panel(5.0)), Rgb(0, 255, 0)), glass],
@@ -658,6 +691,7 @@ mod tests {
                 alpha: 1.0,
                 width: 1.4,
                 on_top: false,
+                motion_slot: 0,
             }],
             radius: 40.0,
             ..Default::default()
@@ -676,6 +710,7 @@ mod tests {
             alpha: 1.0,
             width: 1.4,
             on_top: false,
+            motion_slot: 0,
         };
         let mut cam = Camera { distance: 50.0, ..Default::default() };
         cam.set_view(StandardView::Front);
@@ -757,6 +792,7 @@ mod tests {
             alpha,
             width: 1.4,
             on_top: false,
+            motion_slot: 0,
         };
         let cam = Camera { distance: 50.0, fov: 0.0, ..Default::default() };
         // The blue of the line over the white background, at full strength and at half.
@@ -790,6 +826,7 @@ mod tests {
                     alpha: 1.0,
                     width: 1.2,
                     on_top: false,
+                    motion_slot: 0,
                 };
                 let (mut scene, cam) = close_view(sheet(tilt, 12.0), vec![edge], 1200.0, fov);
                 assert_eq!(red_pixels(&scene, &cam), 0, "fov {fov}, tilt {tilt}: the edge behind the sheet shows through it");
@@ -807,7 +844,7 @@ mod tests {
     fn edges_on_a_steep_face_draw_whole() {
         let tilt = 70f64.to_radians();
         let on = |x: f64, z: f64| Vec3::new(x, z * tilt.tan(), z);
-        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false };
+        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false, motion_slot: 0 };
         for fov in [0.0, 0.6] {
             for radius in [30.0, 1200.0] {
                 let lines = vec![

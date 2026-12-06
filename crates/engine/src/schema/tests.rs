@@ -1,9 +1,12 @@
 //! Tests of the shared types and the checking machinery, and helpers for the per-module tests
 //! (`features_tests.rs`, …).
 
+use std::collections::BTreeSet;
+
 use schemars::Schema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::check::schema_keys;
 use super::features::{BoxParams, ExtrudeParams};
@@ -21,6 +24,59 @@ fn box_contract() -> TypedContract<BoxParams> {
 
 fn messages(issues: &[Issue]) -> Vec<String> {
     issues.iter().map(|i| i.message.clone()).collect()
+}
+
+#[test]
+fn immutable_read_queries_keep_strict_refusal_and_warning_contracts_without_a_session() {
+    use std::cell::Cell;
+
+    let params = json!({"tolerance":0.01,"tolernace":0.02});
+    let calls = Cell::new(0);
+    let query = || {
+        calls.set(calls.get() + 1);
+        Ok(json!({"read_only":true}))
+    };
+    assert!(run_read_query_checked(ParamCheck::Strict, &params, "form.prototype.validate", query).is_err());
+    assert_eq!(calls.get(), 0, "strict contract refusal must precede query execution");
+    let warned = run_read_query_checked(ParamCheck::Warn, &params, "form.prototype.validate", query).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(warned["read_only"], true);
+    let mut legacy = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let legacy = super::check::run_checked_as(&mut legacy, &params, "form.prototype.validate", |_, _| Ok(json!({"read_only":true}))).unwrap();
+    assert_eq!(warned, legacy, "an immutable query must retain the complete existing command warning payload");
+    // Validate denies unknown fields: one typo produces both the shared key
+    // warning and a typed-deserialization issue. Neither may be dropped.
+    assert!(serde_json::from_value::<super::forms_prototype::Validate>(params.clone()).is_err());
+    let warnings = warned["param_warnings"].as_array().unwrap();
+    assert!(warnings.contains(&json!("unknown key `tolernace`; did you mean `tolerance`?")));
+    assert!(warnings.iter().any(|warning| warning.as_str().is_some_and(|message| message.contains("unknown field `tolernace`"))));
+    let off = run_read_query_checked(ParamCheck::Off, &params, "form.prototype.validate", query).unwrap();
+    assert_eq!(calls.get(), 2);
+    assert!(off.get("param_warnings").is_none());
+    let failed =
+        run_read_query_checked(ParamCheck::Warn, &params, "form.prototype.validate", || Err(crate::EngineError::Other("query refused".into())));
+    assert_eq!(failed.unwrap_err().to_string(), "query refused");
+}
+
+#[test]
+fn plugin_remove_defaults_to_keeping_user_data_in_the_schema_and_parser() {
+    let schema = input_schema_for::<plugin::RemoveParams>();
+    let root = schema.as_value();
+    assert_eq!(root["required"], json!(["id"]));
+    assert_eq!(root["properties"]["remove_user_data"]["default"], false);
+    for (params, expected) in [
+        (json!({"id":"gears"}), false),
+        (json!({"id":"gears", "remove_user_data":false}), false),
+        (json!({"id":"gears", "remove_user_data":true}), true),
+    ] {
+        assert!(conforms(root, root, &params));
+        assert_eq!(parse::<plugin::RemoveParams>(params).unwrap().remove_user_data, expected);
+    }
+    for value in [json!(null), json!("false"), json!(0)] {
+        let params = json!({"id":"gears", "remove_user_data":value});
+        assert!(!conforms(root, root, &params));
+        assert!(parse::<plugin::RemoveParams>(params).is_none());
+    }
 }
 
 #[test]
@@ -43,7 +99,7 @@ fn expressions_accept_what_params_expr_accepts() {
     }
 }
 
-/// `AxisDir` accepts what `features::axis_dir_param` reads (X, Y or Z trimmed of what Rust's
+/// `AxisDir` accepts what `features::axis_dir_form` reads (X, Y or Z trimmed of what Rust's
 /// `trim` removes, in any case, or a non-zero vector), and its schema agrees: its string pattern
 /// allows exactly that whitespace (`conforms` doesn't read patterns), and a schema can't refuse
 /// the zero vector. `ScaleFactors` takes exactly three numbers or expressions.
@@ -120,6 +176,92 @@ fn points_accept_what_the_point_readers_accept() {
     for v in [json!([1, 2]), json!(null), json!([true, 1, 2]), json!({"x": 1, "y": 2}), json!("origin")] {
         assert!(parse::<PointExpr3>(v.clone()).is_none(), "{v}");
     }
+}
+
+/// A direction and a move read numbers exactly as a point does (#23215): only their meaning, and
+/// so their published description, differs. Unit text is refused by all of them, as before.
+#[test]
+fn directions_and_moves_accept_what_points_accept() {
+    let three =
+        [json!([1, 2, 3]), json!([0, 0, 0]), json!({"x": 1, "y": 2, "z": 3}), json!([1, 2]), json!([1e9, 0, 0]), json!(["2 in", 0, 0]), json!(null)];
+    for v in three {
+        let point = parse::<Point3>(v.clone()).map(|p| p.0);
+        assert_eq!(parse::<Direction3>(v.clone()).map(|d| d.0), point, "{v}");
+        assert_eq!(parse::<Move3>(v.clone()).map(|m| m.0), point, "{v}");
+    }
+    let two = [json!([1, 2]), json!([0, 0]), json!({"x": 1, "y": 2}), json!([1, 2, 3]), json!(["2 in", 0]), json!(null)];
+    for v in two {
+        let point = parse::<Point2>(v.clone()).map(|p| p.0);
+        assert_eq!(parse::<Direction2>(v.clone()).map(|d| d.0), point, "{v}");
+        assert_eq!(parse::<Move2>(v.clone()).map(|m| m.0), point, "{v}");
+    }
+}
+
+/// No command publishes a direction as a point in mm (#23215): a property named like a
+/// direction refers to a direction type, never to `Point3` or `Point2`, directly or as one of
+/// its alternatives. Nested objects count too (an explicit plane's `normal`, `x_dir` and `y_dir`),
+/// so the walk follows properties, items, alternatives and `$ref`s into `$defs`.
+#[test]
+fn no_command_publishes_a_direction_as_a_point() {
+    const DIRECTION_KEYS: [&str; 13] =
+        ["along", "axis", "dir", "dir1", "dir2", "direction", "direction2", "hook", "normal", "pull", "rotate_axis", "x_dir", "y_dir"];
+    let refs = |property: &Value| -> Vec<String> {
+        let mut found: Vec<String> = property.get("$ref").and_then(Value::as_str).map(str::to_string).into_iter().collect();
+        for key in ["anyOf", "oneOf"] {
+            for item in property.get(key).and_then(Value::as_array).into_iter().flatten() {
+                found.extend(item.get("$ref").and_then(Value::as_str).map(str::to_string));
+            }
+        }
+        found
+    };
+    fn walk(node: &Value, root: &Value, path: &str, seen: &mut BTreeSet<String>, visit: &mut dyn FnMut(&str, &str, &Value)) {
+        if let Some(r) = node.get("$ref").and_then(Value::as_str) {
+            let name = r.rsplit('/').next().unwrap_or(r);
+            if seen.insert(name.to_string())
+                && let Some(def) = root.get("$defs").and_then(|d| d.get(name))
+            {
+                walk(def, root, &format!("{path}<{name}>"), seen, visit);
+            }
+        }
+        for (key, property) in node.get("properties").and_then(Value::as_object).into_iter().flatten() {
+            visit(path, key, property);
+            walk(property, root, &format!("{path}.{key}"), seen, visit);
+        }
+        for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+            for item in node.get(key).and_then(Value::as_array).into_iter().flatten() {
+                walk(item, root, path, seen, visit);
+            }
+        }
+        for key in ["items", "additionalProperties"] {
+            if let Some(item) = node.get(key).filter(|v| v.is_object()) {
+                walk(item, root, &format!("{path}[]"), seen, visit);
+            }
+        }
+    }
+    let mut checked = 0;
+    let mut nested = 0;
+    let mut wrong = Vec::new();
+    for spec in crate::cmd::command_specs() {
+        let Some(c) = spec.contract else { continue };
+        let schema = c.input_schema();
+        let root = schema.as_value();
+        let mut seen = BTreeSet::new();
+        walk(root, root, "", &mut seen, &mut |path, key, property| {
+            if !DIRECTION_KEYS.contains(&key) {
+                return;
+            }
+            checked += 1;
+            if !path.is_empty() {
+                nested += 1;
+            }
+            if refs(property).iter().any(|r| r.ends_with("/Point3") || r.ends_with("/Point2")) {
+                wrong.push(format!("{} `{path}.{key}`", spec.id));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "published as a point in mm: {}", wrong.join(", "));
+    assert!(checked >= 20, "only {checked} direction properties were checked");
+    assert!(nested >= 3, "only {nested} nested direction properties were checked");
 }
 
 #[test]
@@ -308,7 +450,7 @@ fn present_null_is_refused_but_absent_is_fine() {
         assert_eq!(c.check(&p).len(), 1, "{key}: null");
     }
     // Keys today's reader treats `null` like absence stay optional.
-    for key in ["taper", "direction", "operation", "name"] {
+    for key in ["taper", "taper2", "direction", "operation", "name"] {
         let mut p = json!({"distance": 5});
         p[key] = Value::Null;
         assert!(c.check(&p).is_empty(), "{key}: null");
@@ -519,6 +661,7 @@ fn ui_prefs_theme_options_output_schema_matches_serialized_reply() {
         ]
         .into(),
         theme_option_notices: vec![ThemeOptionNotice { id: "removed".into(), kind: ThemeOptionNoticeKind::UnknownOption }],
+        theme_accent: None,
     };
     let reply = PrefsReply { options, settings: [("theme".into(), json!("a")), ("theme_options".into(), json!({"a":{"enabled":true}}))].into() };
     let value = serde_json::to_value(&reply).unwrap();
@@ -1050,7 +1193,13 @@ fn picks_are_still_looked_up_one_at_a_time() {
         "invalid parameters for `solid.fillet`: Body1 has no edge 999"
     );
     let far = error(&mut s, "solid.fillet", fillet(json!([[100, 100, 100], [1, 2]])));
-    assert!(far.starts_with("invalid parameters for `solid.fillet`: no edge at [100, 100, 100]"), "{far}");
+    assert!(far.starts_with("invalid parameters for `solid.fillet`: edge pick 1 of 2: no edge at [100, 100, 100]"), "{far}");
+    // In a long list the refusal says which entry it is, not only where (#26245); a lone pick
+    // needs no number.
+    let second = error(&mut s, "solid.fillet", fillet(json!([{"body": "Body1", "index": 0}, [100, 100, 100], [1, 2]])));
+    assert!(second.starts_with("invalid parameters for `solid.fillet`: edge pick 2 of 3: no edge at [100, 100, 100]"), "{second}");
+    let lone = error(&mut s, "solid.fillet", fillet(json!([[100, 100, 100]])));
+    assert!(lone.starts_with("invalid parameters for `solid.fillet`: no edge at [100, 100, 100]"), "{lone}");
     let unknown = error(&mut s, "solid.shell", json!({"thickness": 1, "faces": ["NoSuchFace"]}));
     assert!(!unknown.is_empty());
     assert_eq!(error(&mut s, "solid.shell", json!({"thickness": 1, "faces": ["NoSuchFace", true]})), unknown, "the name is looked up first");
@@ -1264,6 +1413,10 @@ fn revolve_axes_match_the_axis_reader() {
         (json!({"type": "sketch_line", "sketch": 12, "curve": "l1"}), true),
         (json!({"sketch": 12}), false),
         (json!({"sketch": 12, "curve": 5}), false),
+        (json!({"type": "sketch_axis", "axis": "x"}), true),
+        (json!({"type": "sketch_axis", "axis": "y"}), true),
+        (json!({"type": "sketch_axis", "axis": "z"}), false),
+        (json!({"type": "sketch_axis", "dir": [0, 0, 1]}), false),
         (json!({"type": "world", "axis": "X"}), true),
         (json!({"type": "world", "axis": "X", "origin": 5, "dir": "q"}), true),
         (json!({"type": "world", "axis": "x"}), false),
@@ -1363,7 +1516,31 @@ fn step_and_component_link_schema_keys_and_replies() {
     use super::{component_link::*, insert_step::InsertStepParams};
     assert_keys(
         input_schema_for::<InsertStepParams>(),
-        &["envelope", "flatten", "folder", "history", "link", "matrix", "name", "names", "path", "reader", "tolerance", "up"],
+        &[
+            "angle",
+            "axis",
+            "body_index",
+            "envelope",
+            "flatten",
+            "folder",
+            "format",
+            "history",
+            "link",
+            "matrix",
+            "name",
+            "names",
+            "options",
+            "origin",
+            "overwrite",
+            "parent",
+            "path",
+            "reader",
+            "split_folder",
+            "split_to_files",
+            "tolerance",
+            "translate",
+            "up",
+        ],
     );
     assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
@@ -1371,11 +1548,19 @@ fn step_and_component_link_schema_keys_and_replies() {
     let examples = [
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": true, "changed": false}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": true, "changed": false, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
-            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": false, "changed": null}]}),
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": false, "changed": null, "structure": false, "flexible": []}]}),
+        ),
+        (
+            "component.links",
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "importer": {"format": "step"}, "file": "/parts/part.step", "found": true, "changed": false, "structure": false, "flexible": []}]}),
+        ),
+        (
+            "component.links",
+            json!({"links": [{"component": 2, "name": "Board", "path": "board.kic", "importer": {"format": "kic.convert", "plugin": "kic", "version": "1.2"}, "file": "/parts/board.kic", "found": true, "changed": true, "structure": false, "flexible": []}]}),
         ),
         (
             "component.links",
@@ -1385,7 +1570,14 @@ fn step_and_component_link_schema_keys_and_replies() {
             "component.update_links",
             json!({"updated": ["Part"], "unchanged": [], "failed": [{"component": 2, "name": "Missing", "error": "file missing"}], "warnings": ["Missing keeps its bodies"]}),
         ),
-        ("component.break_link", json!({"component": 1, "path": "part.step"})),
+        (
+            "component.break_link",
+            json!({"component": 1, "path": "part.step", "history": false, "features": [], "components": 0, "parameters": [], "renamed_parameters": [], "nested_links": [], "notices": ["Part has no history"], "warnings": []}),
+        ),
+        (
+            "component.break_link",
+            json!({"component": 1, "path": "plate.sc", "history": true, "features": ["Box1"], "components": 0, "parameters": ["w_2"], "renamed_parameters": [{"from": "w", "to": "w_2"}], "nested_links": [], "notices": [], "warnings": []}),
+        ),
         ("component.links", json!({"links": [], "param_warnings": ["unknown parameter"]})),
         (
             "file.insert_step",
@@ -1410,5 +1602,18 @@ fn step_and_component_link_schema_keys_and_replies() {
         let before = s.doc.to_json();
         assert!(s.execute(id, &params).is_err(), "{id} {params}");
         assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn precompile_schema_keys() {
+    use crate::schema::plugin::{PrecompileParams, PrecompileResult};
+    assert_keys(crate::schema::input_schema_for::<PrecompileParams>(), &["plugin"]);
+    // A reply schema lists its own fields (plus the shared ones every reply carries) and is not
+    // closed the way an input is, so check that each field of the result is declared.
+    let output = crate::schema::output_schema_for::<PrecompileResult>();
+    let keys = schema_keys(output.as_value());
+    for field in ["cached", "plugin", "seconds", "version"] {
+        assert!(keys.contains(field), "{field} missing from {keys:?}");
     }
 }

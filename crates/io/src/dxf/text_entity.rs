@@ -1,7 +1,7 @@
 //! TEXT and MTEXT adapter over the real parsed Ent. No parser or glyph layout.
 //! Registration and the production call remain with the parent dxf module owner.
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 use super::text_value::{decode_mtext_values, decode_text_value};
 use super::{Ent, MAX_WORK, layered_array_budget, layered_number, layered_required, layered_text};
@@ -28,10 +28,10 @@ fn required(entity: &Ent, code: i32) -> Result<f64> {
     Ok(value)
 }
 
-/// The fields each entity may hold. Anything else (a style 7, colour, linetype, extension data)
+/// The fields each entity may hold. Anything else (a colour, linetype, extension data)
 /// can't silently vanish, so it is refused.
 fn represented(mtext: bool, code: i32) -> bool {
-    let shared = matches!(code, 1 | 5 | 8 | 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 67 | 71 | 72 | 73 | 100 | 210 | 220 | 230 | 330 | 370);
+    let shared = matches!(code, 1 | 5 | 7 | 8 | 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 67 | 71 | 72 | 73 | 100 | 210 | 220 | 230 | 330 | 370);
     shared || if mtext { matches!(code, 3 | 42 | 43 | 44) } else { matches!(code, 39 | 51) }
 }
 
@@ -148,7 +148,7 @@ pub(super) fn read_text_entity(
     }
     let Placement { source, horizontal, vertical, angle_deg } = if mtext { mtext_placement(entity)? } else { text_placement(entity)? };
     let at = super::scale_point(source, k);
-    if !at.is_finite() || solidcraft_kernel::services::dxf::import::collapsed_coordinate(source, at) {
+    if !at.is_finite() || solidcraft_kernel::dxf::import::collapsed_coordinate(source, at) {
         return Err(invalid("nonfinite or collapsed scaled insertion point"));
     }
     let raw_height = required(entity, 40)?;
@@ -156,7 +156,7 @@ pub(super) fn read_text_entity(
     if raw_height <= 0.0 || !height.is_finite() || height <= 0.0 {
         return Err(invalid("height must remain finite and positive after scaling"));
     }
-    if !solidcraft_kernel::services::dxf::import::finite_degrees(angle_deg) {
+    if !solidcraft_kernel::dxf::import::finite_degrees(angle_deg) {
         return Err(invalid("invalid rotation angle"));
     }
     // TEXT holds its value in group 1; MTEXT in group 3 chunks, then a group 1 tail.
@@ -252,13 +252,19 @@ mod tests {
     }
 
     #[test]
+    fn a_named_style_is_admitted_here_and_resolved_by_the_file_reader() {
+        for style in ["STANDARD", "Custom"] {
+            assert!(read(&parsed(&format!("{FIELDS}7\n{style}\n"))).is_ok(), "{style}");
+            assert!(read(&mtext(&format!("{MTEXT}1\nA\n7\n{style}\n"))).is_ok(), "{style}");
+        }
+    }
+
+    #[test]
     fn unsupported_alignment_style_ocs_and_mtext_remain_explicit_errors() {
         for mode in ["-1", "3", "4", "5", "0.5"] {
             assert!(read(&parsed(&FIELDS.replacen("72\n1\n", &format!("72\n{mode}\n"), 1))).is_err());
         }
         for extra in [
-            "7\nSTANDARD\n",
-            "7\nCustom\n",
             "41\n2\n",
             "51\n15\n",
             "71\n2\n",
@@ -356,7 +362,6 @@ mod tests {
             "1\nA\n44\n2\n",
             "1\nA\n72\n5\n",
             "1\nA\n73\n2\n",
-            "1\nA\n7\nSTANDARD\n",
             "1\nA\n11\n1\n",
             "1\nA\n11\n0\n21\n0\n",
             "1\nA\n31\n1\n",
@@ -364,8 +369,9 @@ mod tests {
             "3\nA\n",
             "1\nA\n3\nB\n",
             "1\nA\n1\nB\n",
-            "1\n\\H2x;A\n",
-            "1\n{\\fArial;A}\n",
+            // `\H2x;A` and `{\fArial;A}` read as their text now (text_value
+            // `mtext_formatting_reads_as_the_text_it_formats`); a code without its `;` does not.
+            "1\n\\H2x\n",
             "1\nA%%%\n",
             "1\n𠀋\n",
         ] {

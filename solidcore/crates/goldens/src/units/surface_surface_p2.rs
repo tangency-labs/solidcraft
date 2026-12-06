@@ -58,8 +58,8 @@ use solidcore::surface::surface::p2::{
     intersect_curve_and_split, is_even, lift_second_derivative, lift_third_derivative, map_uv,
     merge_double_arrays, normal_limit, scale_step_angular_derivatives, set_up_breaks, BlendEndType,
     CreateUvTrimCurvePathType, CrossSectionValues, CurvatureType, DerivSurfDefinition,
-    DropCurveFail, DropCurveFailArgs, LsiGlobalSolver, Surface, SurfaceEval, SurfaceSideType,
-    TangencyType,
+    DropCurveFail, DropCurveFailArgs, DropOutcome, LsiGlobalSolver, Surface, SurfaceEval,
+    SurfaceSideType, TangencyType,
 };
 use solidcore::topology::database_io::{DatabaseReader, FileType};
 use solidcore::topology::Brep;
@@ -1413,7 +1413,7 @@ fn rust_static_op(op: &OpIn) -> Result<Run, HarnessError> {
             let mut f: DropCurveFail<Handle> = DropCurveFail::default();
             let mut o = vec![0.0, flag(f.is_un_init())];
             let args = DropCurveFailArgs {
-                fail_status: *st,
+                outcome: DropOutcome::from_status(*st),
                 from_call: *from,
                 create_path_type: CreateUvTrimCurvePathType::from_code(u64::from(*path))
                     .ok_or_else(|| harness("bad path type"))?,
@@ -1447,7 +1447,7 @@ fn rust_static_op(op: &OpIn) -> Result<Run, HarnessError> {
             f.set(&args);
             let dump = |o: &mut Vec<f64>, g: &DropCurveFail<Handle>| {
                 o.extend([
-                    f64::from(g.fail_status),
+                    f64::from(g.outcome.status()),
                     g.from_call as f64,
                     f64::from(g.create_path_type as i32),
                     flag(g.has_context),
@@ -3241,6 +3241,48 @@ mod tests {
                 tally.keys().any(|(n, k)| n == op && k == "status:0"),
                 "{op} never succeeds"
             );
+        }
+    }
+
+    /// WR-441 (`crate::bstuv_trim_rows`): the intersection row whose UV curves keep their
+    /// short end spans. Each moved UV curve, on both surfaces, has its end spans certified
+    /// on the 3D intersection curve within the intersection's tolerance: a rounded-interval
+    /// Hausdorff bound between `C` and `S(W)`. The moved curves are listed by their control
+    /// point counts, the ones the row records.
+    #[test]
+    fn bstuv_intersection_kept_spans_lie_on_their_curves() {
+        use solidcore::geom::tol::{zone_tol_3d, SmallTopoType};
+        let name = "ssi_adv_ssi_clasic_ruled_f0_f0";
+        let case = crate::case::regression_case(&Runner, name);
+        let input: Inputs = case.parse().unwrap();
+        let mut first = this_surface(input.this.as_ref().unwrap()).unwrap().unwrap();
+        let OpIn::Gssi { dom, other, other_dom, tol, translate } = input.op else {
+            panic!("{name}: not an intersection case")
+        };
+        let mut second = Surface::from(bss_of(&other).unwrap());
+        let k = Kernel::default();
+        if let Some(t) = translate {
+            let mut ax = Axis2Placement::default();
+            ax.translate(v3(t));
+            first.transform(&k, &ax, None).unwrap();
+            second.transform(&k, &ax, None).unwrap();
+        }
+        let r = first
+            .global_surface_intersect(&k, &dom_of(dom), &second, &dom_of(other_dom), [true, true], tol, None)
+            .unwrap();
+        let tol = tol.expect("an intersection tolerance");
+        for (j, n) in [(1, 15), (3, 6)] {
+            let uv = [&r.surface1_uv_curves[j], &r.surface2_uv_curves[j]];
+            for (side, (s, w)) in [&first, &second].into_iter().zip(uv).enumerate() {
+                let w = w.as_ref().expect("a UV curve");
+                let cleanup = tol.max(zone_tol_3d(&k, SmallTopoType::NormalSize));
+                let ends = crate::bstuv_trim_rows::trim_end_spans(&k, s, &r.curves_3d[j], w, cleanup);
+                eprintln!("BSTUV {name} curve {j} side {side}: {ends:?} (tolerance {tol:e})");
+                assert_eq!(ends.n, n, "curve {j} side {side}: the row's UV curve");
+                for b in ends.bound.into_iter().chain(ends.degen.iter().map(|d| d.1)) {
+                    assert!(b <= tol, "curve {j} side {side}: an end span {b:e} off its curve");
+                }
+            }
         }
     }
 }

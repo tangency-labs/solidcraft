@@ -5,8 +5,8 @@
 //! Angle work about the window's Center point when one is picked (#11718), else the box middle.
 
 use egui::{Pos2, Sense, Stroke, Vec2 as Screen, vec2};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec2};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -240,7 +240,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
         return;
     }
     for (i, (rect, part, cursor)) in parts.into_iter().enumerate() {
-        let response = ui.interact(rect, egui::Id::unique(("sc_transform_handle", i)), Sense::drag()).on_hover_cursor(cursor);
+        let response = crate::motion::handle(ui, rect, egui::Id::unique(("sc_transform_handle", i)), Sense::drag()).on_hover_cursor(cursor);
         crate::scenario::publish_handle(&format!("transform:handle:{i}"), rect.center());
         if response.drag_started()
             && let Some(from) = response.interact_pointer_pos().and_then(|p| pointer_on_sketch(&plane, proj, p))

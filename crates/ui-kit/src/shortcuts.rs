@@ -15,12 +15,11 @@ fn chord_parts(chord: &str) -> Vec<&str> {
     }
 }
 
-/// Natural width of a complete chord in the same mono keycaps used by command search, or of
-/// the host's `unassigned` text for an empty chord.
+/// Natural width including padding for the focus ring and an empty binding's plus cue.
 pub fn shortcut_binding_width(ui: &Ui, chord: &str, unassigned: &str) -> f32 {
     let t = Tokens::get();
     if chord.is_empty() {
-        return super::ContentWidth::label(ui, unassigned) + t.space_8;
+        return super::ContentWidth::label(ui, unassigned) + t.space_12 + t.space_8 + t.space_4 * 2.0;
     }
     let parts = chord_parts(chord);
     parts
@@ -28,6 +27,7 @@ pub fn shortcut_binding_width(ui: &Ui, chord: &str, unassigned: &str) -> f32 {
         .map(|part| ui.painter().layout_no_wrap((*part).to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + t.space_10)
         .sum::<f32>()
         + t.space_4 * parts.len().saturating_sub(1) as f32
+        + t.space_4 * 2.0
 }
 
 /// One focusable binding, with a separate full keycap for every modifier and key; an empty
@@ -42,10 +42,14 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
     if editable && response.clicked() {
         response.request_focus();
     }
-    let mut x = rect.left();
+    let mut x = rect.left() + t.space_4;
     if chord.is_empty() {
-        let galley = ui.painter().layout_no_wrap(unassigned.to_owned(), FontId::proportional(t.font_label), t.form_dim);
-        ui.painter().galley(pos2(x + t.space_4, rect.center().y - galley.size().y / 2.0), galley, t.form_dim);
+        let ink = if editable { t.form_primary } else { t.form_dim };
+        let icon = Rect::from_center_size(pos2(x + t.space_12 * 0.5, rect.center().y), vec2(t.space_12, t.space_12));
+        icons::paint_ink(ui.painter(), icon, "plus", ink);
+        let galley = ui.painter().layout_no_wrap(unassigned.to_owned(), FontId::proportional(t.font_label), ink);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
+        ui.painter().galley(pos2(icon.right() + t.space_8, rect.center().y - galley.size().y / 2.0 - rise), galley, ink);
     } else {
         for part in chord_parts(chord) {
             let width = ui.painter().layout_no_wrap(part.to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + t.space_10;
@@ -54,7 +58,7 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
         }
     }
     if response.has_focus() || (editable && response.hovered()) {
-        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.form_primary), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.shrink(0.5), t.radius_sm, Stroke::new(1.0, t.form_primary), egui::StrokeKind::Inside);
     }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -63,7 +67,13 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
             if chord.is_empty() { unassigned } else { chord },
         )
     });
-    response
+    if editable { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
+
+/// The shortcut pill at the end of a search field names the key that focuses it, as this platform
+/// names it: "Cmd F" on macOS, where the shortcut is Cmd+F, and "Ctrl F" elsewhere (#22641).
+fn pill_chord(mac: bool) -> String {
+    chord_label_for_platform("Ctrl+F", mac).replace('+', " ")
 }
 
 /// Native text editing with the same token frame and leading magnifier as command search. Its frame
@@ -74,7 +84,11 @@ pub fn preferences_search_field(ui: &mut Ui, id: egui::Id, value: &mut String, h
     let (r, _) = ui.allocate_exact_size(vec2(super::metrics::dimension(ui.available_width()), height), Sense::hover());
     let search = SearchBox::frame(ui, r, id, t.control_radius, None, prefix);
     let show_clear = !value.is_empty();
-    let clear_side = if show_clear { height } else { super::CommandSearch::key(ui, r.right_center() - vec2(t.space_6, 0.0), "Ctrl F") + t.space_12 };
+    let clear_side = if show_clear {
+        height
+    } else {
+        super::CommandSearch::key(ui, r.right_center() - vec2(t.space_6, 0.0), &pill_chord(cfg!(target_os = "macos"))) + t.space_12
+    };
     let response = search.editor(ui, value, hint, usize::MAX, clear_side);
     if show_clear {
         let clear_rect = Rect::from_center_size(pos2(r.right() - height * 0.5, r.center().y), vec2(height, height));
@@ -135,6 +149,9 @@ impl SearchBox {
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(editor));
+                // As in command search: egui 0.37 floors a text edit's height at the theme's
+                // interact height, which centered the text below the field's middle (#22642).
+                ui.spacing_mut().interact_size.y = editor.height();
                 let mut response = ui.add_sized(
                     editor.size(),
                     // As tall as the frame, not a field's height: the editor stays inside its box.
@@ -183,4 +200,31 @@ pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_field_pill_names_the_shortcut_as_the_platform_names_it() {
+        // #22641: the pill was a literal "Ctrl F" even on macOS, where the shortcut is Cmd+F.
+        assert_eq!(pill_chord(true), "Cmd F");
+        assert_eq!(pill_chord(false), "Ctrl F");
+    }
+
+    #[test]
+    fn an_empty_search_field_draws_the_pill_with_that_label() {
+        let ctx = crate::test_support::context();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0))), ..Default::default() };
+        let mut value = String::new();
+        let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+            preferences_search_field(ui, egui::Id::unique("prefs_search"), &mut value, "Search settings", "prefs");
+        });
+        let expected = pill_chord(cfg!(target_os = "macos"));
+        assert!(
+            output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)),
+            "the field ends with a pill naming the shortcut: {expected}"
+        );
+    }
 }

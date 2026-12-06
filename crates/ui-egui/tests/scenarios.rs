@@ -34,6 +34,75 @@ fn adhoc() {
 }
 
 #[test]
+fn horizontal_history_selects_a_feature_at_its_lower_edge() {
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.resize","params":{"width":1280,"height":720}})).unwrap();
+    // Fill the strip so its scrollbar lies below the first few feature buttons.
+    for i in 0..52 {
+        h.app.run("sketch.create", json!({"plane":"XY","name":format!("Sketch{i}")})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(3);
+    let [x, y] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
+    // Two points above the bottom of the 28-point button, over the scrollbar thumb.
+    h.step(&json!({"click":[x, y + 12.0]})).unwrap();
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: h.app.session.doc.features[2].id }]);
+}
+
+#[test]
+fn two_distance_fillet_applies_both_fields_and_flips_the_faces() {
+    use serde_json::json;
+    use solidcraft_engine::doc::{Document, FeatureKind, FilletStyle};
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":21, "width":13, "height":9, "body_name":"Block"})).unwrap();
+    h.app.run("select.set", json!({"items":[{"type":"edge", "body":"Block", "point":[21,6.5,9]}]})).unwrap();
+    h.run(&json!([
+        {"call":"ui.resize","params":{"width":1280,"height":720}},
+        {"start":"solid.fillet"},
+        {"click":{"handle":"dialog:Type"}},
+        {"click":{"handle":"dialog:Type:ui.fillet_two_distance"}},
+        {"click":{"handle":"dialog:ui.distance_1"}},
+        {"key":"A","cmd":true},
+        {"text":"5 mm"},
+        {"click":{"handle":"dialog:ui.distance_2"}},
+        {"key":"A","cmd":true},
+        {"text":"2 mm"},
+        {"click":{"handle":"dialog:ui.fillet_flip_sides"}},
+        {"call":"ui.resize","params":{"width":1000,"height":640}}
+    ]))
+    .unwrap();
+    for row in ["ui.distance_1", "ui.distance_2", "ui.fillet_flip_sides"] {
+        assert!(h.at(&json!({"handle":format!("dialog:{row}")})).is_ok(), "{row}");
+    }
+    h.run(&json!([
+        {"click":{"handle":"dialog:OK"}},
+        {"expect":{"dialog":null,"errors":0}}
+    ]))
+    .unwrap();
+
+    let reopened = Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    let fillet = reopened
+        .features
+        .iter()
+        .find_map(|feature| match &feature.kind {
+            FeatureKind::Fillet { style: FilletStyle::TwoDistance { distance2, flip }, radius, .. } => Some((radius, distance2, flip)),
+            _ => None,
+        })
+        .expect("a saved two-distance fillet");
+    assert_eq!((fillet.0.to_string(), fillet.1.to_string(), *fillet.2), ("5 mm".into(), "2 mm".into(), true));
+    let mut session = solidcraft_engine::Session::new(reopened);
+    let result = session.execute("inspect.measure", &json!({})).unwrap();
+    let volume = result["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = 21.0 * 13.0 * 9.0 - 13.0 * 10.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!((volume - expected).abs() < 1e-3, "{volume} vs {expected}");
+}
+
+#[test]
 fn angle_dimension_both_interactive_workflows() {
     use serde_json::json;
     for preselect in [false, true] {
@@ -104,7 +173,7 @@ fn dragging_a_conic_after_the_tool_sets_rho_and_its_apex_stays_separately_dragga
         .expect("the three clicks created a conic");
     assert!((rho - 0.5).abs() < 1e-6, "default rho {rho}");
     let apex_before = sk.point(apex_idx).expect("apex point resolves");
-    assert!(apex_before.dist(solidcore_record::Vec2::new(20.0, 20.0)) < 1e-6);
+    assert!(apex_before.dist(solidcraft_kernel::api::record::Vec2::new(20.0, 20.0)) < 1e-6);
 
     // Grabbed on the curve itself, at its default-rho midpoint (20, 10): the chord's midpoint
     // is (20, 0), the apex (20, 20), so (20, 14) is 0.7 of the way from one to the other.
@@ -160,8 +229,11 @@ fn home_tab_and_file_recent_open_designs() {
         {"widget":"Open Recent"}
     ]))
     .unwrap();
+    // The Open Recent row reads "recent.solidcraft — <folder>", with the folder shortened to `~/…`
+    // inside the home folder (where Windows keeps its temp folder). Find the row by its file name:
+    // no row shows the full path.
     h.run(&json!([
-        {"widget":path},
+        {"widget":"recent.solidcraft"},
         {"until":{"file_busy":false}},
         {"expect":{"home":false,"bodies":1,"documents":1}}
     ]))

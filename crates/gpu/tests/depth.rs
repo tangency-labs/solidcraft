@@ -10,11 +10,11 @@
 #![allow(clippy::print_stderr)]
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::view::{self, Guides};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
@@ -167,7 +167,7 @@ fn front(mesh: Mesh, lines: Vec<SceneLine>, radius: f64, fov: f64, section: bool
 }
 
 fn red_line(a: Vec3, b: Vec3, on_top: bool) -> SceneLine {
-    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top }
+    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top, motion_slot: 0 }
 }
 
 fn red_pixels(c: &Capturer, scene: &Scene, cam: &Camera) -> usize {
@@ -215,7 +215,8 @@ fn highlight(a: Vec3, b: Vec3, n: Vec3) -> solidcraft_viewport_gpu::view::GpuSce
 /// band 5 mm behind a face seen square, beside faces seen square, stays hidden.
 #[test]
 fn a_selected_edge_on_a_grazing_face_draws_whole() {
-    let reference = |a: Vec3, b: Vec3| vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true }];
+    let reference =
+        |a: Vec3, b: Vec3| vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true, motion_slot: 0 }];
     for (mode, c) in capturers() {
         for tilt in [60.0_f64, 80.0, 85.0, 88.0] {
             let tr = tilt.to_radians();
@@ -667,7 +668,14 @@ fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
                 let back = |(a, b, n): &(Vec3, Vec3, [Vec3; 2])| n.iter().all(|n| n.dot(toward((*a + *b) * 0.5)) < 0.0);
                 let lines = edges
                     .iter()
-                    .map(|(a, b, _)| SceneLine { points: vec![*a, *b], color: Rgb(20, 20, 20), alpha: 1.0, width: 1.3, on_top: false })
+                    .map(|(a, b, _)| SceneLine {
+                        points: vec![*a, *b],
+                        color: Rgb(20, 20, 20),
+                        alpha: 1.0,
+                        width: 1.3,
+                        on_top: false,
+                        motion_slot: 0,
+                    })
                     .collect();
                 let scene =
                     Scene { meshes: vec![SceneMesh::solid(Arc::new(mesh.clone()), Rgb(160, 165, 175))], lines, radius: 40.0, ..Default::default() };

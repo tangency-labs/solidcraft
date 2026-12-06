@@ -50,7 +50,9 @@ fn main() {
         let Ok(bytes) = std::fs::read(file) else {
             continue;
         };
-        let Ok(model) = step_export::import(&bytes, &step_export::Limits::default()) else {
+        let Ok(model) =
+            solidcore_step_export::import(&bytes, &solidcore_step_export::Limits::default())
+        else {
             continue;
         };
         for body in &model.bodies {

@@ -1,10 +1,11 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::frame::{self, MAX_MEMBERS};
 
 use super::{
-    FrameMemberParams, MultiTrimParams, ProfileInsertParams, ProfileInsertResult, ProfileListParams, ProfileListResult, ProfilePropertiesParams,
-    ProfilePropertiesResult, RemoveMemberParams, TrimParams,
+    CopeDxfParams, CopeDxfResult, CopeParams, FrameMemberParams, MultiTrimParams, ProfileInsertParams, ProfileInsertResult, ProfileListParams,
+    ProfileListResult, ProfilePropertiesParams, ProfilePropertiesResult, RemoveMemberParams, TrimParams,
 };
 use crate::Session;
 use crate::schema::features::FeatureResult;
@@ -66,6 +67,7 @@ fn schemas_and_the_key_check_agree() {
             "profile_sketch",
             "profiles",
             "sketch",
+            "up",
         ],
     );
     assert_keys(input_schema_for::<ProfileListParams>(), &["family"]);
@@ -865,6 +867,12 @@ fn schemas_cover_trim_parameters_and_results() {
         json!({"plane": "YZ"}),
         json!({"plane": {"face": [150, 0, 0], "body": "Block", "index": 2, "path": []}}),
         json!({"plane_ref": {"type": "origin", "name": "YZ"}}),
+        json!({"point": {"construct_point": "Stop"}}),
+        json!({"point": {"vertex": [150, 0, 0]}}),
+        json!({"line": {"sketch": "Stops", "curve": "l1"}}),
+        json!({"line": {"edge": [150, 0, 0]}}),
+        json!({"surface": {"face": [150, 0, 0]}}),
+        json!({"body": "Plate"}),
     ] {
         let p = json!({"members": ["Rail", {"feature": 3, "line": "l2"}], "to": to, "gap": "2 mm", "end": "start"});
         assert!(serde_json::from_value::<TrimParams>(p.clone()).is_ok(), "{p}");
@@ -910,4 +918,28 @@ fn continuous_member_matches_the_strict_contract_and_result_schema() {
     let mut unknown = p;
     unknown["typo"] = json!(true);
     assert!(s.execute("frame.member", &unknown).unwrap_err().to_string().contains("typo"));
+}
+
+#[test]
+fn cope_contracts_and_physical_dxf_reply_conform() {
+    assert_keys(input_schema_for::<CopeParams>(), &["body_name", "body_names", "end", "member", "name", "participants", "tools"]);
+    assert_keys(input_schema_for::<CopeDxfParams>(), &["end", "member", "path", "seam", "tolerance"]);
+    let p = json!({"member":"Rail", "end":"end", "seam":"45 deg", "tolerance":0.01});
+    let schema = input_schema_for::<CopeDxfParams>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &p));
+    assert!(serde_json::from_value::<CopeDxfParams>(p).is_ok());
+    let p = json!({"member":"Rail", "tools":["Post"], "end":"start"});
+    let schema = input_schema_for::<CopeParams>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &p));
+    let out = solidcraft_derive::json!({
+        "member":"Rail", "end":"start", "units":"mm", "scale":1.0, "outer_diameter":40.0,
+        "circumference":125.66370614359172, "seam":0.0, "origin":[0.0,0.0,0.0], "component":0,
+        "axis":[1.0,0.0,0.0], "seam_direction":[0.0,1.0,0.0], "wrap_direction":"right_hand_about_inward_axis",
+        "tolerance":0.01, "segments":1, "max_segments":65536, "profile":[[0.0,20.0],[125.66370614359172,20.0]], "dxf":"drawing"
+    });
+    let schema = output_schema_for::<CopeDxfResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &out));
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let err = s.execute("frame.export_cope_dxf", &json!({"member":"Rail", "end":"start", "typo":true})).unwrap_err();
+    assert!(err.to_string().contains("typo"));
 }
