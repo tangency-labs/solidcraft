@@ -1,10 +1,10 @@
 //! Joint finding: a T, a lap and a butt joint between boxes, each joint's faces, run and gap
 //! checked by hand; a gap and an overlap measured, the reach honoured; the joints moving and
 //! turning with the parts (T216); plates edge to edge at a box corner, each corner once; a plate
-//! standing in a wall's corner on a base cutting the wall's run and taking a run of its own away.
+//! standing in a wall's corner on a base cutting the wall's run and taking a run of its own away;
+//! welds on every found joint, their picks on their faces, each finding its own joint again.
 
 use solidcore_record::Vec3;
-use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{affine, box_solid, transform_matrix};
 
 use super::*;
@@ -225,6 +225,16 @@ fn welds_of(weld_type: &str, joints: &[PickedJoint], parts: &[&Body], names: &[&
     welds_on_joints(&WeldSettings { weld_type: weld_type.into(), size, ..Default::default() }, joints, parts, names)
 }
 
+/// Each pick of `w` in `group` lies on its face of its part as the kernel bounds it (the part
+/// `parts[k]` named `names[k]`).
+fn picks_on_their_faces(w: &WeldSettings, group: &str, parts: &[&Body], names: &[&str]) {
+    for p in &w.picks[group] {
+        let k = names.iter().position(|n| Some(*n) == p.body.as_deref()).unwrap();
+        let (face, at) = (p.index.unwrap(), Vec3::from(p.face.unwrap()));
+        assert!(parts[k].point_lies_on_face(face, at, 1e-6).unwrap().is_some(), "{at:?} off face {face} of {}", names[k]);
+    }
+}
+
 #[test]
 fn weld_all_found_joints_makes_one_weld_per_joint_its_type_goes_in() {
     // T265: a plate standing on a base has four inside corners, each given one fillet weld.
@@ -251,6 +261,7 @@ fn weld_all_found_joints_makes_one_weld_per_joint_its_type_goes_in() {
         faces.sort_by_key(|f| f.part);
         assert_eq!([picks[0].index, picks[1].index], [Some(faces[0].face), Some(faces[1].face)]);
         close(picks[0].face.unwrap()[2], 0.0);
+        picks_on_their_faces(w, "line", &parts, &["Base", "Plate"]);
         let again = joint_of(w, [&base, &plate], DEFAULT_REACH_MM).unwrap().unwrap();
         assert_eq!(again, joints[*i].joint);
     }
@@ -280,6 +291,9 @@ fn plates_end_to_end_take_butt_and_edge_welds_on_their_flush_faces() {
         let picks = &w.picks["groove"];
         assert_eq!([picks[0].index, picks[1].index], [Some(joints[*i].joint.faces[0].face), Some(joints[*i].joint.faces[1].face)]);
         assert_eq!(joint_of(w, [&left, &right], DEFAULT_REACH_MM).unwrap().as_ref(), Some(&joints[*i].joint));
+        // The right plate's pick lies on its own face, across the gap, not over the gap.
+        picks_on_their_faces(w, "groove", &parts, &["Left", "Right"]);
+        assert!(picks[1].face.unwrap()[0] >= 1.0 - 1e-6, "{:?}", picks[1].face);
     }
     assert_eq!(welds_of("edge", &joints, &parts, &["Left", "Right"]).welds.len(), joints.len());
     assert!(welds_of("fillet", &joints, &parts, &["Left", "Right"]).not_applied.iter().all(|(_, why)| *why == NotApplied::WrongJoint));
@@ -323,4 +337,34 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
     // A weld on the whole run saves no stretch.
     let whole = welds.welds.iter().find(|(i, _)| joints[*i].stretch.is_none()).unwrap();
     assert!(serde_json::to_value(&whole.1).unwrap().get("stretch").is_none());
+}
+
+#[test]
+fn a_weld_on_one_of_two_contacts_of_the_same_faces_finds_its_own_again() {
+    // The wall's front edge crosses a hole in the base's top face at x 16..24 (CodeRabbit on
+    // #26879): the same two faces meet twice, 76 and 36 mm long, each whole, so no stretch tells
+    // their welds apart; each weld's picks find its own contact again.
+    let hole = solidcraft_kernel::cylinder(Vec3::new(20.0, 10.0, -15.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 20.0).unwrap();
+    let block = cuboid([-60.0, -60.0, -10.0], [60.0, 60.0, 0.0]);
+    let base = solidcraft_kernel::boolean(&block, &hole, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let wall = cuboid([-60.0, 0.0, 0.0], [60.0, 10.0, 80.0]);
+    let parts = [&base, &wall];
+    let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap();
+    let front: Vec<usize> = (0..joints.len())
+        .filter(|&i| joints[i].joint.kind == JointKind::InsideCorner && joints[i].joint.path.iter().all(|q| (q[1] - 10.0).abs() < 1e-6))
+        .collect();
+    assert_eq!(front.len(), 2, "{joints:?}");
+    assert_eq!(joints[front[0]].joint.faces, joints[front[1]].joint.faces);
+    let mut l: Vec<f64> = front.iter().map(|&i| length(&joints[i].joint)).collect();
+    l.sort_by(f64::total_cmp);
+    close(l[0], 36.0);
+    close(l[1], 76.0);
+    let welds = welds_of("fillet", &joints, &parts, &["Base", "Wall"]);
+    for i in front {
+        let (_, w) = welds.welds.iter().find(|(j, _)| *j == i).unwrap();
+        assert_eq!(w.stretch, None);
+        picks_on_their_faces(w, "line", &parts, &["Base", "Wall"]);
+        let saved: WeldSettings = serde_json::from_value(serde_json::to_value(w).unwrap()).unwrap();
+        assert_eq!(joint_of(&saved, [&base, &wall], DEFAULT_REACH_MM).unwrap().as_ref(), Some(&joints[i].joint));
+    }
 }

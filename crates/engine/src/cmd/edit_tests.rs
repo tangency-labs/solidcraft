@@ -13,6 +13,38 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 }
 
 #[test]
+fn command_choices_check_the_argument_each_menu_row_represents() {
+    use crate::cmd::state::{command_choice_checked, common_opacity};
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "cm"}));
+    for (id, key, current, other) in [
+        ("document.units", "units", json!("cm"), json!("mm")),
+        ("layout.apply", "name", json!("Design"), json!("Other")),
+        ("select.mode", "mode", json!("bodies"), json!("faces")),
+        ("select.filter", "mode", json!("body"), json!("face")),
+        ("view.tool", "tool", json!("pan"), json!("zoom")),
+        ("view.visual_style", "style", json!("shaded"), json!("wireframe")),
+        ("browser.opacity", "percent", json!(70), json!(100)),
+    ] {
+        let host = if id == "document.units" { &Value::Null } else { &current };
+        for (choice, checked) in [(&current, true), (&other, false)] {
+            let mut params = json!({});
+            params[key] = choice.clone();
+            assert_eq!(command_choice_checked(&s, id, &params, host), Some(checked), "{id}");
+        }
+    }
+    for on in [true, false] {
+        assert_eq!(command_choice_checked(&s, "view.ribbon_tabs_only", &json!({"on": !on}), &json!(on)), Some(on));
+    }
+    let opacity = std::sync::Arc::make_mut(&mut s.visibility.opacity);
+    opacity.set_body("Block", 70);
+    opacity.set_placement(&[3], 70);
+    assert_eq!(common_opacity(&s, &["Block".into()], &[vec![3]]), Some(70));
+    assert_eq!(common_opacity(&s, &["Block".into()], &[vec![4]]), None);
+    assert_eq!(common_opacity(&s, &[], &[]), None);
+}
+
+#[test]
 fn select_geometry_resolves_points_and_indices_without_changing_history() {
     use solidcore_record::Vec3;
 
@@ -371,6 +403,38 @@ fn redefining_a_blend_replaces_persistent_edge_selection_and_survives_resize() {
     let expected = 60.0 * 30.0 * 25.0 - (4.0 - std::f64::consts::PI) * 30.0;
     assert!((volume - expected).abs() < expected * 1e-4, "{volume} != {expected}");
     assert!(s.model.result(old.id).unwrap().warning.is_none());
+}
+
+/// A redefined fillet is built only at its place: its constructor makes the feature without
+/// building a temporary copy (`Session::construct_only`). A radius that is too large is still
+/// refused, by that build, with the kernel's code and the largest radius that fits, as the
+/// constructor's own build gave it before, and the design is left as it was; one that fits
+/// builds the round it should.
+#[test]
+fn a_redefined_fillet_keeps_its_refusal_and_its_result() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"}));
+    let before = (*s.doc).clone();
+    let err = s
+        .execute("timeline.redefine", &json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 30]], "radius": 25}}))
+        .unwrap_err();
+    assert!(err.error_code().is_some(), "the refusal keeps the kernel call's code: {err:?}");
+    assert!(err.largest_fit().is_some(), "the refusal names the largest radius that fits: {err}");
+    assert_eq!(*s.doc, before, "a refused edit changes nothing");
+    let reply =
+        run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 30]], "radius": 5}}));
+    assert_eq!(reply["recomputed"].as_u64(), Some(1), "the round, built once and reported: {reply}");
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(s.doc.next_id, before.next_id, "temporary definitions must not consume feature ids");
+    // The rim's round takes the ring outside a quarter circle of radius 5 off the corner: its
+    // area r²(1 - π/4), its centroid r/(6(1 - π/4)) out from the round's centre line (Pappus).
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let (big, r) = (20.0_f64, 5.0_f64);
+    let area = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let centroid = big - r + r / (6.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+    let expected = std::f64::consts::PI * big * big * 30.0 - 2.0 * std::f64::consts::PI * centroid * area;
+    assert!((volume - expected).abs() < expected * 1e-5, "{volume} != {expected}");
 }
 
 /// A redefine computes the features after the edited one once: its trial's results are kept
@@ -4633,4 +4697,27 @@ fn mixed_face_fillet_replay_keeps_nominal_and_explicit_radii() {
     assert_eq!(replay.len(), 4, "the top face has four boundary edges");
     assert_eq!(replay[0].1, 2.0);
     assert!(replay[1..].iter().all(|(_, r)| *r == 1.0));
+}
+
+#[test]
+fn timeline_reorder_before_sketch_names_the_sketch_and_tracks_rename() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 8, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "HolePts"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pts_id = s.doc.find_feature("HolePts").unwrap().id;
+    run(&mut s, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 5, "name": "Holes"}));
+    let holes_id = s.doc.find_feature("Holes").unwrap().id;
+    let err = s.execute("timeline.reorder", &json!({"feature": "Holes", "position": 1})).unwrap_err().to_string();
+    assert!(err.contains("unknown sketch `HolePts` (it must come earlier in the timeline)"), "{err}");
+    assert!(!err.contains(&format!("sketch {pts_id}")), "must not leak raw numeric sketch id: {err}");
+
+    run(&mut s, "timeline.reorder", json!({"feature": "Holes", "position": 1, "allow_errors": true}));
+    let err_after = s.model.result(holes_id).unwrap().error.as_deref().unwrap_or_default().to_string();
+    assert!(err_after.contains("unknown sketch `HolePts` (it must come earlier in the timeline)"), "{err_after}");
+
+    run(&mut s, "timeline.rename", json!({"feature": "HolePts", "name": "DrillPts"}));
+    let err_renamed = s.model.result(holes_id).unwrap().error.as_deref().unwrap_or_default().to_string();
+    assert!(err_renamed.contains("unknown sketch `DrillPts` (it must come earlier in the timeline)"), "{err_renamed}");
 }

@@ -135,3 +135,37 @@ fn oblique_preview_defaults_to_horizontal_alignment_and_accepts_vertical_axis() 
         .unwrap();
     assert_eq!(r["lines"][1], json!([[10.0, 35.0], [10.0, 75.0]]));
 }
+
+/// Both editing orders refuse the unsupported combination before changing the drawing or undo.
+/// Clearing the overlay makes the same break valid again; ordinary overlay behavior is unchanged.
+#[test]
+fn overlays_and_breaks_are_refused_atomically_in_both_editing_orders() {
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &json!({"length":200,"width":20,"height":10})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let made = s.execute("drawing.view.base", &json!({"sheet":"Sheet 1","view":"front","scale":"1:2"})).unwrap();
+    let view = &made["view"];
+    let bands = json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":60,"end":140,"gap_mm":5}]});
+    let edit = json!({"view":view,"set":{"overlays":["designed"]}});
+    s.execute("drawing.view.break", &bands).unwrap();
+    let (before, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute("drawing.view.edit", &edit).unwrap_err().to_string();
+    assert!(why.contains("overlays on a broken view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    s.execute("drawing.view.break", &json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[]})).unwrap();
+    s.execute("drawing.view.edit", &edit).unwrap();
+    let (before, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute("drawing.view.break", &bands).unwrap_err().to_string();
+    assert!(why.contains("overlays on a broken view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    s.execute("drawing.view.edit", &json!({"view":view,"set":{"overlays":[]}})).unwrap();
+    s.execute("drawing.view.break", &bands).unwrap();
+    let id = solidcraft_doc::ids::decode(view.as_str().unwrap()).unwrap();
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    std::sync::Arc::make_mut(candidate.views.iter_mut().find(|v| v.id == id).unwrap()).settings.overlays =
+        Some(std::sync::Arc::from([solidcraft_doc::drawing_view::Pose::Designed]));
+    let why = crate::drawing_scene::validate_broken_view(&s, &candidate, id).unwrap_err().to_string();
+    assert!(why.contains("overlays on a broken view"), "{why}");
+}
