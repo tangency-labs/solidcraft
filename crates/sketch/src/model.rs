@@ -844,6 +844,16 @@ pub struct Constraint {
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec2>,
+    /// For dimensions: its tolerance (RFC 0025, §4.3), in internal units (mm, or radians for an
+    /// angle). A drawing that shows this dimension shows this tolerance; nothing else keeps one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<crate::DimensionTolerance>,
+    /// For dimensions: normal, auxiliary (in parentheses) or exact (basic, in a box).
+    #[serde(default, skip_serializing_if = "crate::DimensionRole::is_normal")]
+    pub role: crate::DimensionRole,
+    /// For dimensions: how many like features it measures (`4×`); none for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
 }
 
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
@@ -1317,7 +1327,17 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("k")?;
-        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, text: None });
+        self.constraints.push(Constraint {
+            id: id.clone(),
+            kind,
+            param,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        });
         Ok(id)
     }
 
