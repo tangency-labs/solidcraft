@@ -32,7 +32,8 @@
 //!   named by its face and by whether it is the one nearer the other cylinder or the one farther,
 //!   as the view shows them ([`Silhouette`]). Two silhouettes of one cylinder are its diameter.
 //! - **Faces**: between two flat, parallel faces the view sees edge-on, which a fillet that takes
-//!   their corners leaves measured.
+//!   their corners leaves measured. An outside cylinder or sphere can bound it at its tangent
+//!   square to the direction measured: an overall size to a round extreme.
 //!
 //! A reference names its body, the feature that made the body (so a suppressed feature can be told
 //! from a deleted one) and its occurrence path (so a part placed twice has a dimension on each copy).
@@ -84,9 +85,15 @@ use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::unit_scale;
+use crate::display_units::{NumberFormat, unit_scale};
+use crate::expr;
 use crate::format::MAX_REAL;
-use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
+use crate::tolerance::{
+    DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText, format_dimension,
+    format_limits_pair, valid_fit,
+};
+use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
+use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
 use crate::appearance::face_index_at;
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
@@ -240,6 +247,114 @@ pub const MAX_SET_TARGETS: usize = 64;
 /// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
 pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
+/// A tolerance or ISO 286 fit code on a single drawing dimension (#26390).
+///
+/// Deviations and limits are saved in internal units (model millimetres for length dimensions,
+/// radians for angle dimensions), just like [`Dimension::last_good`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DimensionTolerance {
+    /// Deviations from the nominal: `+plus` above and `-minus` below.
+    /// Equal positive deviations (`plus == minus`) display as `±deviation`;
+    /// unequal deviations stack `+upper` over `-lower`.
+    PlusMinus { plus: f64, minus: f64 },
+    /// Absolute upper and lower limits, e.g. `20.1` over `19.9`.
+    Limits { upper: f64, lower: f64 },
+    /// An ISO 286 fit code, e.g. `H7`.
+    Fit { fit: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum DimensionToleranceWire {
+    PlusMinus(PlusMinusWire),
+    Limits(LimitsWire),
+    Fit(FitWire),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlusMinusWire {
+    plus: f64,
+    minus: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsWire {
+    upper: f64,
+    lower: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FitWire {
+    fit: String,
+}
+
+impl Serialize for DimensionTolerance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let wire = match self {
+            DimensionTolerance::PlusMinus { plus, minus } => DimensionToleranceWire::PlusMinus(PlusMinusWire { plus: *plus, minus: *minus }),
+            DimensionTolerance::Limits { upper, lower } => DimensionToleranceWire::Limits(LimitsWire { upper: *upper, lower: *lower }),
+            DimensionTolerance::Fit { fit } => DimensionToleranceWire::Fit(FitWire { fit: fit.clone() }),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DimensionTolerance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        match DimensionToleranceWire::deserialize(deserializer)? {
+            DimensionToleranceWire::PlusMinus(w) => Ok(DimensionTolerance::PlusMinus { plus: w.plus, minus: w.minus }),
+            DimensionToleranceWire::Limits(w) => Ok(DimensionTolerance::Limits { upper: w.upper, lower: w.lower }),
+            DimensionToleranceWire::Fit(w) => Ok(DimensionTolerance::Fit { fit: w.fit }),
+        }
+    }
+}
+
+impl DimensionTolerance {
+    /// Checks this tolerance's numbers or fit code for a dimension that measures an angle when
+    /// `is_angle` is true.
+    pub fn validate(&self, is_angle: bool) -> Result<()> {
+        match self {
+            DimensionTolerance::PlusMinus { plus, minus } => {
+                if !plus.is_finite() || !minus.is_finite() {
+                    return Err(DocError::Invalid("tolerance deviations must be finite".into()));
+                }
+                if *plus <= -*minus {
+                    return Err(DocError::Invalid(
+                        "upper deviation (+plus) must be greater than lower deviation (-minus); for symmetric ±d use {plus: d, minus: d}".into(),
+                    ));
+                }
+                Tolerance::Deviations { upper: *plus, lower: -*minus }.validate()
+            }
+            DimensionTolerance::Limits { upper, lower } => {
+                if !upper.is_finite() || !lower.is_finite() {
+                    return Err(DocError::Invalid("tolerance limits must be finite".into()));
+                }
+                if upper.abs() > MAX_REAL || lower.abs() > MAX_REAL {
+                    return Err(DocError::Invalid(format!("tolerance limits must be at most {MAX_REAL} in magnitude")));
+                }
+                if upper <= lower {
+                    return Err(DocError::Invalid("upper limit must be greater than lower limit".into()));
+                }
+                Ok(())
+            }
+            DimensionTolerance::Fit { fit } => {
+                if is_angle {
+                    return Err(DocError::Invalid("an angle dimension cannot have an ISO fit code".into()));
+                }
+                if !valid_fit(fit) {
+                    return Err(DocError::Invalid(
+                        "fit class must have a permitted all-upper-case or all-lower-case letter code and grade 01, 0 or 1–18".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,6 +374,9 @@ pub struct Dimension {
     /// Shown instead of the number, which is still worked out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_text: Option<String>,
+    /// Tolerance or ISO 286 fit code on this dimension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<DimensionTolerance>,
     /// What it last read (model millimetres, or radians for an angle), as of the last save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_good: Option<f64>,
@@ -332,7 +450,8 @@ pub enum DimensionKind {
     /// The distance between a silhouette of one cylinder and a silhouette of another, as the view
     /// shows them.
     Silhouettes { a: Silhouette, b: Silhouette, direction: LinearDirection },
-    /// The distance between two flat, parallel faces, on a view that sees both edge-on.
+    /// The distance between two flat, parallel faces, on a view that sees both edge-on. An outside
+    /// cylinder or sphere can bound it at its tangent square to the direction measured.
     Faces { a: ModelFace, b: ModelFace, direction: LinearDirection },
 }
 
@@ -527,6 +646,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
+                require(d.tolerance.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
                 d.kind.set().map_or(Ok(()), |set| check_set_targets(set, targets.len()))?;
@@ -534,6 +654,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
+                require(d.tolerance.is_none(), || "a set shows each target's number, never a tolerance".into())?;
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => check_face(face)?,
             DimensionKind::Silhouettes { a, b, direction } => {
@@ -562,6 +683,9 @@ impl Drawing {
         require(d.from_model.as_ref().is_none_or(name_fits), || {
             format!("the model dimension it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
         })?;
+        if let Some(tolerance) = &d.tolerance {
+            tolerance.validate(d.kind.is_angle())?;
+        }
         match &d.override_text {
             Some(text) => {
                 require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || {
@@ -673,6 +797,17 @@ fn check_direction(direction: LinearDirection, reading: Reading) -> Result<()> {
     require(reading == Reading::Projected || direction == LinearDirection::Aligned, || "a true length is measured aligned".into())
 }
 
+/// Formatted tolerance runs ready for paper layout (`drawing_dimension_paper`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedTolerance {
+    /// Single-line suffix on the same baseline as the nominal (e.g. `±0.10` or `H7`).
+    Inline(String),
+    /// Unequal deviations stacked beside the nominal (upper above lower).
+    Stacked { before: String, upper: String, lower: String, after: String },
+    /// Upper and lower limits stacked in place of the nominal (upper above lower).
+    Limits { before: String, upper: String, lower: String, after: String },
+}
+
 /// A dimension as the model has it now ([`Document::resolve_dimensions`]): never saved.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
@@ -691,6 +826,10 @@ pub struct Resolved {
     /// What its number is, whenever it was measured, a chain's members aside: a sphere's says
     /// whether it is drawn as a diameter or a radius.
     pub label: Option<LabelKind>,
+    /// Structured tolerance layout when the dimension displays a tolerance or fit code.
+    pub tolerance: Option<ResolvedTolerance>,
+    /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
+    pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
     /// order, each as it reads and its text: empty unless measured, and for other kinds. `measured`
     /// is then the chain's overall, or the set's farthest target.
@@ -921,8 +1060,10 @@ impl Document {
     /// of body `body`, placed through `path`, on the view through `basis`, rounded corners included:
     /// a dimension between the two flat faces that bound it, each found by name, so it is the
     /// `faces` kind. Exact: the faces are the body's planar faces square to the view's axis, and the
-    /// body's exact box must reach no farther than the two (a rounded side, whose bulge a flat face
-    /// doesn't bound, is refused).
+    /// body's exact box must reach no farther than the two. The dimension can also go to the
+    /// tangent of an outside sphere or of a cylinder whose axis is square to the view's axis.
+    /// A body bounded on both sides by one whole cylinder or circle takes that round's diameter
+    /// ([`Document::overall_round`], #25951).
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
         let b = state
@@ -945,24 +1086,191 @@ impl Document {
         }
         let way = if vertical { "height" } else { "width" };
         let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
-        let (Some(low), Some(high)) = (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) else {
-            return Err(DocError::Invalid(format!(
-                "body `{body}` has no flat face square to the view's {way}: its overall {way} is not between two faces"
-            )));
+        let flat = || -> Result<(usize, usize)> {
+            let extent = body_extent_in_view(b, &frame, basis, vertical)?;
+            // Said only when no round bounds it either (the fallbacks below), so it says so.
+            let (Some(low), Some(high)) = (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) else {
+                return Err(DocError::Invalid(format!(
+                    "body `{body}` has no flat face square to the view's {way}, and no supported round bounds its overall {way} ({extent:.3} mm): dimension what bounds it there (silhouettes)"
+                )));
+            };
+            require(square.len() > 1, || {
+                format!(
+                    "body `{body}` has only one flat face square to the view's {way}, and no supported round bounds its overall {way} ({extent:.3} mm) on the other side: dimension what bounds it there (silhouettes)"
+                )
+            })?;
+            let gap = high.1 - low.1;
+            require(gap > tol, || {
+                format!(
+                    "body `{body}`'s flat faces square to the view's {way} lie on one side only, and no supported round bounds its overall {way} ({extent:.3} mm) on the other: dimension what bounds it there (silhouettes)"
+                )
+            })?;
+            require((extent - gap).abs() <= tol * 10.0, || {
+                format!(
+                    "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
+                    (extent - gap).abs()
+                )
+            })?;
+            Ok((low.0, high.0))
         };
-        let gap = high.1 - low.1;
-        require(gap > tol, || {
-            format!("body `{body}`'s flat faces square to the view's {way} are one plane: there is no overall {way} between them")
-        })?;
-        let extent = body_extent_in_view(b, &frame, basis, vertical)?;
-        require((extent - gap).abs() <= tol * 10.0, || {
-            format!(
-                "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
-                (extent - gap).abs()
-            )
-        })?;
         let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: body.to_string(), index: f }, path);
-        Ok(DimensionKind::Faces { a: face(low.0)?, b: face(high.0)?, direction: LinearDirection::Aligned })
+        match flat() {
+            Ok((low, high)) => Ok(DimensionKind::Faces { a: face(low)?, b: face(high)?, direction: LinearDirection::Aligned }),
+            // A round can bound a `faces` dimension at its tangent along the view's width or height.
+            // A whole cylinder or circle bounding both sides takes its diameter (#25951).
+            Err(refusal) => self
+                .overall_to_rounds(model, b, path, &frame, &square, basis, vertical, tol)
+                .or_else(|| {
+                    let extent = body_extent_in_view(b, &frame, basis, vertical).ok()?;
+                    self.overall_round(model, b, &frame, path, basis, vertical, extent)
+                })
+                .ok_or(refusal),
+        }
+    }
+
+    /// The two faces of body `b` (placed by `frame`) that bound it along the view's height (when
+    /// `vertical`) or width. At least one end is at the tangent of an outside sphere or of a
+    /// cylinder whose axis is square to that way. `square` is the flat faces square to the way,
+    /// by where they cut it, and a flat face wins a tie. The faces must measure the body's exact
+    /// extent (to `tol` times ten). A single round bounding both ends has its own size dimension.
+    #[allow(clippy::too_many_arguments)]
+    fn overall_to_rounds(
+        &self,
+        model: &Model,
+        b: &ModelBody,
+        path: &[u64],
+        frame: &Mat,
+        square: &[(usize, f64)],
+        basis: &Plane,
+        vertical: bool,
+        tol: f64,
+    ) -> Option<DimensionKind> {
+        let along = if vertical { basis.y } else { basis.x };
+        let extent = body_extent_in_view(b, frame, basis, vertical).ok()?;
+        // Each end: the face, its offset along the way, and its round surface if it has one.
+        let mut low: Option<(usize, f64, Option<usize>)> = square.iter().min_by(|p, q| p.1.total_cmp(&q.1)).map(|&(f, at)| (f, at, None));
+        let mut high: Option<(usize, f64, Option<usize>)> = square.iter().max_by(|p, q| p.1.total_cmp(&q.1)).map(|&(f, at)| (f, at, None));
+        // One round surface may be split across several faces.
+        let mut rounds: Vec<(Curved, Vec<usize>)> = Vec::new();
+        for (f, curved) in curved_of(b).into_iter().enumerate() {
+            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_))) = curved else { continue };
+            if b.body.face_sense(f) != Some(true) {
+                continue;
+            }
+            match rounds.iter_mut().find(|(round, _)| round.same(&surface, tol)) {
+                Some((_, faces)) => faces.push(f),
+                None => rounds.push((surface, vec![f])),
+            }
+        }
+        for (i, (surface, faces)) in rounds.iter().enumerate() {
+            if let Curved::Sphere(sphere) = surface {
+                let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
+                if let Some(from) = sphere_tangent(b, frame, *sphere, faces, -along, tol).map(offset)
+                    && low.is_none_or(|(_, at, _)| from < at - tol)
+                {
+                    low = Some((faces[0], from, Some(i)));
+                }
+                if let Some(to) = sphere_tangent(b, frame, *sphere, faces, along, tol).map(offset)
+                    && high.is_none_or(|(_, at, _)| to > at + tol)
+                {
+                    high = Some((faces[0], to, Some(i)));
+                }
+                continue;
+            }
+            let Curved::Cylinder(c) = surface else { continue };
+            let round = solidcraft_feature_drawing::round_reach::Round {
+                origin: apply_point(frame, c.origin),
+                axis: apply_vector(frame, c.axis),
+                radius: c.radius,
+            };
+            let Ok(([from, to], axis)) = round.reach_along(along) else { continue };
+            let on = OnCylinder {
+                cylinder: Cylinder { origin: round.origin, axis, radius: c.radius },
+                body: 0,
+                corners: face_corners(b, frame, faces),
+                faces: faces.clone(),
+                tol,
+                exact: true,
+            };
+            if low.is_none_or(|(_, at, _)| from < at - tol) && on.covers(-along) {
+                low = Some((faces[0], from, Some(i)));
+            }
+            if high.is_none_or(|(_, at, _)| to > at + tol) && on.covers(along) {
+                high = Some((faces[0], to, Some(i)));
+            }
+        }
+        let ((low, _, low_round), (high, _, high_round)) = (low?, high?);
+        if low_round.is_none() && high_round.is_none() || low_round.is_some() && low_round == high_round {
+            return None;
+        }
+        let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: b.name.clone(), index: f }, path).ok();
+        let (a, b) = (face(low)?, face(high)?);
+        let direction = if vertical { LinearDirection::Vertical } else { LinearDirection::Horizontal };
+        // Read as the dimension will read it, so what it saves measures the body's extent.
+        let found = Lookup::new(self, model).faces(&a, &b, direction, basis).ok()?;
+        ((found.measured.value - extent).abs() <= tol * 10.0).then_some(DimensionKind::Faces { a, b, direction })
+    }
+
+    /// The overall width or height of body `b` (placed by `frame`, through `path`) on the view
+    /// through `basis`, as [`Document::overall_kind`] measures it, when a round bounds the body
+    /// there on both sides: the diameter of a whole cylinder whose axis runs square to that way, on
+    /// a view that doesn't look along it (its two silhouettes are then the body's extremes), or the
+    /// diameter of a circle the view sees face on, whose arcs on the body reach both extremes. The
+    /// diameter must be the body's `extent` that way, from its exact box. None when no round
+    /// bounds it.
+    #[allow(clippy::too_many_arguments)]
+    fn overall_round(
+        &self,
+        model: &Model,
+        b: &ModelBody,
+        frame: &Mat,
+        path: &[u64],
+        basis: &Plane,
+        vertical: bool,
+        extent: f64,
+    ) -> Option<DimensionKind> {
+        let tol = surface_tolerance(b);
+        let fits = |radius: f64| (2.0 * radius - extent).abs() <= tol * 10.0;
+        // Worked in the body's own frame, which the occurrence carries rigidly to the design's.
+        let local = |d: Vec3| solidcraft_kernel::affine::line_in_frame(frame, [0.0; 3], d.into()).ok().map(|(_, d)| d);
+        let way = local(if vertical { basis.y } else { basis.x })?;
+        let view = local(basis.normal())?;
+        // How nearly `a` runs along `b`, either way (the kernel's cosine).
+        let along = |a: Vec3, b: [f64; 3]| solidcraft_kernel::direction_cosine(a.into(), b).map(f64::abs);
+        let pick = |index: usize| EdgePick::Index { body: b.name.clone(), index };
+        let mut lookup = Lookup::new(self, model);
+        for f in 0..b.body.face_count() {
+            let Some(FaceSurface::Cylinder { axis, radius, .. }) = face_surface(&b.body, f) else { continue };
+            let axis = Vec3::from(axis);
+            let square = along(axis, way).is_some_and(|c| c <= EDGE_ON) && along(axis, view).is_some_and(|c| c <= SAME_WAY);
+            if !fits(radius) || !square {
+                continue;
+            }
+            // Read as the dimension will be: both silhouettes on the body's faces on that cylinder.
+            let Ok(face) = self.face_reference(model, &pick(f), path) else { continue };
+            if lookup.cylinder(&face, basis).is_ok() {
+                return Some(DimensionKind::Cylinder { face });
+            }
+        }
+        let circles: Vec<(usize, EdgeCircle)> = (0..b.body.edge_count())
+            .filter_map(|e| edge_circle(&b.body, e).map(|c| (e, c)))
+            .filter(|(_, c)| fits(c.radius) && along(Vec3::from(c.axis), view).is_some_and(|c| c > SAME_WAY))
+            .collect();
+        let arcs: Vec<CircleArc> = circles
+            .iter()
+            .map(|(_, c)| CircleArc { center: c.center, axis: Vec3::from(c.axis), radius: c.radius, start: c.start, angle: c.angle })
+            .collect();
+        for (i, (e, _)) in circles.iter().enumerate() {
+            // Both extremes of the circle that way lie on the body's arcs of it.
+            if !arcs_span_across(&arcs, i, Vec3::from(way), tol) {
+                continue;
+            }
+            let Ok(edge) = self.edge_reference(model, &pick(*e), path) else { continue };
+            if lookup.whole_arc(&edge, basis).is_ok() {
+                return Some(DimensionKind::Radial { edge, diameter: true });
+            }
+        }
+        None
     }
 
     /// How far body `body` (placed through `path`) reaches along the unit vector `axis` of the design's
@@ -1162,6 +1470,8 @@ struct OnCylinder {
     /// frame.
     body: usize,
     corners: Vec<[Vec3; 3]>,
+    /// Every face of the body on the cylinder.
+    faces: Vec<usize>,
     /// The kernel's tolerance for faces on one cylinder of the body.
     tol: f64,
     exact: bool,
@@ -1201,6 +1511,89 @@ impl OnPlane {
         let order = |p: &&Vec3, q: &&Vec3| p.dot(across).total_cmp(&q.dot(across));
         let points = || self.corners.iter().flatten();
         Some([*points().min_by(order)?, *points().max_by(order)?])
+    }
+}
+
+/// The tangent point of a sphere in the unit direction `way` of the view. It must lie on
+/// one of the trimmed faces on the sphere. The occurrence frame is rigid.
+fn sphere_tangent(b: &ModelBody, frame: &Mat, sphere: Sphere, faces: &[usize], way: Vec3, tol: f64) -> Option<Vec3> {
+    let local_way = apply_vector(&mat_inverse(frame)?, way);
+    let local_way = Vec3::from(solidcraft_kernel::affine::directed_unit(local_way.into())?);
+    let point = sphere.center + local_way * sphere.radius;
+    faces.iter().any(|&f| b.body.point_lies_on_face(f, point, tol).is_ok_and(|p| p.is_some())).then(|| apply_point(frame, point))
+}
+
+/// A face a `faces` dimension measures to ([`Lookup::bound`]).
+enum Bound {
+    Flat(OnPlane),
+    Round(OnCylinder),
+    Sphere(OnSurface, Sphere),
+}
+
+impl Bound {
+    fn exact(&self) -> bool {
+        match self {
+            Bound::Flat(flat) => flat.exact,
+            Bound::Round(round) => round.exact,
+            Bound::Sphere(on, _) => on.exact,
+        }
+    }
+
+    /// A reference point for choosing the opposite face's tangent: on a plane, on a cylinder's
+    /// axis or at a sphere's centre.
+    fn origin(&self) -> Vec3 {
+        match self {
+            Bound::Flat(flat) => flat.origin,
+            Bound::Round(round) => round.cylinder.origin,
+            Bound::Sphere(on, sphere) => apply_point(&on.frame, sphere.center),
+        }
+    }
+
+    /// The plane this face bounds a dimension along the unit `along` with, from `other` (a point
+    /// on it and its normal), and its ends on the view through `basis`. A round's tangent plane
+    /// is square to `along` and its points must lie on the round.
+    fn side(
+        &self,
+        other: &Bound,
+        along: Vec3,
+        face: &ModelFace,
+        basis: &Plane,
+        state: &ModelState,
+    ) -> std::result::Result<((Vec3, Vec3), [Vec3; 2]), Status> {
+        match self {
+            Bound::Flat(flat) => {
+                let ends = flat.ends(basis).ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no mesh", face.name)))?;
+                Ok(((flat.origin, flat.normal), ends))
+            }
+            Bound::Round(on) => {
+                let Cylinder { origin, axis, radius } = on.cylinder;
+                let round = solidcraft_feature_drawing::round_reach::Round { origin, axis, radius };
+                let (way, point) = round.tangent_away(along, other.origin(), on.tol).map_err(|e| Status::Unmeasurable(e.reason.to_string()))?;
+                if !on.covers(way) {
+                    return Err(Status::Unmeasurable(format!("face `{}`'s tangent square to the direction in this view isn't on it", face.name)));
+                }
+                Ok(((point, way), on.ends(way)))
+            }
+            Bound::Sphere(on, sphere) => {
+                let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let tangent = |way| sphere_tangent(b, &on.frame, *sphere, &on.faces, way, on.tol).map(|point| (point, way));
+                let gap = solidcraft_kernel::affine::distance_along(self.origin().into(), along.into(), other.origin().into());
+                // A trim can leave just one tangent, even when the other face is level with
+                // the centre or lies between that centre and the surviving tangent.
+                let side = match (tangent(-along), tangent(along)) {
+                    (Some(low), Some(_)) if gap > on.tol => low,
+                    (Some(_), Some(high)) if gap < -on.tol => high,
+                    (Some(side), None) | (None, Some(side)) => side,
+                    _ => {
+                        return Err(Status::Unmeasurable(format!(
+                            "face `{}` has no unique spherical tangent square to the direction in this view",
+                            face.name
+                        )));
+                    }
+                };
+                Ok((side, [side.0; 2]))
+            }
+        }
     }
 }
 
@@ -1319,14 +1712,14 @@ impl<'a> Lookup<'a> {
         let length = |m: Measured| length_in_format(m.value, units, d.decimals, format);
         let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
+        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
         Resolved {
             status,
-            text: match &d.override_text {
-                Some(text) => Some(text_shown(text, number.as_deref())),
-                None => number.clone(),
-            },
+            text,
             number,
             label,
+            tolerance,
+            warnings,
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
             exact,
             points,
@@ -1382,7 +1775,7 @@ impl<'a> Lookup<'a> {
                 let points: Vec<Vec3> = found.into_iter().map(|(p, _)| p).collect();
                 let (origin, targets) = points.split_first().ok_or_else(|| Status::Unmeasurable("a set has no origin".into()))?;
                 let set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
-                // An ordinate shows a target in line with its origin as 0; a baseline set has no line for it.
+                // A zero-distance ordinate is implied by the origin's 0 on paper. A baseline needs a span for each member.
                 let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
                 if baseline && set.members.iter().any(|m| m.value <= solidcraft_geom::EPS) {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
@@ -1701,7 +2094,8 @@ impl<'a> Lookup<'a> {
         let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let axis = apply_vector(&on.frame, first.axis).normalized().ok_or_else(|| Status::lost("its occurrence flattens it"))?;
         let cylinder = Cylinder { origin: apply_point(&on.frame, first.origin), axis, radius: first.radius };
-        Ok(OnCylinder { cylinder, body: on.body, corners: face_corners(b, &on.frame, &on.faces), tol: on.tol, exact: on.exact })
+        let corners = face_corners(b, &on.frame, &on.faces);
+        Ok(OnCylinder { cylinder, body: on.body, corners, faces: on.faces, tol: on.tol, exact: on.exact })
     }
 
     /// The curved surface `face` lies on (or the pieces it was cut into, all on one), with every
@@ -1831,15 +2225,59 @@ impl<'a> Lookup<'a> {
         Ok(OnPlane { origin: apply_point(&frame, plane.origin), normal, corners: face_corners(b, &frame, &found), exact })
     }
 
-    /// The distance between flat faces `a` and `b` on the view through `basis`. Its points are each
-    /// face's ends on the view, `a`'s first.
+    /// The distance between faces `a` and `b` on the view through `basis`. A round bounds it at a
+    /// tangent square to the direction measured. Measured aligned, that direction is a flat face's
+    /// normal. Its points are each face's ends on the view, `a`'s first. A sphere contributes the
+    /// same tangent point twice, as a cylinder's tangent does when projected end-on.
     fn faces(&mut self, a: &ModelFace, b: &ModelFace, direction: LinearDirection, basis: &Plane) -> std::result::Result<Found, Status> {
-        let (on_a, on_b) = (self.on_plane(a)?, self.on_plane(b)?);
-        let between = measure::between_faces(basis, (on_a.origin, on_a.normal), (on_b.origin, on_b.normal), direction);
-        let measured = between.map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
-        let ends = |on: &OnPlane, face: &ModelFace| on.ends(basis).ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no mesh", face.name)));
-        let points = [ends(&on_a, a)?, ends(&on_b, b)?].concat();
-        Ok(Found::new(measured, points, on_a.exact && on_b.exact))
+        let (on_a, on_b) = (self.bound(a)?, self.bound(b)?);
+        let along = match (direction, &on_a, &on_b) {
+            (LinearDirection::Aligned, Bound::Flat(flat), _) | (LinearDirection::Aligned, _, Bound::Flat(flat)) => flat.normal,
+            (LinearDirection::Aligned, _, _) => {
+                let both_cylinders = matches!((&on_a, &on_b), (Bound::Round(_), Bound::Round(_)));
+                let faces = if both_cylinders { "cylinders" } else { "curved" };
+                return Err(Status::Unmeasurable(format!("both faces are {faces}: give the direction to measure their tangents along")));
+            }
+            (direction, _, _) => {
+                let on_view = measure::axis(direction, Vec2::X).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+                basis.x * on_view.x + basis.y * on_view.y
+            }
+        };
+        let (a_side, a_points) = on_a.side(&on_b, along, a, basis, &self.state)?;
+        let (b_side, b_points) = on_b.side(&on_a, along, b, basis, &self.state)?;
+        let measured = measure::between_faces(basis, a_side, b_side, direction).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+        Ok(Found::new(measured, [a_points, b_points].concat(), on_a.exact() && on_b.exact()))
+    }
+
+    /// The flat face `face` names, or its outside round surface. Every face of the body on that
+    /// surface must face out, so the tangent cannot come from a cavity.
+    fn bound(&mut self, face: &ModelFace) -> std::result::Result<Bound, Status> {
+        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder or sphere", face.name));
+        match self.on_plane(face) {
+            Ok(flat) => return Ok(Bound::Flat(flat)),
+            Err(Status::Unmeasurable(_)) => {}
+            Err(other) => return Err(other),
+        }
+        let bound = match self.on_cylinder(face) {
+            Ok(round) => Bound::Round(round),
+            Err(Status::Unmeasurable(_)) => {
+                let (on, sphere) = self
+                    .on_surface(face, "sphere", |c| if let Curved::Sphere(s) = c { Some(*s) } else { None })
+                    .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
+                Bound::Sphere(on, sphere)
+            }
+            Err(other) => return Err(other),
+        };
+        let (body, faces) = match &bound {
+            Bound::Round(on) => (on.body, &on.faces),
+            Bound::Sphere(on, _) => (on.body, &on.faces),
+            Bound::Flat(_) => return Ok(bound),
+        };
+        let b = self.state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        if faces.is_empty() || !faces.iter().all(|f| b.body.face_sense(*f) == Some(true)) {
+            return Err(isnt());
+        }
+        Ok(bound)
     }
 }
 
@@ -2057,6 +2495,182 @@ fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
         DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
         DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
             Some(LabelKind::Length)
+        }
+    }
+}
+
+fn label_prefix(kind: LabelKind) -> &'static str {
+    match kind {
+        LabelKind::Length | LabelKind::Angle => "",
+        LabelKind::Radius => "R",
+        LabelKind::Diameter => DIAMETER_SIGN,
+        LabelKind::SphericalRadius => "SR",
+        LabelKind::SphericalDiameter => "SØ",
+    }
+}
+
+/// Whether `plus` and `minus` represent a symmetric ± tolerance (`plus == minus > 0`).
+fn is_symmetric(plus: f64, minus: f64) -> bool {
+    plus > 0.0 && (plus - minus).abs() <= 1e-12 * plus.abs().max(1.0)
+}
+
+/// The fewest decimal places in `0..=MAX_DECIMALS` needed to keep `display_val` within 1e-9 relative.
+fn needed_decimals(display_val: f64) -> u8 {
+    if !display_val.is_finite() {
+        return 0;
+    }
+    let abs = display_val.abs();
+    let tol = 1e-9 * abs.max(1.0);
+    for p in 0..=MAX_DECIMALS {
+        let factor = 10_f64.powi(i32::from(p));
+        let rounded = (abs * factor).round() / factor;
+        if (abs - rounded).abs() <= tol {
+            return p;
+        }
+    }
+    MAX_DECIMALS
+}
+
+/// Splits a valid `override_text` containing a single `{value}` token into `(before, after)`.
+fn split_single_value_template(text: &str) -> Option<(String, String)> {
+    let pieces = text_pieces(text).ok()?;
+    let pos = pieces.iter().position(|p| *p == TextPiece::Value)?;
+    if pieces[pos + 1..].contains(&TextPiece::Value) {
+        return None;
+    }
+    let collect = |slice: &[TextPiece]| -> String {
+        slice
+            .iter()
+            .filter_map(|p| match p {
+                TextPiece::Words(w) => Some(w.as_str()),
+                TextPiece::Value => None,
+            })
+            .collect()
+    };
+    Some((collect(&pieces[..pos]), collect(&pieces[pos + 1..])))
+}
+
+/// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
+/// from `measured` and `label` in `units`.
+fn resolve_display(
+    d: &Dimension,
+    measured: Option<Measured>,
+    label: Option<LabelKind>,
+    number: Option<&str>,
+    units: &str,
+) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
+    let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
+    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
+        return (plain_fallback(), None, Vec::new());
+    };
+    if d.override_text.as_deref().is_some_and(|t| !text_shows_value(t)) {
+        return (d.override_text.clone(), None, Vec::new());
+    }
+    let is_angle = kind == LabelKind::Angle;
+    let unit = if is_angle { "deg" } else { units };
+    let expr_kind = if is_angle { expr::Kind::Angle } else { expr::Kind::Length };
+    let display_scale = if is_angle { 180.0 / PI } else { unit_scale(units).0 };
+    let prefix = label_prefix(kind);
+    let suffix = if is_angle { "°" } else { "" };
+    let wrap_override = |core: &str| match d.override_text.as_deref() {
+        Some(tpl) => text_shown(tpl, Some(core)),
+        None => core.to_string(),
+    };
+    let mut warnings = Vec::new();
+    match tol {
+        DimensionTolerance::Fit { fit } => {
+            let core = format!("{num_str} {fit}");
+            (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
+        }
+        DimensionTolerance::PlusMinus { plus, minus } => {
+            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
+            let style = DimensionStyle {
+                unit: unit.into(),
+                number: NumberFormat::default(),
+                decimals: d.decimals,
+                tolerance_decimals: tol_decimals,
+                repeat: Repeat::Times,
+            };
+            let tol_enum = if is_symmetric(*plus, *minus) {
+                Tolerance::Symmetric { deviation: *plus }
+            } else {
+                Tolerance::Deviations { upper: *plus, lower: -*minus }
+            };
+            let value = DimensionValue {
+                nominal: m.value,
+                kind: expr_kind,
+                tolerance: tol_enum,
+                presentation: TolerancePresentation::Deviations,
+                role: Role::Normal,
+                indicator: None,
+                count: 1,
+                not_to_scale: false,
+            };
+            let Ok(formatted) = format_dimension(&value, &style) else {
+                return (plain_fallback(), None, warnings);
+            };
+            if formatted.warnings.contains(&DimensionWarning::RoundingOutsideTolerance) {
+                warnings.push("rounding the dimension value puts the unrounded measurement outside its tolerance".into());
+            }
+            match formatted.tolerance {
+                ToleranceText::Symmetric(sym) => {
+                    let sym = format!("{sym}{suffix}");
+                    let core = format!("{num_str} {sym}");
+                    (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(sym)), warnings)
+                }
+                ToleranceText::Stacked { upper, lower } => {
+                    let upper = if upper == "0" { upper } else { format!("{upper}{suffix}") };
+                    let lower = if lower == "0" { lower } else { format!("{lower}{suffix}") };
+                    let core = format!("{num_str} {upper}/{lower}");
+                    match d.override_text.as_deref() {
+                        Some(tpl) => match split_single_value_template(tpl) {
+                            Some((pre, post)) => (
+                                Some(format!("{pre}{core}{post}")),
+                                Some(ResolvedTolerance::Stacked { before: format!("{pre}{num_str}"), upper, lower, after: post }),
+                                warnings,
+                            ),
+                            None => (Some(text_shown(tpl, Some(&core))), None, warnings),
+                        },
+                        None => (
+                            Some(core),
+                            Some(ResolvedTolerance::Stacked { before: num_str.to_string(), upper, lower, after: String::new() }),
+                            warnings,
+                        ),
+                    }
+                }
+                _ => (plain_fallback(), None, warnings),
+            }
+        }
+        DimensionTolerance::Limits { upper, lower } => {
+            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
+            let style = DimensionStyle {
+                unit: unit.into(),
+                number: NumberFormat::default(),
+                decimals: d.decimals,
+                tolerance_decimals: tol_decimals,
+                repeat: Repeat::Times,
+            };
+            let Ok((upper_str, lower_str)) = format_limits_pair(*upper, *lower, expr_kind, &style) else {
+                return (plain_fallback(), None, warnings);
+            };
+            let upper_s = format!("{upper_str}{suffix}");
+            let lower_s = format!("{lower_str}{suffix}");
+            let core = format!("{prefix}{upper_s}/{prefix}{lower_s}");
+            match d.override_text.as_deref() {
+                Some(tpl) => match split_single_value_template(tpl) {
+                    Some((pre, post)) => (
+                        Some(format!("{pre}{core}{post}")),
+                        Some(ResolvedTolerance::Limits { before: format!("{pre}{prefix}"), upper: upper_s, lower: lower_s, after: post }),
+                        warnings,
+                    ),
+                    None => (Some(text_shown(tpl, Some(&core))), None, warnings),
+                },
+                None => (
+                    Some(core),
+                    Some(ResolvedTolerance::Limits { before: prefix.to_string(), upper: upper_s, lower: lower_s, after: String::new() }),
+                    warnings,
+                ),
+            }
         }
     }
 }

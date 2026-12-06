@@ -12,6 +12,7 @@
 //! | `bernstein_roots` (private) | (none) |
 //! | [`tube_regularity`], [`TubeRegularity`] | (none) |
 //! | [`side_along`], [`SideAlong`] | (none; SMLib's `EvaluateBinormal` gives one point's) |
+//! | [`crease_turns`] | (none) |
 //!
 //! **The polynomials.** Each use of the edge carries its pcurve `(u(t), v(t)) = (X, Y) / W`
 //! on the edge's own parameter `t`, and its face's surface is its NURBS form `A / w` in the
@@ -3329,6 +3330,136 @@ pub fn side_along(
         return Ok(SideAlong::Undecided { at });
     }
     Ok(SideAlong::Within)
+}
+
+/// Points [`crease_turns`] samples on each piece of an edge between its uses' and its curve's
+/// knots, looking for a change of the crease's side.
+const TURN_SAMPLES: usize = 16;
+
+/// Halvings that place a turn of the crease to rounding ([`crease_turns`]).
+const TURN_HALVINGS: usize = 64;
+
+/// The places strictly inside edge `e` where its crease turns over, from convex to concave: its
+/// parameter there and its point. Two tubes meeting at a mitre are tangent where the mitre's
+/// ellipse crosses the plane of their axes, and the ellipse is convex on one side of that point
+/// and concave on the other.
+///
+/// The crease's side at `t` is the sign of `(F_a x F_c) . H`: `F_a` and `F_c` the face use normals
+/// of the edge's two uses ([`Pair`]) and `H` the edge curve's derivative times `W^2`. Both normals
+/// are square to the edge, so their cross product runs along it, and it changes direction only
+/// where the normals are parallel. A sample counts only where the faces part by more than
+/// `smooth` radians, `|F_a x F_c| > sin(smooth) |F_a| |F_c|`: along a smooth edge, such as a
+/// round's side, the sign is rounding. Each piece between the uses' and the curve's knots is
+/// sampled at [`TURN_SAMPLES`] points, and each change of sign between two counted samples is
+/// halved down to rounding ([`TURN_HALVINGS`] halvings at most). The values are the middles of
+/// their enclosures: a turn is placed, not proved. A turn within a millionth of the interval
+/// of an end is a crease closing at a vertex, not a turn inside the edge.
+///
+/// Empty for an edge that is not between two face uses, or that lies between two planes.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `smooth` not in `(0, pi / 2)`;
+/// [`SolidError::Unsupported`] for an edge whose curve has no NURBS form or with more pieces than
+/// the work bound allows; [`SolidError::Cancelled`] when the kernel's cancel token is cancelled;
+/// those of [`Pair::of`] and of the evaluations.
+pub fn crease_turns(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
+    if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
+        return Err(invalid("a smooth angle in (0, pi / 2)"));
+    }
+    // two planes meet along a line at one angle
+    let mut planes = true;
+    for f in edge::faces(b, e, None)? {
+        planes &= b
+            .face(f)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    }
+    if planes {
+        return Ok(Vec::new());
+    }
+    let Some(pair) = Pair::of(k, b, e)? else {
+        return Ok(Vec::new());
+    };
+    let cn =
+        edge_nurbs(b, e)?.ok_or_else(|| unsupported("an edge whose curve has no NURBS form"))?;
+    let ivl = edge::interval(b, e)?;
+    let (t0, t1) = (ivl.min(), ivl.max());
+    let mut breaks = pair.breaks.clone();
+    breaks.extend(cn.u.iter().copied().filter(|&t| t > t0 && t < t1));
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    if breaks.len().saturating_mul(TURN_SAMPLES) > MAX_POINTS {
+        return Err(unsupported(
+            "an edge in too many pieces to look for its crease's turns",
+        ));
+    }
+    let open = det::sin(smooth);
+    let mut since_poll = POLL_POINTS;
+    // the crease's side at `t`, and whether the faces part by more than `smooth` there; `None`
+    // where a normal or the derivative is not enclosed
+    let mut side = |t: f64| -> Result<Option<(f64, bool)>> {
+        poll(k, &mut since_poll)?;
+        let s = Ivl::from(t);
+        let (fa, fc) = (pair.a.f(s)?, pair.c.f(s)?);
+        let Some(h) = curve_h(&cn, s) else {
+            return Ok(None);
+        };
+        let p = cross(fa, fc);
+        let along = dot(p, h).mid();
+        let parted = norm(p).mid() > open * norm(fa).mid() * norm(fc).mid();
+        Ok(along.is_finite().then_some((along, parted)))
+    };
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    for (s0, s1) in pieces(&breaks) {
+        for j in 0..=TURN_SAMPLES {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a sample's place on a piece: j <= TURN_SAMPLES = 16"
+            )]
+            let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
+            if let Some((along, true)) = side(t)? {
+                samples.push((t, along));
+            }
+        }
+    }
+    let margin = (t1 - t0).abs() * 1e-6;
+    let curve = edge::curve(b, e)?.ok_or_else(|| invalid("an edge without curve"))?;
+    let mut out: Vec<(f64, crate::math::Point3)> = Vec::new();
+    for w in samples.windows(2) {
+        let &[(a, sa), (z, sz)] = w else {
+            continue;
+        };
+        if sa * sz >= 0.0 {
+            continue;
+        }
+        let (mut lo, mut hi, mut s_lo) = (a, z, sa);
+        for _ in 0..TURN_HALVINGS {
+            let m = 0.5 * (lo + hi);
+            if !(m > lo && m < hi) {
+                break;
+            }
+            match side(m)? {
+                Some((s, _)) if (s > 0.0) == (s_lo > 0.0) => {
+                    lo = m;
+                    s_lo = s;
+                }
+                Some(_) => hi = m,
+                None => break,
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        if t > t0 + margin && t < t1 - margin && out.last().is_none_or(|(p, _)| t - p > margin) {
+            out.push((t, curve.evaluate_point(k, t)?));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

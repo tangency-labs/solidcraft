@@ -2053,9 +2053,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_doc::validate_body_transfer(&s.doc, &solidcraft_doc::plain(bodies), *from, *to, transform)?;
         nf.component = *to;
     }
+    // Cell Grid refuses what its command refuses: a voronoi field on another shape would be stored
+    // and ignored. A design that already holds one can still have its other fields edited.
+    super::cell_grid::check_edit(&f.kind, &mut nf.kind, set)?;
     // Tab and Slot refuses, before evaluation, what its command refuses (design 11.1), against
     // the model the feature is added to.
     if matches!(nf.kind, FeatureKind::TabSlot { .. }) {
+        s.flush_deferred_edits();
         super::tab_slot::check(s, &s.model.state_before(id), &nf.kind)?;
     }
     // A plate the edit adds gets its key here, as the command gives one: from `next_plate_key`,
@@ -2119,6 +2123,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "the face the hole starts on"));
         }
+        s.flush_deferred_edits();
         let spot = match at {
             Some(exprs) => {
                 let mut v = [0.0; 3];
@@ -2248,6 +2253,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
         }
     }
+    // Hole edits refuse out-of-range drill tip angles and through-all counterbore / head-clearance
+    // depths that reach the far exit face (#9088), matching `solid.hole` while leaving saved
+    // designs untouched when evaluated directly.
+    if matches!(nf.kind, FeatureKind::Hole { .. }) && (nf.kind != f.kind || nf.participants != f.participants) {
+        super::features::check_hole_tip_angle_on(s, &nf.kind, cmd)?;
+        if !unbuilt_before && super::features::hole_needs_through_recess_check(&nf.kind) {
+            s.flush_deferred_edits();
+            super::features::check_hole_through_recess(s, &s.model.state_before(id), &nf, cmd)?;
+        }
+    }
     // A new To or From Object pick measures against the placements shown now (#16732).
     if let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&nf.kind, &f.kind)
         && (a.to != b.to || a.from != b.from)
@@ -2369,6 +2384,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
+        if input_names_read_model(&f) || input_names_read_model(&nf) {
+            s.flush_deferred_edits();
+        }
         nf.param_names = matching_input_names(s, &f, &nf);
         if nf.param_names.iter().any(String::is_empty) {
             for (slot, fresh) in nf.param_names.iter_mut().filter(|name| name.is_empty()).zip(s.doc.free_d_names()) {
@@ -3535,6 +3553,17 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
     keys
 }
 
+/// Whether [`matching_input_names`] resolves missing edge names of `f` against the model before
+/// it, which in a deferred batch run must first evaluate the edits before it.
+fn input_names_read_model(f: &Feature) -> bool {
+    let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+    match &f.kind {
+        FeatureKind::SheetFlange { .. } => f.edge_names.is_empty(),
+        FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => missing(references),
+        _ => false,
+    }
+}
+
 /// Carry names to the same inputs through a timeline edit or redefine. Empty slots need fresh names.
 fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String> {
     // Older designs can have reference picks without stored edge names. Resolve the missing
@@ -3834,6 +3863,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
+    // What the edit does to the component an extrude belongs to (New Component).
+    let ownership = if cid == "solid.extrude" && matches!(old.kind, FeatureKind::Extrude { .. }) {
+        super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
+    } else {
+        super::extrude_component::Change::Stay(None)
+    };
     if matches!(old.kind, FeatureKind::Stitch { form_seam: Some(_), .. }) {
         return Err(bad(cmd, "remove the refined Weld and create a new seam to change its source rims"));
     }
@@ -4165,6 +4200,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let shared = kept.clone().unwrap_or_default();
     trial.model.keep(Some(shared.clone()));
     trial.active_component = old.component;
+    // An extrude leaving the component it started is rebuilt where it goes.
+    if let super::extrude_component::Change::Leave { to, .. } = &ownership {
+        trial.active_component = *to;
+        trial.active_occurrence_path = None;
+    }
     let first_end = match &old.kind {
         FeatureKind::FrameEndCap { ends, .. } => ends.first().map(|e| &e.plane),
         FeatureKind::FrameEndPlate { ends, .. } => ends.first().map(|e| &e.plane),
@@ -4211,12 +4251,18 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.remove("name");
     }
     trial.pattern_edit = Some(id);
+    // A fillet or chamfer is built once, in place, by the trial's evaluation below: its
+    // constructor only makes the feature (its picks are read from the model before it), instead
+    // of also building a temporary copy that is thrown away (the round built twice per edit).
+    let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer");
+    trial.construct_only = blend;
     let r = {
         // Offset Plane has no parameter mapping in `frames::map_local`: its constructor maps
         // the complete definition, or captures a face directly in the authoring frame.
         let _world = (spec.id == "construct.plane.offset").then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
+    trial.construct_only = false;
     trial.pattern_edit = None;
     let r = r?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
@@ -4423,6 +4469,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, removed)) = &cap_names {
         trial.doc_mut().reserved_body_names.extend(removed.iter().cloned());
     }
+    let left_frame = new.profile_frame;
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = old.suppressed;
         if params.get("body_name").is_some() || params.get("body_names").is_some() {
@@ -4460,14 +4507,41 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
+    super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
+    // What the blend's own build alone computed, reported with the rest (#5694).
+    let mut built_alone = 0;
+    let mut blend_warning = None;
+    if blend {
+        // The blend first, alone, with the marker just past it, as its constructor's build was:
+        // the edit's check, also where the history marker is before the feature (a window's edit
+        // rolls back to it), and a refused edit returns before the features after it are built
+        // for nothing. Its result is kept (the shared cache), so the evaluation that shows the
+        // edit takes it instead of building the round again.
+        let marker = trial.doc.marker;
+        if let Some(place) = trial.doc.feature_index(id).map(|index| index.saturating_add(1)) {
+            trial.doc_mut().marker = Some(place);
+            trial.refresh();
+            built_alone = trial.model.last_recomputed;
+            trial.doc_mut().marker = marker;
+            if let Some(res) = trial.model.result(id) {
+                if let Some(e) = res.error.clone() {
+                    return Err(EngineError::of_feature(res, e));
+                }
+                blend_warning = res.warning.clone();
+            }
+        }
+    }
     trial.refresh();
-    if let Some(e) = trial.model.result(id).and_then(|r| r.error.clone()) {
-        return Err(EngineError::Other(e));
+    if let Some(res) = trial.model.result(id)
+        && let Some(e) = res.error.clone()
+    {
+        // A blend's only build is this one: its failure is the constructor's, with its code.
+        return Err(if blend { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).
-    let rebuilt = trial.model.last_recomputed;
+    let rebuilt = built_alone + trial.model.last_recomputed;
     let reused = trial.model.last_restored;
     let original_ids: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|feature| feature.id).collect();
     let added_ids: std::collections::BTreeSet<u64> =
@@ -4507,6 +4581,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
     s.doc = trial.doc;
+    // The component left behind may have been the active one, and gone with the edit.
+    if let super::extrude_component::Change::Leave { from, to } = &ownership
+        && s.active_component == *from
+        && !s.doc.components.iter().any(|c| c.id == *from)
+    {
+        s.active_component = *to;
+        s.active_occurrence_path = None;
+    }
     s.model.keep(Some(shared));
     s.refresh();
     s.model.keep(kept);
@@ -4525,6 +4607,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         built.doc_mut().marker = None;
         built.refresh();
         built.model.result(id).and_then(|r| r.warning.clone())
+    } else if rolled_back && blend {
+        // (its constructor built nothing: the warning its own build met at its place)
+        blend_warning
     } else if rolled_back {
         r.get("warning").and_then(Value::as_str).map(str::to_string)
     } else {

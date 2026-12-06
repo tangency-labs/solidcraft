@@ -72,9 +72,11 @@ component.properties              component properties
 component.relink                  component links
 component.rename                  a component name
 component.replace_with_link       component links
+component.save_part               component links to a part file: save_part_writes_a_part_file_beside_the_design in crates/engine/src/cmd/component_extract.rs
 component.set_color               component colours: crates/engine/src/view_display_tests.rs and crates/engine/src/schema/component_tests.rs
 component.set_link_parameters     component links; tested in crates/engine/src/cmd/generator_tests.rs
 component.show_history            the History bar: which features it lists
+component.split_all               component links to part files: split_all_makes_a_linked_design_with_the_same_bodies_mass_and_joints in crates/engine/src/cmd/component_extract.rs
 component.unlock                  component locking
 component.update_links            component links
 config.update_from_design         configuration table bookkeeping; tested in crates/engine/src/cmd/config.rs
@@ -157,6 +159,7 @@ drawing.note.edit                 a drawing: its tests in crates/engine/src/cmd/
 drawing.note.inspect              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.object.move               a drawing: its tests in crates/engine/src/cmd/drawing_object_tests.rs
 drawing.open                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.open_file                 a drawing file (.scdwg): tested in crates/engine/src/cmd/drawing_tests.rs (a_drawing_file_opens_*)
 drawing.pattern.delete            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
 drawing.pattern.import            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs and crates/io/src/pat_tests.rs
 drawing.pattern.inspect           paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
@@ -171,6 +174,7 @@ drawing.revision.edit             a drawing: its tests in crates/engine/src/cmd/
 drawing.revision.tag.add          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.delete       a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.edit         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.save_file                 a drawing file (.scdwg): tested in crates/engine/src/cmd/drawing_tests.rs (a_drawing_file_opens_*)
 drawing.scene                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.scene.hit                 a drawing: its tests in crates/engine/src/drawing_scene_tests.rs
 drawing.scene.line                a drawing: its tests in crates/engine/src/drawing_scene_tests.rs
@@ -310,6 +314,8 @@ inspect.analysis                  display analysis: which one is on
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs
 inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline
+inspect.control_net               display of a read query: crates/engine/src/cmd/control_net_tests.rs
+inspect.control_net_check         exact read query: crates/engine/src/cmd/control_net_tests.rs, crates/engine/src/schema/control_net_tests.rs, solidcore-kernel nurbs::net_check and solidcore-ops surface_cvs tests
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
 inspect.fastener_rationalize      read-only query: tested in crates/engine/src/cmd/fastener_rationalize_tests.rs
@@ -347,6 +353,7 @@ material.properties.validate      materials and their properties
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
+model.control_net                 exact read query: crates/engine/src/cmd/control_net_tests.rs and solidcore-ops surface_cvs tests
 model.edges                       a listing of the model's topology
 model.faces                       a listing of the model's topology
 model.mesh                        a plugin's bounded copy of a body's display mesh; crates/engine/src/plugin/tests.rs
@@ -496,6 +503,10 @@ render.surface.import             rendering image resources; crates/engine/src/c
 render.texture.list               rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.remove             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 route.check                       a motion analysis report: crates/engine/src/cmd/motion_tests.rs
+route.create                      saved assembly route and anchor identity: crates/engine/src/cmd/motion_tests.rs
+route.delete                      saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
+route.edit                        saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
+route.list                        saved assembly route and anchor diagnostics: crates/engine/src/cmd/motion_tests.rs
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
 select.all                        the selection
 select.boundary                   the selection; crates/engine/src/cmd/edit_tests.rs::select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes
@@ -632,6 +643,7 @@ sketch.replace                    2D sketch only (the sketch solver and engine t
 sketch.resume_link                projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.scale                      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.scale_ink                  stroke scaling about the selected placement: tested in crates/engine/src/cmd/sketch_3d_frame_tests.rs
+sketch.set_color                  sketch colours, display only: crates/engine/src/view_display_tests.rs
 sketch.slot.arc_center            2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation

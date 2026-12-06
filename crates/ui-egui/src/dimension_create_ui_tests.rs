@@ -3283,3 +3283,372 @@ fn hovering_a_dimension_names_its_parameter() {
     h.frames(2);
     assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
 }
+
+/// #26227: while placing a radial dimension on a circle or arc, the right-click context menu
+/// and `sketch.toggle_diameter` switch between radius and diameter without altering defaults for the next shape.
+#[test]
+fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves_defaults() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [35, 0], "radius": 8})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [0, -30], "start": [10, -30], "end": [0, -20]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [35, -30], "start": [43, -30], "end": [35, -22]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 120.0;
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, -15.0, 0.0);
+    h.settle();
+
+    // First circle: defaults to Diameter ("Ø"), right-click menu switches live preview & value to Radius ("R").
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [10, 0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
+
+    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
+    h.frames(1);
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
+    assert_eq!(menu.len(), 1);
+    assert_eq!(menu[0].label, "Switch to Radius");
+    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+
+    // Right-click menu toggles back to Diameter ("Ø"), and `sketch.toggle_diameter` switches to Radius ("R") then commits.
+    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
+    h.frames(1);
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
+    assert_eq!(menu.len(), 1);
+    assert_eq!(menu[0].label, "Switch to Diameter");
+    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+
+    h.app.start("sketch.toggle_diameter");
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Radius { value, .. }) if (*value - 10.0).abs() < 1e-6));
+
+    // Second circle STILL defaults to Diameter ("Changes a default: no").
+    h.step(&json!({"click": {"sketch": [43, 0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 16.0).abs() < 1e-6));
+
+    // First arc: defaults to Radius ("R"), `sketch.toggle_diameter` switches to Diameter ("Ø") and places Diameter.
+    h.step(&json!({"click": {"sketch": [7.071, -22.929]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    h.app.start("sketch.toggle_diameter");
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 20.0).abs() < 1e-6));
+
+    // Second arc STILL defaults to Radius ("Changes a default: no").
+    h.step(&json!({"click": {"sketch": [40.657, -24.343]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    crate::dim_view::cancel();
+}
+
+/// #26227: editing an existing Radius or Diameter dimension displays an unmistakable `R` or `Ø`
+/// indicator in both the inline box and the floating dimension window, while lengths omit it.
+#[test]
+fn editing_radial_dimension_shows_r_or_diameter_prefix_in_inline_and_window_editors() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let c = h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    let l = h.app.run("sketch.line", json!({"points": [[25, 0], [45, 0]], "infer": false})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    let cd = h.app.run("sketch.dimension", json!({"entities": [c], "text_at": [0, 15]})).unwrap();
+    let dia_cid = cd["created"]["dimensions"][0].as_str().unwrap().to_owned();
+    let len_cid =
+        h.app.run("sketch.dimension", json!({"entities": [l], "text_at": [35, 6]})).unwrap()["created"]["dimensions"][0].as_str().unwrap().to_owned();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 90.0;
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, 5.0, 0.0);
+    h.settle();
+
+    // Inline editor: Diameter -> "Ø", toggled to Radius -> "R", Length -> None.
+    let at_dia = crate::dim_view::text_at(&dia_cid).unwrap();
+    h.step(&json!({"click": [at_dia.x, at_dia.y], "double": true})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.run("sketch.toggle_diameter", json!({"constraint": dia_cid})).unwrap();
+    h.settle();
+    let at_rad = crate::dim_view::text_at(&dia_cid).unwrap();
+    h.step(&json!({"click": [at_rad.x, at_rad.y], "double": true})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
+
+    // Floating dimension window also renders `dimwin:radial_prefix`.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.app.preferences.dimension_input = crate::prefs::DimensionInput::Window;
+    h.frames(40);
+    h.step(&json!({"click": [at_rad.x, at_rad.y], "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    assert!(crate::scenario::rect_of("dimwin:radial_prefix").is_some());
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.preferences.dimension_input = crate::prefs::DimensionInput::View;
+    h.frames(40);
+    let at_len = crate::dim_view::text_at(&len_cid).unwrap();
+    h.step(&json!({"click": [at_len.x, at_len.y], "double": true})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), None);
+    crate::dim_view::cancel();
+}
+
+/// #26398: the orientation chip appears below the sketch ribbon when Sketch Dimension is active
+/// on a compatible linear target, and hides for non-linear targets (circles, angles).
+#[test]
+fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_and_angles() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [30, 20]], "infer": false, "connect": false})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false, "connect": false})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [60, 0], "radius": 8})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 120.0;
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(30.0, 10.0, 0.0);
+    h.settle();
+
+    // Outside the Dimension tool: no chip.
+    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none());
+
+    // Starting Sketch Dimension shows the chip below the sketch ribbon and in Sketch Palette.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    let chip = crate::scenario::rect_of("dim_orientation:chip").expect("orientation chip is drawn below the sketch ribbon");
+    if let Some(ribbon) = crate::scenario::rect_of("ribbon:card") {
+        assert!(chip.top() >= ribbon.bottom() && chip.top() <= ribbon.bottom() + 24.0, "chip {chip:?} must sit right below ribbon {ribbon:?}");
+    }
+    assert!(crate::scenario::handle_at("dim_orientation:auto").is_some());
+    assert!(crate::scenario::handle_at("dim_orientation:aligned").is_some());
+    assert!(crate::scenario::handle_at("dim_orientation:horizontal").is_some());
+    assert!(crate::scenario::handle_at("dim_orientation:vertical").is_some());
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation:horizontal").is_some());
+
+    // Picking one line (off its midpoint so a second line forms an angle, not a midpoint pair)
+    // keeps the chip visible.
+    h.step(&json!({"click": {"sketch": [9.0, 6.0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("dim_orientation:chip").is_some(), "chip stays visible on a line");
+
+    // Picking a second line (angle) hides the chip.
+    h.step(&json!({"click": {"sketch": [14.0, 0.0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none(), "chip hides on an angular dimension");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    // Picking a circle hides the chip.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [68.0, 0.0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none(), "chip hides on a circle");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    crate::dim_view::cancel();
+}
+
+/// #26398: the Dimension tool starts in Auto (preserving cursor-driven inference), keeps a chosen
+/// orientation across consecutive dimensions during the same tool run, and starts back at Auto
+/// when the tool is started again.
+#[test]
+fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart() {
+    use crate::dim_view::DimensionOrientation;
+    use solidcraft_engine::sketch::ConstraintKind;
+    crate::dim_view::cancel();
+    let mut h = line([30.0, 40.0]);
+    h.app.home.open = false;
+    h.app.cam.distance = 240.0;
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
+    h.settle();
+
+    // Starting Sketch Dimension begins in Auto; placing text above the line infers Horizontal.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Auto);
+    h.frames(2);
+    h.step(&json!({"click": {"sketch": [15.0, 20.0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [15.0, 65.0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(
+        matches!(sketch_dimensions(&h).as_slice(), [ConstraintKind::DistanceX { value, .. }] if (*value - 30.0).abs() < 1e-6),
+        "default Auto still infers Horizontal when placed above: {:?}",
+        sketch_dimensions(&h)
+    );
+
+    // Choose Horizontal explicitly on the chip, place a dimension on a second line, and verify the
+    // tool keeps Horizontal for the next dimension in the same run (even when moving the pointer
+    // to the side where Auto would infer Vertical).
+    h.app.run("sketch.line", json!({"points": [[25, 0], [55, 40]], "infer": false, "connect": false})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[55, 0], [85, 40]], "infer": false, "connect": false})).unwrap();
+    h.settle();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dim_orientation:horizontal"}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Horizontal);
+    h.step(&json!({"click": {"sketch": [40.0, 20.0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [40.0, 65.0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(
+        h.app.tool.as_ref().unwrap().dimension_orientation,
+        DimensionOrientation::Horizontal,
+        "orientation stays Horizontal for the rest of the Dimension tool run"
+    );
+
+    h.step(&json!({"click": {"sketch": [70.0, 20.0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [95.0, 20.0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Horizontal);
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::DistanceX { value, .. }) if (*value - 30.0).abs() < 1e-6),
+        "persisted Horizontal still forces DistanceX on the next dimension: {:?}",
+        sketch_dimensions(&h)
+    );
+
+    // Exiting the Dimension tool and starting it again starts back at Auto.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.tool.is_none(), "Escape exits the Dimension tool");
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Auto, "restarting the Dimension tool begins in Auto");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    crate::dim_view::cancel();
+}
+
+/// #26398: choosing Aligned, Horizontal, or Vertical via the chip or Sketch Palette overrides
+/// cursor placement for both lines and two points, including while the live editor is open.
+#[test]
+fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_inference() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    // Diagonal line l1 (30 x 40 => length 50) and nearly-level line l2 (dx = 20, dy = 1).
+    h.app.run("sketch.line", json!({"points": [[0, 0], [30, 40]], "ids": ["l1"], "infer": false, "connect": false})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[50, 0], [70, 1]], "ids": ["l2"], "infer": false, "connect": false})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 240.0;
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
+    h.settle();
+
+    let line_ends = |h: &Harness, id: &str| {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let ci = sk.curve_index(id).unwrap();
+        let solidcraft_engine::sketch::Shape::Line { a, b } = sk.shape(ci).unwrap() else { panic!("expected line") };
+        (a, b)
+    };
+
+    // 1. Pick l1, then switch to Horizontal on the chip while live editor is open: box stays open
+    //    and focused, measured value switches to 30, and Enter commits DistanceX regardless of cursor.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [15.0, 20.0]}})).unwrap();
+    assert!(crate::dim_view::editing());
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dim_orientation:horizontal"}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "clicking chip must keep the live editor open");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")), "editor retains focus");
+    h.step(&json!({"text": "36"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::DistanceX { value, .. }) if (*value - 36.0).abs() < 1e-6),
+        "Horizontal forced DistanceX: {:?}",
+        sketch_dimensions(&h)
+    );
+
+    // 2. Choose Aligned before picking l1, move pointer past the end where Auto would infer
+    //    Horizontal/Vertical, and verify Length is preserved.
+    let (a, b) = line_ends(&h, "l1");
+    let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5];
+    let above = [mid[0], a.y.max(b.y) + 30.0];
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dim_orientation:aligned"}})).unwrap();
+    h.step(&json!({"click": {"sketch": mid}})).unwrap();
+    h.step(&json!({"move": {"sketch": above}})).unwrap();
+    h.settle();
+    let (_, draft, _) = crate::dim_view::draft_preview().expect("aligned preview exists");
+    assert!(matches!(draft.kind, ConstraintKind::Length { .. }), "Aligned keeps Length above the line: {:?}", draft.kind);
+    h.step(&json!({"click": {"sketch": above}})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Length { .. })), "{:?}", sketch_dimensions(&h));
+
+    // 3. Pick two nearly-level points (l2.start and l2.end) and switch to Vertical via Sketch Palette.
+    let (p0, p1) = line_ends(&h, "l2");
+    h.frames(2);
+    h.step(&json!({"click": {"sketch": [p0.x, p0.y]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [p1.x, p1.y]}})).unwrap();
+    assert!(crate::dim_view::editing());
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation:vertical"}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "clicking Sketch Palette orientation keeps the live editor open");
+    h.step(&json!({"text": "5"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::DistanceY { value, .. }) if (*value - 5.0).abs() < 1e-6),
+        "Vertical forced DistanceY on nearly-level points: {:?}",
+        sketch_dimensions(&h)
+    );
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    crate::dim_view::cancel();
+}
+
+/// #26398: with `shortcut_cycles_modes` enabled, pressing `D` while the Dimension tool is active
+/// cycles orientations (`Auto` → `Aligned` → `Horizontal` → `Vertical` → `Auto`).
+#[test]
+fn dimension_orientation_shortcut_cycles_when_enabled() {
+    use crate::dim_view::DimensionOrientation;
+    crate::dim_view::cancel();
+    let mut h = line([30.0, 40.0]);
+    h.app.home.open = false;
+
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Auto);
+
+    h.app.preferences.shortcut_cycles_modes = true;
+    for expected in [DimensionOrientation::Aligned, DimensionOrientation::Horizontal, DimensionOrientation::Vertical, DimensionOrientation::Auto] {
+        h.step(&json!({"key": "D"})).unwrap();
+        assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, expected);
+    }
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    crate::dim_view::cancel();
+}

@@ -53,8 +53,8 @@ use super::dimension::{ModelEdge, check_edge};
 use super::fold::{Axonometry, auxiliary_basis, looking_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
 use crate::drawing_view::{
-    Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT, OccurrencePaths, Pose, Shows,
-    TangentEdges, ViewConfiguration, ViewDirection, ViewOverrides, ViewSettings,
+    Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_OVERLAYS, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT,
+    OccurrencePaths, Pose, Shows, TangentEdges, ViewConfiguration, ViewDirection, ViewOverrides, ViewSettings,
 };
 use crate::{DocError, MAX_PLACEMENT_DEPTH, Result, ids};
 
@@ -532,6 +532,7 @@ pub struct ResolvedView {
     pub visual_style: Setting<VisualStyle>,
     pub reference_style: Setting<VisualStyle>,
     pub reference_hides_model: Setting<bool>,
+    /// Whether it draws tangent edges: the chain's, else the drawing's, else the default (hide).
     pub tangent_edges: Setting<TangentEdges>,
     /// The subtrees it draws: every body when None.
     pub occurrences: Setting<Option<OccurrencePaths>>,
@@ -548,6 +549,8 @@ pub struct ResolvedView {
     pub exploded: Setting<Exploded>,
     /// The position of its assembly it draws: the design's, or its joints at values of its own.
     pub pose: Setting<Pose>,
+    /// The other positions of its assembly it draws over its own, in phantom lines: none by default.
+    pub overlays: Setting<Arc<[Pose]>>,
     /// The configuration of the design it draws: the active one, or a row of its table.
     pub configuration: Setting<ViewConfiguration>,
     /// A flat pattern view's body and turn; none for a view of the model.
@@ -692,6 +695,13 @@ pub fn check_pose(pose: &Pose) -> Result<()> {
     require(listed.len() == joints.len(), || "a position lists each joint once".into())
 }
 
+/// What a view's overlays may hold, saved or asked for: at most [`MAX_OVERLAYS`] positions, each one
+/// a view's position may be ([`check_pose`]).
+pub fn check_overlays(overlays: &[Pose]) -> Result<()> {
+    require(overlays.len() <= MAX_OVERLAYS, || format!("a view has at most {MAX_OVERLAYS} overlays"))?;
+    overlays.iter().try_for_each(check_pose)
+}
+
 /// The views from `id` up to its base view, nearest first, each found by `find`: refused when a
 /// parent isn't one, the chain loops, or it is longer than [`MAX_VIEW_DEPTH`].
 fn chain<'a>(id: u64, find: impl Fn(u64) -> Option<&'a View>) -> Result<Vec<&'a View>> {
@@ -819,6 +829,7 @@ impl Drawing {
         check_occurrence_paths(view.settings.occurrences.as_deref().unwrap_or_default(), view.settings.hide.as_deref().unwrap_or_default())?;
         check_hidden_bodies(view.settings.hide_bodies.as_deref().unwrap_or_default())?;
         view.settings.pose.as_ref().map_or(Ok(()), check_pose)?;
+        view.settings.overlays.as_deref().map_or(Ok(()), check_overlays)?;
         if let Some(label) = &view.label {
             let letter = (1..=MAX_LETTERS).contains(&label.letter.len()) && label.letter.bytes().all(|b| b.is_ascii_uppercase());
             require(letter, || "its letter is one to three capital letters A to Z".into())?;
@@ -989,7 +1000,10 @@ impl Drawing {
             visual_style: or_default(&chain, |s| s.visual_style, defaults.visual_style),
             reference_style: or_default(&chain, |s| s.reference_style, defaults.reference_style),
             reference_hides_model: or_default(&chain, |s| s.reference_hides_model, defaults.reference_hides_model),
-            tangent_edges: or_default(&chain, |s| s.tangent_edges, defaults.tangent_edges),
+            tangent_edges: inherited(&chain, |s| s.tangent_edges).unwrap_or(match self.tangent_edges {
+                Some(value) => Setting { value, set_by: SetBy::Drawing },
+                None => Setting { value: defaults.tangent_edges, set_by: SetBy::Default },
+            }),
             occurrences: or_default(&chain, |s| s.occurrences.clone().map(Some), None),
             hide: or_default(&chain, |s| s.hide.clone().map(Some), None),
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
@@ -998,6 +1012,7 @@ impl Drawing {
             reference_shown_percent: chain.first().map_or(0.0, |view| view.reference_shown_percent),
             exploded: or_default(&chain, |s| s.exploded, Exploded::Assembled),
             pose: or_default(&chain, |s| s.pose.clone(), Pose::Designed),
+            overlays: or_default(&chain, |s| s.overlays.clone(), Arc::from([])),
             configuration: or_default(&chain, |s| s.configuration, ViewConfiguration::Active),
             flat,
             detail,

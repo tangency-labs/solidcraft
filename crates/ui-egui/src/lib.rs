@@ -48,6 +48,7 @@ mod colour_vision_tests;
 pub mod command_help;
 pub mod command_sketch;
 pub mod context_menu;
+mod context_menu_view;
 pub mod control;
 mod control_click;
 #[cfg(test)]
@@ -89,6 +90,7 @@ pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+mod dialogs_new_component;
 pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
@@ -194,6 +196,7 @@ mod menu_tests;
 pub(crate) mod mesh_lod;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod model_notes;
 pub(crate) mod motion;
 pub mod occurrence_drag;
 #[cfg(test)]
@@ -270,7 +273,7 @@ pub(crate) mod frame_watch;
 mod history_off_thread_tests;
 mod move_preview;
 pub use file_load::running_summary as file_load_running_summary;
-pub use file_picker::{FilePickerFuture, FilesPickerFuture};
+pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
 #[cfg(test)]
 mod blend_arrow_tests;
 #[cfg(test)]
@@ -295,6 +298,7 @@ pub use solidcraft_ui_kit::navigation_bar;
 mod navigation_bar_tests;
 mod navigation_bar_view;
 pub mod navigation_slots;
+mod new_linked;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
 pub mod network_prompt;
@@ -441,6 +445,7 @@ pub mod space_mouse_calibration;
 pub mod space_mouse_model;
 pub mod space_mouse_offer;
 pub mod stand_up;
+pub(crate) mod thickness_job;
 pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
@@ -713,9 +718,11 @@ pub struct Services {
     /// Open a dialog for several folders at once (the agent chat's files). `None`: one, with
     /// `pick_folder`.
     pub pick_folders: Option<Box<dyn Fn() -> FilesPickerFuture>>,
-    /// Ask for a file to open. The extensions are the file type the command reads, offered as
-    /// the picker's first filter (`&[]`: designs, CAD files and meshes, #1801).
-    pub pick_open: Option<Box<dyn Fn(&[&str]) -> FilePickerFuture>>,
+    /// Ask for a file to open. The groups are what the picker offers first, the first one being
+    /// what it opens on, each with the label it shows: the command's own type ([`OpenFilter::unnamed`]),
+    /// or the kinds of file a person picks one of (Insert PCB), and `&[]` for designs, CAD files and
+    /// meshes (#1801). The host adds the kinds of file every Open offers after them.
+    pub pick_open: Option<Box<dyn Fn(&[OpenFilter]) -> FilePickerFuture>>,
     /// Open a dialog asking for a program (a slicer); `None` when the host has no such dialog.
     pub pick_program: Option<Box<dyn Fn() -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
@@ -939,6 +946,8 @@ pub struct SolveApp {
     host_save_left_dirty: std::collections::HashSet<u64>,
     /// A signature check running on a worker (see [`verify_job`]).
     verifying: Option<verify_job::Verifying>,
+    /// A Thickness analysis measuring beside the window ([`thickness_job`]).
+    pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
@@ -964,6 +973,12 @@ pub struct SolveApp {
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
+    /// A design file to draw and the drawing file already beside it, while New Drawing File asks
+    /// whether to open that drawing or make another (`new_linked`).
+    pub existing_drawing: Option<(String, String)>,
+    /// The design New Drawing File opens and the drawing file to keep its new drawing in, until the
+    /// design is shown (`new_linked::after_open`).
+    pub pending_drawing_file: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
@@ -1028,6 +1043,9 @@ pub struct SolveApp {
     pub deferred: Option<deferred::Deferred>,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
+    /// Commands asked for while a tab showed its saved model during a rebuild, each with that
+    /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
+    pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
     /// A feature started from a sketch while the marker rolls back, and that sketch: it starts
     /// once the marker is back.
     pub start_after_roll: Option<(String, Option<u64>)>,
@@ -1241,6 +1259,8 @@ pub struct SolveApp {
     click_dist_before_pen: Option<f32>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
+    /// The synthetic buttons held, one bit per `egui::PointerButton`.
+    synthetic_buttons: u8,
     control_rx: Option<Receiver<ControlRequest>>,
     /// The app's control channel turned on and off from the settings ([`control_switch`]).
     pub control_switch: control_switch::ControlSwitch,
@@ -1365,6 +1385,8 @@ impl SolveApp {
 
     pub fn new(mut session: Session, services: Services) -> Self {
         session.model_focus = true;
+        // Long work asked for on this thread is left to workers ([`thickness_job`]).
+        solidcraft_engine::mark_window_thread();
         // The app's catalogs, once per process; later calls find them installed.
         i18n::install();
         // The app's look (icons, glyphs and built-in theme files), likewise, before the first frame.
@@ -1433,6 +1455,7 @@ impl SolveApp {
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
             verifying: None,
+            thickness_measuring: None,
             drawing_job: None,
             insert_read: None,
             insert_remeasure: None,
@@ -1449,6 +1472,8 @@ impl SolveApp {
             last_fillet_radius: String::new(),
             params: None,
             design_properties: None,
+            existing_drawing: None,
+            pending_drawing_file: None,
             sketch_report: None,
             design_report: None,
             bom: None,
@@ -1483,6 +1508,7 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
+            rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
@@ -1582,6 +1608,7 @@ impl SolveApp {
             pen_seen: false,
             held_pen_release: None,
             synthetic_press: false,
+            synthetic_buttons: 0,
             control_rx: None,
             control_switch: Default::default(),
             agent_chat: Default::default(),
@@ -2093,19 +2120,24 @@ impl SolveApp {
 
     /// Copy the personal library into a new design without replacing its definitions.
     pub(crate) fn seed_personal_materials(&mut self) {
+        Self::seed_personal_materials_on(&self.personal_materials, &mut self.session);
+    }
+
+    /// Copy `materials` into `session` without replacing existing definitions or dirtying a clean design.
+    pub(crate) fn seed_personal_materials_on(materials: &[solidcraft_engine::doc::UserMaterial], session: &mut solidcraft_engine::Session) {
         // Copy definitions into the design: moving it to another computer must retain them.
         // Never replace a definition already owned by this design.
-        let saved = !self.session.is_dirty();
-        for material in &self.personal_materials {
-            if self.session.doc.user_materials.len() >= solidcraft_engine::doc::MAX_USER_MATERIALS {
+        let saved = !session.is_dirty();
+        for material in materials {
+            if session.doc.user_materials.len() >= solidcraft_engine::doc::MAX_USER_MATERIALS {
                 break;
             }
-            if self.session.doc.material_name(&material.name).is_none() {
-                self.session.doc_mut().user_materials.push(material.clone());
+            if session.doc.material_name(&material.name).is_none() {
+                session.doc_mut().user_materials.push(material.clone());
             }
         }
         if saved {
-            self.session.mark_saved();
+            session.mark_saved();
         }
     }
 
@@ -2152,6 +2184,9 @@ impl SolveApp {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
+            if id == "edit.undo" && forms_prototype::undo_insert_point(self) {
+                return self.session.execute("form.prototype.inspect", &params).map_err(|e| e.to_string());
+            }
             let prototype_command = match id {
                 "edit.undo" => Some("form.prototype.undo"),
                 "edit.redo" => Some("form.prototype.redo"),
@@ -2171,6 +2206,11 @@ impl SolveApp {
         }
         if id == "file.save_all" {
             return save_job::run_save_all(self, &params);
+        }
+        // A tab showing its saved model while this build rebuilds the design: what would act on
+        // it waits for the rebuild and runs then, in the order asked, instead of being refused.
+        if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
+            return file_load::wait_for_rebuild(self, id, params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
             return Err(documents::per_tab_cycle_refusal(id));
@@ -2342,6 +2382,13 @@ impl SolveApp {
             Some("component.finish_edit") => r.and_then(|v| edit_in_place::finish_command(self).map(|queued| with_queued(v, queued))),
             Some("edit.undo" | "edit.redo") if r.is_ok() => {
                 self.agent_chat.clear_model_changes();
+                if let Some(mut tool) = self.tool.take() {
+                    crate::sketch_line_arc::rejoin(self, &mut tool);
+                    if !tool.pts.is_empty() && !tool.dims.is_empty() {
+                        tool.dims_focus = true;
+                    }
+                    self.tool = Some(tool);
+                }
                 r
             }
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
@@ -2771,13 +2818,13 @@ impl SolveApp {
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }
-                // A template asked for as .json is saved as .scdwg beside it: say so.
+                // A template asked for as .json or .scdwg is saved as .scdwgt beside it: say so.
                 if id == "drawing.template.save"
                     && v.get("renamed_from").is_some_and(|from| !from.is_null())
                     && let Some(path) = v.get("path").and_then(Value::as_str)
                 {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwg", name = &name), false);
+                    self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwgt", name = &name), false);
                 }
                 if matches!(id, "joint.create" | "joint.as_built" | "joint.edit" | "assembly.constraint.create" | "assembly.constraint.edit") {
                     joint_conflict_status(self, language, v);
@@ -3231,7 +3278,7 @@ impl SolveApp {
         // context menu (#17189). With none selected they say what to pick, where they used to
         // answer "`constraint` must be a dimension id".
         if matches!(id, "sketch.toggle_driven" | "sketch.toggle_diameter") {
-            let dimensions: Vec<String> = self
+            let mut dimensions: Vec<String> = self
                 .session
                 .selection
                 .iter()
@@ -3240,6 +3287,19 @@ impl SolveApp {
                     _ => None,
                 })
                 .collect();
+            if id == "sketch.toggle_diameter" && dimensions.is_empty() {
+                if let [solidcraft_engine::Sel::SketchCurve { id: curve_id, sketch }] = self.session.selection.as_slice()
+                    && sketch.is_none_or(|s| Some(s) == self.session.active_sketch)
+                    && let Some(sid) = self.session.active_sketch
+                {
+                    let state = crate::open_meshing::session_world(&self.session);
+                    if let Some(cid) = state.sketch(sid).and_then(|ss| crate::dim_view::single_radial_dimension(&ss.sketch, curve_id)) {
+                        dimensions.push(cid);
+                    }
+                } else if crate::dim_view::toggle_radial_placement(self) {
+                    return;
+                }
+            }
             if dimensions.is_empty() {
                 self.set_status(tr!(self, "ui.toggle_dimension_select_first"), false);
                 return;
@@ -3533,11 +3593,33 @@ impl SolveApp {
             return;
         }
         if id == "file.insert_gerber" {
-            // Like Insert STEP: the board's zip, or any file in its folder, is picked and the
-            // board goes in beside the window, each file's layer found from what it says.
-            // On the web only the chosen file is uploaded, not its folder: there the board's zip.
-            let extensions: &[&str] = if cfg!(target_arch = "wasm32") { &["zip"] } else { &solidcraft_engine::io::BOARD_EXTENSIONS };
-            self.pick_open_for(extensions, |app, path| {
+            // Every board goes in here, whatever it comes as: a KiCad board with its own options, or
+            // a board's fabrication files as one (a zip, a folder, or any file in its folder, each
+            // file's layer found from what it says). The picker offers them all first, as any board
+            // file does, then each kind on its own for someone narrowing it down (#26309). On the web
+            // only the chosen file is uploaded, not its folder.
+            let fabrication: &[&str] = if cfg!(target_arch = "wasm32") { &["zip"] } else { &solidcraft_engine::io::BOARD_EXTENSIONS };
+            // On the web the picked file is the only one uploaded, and a project file stands for a
+            // board beside it: there a board is the board itself.
+            let kicad: Vec<&str> = solidcraft_engine::io::formats::find("kicad")
+                .map(|format| format.extensions)
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(|extension| !(cfg!(target_arch = "wasm32") && *extension == "kicad_pro"))
+                .collect();
+            let mut any = fabrication.to_vec();
+            for extension in &kicad {
+                if !any.contains(extension) {
+                    any.push(extension);
+                }
+            }
+            let filters = [
+                OpenFilter::named(tr!("ui.insert_pcb.filter_any"), &any),
+                OpenFilter::named(tr!("ui.insert_pcb.filter_fabrication"), fabrication),
+                OpenFilter::named(tr!("ui.insert_pcb.filter_kicad"), &kicad),
+            ];
+            self.pick_open_filters(&filters, |app, path| {
                 if let Some(path) = path {
                     file_load::insert_board(app, &path, cfg!(target_arch = "wasm32"));
                 }
@@ -3917,6 +3999,7 @@ impl SolveApp {
             if self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchModify(_))) {
                 dialogs::cancel(self);
             }
+            sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
@@ -4956,6 +5039,8 @@ impl SolveApp {
         }
         self.cam_anim = None;
         self.viewport.orbit_free = None;
+        // Fit frames the model afresh, as `animate_to` does: a CATIA middle click's centre goes.
+        navigation::set_centred_pivot(self, None);
         let bounds = viewport::view_bounds(self);
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
@@ -4969,6 +5054,7 @@ impl SolveApp {
     pub fn fit_bounds(&mut self, bounds: solidcraft_engine::geom::Aabb3) {
         self.cancel_view_animation();
         self.viewport.orbit_free = None;
+        navigation::set_centred_pivot(self, None);
         self.pending_fit = Some((self.cam, bounds, false, false));
         self.fit_waits = 0;
         self.cam = self.fitted_bounds(self.cam, &bounds);
@@ -5131,6 +5217,8 @@ impl SolveApp {
     pub fn animate_to(&mut self, to: Camera) {
         self.pending_fit = None;
         self.viewport.orbit_free = None;
+        // A view change (Home, Fit, a standard view) lets go of a CATIA middle click's centre.
+        navigation::set_centred_pivot(self, None);
         if !to.is_valid() {
             return;
         }
@@ -5372,6 +5460,7 @@ impl SolveApp {
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
         verify_job::tick(self);
+        thickness_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
@@ -5595,11 +5684,19 @@ impl SolveApp {
             self.pen_release = self.pen_release.or(self.held_pen_release.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
-        if let Some(i) = button
-            && raw.events[..i].iter().any(issue_report::typing)
-        {
-            self.held_click = raw.events.split_off(i);
-            self.held_pen_release = self.pen_release.take();
+        if let Some(i) = button {
+            let tool_tap = self.pointers.tool_tap(true).is_some() || self.pointers.has_held_tool_tap();
+            let trailing = tool_tap && raw.events[i..].iter().any(issue_report::typing);
+            if raw.events[..i].iter().any(issue_report::typing) || trailing {
+                self.held_click = raw.events.split_off(i);
+                if trailing {
+                    // A pen or finger tap waits for typing after its button too.
+                    let (typing, clicks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_click).into_iter().partition(issue_report::typing);
+                    raw.events.extend(typing);
+                    self.held_click = clicks;
+                }
+                self.held_pen_release = self.pen_release.take();
+            }
         }
     }
 
@@ -5638,9 +5735,16 @@ impl SolveApp {
                     self.synthetic_primary_press = *button == egui::PointerButton::Primary && *pressed;
                     raw.events.push(egui::Event::PointerMoved(*pos));
                     raw.events.push(egui::Event::ModifiersChanged(*modifiers));
-                    // A drag keeps its press's modifiers until the release.
-                    self.synthetic_mods = if *pressed { *modifiers } else { egui::Modifiers::NONE };
-                    self.synthetic_press = *pressed;
+                    // A drag keeps its press's modifiers until its last button is let go: a chord's
+                    // second button (`ui.drag` `chord_tap`) coming up first keeps them.
+                    let bit = 1u8 << (*button as u8);
+                    self.synthetic_buttons = if *pressed { self.synthetic_buttons | bit } else { self.synthetic_buttons & !bit };
+                    if *pressed {
+                        self.synthetic_mods = *modifiers;
+                    } else if self.synthetic_buttons == 0 {
+                        self.synthetic_mods = egui::Modifiers::NONE;
+                    }
+                    self.synthetic_press = self.synthetic_buttons != 0;
                 }
                 egui::Event::Key { modifiers, .. } => raw.events.push(egui::Event::ModifiersChanged(*modifiers)),
                 egui::Event::PointerMoved(_) => raw.events.push(egui::Event::ModifiersChanged(self.synthetic_mods)),
@@ -5875,6 +5979,8 @@ impl SolveApp {
                 // The unit of an imported mesh is asked on the screen the import starts: the
                 // start page asks it too, or the file would wait for an answer nobody sees (#15598).
                 mesh_units::show(self, ui.ctx());
+                // New Drawing File's question about a drawing file already there, asked from the File view too.
+                new_linked::show(self, ui.ctx());
                 file_load::show_refusal(self, ui.ctx());
                 return;
             }
@@ -5902,6 +6008,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
@@ -6007,14 +6114,39 @@ impl SolveApp {
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
         shot_waits
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
+            // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
+            // after `component.finish_edit`), so follow-up design inspections wait for it to land
+            // rather than reading stale geometry.
+            || (control_job::reads_design_contents(req)
+                && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
             || (open_meshing::active(self) && req.method == "ui.screenshot")
     }
 
+    fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
+        if control_job::is_read_only_request(req) || !control_job::changes_the_design(&req.method) {
+            return false;
+        }
+        if matches!(req.method.as_str(), "engine.execute" | "command")
+            && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
+            && let Some(id) = solidcraft_engine::find_command(cmd).map(|s| s.id)
+            && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+        {
+            return false;
+        }
+        true
+    }
+
     fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+            return;
+        }
+        if Self::is_mutating_existing_tab(&req)
+            && let Some(reason) = documents::linked_hierarchy_reserved(self, self.docs.current_tab(), req.chat_turn.as_ref())
+        {
+            let _ = req.reply.send(json!({"ok": false, "error": reason}));
             return;
         }
         // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
@@ -6070,8 +6202,79 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
-            let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
+            let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+                continue;
+            }
+            let target_tab = match documents::resolve_request_tab(self, &req) {
+                Ok(tab) => tab,
+                Err(error) => {
+                    let _ = req.reply.send(json!({"ok": false, "error": error}));
+                    continue;
+                }
+            };
+            documents::strip_document_param(&req.method, &mut req.params);
+            let check_tab = match target_tab {
+                documents::RequestTab::Active => self.docs.current_tab(),
+                documents::RequestTab::Background(tab_id) => tab_id,
+            };
+            if Self::is_mutating_existing_tab(&req)
+                && let Some(reason) = documents::linked_hierarchy_reserved(self, check_tab, req.chat_turn.as_ref())
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": reason}));
+                continue;
+            }
+            if let documents::RequestTab::Background(tab_id) = target_tab {
+                let is_doc_close = req.method == "document.close"
+                    || (matches!(req.method.as_str(), "engine.execute" | "command")
+                        && req
+                            .params
+                            .get("command")
+                            .or_else(|| req.params.get("id"))
+                            .and_then(Value::as_str)
+                            .and_then(solidcraft_engine::find_command)
+                            .is_some_and(|spec| spec.id == "document.close"));
+                if is_doc_close {
+                    let reply = match control::request_scope(self, &req.params) {
+                        Ok(scope) => {
+                            let mut params = if req.method == "document.close" {
+                                req.params.clone()
+                            } else {
+                                req.params.get("params").cloned().unwrap_or(Value::Null)
+                            };
+                            if let Some(o) = params.as_object_mut() {
+                                o.remove("allow_paths");
+                                o.remove("design_folders");
+                                o.remove("allow_open_design");
+                                o.remove("param_check");
+                            }
+                            solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params) {
+                                Ok(result) => json!({"ok": true, "result": result}),
+                                Err(error) => json!({"ok": false, "error": error}),
+                            })
+                        }
+                        Err(error) => json!({"ok": false, "error": error}),
+                    };
+                    let _ = req.reply.send(reply);
+                    continue;
+                }
+                if control_job::is_read_only_request(&req)
+                    && !(control_job::reads_design_contents(&req)
+                        && self.docs.slot_for_tab(tab_id).is_some_and(|s| self.file_load.holds_tab(tab_id, s.session.path.as_deref())))
+                {
+                    self.run_background_control_request(ctx, tab_id, req);
+                    continue;
+                }
+                if let Some(slot) = self.docs.slot_for_tab_mut(tab_id) {
+                    if slot.jobs.chat_jobs.held.len() < MAX_HELD {
+                        slot.jobs.chat_jobs.held.push_back(req);
+                        ctx.request_repaint();
+                    } else {
+                        let _ = req.reply.send(json!({"ok": false, "error": "too many requests queued for background design"}));
+                    }
+                } else {
+                    let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
+                }
                 continue;
             }
             let waits = self.control_waits();
