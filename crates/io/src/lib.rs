@@ -58,6 +58,7 @@ pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
+pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
 pub use design::read_container_bytes;

@@ -80,6 +80,54 @@ fn along(a: Vec3, b: Vec3) -> f64 {
 /// The planar faces looked at for [`fitting`], at most.
 const MAX_FITTING_FACES: usize = 4096;
 
+/// A planar face of a frame member's body that crosses the member's line: a face an end can be.
+pub struct MemberEndFace {
+    /// The body's place in the state's `bodies`.
+    pub body: usize,
+    /// The face's index on the body.
+    pub index: usize,
+    pub member: end_cap::Member,
+    /// The face's outward normal.
+    pub normal: Vec3,
+}
+
+/// The faces of the frame members' bodies in `st` (built from `doc`) that an end can be, body by
+/// body in the state's order: the planar ones across the member's line. A face along the member is
+/// never an end. What [`fitting`] tries, and what the view picks while the Endplate Connector
+/// picks ends.
+pub fn member_end_faces<'a>(doc: &'a solidcraft_doc::Document, st: &'a solidcraft_doc::ModelState) -> impl Iterator<Item = MemberEndFace> + 'a {
+    // Each body's member and the direction of its line, each Frame Member feature laid out once
+    // for all its bodies (once per body made it O(members²)).
+    let mut by_feature = std::collections::BTreeMap::<u64, Vec<usize>>::new();
+    for (i, b) in st.bodies.iter().enumerate() {
+        if doc.feature(b.feature).is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. })) {
+            by_feature.entry(b.feature).or_default().push(i);
+        }
+    }
+    let mut members: Vec<Option<(end_cap::Member, Vec3)>> = vec![None; st.bodies.len()];
+    for (feature, bodies) in by_feature {
+        let Some(source) = doc.feature(feature) else { continue };
+        let names: Vec<&str> = bodies.iter().filter_map(|&i| st.bodies.get(i)).map(|b| b.name.as_str()).collect();
+        let Ok(lines) = frame::members_of_bodies(doc, st, source, &names) else { continue };
+        let named: Vec<(usize, String)> = bodies.into_iter().zip(lines).filter_map(|(i, line)| Some((i, line?))).collect();
+        let asked: Vec<&str> = named.iter().map(|(_, line)| line.as_str()).collect();
+        for ((i, line), axis) in named.iter().zip(end_cap::member_axes(doc, st, source, &asked)) {
+            if let (Ok(axis), Some(slot)) = (axis, members.get_mut(*i)) {
+                *slot = Some((end_cap::Member { feature: source.id.into(), line: line.clone() }, axis));
+            }
+        }
+    }
+    st.bodies.iter().zip(members).enumerate().flat_map(|(i, (b, member))| {
+        let faces = member.map(|(member, axis)| {
+            (0..b.body.face_count()).filter_map(move |index| {
+                let normal = b.body.planar_face(index)?.normal();
+                (along(normal, axis).abs() > 1e-3).then(|| MemberEndFace { body: i, index, member: member.clone(), normal })
+            })
+        });
+        faces.into_iter().flatten()
+    })
+}
+
 /// The frame member end faces, as the design is now, that would fit `variant` and that no
 /// Endplate Connector has yet (at most [`end_plate::MAX_ENDS`]): what the editor lights.
 fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
@@ -87,37 +135,26 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
     let vals = s.doc.evaluation_values();
     let taken = taken_ends(s, None);
     let mut out = Vec::new();
-    let mut looked = 0usize;
-    for b in &st.bodies {
-        let Some(source) = s.doc.feature(b.feature).filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. })) else { continue };
-        let Ok(Some(line)) = frame::member_of_body(&s.doc, &st, source, &b.name) else { continue };
-        let member = end_cap::Member { feature: source.id.into(), line };
-        let Ok(axis) = end_cap::member_axis(&s.doc, &st, &member) else { continue };
-        for index in 0..b.body.face_count() {
-            // Faces along the member are never ends: only those across its line are tried.
-            let Some(face) = b.body.planar_face(index).filter(|pl| along(pl.normal(), axis).abs() > 1e-3) else { continue };
-            looked += 1;
-            if looked > MAX_FITTING_FACES || out.len() >= end_plate::MAX_ENDS {
-                return out;
-            }
-            let Some(point) = end_cap::face_inside_point(&b.body, index) else { continue };
-            let Ok(plane) = super::sketch::face::capture(
-                s,
-                &json!({"face": [point.x, point.y, point.z], "body": b.name, "index": index}),
-                "frame.end_plate.inspect",
-            ) else {
-                continue;
-            };
-            let end = End { plane, member: member.clone(), number: 0 };
-            let Ok(fr) = end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) else { continue };
-            let out_axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
-            let normal = picked_normal(&end.plane).map(|n| world_dir(s, &end.plane, s.active_component, n)).unwrap_or(face.normal());
-            let side = |n: Vec3| along(n, out_axis) > 0.0;
-            if taken.iter().any(|(_, m, n)| *m == member && side(*n) == side(normal)) || end_plate::misfit(variant, &fr.variant).is_some() {
-                continue;
-            }
-            out.push(InspectFit { body: b.name.clone(), index, point: [point.x, point.y, point.z] });
+    for (looked, MemberEndFace { body, index, member, normal }) in member_end_faces(&s.doc, &st).enumerate() {
+        if looked >= MAX_FITTING_FACES || out.len() >= end_plate::MAX_ENDS {
+            return out;
         }
+        let Some(b) = st.bodies.get(body) else { continue };
+        let Some(point) = end_cap::face_inside_point(&b.body, index) else { continue };
+        let Ok(plane) =
+            super::sketch::face::capture(s, &json!({"face": [point.x, point.y, point.z], "body": b.name, "index": index}), "frame.end_plate.inspect")
+        else {
+            continue;
+        };
+        let end = End { plane, member: member.clone(), number: 0 };
+        let Ok(fr) = end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) else { continue };
+        let out_axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
+        let normal = picked_normal(&end.plane).map(|n| world_dir(s, &end.plane, s.active_component, n)).unwrap_or(normal);
+        let side = |n: Vec3| along(n, out_axis) > 0.0;
+        if taken.iter().any(|(_, m, n)| *m == member && side(*n) == side(normal)) || end_plate::misfit(variant, &fr.variant).is_some() {
+            continue;
+        }
+        out.push(InspectFit { body: b.name.clone(), index, point: [point.x, point.y, point.z] });
     }
     out
 }

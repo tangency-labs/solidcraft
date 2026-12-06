@@ -700,6 +700,8 @@ jobs:
         run: python3 -I scripts/ci/test_affected.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: SolidCore publish-list self-test
+        run: python3 -I scripts/ci/test_solidcore_publish.py
       # Static acceptance recipes are checked on every non-draft CI run; tests/fixtures
       # are introduced by separate Drawing PRs, so run each validator when present.
       - name: Drawing acceptance fixture contracts
@@ -2094,10 +2096,13 @@ jobs:
         if: matrix.check == 'deny'
         run: cargo deny --locked check --warn unmaintained advisories
 
-      # The packaging check SolidCore's release workflow runs before publishing (no secrets).
+      # The packaging check SolidCore's release workflow runs before publishing (no secrets). The
+      # crates come from `cargo metadata` of the merged tree (scripts/ci/solidcore_publish.py), not a
+      # list here: a pull request's run reads this file from its refs/pull/N/merge, which can be
+      # older than main, so a list here broke every open PR when main added a crate (#26861).
       - name: Publish dry run
         if: matrix.check == 'publish dry run'
-        run: cargo publish -p solidcore-failure -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore --locked --dry-run
+        run: python3 -I ../scripts/ci/solidcore_publish.py --locked --dry-run
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of
