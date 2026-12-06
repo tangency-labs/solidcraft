@@ -26,9 +26,9 @@
 //! The Chamfer Type choice is a row of icon buttons rather than a drop-down: the modes differ
 //! in shape, and a picture of each shape names it better than a line of text.
 
+use cad_values::{Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Map, Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
