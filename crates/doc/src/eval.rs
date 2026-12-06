@@ -1904,7 +1904,17 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        b.names = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        if f.id == b.feature
+                            && matches!(
+                                &f.kind,
+                                FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                            )
+                            && olds.is_empty()
+                        {
+                            cell.cached_construction = Some(f.id);
+                        }
+                        b.names = cell;
                     }
                     // Faces split on purpose stay split through later features (for export).
                     if b.body.split_lines().is_none()
@@ -2650,6 +2660,15 @@ impl ModelState {
         self.bodies.iter().find(|b| b.name == name)
     }
 
+    /// Index `self.bodies` by name, preserving the first-match semantics of [`Self::body`].
+    fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
+        let mut by_name = std::collections::HashMap::with_capacity(self.bodies.len());
+        for body in &self.bodies {
+            by_name.entry(body.name.as_str()).or_insert(body);
+        }
+        by_name
+    }
+
     /// Update the names of an already placed body's copies after a name-only edit. The caller
     /// has checked that the placement and geometry still agree with the renamed definition.
     pub fn follow_body_rename(&mut self, names: &BTreeMap<String, String>, definition: &ModelBody) {
@@ -3012,6 +3031,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
                     v.mass.hash(&mut h);
                 }
             }
+            // A text built from parameters (#26038) hashes what it comes to, so a feature that
+            // reads it rebuilds when a parameter it is built from changes.
+            (None, Some(p)) if p.built => doc.text_value(n, vals).map_err(|e| e.to_string()).hash(&mut h),
             (None, Some(p)) => p.text.hash(&mut h),
             (None, None) => 0u8.hash(&mut h),
         }
@@ -5899,9 +5921,18 @@ impl ModelState {
         {
             return None;
         }
+        let single_made = match relative.made.as_slice() {
+            [only] => Some(only.name.as_str()),
+            _ => None,
+        };
+        let made_names: Option<std::collections::HashSet<&str>> =
+            (relative.made.len() > 1).then(|| relative.made.iter().map(|m| m.name.as_str()).collect());
         let mut seen = std::collections::HashSet::with_capacity(relative.read.len());
         let mut bodies = Vec::with_capacity(self.bodies.len() + relative.made.len());
         for b in &self.bodies {
+            if single_made.is_some_and(|n| b.name == n) || made_names.as_ref().is_some_and(|m| m.contains(b.name.as_str())) {
+                return None;
+            }
             let before = || ModelBody { made: crate::lineage::Made::Before, ..b.clone() };
             match fates.get(b.name.as_str()) {
                 None => bodies.push(before()),
@@ -5918,7 +5949,7 @@ impl ModelState {
             }
         }
         // Each body it read once, and no body under a name it made.
-        if seen.len() != relative.read.len() || relative.made.iter().any(|m| self.body(&m.name).is_some()) {
+        if seen.len() != relative.read.len() {
             return None;
         }
         bodies.extend(relative.made.iter().cloned());
@@ -10768,11 +10799,12 @@ fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &
 /// Says so, with the volume the cut took, when a feature's Cut leaves a body with more closed
 /// voids than it had.
 fn note_cut_cavity(before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    if feature_operation(f) != Some(Operation::Cut) {
+    if feature_operation(f) != Some(Operation::Cut) || before.bodies.is_empty() || after.bodies.is_empty() {
         return;
     }
+    let after_by_name = after.bodies_by_name();
     for was in &before.bodies {
-        let Some(now) = after.body(&was.name) else { continue };
+        let Some(now) = after_by_name.get(was.name.as_str()).copied() else { continue };
         // Only a body with more shells can have gained a void, and it is the cheap test.
         if now.body.shell_count() <= was.body.shell_count() || now.body.same_shape(&was.body) || voids(&now.body) <= voids(&was.body) {
             continue;
@@ -10824,12 +10856,16 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
 /// their piece counts now: empty when the joined material made one body with what it touched
 /// (or bridged pieces). A lid closing a cavity adds a void, not a piece.
 pub fn join_pieces_added(before: &ModelState, after: &ModelState) -> Vec<(String, usize)> {
+    if before.bodies.is_empty() || after.bodies.is_empty() {
+        return Vec::new();
+    }
+    let after_by_name = after.bodies_by_name();
     let pieces = |b: &Body| b.lumps().map_or(1, |l| l.len());
     // Pieces of the bodies the join changed or absorbed before it, and of those it kept after.
     let (mut had, mut have) = (0usize, 0usize);
     let mut grown: Vec<(String, usize)> = Vec::new();
     for was in &before.bodies {
-        match after.body(&was.name) {
+        match after_by_name.get(was.name.as_str()).copied() {
             Some(now) if now.body.same_shape(&was.body) => {}
             Some(now) => {
                 let (old, new) = (pieces(&was.body), pieces(&now.body));
@@ -11771,13 +11807,16 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let mut met: Vec<String> = Vec::new();
         let mut tool_box: Option<Option<solidcraft_geom::Aabb3>> = None;
         let mut world_tool: Option<Body> = None;
+        let by_name = state.bodies_by_name();
+        let sheet_names: Option<std::collections::HashSet<&str>> =
+            (!state.surface_sheets.is_empty()).then(|| state.surface_sheets.iter().map(|s| s.body.as_str()).collect());
         // Which bodies the tool meets picks the one it joins and those joined with it. A single
         // body takes the tool whether it meets it or not, so it is not asked: the test meshes
         // the body finely, and that took longer than the join itself on a part of a few hundred
         // faces.
         for name in &live {
-            let Some(mb) = state.body(name) else { continue };
-            let sheet = state.surface_sheets.iter().any(|s| &s.body == name);
+            let Some(mb) = by_name.get(name.as_str()).copied() else { continue };
+            let sheet = sheet_names.as_ref().is_some_and(|s| s.contains(name.as_str()));
             if mb.body.is_mesh() || (!met.is_empty() && sheet) {
                 continue;
             }
@@ -11822,7 +11861,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let Some(keep) = met.first().or(live.first()).cloned() else {
             return Ok(Joined { names: joined, all_apart: false });
         };
-        if state.body(&keep).is_none() {
+        if !by_name.contains_key(keep.as_str()) {
             continue;
         }
         if !joined.contains(&keep) {
@@ -11841,7 +11880,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         // This tool bridges two or more targets: union `keep`, its queued tools, this tool, and
         // every absorbed target (with its queued tools) in one batched call.
-        let Some(base) = state.body(&keep).map(ModelBody::traced) else { continue };
+        let Some(base) = by_name.get(keep.as_str()).copied().map(ModelBody::traced) else { continue };
         let into_keep = tool_frame(&keep);
         let mut operands = Vec::new();
         if let Some(pos) = pending.iter().position(|p| p.keep == keep) {
@@ -11851,7 +11890,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         operands.push(tool_in(&tool, into_keep)?);
         for name in met.iter().skip(1) {
-            if let Some(b) = state.body(name) {
+            if let Some(b) = by_name.get(name.as_str()).copied() {
                 // A body placed differently from the one kept joins it where it is shown.
                 let from = match tool_frame(name) {
                     Some(m) => crate::mat_inverse(&m),
@@ -25698,8 +25737,11 @@ fn eval_feature_kind(
             }
             let mut candidate = st.clone();
             let result = apply_traced(doc, &mut candidate, f, tools.clone(), *operation, &targets).and_then(|()| {
-                let made: Vec<_> = candidate.bodies.iter().filter(|b| st.body(&b.name).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
-                let removed = st.bodies.iter().any(|b| candidate.body(&b.name).is_none());
+                let st_by_name = st.bodies_by_name();
+                let made: Vec<_> =
+                    candidate.bodies.iter().filter(|b| st_by_name.get(b.name.as_str()).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
+                let candidate_by_name = candidate.bodies_by_name();
+                let removed = st.bodies.iter().any(|b| !candidate_by_name.contains_key(b.name.as_str()));
                 if made.is_empty() {
                     return if removed && *operation == Operation::Cut {
                         Ok(())

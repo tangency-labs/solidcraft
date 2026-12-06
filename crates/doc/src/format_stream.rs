@@ -3816,6 +3816,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         component: u64,
         #[serde(default)]
+        started_component: u64,
+        #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
         edge_names: Vec<String>,
@@ -3858,6 +3860,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
@@ -3892,6 +3895,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         param_names: Vec<String>,
         #[serde(default)]
         component: u64,
+        #[serde(default)]
+        started_component: u64,
         #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
@@ -3943,6 +3948,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
@@ -3984,6 +3990,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         param_names: Vec<String>,
         #[serde(default)]
         component: u64,
+        #[serde(default)]
+        started_component: u64,
         #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
@@ -4027,6 +4035,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
