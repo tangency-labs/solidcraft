@@ -267,7 +267,7 @@ pub fn seam_site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], 
 /// [`seam_site`] for a weld along the path whose widest part reaches `widest` from it: every arc
 /// of the path must turn wider than that, by more than the zone tolerance, so the site never
 /// takes an arc the weld's build refuses.
-pub(crate) fn site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64, widest: f64) -> Result<SeamSite> {
+pub fn site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64, widest: f64) -> Result<SeamSite> {
     if path.is_empty() {
         return bad("a seam with no path");
     }
@@ -357,13 +357,13 @@ impl SeamPiece {
 /// A piece of the path laid out: its ends `a` and `b`, its unit tangents there, and for an arc
 /// its centre, axis (the normal, or the normal reversed for a right turn), unit directions from
 /// the centre to its ends, radius and turn (`0 < sweep < 2π` about the axis).
-pub(crate) enum Laid {
+pub enum Laid {
     Line { a: [f64; 3], b: [f64; 3], t: [f64; 3], length: f64 },
     Arc { a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: [f64; 3], u: [[f64; 3]; 2], t: [[f64; 3]; 2], radius: f64, sweep: f64 },
 }
 
 /// Lays `path` out from `start` on the plane square to unit `n`.
-pub(crate) fn lay(start: [f64; 3], path: &[SeamPiece], n: [f64; 3], tol: f64) -> Result<Vec<Laid>> {
+pub fn lay(start: [f64; 3], path: &[SeamPiece], n: [f64; 3], tol: f64) -> Result<Vec<Laid>> {
     if path.is_empty() {
         return bad("a seam with no path");
     }
@@ -413,13 +413,13 @@ pub(crate) fn lay(start: [f64; 3], path: &[SeamPiece], n: [f64; 3], tol: f64) ->
 }
 
 impl Laid {
-    pub(crate) fn ends(&self) -> ([f64; 3], [f64; 3]) {
+    pub fn ends(&self) -> ([f64; 3], [f64; 3]) {
         match *self {
             Self::Line { a, b, .. } | Self::Arc { a, b, .. } => (a, b),
         }
     }
 
-    pub(crate) fn tangents(&self) -> ([f64; 3], [f64; 3]) {
+    pub fn tangents(&self) -> ([f64; 3], [f64; 3]) {
         match *self {
             Self::Line { t, .. } => (t, t),
             Self::Arc { t, .. } => (t[0], t[1]),
@@ -436,7 +436,7 @@ impl Laid {
     /// How far the piece reaches from the origin along any axis, at most: a line's largest end
     /// coordinate; an arc's largest centre coordinate plus its radius, which bounds an arc that
     /// bulges past its ends.
-    pub(crate) fn reach(&self) -> f64 {
+    pub fn reach(&self) -> f64 {
         let largest = |p: [f64; 3]| p.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
         match *self {
             Self::Line { a, b, .. } => largest(a).max(largest(b)),
@@ -484,7 +484,7 @@ impl Laid {
     /// A one-face planar sheet with the piece, moved by `lift`, as one of its edges, and that
     /// edge's record index: a line closed by a triangle standing off it along `n`, an arc by the
     /// two lines to its centre.
-    pub(crate) fn helper(&self, lift: [f64; 3], n: [f64; 3], size: f64, tol: f64) -> Result<(Body, usize)> {
+    pub fn helper(&self, lift: [f64; 3], n: [f64; 3], size: f64, tol: f64) -> Result<(Body, usize)> {
         let (a, b) = self.ends();
         let (a, b) = (add(a, lift), add(b, lift));
         let curves = match *self {
@@ -511,7 +511,7 @@ impl Laid {
 
 /// A notice for every sharp corner between two pieces of `laid`: a turn of more than `limit`
 /// radians about unit `n`.
-pub(crate) fn corners(laid: &[Laid], n: [f64; 3], limit: f64) -> Result<Vec<SeamNotice>> {
+pub fn corners(laid: &[Laid], n: [f64; 3], limit: f64) -> Result<Vec<SeamNotice>> {
     let mut out = Vec::new();
     for (i, pair) in laid.windows(2).enumerate() {
         let [before, after] = pair else {
@@ -563,21 +563,21 @@ fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
     Curve::Line { start, end }
 }
 
-pub(crate) fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-pub(crate) fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
+pub fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
     a.map(|v| v * k)
 }
 
 /// The length of `v`. shortcut: plain arithmetic in the app (as the spot's sums are), not a
 /// kernel call; move to solidcore if a reviewer asks.
-pub(crate) fn len(v: [f64; 3]) -> f64 {
+pub fn len(v: [f64; 3]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 

@@ -8975,7 +8975,8 @@ fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
     h.app.cam.yaw += 0.3;
     live::hold_navigation(&mut h.app);
     let rect = h.app.viewport.rect.unwrap();
-    let frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
+    let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
+    frame.textures_delta.clear();
     assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
         if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
 }
@@ -9294,6 +9295,7 @@ fn live_image_imported_mesh_keeps_selected_and_hovered_face_and_body_feedback() 
                 positions: vec![-2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.].into(),
                 triangles: vec![0, 1, 2, 0, 2, 3].into(),
                 color: None,
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Reference"),
