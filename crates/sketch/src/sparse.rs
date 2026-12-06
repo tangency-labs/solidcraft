@@ -125,6 +125,15 @@ impl Pattern {
         self.below.iter().map(Vec::len).sum()
     }
 
+    /// Multiply-adds one [`Pattern::solve_bound`] does (Cholesky factorisation plus forward and
+    /// back substitution), for callers that account against a work budget.
+    pub(crate) fn solve_ops(&self) -> f64 {
+        self.below.iter().fold(self.order.len() as f64, |ops, rows| {
+            let l = rows.len() as f64;
+            ops + l * (l + 1.0) * 0.5 + 2.0 * l
+        })
+    }
+
     /// Solve `(A + diag(shift)) x = b` for the symmetric `A` given by `entry(i, j)` (read only
     /// where the pattern has the factor's entries, which covers `A`'s). `None` when a pivot is
     /// not clearly positive (see [`PIVOT_FLOOR`]), when `stop` answers true (asked before each
