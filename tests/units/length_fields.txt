@@ -526,6 +526,8 @@ inspect.classify_points .face<FaceRef> Point3
 inspect.classify_points .face<FaceRef>.point Point3
 inspect.classify_points .points[] Point3
 inspect.continuity .edges[]<EdgePick> Point3
+inspect.control_net .faces[] Point3
+inspect.control_net_check .face Point3
 inspect.curvature_comb .edges[] Point3
 inspect.curvature_comb .faces[] Point3
 inspect.isocurve .faces[] Point3
@@ -554,6 +556,7 @@ mesh.section_stack .plane<SketchPlane>.origin<PointExpr3>.z LengthExpr
 mesh.section_stack .plane<SketchPlane>.origin<PointExpr3>[] LengthExpr
 mesh.section_stack .spacing LengthExpr
 mesh.section_stack .to LengthExpr
+model.control_net .face Point3
 note.add .anchor Point3
 note.update .anchor Point3
 occurrence.align .from<AlignPick> Point3
