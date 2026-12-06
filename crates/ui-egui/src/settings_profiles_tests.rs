@@ -48,9 +48,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences;
     // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
     // step) are two more portable Pen & Touch preferences.
+    // The radial menu tool lists add one portable Navigation preference.
     assert_eq!(
         keys.len(),
-        119,
+        120,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -58,6 +59,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "maya_horizontal_zoom",
         "mouse_gestures",
         "radial_context_menu",
+        "radial_tools",
         "zoom_reverse",
         "theme",
         "theme_day",
@@ -876,6 +878,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "project_options_dialog",
         "quick_measure",
         "radial_context_menu",
+        "radial_tools",
         "ribbon_click_ends_tool",
         "ribbon_help",
         "ribbon_icon_grid",
@@ -951,7 +954,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
-    assert_eq!(expected.len(), 119);
+    assert_eq!(expected.len(), 120);
     assert_eq!(actual, expected);
 }
 
