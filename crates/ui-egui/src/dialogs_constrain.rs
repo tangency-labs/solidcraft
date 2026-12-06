@@ -48,10 +48,57 @@ pub struct ConstrainForm {
     /// How free the moving part is in the saved design, worked out once per design (the line shown
     /// while nothing is previewed): the design it is for, the occurrence, the text, a warning.
     pub saved: Option<(std::sync::Weak<Document>, u64, String, bool)>,
+    /// The last rule applied, offered first when it fits the next picks (Remember command dialog
+    /// values).
+    recalled: Option<Recalled>,
+}
+
+/// What a later Constrain reuses of an applied rule (#27345): the rule, and the gap or distance
+/// or the angle it was made with. The picks, the two parts, Flip and Center belong to the rule
+/// just made, so they are never reused.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Recalled {
+    rule: Constraint,
+    offset: Option<String>,
+    angle: Option<String>,
 }
 
 fn start_form() -> ConstrainForm {
     ConstrainForm { offset: "0 mm".into(), angle: "90 deg".into(), ..Default::default() }
+}
+
+/// Whether rule `c` has a gap or a distance (the Offset row).
+fn has_offset(c: Constraint) -> bool {
+    matches!(c, Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent)
+}
+
+/// With Remember command dialog values on, keep the rule `f` applies for the next Constrain, and
+/// return it. A change to a listed rule and the Center mode keep nothing.
+pub(crate) fn remember(app: &mut SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Option<Recalled> {
+    if !app.preferences.remember_dialog_values || f.center || editing(f, inputs).is_some() {
+        return None;
+    }
+    let rule = f.rule?;
+    let kept = Recalled { rule, offset: has_offset(rule).then(|| f.offset.clone()), angle: (rule == Constraint::Angle).then(|| f.angle.clone()) };
+    let form = ConstrainForm { recalled: Some(kept.clone()), ..start_form() };
+    crate::dialogs::keep_applied(app, Kind::Assembly(Asm::Constrain(Box::new(form))), Default::default());
+    Some(kept)
+}
+
+/// Before a rule is chosen for new picks, take the recalled one if it fits them; otherwise the
+/// Type row starts on the likeliest rule, as it does with nothing recalled.
+fn offer_recalled(app: &SolveApp, f: &mut ConstrainForm, fit: &[Constraint]) {
+    if f.rule.is_some() || !app.preferences.remember_dialog_values {
+        return;
+    }
+    let Some(r) = f.recalled.as_ref().filter(|r| fit.contains(&r.rule)) else { return };
+    f.rule = Some(r.rule);
+    if let Some(offset) = &r.offset {
+        f.offset.clone_from(offset);
+    }
+    if let Some(angle) = &r.angle {
+        f.angle.clone_from(angle);
+    }
 }
 
 pub fn start(_app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
@@ -311,6 +358,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();
     if !fit.is_empty() {
+        offer_recalled(app, f, &fit);
         let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
         let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
         host.show([Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
@@ -346,12 +394,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
                 let (id, params) = cmds;
                 f.error = app.run(&id, params).err();
                 if f.error.is_none() {
+                    // The next rule in this window starts from the one just applied, as a new
+                    // window would; a change to a listed rule keeps what was recalled before.
+                    let recalled = remember(app, f, inputs).or_else(|| f.recalled.take());
                     for input in inputs.iter_mut() {
                         input.items.clear();
                         input.from_face.clear();
                     }
                     *active = 0;
-                    *f = ConstrainForm { pair: parts.or(f.pair), center: f.center, center_pair: f.center_pair, ..start_form() };
+                    *f = ConstrainForm { pair: parts.or(f.pair), center: f.center, center_pair: f.center_pair, recalled, ..start_form() };
                     sync_inputs(app, f, inputs, active);
                 }
             }
