@@ -59,6 +59,9 @@ pub(crate) struct Counts {
     pub kept_checks: usize,
     pub detached_checks: usize,
     pub reused_checks: usize,
+    /// Builds a live preview recorded under off that an `each_feature` evaluation took and only
+    /// checked ([`super::UncheckedBuild`]).
+    pub unchecked_builds_taken: usize,
     pub thread_cuts: usize,
     pub thread_face_moves: usize,
     pub grouped_thread_fallbacks: usize,
@@ -113,6 +116,7 @@ thread_local! {
             kept_checks: 0,
             detached_checks: 0,
             reused_checks: 0,
+            unchecked_builds_taken: 0,
             thread_cuts: 0,
             thread_face_moves: 0,
             grouped_thread_fallbacks: 0,
@@ -246,6 +250,7 @@ pub(crate) fn add(delta: Counts) {
         kept_checks,
         detached_checks,
         reused_checks,
+        unchecked_builds_taken,
         thread_cuts,
         thread_face_moves,
         grouped_thread_fallbacks,
@@ -289,6 +294,7 @@ pub(crate) fn add(delta: Counts) {
         c.kept_checks += kept_checks;
         c.detached_checks += detached_checks;
         c.reused_checks += reused_checks;
+        c.unchecked_builds_taken += unchecked_builds_taken;
         c.thread_cuts += thread_cuts;
         c.thread_face_moves += thread_face_moves;
         c.grouped_thread_fallbacks += grouped_thread_fallbacks;
@@ -12324,6 +12330,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
             threads: Arc::from(Vec::new()),
             blocked: Arc::from(vec![format!("b{n}")]),
         }),
+        unchecked: None,
     };
     let mut c = EvalCache::default();
     c.changes.budget = 1;
@@ -12356,6 +12363,7 @@ fn kept_results_are_bounded_by_bytes() {
         lost_projections: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
+        unchecked: None,
     };
     let kept = KeptResults::default();
     kept.put(1, &e, super::kept_bytes() + 1);
@@ -13453,4 +13461,152 @@ fn bench_2974_counterbored_hole_pattern_with_distant_cylinders() {
     assert_eq!(plain_work.run_on_intersects, 0);
     assert_eq!(lugs_work.run_on_intersects, 0);
     assert_eq!(lugs_work.cut_tools, plain_work.cut_tools);
+}
+
+/// Whether this machine has one core, saying that `test` is skipped there: with one core the
+/// feature checks run in line ([`super::overlap::Checks`]), and OK builds a round again rather
+/// than take its preview's build (#27101), whose check it could only run beside the evaluation.
+fn one_core(test: &str) -> bool {
+    let one = std::thread::available_parallelism().map_or(1, usize::from) < 2;
+    if one {
+        eprintln!("{test}: skipped: one core, the feature checks run in line and OK builds the round again");
+    }
+    one
+}
+
+/// `doc` with feature `name` of `kind` (as a command stores it) added at its end.
+fn with_feature(doc: &Document, name: &str, kind: serde_json::Value) -> (Document, u64) {
+    let mut doc = doc.clone();
+    let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some(name)).unwrap();
+    (doc, id)
+}
+
+/// The model a live preview of `doc` evaluates on a copy of `m` (`Session::preview_scratch`):
+/// unchecked, its rounds and chamfers built as `each_feature` builds them and recorded (#27101).
+fn previewed(m: &Model, doc: &Document) -> Model {
+    let mut preview = m.clone();
+    preview.set_preview(true);
+    preview.set_validation(kernel::Validation::Off);
+    preview.set_records_unchecked(true);
+    preview.evaluate(doc);
+    preview
+}
+
+/// #27101: OK after a live preview takes the preview's build of a round and runs only the
+/// check, beside the features after it, as it checks a round it builds: the round is not built
+/// again, and the model is the one building it gives, its bodies keyed the same. A second
+/// evaluation offered the same build, whose check has taken it, builds the round again.
+#[test]
+fn ok_takes_its_previews_round_and_only_checks_it() {
+    if one_core("ok_takes_its_previews_round_and_only_checks_it") {
+        return;
+    }
+    let mut block = Document::new("rounded block");
+    block
+        .add_feature(
+            serde_json::from_value(
+                serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"}),
+            )
+            .unwrap(),
+            Some("Block"),
+        )
+        .unwrap();
+    let (rounded, round) = with_feature(&block, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+    let mut m = Model::new();
+    m.evaluate(&block);
+    let untouched = m.clone();
+    let preview = previewed(&m, &rounded);
+    let built = preview.result(round).unwrap();
+    assert!(built.error.is_none() && built.unchecked.as_ref().is_some_and(|b| b.deferred), "{:?}", built.error);
+    // The same edit built on a copy of the model with a cache of its own.
+    let mut fresh = untouched.clone();
+    fresh.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    let building = counted(|| fresh.evaluate(&rounded));
+    assert_eq!((building.blends, building.unchecked_builds_taken, fresh.last_recomputed), (1, 0, 1));
+    m.prime_also(&preview);
+    let ok = counted(|| m.evaluate(&rounded));
+    m.unprime();
+    assert_eq!((ok.blends, ok.unchecked_builds_taken, m.last_recomputed), (0, 1, 0), "OK built the round again");
+    // Checked beside the evaluation, as a round it builds is.
+    assert_eq!((ok.detached_checks, building.detached_checks), (1, 1));
+    let (took, made) = (m.result(round).unwrap(), fresh.result(round).unwrap());
+    assert_eq!((&took.error, &took.warning), (&made.error, &made.warning));
+    assert!(took.unchecked.is_none(), "checked now");
+    assert_eq!(m.state().digest(), fresh.state().digest(), "the bodies keyed as building the round keys them");
+    let volume = |m: &Model| kernel::measure(&m.state().bodies[0].body).unwrap().volume;
+    assert_eq!(volume(&m), volume(&fresh));
+    // The model takes its result from now on, and the check took the preview's operands: another
+    // copy offered the same build builds the round itself.
+    m.evaluate(&rounded);
+    assert_eq!(m.last_recomputed, 0);
+    let mut other = untouched.clone();
+    other.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    other.prime_also(&preview);
+    let again = counted(|| other.evaluate(&rounded));
+    assert_eq!((again.blends, again.unchecked_builds_taken), (1, 0));
+    assert_eq!(other.state().digest(), fresh.state().digest());
+    // A preview that built the block again under off built the round on another model (its
+    // bodies keyed otherwise), whatever its definitions: its round is not taken.
+    let mut elsewhere = untouched.clone();
+    elsewhere.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    let mut apart = Model::new();
+    apart.set_preview(true);
+    apart.set_validation(kernel::Validation::Off);
+    apart.set_records_unchecked(true);
+    apart.evaluate(&rounded);
+    assert!(apart.result(round).unwrap().unchecked.is_some());
+    elsewhere.prime_also(&apart);
+    let other_model = counted(|| elsewhere.evaluate(&rounded));
+    assert_eq!((other_model.blends, other_model.unchecked_builds_taken), (1, 0));
+    assert_eq!(elsewhere.state().digest(), fresh.state().digest());
+}
+
+/// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
+/// its face) builds unchecked in the preview; OK takes that build, its check refuses it, and the
+/// round fails with exactly the error and warning it fails with when OK builds it.
+#[test]
+fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
+    if one_core("ok_refuses_its_previews_round_with_the_words_building_it_gives") {
+        return;
+    }
+    let mut imported = Document::new("refused round");
+    let step: Arc<str> = kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let block = imported.add_feature(kind, Some("Block")).unwrap();
+    imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+    let (rounded, round) =
+        with_feature(&imported, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 30.0, 10.0]], "radius": "1", "body": "Block"}));
+    let settled = |m: &mut Model, doc: &Document| {
+        for _ in 0..4 {
+            let refused = m.settle_feature_checks(true);
+            while m.checking_imports() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if !m.settle_import_checks() && !refused {
+                return;
+            }
+            m.evaluate(doc);
+        }
+    };
+    let mut fresh = Model::new();
+    fresh.evaluate(&rounded);
+    settled(&mut fresh, &rounded);
+    let made = fresh.result(round).unwrap().clone();
+    let refusal = made.error.clone().expect("the check refuses the round");
+    assert!(refusal.contains("SMLib's check refuses the result"), "{refusal}");
+    let mut m = Model::new();
+    m.evaluate(&imported);
+    settled(&mut m, &imported);
+    let preview = previewed(&m, &rounded);
+    let built = preview.result(round).unwrap();
+    assert!(built.error.is_none() && built.unchecked.is_some(), "the preview shows the round: {:?}", built.error);
+    m.prime_also(&preview);
+    let ok = counted(|| {
+        m.evaluate(&rounded);
+        settled(&mut m, &rounded);
+    });
+    m.unprime();
+    assert_eq!((ok.blends, ok.unchecked_builds_taken), (0, 1), "OK took the preview's round");
+    let took = m.result(round).unwrap();
+    assert_eq!((&took.error, &took.warning, &took.error_code), (&made.error, &made.warning, &made.error_code));
 }

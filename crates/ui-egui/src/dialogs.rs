@@ -1033,6 +1033,11 @@ impl DialogComputation {
         if let Some(joined) = app.op_check.joined_for(&cmds, app.session.revision) {
             session.prime(&joined);
         }
+        // The live preview built these commands: OK takes its build of a round or chamfer and
+        // runs only the check, which refuses what it refused before (#27101).
+        if let Some(previewed) = app.preview.evaluated_for(&cmds, app.session.revision) {
+            session.prime_also(previewed);
+        }
         Ok(Self {
             session,
             cmds,
