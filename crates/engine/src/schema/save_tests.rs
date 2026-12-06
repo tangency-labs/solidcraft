@@ -219,6 +219,7 @@ fn a_newer_files_reply_matches_the_output_schema() {
         kept_format: Some("solidcraft/99".into()),
         cache_not_saved: None,
         warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
+        link_warning: None,
         not_kept: Some(vec!["x".into()]),
         param_warnings: Vec::new(),
         signature: None,
@@ -234,6 +235,25 @@ fn a_newer_files_reply_matches_the_output_schema() {
 
 /// A script or agent never produces a signature, but its save is not refused for asking: the file
 /// is written unsigned and the warning says signing is only available from the app's Save (#18686).
+/// Save As to a new file whose link check stops at its limit: the reply names it in
+/// `link_warning` and matches the output schema.
+#[test]
+fn an_incomplete_link_check_reply_matches_the_output_schema() {
+    let dir = folder("save-link-limit-schema");
+    let source = dir.join("assembly.sc");
+    let mut assembly = solidcraft_doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_io::write_design(&assembly).unwrap()).unwrap();
+    let mut s = Session::default();
+    s.param_check = ParamCheck::Warn;
+    s.execute("doc.open", &json!({"path": source})).unwrap();
+    let saved = s.execute("file.save_as", &json!({"path": dir.join("copy.sc")})).unwrap();
+    assert!(saved["link_warning"].is_string(), "{saved}");
+    matches("file.save_as", &saved);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_script_or_agent_cannot_sign_a_save() {
     let mut s = Session::default();
