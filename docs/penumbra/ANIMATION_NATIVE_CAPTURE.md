@@ -40,11 +40,33 @@ evidence of Penumbra Final registration, Radeon EXR export or animation UI.
    file SHA-256, then release the frame. Abort on one frame failure with an
    index/capture-specific diagnostic; no PNG fallback, accidental reuse or
    partial movie publication. Only encode after all manifest rows match.
-6. First integration test: test host and the real desktop crate, then two
-   moving-camera/light Penumbra Final EXRs from a small saved assembly, only
-   then full Opus V. Give a transfer/retry path only after authorizing a clean
+6. The headless native two-frame smoke is recorded below. A saved assembly
+   round-trip, desktop execution and a short Opus V pilot are still separate
+   gates. Give a transfer/retry path only after authorizing a clean
    new staging directory or verifying a checkpoint under its frozen identity.
 
 Existing native pose selection still chooses one joint/study or one named
 exploded view. Composing independent occurrence motion with an exploded
 view is a separate native feature, not solved by composing request JSON.
+
+## Native two-frame Penumbra Final smoke
+
+The executable below creates a synthetic two-box slider rig. It is not
+Kinetic Studio or Opus, and does not introduce an animation UI or exporter.
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_native_animation_final -- NEW_OUTPUT_DIRECTORY
+```
+
+The native joint solver moves the captured X bound from 20 to 32 mm,
+the native camera sampler shifts target X from 13 to 19 mm and yaw
+from 0.2 to 0.4 radians, and the native finite-light sampler moves one
+rectangle by 25 mm and changes its RGB radiance. Each frame uses a fresh
+scratch owner and a registered Tiled Final job. The recipe checks exact
+job IDs, isolated ownership, complete native frames, exported PNG and
+raw EXR byte equality against each job's in-memory result, distinct
+masters, and unchanged source document and revision. Both the RX 9070 XT
+and software Vulkan passed at 96 × 64, 8 spp. These are endpoint
+checks at different poses, not temporal quality or a production sequence.
+
+![Two native Final samples of the synthetic slider rig](gallery/native-animation-final.png)
