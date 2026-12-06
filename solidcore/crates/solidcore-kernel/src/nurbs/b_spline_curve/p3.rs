@@ -1191,7 +1191,7 @@ const ENCLOSED_PIECES: usize = 8;
 /// arithmetic, for a curve [`span_bounds`] does not cover (degree 3 and up, or knots under
 /// the degree's multiplicity). On each knot span the curve is a rational polynomial, whose
 /// first two derivatives over a piece of it are enclosed in boxes
-/// ([`curve_derivs_over_centred`](crate::blend::fillet_section::certificate::curve_derivs_over_centred)):
+/// ([`curve_derivs_over_centred`](crate::nurbs::curve_enclosure::curve_derivs_over_centred)):
 /// the speed is at least the box of `C'`'s distance from the origin, and the radius of
 /// curvature `|C'|^3 / |C' x C''|` at least that distance cubed over the largest length of
 /// the box of `C' x C''`. A piece whose bounds do not clear `speed_goal` and `radius_goal` is
@@ -1204,8 +1204,8 @@ fn enclosed_bounds(
     speed_goal: f64,
     radius_goal: f64,
 ) -> Option<SpanBounds> {
-    use crate::blend::fillet_section::certificate::{curve_derivs_over_centred, NurbsCurve};
     use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::curve_enclosure::{curve_derivs_over_centred, NurbsCurve};
     let cn = NurbsCurve::of(curve).ok()?;
     // a degree the searches cannot take (their Bezier segments, `sm_CreateBezSegments`) fails
     // the tests as the fork does (issue_2009): the searches run and fail
