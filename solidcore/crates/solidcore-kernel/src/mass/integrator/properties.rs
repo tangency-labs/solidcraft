@@ -3290,10 +3290,8 @@ fn estimate(
         }
     };
     let mid = bbox.mid();
-    if may_move && far_from_origin(&bbox) {
-        if let Some(moved) = estimate_moved(k, b, accuracy, request, mid)? {
-            return Ok(moved);
-        }
+    if may_move && far_from_origin(&bbox) && moves_by_itself(b)? {
+        return estimate_moved(k, b, accuracy, request, mid);
     }
     if request.area_centroid_without_material && !has_material(b)? {
         return area_centroid(k, b, accuracy, mid);
@@ -3408,6 +3406,37 @@ fn far_from_origin(bbox: &Extent3d) -> bool {
     size.is_finite() && reach.is_finite() && size > 0.0 && reach > FAR_SIZES * size
 }
 
+/// Whether moving a copy of `b` is the move of its own curves and surfaces alone: every
+/// edge's curve and every face's surface is of a kind whose transform edits its own data
+/// ([`Curve::transforms_by_itself`], [`Surface::transforms_by_itself`]). Decided from the
+/// geometry before anything is copied: a body holding a kind with no transform (a Hermite or
+/// offset curve, on a wire edge too) or one that moves through other geometry (a revolution,
+/// a round's definition) is integrated where it stands, as every body was before #27205, so
+/// no body that measured starts to fail and no error of a move is caught to decide it.
+fn moves_by_itself(b: &QueryTopology<'_>) -> Result<bool> {
+    for f in faces(b)? {
+        if !b
+            .face(f)?
+            .surface
+            .as_ref()
+            .is_some_and(Surface::transforms_by_itself)
+        {
+            return Ok(false);
+        }
+    }
+    for e in edges(b)? {
+        if !b
+            .edge(e)?
+            .curve
+            .as_ref()
+            .is_some_and(Curve::transforms_by_itself)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// [`estimate`] of a body far from the origin ([`far_from_origin`]), integrated on a copy
 /// moved by `-mid` (its box's middle to the origin), where the integrands are as exact,
 /// relative to the body, as they are for a body at the origin (#27205). A translation is
@@ -3416,19 +3445,15 @@ fn far_from_origin(bbox: &Extent3d) -> bool {
 /// The source is read, never changed, on both the mutable and the read-only path, so the
 /// two give the same result. No entity has a mass of its own ([`estimate`] refused that
 /// before the move), so the copy is measured at the request's density alone.
-///
-/// `None` for a body that cannot be copied or moved: some curves and surfaces have no
-/// transform (a Hermite, conic, iso or offset curve refuses it, on a wire edge too, which the
-/// integration never reads). Such a body is integrated where it stands, as before the move
-/// existed: a body that measured must not start to fail. A stop (cancelled, out of fuel) is
-/// the caller's and is passed on.
+/// Only for a body that [`moves_by_itself`]: an error of the copy or of the move is then a
+/// failure of its own and is returned.
 fn estimate_moved(
     k: &Kernel,
     b: &QueryTopology<'_>,
     accuracy: f64,
     request: &MassPropertyRequest,
     mid: Point3,
-) -> Result<Option<EstimatedMassProperties>> {
+) -> Result<EstimatedMassProperties> {
     let mut work = Kernel {
         tolerances: k.tolerances,
         seed: k.seed,
@@ -3439,17 +3464,8 @@ fn estimate_moved(
         ..Kernel::default()
     };
     let to_origin = Axis2Placement::new(Point3::ZERO - mid, Vec3::X, Vec3::Y);
-    let moved_copy = b
-        .clone_standing_for_self_keeping_definitions()
-        .and_then(|mut copy| {
-            transform(&mut work, &mut copy, &to_origin, None, false)?;
-            Ok(copy)
-        });
-    let mut copy = match moved_copy {
-        Ok(copy) => copy,
-        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
-    };
+    let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+    transform(&mut work, &mut copy, &to_origin, None, false)?;
     let moved = MassPropertyRequest {
         moments_about: match request.moments_about {
             MomentsAbout::Point(origin) => MomentsAbout::Point(origin - mid),
@@ -3471,7 +3487,7 @@ fn estimate_moved(
         false,
     )?;
     r.centroid += mid;
-    Ok(Some(r))
+    Ok(r)
 }
 
 /// A body with no material: its faces' area and the area's centroid.
@@ -4126,12 +4142,13 @@ mod tests {
         assert!(near(p.inertia.z, along, 1e-6), "{p:?}");
     }
 
-    /// #27205: a body far from the origin that cannot be moved is measured where it stands, as
-    /// it was before far bodies were moved to be measured. A 2 mm cube at (1e5, -2e5, 5e4),
-    /// 1e5 of its sizes out, with one edge's curve replaced by a Hermite curve along the same
-    /// segment (a kind with no transform; the faces' integration never reads an edge's 3D
-    /// curve): the move refuses, and the cube still has volume 8 and area 24, exactly, its
-    /// faces' integrands being constant, as the #15021 plate's.
+    /// #27205: a body far from the origin holding a curve of a kind with no transform is not
+    /// moved to be measured: it is measured where it stands, as it was before far bodies were
+    /// moved. A 2 mm cube at (1e5, -2e5, 5e4), 1e5 of its sizes out, with one edge's curve
+    /// replaced by a Hermite curve along the same segment: a move of it refuses, the body is
+    /// told apart before any move is tried ([`moves_by_itself`]), and the cube still has
+    /// volume 8 and area 24, exactly, its faces' integrands being constant, as the #15021
+    /// plate's. The plain cube beside it is moved.
     #[test]
     fn a_far_body_that_cannot_be_moved_is_measured_where_it_stands() {
         use crate::curve::hermite_curve::HermiteCurve;
@@ -4139,6 +4156,7 @@ mod tests {
         let mut k = Kernel::default();
         let mut b =
             crate::primitive::api_primitives::create_box(&mut k, corner, 2.0, 2.0, 2.0).unwrap();
+        let plain = b.clone_standing_for_self_keeping_definitions().unwrap();
         let e = edges(&b).unwrap()[0];
         let [v0, v1] = b.edge(e).unwrap().vertices;
         let (p0, p1) = (b.vertex(v0).unwrap().point, b.vertex(v1).unwrap().point);
@@ -4146,7 +4164,9 @@ mod tests {
         let mut hermite = Curve::from(HermiteCurve::new(p0, p1 - p0, p1, p1 - p0, 3));
         let _ = hermite.set_owner(owner, None);
         b.edge_mut(e).unwrap().curve = Some(hermite);
-        // the move itself refuses this body
+        assert!(moves_by_itself(&QueryTopology::Prepared(&plain)).unwrap());
+        assert!(!moves_by_itself(&QueryTopology::Prepared(&b)).unwrap());
+        // a move of this body refuses
         let to_origin = Axis2Placement::new(Point3::ZERO - corner, Vec3::X, Vec3::Y);
         let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
         assert!(transform(&mut k, &mut copy, &to_origin, None, false).is_err());
