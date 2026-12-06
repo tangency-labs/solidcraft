@@ -24,6 +24,8 @@ pub enum ValidationError {
     NonFiniteNumber { node: NodeId, field: String },
     #[error("progress fraction at {node} must be between zero and one")]
     ProgressOutOfRange { node: NodeId },
+    #[error("value {node} has a minimum above its maximum")]
+    ReversedBounds { node: NodeId },
     #[error("duplicate id {id}")]
     DuplicateId { id: NodeId },
     #[error("split action set {node} has no child {default}")]
@@ -183,6 +185,14 @@ fn check_value(id: &NodeId, value: &ValueNode, errors: &mut Vec<ValidationError>
                 errors.push(ValidationError::NonFiniteNumber { node: id.clone(), field: field.into() });
             }
         }
+    }
+    let reversed = match &value.ty {
+        ValueType::Number { min: Some(min), max: Some(max), .. } => min > max,
+        ValueType::Integer { min: Some(min), max: Some(max) } => min > max,
+        _ => false,
+    };
+    if reversed {
+        errors.push(ValidationError::ReversedBounds { node: id.clone() });
     }
     match (&value.ty, &value.value) {
         (ValueType::Bool, ValueData::Bool(_))
