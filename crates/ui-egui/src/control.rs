@@ -2891,9 +2891,11 @@ pub(crate) mod tests {
         assert_eq!(describe_before_paint(&h, false).pointer(units), Some(&json!("in")));
         h.app.run("document.activate", json!({"document_id":first})).unwrap();
         assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
-        let current = describe_before_paint(&h, true);
+        let all = describe_before_paint(&h, true);
+        let Some(status) = all["modules"].as_array().and_then(|m| m.iter().find(|m| m["id"] == "status")) else { panic!("no status module: {all}") };
+        let current = json!({"modules": [status]});
         assert_eq!(current.pointer(units), Some(&json!("mm")));
-        assert_eq!(current["modules"][0]["visible"], false);
+        assert_eq!(status["visible"], false);
     }
 
     #[test]
