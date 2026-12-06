@@ -27491,9 +27491,14 @@ fn eval_feature_kind(
                 image.data.len(),
                 image.hash
             );
-            let result = kept_relief(&source.body, &key, || {
-                let grey = solidcraft_feature_image_relief::Grey::decode(image.data.as_bytes()).map_err(|e| DocError::Invalid(e.to_string()))?;
-                solidcraft_feature_image_relief::relief_body(&source.body, &grey, &relief).map_err(|e| DocError::Invalid(e.to_string()))
+            let result = KEPT_RELIEF.get(&source.body, key, || {
+                use solidcraft_feature_image_relief::{Grey, as_body, lay, raise};
+                let invalid = |e: solidcraft_feature_image_relief::ReliefError| DocError::Invalid(e.to_string());
+                let laid = KEPT_LAID.get(&source.body, (image.data.len(), image.hash.clone(), relief.laid_for()), || {
+                    let grey = Grey::decode(image.data.as_bytes()).map_err(invalid)?;
+                    lay(&source.body, &grey, &relief).map(std::sync::Arc::new).map_err(invalid)
+                })?;
+                as_body(&raise(&laid, &relief).map_err(invalid)?).map_err(invalid)
             })?;
             // On a mesh body (an earlier relief's among them) the relief changes that body, so
             // reliefs on it stand in one body, as it is placed and coloured.
@@ -30759,26 +30764,53 @@ mod blend_failing_edge_diagnostic_tests {
     }
 }
 
-/// The relief made last: the body it was raised from, all else it was made from ([`kept_relief`]'s
-/// key) and the body it gave. An edit through the History builds a feature twice with the same
-/// numbers (once to try them, once for real, under another feature id, so the evaluation cache
-/// does not find the first): the second time the very same body takes the very same relief, and
-/// it is not made again.
-static KEPT_RELIEF: std::sync::Mutex<Option<(kernel::Body, String, kernel::Body)>> = std::sync::Mutex::new(None);
+/// What was made last of some bodies: each the body it was made of, all else it was made from (its
+/// key) and what that gave, the latest last.
+struct MadeLast<K, V>(std::sync::Mutex<Vec<(kernel::Body, K, V)>>);
 
-/// The relief `make` gives on `body` for `key`, or the one kept from the last time it was asked
-/// with the very same body and key.
-fn kept_relief(body: &kernel::Body, key: &str, make: impl FnOnce() -> Result<kernel::Body>) -> Result<kernel::Body> {
-    let kept = KEPT_RELIEF
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|(input, k, _)| k == key && input.same_shape(body))
-        .map(|(_, _, output)| output.clone());
-    if let Some(found) = kept {
-        return Ok(found);
+/// How many reliefs, and how many laid images, are kept: a preview makes one coarsely, then as
+/// asked.
+const KEPT_MOST: usize = 2;
+
+impl<K: PartialEq, V: Clone> MadeLast<K, V> {
+    const fn new() -> Self {
+        MadeLast(std::sync::Mutex::new(Vec::new()))
     }
-    let made = make()?;
-    *KEPT_RELIEF.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((body.clone(), key.to_string(), made.clone()));
-    Ok(made)
+
+    /// What `make` gives of `body` for `key`, or what it gave when last asked with the very same
+    /// body and key. Of those kept, the [`KEPT_MOST`] asked for last stay.
+    fn get(&self, body: &kernel::Body, key: K, make: impl FnOnce() -> Result<V>) -> Result<V> {
+        let take = || {
+            let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = kept.iter().position(|(b, k, _)| *k == key && b.same_shape(body))?;
+            Some(kept.remove(at).2)
+        };
+        // Not locked while it is made: another preview's may go on meanwhile.
+        let value = match take() {
+            Some(found) => found,
+            None => {
+                let made = make()?;
+                take();
+                made
+            }
+        };
+        let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.push((body.clone(), key, value.clone()));
+        let over = kept.len().saturating_sub(KEPT_MOST);
+        kept.drain(..over);
+        Ok(value)
+    }
 }
+
+/// The reliefs made last. An edit through the History builds a feature twice with the same numbers
+/// (once to try them, once for real, under another feature id, so the evaluation cache does not
+/// find the first): the second time the very same body takes the very same relief, and it is not
+/// made again.
+static KEPT_RELIEF: MadeLast<String, kernel::Body> = MadeLast::new();
+
+/// The images laid last, by the image (its file's length and hash) and the relief each was laid
+/// for ([`laid_for`](solidcraft_feature_image_relief::Relief::laid_for)): an edit that only turns
+/// a relief from raised to sunk, or from light high to dark high, or changes its height a little,
+/// raises it from the one kept instead of meshing the body again.
+static KEPT_LAID: MadeLast<(usize, String, solidcraft_feature_image_relief::Relief), std::sync::Arc<solidcraft_feature_image_relief::Laid>> =
+    MadeLast::new();

@@ -12254,11 +12254,53 @@ fn an_image_relief_edited_through_the_history_is_raised_once() {
         made.set(made.get() + 1);
         Ok(block.clone())
     };
-    let raise = |body: &kernel::Body, key: &str| super::kept_relief(body, key, make).unwrap();
+    let kept = super::MadeLast::new();
+    let raise = |body: &kernel::Body, key: &str| kept.get(body, key.to_string(), make).unwrap();
     raise(&block, "relief: test 1");
     raise(&block, "relief: test 1");
     assert_eq!(made.get(), 1, "the same body and numbers again take the kept relief");
     raise(&block, "relief: test 2");
     raise(&other, "relief: test 2");
     assert_eq!(made.get(), 3, "other numbers, or an equal-looking body made apart, raise it again");
+}
+
+/// An Image Relief edited to be sunk, to have dark high or to be a little taller is raised from the
+/// image as it was laid before; another width, image or body lays it again. The coarse preview
+/// before the one asked leaves both kept.
+#[test]
+fn an_image_relief_edited_without_moving_its_image_is_laid_once() {
+    use solidcraft_feature_image_relief::{Mapping, Relief};
+    let block = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let other = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let r = Relief {
+        face: 0,
+        anchor: Vec3::new(5.0, 5.0, 10.0),
+        width: 8.0,
+        angle: 0.0,
+        height: 1.5,
+        engrave: false,
+        invert: false,
+        mapping: Mapping::Wrap,
+        tile: false,
+        resolution: 0.25,
+        max_triangles: 1000,
+    };
+    let laid = Cell::new(0);
+    let kept = super::MadeLast::new();
+    let lay = |body: &kernel::Body, image: &'static str, r: Relief| {
+        let make = || {
+            laid.set(laid.get() + 1);
+            Ok(())
+        };
+        kept.get(body, (image, r.laid_for()), make).unwrap();
+        laid.get()
+    };
+    let coarse = |r: Relief| Relief { resolution: 1.0, ..r };
+    assert_eq!((lay(&block, "a", coarse(r)), lay(&block, "a", r)), (1, 2));
+    for edited in [Relief { engrave: true, ..r }, Relief { invert: true, ..r }, Relief { height: 1.6, ..r }] {
+        assert_eq!((lay(&block, "a", coarse(edited)), lay(&block, "a", edited)), (2, 2), "{edited:?}");
+    }
+    assert_eq!(lay(&block, "a", Relief { width: 9.0, ..r }), 3);
+    assert_eq!(lay(&block, "b", r), 4);
+    assert_eq!(lay(&other, "b", r), 5);
 }

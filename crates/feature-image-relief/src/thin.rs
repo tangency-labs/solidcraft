@@ -340,7 +340,11 @@ pub(crate) fn thin(
     let mut turn = vec![0u32; to.len()];
     let mut next: BinaryHeap<Reverse<(u64, u32, u32)>> =
         (0u32..).zip(&free).filter(|(_, f)| **f).filter_map(|(v, _)| Some(Reverse((cheapest(&s, v)?, v, 0)))).collect();
+    // Asked to stop, the caller drops what is left ([`crate::go_on`]).
     while let Some(Reverse((_, v, when))) = next.pop() {
+        if solidcraft_kernel::watch::cancelled() {
+            break;
+        }
         if turn.get(v as usize) != Some(&when) {
             continue;
         }

@@ -25,7 +25,6 @@ pub(crate) struct Picture<'a> {
     /// How steep the relief rises at each smoothed pixel (height over width).
     steepness: Vec<f64>,
     tile: bool,
-    invert: bool,
     resolution: f64,
     finer: f64,
 }
@@ -52,22 +51,7 @@ impl<'a> Picture<'a> {
                 r.height * ((gx / mm_x).powi(2) + (gy / mm_y).powi(2)).sqrt()
             })
             .collect();
-        Picture {
-            image: smooth,
-            w,
-            h,
-            iw,
-            ih,
-            sx,
-            sy,
-            pixel_mm: mm_x.min(mm_y),
-            detail,
-            steepness,
-            tile: r.tile,
-            invert: r.invert,
-            resolution: r.resolution,
-            finer,
-        }
+        Picture { image: smooth, w, h, iw, ih, sx, sy, pixel_mm: mm_x.min(mm_y), detail, steepness, tile: r.tile, resolution: r.resolution, finer }
     }
 
     /// Whether the image has a slope anywhere: one of a single level asks no size of its own.
@@ -101,23 +85,32 @@ impl<'a> Picture<'a> {
         self.resolution / steep.clamp(1.0, self.finer.max(1.0)) + GRADE * (outside + at) * self.pixel_mm
     }
 
-    /// The share of the height the image raises at `xy` (mm), in [0, 1]: its level there (dark
-    /// is high when inverted). Past its edge the image is dark (unless tiled), and its level
-    /// fades there over half a smoothed pixel rather than stepping: a step at the edge of an image
-    /// light to its border would tip over the triangles it cuts on a slope (an earlier relief's
-    /// walls).
-    pub(crate) fn level(&self, xy: [f64; 2]) -> f64 {
+    /// What the image has at `xy` (mm). Past its edge the image is dark (unless tiled), and its
+    /// level fades there over half a smoothed pixel rather than stepping: a step at the edge of an
+    /// image light to its border would tip over the triangles it cuts on a slope (an earlier
+    /// relief's walls).
+    pub(crate) fn level(&self, xy: [f64; 2]) -> Level {
         let [px, py] = self.to_pixels(xy);
         let (x, y) = (px / self.sx, py / self.sy);
-        let v = self.image.at(x, y);
-        if !self.invert {
-            return v;
-        }
-        // Inverted, the image's light is its coverage less its level: what `at` gives an image
-        // light all over (1 inside, fading to 0 over the half pixel past the edge), so past the
-        // edge it is dark as well.
+        // What `at` gives an image light all over: 1 inside, fading to 0 over the half pixel past
+        // the edge.
         let cover = |t: f64, n: f64| (t.min(n - t) + 0.5).clamp(0.0, 1.0);
         let covered = if self.tile { 1.0 } else { cover(x, self.image.width() as f64) * cover(y, self.image.height() as f64) };
-        (covered - v).max(0.0)
+        Level { light: self.image.at(x, y), covered }
+    }
+}
+
+/// What an image has at a point: how light it is, and how much of the point it covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Level {
+    light: f64,
+    covered: f64,
+}
+
+impl Level {
+    /// The share of the height the image raises here, in [0, 1]: its light, or with dark high
+    /// (`invert`) its coverage less its light, so past its edge it is dark as well.
+    pub(crate) fn raised(self, invert: bool) -> f64 {
+        if invert { (self.covered - self.light).max(0.0) } else { self.light }
     }
 }

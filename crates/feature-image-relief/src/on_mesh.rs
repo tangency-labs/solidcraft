@@ -8,14 +8,14 @@
 //! of the body's own that the image did not raise. The patch's border points stay, so it still meets the rest of the body;
 //! a relief's own mesh body takes another relief the same way.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use solidcraft_kernel::body::Body;
 
 use crate::map::{cross, dot, unit, upright};
 use crate::picture::Picture;
-use crate::{Mapping, Relief, ReliefError, ReliefMesh, align, fold_limit, folds_at, thin, within};
+use crate::{Laid, Mapping, Relief, ReliefError, Under, go_on, within};
 
 /// A triangle faces the image's way when its normal leans toward it by more than this (cosine):
 /// a side square to it (a box's) takes none of the image.
@@ -206,16 +206,9 @@ pub(crate) fn mesh_frame(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec
     Ok(MeshFrame { centre, normal, x, start })
 }
 
-/// The relief `r` of `image` on the mesh body `body` (see the module's comment), as
-/// [`relief_with`](crate::relief_with) makes it on a solid.
-pub(crate) fn relief_on_mesh(
-    body: &Body,
-    image: &crate::Grey,
-    r: &Relief,
-    align_sides: bool,
-    finer: f64,
-    thin: bool,
-) -> Result<ReliefMesh, ReliefError> {
+/// Lays `image` on the mesh body `body` as `r` asks (see the module's comment), its steep walls'
+/// triangles at most `finer` times finer than the resolution.
+pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f64) -> Result<Laid, ReliefError> {
     let Some((positions, triangles)) = body.triangle_mesh() else {
         return Err(ReliefError::Input("the body has no triangles".into()));
     };
@@ -275,7 +268,8 @@ pub(crate) fn relief_on_mesh(
                 }
                 best.0
             };
-            let mut marked: HashSet<(u32, u32)> = HashSet::new();
+            // In order, so the points added come in the same order every time.
+            let mut marked: BTreeSet<(u32, u32)> = BTreeSet::new();
             for (t, tri) in triangles.iter().enumerate() {
                 if !region.get(t).copied().unwrap_or(false) {
                     continue;
@@ -329,10 +323,11 @@ pub(crate) fn relief_on_mesh(
             }
             triangles = cut;
             region = cut_region;
-            within(triangles.len(), r, thin)?;
+            within(triangles.len(), r, true)?;
+            go_on()?;
         }
     }
-    within(triangles.len(), r, thin)?;
+    within(triangles.len(), r, true)?;
 
     // The patch's points move; its border points (on a triangle outside it too) stay.
     let n = positions.len();
@@ -345,63 +340,20 @@ pub(crate) fn relief_on_mesh(
             }
         }
     }
-    let sign = if r.engrave { -1.0 } else { 1.0 };
-    let from = positions.clone();
-    let mut moved = 0usize;
-    for (i, p) in positions.iter_mut().enumerate() {
-        if !on_patch.get(i).copied().unwrap_or(false) || elsewhere.get(i).copied().unwrap_or(true) {
-            continue;
-        }
-        let way = match r.mapping {
-            Mapping::Project => Some(n0),
-            Mapping::Wrap => normals.get(i).copied().and_then(unit),
-        };
-        let Some(way) = way else { continue };
-        let level = picture.level(xy(*p));
-        if level > 0.0 {
-            *p += way * (sign * r.height * level);
-            moved += 1;
-        }
-    }
-    let tri_face: Vec<u32> = region.iter().map(|&inside| if inside { 0 } else { 1 }).collect();
-    // Projected, every point moves along the one direction by the image's level at its own place
-    // in the image: each triangle keeps its shadow on the image's plane, so the patch (which
-    // faces that way all over) still does, and cannot fold, however steeply an earlier relief's
-    // walls under it are lifted into new ones. Wrapped, a point moves along its own normal, and a
-    // triangle that turns over on the way is a fold, as on a solid's face.
-    let unfolded = |tris: &[[u32; 3]]| -> f64 {
-        match r.mapping {
-            Mapping::Project => {
-                let facing =
-                    tris.iter().zip(&tri_face).filter(|(_, f)| **f == 0).all(|(t, _)| normal_of(&positions, t).is_some_and(|n| dot(n, n0) > 0.0));
-                if facing { 1.0 } else { 0.0 }
+    let under = (0..n)
+        .map(|i| {
+            if !on_patch.get(i).copied().unwrap_or(false) || elsewhere.get(i).copied().unwrap_or(true) {
+                return None;
             }
-            Mapping::Wrap => fold_limit(&from, &positions, tris, &tri_face, 0),
-        }
-    };
-    let fits = unfolded(&triangles);
-    if fits < 1.0 {
-        return Err(ReliefError::Folds { max_height: r.height * fits * 0.99 });
-    }
-    if align_sides {
-        let mut turned = triangles.clone();
-        if align::align_edges(&from, &positions, &mut turned, &tri_face, 0) > 0 && unfolded(&turned) >= 1.0 {
-            triangles = turned;
-        }
-    }
-    if thin {
-        // The body's own points stay where the image does not raise them: it is not the relief's
-        // to change there.
-        let may_go = |i: usize| i >= bodys_own || positions.get(i) != from.get(i);
-        let unfolded = |flat: [Vec3; 3], up: [Vec3; 3]| match r.mapping {
-            Mapping::Project => [flat, up].iter().all(|[a, b, c]| dot(cross(*b - *a, *c - *a), n0) > 0.0),
-            Mapping::Wrap => folds_at(flat, up) > 1.0,
-        };
-        triangles = thin::thin(&from, &positions, &triangles, &region, r.resolution, may_go, unfolded);
-        (positions, triangles) = thin::used(&positions, &triangles);
-    }
-    within(triangles.len(), r, false)?;
-    Ok(ReliefMesh { positions, triangles, moved })
+            let way = match r.mapping {
+                Mapping::Project => n0,
+                Mapping::Wrap => normals.get(i).copied().and_then(unit)?,
+            };
+            Some(Under { way, level: picture.level(xy(*positions.get(i)?)) })
+        })
+        .collect();
+    let part = region.iter().map(|&inside| u32::from(!inside)).collect();
+    Ok(Laid { positions, triangles, part, under, bodys_own, along: (r.mapping == Mapping::Project).then_some(n0) })
 }
 
 /// Triangle `t` cut at the middles of its marked sides (`mids`), the longest marked side first, so

@@ -39,6 +39,9 @@ pub(crate) fn align_edges(from: &[Vec3], to: &[Vec3], triangles: &mut [[u32; 3]]
     };
     let mut turned = 0;
     for _ in 0..PASSES {
+        if solidcraft_kernel::watch::cancelled() {
+            break;
+        }
         let mut touched = vec![false; triangles.len()];
         let mut this_pass = 0;
         for i in 0..triangles.len() {

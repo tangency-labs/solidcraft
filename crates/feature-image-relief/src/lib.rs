@@ -27,10 +27,10 @@ pub use map::Mapping;
 
 use cad_values::Vec3;
 use solidcraft_kernel::body::Body;
-use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, face_surface, probe};
+use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, face_surface, probe, watch};
 
 use map::FaceMap;
-use picture::Picture;
+use picture::{Level, Picture};
 
 /// The most triangles a relief may have unless the caller asks for another limit.
 pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
@@ -122,19 +122,72 @@ fn positive(x: f64) -> bool {
     x.is_finite() && x > 0.0
 }
 
-/// The relief `r` of `image` on `body`.
+/// The relief `r` of `image` on `body`: laid ([`lay`]), then raised ([`raise`]).
 ///
 /// # Errors
 /// [`ReliefError`]: numbers out of range, a face or centre not on the body, a mesh
 /// the kernel refuses, too many triangles, or a relief that folds.
 pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, ReliefError> {
-    relief_with(body, image, r, true, FINER, true)
+    raise(&lay(body, image, r)?, r)
 }
 
-/// [`relief`], its face's sides turned to follow the image ([`align::align_edges`]) or not, and
-/// its steep walls' triangles at most `finer` times finer than the resolution (1: as fine), and
-/// the points its shape does not need taken out ([`thin::thin`]) or not.
-pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, finer: f64, thin: bool) -> Result<ReliefMesh, ReliefError> {
+impl Relief {
+    /// The relief whose [`Laid`] this one is raised from: the same for a relief sunk rather than
+    /// raised, with dark high rather than light, or a little taller or lower. The height it is
+    /// laid for is the nearest of steps a factor √2 apart, so a wall's triangles are within a
+    /// factor 2^¼ (19 %) of the side its own height asks, and a relief never depends on the one
+    /// made before it.
+    pub fn laid_for(&self) -> Relief {
+        let height = if positive(self.height) { ((self.height.log2() * 2.0).round() / 2.0).exp2() } else { self.height };
+        Relief { height, engrave: false, invert: false, ..*self }
+    }
+}
+
+/// The body meshed for an image laid on it, before it is raised: each point the image may move,
+/// with the way it moves and what the image has there. [`raise`] makes a relief of it for every
+/// [`Relief`] with the same [`Relief::laid_for`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Laid {
+    positions: Vec<Vec3>,
+    triangles: Vec<[u32; 3]>,
+    /// 0 for a triangle of the surface the image lies on, 1 for any other.
+    part: Vec<u32>,
+    /// For each point, where the image lies on it; `None` for a point that stays.
+    under: Vec<Option<Under>>,
+    /// How many of the first points are a mesh body's own (none of a solid's mesh).
+    bodys_own: usize,
+    /// The one direction every point moves along, when the surface faces it all over.
+    along: Option<Vec3>,
+}
+
+/// What lies at a point the image may move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Under {
+    /// The surface's outward unit normal, or the way a projected image is raised.
+    way: Vec3,
+    level: Level,
+}
+
+/// Lays `image` on `body` as `r` asks: what takes the most time of a relief, and is the same for
+/// every relief with the same [`Relief::laid_for`].
+///
+/// Work watched by the kernel's watch ([`watch`]) stops soon after the watch asks it to.
+///
+/// # Errors
+/// As [`relief`], but for a fold and the result's own triangle count.
+pub fn lay(body: &Body, image: &Grey, r: &Relief) -> Result<Laid, ReliefError> {
+    lay_with(body, image, r, FINER)
+}
+
+/// [`lay`], its steep walls' triangles at most `finer` times finer than the resolution (1: as
+/// fine).
+pub(crate) fn lay_with(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid, ReliefError> {
+    check(r)?;
+    let r = &r.laid_for();
+    if body.is_mesh() { on_mesh::lay_on_mesh(body, image, r, finer) } else { lay_on_face(body, image, r, finer) }
+}
+
+fn check(r: &Relief) -> Result<(), ReliefError> {
     for (name, v) in [("width", r.width), ("height", r.height), ("resolution", r.resolution)] {
         if !positive(v) {
             return Err(ReliefError::Input(format!("the {name} must be a length above 0, not {v}")));
@@ -143,9 +196,16 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
     if !(r.angle.is_finite() && r.anchor.x.is_finite() && r.anchor.y.is_finite() && r.anchor.z.is_finite()) {
         return Err(ReliefError::Input("the image's centre and angle must be numbers".into()));
     }
-    if body.is_mesh() {
-        return on_mesh::relief_on_mesh(body, image, r, align, finer, thin);
-    }
+    Ok(())
+}
+
+/// An error once the watch over this thread's work asked it to stop.
+pub(crate) fn go_on() -> Result<(), ReliefError> {
+    if watch::cancelled() { Err(ReliefError::Kernel("the image relief was stopped".into())) } else { Ok(()) }
+}
+
+/// [`lay_with`] on a solid's face.
+fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid, ReliefError> {
     let map = FaceMap::new(body, r.face, r.anchor, r.angle, r.mapping)?;
     let (w, h) = (image.width() as f64, image.height() as f64);
     let (mut iw, mut ih) = (r.width, r.width * h / w);
@@ -154,7 +214,15 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         (iw, ih) = (iw * fit, ih * fit);
     }
     let picture = Picture::new(image, r, iw, ih, finer);
-    let size_at = |p: Vec3| -> f64 { map.image_xy_within(p, r.resolution).map_or(f64::NAN, |xy| picture.size(xy)) };
+    // Once asked to stop, no point asks for finer triangles: the mesher then soon has no more to
+    // split, on whichever thread it asks.
+    let watched = watch::current();
+    let size_at = |p: Vec3| -> f64 {
+        if watched.as_ref().is_some_and(|w| w.cancelled()) {
+            return f64::NAN;
+        }
+        map.image_xy_within(p, r.resolution).map_or(f64::NAN, |xy| picture.size(xy))
+    };
     // A twentieth of the resolution off the surface at most. A flat face has no curve to follow,
     // and its triangles are as fine as the size field asks: the body's other faces are then
     // meshed as a standard export meshes them (unless that is finer), not to the relief's
@@ -165,7 +233,8 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
     let spec = MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
     let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if picture.has_detail() { Some(&size_at) } else { None };
     let (mesh, _) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
-    within(mesh.triangles.len(), r, thin)?;
+    go_on()?;
+    within(mesh.triangles.len(), r, true)?;
     // The points inside the face: on its triangles and on no other face's.
     let n = mesh.positions.len();
     let (mut on_face, mut elsewhere) = (vec![false; n], vec![false; n]);
@@ -177,9 +246,6 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
             }
         }
     }
-    let sign = if r.engrave { -1.0 } else { 1.0 };
-    let mut positions = mesh.positions.clone();
-    let mut moved = 0usize;
     let face = map.face();
     let normals = probe::probe(map.body(), "image relief: normals", |pr| {
         (0..n)
@@ -194,44 +260,92 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
             .collect::<Vec<Result<Option<Vec3>, usize>>>()
     })
     .map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let mut under = vec![None; n];
     for (i, normal) in normals.into_iter().enumerate() {
         let normal = match normal {
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(at) => return Err(ReliefError::Kernel(format!("no normal at point {at} of the face"))),
         };
-        let len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+        let len = map_dot(normal, normal).sqrt();
         if !positive(len) {
             return Err(ReliefError::Kernel(format!("no normal at point {i} of the face")));
         }
-        let Some(p) = positions.get_mut(i) else { continue };
         // A point the image does not reach (off the flat, or facing away from a projection)
         // stays.
-        let Some(xy) = map.image_xy(*p) else { continue };
-        let level = picture.level(xy);
+        if let (Some(u), Some(xy)) = (under.get_mut(i), mesh.positions.get(i).and_then(|p| map.image_xy(*p))) {
+            *u = Some(Under { way: normal * (1.0 / len), level: picture.level(xy) });
+        }
+    }
+    let part = mesh.tri_face.iter().map(|&f| u32::from(f as usize != r.face)).collect();
+    Ok(Laid { positions: mesh.positions, triangles: mesh.triangles, part, under, bodys_own: 0, along: None })
+}
+
+/// The relief `r` raised from `laid`, which must be [`lay`]'s for the same [`Relief::laid_for`].
+///
+/// # Errors
+/// [`ReliefError`]: numbers out of range, a relief that folds, or too many triangles.
+pub fn raise(laid: &Laid, r: &Relief) -> Result<ReliefMesh, ReliefError> {
+    raise_with(laid, r, true, true)
+}
+
+/// [`raise`], the surface's sides turned to follow the image ([`align::align_edges`]) or not, and
+/// the points its shape does not need taken out ([`thin::thin`]) or not.
+pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Result<ReliefMesh, ReliefError> {
+    check(r)?;
+    let from = &laid.positions;
+    let sign = if r.engrave { -1.0 } else { 1.0 };
+    let mut positions = from.clone();
+    let mut moved = 0usize;
+    for (p, under) in positions.iter_mut().zip(&laid.under) {
+        let Some(u) = under else { continue };
+        let level = u.level.raised(r.invert);
         if level > 0.0 {
-            *p += normal * (sign * r.height * level / len);
+            *p += u.way * (sign * r.height * level);
             moved += 1;
         }
     }
-    let fits = fold_limit(&mesh.positions, &positions, &mesh.triangles, &mesh.tri_face, r.face);
+    // Projected on a mesh body, every point moves along the one direction by the image's level at
+    // its own place in the image: each triangle keeps its shadow on the image's plane, so the
+    // patch (which faces that way all over) still does, and cannot fold, however steeply an
+    // earlier relief's walls under it are lifted into new ones. Otherwise a point moves along its
+    // own normal, and a triangle that turns over on the way is a fold.
+    let faces = |[a, b, c]: [Vec3; 3], n: Vec3| map_dot(map_cross(b - a, c - a), n) > 0.0;
+    let corners = |t: &[u32; 3]| Some([*positions.get(t[0] as usize)?, *positions.get(t[1] as usize)?, *positions.get(t[2] as usize)?]);
+    let unfolded = |tris: &[[u32; 3]]| -> f64 {
+        match laid.along {
+            Some(n) => {
+                let facing = tris.iter().zip(&laid.part).filter(|(_, f)| **f == 0).all(|(t, _)| corners(t).is_some_and(|t| faces(t, n)));
+                if facing { 1.0 } else { 0.0 }
+            }
+            None => fold_limit(from, &positions, tris, &laid.part, 0),
+        }
+    };
+    let fits = unfolded(&laid.triangles);
     if fits < 1.0 {
         return Err(ReliefError::Folds { max_height: r.height * fits * 0.99 });
     }
+    go_on()?;
     // Sides turned along the walls; kept only if no triangle turns over on the way up.
-    let mut triangles = mesh.triangles;
+    let mut triangles = laid.triangles.clone();
     if align {
         let mut turned = triangles.clone();
-        if align::align_edges(&mesh.positions, &positions, &mut turned, &mesh.tri_face, r.face) > 0
-            && fold_limit(&mesh.positions, &positions, &turned, &mesh.tri_face, r.face) >= 1.0
-        {
+        if align::align_edges(from, &positions, &mut turned, &laid.part, 0) > 0 && unfolded(&turned) >= 1.0 {
             triangles = turned;
         }
+        go_on()?;
     }
     if thin {
-        let on: Vec<bool> = mesh.tri_face.iter().map(|&f| f as usize == r.face).collect();
-        let unfolded = |from: [Vec3; 3], to: [Vec3; 3]| folds_at(from, to) > 1.0;
-        triangles = thin::thin(&mesh.positions, &positions, &triangles, &on, r.resolution, |_| true, unfolded);
+        let on: Vec<bool> = laid.part.iter().map(|&f| f == 0).collect();
+        // A mesh body's own points stay where the image does not raise them: it is not the
+        // relief's to change there.
+        let may_go = |i: usize| i >= laid.bodys_own || positions.get(i) != from.get(i);
+        let unfolded = |flat: [Vec3; 3], up: [Vec3; 3]| match laid.along {
+            Some(n) => faces(flat, n) && faces(up, n),
+            None => folds_at(flat, up) > 1.0,
+        };
+        triangles = thin::thin(from, &positions, &triangles, &on, r.resolution, may_go, unfolded);
+        go_on()?;
         (positions, triangles) = thin::used(&positions, &triangles);
     }
     within(triangles.len(), r, false)?;
@@ -294,12 +408,11 @@ fn fit_round(turn: Option<[f64; 2]>, iw: f64, ih: f64) -> f64 {
     len / ((len / tile).round().max(1.0) * tile)
 }
 
-/// [`relief`] made into a mesh body (coincident points merged, a closed mesh wound outward).
+/// A relief as a mesh body (coincident points merged, a closed mesh wound outward).
 ///
 /// # Errors
-/// As [`relief`], and [`ReliefError::Kernel`] for a mesh the kernel refuses as a body.
-pub fn relief_body(body: &Body, image: &Grey, r: &Relief) -> Result<Body, ReliefError> {
-    let made = relief(body, image, r)?;
+/// [`ReliefError::Kernel`] for a mesh the kernel refuses as a body.
+pub fn as_body(made: &ReliefMesh) -> Result<Body, ReliefError> {
     solidcraft_kernel::mesh_body(&made.positions, &made.triangles).map_err(|e| ReliefError::Kernel(e.to_string()))
 }
 

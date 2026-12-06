@@ -331,3 +331,50 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     assert!(pv.running.is_none(), "the run for the old spacing is left behind");
     drop(tx);
 }
+
+/// An image relief shows a coarse relief first, which answers for no inputs: the one asked still
+/// comes and replaces it. Once the image has moved on, the coarse relief of where it was still
+/// shows, and the job is stopped rather than waited for, so the next starts at once.
+#[test]
+fn an_image_relief_shows_coarse_until_the_one_asked_is_made() {
+    let s = fixture();
+    let relief = |x: i32| -> Vec<(String, Value)> {
+        vec![("mesh.image_relief".into(), json!({"body":"Plaque", "face":[x, 5, 8], "path":"logo.png", "resolution":"res / 2", "engrave":true}))]
+    };
+    assert_eq!(coarse(&relief(1)).unwrap()[0].1["resolution"], json!("(res / 2) * 4"));
+    let edit = vec![("timeline.redefine".to_string(), json!({"feature":3, "command":"mesh.image_relief", "params":{"resolution":0.25}}))];
+    assert_eq!(coarse(&edit).unwrap()[0].1["params"]["resolution"], json!(1.0));
+    assert!(coarse(&extrude(5)).is_none());
+
+    let keys = |c: &[(String, Value)]| (job_key(c, s.revision, colors()), stream_key(c, s.revision, colors()));
+    let built = |height: i32| compute(&s, &extrude(height), colors()).unwrap();
+    let start = |pv: &mut PreviewState, c: &[(String, Value)]| {
+        let ((tx, rx), (coarse_tx, coarse_rx)) = (std::sync::mpsc::channel::<Job>(), std::sync::mpsc::channel());
+        let progress = Arc::new(Progress::default());
+        pv.running = Some((keys(c).0, rx));
+        (pv.coarse, pv.coarse_sent) = (Some(coarse_rx), false);
+        pv.running_progress = Some(progress.clone());
+        pv.running_stream_key = keys(c).1;
+        (tx, coarse_tx, progress)
+    };
+    let tall = |pv: &PreviewState, height: f64| pv.active && (pv.bounds.max.z - height).abs() < 1e-8;
+
+    let mut pv = PreviewState::default();
+    let (key, stream) = keys(&relief(1));
+    let (tx, coarse_tx, progress) = start(&mut pv, &relief(1));
+    coarse_tx.send(built(4)).unwrap();
+    pv.poll(key, stream);
+    assert!(tall(&pv, 4.0) && pv.running.is_some() && pv.shown_key.is_none(), "the coarse one shows and the one asked is still to come");
+    tx.send(Ok(built(5))).unwrap();
+    pv.poll(key, stream);
+    assert!(tall(&pv, 5.0) && pv.running.is_none() && pv.shown_key == Some(key) && !progress.is_cancelled());
+
+    // Dragged on to 3 while the relief at 2 is being made.
+    let (_tx, coarse_tx, progress) = start(&mut pv, &relief(2));
+    let (key, stream) = keys(&relief(3));
+    pv.poll(key, stream);
+    assert!(pv.running.is_some() && !progress.is_cancelled(), "its coarse relief is waited for");
+    coarse_tx.send(built(6)).unwrap();
+    pv.poll(key, stream);
+    assert!(tall(&pv, 6.0) && pv.running.is_none() && progress.is_cancelled() && pv.shown_key.is_none());
+}

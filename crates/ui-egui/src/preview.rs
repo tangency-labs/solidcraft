@@ -218,6 +218,11 @@ pub struct Layer {
 
 type Job = Result<Built, String>;
 
+/// How many times coarser than asked an image relief's first preview is: about ten times as fast
+/// to make.
+#[cfg(not(target_arch = "wasm32"))]
+const COARSER: u32 = 4;
+
 /// Set in the keys of the scenes a [`Layer`] moves (see [`PreviewState::moving_layer`]).
 const LAYER_KEYS: u64 = 1 << 63;
 
@@ -269,6 +274,11 @@ pub struct PreviewState {
     detached: Vec<Receiver<Job>>,
     /// The running job builds a tool alone (for a join, cut or intersect).
     running_tool: bool,
+    /// Where the running job sends a coarse result to show while it computes the one asked
+    /// ([`coarse`]), if its feature has one.
+    coarse: Option<Receiver<Built>>,
+    /// The running job has sent its coarse result: once obsolete it is stopped, not waited for.
+    coarse_sent: bool,
     /// Inputs of a joint or distance preview, excluding only its driven values.
     running_stream_key: Option<u64>,
     /// The setup ([`stream_key`]) of the inputs last polled: what [`PreviewState::largest_fit`]
@@ -693,8 +703,20 @@ impl PreviewState {
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Err("the preview failed".into())),
             };
+            // A coarse result shows until the one asked is done, also when the inputs have moved
+            // on within the setup. It answers for no inputs: theirs is still to come.
+            if job.is_none()
+                && let Some(built) = self.coarse.as_ref().and_then(|rx| rx.try_recv().ok())
+            {
+                self.coarse_sent = true;
+                if k == key || stream_key.is_some() && self.running_stream_key == stream_key {
+                    self.apply(k, Ok(built));
+                    self.shown_key = None;
+                }
+            }
             if let Some(job) = job {
                 self.running = None;
+                self.coarse = None;
                 self.note_fit(self.running_stream_key, &job);
                 let good = matches!(&job, Ok(b) if b.error.is_none());
                 let intermediate = good && (self.running_tool || stream_key.is_some() && self.running_stream_key == stream_key);
@@ -738,7 +760,7 @@ impl PreviewState {
         // A plugin preview for inputs since changed: its result would only be dropped, and the
         // plugin stops at its next host call (#22297).
         if self.running.as_ref().is_some_and(|(k, _)| *k != key)
-            && (other_setup || stale_motion || typed_over || self.running_plugin)
+            && (other_setup || stale_motion || typed_over || self.running_plugin || self.coarse_sent)
             && self.detached.len() < DETACHED
         {
             self.detach();
@@ -755,6 +777,7 @@ impl PreviewState {
         if let Some((_, rx)) = self.running.take() {
             self.detached.push(rx);
         }
+        self.coarse = None;
         self.running_tool = false;
         self.running_stream_key = None;
         self.running_motion = false;
@@ -851,6 +874,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // The image moved, turned or sized: each shows, coarse at first, while the next
+            // computes.
+            "mesh.image_relief" => &["face", "width", "angle", "height", "resolution"],
             _ => return None,
         };
         let params = params.as_object_mut()?;
@@ -1155,22 +1181,54 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
     h.finish()
 }
 
+/// The commands for a quick, coarse preview of `cmds`, shown until theirs is computed: an image
+/// relief at [`COARSER`] times its resolution. `None` for commands that have none.
+#[cfg(not(target_arch = "wasm32"))]
+fn coarse(cmds: &[(String, Value)]) -> Option<Vec<(String, Value)>> {
+    let mut coarse = cmds.to_vec();
+    let mut found = false;
+    for (command, params) in &mut coarse {
+        let params = match command.as_str() {
+            "mesh.image_relief" => params,
+            "timeline.redefine" if params.get("command").and_then(Value::as_str) == Some("mesh.image_relief") => params.get_mut("params")?,
+            _ => continue,
+        };
+        let resolution = params.get_mut("resolution")?;
+        *resolution = match &*resolution {
+            Value::String(asked) => Value::String(format!("({asked}) * {COARSER}")),
+            Value::Number(asked) => Value::from(asked.as_f64()? * f64::from(COARSER)),
+            _ => return None,
+        };
+        found = true;
+    }
+    found.then_some(coarse)
+}
+
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
     let PreviewWork { progress, fallback, joined } = work;
     let (tx, rx) = std::sync::mpsc::channel();
+    let (coarse_tx, coarse_rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
         let job = scratch.stop_token().within(|| {
-            solidcraft_engine::doc::progress::watch(watched, || compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()))
+            solidcraft_engine::doc::progress::watch(watched, || {
+                // A coarse result that fails says nothing of the one asked: it is left out.
+                if let Some(Ok(built)) = coarse(&cmds).map(|c| compute(&scratch, &c, colors)) {
+                    let _ = coarse_tx.send(built);
+                }
+                compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref())
+            })
         });
         let _ = tx.send(job);
     });
     match spawned {
         Ok(_) => {
             pv.running = Some((key, rx));
+            pv.coarse = Some(coarse_rx);
+            pv.coarse_sent = false;
             pv.running_progress = Some(progress);
             pv.running_tool = tool;
         }

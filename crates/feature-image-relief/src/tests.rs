@@ -10,6 +10,11 @@ fn flat(width: usize, height: usize, level: f32) -> Grey {
     Grey::new(width, height, vec![level; width * height]).unwrap()
 }
 
+/// [`relief`], its steps as [`raise_with`] and [`lay_with`] take them.
+fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, finer: f64, thin: bool) -> Result<ReliefMesh, ReliefError> {
+    raise_with(&lay_with(body, image, r, finer)?, r, align, thin)
+}
+
 /// The face a point lies on.
 fn face_at(body: &Body, p: Vec3) -> usize {
     let q = Query::new(body.record());
@@ -657,7 +662,7 @@ fn a_relief_takes_another_relief_on_its_own_mesh() {
     let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
     let image = flat(12, 12, 1.0);
     let first = Relief { face: face_at(&solid, v(6.0, 10.0, 10.0)), anchor: v(6.0, 10.0, 10.0), width: 6.0, resolution: 0.3, ..top_relief() };
-    let once = relief_body(&solid, &image, &first).unwrap();
+    let once = as_body(&relief(&solid, &image, &first).unwrap()).unwrap();
     let second = Relief { anchor: v(9.0, 10.0, 11.0), width: 4.0, height: 2.0, mapping: Mapping::Project, ..first };
     let started = std::time::Instant::now();
     let m = relief(&once, &image, &second).unwrap();
@@ -759,4 +764,72 @@ fn a_mesh_bodys_own_points_stay_outside_the_image() {
     assert!(before.len() > 400, "{}", before.len());
     assert!(before.iter().all(|p| m.positions.iter().any(|q| q == *p)));
     assert!((top_at(&m, 10.0, 10.0) - 5.0).abs() <= 0.015 + 1e-9);
+}
+
+/// A disc on the top of a plaque, the resolution a third of its wall's height.
+fn disc_relief() -> (Body, Grey, Relief) {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 30.0, 4.0)).unwrap();
+    let n = 64;
+    let disc = (0..n * n).map(|i| if ((i % n) as f64 - 31.5).hypot((i / n) as f64 - 31.5) < 20.0 { 1.0 } else { 0.0 }).collect();
+    let r =
+        Relief { face: face_at(&body, v(20.0, 15.0, 4.0)), anchor: v(20.0, 15.0, 4.0), width: 20.0, height: 1.5, resolution: 0.5, ..top_relief() };
+    (body, Grey::new(n, n, disc).unwrap(), r)
+}
+
+/// An image laid once gives every relief of the same [`Relief::laid_for`] exactly as it is made on
+/// its own, on a solid and on a mesh body: what was made before never shows in a relief.
+#[test]
+fn an_image_laid_once_gives_the_reliefs_made_on_their_own() {
+    let (solid, image, r) = disc_relief();
+    for body in [solid.clone(), as_mesh(&solid)] {
+        for mapping in [Mapping::Wrap, Mapping::Project] {
+            let r = Relief { mapping, ..r };
+            let laid = lay(&body, &image, &r).unwrap();
+            for other in [r, Relief { engrave: true, ..r }, Relief { invert: true, ..r }, Relief { engrave: true, invert: true, height: 1.6, ..r }] {
+                assert_eq!(other.laid_for(), r.laid_for());
+                assert!(raise(&laid, &other).unwrap() == relief(&body, &image, &other).unwrap(), "mesh body {}: {other:?}", body.is_mesh());
+            }
+        }
+    }
+    // Another width or a much taller relief is laid anew.
+    assert_ne!(Relief { width: 21.0, ..r }.laid_for(), r.laid_for());
+    assert_ne!(Relief { height: 3.0, ..r }.laid_for(), r.laid_for());
+}
+
+/// The height an image is laid for is within 2^¼ of the relief's own: half a step of √2.
+#[test]
+fn the_height_an_image_is_laid_for_is_near_the_reliefs_own() {
+    let r = top_relief();
+    for i in 1..400 {
+        let height = 0.01 * f64::from(i);
+        let off = Relief { height, ..r }.laid_for().height / height;
+        assert!(off.max(1.0 / off) <= 2f64.powf(0.25) + 1e-12, "{height}: {off}");
+    }
+}
+
+/// A watch that asks the work to stop after it was asked `left` times whether it does.
+struct StopsAfter(std::sync::atomic::AtomicIsize);
+
+impl watch::Watch for StopsAfter {
+    fn cancelled(&self) -> bool {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) <= 0
+    }
+    fn progress(&self, _: &'static str, _: usize, _: usize) {}
+}
+
+/// A relief asked to stop gives no relief, wherever it was asked: in the mesher, or later.
+#[test]
+fn a_relief_asked_to_stop_is_not_made() {
+    let (solid, image, r) = disc_relief();
+    let stopped = |left: isize, f: &dyn Fn() -> bool| watch::watching(std::sync::Arc::new(StopsAfter(left.into())), f);
+    for body in [solid.clone(), as_mesh(&solid)] {
+        let laid = lay(&body, &image, &r).unwrap();
+        assert!(stopped(isize::MAX, &|| relief(&body, &image, &r).is_ok()), "watched but not stopped, it is made");
+        for left in [0, 1, 500] {
+            assert!(stopped(left, &|| relief(&body, &image, &r).is_err()), "stopped after {left}");
+        }
+        for left in [0, 1, 2, 50] {
+            assert!(stopped(left, &|| raise(&laid, &r).is_err()), "raising stopped after {left}");
+        }
+    }
 }
