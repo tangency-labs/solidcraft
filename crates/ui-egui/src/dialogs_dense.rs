@@ -734,9 +734,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(key) = manage_hint {
         render(host, [crate::tool_form::Field::hint("manage", tr(key))]);
     }
-    // Plane, Axis or Point: which method its picks chose, and that more picks choose again.
+    // Plane, Axis or Point: which method the window stands in for, and the Type row to change it
+    // here rather than cancelling the window and running another command (#17274).
     if let Some(hint) = d.auto.as_ref().map(super::auto::hint) {
         render(host, [crate::tool_form::Field::hint("auto", &hint)]);
+        super::auto::type_row(app, d, host);
     }
     placement_row(d, host, app);
     crate::dialogs_sweep::grow_loft_rails(d);
@@ -997,7 +999,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
             }
-            if crate::op_auto::extrude_op_row(host, "ex_op", operation, &mut d.op_auto) {
+            if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
             }
@@ -1661,7 +1663,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "rv_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough

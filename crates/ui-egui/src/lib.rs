@@ -511,6 +511,7 @@ pub mod weld_symbol_paint;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
+pub(crate) mod worker;
 pub mod workshop;
 pub mod workspace;
 
@@ -2906,6 +2907,7 @@ impl SolveApp {
                             None => tr!(self, "ui.design_saved", path = shown),
                         };
                         self.set_localized_status(saved, false);
+                        self.say_link_open_warning(v);
                     }
                 }
             }
@@ -4749,7 +4751,8 @@ impl SolveApp {
         }
     }
 
-    /// Say why an opened design kept its saved linked bodies.
+    /// Say why an opened design kept its saved linked bodies, or that the link check for an
+    /// opened or newly saved design stopped at its limit.
     pub(crate) fn say_link_open_warning(&mut self, result: &Value) {
         if let Some(warning) = result.get("link_warning").and_then(Value::as_str) {
             let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
