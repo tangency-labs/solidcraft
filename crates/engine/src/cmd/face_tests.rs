@@ -1104,6 +1104,69 @@ fn offset_face_parts_a_face_from_a_coplanar_face_it_touches_at_one_corner() {
     }
 }
 
+/// Offset Face on a wall of a boss whose corner meets the corner of a notch, so that the face both
+/// stand on passes through that corner twice. A 20 x 20 x 2 plate on z 0..2 with its x > 0, y < 0
+/// quarter cut away, and a 5 x 5 x 2 boss under it (x -5..0, y 0..5, z -2..0): the boss's corner
+/// is the notch's at (0, 0, 0). Moving either of the boss's walls there (x = 0 or y = 0) in 0.2
+/// takes the boss's corner off the notch's, whose walls stay; it was refused (an edge of the
+/// notch ending off its vertex). The volume: 300 + 300 + 50 = 650 less 5 x 2 x 0.2 = 2.
+#[test]
+fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
+    for face in [[0.0, 2.5, -1.0], [-2.5, 0.0, -1.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, 0, 0], "length": 20, "width": 10, "height": 2, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 10, "width": 10, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.box", json!({"corner": [-5, 0, -2], "length": 5, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": -0.2}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{face:?}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{face:?}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - 648.0).abs() < 648.0 * 1e-9, "{face:?}: {v} vs 648");
+    }
+}
+
+/// #26099: a cylinder wall moved inward past two tiny notches beside a plug (a pocket at
+/// (0, 20) cut from the base, a plug at (0, 19.4) joined there) closes the notches where the
+/// wall reaches their corners, r = sqrt(397.2416), and goes on; it was refused (an edge of
+/// its offset closing to nothing). Past the notches the body is the wall at r 20 + d plus
+/// the plug: V = 11.2 pi R^2 + 8.4 (pi 3.04^2 - lens(R, 3.04, 19.4)).
+#[test]
+fn offset_face_moves_a_wall_in_past_a_tiny_notch_beside_a_plug() {
+    let lens = |big: f64, r: f64, d: f64| {
+        big * big * ((d * d + big * big - r * r) / (2.0 * d * big)).acos() + r * r * ((d * d + r * r - big * big) / (2.0 * d * r)).acos()
+            - 0.5 * ((-d + r + big) * (d + r - big) * (d - r + big) * (d + r + big)).sqrt()
+    };
+    for distance in [-0.5, -0.08] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 2.9], "radius": 20, "height": 11.2, "axis": "Z", "operation": "new", "body_name": "Part"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 20, 2.9], "radius": 3.04, "height": 8.4, "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 19.4, 2.9], "radius": 3.04, "height": 8.4, "axis": "Z", "operation": "join", "targets": ["Part"]}),
+        );
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 20, 12.7]], "distance": distance}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{distance}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{distance}");
+        let big = 20.0 + distance;
+        let expected = 11.2 * std::f64::consts::PI * big * big + 8.4 * (std::f64::consts::PI * 3.04 * 3.04 - lens(big, 3.04, 19.4));
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - expected).abs() < expected * 1e-9, "{distance}: {v} vs {expected}");
+    }
+}
+
 /// #22808: timing benchmark for moving the top face of a periodic spline extrusion with a
 /// rounded top edge (`cargo test --release -p solidcraft-engine bench_issue_22808_offset_face_rounded_spline -- --ignored --nocapture`).
 #[test]

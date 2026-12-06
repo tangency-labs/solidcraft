@@ -101,7 +101,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // picked edge and face axes too.
         SURFACE_REVOLVE_EDIT => &[("axis", Axis)],
         // A new box's corner or centre and its sizes are along the world axes (`Mapper::world_box`).
-        "solid.box" | BOX_EDIT | "solid.sphere" => &[("corner", Make), ("center", Make)],
+        "solid.box" | BOX_EDIT | "solid.sphere" | "solid.wedge" => &[("corner", Make), ("center", Make)],
         "solid.cylinder" | "solid.torus" | "solid.cone" => &[("base", Make), ("center", Make), ("axis", PrimitiveAxis)],
         // Coil's axis may also be a reference (a named axis, an edge, `{origin, dir}`); `Axis`
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
@@ -139,7 +139,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
         "sheet.measure_body" => &[("face", Pick), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
-        "sheet.fold" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
+        "sheet.fold" | "sheet.jog" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
         "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
@@ -159,8 +159,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "appearance.assign" => &[("faces", Picks), ("bodies", Body), ("body", Body)],
         "solid.move" => &[("bodies", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         // A combine's tools keep the names of further placements (`Drill (Hinge:2)`): each cuts
-        // where its own occurrence puts it, not at the component's first placement (#20040).
-        "solid.combine" => &[("target", Body)],
+        // where its own occurrence puts it, not at the component's first placement (#20040). So
+        // does its target: the combine itself makes that placement independent, which needs to
+        // know which placement it is, and takes the model's name for it otherwise.
+        "solid.combine" => &[],
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
@@ -1782,6 +1784,7 @@ fn primitive_placement(kind: &solidcraft_doc::FeatureKind, cmd: &str) -> Vec<(&'
     match (kind, cmd) {
         (Feature::Box { corner, centred, .. }, "solid.box") => vec![(if *centred { "center" } else { "corner" }, point(corner))],
         (Feature::Sphere { center, .. }, "solid.sphere") | (Feature::Torus { center, .. }, "solid.torus") => vec![("center", point(center))],
+        (Feature::Wedge { corner, .. }, "solid.wedge") => vec![("corner", point(corner))],
         (Feature::Cylinder { base, axis, .. }, "solid.cylinder") => vec![("base", point(base)), ("axis", point(axis))],
         (Feature::Coil { base, axis, .. }, "solid.coil") => vec![("base", point(base)), ("axis", point(axis))],
         _ => Vec::new(),

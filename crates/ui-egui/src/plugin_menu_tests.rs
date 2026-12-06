@@ -2357,6 +2357,10 @@ fn schema_titles_and_descriptions_reach_grouped_menus_and_dialogs() {
     let menu = ribbon_group_rows(&app, "plugin_group:gears:0");
     let items: Vec<_> = menu.iter().filter(|i| !i.is_sep() && i.children.is_empty()).map(|i| (i.id.as_str(), i.label.as_str())).collect();
     assert_eq!(items, [("entry:0:1", "Bevel Tool"), ("entry:0:0", "Engrenage droit")]);
+    // the command's description is its row's tooltip, as on its ribbon button
+    let tip = |id: &str| menu.iter().find(|i| i.id == id).and_then(|i| i.tip.clone());
+    assert_eq!((tip("entry:0:0").as_deref(), tip("entry:0:1")), (Some("Entry-specific help"), None));
+    assert_eq!(standalone.description, None);
     open_entry(&mut app, 0, 0);
     assert_eq!(app.plugin_menu.dialog().unwrap().label, "Engrenage droit");
     assert_eq!(app.plugin_menu.dialog().unwrap().entry, "spur");
@@ -2944,6 +2948,9 @@ fn box_and_pick_plugin() -> crate::scenario::Harness {
 /// on the box's bottom front edge and its right face, beside it.
 fn open_dialog(h: &mut crate::scenario::Harness) {
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (here a refusal, the test's package has no folder) puts a status row
+    // over the fields on whichever frame it lands, on a loaded machine under a click on a field.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(2);
 }
 
@@ -4645,8 +4652,8 @@ fn importer_menu_picks_first_only_when_its_manifest_says_file_first_and_cancel_o
     let mut h = crate::scenario::Harness::new();
     h.app.plugin_menu.listed = vec![listed("sample", vec![file_first_entry()])];
     h.app.plugin_menu.loaded = true;
-    h.app.services.pick_open = Some(Box::new(|extensions| {
-        assert_eq!(extensions, &["smp"]);
+    h.app.services.pick_open = Some(Box::new(|groups| {
+        assert_eq!(crate::OpenFilter::every(groups), ["smp"]);
         Box::pin(std::future::ready(None))
     }));
     open_entry(&mut h.app, 0, 0);

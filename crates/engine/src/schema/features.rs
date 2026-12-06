@@ -113,12 +113,12 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
-    /// Ignored when `face` is given.
+    /// Must be omitted when `face` is given.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to extrude. Default: all of them. Ignored when `face` is
-    /// given; not allowed with `thin`.
+    /// Which of the sketch's profiles to extrude. Default: all of them.
+    /// Must be omitted when `face` is given. Not allowed with `thin`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -127,7 +127,8 @@ pub struct ExtrudeParams {
     /// whole drawn profile. The dialogs send `true`: they highlight the regions they pick.
     #[serde(default)]
     pub exact_regions: Option<bool>,
-    /// A point on a planar body face to extrude instead of a sketch profile.
+    /// A point on a planar body face to extrude instead of a sketch profile. When `face` is given,
+    /// omit `sketch` and `profiles`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Point3")]
     pub face: Option<Point3>,
@@ -231,6 +232,13 @@ pub struct ExtrudeParams {
     /// How the extrusion combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<ExtrudeOperation>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default for a join from a body's face:
     /// that body, and the body a Join To Object runs to.
     #[serde(default)]
@@ -338,6 +346,13 @@ pub struct RevolveParams {
     /// How the revolve combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default for a join from a body's face, or
     /// from a sketch on one: that body. Explicit `targets` or `participants` replace it.
     #[serde(default)]
@@ -445,6 +460,53 @@ pub struct SphereParams {
     pub operation: Option<OperationParam>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the sphere doesn't meet).
+    /// Ignored when `participants` lists bodies.
+    #[serde(default)]
+    pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// Add a wedge primitive (#23228): the box `length` × `width` × `height` from `corner`, its face at
+/// y = `width` spanning x from `top_x_min` to `top_x_max` and z from `top_z_min` to `top_z_max`,
+/// measured from the corner. A span past the box flares that face outward; a span of no length
+/// collapses the face to an edge; both spans of no length is refused. Its corner is in world
+/// coordinates, also while a moved component is active: the wedge goes into that component. Its
+/// sizes and spans lie along the active component's own axes (the world's when it is not turned).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WedgeParams {
+    /// Size along the component's X axis.
+    pub length: LengthExpr,
+    /// Size along the component's Y axis: the face over the spans is at this distance from the corner.
+    pub width: LengthExpr,
+    /// Size along the component's Z axis.
+    pub height: LengthExpr,
+    /// Where the face over the spans starts along X, from the corner. May lie outside 0..`length`.
+    pub top_x_min: LengthExpr,
+    /// Where the face over the spans ends along X, from the corner; not below `top_x_min`.
+    pub top_x_max: LengthExpr,
+    /// Where the face over the spans starts along Z, from the corner. May lie outside 0..`height`.
+    pub top_z_min: LengthExpr,
+    /// Where the face over the spans ends along Z, from the corner; not below `top_z_min`.
+    pub top_z_max: LengthExpr,
+    /// The box's minimum corner. Default: the origin.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointExpr3")]
+    pub corner: Option<PointExpr3>,
+    /// How the wedge combines with existing bodies. Default: new.
+    #[serde(default)]
+    pub operation: Option<OperationParam>,
+    /// What a join makes of pieces that share no face. Default: separate.
+    #[serde(default)]
+    pub touching: Option<TouchingParam>,
+    /// The bodies a join, cut or intersect works on. Default: every body in the active
+    /// component (an intersect removes those the wedge doesn't meet).
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
@@ -1042,13 +1104,23 @@ pub struct MirrorParams {
     pub common: FeatureCommon,
 }
 
+/// Faces or edges, and the size the fillet's `type` needs ([`fillet_size`]).
+fn fillet_selection(schema: &mut Schema) {
+    fillet_size(schema);
+    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}]));
+}
+
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
 /// section, two face setbacks or a radius varying along each edge (`type`).
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = fillet_size)]
+#[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
+    /// Faces whose boundary edges are found again on replay.
+    #[serde(default)]
+    pub faces: Option<FaceRefs>,
     /// The edges to round: a point on each, or `{body, index}`.
-    pub edges: EdgeRefs,
+    #[serde(default)]
+    pub edges: Option<EdgeRefs>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
     /// `type: curvature`, the start radius with `type: variable` or `spline`.
     #[serde(default)]
@@ -2398,8 +2470,8 @@ pub struct ThreadFeatureResult {
     pub feature: u64,
     /// The new feature's name.
     pub name: String,
-    /// The cosmetic thread as `model.threads` lists it (the first face's, with `faces`), or `null`
-    /// for a modelled thread.
+    /// The cosmetic thread on the first face, if any, or `null` for a modelled thread (which is the
+    /// body's groove, not an annotation). `model.threads` lists both kinds.
     pub thread: Option<super::inspect::ModelThread>,
     /// With `faces`: each face's cosmetic thread, in the order given (empty for a modelled thread).
     /// Left out with `face`.
@@ -2432,6 +2504,9 @@ pub struct FeatureResult {
     /// A warning from the evaluation (a Boolean that needed a retry, a reference found again
     /// elsewhere), or `null`.
     pub warning: Option<String>,
+    /// The component an extrude or revolve made with `operation: new_component`. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<u64>,
     /// A join that split pieces into bodies of their own because they touch the others only along
     /// an edge or at a point (its `touching: separate`): what to tell the user, and the edit that
     /// makes them one body instead. Left out otherwise, also when the join kept pieces that touch

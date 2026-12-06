@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "Saišu pārbaude modelim {name} sasniedza savu robežu. Pārbaudītajās saitēs cikls netika atrasts. Varat turpināt lietot modeli.",
   "policy.set_by_organization": "Iestatījusi jūsu organizācija",
   "prefs.anti_aliasing_amd_dx12": "Nogludināšana izmanto 1×, jo starta pārbaude ar daudzparaugu nogludināšanu neko neuzzīmēja, bet ar 1× izdevās. Augstāk varat izvēlēties citu iestatījumu; ja pārbaude izdodas, restartējiet, lai to piemērotu.",
   "prefs.appearance.colour": "Krāsa",
@@ -34,7 +35,7 @@
   "prefs.context_menu_ring": "Konteksta izvēlne · turiet radiālajai izvēlnei",
   "prefs.cpu": "CPU (programmatūra)",
   "prefs.curved_surfaces": "Izliektas virsmas",
-  "prefs.cut_preview_tint_help": "Priekšskatījums aizpilda materiālu, ko operācija noņem, un formu, ko tā aizstāj, ar sarkanu caurspīdīgu ēnu. Kad izslēgts, šie aizpildījumi ir pilnīgi caurspīdīgi un tiek zīmētas tikai to kontūras.",
+  "prefs.cut_preview_tint_help": "Priekšskatījumā skaldnes, ko operācija izgriež, tiek zīmētas sarkanā krāsā, bet griešanas rīks kā sarkans caurspīdīgs spoks. Kad izslēgts, šīs skaldnes netiek zīmētas sarkanas un spoks ir pilnīgi caurspīdīgs, zīmēta tikai tā kontūra.",
   "prefs.dark_parts_shading_help": "Ēnot skatu lineārā gaismā ar maigu debesu apgaismojumu, lai tumšās skaldnes saglabātu gradientu, nevis kļūtu melnas",
   "prefs.design_reopen_views": "Atjaunot modeļa skatus, kad tas tiek atvērts nākamreiz",
   "prefs.design_reopen_views_note": "Modelis atveras ar tiem skatiem, kas tam bija, kad to aizvērāt. Izslēgts: tas atveras tikai ar skatu Modelis.",
