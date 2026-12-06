@@ -2226,11 +2226,19 @@ mod tests {
         h.app.home.show(0);
         h.frames(5);
         let page = crate::scenario::rect_of("home:page").unwrap();
-        let first = crate::scenario::rect_of("home:new_mm").unwrap();
-        for id in ["home:new_mm", "home:new_inches", "home:open_tile", "home:import"] {
+        // The New tiles (a Unified design's two, then a Linked design's part, assembly and
+        // drawing), Open and Import, in reading order: rows of tiles that share their top.
+        let tiles =
+            ["home:new_mm", "home:new_inches", "home:new_part", "home:new_assembly", "home:new_drawing_file", "home:open_tile", "home:import"];
+        let mut previous: Option<egui::Rect> = None;
+        for id in tiles {
             let rect = crate::scenario::rect_of(id).unwrap();
-            assert!((rect.top() - first.top()).abs() < 0.5, "{id}: action tiles must share a row");
             assert!(page.contains_rect(rect), "{id}: card is off screen");
+            if let Some(before) = previous {
+                let same_row = (rect.top() - before.top()).abs() < 0.5;
+                assert!(if same_row { rect.left() > before.right() } else { rect.top() >= before.bottom() }, "{id}: action tiles must read in rows");
+            }
+            previous = Some(rect);
         }
         let first = crate::scenario::rect_of("home:sample:0").unwrap();
         for i in 0..6 {
