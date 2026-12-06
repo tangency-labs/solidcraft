@@ -1041,6 +1041,9 @@ pub struct SolveApp {
     pub deferred: Option<deferred::Deferred>,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
+    /// Commands asked for while a tab showed its saved model during a rebuild, each with that
+    /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
+    pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
     /// A feature started from a sketch while the marker rolls back, and that sketch: it starts
     /// once the marker is back.
     pub start_after_roll: Option<(String, Option<u64>)>,
@@ -1503,6 +1506,7 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
+            rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
@@ -2192,6 +2196,11 @@ impl SolveApp {
         }
         if id == "file.save_all" {
             return save_job::run_save_all(self, &params);
+        }
+        // A tab showing its saved model while this build rebuilds the design: what would act on
+        // it waits for the rebuild and runs then, in the order asked, instead of being refused.
+        if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
+            return file_load::wait_for_rebuild(self, id, params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
             return Err(documents::per_tab_cycle_refusal(id));

@@ -1756,6 +1756,15 @@ pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
 }
 
 /// Why a [`Session::provisional`] design refuses a command that would change, save or export it.
+/// Whether the command `id` waits for the rebuild of a [`Session::provisional`] design (it is
+/// refused there with [`PROVISIONAL_REFUSAL`], and the app runs it once the rebuild is in): every
+/// command but the view's, what the document says of itself, and those that put another design
+/// in its place.
+pub fn waits_for_rebuild(id: &str) -> bool {
+    !(id.starts_with("view.")
+        || matches!(id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover"))
+}
+
 pub const PROVISIONAL_REFUSAL: &str = "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only (no edits, picks, measurements or exports), until the rebuild is done";
 
 const MAX_UNDO: usize = 200;
@@ -1872,9 +1881,7 @@ impl Session {
         if !self.provisional {
             return None;
         }
-        let looks = spec.id.starts_with("view.")
-            || matches!(spec.id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover");
-        (!looks).then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
+        waits_for_rebuild(spec.id).then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
     }
 
     /// The model `doc`'s file kept, when it is `doc`'s evaluation and the cache is not turned off.

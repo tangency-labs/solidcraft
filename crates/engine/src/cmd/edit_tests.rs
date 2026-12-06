@@ -3658,6 +3658,65 @@ fn remove_history_saves_and_reopens_the_same_body() {
     assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
+/// Direct modeling by removing the history again and again: each time the design is saved and
+/// opened again with nothing kept but its file (no model cache), every body comes back as the
+/// session had it, exactly (vertices and faces within tolerance), and no feature fails. A
+/// removed-history body is stored data: replaying it gives the same body every time.
+#[test]
+fn remove_history_again_and_again_reopens_the_same_body_every_time() {
+    fn reopened(s: &Session) -> Session {
+        let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+        let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+        reopened.refresh();
+        reopened
+    }
+    fn same_as(s: &Session, reopened: &Session, when: &str) {
+        let (a, b) = (s.model.state(), reopened.model.state());
+        assert_eq!(a.bodies.len(), b.bodies.len(), "{when}");
+        for body in &a.bodies {
+            let differs = crate::cmd::open_saved_model::difference(body, b.body(&body.name));
+            assert!(differs.is_none(), "{when}: {} {differs:?}", body.name);
+        }
+        let failing: Vec<_> = reopened.model.results.iter().filter(|r| r.error.is_some()).map(|r| (r.name.clone(), r.error.clone())).collect();
+        assert!(failing.is_empty(), "{when}: {failing:?}");
+    }
+    let mut s = Session::default();
+    let cycles: [&[(&str, Value)]; 4] = [
+        &[
+            ("solid.box", json!({"body_name": "Block", "length": 60, "width": 40, "height": 20})),
+            ("solid.cylinder", json!({"radius": 5, "height": 40, "base": [15, 20, -10], "operation": "cut"})),
+            ("solid.fillet", json!({"edges": [[60, 0, 10]], "radius": 5})),
+        ],
+        &[
+            ("solid.hole", json!({"position": [45, 20, 20], "diameter": 6, "depth": 10})),
+            ("solid.press_pull", json!({"face": [30, 30, 20], "distance": 3})),
+            ("solid.box", json!({"corner": [30, 0, 23], "length": 10, "width": 10, "height": 8, "operation": "join"})),
+            ("solid.fillet", json!({"edges": [[35, 10, 31]], "radius": 1})),
+        ],
+        &[
+            ("solid.offset_face", json!({"faces": [[15, 25, 10]], "distance": -1})),
+            ("solid.transform_face", json!({"face": [0, 20, 10], "translate": [-4, 0, 0]})),
+        ],
+        &[("solid.chamfer", json!({"edges": [[30, 40, 0]], "distance": 2})), ("solid.shell", json!({"faces": [[30, 20, 0]], "thickness": 2}))],
+    ];
+    for (k, cycle) in cycles.iter().enumerate() {
+        for (command, params) in cycle.iter() {
+            run(&mut s, command, params.clone());
+        }
+        let before = body_shape(&s, "Block");
+        let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+        assert_eq!(out["broken"], json!([]), "cycle {k}: {out}");
+        same_body_shape(before, body_shape(&s, "Block"));
+        let once = reopened(&s);
+        same_as(&s, &once, &format!("cycle {k}, reopened"));
+        // Opened again from what the reopened design saves: still the same.
+        same_as(&s, &reopened(&once), &format!("cycle {k}, reopened twice"));
+    }
+    // Edits after the last removal replay too.
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 6, "base": [50, 30, 23], "operation": "join"}));
+    same_as(&s, &reopened(&s), "after the last removal");
+}
+
 /// A design saved in an older format still opens, and Remove History works on it.
 #[test]
 fn remove_history_on_an_older_format_design() {
