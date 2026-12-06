@@ -29,13 +29,15 @@ const GRACE: Duration = Duration::from_millis(1200);
 // the app until cleanup finishes. Keep the cleanup threads joinable across that disconnect.
 static CLEANUPS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
 
+/// The cleanups still running for chats that were already disconnected, for quit to wait on.
+pub(super) fn take_cleanups() -> Vec<std::thread::JoinHandle<()>> {
+    let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *cleanups)
+}
+
 /// Quitting must also finish cleanups started by chats that were already disconnected.
 pub(super) fn finish_cleanups() {
-    let pending = {
-        let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *cleanups)
-    };
-    for cleanup in pending {
+    for cleanup in take_cleanups() {
         let _ = cleanup.join();
     }
 }

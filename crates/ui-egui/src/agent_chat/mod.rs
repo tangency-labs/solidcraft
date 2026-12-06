@@ -1869,6 +1869,9 @@ pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
         handles.push(handle);
     }
     handles.extend(crate::documents::disconnect_background_chats_async(app));
+    // Chats disconnected earlier may still be stopping their helpers: the host waits for those
+    // with the rest (#23311).
+    handles.extend(process::take_cleanups());
     handles
 }
 
