@@ -514,8 +514,13 @@ general field patches described below.
 `context` is JSON:
 
 ```json
-{"values":{"mode":"parts"},"file":{"name":"parts.asm","extension":"asm","size":2048,"format":"reader.convert","generation":3}}
+{"values":{"mode":"parts"},"file":{"name":"parts.asm","extension":"asm","size":2048,"format":"reader.convert","generation":3},"locale":"de"}
 ```
+
+`locale` is the window’s UI message-catalog language as a BCP 47 tag (for example `de` or
+`en-GB`). Without a window or language scope, CLI/MCP hooks receive `en`. This additive
+JSON field changes no WIT signature; older plugins can ignore it. Use it to return translated
+field titles, descriptions and `oneOf` titles from this importer hook.
 
 `values` contains the current visible scalar inputs, including incomplete forms. The host does
 not accept file facts from option values. The hook returns JSON updates to already declared
@@ -1020,6 +1025,13 @@ is available alongside both supported `craft:plugin` WIT versions (0.1 and 0.2);
 Importer entries can use the same general patches. When the file-first form has a selected file,
 the host binds its file conditions before validating patches. Changing the file invalidates older
 patch replies, and the file reader and field hook share one worker slot per dialog.
+
+The general hook still receives the current values directly, with an additive host-supplied
+`locale` key: for example `{"size":"metric","locale":"de"}`. It uses the same UI catalog
+language and windowless English fallback as the importer context above. The host overrides
+any input named `locale` in the hook request only; command arguments are unchanged. General
+patches can translate `hint`; translated titles, descriptions and `oneOf` titles are supported
+by the file-aware importer reply described above.
 
 A reply maps existing property names to patches, for example:
 
