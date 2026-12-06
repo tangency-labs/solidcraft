@@ -6939,6 +6939,7 @@ name = "solidcraft-ui-egui"
 version = "0.57.0"
 dependencies = [
  "arboard",
+ "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
  "ed25519-dalek",
