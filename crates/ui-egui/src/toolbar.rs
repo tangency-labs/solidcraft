@@ -1452,7 +1452,7 @@ const TAB_HANDLES: ribbon::TabHandles<'static> =
     ribbon::TabHandles { tab: "tab:", tab_rect: "toolbar_tab:", add: "ribbon:add_tab", action: "ribbon:" };
 
 /// The Render workspace's job buttons after the search field.
-const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
+pub(crate) const RENDER_JOBS: [&str; 2] = ["render.start", "render.cancel"];
 
 /// Plugin workspaces draw a separate, manifest-owned ribbon.
 pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
@@ -2869,6 +2869,10 @@ impl RibbonPlace {
     }
 
     pub(crate) fn activate(self, app: &mut SolveApp, id: &str) {
+        if id == "document.units" && app.viewport.context_menu.is_some() && app.menu.target == crate::context_menu::Target::Units {
+            crate::context_menu::close(app);
+            return;
+        }
         self.activate_at(app, id, None);
     }
 }

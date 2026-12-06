@@ -85,21 +85,19 @@ struct Section<'a> {
     overlay: &'a StateOverlay,
     target: Option<&'a NodeId>,
     activation: Option<Activation>,
-    counts: BTreeMap<&'static str, usize>,
     sets: Vec<Node>,
 }
 
 impl<'a> Section<'a> {
     fn new(id: NodeId, app: &'a SolveApp, overlay: &'a StateOverlay, target: Option<&'a NodeId>) -> Self {
-        Self { id, app, overlay, target, activation: None, counts: BTreeMap::new(), sets: Vec::new() }
+        Self { id, app, overlay, target, activation: None, sets: Vec::new() }
     }
 
-    fn command(&mut self, command: &'static CommandSpec, place: RibbonPlace) -> Result<Node, IdError> {
-        let count = self.counts.entry(command.id).or_default();
-        *count += 1;
+    fn command(&mut self, command: &'static CommandSpec, place: RibbonPlace, owner: Option<&str>) -> Result<Node, IdError> {
         let mut key = segment(command.id);
-        if *count > 1 {
-            key.push_str(&format!(":{count}"));
+        if let Some(owner) = owner {
+            key.push(':');
+            key.push_str(owner);
         }
         let info = crate::render_workspace::interactive_command_info(self.app, command);
         let source = if place == RibbonPlace::Button { toolbar::button_label(command, info.label) } else { info.label };
@@ -143,11 +141,10 @@ impl<'a> Section<'a> {
         Ok(())
     }
 
-    fn split(&mut self, pinned: &'static CommandSpec, title: &str, children: Vec<Node>, primary: bool) -> Result<(), IdError> {
+    fn split(&mut self, key: &str, title: &str, children: Vec<Node>, primary: bool) -> Result<(), IdError> {
         let Some(first) = children.first() else { return Ok(()) };
         let default = first.id.clone();
-        let key = format!("{}:{}", if primary { "split" } else { "menu-split" }, segment(pinned.id));
-        let target = self.id.child(&key)?;
+        let target = self.id.child(key)?;
         let mut children = children;
         let name = label(title, self.app.tr_label(title));
         let priority = if primary { Priority::Essential } else { Priority::Overflow };
@@ -172,7 +169,7 @@ impl<'a> Section<'a> {
             }),
             hints: Hints { priority: Some(priority), ..Hints::default() },
         });
-        self.set(&key, ActionSetPurpose::Split { default }, Some(name), children)
+        self.set(key, ActionSetPurpose::Split { default }, Some(name), children)
     }
 
     fn flush(&mut self, prefix: &str, purpose: ActionSetPurpose, label: Option<Text>, nodes: &mut Vec<Node>) -> Result<(), IdError> {
@@ -189,20 +186,21 @@ impl<'a> Section<'a> {
         let plain = if exit { ActionSetPurpose::Exit } else { ActionSetPurpose::Plain };
         for &c in &shown {
             if toolbar_custom::in_gallery(self.app, tab, panel, c.id) {
-                gallery.push(self.command(c, RibbonPlace::Gallery)?);
+                gallery.push(self.command(c, RibbonPlace::Gallery, Some("gallery"))?);
                 continue;
             }
             let (family, selected) = toolbar::ribbon_button(self.app, tab, panel, c);
-            let button = self.command(selected, RibbonPlace::Button)?;
             if let Some(family) = family {
                 self.flush("buttons", plain.clone(), None, &mut buttons)?;
+                let owner = format!("split:{}", segment(c.id));
+                let button = self.command(selected, RibbonPlace::Button, Some(&format!("{owner}:primary")))?;
                 let mut choices = vec![button];
                 for variant in family.commands.iter().filter_map(|id| solidcraft_engine::find_command(id)) {
-                    choices.push(self.command(variant, RibbonPlace::Menu)?);
+                    choices.push(self.command(variant, RibbonPlace::Menu, Some(&owner))?);
                 }
-                self.split(c, workspace::ribbon_family_label(family), choices, true)?;
+                self.split(&owner, workspace::ribbon_family_label(family), choices, true)?;
             } else {
-                buttons.push(button);
+                buttons.push(self.command(selected, RibbonPlace::Button, None)?);
             }
         }
         self.flush("buttons", plain.clone(), None, &mut buttons)?;
@@ -213,18 +211,19 @@ impl<'a> Section<'a> {
         let menu = toolbar::panel_menu_commands(self.app, &commands, &shown, &visible, false);
         for part in toolbar::menu_parts(self.app, tab, panel, &menu) {
             match part {
-                MenuPart::Command(c) => overflow.push(self.command(c, RibbonPlace::Menu)?),
+                MenuPart::Command(c) => overflow.push(self.command(c, RibbonPlace::Menu, Some("menu"))?),
                 MenuPart::Heading(_) | MenuPart::Separator => {
                     self.flush("menu", plain.clone(), title.take(), &mut overflow)?;
                     if let MenuPart::Heading(name) = part {
                         title = Some(label(name, self.app.tr_label(name)));
                     }
                 }
-                MenuPart::Family { label, variants, .. } => {
-                    if let Some(&first) = variants.first() {
+                MenuPart::Family { key, label, variants, .. } => {
+                    if !variants.is_empty() {
                         self.flush("menu", plain.clone(), title.take(), &mut overflow)?;
-                        let choices = variants.into_iter().map(|c| self.command(c, RibbonPlace::Menu)).collect::<Result<_, _>>()?;
-                        self.split(first, label, choices, false)?;
+                        let owner = format!("menu-split:{}", segment(key));
+                        let choices = variants.into_iter().map(|c| self.command(c, RibbonPlace::Menu, Some(&owner))).collect::<Result<_, _>>()?;
+                        self.split(&owner, label, choices, false)?;
                     }
                 }
             }
@@ -236,6 +235,48 @@ impl<'a> Section<'a> {
 }
 
 impl CommandCatalog {
+    fn shows_render_jobs(app: &SolveApp) -> bool {
+        crate::plugin_workspaces::active_id(app).is_none() && crate::render_workspace::active(app)
+    }
+
+    fn render_tab(&self, app: &SolveApp) -> Result<Node, IdError> {
+        let tab = self.0.as_node_id().child("render")?;
+        let jobs = tab.child("jobs")?;
+        let mut actions = Vec::new();
+        for (command, source) in toolbar::RENDER_JOBS.into_iter().zip(["Render", "Cancel"]) {
+            let availability = match crate::render_workspace::job_ready(app, command) {
+                Ok(()) => Availability::Enabled,
+                Err(reason) => Availability::Disabled(Text::User(reason)),
+            };
+            actions.push(Node {
+                id: jobs.child(command)?,
+                kind: NodeKind::Action(Action {
+                    label: label(source, app.tr_label(source)),
+                    icon: (command == "render.start").then(|| IconRef("play".into())),
+                    action: ActionRef::Command { id: command.into(), params: None },
+                    availability,
+                    checked: None,
+                    pressed: false,
+                    busy: false,
+                    help: None,
+                    shortcut: crate::keymap::display_starting(app, command),
+                }),
+                hints: Hints { priority: Some(Priority::Essential), ..Hints::default() },
+            });
+        }
+        let set = Node {
+            id: jobs.child("buttons")?,
+            kind: NodeKind::ActionSet { purpose: ActionSetPurpose::Plain, label: None, children: actions, reorder: None },
+            hints: Hints::default(),
+        };
+        Ok(group(
+            tab,
+            GroupPurpose::Section,
+            Some(label("Render", app.tr_label("Render"))),
+            vec![group(jobs, GroupPurpose::Section, None, vec![set])],
+        ))
+    }
+
     fn tab(&self, app: &SolveApp, tab: &str, overlay: &StateOverlay) -> Result<Node, IdError> {
         let id = self.0.as_node_id().child(&segment(tab))?;
         let sections = toolbar::ribbon_panels(app, tab)
@@ -270,10 +311,14 @@ impl Module<SolveApp> for CommandCatalog {
     fn describe(&self, app: &SolveApp) -> Node {
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
         let overlay = toolbar::state_overlay(app);
-        let tabs = toolbar::builtin_ribbon_tabs(app)
-            .into_iter()
-            .filter_map(|tab| self.tab(app, tab, &overlay).inspect_err(|err| log::error!("Invalid catalog ID on {tab}: {err}")).ok())
-            .collect();
+        let tabs = if Self::shows_render_jobs(app) {
+            self.render_tab(app).inspect_err(|err| log::error!("Invalid Render catalog ID: {err}")).into_iter().collect()
+        } else {
+            toolbar::builtin_ribbon_tabs(app)
+                .into_iter()
+                .filter_map(|tab| self.tab(app, tab, &overlay).inspect_err(|err| log::error!("Invalid catalog ID on {tab}: {err}")).ok())
+                .collect()
+        };
         group(self.0.as_node_id().clone(), GroupPurpose::Tabs, None, tabs)
     }
 
@@ -286,6 +331,17 @@ impl Module<SolveApp> for CommandCatalog {
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
         let mut path = intent.node.as_str().split('/').skip(1);
         let (Some(tab_key), Some(panel_key)) = (path.next(), path.next()) else { return Outcome::default() };
+        if Self::shows_render_jobs(app) {
+            if (tab_key, panel_key) == ("render", "jobs")
+                && let Some(id) = path.next()
+                && path.next().is_none()
+                && toolbar::RENDER_JOBS.contains(&id)
+                && crate::render_workspace::job_ready(app, id).is_ok()
+            {
+                app.start(id);
+            }
+            return Outcome::default();
+        }
         let Some(tab) = toolbar::builtin_ribbon_tabs(app).into_iter().find(|t| segment(t) == tab_key) else { return Outcome::default() };
         let Some(list) = toolbar::ribbon_panels(app, tab).into_iter().find(|p| segment(p.0) == panel_key) else { return Outcome::default() };
         let Ok(id) = self.0.as_node_id().child(tab_key).and_then(|id| id.child(panel_key)) else { return Outcome::default() };

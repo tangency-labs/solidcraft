@@ -303,6 +303,7 @@ mod tests {
         app.home.open = false;
         app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap();
         app.preferences.ribbon_small_icons = true;
+        app.preferences.sketch_variants.remember("sketch.rectangle.two_point");
         let mut rt = std::mem::take(&mut app.ui_runtime);
         rt.visible.insert(ModuleId::new("catalog").unwrap());
         let mut host = TestHost::default();
@@ -311,6 +312,7 @@ mod tests {
         let split = find("catalog/sketch/create/split:sketch.rectangle.two_point");
         let NodeKind::ActionSet { purpose: ActionSetPurpose::Split { default }, children, .. } = &split.kind else { panic!("split") };
         assert_eq!(&children[0].id, default);
+        let previous_primary = default.clone();
         assert_eq!(children[0].hints.priority, Some(Priority::Essential));
         assert_eq!(children[1].hints.priority, Some(Priority::Overflow));
         assert!(matches!(find("catalog/sketch/create/gallery").kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Gallery, .. }));
@@ -332,9 +334,12 @@ mod tests {
         assert_eq!(choices.len(), crate::sketch_families::family("sketch.rectangle.center").unwrap().commands.len());
         let center = choices.iter().find(|c| c["kind"]["action"]["action"]["command"]["id"] == "sketch.rectangle.center").unwrap();
         let center = center["id"].as_str().unwrap().to_owned();
+        app.preferences.ribbon_click_ends_tool = true;
         post(&mut host, &center);
-        assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
+        post(&mut host, &center);
+        assert_eq!(rt.frame(&mut app, &mut host).handled, 2);
         assert_eq!(app.tool.as_ref().map(|t| t.cmd), Some("sketch.rectangle.center"));
+        assert!(host.find(&previous_primary).is_none());
         let disabled = host
             .last_frame()
             .unwrap()
@@ -353,6 +358,43 @@ mod tests {
         assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
         assert_eq!(app.session.revision, rev);
         assert_eq!(app.tool.as_ref().map(|t| t.cmd), Some("sketch.rectangle.center"));
+    }
+
+    #[test]
+    fn catalog_render_stage_actions_follow_job_readiness() {
+        use crate::ui_intent::{ActionRef, Availability, NodeKind};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        crate::workspace::enter(&mut app, "render").unwrap();
+        let root = catalog_snapshot(&app);
+        let jobs = &catalog_children(&catalog_children(&root)[0])[0];
+        let actions = catalog_children(&catalog_children(jobs)[0]);
+        assert_eq!(actions.len(), 2);
+        for (node, id) in actions.iter().zip(["render.start", "render.cancel"]) {
+            let NodeKind::Action(action) = &node.kind else { panic!("stage action") };
+            assert_eq!(action.action, ActionRef::Command { id: id.into(), params: None });
+            assert_eq!(action.availability == Availability::Enabled, crate::render_workspace::job_ready(&app, id).is_ok());
+        }
+    }
+
+    #[test]
+    fn catalog_units_activation_toggles_without_a_ribbon_opener() {
+        use crate::ui_intent::{Act, InstanceEpoch, Intent, NodeId, Phase, TestHost};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.home.open = false;
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        let mut host = TestHost::default();
+        for open in [true, false] {
+            host.queue(Intent {
+                node: NodeId::new("catalog/manage/design/document.units").unwrap(),
+                instance: InstanceEpoch { module: "catalog".into(), instance: 0 },
+                act: Act::Activate,
+                phase: Phase::Commit,
+            });
+            assert_eq!(rt.frame(&mut app, &mut host).handled, 1);
+            assert_eq!(app.viewport.context_menu.is_some(), open);
+            assert_eq!(app.menu.target, crate::context_menu::Target::Units);
+        }
     }
 
     #[test]
