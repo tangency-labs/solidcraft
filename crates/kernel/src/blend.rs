@@ -81,6 +81,10 @@ pub(crate) struct Faces {
     pub(crate) rec: std::sync::Arc<Brep>,
     /// Whether each face's outward normal is its surface's natural normal (`None`: in no face shell).
     forward: Vec<Option<bool>>,
+    /// The body, for what the kernel is asked of it.
+    body: Body,
+    /// The vertices where a crease closes ([`crease_closings`]), asked the first time one is.
+    closings: std::sync::OnceLock<Vec<usize>>,
 }
 
 impl Faces {
@@ -96,7 +100,12 @@ impl Faces {
                 }
             }
         }
-        Ok(Faces { rec, forward })
+        Ok(Faces { rec, forward, body: body.clone(), closings: std::sync::OnceLock::new() })
+    }
+
+    /// Whether a crease closes at vertex `v` ([`crease_closings`]).
+    fn closes(&self, v: u32) -> bool {
+        self.closings.get_or_init(|| crease_closings(&self.body)).binary_search(&(v as usize)).is_ok()
     }
 
     pub(crate) fn point(&self, v: u32) -> Option<Vec3> {
@@ -1404,7 +1413,8 @@ pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
 /// 0.5°, all along it): they have no corner to round. A chain does not run on into an edge of the
 /// other convexity (a boss's concave base running on tangentially as the convex rim of its
 /// overhang): a round cannot pass from one side of the faces to the other, so it ends at that
-/// vertex.
+/// vertex. Nor does it run on past a vertex where its edge's faces touch (a mitre's ellipse
+/// where the two tubes are tangent): the crease closes up there.
 /// Picks that find no edge are refused.
 pub fn tangent_chain(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
     let (rec, chain, picked) = picked_chain(body, picks)?;
@@ -1590,6 +1600,10 @@ fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
                 if passed_over || held || other.uses.len() < 2 || !other.vertices.contains(&v) || smooth_at(f)? {
                     continue;
                 }
+                // the same two faces past a point where they touch: the crease turned over
+                if same_faces(rec, e, f) && closes_at(rec, e, v) {
+                    continue;
+                }
                 let turns_over = matches!((convex(e, v), convex(f, v)), (Some(a), Some(b)) if a != b);
                 if !turns_over && leaving(f, v).is_some_and(|g| d.dot(g) < -cos) {
                     if let Some(slot) = in_chain.get_mut(f) {
@@ -1601,6 +1615,203 @@ fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
         }
     }
     Ok(chain)
+}
+
+/// Whether edges `a` and `b` lie between the same two faces.
+fn same_faces(rec: &Faces, a: usize, b: usize) -> bool {
+    let (fa, fb) = (rec.faces_of(a), rec.faces_of(b));
+    fa.len() == 2 && fa == fb
+}
+
+/// Whether the faces of edge `e` touch at its end `v` while crossing along it: the crease closes
+/// up there ([`crease_closings`]), as two tubes meeting at a mitre are tangent at the ends of its
+/// ellipse's minor axis. A chain ends there: the edge past it is another to blend (there of the
+/// other convexity, which [`convex_at`] cannot tell at `v`, where the faces are alike).
+/// Only an edge between two curved faces is asked: a plane's crease with a curved face does not
+/// close at a point.
+fn closes_at(rec: &Faces, e: usize, v: u32) -> bool {
+    let Some(edge) = rec.rec.edges.get(e) else { return false };
+    edge.vertices.contains(&v) && between_curved(&rec.rec, e) && rec.closes(v)
+}
+
+/// Whether edge `e` of `rec` lies between two faces, neither of them a plane: where a crease can
+/// turn over or close (two planes meet at one angle all along their line, and a plane with a
+/// curved face does not come to touch it at a point of their edge).
+fn between_curved(rec: &Brep, e: usize) -> bool {
+    let Some(edge) = rec.edges.get(e) else { return false };
+    let curved = |f: u32| rec.faces.get(f as usize).is_some_and(|x| !matches!(x.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }));
+    let [a, b] = edge.uses.as_slice() else { return false };
+    a.face != b.face && curved(a.face) && curved(b.face)
+}
+
+/// The edges of `body` (a boolean's result) whose crease can turn over, for
+/// [`split_crease_flips`] to look at: each between two curved faces ([`between_curved`]), not
+/// one the result has whole or in part from one operand between faces all of that operand ([`carried`]:
+/// that edge and its two faces lie as they did there, and a boolean looked it over when it
+/// made that operand), and not between two cylinders that touch nowhere
+/// ([`cylinders_touch`]: their normals are never parallel, so the crease keeps its side all
+/// along). Every edge between curved faces that the body's history does not cover.
+pub(crate) fn crease_candidates(body: &Body) -> Vec<usize> {
+    let rec = body.record();
+    let history = body.history().filter(|h| h.edges.len() == rec.edges.len() && h.faces.len() == rec.faces.len());
+    let carried = |e: usize| history.is_some_and(|h| carried(h, e));
+    (0..rec.edges.len()).filter(|&e| between_curved(rec, e) && !carried(e) && cylinders_touch(rec, e) != Some(false)).collect()
+}
+
+/// Whether `history` has edge `e` from one operand's edges alone, between two faces that come
+/// from that operand's faces alone: the same crease as the operand had. An edge where faces of
+/// two operands meet (a mitre's ellipse after a union, even along an operand's edge) is not.
+fn carried(history: &crate::history::History, e: usize) -> bool {
+    use crate::history::{EdgeOrigin, FaceOrigin};
+    let Some(prov) = history.edges.get(e) else { return false };
+    let mut from = prov.origins.iter().map(|o| match o {
+        EdgeOrigin::Edge { operand, .. } => Some(*operand),
+        EdgeOrigin::Meet { .. } => None,
+    });
+    let Some(Some(k)) = from.next() else { return false };
+    if !from.all(|o| o == Some(k)) || prov.faces.len() != 2 {
+        return false;
+    }
+    prov.faces.iter().all(|&f| {
+        history
+            .faces
+            .get(f)
+            .is_some_and(|fp| !fp.origins.is_empty() && fp.origins.iter().all(|o| matches!(o, FaceOrigin::Face { operand, .. } if *operand == k)))
+    })
+}
+
+/// For an edge of `rec` between two cylinders, whether they can touch
+/// ([`solidcore_ops::measure::cylinders_touch`]): where they cannot, their normals are never
+/// parallel and the crease keeps its side all along. `None` for an edge not between two
+/// cylinders.
+fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
+    let [a, b] = rec.edges.get(e)?.uses.as_slice() else { return None };
+    let surface = |f: u32| rec.faces.get(f as usize).map(|x| &x.surface);
+    solidcore_ops::measure::cylinders_touch(surface(a.face)?, surface(b.face)?)
+}
+
+/// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
+/// meet there, between faces that touch there but cross along the edges (the kernel's
+/// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
+/// cannot read, or where it cannot answer.
+pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
+    // the form only for this look: the body keeps its record alone (#19629)
+    let Some(form) = body.ops_body_unkept() else { return Vec::new() };
+    let (ops, order) = &*form;
+    ops.crease_closings(order, TANGENT).unwrap_or_else(|e| {
+        log::debug!("no crease closings: {e}");
+        Vec::new()
+    })
+}
+
+/// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):
+/// two tubes mitred meet along an ellipse that is convex on one side of the bend and concave
+/// on the other, the tubes tangent where it turns over; there it is two edges, each a blend
+/// takes on its own (a round cannot pass from one side of the faces to the other), as a part
+/// another CAD made has them. The history is over `body`'s own operands (`body`'s composed with
+/// the cut's), the operation that made it having taken `operands`; its unchecked faces
+/// ([`Body::unchecked_faces`]) stay unchecked, and nothing else of `body` is kept: the caller carries what its operands' faces stood for over afterwards. `None` where
+/// no edge turns over (or the body is none the kernel holds, or the cut does not apply); `body`
+/// stands then.
+pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Option<Body>> {
+    // only the edges whose crease can turn over are looked at ([`crease_candidates`]): a drilled
+    // block, a rod with pins and a boss joined to a filleted plate have none, and build no form
+    let edges = crease_candidates(body);
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    // the form only for this look: the result keeps its record alone until a use asks (#19629)
+    let Some(form) = body.ops_body_unkept() else { return Ok(None) };
+    let (ops, order) = &*form;
+    // an edge the kernel cannot decide gives no cut and stays whole
+    let cuts = ops
+        .crease_turns(order, &edges, crate::smooth_edges::ANGLE)
+        .map_err(|e| crate::body::ops_failure("finding where edges' creases turn over", e))?;
+    if cuts.is_empty() {
+        return Ok(None);
+    }
+    let Some((split, history)) = solidcore_ops::trim::split_edges_at(ops, order, &cuts)
+        .map_err(|e| crate::body::ops_failure("cutting edges where their crease turns over", e))?
+    else {
+        return Ok(None);
+    };
+    let (record, _) = split.to_record().map_err(|e| crate::body::ops_failure("cutting edges where their crease turns over", e))?;
+    let history = crate::record::from_ops_edit(&record, history, &BTreeSet::new());
+    // each face is one of `body`'s, unchecked as it was: a cut proves nothing
+    let fast = body.unchecked_faces();
+    let unchecked: Vec<usize> = history
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { operand: 0, face } if fast.contains(face))))
+        .map(|(i, _)| i)
+        .collect();
+    let cut = Body::from_record(record)?.with_unchecked_faces(unchecked).with_history_counts(history, &crate::record::counts(&[body]))?;
+    let Some(over) = body.history() else { return Ok(Some(cut.without_history())) };
+    let composed = cut.history().and_then(|h| h.clone().substituted(0, over).ok());
+    Ok(Some(cut.with_checked_history(composed, &crate::record::counts(operands))))
+}
+
+/// The picked `edges` (the body's edge indices, as a blend resolves its picks) in groups to blend
+/// one after another, each pick by its place in `edges`: two edges that end at one vertex where
+/// both their creases close up ([`closes_at`]), as the halves of a mitre's ellipse do where its
+/// tubes are tangent, go in different groups, as no blend corner joins two blends that each
+/// narrow to nothing there. Picks that meet at a vertex where their creases do not close (the
+/// pieces a seam cuts one half of the ellipse into) are one run and always go together; the
+/// runs are given groups so that no two runs that meet where they close share one. `None` where
+/// no two picks meet so: one blend takes them all.
+pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<Vec<usize>>>> {
+    let rec = Faces::of(body)?;
+    let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
+    let shared = |a: usize, b: usize| -> Vec<u32> {
+        match (ends(a), ends(b)) {
+            (Some(va), Some(vb)) => va.iter().copied().filter(|v| vb.contains(v)).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
+    // each pick's run: picks the same edge as another, or meeting it where the crease is open
+    let mut run: Vec<usize> = (0..edges.len()).collect();
+    let find = |run: &Vec<usize>, mut i: usize| {
+        for _ in 0..run.len() {
+            match run.get(i) {
+                Some(&p) if p != i => i = p,
+                _ => break,
+            }
+        }
+        i
+    };
+    for (i, &a) in edges.iter().enumerate() {
+        for (j, &b) in edges.iter().enumerate().take(i) {
+            if a == b || shared(a, b).into_iter().any(|v| !closes(a, b, v)) {
+                let (ri, rj) = (find(&run, i), find(&run, j));
+                if let Some(slot) = run.get_mut(ri) {
+                    *slot = rj;
+                }
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..edges.len()).map(|i| find(&run, i)).collect();
+    let mut runs: Vec<usize> = roots.clone();
+    runs.sort_unstable();
+    runs.dedup();
+    // runs that meet where both creases close may not share a group
+    let apart = |x: usize, y: usize| {
+        edges.iter().enumerate().filter(|(i, _)| roots.get(*i) == Some(&x)).any(|(_, &a)| {
+            edges.iter().enumerate().filter(|(j, _)| roots.get(*j) == Some(&y)).any(|(_, &b)| shared(a, b).into_iter().any(|v| closes(a, b, v)))
+        })
+    };
+    let mut run_group: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &r in &runs {
+        let taken: Vec<usize> = run_group.iter().filter(|&&(other, _)| apart(r, other)).map(|&(_, g)| g).collect();
+        run_group.push((r, (0..=taken.len()).find(|g| !taken.contains(g)).unwrap_or(0)));
+    }
+    let group: Vec<usize> = roots.iter().map(|root| run_group.iter().find(|(r, _)| r == root).map_or(0, |&(_, g)| g)).collect();
+    let count = group.iter().copied().max().map_or(0, |m| m + 1);
+    if count < 2 {
+        return Ok(None);
+    }
+    Ok(Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect()))
 }
 
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180° inside the body):
@@ -2037,31 +2248,47 @@ mod tests {
     /// The pick on the boss's concave base edge of [`boss_on_rounded_plate`].
     const BOSS_EDGE: Vec3 = Vec3::new(26.796894836538296, -10.5, -12.0);
 
-    /// The chamfer `d` of the boss's base edge on the rounded plate, as solidcore defines it from
-    /// the wedge at the edge (angle `a`): offset `r = d (1 - cos a) / sin a` from the plate's front
-    /// face (the plane y = -10.5) and from the boss's cylinder. Its contact on the plane `p` and
-    /// on the boss's circle `q` (in xy: the feet of the point that far from both), and the area
-    /// of its section between the plane, the chamfer's line from `p` to `q` and the circle.
+    /// The chamfer `d` of the boss's base edge on the rounded plate, each foot the straight
+    /// distance `d` from the edge: `d` along the plate's front face (the plane y = -10.5) and the
+    /// chord `d` round the boss's circle. Its contact on the plane `p` and on the boss's circle `q` (in xy), and the
+    /// area of its section between the plane, the chamfer's line from `p` to `q` and the circle.
     fn boss_chamfer_section(d: f64) -> ((f64, f64), (f64, f64), f64) {
         boss_chamfer_sides_section(d, d)
     }
 
     /// [`boss_chamfer_section`] of the two-distance chamfer `plate` along the plate's front face
-    /// and `boss` along the boss's cylinder: solidcore keeps the offsets these are at the edge's
-    /// wedge, `(boss - plate cos a) / sin a` from the plate's face and `(plate - boss cos a) /
-    /// sin a` from the boss's cylinder, and the contacts are the feet of the point that far from
-    /// each.
+    /// and `boss` on the boss's circle: the foot on the plane is `plate` from the edge along it,
+    /// the foot on the circle the chord `boss` from the edge, a turn of `2 asin(boss / 2 radius)`.
     fn boss_chamfer_sides_section(plate: f64, boss: f64) -> ((f64, f64), (f64, f64), f64) {
+        let radius = 12.90348790056394_f64;
+        boss_section_by_turn(plate, 2.0 * (boss / (2.0 * radius)).asin())
+    }
+
+    /// The section of the chamfer with `plate` along the plane and the circle's foot a `turn` (radians) from the edge.
+    fn boss_section_by_turn(plate: f64, turn: f64) -> ((f64, f64), (f64, f64), f64) {
         let (cx, cy, big, yp): (f64, f64, f64, f64) = (14.388009991673611, -14.038301415494109, 12.90348790056394, -10.5);
         let ex = cx + (big * big - (yp - cy).powi(2)).sqrt();
-        let (cos, sin) = ((yp - cy) / big, (ex - cx) / big);
-        let (rp, rb) = ((boss - plate * cos) / sin, (plate - boss * cos) / sin);
-        let (ox, oy) = (((big + rb).powi(2) - (yp - rp - cy).powi(2)).sqrt(), yp - rp - cy);
-        let p = (cx + ox, yp);
-        let q = (cx + ox * big / (big + rb), cy + oy * big / (big + rb));
+        let from = (yp - cy).atan2(ex - cx);
+        let p = (ex + plate, yp);
+        let q = (cx + big * (from - turn).cos(), cy + big * (from - turn).sin());
         let triangle = 0.5 * ((p.0 - ex) * (q.1 - yp) - (q.0 - ex) * (p.1 - yp)).abs();
-        let turn = (yp - cy).atan2(ex - cx) - (q.1 - cy).atan2(q.0 - cx);
         (p, q, triangle - 0.5 * big * big * (turn - turn.sin()))
+    }
+
+    /// The chamfer `plate` along the plane with its line at `angle` to the plane: the line leaves
+    /// the plane's foot back towards the edge and meets the boss's circle where [`boss_section_by_turn`]'s
+    /// turn says.
+    fn boss_chamfer_angle_section(plate: f64, angle: f64) -> ((f64, f64), (f64, f64), f64) {
+        let (cx, cy, big, yp): (f64, f64, f64, f64) = (14.388009991673611, -14.038301415494109, 12.90348790056394, -10.5);
+        let ex = cx + (big * big - (yp - cy).powi(2)).sqrt();
+        let from = (yp - cy).atan2(ex - cx);
+        let (px, py) = (ex + plate - cx, yp - cy);
+        let (ux, uy) = (-angle.cos(), -angle.sin());
+        // |(px, py) + l (ux, uy)|^2 = big^2, the nearer root
+        let half = px * ux + py * uy;
+        let l = -half - (half * half - (px * px + py * py - big * big)).sqrt();
+        let (hx, hy) = (px + l * ux, py + l * uy);
+        boss_section_by_turn(plate, from - hy.atan2(hx))
     }
 
     /// z of the r16 corner's arc on the plate's front face at x (x >= 32.5): it lies on
@@ -2070,8 +2297,8 @@ mod tests {
         -16.0 + (256.0 - (x - 32.5).powi(2)).sqrt()
     }
 
-    /// The boss's base edge chamfered 8: its contact line on the plate's front face runs past
-    /// x 32.5, where the face's top edge turns into the r16 corner's arc, and SMLib refuses it.
+    /// The boss's base edge chamfered 5.75, measured along each face: its contact line on
+    /// the plate's front face (5.75 from the edge at x 26.797, so at x 32.547) runs past x 32.5, where the face's top edge turns into the r16 corner's arc, and SMLib refuses it.
     /// Carried on, the chamfer's contact line on the plate ends on the arc, its top edge meets
     /// the corner at x 32.5, and its material is its section over the boss's 24 mm less the
     /// sliver past the arc (under 0.01 mm³ here). One shell.
@@ -2079,10 +2306,10 @@ mod tests {
     fn a_concave_chamfer_runs_on_past_where_its_face_turns_into_a_round() {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
-        assert!(matches!(chamfer(&body, &[BOSS_EDGE], 8.0), Err(KernelError::TooLarge(_))));
-        let out = chamfer_carrying_face(&body, &[BOSS_EDGE], 8.0).unwrap();
+        assert!(matches!(chamfer(&body, &[BOSS_EDGE], 5.75), Err(KernelError::TooLarge(_))));
+        let out = chamfer_carrying_face(&body, &[BOSS_EDGE], 5.75).unwrap();
         let m = crate::measure(&out).unwrap();
-        let (p, q, area) = boss_chamfer_section(8.0);
+        let (p, q, area) = boss_chamfer_section(5.75);
         let short = 24.0 * area - (m.volume - before);
         assert!(m.shells == 1 && (0.0..0.01).contains(&short), "short of the full section by {short}");
         let top = p.1 + (32.5 - p.0) * (q.1 - p.1) / (q.0 - p.0);
@@ -2091,15 +2318,15 @@ mod tests {
         }
     }
 
-    /// Chamfered 7 the contact line stays on the plate's face (x 32.4906 < 32.5) and SMLib builds
+    /// Chamfered 5.69 the contact line stays on the plate's face (x 32.487 < 32.5) and SMLib builds
     /// it: carrying the face on does not run and the body is SMLib's, its material the section.
     #[test]
     fn a_concave_chamfer_that_fits_its_face_is_smlibs() {
         let body = boss_on_rounded_plate();
-        let plain = chamfer(&body, &[BOSS_EDGE], 7.0).unwrap();
-        let out = chamfer_carrying_face(&body, &[BOSS_EDGE], 7.0).unwrap();
+        let plain = chamfer(&body, &[BOSS_EDGE], 5.69).unwrap();
+        let out = chamfer_carrying_face(&body, &[BOSS_EDGE], 5.69).unwrap();
         assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap());
-        let (_, _, area) = boss_chamfer_section(7.0);
+        let (_, _, area) = boss_chamfer_section(5.69);
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((24.0 * area - added).abs() < 1e-3, "{added}");
     }
@@ -2124,15 +2351,15 @@ mod tests {
         }
     }
 
-    /// Just past the largest chamfer that fits (7.00), SMLib fails it as an operation instead of
+    /// Just past the largest chamfer that fits (5.70, the plate's face ending 5.7031 from the edge), SMLib fails it as an operation instead of
     /// sizing it; carried on it builds, and the chamfer grows with its distance through there.
     #[test]
     fn a_concave_chamfer_just_past_its_face_builds() {
         let body = boss_on_rounded_plate();
-        assert!(matches!(chamfer(&body, &[BOSS_EDGE], 7.02), Err(KernelError::Wrapper { .. })));
+        assert!(matches!(chamfer(&body, &[BOSS_EDGE], 5.72), Err(KernelError::Wrapper { .. })));
         let before = crate::measure(&body).unwrap().volume;
         let mut last = before;
-        for d in [7.0, 7.01, 7.02, 7.05, 7.1, 8.0] {
+        for d in [5.69, 5.7, 5.71, 5.72, 5.75, 5.8] {
             let out = chamfer_carrying_face(&body, &[BOSS_EDGE], d).unwrap_or_else(|e| panic!("{d}: {e}"));
             let v = crate::measure(&out).unwrap().volume;
             let (_, _, area) = boss_chamfer_section(d);
@@ -2379,16 +2606,18 @@ mod tests {
     }
 
     /// The boss curves away behind the line of its base edge: its circle is back at the edge's x
-    /// (26.797) 7.08 in front of the plate. A chamfer whose contact on the boss lies past there
-    /// (equal distances from 12.92 on) stands over the boss there, not over the plate's face,
-    /// and is whole there all the same: chamfered 13, 14 and 16 its material is its section over
-    /// the boss's 24 mm less the part past the corner's arc, its contact line on the boss runs
-    /// the boss's height, and it is one face.
+    /// (26.797) 7.08 in front of the plate, the chord 7.08 from the edge. A chamfer whose contact
+    /// on the boss lies past there (equal distances from 7.08 on) stands over the boss there, not
+    /// over the plate's face, and is whole there all the same: chamfered 13, 14 and 14.5 its
+    /// material is its section over the boss's 24 mm less the part past the corner's arc, its
+    /// contact line on the boss runs the boss's height, and it is one face. (From 14.91 on, the
+    /// line from the foot on the plate to the foot on the boss meets the boss before its foot, and
+    /// the section is no longer the triangle less the boss's segment.)
     #[test]
     fn a_concave_chamfer_is_whole_where_it_stands_over_the_boss() {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
-        for d in [13.0, 14.0, 16.0] {
+        for d in [13.0, 14.0, 14.5] {
             assert!(matches!(chamfer(&body, &[BOSS_EDGE], d), Err(KernelError::TooLarge(_))), "SMLib refuses {d}");
             let out = chamfer_carrying_face(&body, &[BOSS_EDGE], d).unwrap_or_else(|e| panic!("{d}: {e}"));
             let (p, q, area) = boss_chamfer_section(d);
@@ -2584,7 +2813,7 @@ mod tests {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
         let bytes = |b: &Body| crate::encode_native_body(b).unwrap();
-        for (d1, side) in [(3.0, ChamferSide::Distance(5.0)), (5.0, ChamferSide::Distance(3.0)), (5.0, ChamferSide::Angle(60f64.to_radians()))] {
+        for (d1, side) in [(3.0, ChamferSide::Distance(5.0)), (5.0, ChamferSide::Distance(3.0)), (5.0, ChamferSide::Angle(30f64.to_radians()))] {
             let unflipped = bytes(&chamfer_sides(&body, &[BOSS_EDGE], d1, side, false).unwrap());
             for flip in [false, true] {
                 let plain = chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip).unwrap();
@@ -2701,22 +2930,22 @@ mod tests {
         assert!(m.centroid.x.abs() < 1e-9, "asymmetric chamfer: centroid {:?}", m.centroid);
     }
 
-    /// With 5 along the boss, 6.38 along the plate is the largest that fits the plate's face (its
-    /// contact at x 32.4994) and is SMLib's body; 6.4 SMLib fails as an operation and 6.45 it
-    /// refuses as too large. Carried on they build, and the chamfer grows with its first distance
+    /// With 5 round the boss, 5.70 along the plate is the largest that fits the plate's face
+    /// (its contact at x 32.497, the face ending 5.7031 from the edge) and is SMLib's body; 5.72
+    /// SMLib fails as an operation and 5.75 it refuses as too large. Carried on they build, and the chamfer grows with its first distance
     /// through there, its material the section less the part past the arc.
     #[test]
     fn a_two_distance_chamfer_just_past_its_face_builds() {
         let body = boss_on_rounded_plate();
         let side = ChamferSide::Distance(5.0);
         let plain = |d: f64| chamfer_sides(&body, &[BOSS_EDGE], d, side, false);
-        assert!(matches!(plain(6.4), Err(KernelError::Wrapper { .. })));
-        assert!(matches!(plain(6.45), Err(KernelError::TooLarge(_))));
-        let fits = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.38, side, false).unwrap();
-        assert_eq!(crate::encode_native_body(&fits).unwrap(), crate::encode_native_body(&plain(6.38).unwrap()).unwrap());
+        assert!(matches!(plain(5.72), Err(KernelError::Wrapper { .. })));
+        assert!(matches!(plain(5.75), Err(KernelError::TooLarge(_))));
+        let fits = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 5.7, side, false).unwrap();
+        assert_eq!(crate::encode_native_body(&fits).unwrap(), crate::encode_native_body(&plain(5.7).unwrap()).unwrap());
         let before = crate::measure(&body).unwrap().volume;
         let mut last = before;
-        for d in [6.38, 6.39, 6.4, 6.42, 6.45, 6.6, 8.0] {
+        for d in [5.7, 5.71, 5.72, 5.74, 5.75, 5.8, 6.0] {
             let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d, side, false).unwrap_or_else(|e| panic!("{d}: {e}"));
             let m = crate::measure(&out).unwrap();
             let (p, q, area) = boss_chamfer_sides_section(d, 5.0);
@@ -2727,10 +2956,10 @@ mod tests {
     }
 
     /// A two-distance chamfer whose contact on the boss lies behind the line of the edge stands
-    /// over the boss there and is whole: 10 and 12, 11 and 13, 12 and 15 (plate and boss) run
+    /// over the boss there and is whole: 10 and 12, 11 and 13, 12 and 14 (plate and boss) run
     /// past the plate's face, and carried on each is its section over the boss's 24 mm less the
     /// part past the corner's arc, its contact line on the boss runs the boss's height, and it
-    /// is one face. 9 and 12 fits the plate's face and stands over the boss too: SMLib builds
+    /// is one face. 5.5 and 12 fits the plate's face and stands over the boss too: SMLib builds
     /// it, as whole, and 10 and 12 is more.
     #[test]
     fn a_two_distance_chamfer_is_whole_where_it_stands_over_the_boss() {
@@ -2750,9 +2979,36 @@ mod tests {
             assert_eq!(faces_from_edge(&out, &body, BOSS_EDGE), 1, "{d1} and {d2}");
             added
         };
-        assert!(chamfer_sides(&body, &[BOSS_EDGE], 9.0, ChamferSide::Distance(12.0), false).is_ok(), "SMLib builds 9 and 12");
-        let fits = added(9.0, 12.0);
-        for (d1, d2) in [(10.0, 12.0), (11.0, 13.0), (12.0, 15.0)] {
+        assert!(chamfer_sides(&body, &[BOSS_EDGE], 5.5, ChamferSide::Distance(12.0), false).is_ok(), "SMLib builds 5.5 and 12");
+        let fits = added(5.5, 12.0);
+        // 6 and 12 SMLib refuses as too large (its foot on the plate is past the face's 5.7031).
+        // Carried on it builds, and its line from the foot on the plate to the chord 12 round the
+        // boss meets the boss first at t = 0.883 of the way: what it adds is the triangle of the
+        // edge, the foot on the plate and that meeting, less the boss's segment up to it (the boss
+        // is kept whole), over the 24 mm less the part past the corner's arc. 5.5 and 12, whose
+        // line also meets the boss first, SMLib builds to its feet instead, taking off the sliver
+        // of the boss past the chamfer's face (`fits` above). 5 and 16 is the two-sided chamfer
+        // that still fails inside the blend
+        // (`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`).
+        assert!(matches!(chamfer_sides(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false), Err(KernelError::TooLarge(_))), "6 and 12");
+        {
+            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false).unwrap();
+            let (p, q, _) = boss_chamfer_sides_section(6.0, 12.0);
+            // |p + t (q - p) - c| = big, the nearer root
+            let (cx, cy, big) = (14.388009991673611, -14.038301415494109, 12.90348790056394);
+            let (dx, dy, fx, fy) = (q.0 - p.0, q.1 - p.1, p.0 - cx, p.1 - cy);
+            let (a, b, c) = (dx * dx + dy * dy, 2.0 * (fx * dx + fy * dy), fx * fx + fy * fy - big * big);
+            let t = (-b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a);
+            let meet = (p.0 + t * dx, p.1 + t * dy);
+            let ex = cx + (big * big - (-10.5 - cy).powi(2)).sqrt();
+            let turn = (-10.5 - cy).atan2(ex - cx) - (meet.1 - cy).atan2(meet.0 - cx);
+            let (_, _, area) = boss_section_by_turn(6.0, turn);
+            let want = 24.0 * area - past_corner_arc(p, meet);
+            let m = crate::measure(&out).unwrap();
+            assert!(t < 1.0 && m.shells == 1 && out.validity().is_empty(), "6 and 12 carried on: t {t}");
+            assert!((m.volume - before - want).abs() < 1e-4, "6 and 12 carried on: added {} of {want}", m.volume - before);
+        }
+        for (d1, d2) in [(10.0, 12.0), (11.0, 13.0), (12.0, 14.0)] {
             assert!(
                 matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false), Err(KernelError::TooLarge(_))),
                 "{d1} and {d2}"
@@ -2849,23 +3105,22 @@ mod tests {
     }
 
     /// On the boss's base edge the distance is along the plate and the angle is from it:
-    /// solidcore turns the angle into the distance along the boss at the edge's wedge,
-    /// `d sin(angle) / sin(wedge + angle)`, and the chamfer is the two-distance one
-    /// ([`boss_chamfer_sides_section`]); 5 at 60°, which fits, is SMLib's body and that section.
-    /// At 45°, 6.43 is the largest that fits the plate's face (its contact at x 32.4942) and is
-    /// SMLib's; 6.45 SMLib fails as an operation, and from 6.5 it refuses as too large, naming
+    /// the chamfer's line leaves the plate's foot at the angle to the plate and meets the boss's
+    /// circle where [`boss_chamfer_angle_section`] says (a line steeper than the circle's
+    /// tangent from the foot, as 60° at 5, never meets it and is refused); 5 at 30°, which fits, is
+    /// SMLib's body and that section.
+    /// At 45°, 5.70 is the largest that fits the plate's face (the face ends 5.7031 from the edge)
+    /// and is SMLib's; 5.72 SMLib fails as an operation, and from 5.75 it refuses as too large, naming
     /// the part of the sizes that fits. Carried on they build, the chamfer growing with its
     /// distance through there, each its section over the boss's 24 mm less the part past the
     /// corner's arc; 8 at 45° has its contact line on the plate ending on the arc, its top edge
-    /// meeting the corner at x 32.5, and its contact on the boss. 10 at 60° (12.06 along the
-    /// boss) has its contact on the boss behind the edge's line and is whole there. One face,
+    /// meeting the corner at x 32.5, and its contact on the boss. 15 at 30° has its contact on the boss behind the edge's line and is whole there. One face,
     /// one shell.
     #[test]
     fn a_distance_and_angle_chamfer_runs_on_past_where_its_face_turns_into_a_round() {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
-        let wedge = ((-10.5_f64 + 14.038301415494109) / 12.90348790056394).acos();
-        let section = |d: f64, angle: f64| boss_chamfer_sides_section(d, d * angle.sin() / (wedge + angle).sin());
+        let section = |d: f64, angle: f64| boss_chamfer_angle_section(d, angle);
         let plain = |d: f64, angle: f64| chamfer_sides(&body, &[BOSS_EDGE], d, ChamferSide::Angle(angle), false);
         let carried = |d: f64, angle: f64| {
             let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d, ChamferSide::Angle(angle), false).unwrap_or_else(|e| panic!("{d}: {e}"));
@@ -2876,16 +3131,16 @@ mod tests {
             assert_eq!(faces_from_edge(&out, &body, BOSS_EDGE), 1, "{d}");
             (out, added)
         };
-        let steep = 60f64.to_radians();
+        let steep = 30f64.to_radians();
         let fits = crate::measure(&plain(5.0, steep).unwrap()).unwrap().volume - before;
         assert!((24.0 * section(5.0, steep).2 - fits).abs() < 1e-4, "{fits}");
 
         let angle = 45f64.to_radians();
-        assert!(matches!(plain(6.45, angle), Err(KernelError::Wrapper { .. })));
+        assert!(matches!(plain(5.72, angle), Err(KernelError::Wrapper { .. })));
         assert!(matches!(plain(8.0, angle), Err(KernelError::TooLarge(why)) if why.contains("the largest distance that fits is")));
-        let (largest, mut last) = carried(6.43, angle);
-        assert_eq!(crate::encode_native_body(&largest).unwrap(), crate::encode_native_body(&plain(6.43, angle).unwrap()).unwrap());
-        for d in [6.44, 6.45, 6.5, 7.0, 8.0] {
+        let (largest, mut last) = carried(5.7, angle);
+        assert_eq!(crate::encode_native_body(&largest).unwrap(), crate::encode_native_body(&plain(5.7, angle).unwrap()).unwrap());
+        for d in [5.71, 5.72, 5.75, 6.0, 8.0] {
             let (out, added) = carried(d, angle);
             assert!(added > last, "{d}: {added}");
             last = added;
@@ -2898,25 +3153,25 @@ mod tests {
             }
         }
 
-        assert!(matches!(plain(10.0, steep), Err(KernelError::TooLarge(_))));
-        let (out, _) = carried(10.0, steep);
-        let (_, q, _) = section(10.0, steep);
+        assert!(matches!(plain(15.0, steep), Err(KernelError::TooLarge(_))));
+        let (out, _) = carried(15.0, steep);
+        let (_, q, _) = section(15.0, steep);
         assert!(q.0 < BOSS_EDGE.x, "the contact on the boss is behind the edge's line");
         for z in [0.0, -24.0] {
             assert!(has_vertex(&out, Vec3::new(q.0, q.1, z), 1e-6), "no vertex on the boss at z {z}");
         }
     }
 
-    /// What carrying the face on does not build keeps SMLib's own error: 6 along the plate with
-    /// 12 along the boss, whose contact on the plate fits its face (x 28.35). SMLib fails it for
+    /// What carrying the face on does not build keeps SMLib's own error: 5 along the plate with
+    /// 16 round the boss, whose contact on the plate fits its face (x 31.797). SMLib fails it for
     /// the boss's side, which carrying the plate's face on does not change.
     #[test]
     fn a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error() {
         let body = boss_on_rounded_plate();
-        let side = ChamferSide::Distance(12.0);
-        let plain = chamfer_sides(&body, &[BOSS_EDGE], 6.0, side, false).unwrap_err();
+        let side = ChamferSide::Distance(16.0);
+        let plain = chamfer_sides(&body, &[BOSS_EDGE], 5.0, side, false).unwrap_err();
         assert!(matches!(&plain, KernelError::Wrapper { .. }) && plain.to_string().contains("reach past the rails"), "{plain}");
-        let kept = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, side, false).unwrap_err();
+        let kept = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 5.0, side, false).unwrap_err();
         assert_eq!(kept.to_string(), plain.to_string());
         assert_eq!(std::mem::discriminant(&kept), std::mem::discriminant(&plain));
     }
@@ -2924,6 +3179,7 @@ mod tests {
     /// One error of each kind the solidcore wrapper gives ([`solidcraft_smlib::Error`]), the
     /// statuses its words name among them, and the blend failure SMLib gives the two-sided chamfer
     /// of [`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`] (its status 1001).
+    #[allow(deprecated)] // solidcore-ops' bare status is one of the wrapper errors
     fn wrapper_errors() -> Vec<solidcraft_smlib::Error> {
         use solidcore_ops::Error as Ops;
         use solidcraft_smlib::Error as E;
@@ -2931,7 +3187,7 @@ mod tests {
         let (sb, _) = crate::native::smlib_body_ordered(&body).unwrap();
         let tol = body.size() * 0.05 + 1e-3;
         let pick = [BOSS_EDGE.x, BOSS_EDGE.y, BOSS_EDGE.z];
-        let blend_failed = sb.chamfer_sides(&[pick], tol, 6.0, solidcraft_smlib::ChamferSecond::Distance(12.0), [0.0, 0.0, 1.0]).unwrap_err();
+        let blend_failed = sb.chamfer_sides(&[pick], tol, 5.0, solidcraft_smlib::ChamferSecond::Distance(16.0), [0.0, 0.0, 1.0]).unwrap_err();
         let E::Refused(refusal) = &blend_failed else { panic!("{blend_failed:?}") };
         let at = [1.0, 2.0, 3.0];
         vec![
@@ -4186,6 +4442,262 @@ mod tests {
             let after = crate::measure(&out).unwrap().volume;
             let removed = 10.0 * 0.5 * 1.5 * 1.5;
             assert!(((before - after) - removed).abs() < 1e-5, "len={side_edge_len}: {} vs {removed}", before - after);
+        }
+    }
+
+    /// A pin turned about the x axis: radius 2 for x in [-6, 2 + sqrt 5], then a spherical
+    /// end of radius 3 about (2, 0, 0) to x = 5. The cylinder and the sphere meet in a circle at
+    /// x = 2 + sqrt 5, 131.81 degrees inside the material.
+    fn sphere_ended_pin() -> Body {
+        use solidcore_record::Seg2;
+        let end = 2.0 + 5.0_f64.sqrt();
+        let c = Vec2::new(2.0, 0.0);
+        let start = 2.0_f64.atan2(5.0_f64.sqrt());
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(-6.0, 0.0) },
+            Seg2::Line { a: Vec2::new(-6.0, 0.0), b: Vec2::new(-6.0, 2.0) },
+            Seg2::Line { a: Vec2::new(-6.0, 2.0), b: Vec2::new(end, 2.0) },
+            Seg2::Arc { center: c, radius: 3.0, start, sweep: -start },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        crate::revolve_whole(&Plane::XZ, &[region], Vec2::ZERO, Vec2::new(1.0, 0.0), std::f64::consts::TAU).unwrap().pop().unwrap()
+    }
+
+    const PIN_EDGE: Vec3 = Vec3::new(2.0 + 2.23606797749979, 0.0, 2.0);
+
+    /// What a chamfer takes off the pin: `2 pi` times the integral of the radius over the
+    /// section between the cylinder, the sphere and the chamfer's line, by Green's theorem
+    /// (`-pi` times the integral of `r^2 dx` round the section, counter-clockwise), with the
+    /// arc in 200 000 steps. The feet are `(x, r)` on the cylinder (r = 2) and on the sphere.
+    fn pin_removed(on_cylinder: [f64; 2], on_sphere: [f64; 2]) -> f64 {
+        let end = 2.0 + 5.0_f64.sqrt();
+        let straight = |a: [f64; 2], b: [f64; 2]| (a[1] * a[1] + a[1] * b[1] + b[1] * b[1]) / 3.0 * (b[0] - a[0]);
+        // the sphere's arc from its foot back up to the edge
+        let angle_of = |p: [f64; 2]| p[1].atan2(p[0] - 2.0);
+        let (from, to) = (angle_of(on_sphere), angle_of([end, 2.0]));
+        let n = 200_000;
+        let mut arc = 0.0;
+        for i in 0..n {
+            let (a0, a1) = (from + (to - from) * i as f64 / n as f64, from + (to - from) * (i + 1) as f64 / n as f64);
+            let am = 0.5 * (a0 + a1);
+            let r2 = |a: f64| 9.0 * a.sin() * a.sin();
+            let dx = |a: f64| 2.0 + 3.0 * a.cos();
+            arc += (r2(a0) + 4.0 * r2(am) + r2(a1)) / 6.0 * (dx(a1) - dx(a0));
+        }
+        // chord, sphere arc to the edge, the cylinder back to the chamfer's foot
+        let loop_integral = straight(on_cylinder, on_sphere) + arc + straight([end, 2.0], on_cylinder);
+        (std::f64::consts::PI * loop_integral).abs()
+    }
+
+    /// The point where the sphere is first met by the line from `(x0, 2)` that falls with slope
+    /// `-tan(angle)` towards the sphere.
+    fn sphere_foot_of_slope(x0: f64, angle: f64) -> [f64; 2] {
+        let t = angle.tan();
+        // (x - 2)^2 + (2 - t (x - x0))^2 = 9
+        let a = 1.0 + t * t;
+        let b = -4.0 - 2.0 * t * (2.0 + t * x0);
+        let c = 4.0 + (2.0 + t * x0) * (2.0 + t * x0) - 9.0;
+        let x = (-b + (b * b - 4.0 * a * c).sqrt()) / (2.0 * a);
+        [x, 2.0 - t * (x - x0)]
+    }
+
+    fn pin_taken(out: &Body) -> f64 {
+        crate::measure(&sphere_ended_pin()).unwrap().volume - crate::measure(out).unwrap().volume
+    }
+
+    /// Equal distances on a cylinder meeting a sphere are measured on each face's own curve, as
+    /// the straight line from the edge to the foot: 0.3 along the cylinder and the chord 0.3 on
+    /// the sphere (a turn of 2 asin(0.3 / 6) about its centre), 0.4315941 off the pin (the closed
+    /// form), where the planar offsets took 0.5731503. 0.1 takes 0.0472672.
+    #[test]
+    fn an_equal_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
+        let pin = sphere_ended_pin();
+        let end = 2.0 + 5.0_f64.sqrt();
+        for d in [0.3, 0.1] {
+            let foot = |on_sphere: f64| {
+                let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).asin();
+                [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
+            };
+            let want = pin_removed([end - d, 2.0], foot(d));
+            let out = chamfer(&pin, &[PIN_EDGE], d).unwrap();
+            let got = pin_taken(&out);
+            assert!((got - want).abs() < 1e-6, "{d}: took {got} of {want}");
+            assert!(out.validity().is_empty(), "{:?}", out.validity());
+        }
+        let want = pin_removed([end - 0.3, 2.0], {
+            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.asin();
+            [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
+        });
+        assert!((want - 0.4315941).abs() < 1e-6, "{want}");
+    }
+
+    /// A distance and an angle with the distance along the cylinder (0.3, line at 30 degrees to
+    /// it, which meets the sphere at x = 4.4824) takes 0.5839245 off the pin, whichever way the
+    /// sides are flipped to put the distance there; the distance on the sphere (the chord 0.3
+    /// from the edge) with the angle to the sphere's tangent there takes what its own section does.
+    #[test]
+    fn a_distance_and_angle_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_on_the_faces() {
+        let pin = sphere_ended_pin();
+        let end = 2.0 + 5.0_f64.sqrt();
+        let angle = 30.0_f64.to_radians();
+        let on_cylinder = pin_removed([end - 0.3, 2.0], sphere_foot_of_slope(end - 0.3, angle));
+        assert!((on_cylinder - 0.5839245).abs() < 1e-6, "{on_cylinder}");
+        // distance on the sphere: the foot is the chord 0.3 from the edge, a turn of
+        // 2 asin(0.3 / 6); the line leaves its tangent there at 30 degrees, back towards the
+        // cylinder's r = 2
+        let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.asin();
+        let foot = [2.0 + 3.0 * a.cos(), 3.0 * a.sin()];
+        // its line leaves the tangent back towards the edge, turned in by the angle: direction
+        // (-sin(a + angle), cos(a + angle)) from the foot, up to the cylinder's r = 2
+        let run = (2.0 - foot[1]) / (a + angle).cos();
+        let x = foot[0] - run * (a + angle).sin();
+        let on_sphere = pin_removed([x, 2.0], foot);
+        let mut seen = Vec::new();
+        for flip in [false, true] {
+            let out = chamfer_sides(&pin, &[PIN_EDGE], 0.3, ChamferSide::Angle(angle), flip).unwrap();
+            seen.push(pin_taken(&out));
+        }
+        for (flip, got) in seen.iter().enumerate() {
+            let near = |want: f64| (got - want).abs() < 1e-6;
+            assert!(near(on_cylinder) || near(on_sphere), "flip {}: took {got}, wants {on_cylinder} or {on_sphere}", flip == 1);
+        }
+        assert!(
+            (seen[0] - on_cylinder).abs() < 1e-6 && (seen[1] - on_sphere).abs() < 1e-6
+                || (seen[1] - on_cylinder).abs() < 1e-6 && (seen[0] - on_sphere).abs() < 1e-6,
+            "the two flips put the distance on the two faces: {seen:?}"
+        );
+    }
+
+    /// A distance on the sphere with a shallow angle to it (0.3 at 5 degrees, 1 at 5
+    /// and at 15 degrees): measured on the faces' curves, its offsets make no chamfer the edge's
+    /// definition can hold (the setbacks they stand for fold at this wedge). So its sizes are
+    /// read on the straight section, as they were before the curves were measured, and it
+    /// builds one valid solid, as it did then, rather than being refused.
+    #[test]
+    fn a_shallow_angle_on_the_sphere_that_folds_on_its_curve_keeps_the_straight_section() {
+        let pin = sphere_ended_pin();
+        let before = crate::measure(&pin).unwrap().volume;
+        for (d, angle) in [(0.3, 5.0_f64), (1.0, 5.0), (1.0, 15.0)] {
+            let out = chamfer_sides(&pin, &[PIN_EDGE], d, ChamferSide::Angle(angle.to_radians()), true)
+                .unwrap_or_else(|e| panic!("{d} at {angle} degrees: {e}"));
+            let m = crate::measure(&out).unwrap();
+            assert!(m.shells == 1 && m.volume < before, "{d} at {angle} degrees");
+            assert!(out.validity().is_empty(), "{d} at {angle} degrees: {:?}", out.validity());
+        }
+    }
+
+    /// The same two distances asked of the two faces unequal (0.3 on the cylinder, 0.2 on the
+    /// sphere, each the straight line from the edge to its foot), both ways round.
+    #[test]
+    fn a_two_distance_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_on_the_faces() {
+        let pin = sphere_ended_pin();
+        let end = 2.0 + 5.0_f64.sqrt();
+        let foot = |on_sphere: f64| {
+            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).asin();
+            [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
+        };
+        let want = pin_removed([end - 0.3, 2.0], foot(0.2));
+        let other = pin_removed([end - 0.2, 2.0], foot(0.3));
+        let mut seen = Vec::new();
+        for flip in [false, true] {
+            let out = chamfer_sides(&pin, &[PIN_EDGE], 0.3, ChamferSide::Distance(0.2), flip).unwrap();
+            seen.push(pin_taken(&out));
+        }
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(
+            near(seen[0], want) && near(seen[1], other) || near(seen[1], want) && near(seen[0], other),
+            "{seen:?} against {want} (0.3 on the cylinder) and {other} (0.3 on the sphere)"
+        );
+    }
+
+    /// A sphere of radius 3 cut flat at z = 2 (revolved about z), the rim of the flat on the
+    /// sphere chamfered by equal distances: 0.3 along the plane and the chord 0.3 on the sphere
+    /// (a turn of 2 asin(0.3 / 6) about its centre). The section is the plane's foot, the sphere's foot and the arc between
+    /// the sphere's foot and the rim, `pi` times the integral of `r^2 dz` round it.
+    #[test]
+    fn an_equal_chamfer_of_a_plane_meeting_a_sphere_is_measured_along_both_faces() {
+        use solidcore_record::Seg2;
+        let rim = 5.0_f64.sqrt();
+        let top = 2.0_f64.atan2(rim);
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(0.0, 2.0), b: Vec2::new(rim, 2.0) },
+            Seg2::Arc { center: Vec2::ZERO, radius: 3.0, start: top, sweep: -(top + std::f64::consts::FRAC_PI_2) },
+            Seg2::Line { a: Vec2::new(0.0, -3.0), b: Vec2::new(0.0, 2.0) },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let body = crate::revolve_whole(&Plane::XZ, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
+        for d in [0.3, 0.1] {
+            let turn = 2.0 * (d / 6.0_f64).asin();
+            let a = top - turn;
+            let foot = [3.0 * a.cos(), 3.0 * a.sin()];
+            let chord = (rim - d, 2.0);
+            let straight = (chord.0 * chord.0 + chord.0 * foot[0] + foot[0] * foot[0]) / 3.0 * (foot[1] - 2.0);
+            let n = 200_000;
+            let mut arc = 0.0;
+            for i in 0..n {
+                let (a0, a1) = (a + turn * i as f64 / n as f64, a + turn * (i + 1) as f64 / n as f64);
+                let am = 0.5 * (a0 + a1);
+                let r2 = |q: f64| 9.0 * q.cos() * q.cos();
+                let z = |q: f64| 3.0 * q.sin();
+                arc += (r2(a0) + 4.0 * r2(am) + r2(a1)) / 6.0 * (z(a1) - z(a0));
+            }
+            let want = (std::f64::consts::PI * (straight + arc)).abs();
+            let out = chamfer(&body, &[Vec3::new(rim * 0.5_f64.sqrt(), rim * 0.5_f64.sqrt(), -2.0)], d).unwrap();
+            let got = crate::measure(&body).unwrap().volume - crate::measure(&out).unwrap().volume;
+            assert!((got - want).abs() < 1e-6, "{d}: took {got} of {want}");
+        }
+    }
+
+    /// The lens where two balls overlap (radius 3 about the origin, radius 2.5 about (4, 0, 0),
+    /// turned about the x axis), its rim chamfered by equal distances on both spheres, each the
+    /// chord `d` from the rim. The section is the rim `E`, the arc on each sphere to its foot
+    /// (angles `phi - 2 asin(d / 2R)` and `phi + 2 asin(d / 2R)` about the centres), and the
+    /// chord between the feet:
+    /// `pi` times the integral of `r^2 dx` round it is what the chamfer takes off.
+    #[test]
+    fn an_equal_chamfer_of_a_sphere_meeting_a_sphere_is_measured_along_both_faces() {
+        use solidcore_record::Seg2;
+        let (r1, r2, gap) = (3.0_f64, 2.5_f64, 4.0_f64);
+        let rim_x = (r1 * r1 - r2 * r2 + gap * gap) / (2.0 * gap);
+        let rim_r = (r1 * r1 - rim_x * rim_x).sqrt();
+        let phi1 = rim_r.atan2(rim_x);
+        let phi2 = rim_r.atan2(rim_x - gap);
+        let segs = vec![
+            Seg2::Arc { center: Vec2::new(gap, 0.0), radius: r2, start: std::f64::consts::PI, sweep: phi2 - std::f64::consts::PI },
+            Seg2::Arc { center: Vec2::ZERO, radius: r1, start: phi1, sweep: -phi1 },
+            Seg2::Line { a: Vec2::new(r1, 0.0), b: Vec2::new(gap - r2, 0.0) },
+        ];
+        let lens = crate::revolve_whole(
+            &Plane::XZ,
+            &[Region2 { outer: Loop2 { segs }, holes: vec![] }],
+            Vec2::ZERO,
+            Vec2::new(1.0, 0.0),
+            std::f64::consts::TAU,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        // pi times the integral of r^2 dx along an arc of the circle (radius R) between two angles
+        let arc = |r: f64, a0: f64, a1: f64| {
+            let n = 100_000;
+            let mut sum = 0.0;
+            for i in 0..n {
+                let (p, q) = (a0 + (a1 - a0) * i as f64 / n as f64, a0 + (a1 - a0) * (i + 1) as f64 / n as f64);
+                let m = 0.5 * (p + q);
+                let f = |a: f64| r * r * a.sin() * a.sin();
+                sum += (f(p) + 4.0 * f(m) + f(q)) / 6.0 * r * (q.cos() - p.cos());
+            }
+            sum
+        };
+        for d in [0.3, 0.1] {
+            let (a1, a2) = (phi1 - 2.0 * (d / (2.0 * r1)).asin(), phi2 + 2.0 * (d / (2.0 * r2)).asin());
+            let f1 = [r1 * a1.cos(), r1 * a1.sin()];
+            let f2 = [gap + r2 * a2.cos(), r2 * a2.sin()];
+            let chord = (f1[1] * f1[1] + f1[1] * f2[1] + f2[1] * f2[1]) / 3.0 * (f2[0] - f1[0]);
+            let want = (std::f64::consts::PI * (arc(r1, phi1, a1) + chord + arc(r2, a2, phi2))).abs();
+            let out = chamfer(&lens, &[Vec3::new(rim_x, 0.0, rim_r)], d).unwrap();
+            let got = crate::measure(&lens).unwrap().volume - crate::measure(&out).unwrap().volume;
+            assert!((got - want).abs() < 1e-6, "{d}: took {got} of {want}");
         }
     }
 

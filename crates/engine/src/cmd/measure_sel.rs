@@ -473,7 +473,15 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
             let definitions = s.model.state();
             let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
-            let v = if perforated { super::inspect::measure_body(body, Some(&definitions)).ok()?.volume } else { m.measure().volume };
+            // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
+            // the display mesh's, which runs inside every curved face. A perforated sheet has no
+            // other volume; any other body the kernel cannot measure keeps its mesh's, so a
+            // selection of it is still described.
+            let v = match super::inspect::measure_body(body, Some(&definitions)) {
+                Ok(measured) => measured.volume,
+                Err(_) if !perforated => m.measure().volume,
+                Err(_) => return None,
+            };
             plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
         }
         Sel::SketchCurve { id, sketch } => {

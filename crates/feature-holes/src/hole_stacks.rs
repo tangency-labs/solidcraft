@@ -51,6 +51,9 @@ const COAXIAL: f64 = 1e-3;
 /// How far a slot end's two sides may sit from one diameter, in radians: an obround end is cut
 /// by one plane through the axis, so they sit on one exactly.
 const SLOT_END: f64 = 0.6;
+/// How far past half a turn, in radians, a partial wall must reach to be a hole a keyway or a
+/// notch interrupts and not an end of an obround slot (whose two ends each cover exactly half).
+const KEYWAY_OVER: f64 = 0.1;
 /// Most comparisons the stacks pass makes before it refuses: past them there are too many
 /// nearly-coaxial holes for one answer, and the caller narrows with names or diameter ranges.
 const MAX_CROSSES: u64 = 4_000_000;
@@ -70,6 +73,13 @@ pub struct Bore {
     pub t: [f64; 2],
     /// The slot's shape across the axis.
     pub slot: Option<Slot>,
+    /// The record's faces that make the bore, ascending: its wall (both halves of a wall cut
+    /// in two, both ends of a slot) and any countersink or chamfer cone that opens out of it.
+    pub faces: Vec<usize>,
+    /// The record's edges that run round the bore's axis at one height, ascending: the rims
+    /// of those faces. A wall interrupted by a keyway has only the arcs it keeps; the seam of
+    /// a closed wall and the sides of a partial one run along the axis and are not rims.
+    pub rims: Vec<usize>,
 }
 
 /// What shapes the stacks: the largest gap between layers, and the largest offset between hole
@@ -94,6 +104,15 @@ struct Wall {
     /// `None` when the wall closes round the axis; else the unit direction from the axis to
     /// the middle of its opening.
     opening: Option<Vec3>,
+    /// The record's face indices of the wall and the cones that extend it.
+    faces: Vec<usize>,
+    /// The record's rim edge indices of those faces.
+    rims: Vec<usize>,
+    /// How far round the axis the wall reaches, in radians: a whole turn when it closes.
+    covered: f64,
+    /// A partial wall that is no slot's end: one piece of a hole a keyway or notch interrupts,
+    /// which only counts together with the coaxial pieces beside it ([`KEYWAY_OVER`]).
+    piece: bool,
 }
 
 /// One conical face that may extend a wall: a countersink or a chamfer at a hole's end.
@@ -105,6 +124,10 @@ struct Cone {
     half_angle: f64,
     /// The extent along `axis` from `point`.
     t: [f64; 2],
+    /// The record's face index.
+    face: usize,
+    /// The record's rim edge indices of the face.
+    rims: Vec<usize>,
 }
 
 /// One line of holes: its axis and a point on it, and the bores that sit on it.
@@ -123,6 +146,38 @@ pub fn edge_points(curve: Option<&Curve>, interval: [f64; 2]) -> Option<([Vec3; 
     let b = at(interval[1])?;
     let mid = at(interval[0] / 2.0 + interval[1] / 2.0)?;
     (a.is_finite() && b.is_finite() && mid.is_finite()).then_some(([a, b], mid))
+}
+
+/// A walls' faces and rims together, ascending and without repeats.
+fn union(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut all: Vec<usize> = a.iter().chain(b).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// How many times a face's loops use each edge.
+fn edge_uses(f: &Face) -> BTreeMap<usize, usize> {
+    let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
+    for l in &f.loops {
+        let Loop::Edges { edges } = l else { continue };
+        for u in edges {
+            let n = uses.entry(u.edge as usize).or_insert(0);
+            *n += 1;
+        }
+    }
+    uses
+}
+
+/// The edges of a face that run round `axis` at one height: used once by its loops (a seam is
+/// used twice) and not along the axis. A circle's own edge starts and ends at one point, so it
+/// is told from a side by its height, not by its ends' separation.
+fn rim_edges(uses: &BTreeMap<usize, usize>, axis: Vec3, edges: &[Option<([Vec3; 2], Vec3)>]) -> Vec<usize> {
+    uses.iter()
+        .filter(|(_, n)| **n == 1)
+        .filter(|(e, _)| edges.get(**e).and_then(|x| x.as_ref()).is_some_and(|([a, b], _)| (*b - *a).dot(axis).abs() <= NEAR))
+        .map(|(e, _)| *e)
+        .collect()
 }
 
 /// Whether a face's material lies outside its surface: its shell then reads it against the
@@ -156,8 +211,12 @@ fn label_forward(record: &Brep) -> Vec<Option<bool>> {
 }
 
 /// The bores of one record: every round hole, and every obround slot, with its wall's extent.
-/// A countersink or chamfer at a hole's end counts towards its extent. Walls that close only
-/// part of the way round and are not a slot's end are left out: a fastener cannot follow them.
+/// A countersink or chamfer at a hole's end counts towards its extent. Each bore names the
+/// record's faces that make it and the edges that run round its axis ([`Bore::faces`],
+/// [`Bore::rims`]). The coaxial partial walls of a hole a keyway or notch interrupts, which
+/// together cover more than half a turn and [`KEYWAY_OVER`] more, are one round hole; partial
+/// walls that cover half a turn or less and are not a slot's end are left out: a fastener cannot
+/// follow them.
 /// A body with more than [`MAX_FACES`] faces is refused: scanning it would cost more than
 /// the answer is worth, and answering no bores would read as a body without holes.
 ///
@@ -171,10 +230,10 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     let forward = label_forward(record);
     let mut walls = Vec::new();
     let mut cones = Vec::new();
-    for (f, forward) in record.faces.iter().zip(forward) {
+    for (face, (f, forward)) in record.faces.iter().zip(forward).enumerate() {
         match &f.surface {
             Surface::Cylinder { frame, radius } if material_outside(forward) => {
-                if let Some(w) = wall(f, frame, *radius, &edges) {
+                if let Some(w) = wall(face, f, frame, *radius, &edges) {
                     walls.push(w);
                 }
             }
@@ -184,7 +243,15 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
                 if let Some((point, axis)) = frame_axis(frame)
                     && let Some(t) = frame_extent(f)
                 {
-                    cones.push(Cone { point, axis, radius_at_origin: *radius_at_origin, half_angle: *half_angle, t });
+                    cones.push(Cone {
+                        point,
+                        axis,
+                        radius_at_origin: *radius_at_origin,
+                        half_angle: *half_angle,
+                        t,
+                        face,
+                        rims: rim_edges(&edge_uses(f), axis, &edges),
+                    });
                 }
             }
             _ => {}
@@ -216,7 +283,15 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
             if let Some(y) = used.get_mut(j) {
                 *y = true;
             }
-            out.push(Bore { point: a.point, axis: a.axis, d: 2.0 * a.radius, t: a.t, slot: None });
+            out.push(Bore {
+                point: a.point,
+                axis: a.axis,
+                d: 2.0 * a.radius,
+                t: a.t,
+                slot: None,
+                faces: union(&a.faces, &b.faces),
+                rims: union(&a.rims, &b.rims),
+            });
         }
     }
     for (i, a) in walls.iter().enumerate() {
@@ -238,21 +313,56 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
             if let Some(y) = used.get_mut(j) {
                 *y = true;
             }
-            out.push(Bore { point, axis, d: 2.0 * a.radius, t, slot: Some(slot) });
+            out.push(Bore { point, axis, d: 2.0 * a.radius, t, slot: Some(slot), faces: union(&a.faces, &b.faces), rims: union(&a.rims, &b.rims) });
         }
     }
+    // The pieces of a hole a keyway or notch interrupts: coaxial partial walls of one radius
+    // and extent, which together reach more than half a turn and [`KEYWAY_OVER`] more. A slot-end
+    // candidate the slot pass could not pair is one more piece: a split wall's piece of about
+    // half a turn looks like a slot's end.
+    let loose = |w: &Wall| w.piece || w.opening.is_some();
+    for (i, a) in walls.iter().enumerate() {
+        if !loose(a) || used.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut members = vec![i];
+        for (j, b) in walls.iter().enumerate().skip(i + 1) {
+            if loose(b) && !used.get(j).copied().unwrap_or(true) && one_cylinder(a, b) {
+                members.push(j);
+            }
+        }
+        let group: Vec<&Wall> = members.iter().filter_map(|m| walls.get(*m)).collect();
+        let covered: f64 = group.iter().map(|w| w.covered).sum();
+        if covered <= std::f64::consts::PI + KEYWAY_OVER {
+            continue;
+        }
+        let mut faces = Vec::new();
+        let mut rims = Vec::new();
+        for w in &group {
+            faces = union(&faces, &w.faces);
+            rims = union(&rims, &w.rims);
+        }
+        for m in members {
+            if let Some(x) = used.get_mut(m) {
+                *x = true;
+            }
+        }
+        out.push(Bore { point: a.point, axis: a.axis, d: 2.0 * a.radius, t: a.t, slot: None, faces, rims });
+    }
     for (i, w) in walls.iter().enumerate() {
-        if w.opening.is_some() || used.get(i).copied().unwrap_or(true) {
+        if w.opening.is_some() || w.piece || used.get(i).copied().unwrap_or(true) {
             continue; // an unpaired partial wall is not a bore
         }
-        out.push(Bore { point: w.point, axis: w.axis, d: 2.0 * w.radius, t: w.t, slot: None });
+        out.push(Bore { point: w.point, axis: w.axis, d: 2.0 * w.radius, t: w.t, slot: None, faces: w.faces.clone(), rims: w.rims.clone() });
     }
     Ok(out)
 }
 
-/// The wall of one cylinder face: `None` when it does not close round the axis and is not a
-/// slot's end (two sides on one diameter, with an opening between them).
-fn wall(f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
+/// The wall of one cylinder face, `face` of the record: a whole turn, a slot's end (two sides on
+/// one diameter, with an opening between them), or a piece of a hole a keyway or notch
+/// interrupts (any other partial wall; it counts only with its neighbours, see [`KEYWAY_OVER`]).
+/// `None` when its sides or rim cannot be read.
+fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
     if !radius.is_finite() || radius <= 0.0 {
         return None;
     }
@@ -261,14 +371,7 @@ fn wall(f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>
     let x = Vec3::from(frame.x_axis);
     let y = Vec3::from(frame.y_axis);
     // The edges of the face's loops, each with how many times this face uses it.
-    let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
-    for l in &f.loops {
-        let Loop::Edges { edges } = l else { continue };
-        for u in edges {
-            let n = uses.entry(u.edge as usize).or_insert(0);
-            *n += 1;
-        }
-    }
+    let uses = edge_uses(f);
     let seam = uses.values().any(|n| *n >= 2);
     let mut sides = Vec::new();
     let mut rim = None;
@@ -288,27 +391,56 @@ fn wall(f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>
             rim = Some(*mid);
         }
     }
+    let rims = rim_edges(&uses, axis, edges);
+    let whole = |covered: f64, piece: bool, opening: Option<Vec3>| Wall {
+        point,
+        axis,
+        radius,
+        t,
+        opening,
+        faces: vec![face],
+        rims: rims.clone(),
+        covered,
+        piece,
+    };
     if seam {
-        return Some(Wall { point, axis, radius, t, opening: None });
+        return Some(whole(std::f64::consts::TAU, false, None));
     }
-    // The two sides on one diameter: the end of an obround slot.
     let angle = |p: Vec3| {
         let d = p - point;
         d.dot(y).atan2(d.dot(x))
     };
-    let (Some(first), Some(second)) = (sides.first(), sides.get(1)) else {
+    // Every side's angle, a side split into collinear pieces counted once: a partial wall has
+    // exactly two sides, and any other count is not one this reads.
+    let mut angles: Vec<f64> = Vec::new();
+    for side in &sides {
+        let at = angle(*side);
+        let apart = |b: f64| {
+            let spread = (at - b).rem_euclid(std::f64::consts::TAU);
+            spread.min(std::f64::consts::TAU - spread) * radius
+        };
+        if !angles.iter().any(|b| apart(*b) <= NEAR) {
+            angles.push(at);
+        }
+    }
+    let [a, b] = angles[..] else {
         return None;
     };
-    let (a, b) = (angle(*first), angle(*second));
+    let mid = rim?;
+    // Counterclockwise from one side to the other is `ccw`; the rim's middle says whether that
+    // way or the other way round is the wall.
+    let ccw = (b - a).rem_euclid(std::f64::consts::TAU);
+    let to_mid = (angle(mid) - a).rem_euclid(std::f64::consts::TAU);
+    let covered = if to_mid <= ccw { ccw } else { std::f64::consts::TAU - ccw };
+    // The two sides on one diameter: the end of an obround slot, which covers half a turn.
     let spread = (a - b).abs();
     let delta = spread.min(std::f64::consts::TAU - spread);
-    if (delta - std::f64::consts::PI).abs() > SLOT_END {
-        return None;
+    if (delta - std::f64::consts::PI).abs() > SLOT_END || covered > std::f64::consts::PI + KEYWAY_OVER {
+        return covered.is_finite().then(|| whole(covered, true, None));
     }
-    let mid = rim?;
     let radial = mid - point - axis * (mid - point).dot(axis);
     let radial = radial.normalized()?;
-    Some(Wall { point, axis, radius, t, opening: Some(-radial) })
+    Some(whole(covered, false, Some(-radial)))
 }
 
 /// The frame's axis: its origin, on the axis, and its unit z.
@@ -434,12 +566,16 @@ fn through_cones(walls: &mut [Wall], cones: &[Cone]) {
                 && lo < w.t[0]
             {
                 w.t[0] = lo;
+                w.faces = union(&w.faces, &[c.face]);
+                w.rims = union(&w.rims, &c.rims);
             } else if (radius_at(w.t[1]) - w.radius).abs() <= rim
                 && radius_at(hi) >= radius_at(w.t[1]) - rim
                 && (lo - w.t[1]).abs() <= COAXIAL
                 && hi > w.t[1]
             {
                 w.t[1] = hi;
+                w.faces = union(&w.faces, &[c.face]);
+                w.rims = union(&w.rims, &c.rims);
             }
         }
     }

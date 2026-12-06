@@ -154,6 +154,18 @@ pub(crate) fn open_drawing(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// A drawing file just opened (`doc.open` of a `.scdwg`): Drawing shows it, fitted on its first
+/// sheet. The engine opened it already.
+pub(crate) fn show_drawing_file(app: &mut SolveApp, id: u64) {
+    if app.session.open_drawing != Some(id) {
+        open_drawing(app, id);
+    }
+    match enter(app, true) {
+        Ok(()) => crate::drawing_sheet_page::fit(app),
+        Err(error) => app.set_status(error, true),
+    }
+}
+
 /// New drawing…: closes the open drawing, which stays in the design, so the setup page shows to
 /// make another; its Back opens the drawing left again.
 pub(crate) fn new_drawing(app: &mut SolveApp) {
@@ -2779,21 +2791,25 @@ mod tests {
         assert_eq!(edges(&h), Some(TangentEdges::Hide));
     }
 
-    /// A template asked for as .json goes beside it as .scdwg, and the status line says so.
+    /// A template asked for as .json, or under a .scdwg drawing name, goes beside it as .scdwgt, and
+    /// the status line says so.
     #[test]
-    fn a_json_template_name_is_saved_as_scdwg_and_says_so() {
+    fn a_json_or_scdwg_template_name_is_saved_as_scdwgt_and_says_so() {
         use serde_json::json;
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":60,"width":35,"height":12})).unwrap();
         enter(&mut h.app, true).unwrap();
         h.app.run("drawing.create", json!({})).unwrap();
-        let path = h.dir.join("Shop.json");
-        let saved = h.app.run("drawing.template.save", json!({"path": path.to_string_lossy()})).unwrap();
-        assert!(saved["path"].as_str().is_some_and(|p| p.ends_with("Shop.scdwg")), "{saved}");
-        let (text, _, error) = h.app.status.clone().unwrap();
-        assert!(!error && text.contains("Shop.scdwg") && text.contains(".scdwg"), "{text}");
-        assert!(!path.exists() && h.dir.join("Shop.scdwg").is_file());
+        for (asked, written) in [("Shop.json", "Shop.scdwgt"), ("Older.scdwg", "Older.scdwgt")] {
+            h.app.status = None;
+            let path = h.dir.join(asked);
+            let saved = h.app.run("drawing.template.save", json!({"path": path.to_string_lossy()})).unwrap();
+            assert!(saved["path"].as_str().is_some_and(|p| p.ends_with(written)), "{saved}");
+            let (text, _, error) = h.app.status.clone().unwrap();
+            assert!(!error && text.contains(written) && text.contains(".scdwgt"), "{text}");
+            assert!(!path.exists() && h.dir.join(written).is_file(), "{asked}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

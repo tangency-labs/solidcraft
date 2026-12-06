@@ -244,6 +244,7 @@ fn designs_survive_mutation() {
         triangles: vec![0, 1, 2].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     let preview = crate::DesignPreview { meshes: vec![mesh] };
     let container = crate::write_design_container_with_preview(&doc, crate::DesignCompression::Fast, Some(&preview)).unwrap();

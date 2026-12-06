@@ -1374,6 +1374,17 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn band_opposite(&self, edge: Handle) -> Option<Handle> {
+        match edge.object {
+            Object::Topology(Arena::Original, EntityRef::Edge(e)) => self
+                .inner
+                .band_opposites
+                .get(&e)
+                .map(|&o| Handle::topology(Arena::Original, EntityRef::Edge(o))),
+            _ => None,
+        }
+    }
+
     fn offset_edgeuse(&self, original: Handle) -> Option<Handle> {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self

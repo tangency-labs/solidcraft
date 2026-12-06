@@ -335,6 +335,8 @@ impl MovePreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            routes: None,
+            evaluated: None,
             report: None,
             tapered: Vec::new(),
             grown: None,
