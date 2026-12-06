@@ -5470,6 +5470,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_cylinder_and_torus_with_matching_second_order_contact_are_distinct() {
+        use crate::surface::cone::Cone;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let mut cylinder = Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, 200.0),
+            Vec3::Y,
+            Vec3::Z,
+            30.0,
+            0.0,
+            360.0,
+            300.0,
+            false,
+            false,
+            true,
+        );
+        cylinder.make_nurb(&k).unwrap();
+        let cylinder = Surface::from(cylinder);
+        let mut torus = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::X,
+            Extent2d::from_bounds(0.0, 90.0, 360.0, 450.0),
+            200.0,
+            30.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus.make_nurb(&k).unwrap();
+        let torus = Surface::from(torus);
+
+        // At (0, 30, 200) both curvatures agree. The cylinder's straight ruling
+        // y = 30, z = 200 meets the torus only at x = 0.
+        for (a, b) in [(&cylinder, &torus), (&torus, &cylinder)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(!result.are_coincident, "{result:?}");
+        }
+    }
+
     /// The control of the case above: the same saddle with its parameters swapped (the
     /// corners given in the other order) is one surface with the first, and the overlap
     /// check, which compares the shapes in the first surface's directions, still finds it.
