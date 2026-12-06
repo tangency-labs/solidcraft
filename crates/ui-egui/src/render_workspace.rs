@@ -4299,3 +4299,19 @@ pub(crate) fn ribbon_starts(id: &str) -> bool {
 pub(crate) fn start_interactive(app: &mut SolveApp, id: &str) -> bool {
     assign::start(app, id) || ribbon::start(app, id)
 }
+
+/// Video uses the same native host as still images, never a CAD fallback.
+pub(crate) fn animation_video_available(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    { penumbra::enabled() && !app.render_workspace.setup_crashed() }
+    #[cfg(target_arch = "wasm32")]
+    { let _ = app; false }
+}
+
+pub(crate) fn animation_video_ready_host(app: &SolveApp) -> Option<solidcraft_engine::render::job::ImageHost> {
+    penumbra::ready_for_video(app)
+}
+
+pub(crate) fn animation_video_new_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
+    penumbra::make_host()
+}

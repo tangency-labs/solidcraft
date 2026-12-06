@@ -12,7 +12,7 @@ pub(super) fn enabled() -> bool {
     opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA")
 }
 
-fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
+pub(super) fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
     let host = if opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_TILED_FINAL") {
         solidcraft_gpu::wavefront::tiled_final_host()
     } else {
@@ -224,6 +224,13 @@ pub(super) fn sync(app: &mut SolveApp) {
             *host = PathHost::failed(error.clone());
             app.set_status(error, true);
         }
+    }
+}
+
+pub(super) fn ready_for_video(app: &SolveApp) -> Option<solidcraft_engine::render::job::ImageHost> {
+    match &app.render_workspace.penumbra_host {
+        PathHost::Ready(host) if host.is_available() => Some(host.clone()),
+        _ => None,
     }
 }
 

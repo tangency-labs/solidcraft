@@ -12,7 +12,8 @@
     "animation.workspace.export_settings": "Export settings",
     "animation.workspace.export_cad": "CAD viewport",
     "animation.workspace.export_scene": "Use scene lighting",
-    "animation.workspace.export_penumbra_unavailable": "Penumbra video export is not connected in this build."
+    "animation.workspace.export_mp4": "Export MP4…",
+    "animation.workspace.export_current_view": "Current camera (no saved shot)"
   },
   "ar": {
     "animation.workspace.empty": "لا يوجد مقطع محفوظ",
@@ -64,7 +65,8 @@
     "animation.workspace.export_settings": "Ajustos d’exportació",
     "animation.workspace.export_cad": "Vista CAD",
     "animation.workspace.export_scene": "Fes servir la il·luminació de l’escena",
-    "animation.workspace.export_penumbra_unavailable": "L’exportació de vídeo amb Penumbra encara no està connectada en aquesta compilació."
+    "animation.workspace.export_mp4": "Exporta MP4…",
+    "animation.workspace.export_current_view": "Càmera actual (sense presa desada)"
   },
   "cs": {
     "animation.workspace.empty": "Žádný uložený klip",
@@ -132,7 +134,8 @@
     "animation.workspace.export_settings": "Ajustes de exportación",
     "animation.workspace.export_cad": "Vista CAD",
     "animation.workspace.export_scene": "Usar la iluminación de la escena",
-    "animation.workspace.export_penumbra_unavailable": "La exportación de vídeo con Penumbra aún no está conectada en esta build."
+    "animation.workspace.export_mp4": "Exportar MP4…",
+    "animation.workspace.export_current_view": "Cámara actual (sin toma guardada)"
   },
   "eu": {
     "animation.workspace.empty": "Ez dago gordetako klipik",
