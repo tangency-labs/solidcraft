@@ -589,6 +589,44 @@ pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut 
     })
 }
 
+/// A short text typed in place on the canvas (a model note at its callout): it wraps at
+/// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
+/// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
+/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+    let t = Tokens::get();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if !modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl)
+            })
+        });
+    let mut response = egui::ScrollArea::vertical()
+        .id_salt(id.with("scroll"))
+        .max_height(dimension(max_height).max(t.control_height))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id(id)
+                    .hint_text(solidcraft_ui_text::tr_label(hint))
+                    .font(egui::FontId::proportional(t.font_small))
+                    .desired_width(dimension(width))
+                    .desired_rows(1)
+                    .margin(vec2(t.form_inset, t.space_4))
+                    .text_color(t.form_ink)
+                    .background_color(t.input_fill())
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+            )
+        })
+        .inner;
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    publish(ui, &response, egui::Role::TextInput);
+    (response, enter)
+}
+
 /// The viewport owns the field chrome; only the editable text and caret scroll.
 fn scroll_text_edit(ui: &mut Ui, height: f32, multiline: bool, edit: egui::TextEdit<'_>) -> Response {
     use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
@@ -1377,6 +1415,21 @@ fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: boo
     editor_with(ui, value, hint, completion, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
 }
 
+/// The form editor with a caller-owned draft and widget identity.
+pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expression: bool) -> Response {
+    let before = value.clone();
+    let mut response = editor_with(ui, value, "", expression, 0.0, |ui, edit| {
+        let edit = if expression { edit } else { edit.font(egui::FontId::proportional(Tokens::get().font_label)) };
+        ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(id))
+    })
+    .2;
+    // An accepted completion rewrites the text after the editor answered: report it as a change.
+    if *value != before {
+        response.mark_changed();
+    }
+    response
+}
+
 fn editor_with(
     ui: &mut Ui,
     value: &mut String,
@@ -1476,7 +1529,7 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
     let row = label(ui).to_owned();
     let mut trigger = dropdown_menu_width(ui, id, text, Some(icon), false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
         for (index, (text, icon)) in options.iter().enumerate() {
-            let response = ui.selectable_label(*selected == index, dropdown_icon_text(text));
+            let response = ui.selectable_label(*selected == index, leading_icon_text(text));
             paint_dropdown_icon(ui, response.rect, icon);
             solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{text}"), response.rect);
             if response.clicked() {
@@ -1490,7 +1543,7 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
     trigger
 }
 
-fn dropdown_icon_text(text: &str) -> egui::text::LayoutJob {
+pub(super) fn leading_icon_text(text: &str) -> egui::text::LayoutJob {
     let t = Tokens::get();
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -1501,13 +1554,14 @@ fn dropdown_icon_text(text: &str) -> egui::text::LayoutJob {
     job
 }
 
-fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
+pub(super) fn leading_icon_rect(ui: &Ui, rect: egui::Rect) -> egui::Rect {
     let t = Tokens::get();
-    let rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + ui.spacing().button_padding.x + t.space_8, rect.center().y),
-        vec2(t.space_16, t.space_16),
-    );
-    crate::icons::paint_ink(ui.painter(), rect, icon, t.form_ink);
+    egui::Rect::from_center_size(egui::pos2(rect.left() + ui.spacing().button_padding.x + t.space_8, rect.center().y), vec2(t.space_16, t.space_16))
+}
+
+fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
+    let rect = leading_icon_rect(ui, rect);
+    crate::icons::paint_ink(ui.painter(), rect, icon, Tokens::get().form_ink);
     solidcraft_ui_registry::publish_rect(&format!("dialog:dropdown_icon:{icon}"), rect);
 }
 
@@ -1689,7 +1743,7 @@ fn dropdown_menu_width(
     } else {
         dimension(ui.available_width())
     };
-    let selected_text = if leading_icon.is_some() { egui::WidgetText::from(dropdown_icon_text(current)) } else { current.into() };
+    let selected_text = if leading_icon.is_some() { egui::WidgetText::from(leading_icon_text(current)) } else { current.into() };
     let widget = ui.make_persistent_id(egui::IdSalt::new(&id));
     let combo = egui::ComboBox::from_id_salt(id)
         .width(width)
@@ -2397,6 +2451,17 @@ fn edits_text(event: &egui::Event) -> bool {
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    let edits_only = options.off_endpoint || options.logarithmic;
+    slider_with_clamping(ui, value, range, options, edits_only)
+}
+
+pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    options: Slider,
+    edits_only: bool,
+) -> Response {
     if super::settings_search::suppress_chrome(ui) {
         return super::settings_search::hidden_response(ui);
     }
@@ -2425,8 +2490,7 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             .handle_shape(egui::style::HandleShape::Circle)
             .trailing_fill(false)
             .logarithmic(options.logarithmic);
-        if options.off_endpoint || options.logarithmic {
-            // View-dependent ranges and blur's step should only affect edited values.
+        if edits_only {
             widget = widget.clamping(egui::SliderClamping::Edits);
         }
         // The value box reads its text back when it loses the keyboard, and that text is the

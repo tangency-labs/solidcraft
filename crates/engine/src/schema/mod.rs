@@ -56,6 +56,7 @@ pub(crate) mod tests;
 
 // The contracts, by command file.
 pub mod align;
+pub mod annotation;
 pub mod appearance;
 pub mod apps;
 pub mod board_import;
@@ -70,6 +71,7 @@ pub mod component;
 pub mod component_link;
 pub mod config;
 pub mod construct;
+pub mod control_net;
 pub mod delete;
 pub mod diagnostics;
 pub mod documents;

@@ -147,6 +147,9 @@ pub struct Tool {
     /// The degree Control Point Spline draws at (#12323): the Degree row of the sketch palette's
     /// Feature Options, 3 (a cubic) unless changed there.
     pub spline_degree: u8,
+    /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398): Auto follows
+    /// the cursor; Aligned, Horizontal, or Vertical forces that constraint kind.
+    pub dimension_orientation: crate::dim_view::DimensionOrientation,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
@@ -222,6 +225,7 @@ impl Tool {
             arc_modes: false,
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
             spline_degree: 3,
+            dimension_orientation: Default::default(),
             preselected: false,
             finished: false,
             spline_handles: Vec::new(),
@@ -810,7 +814,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     // place-first flow (a distance, an angle between lines).
                     Some((id, _, midpoint_target)) if !typed && fresh(&tool, &id) => {
                         let picks = dimension_picks(&tool, id, midpoint.as_deref(), midpoint_target);
-                        match crate::dim_view::begin_live(app, picks.clone(), Some(pos)) {
+                        match crate::dim_view::begin_live(app, picks.clone(), Some(pos), tool.dimension_orientation) {
                             Ok(live) => {
                                 if !live {
                                     crate::dim_view::cancel();
@@ -843,14 +847,14 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     // second entity), its value takes the keyboard: D, click, type. A pick that
                     // doesn't keeps the place-first flow; placing reports why.
                     if curve || tool.picks.len() == 2 {
-                        let _ = crate::dim_view::begin_live(app, tool.picks.clone(), Some(pos));
+                        let _ = crate::dim_view::begin_live(app, tool.picks.clone(), Some(pos), tool.dimension_orientation);
                     }
                 }
             } else if !tool.picks.is_empty()
                 && let Some((at, _)) = sketch_point_at(app, proj, pos)
             {
                 crate::sketch_tools::clear_snap();
-                match crate::dim_view::begin_dimension(app, tool.picks.clone(), at) {
+                match crate::dim_view::begin_dimension(app, tool.picks.clone(), at, tool.dimension_orientation) {
                     Ok(()) => {
                         tool.picks.clear();
                         tool.point_picks.clear();
@@ -1362,7 +1366,7 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         if !tool.picks.contains(&id) && crate::dim_view::live() != Some(true) {
             tool.picks.push(id);
             if tool.picks.len() == 2 {
-                match crate::dim_view::begin_live(app, tool.picks.clone(), None) {
+                match crate::dim_view::begin_live(app, tool.picks.clone(), None, tool.dimension_orientation) {
                     Ok(true) => {}
                     Ok(false) => crate::dim_view::cancel(),
                     Err(error) => app.set_status(error, true),
@@ -1900,7 +1904,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         && let Some(sp) = to(*hp)
     {
         if !is_constraint_pick_tool(t) && pointer_ring_shown(t, sp) {
-            painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, stroke);
+            let cursor_stroke = if crate::sketch_tools::reference_snap_at(*hp) { Stroke::new(stroke.width, tk.sketch_projected) } else { stroke };
+            painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, cursor_stroke);
         }
         if snap.as_deref() == Some("Midpoint") && t.kind == Kind::HorizontalVertical {
             painter.circle_stroke(sp, 8.0, Stroke::new(2.0, tk.accent));

@@ -871,7 +871,8 @@ pub enum OffsetRefusal {
     },
     /// The offset of a face loses its surface's periodic seam, and the seam meets the face's
     /// boundary at `ends` ends on `rims` rims: the boundary is rebuilt only where the seam
-    /// meets one closed rim at two ends (solidcraft#22792). `face` is the face's index in the
+    /// meets one closed rim (an edge or a closed chain of edges) at two ends (solidcraft#22792).
+    /// `face` is the face's index in the
     /// body's record, where known.
     SeamIncidence {
         /// The face whose offset loses its seam.
@@ -1045,8 +1046,8 @@ impl std::fmt::Display for OffsetRefusal {
                 write!(
                     f,
                     " loses its surface's seam, which meets the face's boundary at {ends} {} on \
-                     {rims} {}: the boundary is rebuilt only where the seam meets one closed rim \
-                     at two ends",
+                     {rims} {}: the boundary is rebuilt only where the seam meets one closed rim, \
+                     an edge or a closed chain of edges, at two ends",
                     plural(*ends, "end", "ends"),
                     plural(*rims, "rim", "rims")
                 )

@@ -147,9 +147,12 @@ pub const LOCKS: &[Lock] = &[
 /// change to the file shows within a second. Locks `theme_follow` and the theme picker.
 pub const THEME_FILE: &str = "ThemeFile";
 
-/// Features that send data outside the organization and that its policy can turn off: the
-/// policy's value name (`REG_DWORD`, 0 turns the feature off, 1 leaves it on) and the feature.
-pub const ALLOWS: &[(&str, &str)] = &[("AllowEasyPrint", "easyprint"), ("AllowProblemReports", "problem_reports")];
+/// Features that send data outside the organization, or keep a copy of a design on the
+/// computer, and that its policy can turn off: the policy's value name (`REG_DWORD`, 0 turns the
+/// feature off, 1 leaves it on) and the feature. The host reads `crash_reports` before it installs
+/// crash capture (`solidcraft_engine::crash`).
+pub const ALLOWS: &[(&str, &str)] =
+    &[("AllowCrashReports", "crash_reports"), ("AllowEasyPrint", "easyprint"), ("AllowProblemReports", "problem_reports")];
 
 /// A preference's value, as a policy sets it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -173,6 +176,15 @@ pub const MAX_FEED_URL: usize = 2048;
 
 /// The longest organization name shown, in characters; a longer one is cut.
 pub const MAX_NAME: usize = 64;
+
+/// The folder SolidCraft writes its log in (`crate::log_file`), in place of
+/// `<data folder>/logs`: a `REG_SZ` or `REG_EXPAND_SZ` full path, in which each `%NAME%` is
+/// the environment variable `NAME` of the person running SolidCraft (`%LOCALAPPDATA%`,
+/// `%USERNAME%`). Mandatory only; it locks nothing.
+pub const LOG_FOLDER: &str = "LogFolder";
+
+/// The longest [`LOG_FOLDER`] read, in bytes; a longer one is not set.
+pub const MAX_LOG_FOLDER: usize = 4096;
 
 /// The macOS preference domain of the managed values: the app's bundle identifier.
 pub const MACOS_DOMAIN: &str = "io.tangencylabs.solidcraft";
@@ -215,6 +227,9 @@ pub struct Layer {
     /// [`ORGANIZATION_NAME`], cleaned: one line, no control or direction characters, at most
     /// [`MAX_NAME`] characters, never empty.
     pub organization: Option<String>,
+    /// [`LOG_FOLDER`] with its variables filled in: a full path on one line, at most
+    /// [`MAX_LOG_FOLDER`] bytes.
+    pub log_folder: Option<std::path::PathBuf>,
     /// [`SETTINGS_PROFILE`] paths, highest priority first (a lower layer's follows the higher
     /// one's, so [`apply_settings_profile`] can fall back when a file is unusable): each one
     /// line, no control characters, at most [`crate::theme_files::MAX_FOLLOW_PATH`] characters,
@@ -271,6 +286,13 @@ impl Layer {
                 on
             }
         };
+        let log_folder = get(LOG_FOLDER).and_then(|value| {
+            let folder = log_folder(&value);
+            if folder.is_none() {
+                log::warn!("policy: {LOG_FOLDER} is {value:?}, not a full path on one line with only variables that are set; ignored");
+            }
+            folder
+        });
         let update_check_hours = match get(UPDATE_CHECK_INTERVAL) {
             None => None,
             Some(Value::Number(hours)) if (MIN_CHECK_HOURS..=MAX_CHECK_HOURS).contains(&hours) => Some(hours),
@@ -304,7 +326,16 @@ impl Layer {
             }
             None => None,
         };
-        Layer { settings, allowed, usage_statistics, update_check_hours, organization: text(ORGANIZATION_NAME), update_feed_url, settings_profiles }
+        Layer {
+            settings,
+            allowed,
+            usage_statistics,
+            update_check_hours,
+            organization: text(ORGANIZATION_NAME),
+            log_folder,
+            update_feed_url,
+            settings_profiles,
+        }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -329,6 +360,7 @@ impl Layer {
             || self.organization.is_some()
             || !self.settings_profiles.is_empty()
             || self.update_feed_url.is_some()
+            || self.log_folder.is_some()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -351,6 +383,7 @@ impl Layer {
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
             update_check_hours: self.update_check_hours.or(under.update_check_hours),
             organization: self.organization.or(under.organization),
+            log_folder: self.log_folder.or(under.log_folder),
             settings_profiles,
             update_feed_url: self.update_feed_url.or(under.update_feed_url),
         }
@@ -418,6 +451,38 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
         (Kind::ThemeFile, Value::Text(text)) => crate::theme_files::follow_path(text).ok().filter(|path| !path.is_empty()).map(Setting::Text),
         _ => None,
     }
+}
+
+/// `value` as a [`LOG_FOLDER`], its variables taken from this process's environment.
+fn log_folder(value: &Value) -> Option<std::path::PathBuf> {
+    log_folder_in(value, &|name| std::env::var(name).ok())
+}
+
+/// `value` as a [`LOG_FOLDER`]: trimmed, each `%NAME%` replaced by `var(NAME)`, then a full
+/// path (a relative one would depend on where SolidCraft was started) without control
+/// characters, at most [`MAX_LOG_FOLDER`] bytes; None for anything else. A variable that is
+/// not set or is empty, a lone `%`, or a name with a separator in it is None, not a folder
+/// with `%` in its name: two people would share it.
+fn log_folder_in(value: &Value, var: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    let Value::Text(text) = value else { return None };
+    let text = text.trim();
+    if text.len() > MAX_LOG_FOLDER {
+        return None;
+    }
+    let mut parts = text.split('%');
+    let mut folder = parts.next().map(str::to_owned)?;
+    while let Some(name) = parts.next() {
+        // A name needs its closing `%`: the part after it is the text that follows.
+        let after = parts.next()?;
+        if name.is_empty() || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+            return None;
+        }
+        let set = var(name).filter(|value| !value.trim().is_empty())?;
+        folder.push_str(&set);
+        folder.push_str(after);
+    }
+    let path = std::path::Path::new(&folder);
+    (folder.len() <= MAX_LOG_FOLDER && !folder.chars().any(char::is_control) && path.is_absolute()).then(|| path.to_path_buf())
 }
 
 /// The preference `pref` of `p` (None: not one of [`LOCKS`]).
@@ -538,6 +603,11 @@ impl Policy {
     /// The administrator set a mandatory value: SolidCraft says it is managed.
     pub fn managed(&self) -> bool {
         self.mandatory.any()
+    }
+
+    /// The folder the administrator gave for SolidCraft's log, if any.
+    pub fn log_folder(&self) -> Option<&std::path::Path> {
+        self.mandatory.log_folder.as_deref()
     }
 
     /// The organization's name, when the administrator gave one.
@@ -1123,6 +1193,69 @@ mod tests {
         for nothing in [Value::Text(String::new()), Value::Text(" \n\u{200B} ".into()), Value::Number(1)] {
             assert_eq!(name(nothing), None);
         }
+    }
+
+    #[test]
+    fn the_log_folder_is_a_full_path_on_one_line_and_anything_else_is_not_set() {
+        let folder = |v: Value| layer(&[(LOG_FOLDER, v)]).log_folder;
+        let full = if cfg!(windows) { r"C:\ProgramData\ACME\SolidCraft logs" } else { "/var/log/acme/solidcraft" };
+        assert_eq!(folder(Value::Text(format!("  {full} "))).as_deref(), Some(std::path::Path::new(full)));
+        for hostile in [
+            Value::Text(String::new()),
+            Value::Text("  ".into()),
+            Value::Text("logs".into()),
+            Value::Text("../logs".into()),
+            Value::Text(format!("{full}\nother")),
+            Value::Text(format!("{full}\u{0}")),
+            Value::Text(format!("{full}{}", "x".repeat(MAX_LOG_FOLDER))),
+            Value::Number(1),
+        ] {
+            assert_eq!(folder(hostile.clone()), None, "{hostile:?}");
+        }
+        let json = serde_json::json!({ LOG_FOLDER: full }).to_string();
+        let set = Policy::from_json(&json);
+        assert_eq!(set.log_folder(), Some(std::path::Path::new(full)));
+        assert!(set.managed(), "a log folder alone makes the computer managed");
+        assert_eq!(set.locked(), Vec::<&str>::new(), "it locks no preference");
+        let recommended = serde_json::json!({ RECOMMENDED: { LOG_FOLDER: full } }).to_string();
+        assert_eq!(Policy::from_json(&recommended).log_folder(), None, "only a mandatory value moves the log");
+        let under = Policy::from_json(&json);
+        assert_eq!(Policy::default().or(under).log_folder(), Some(std::path::Path::new(full)), "the user's value when the machine sets none");
+    }
+
+    #[test]
+    fn a_log_folder_fills_in_each_variable_and_one_not_set_leaves_it_unset() {
+        let (local, data) =
+            if cfg!(windows) { (r"C:\Users\alice\AppData\Local", r"C:\ProgramData") } else { ("/home/alice/.local/share", "/var/lib") };
+        let var = |name: &str| match name {
+            "LOCALAPPDATA" => Some(local.to_owned()),
+            "PROGRAMDATA" => Some(data.to_owned()),
+            "USERNAME" => Some("alice".to_owned()),
+            "BLANK" => Some("  ".to_owned()),
+            _ => None,
+        };
+        let folder = |text: &str| log_folder_in(&Value::Text(text.into()), &var);
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(folder(&format!("%LOCALAPPDATA%{sep}ACME{sep}logs")), Some(std::path::PathBuf::from(format!("{local}{sep}ACME{sep}logs"))));
+        assert_eq!(folder(&format!(" %PROGRAMDATA%{sep}logs{sep}%USERNAME% ")), Some(std::path::PathBuf::from(format!("{data}{sep}logs{sep}alice"))));
+        for refused in [
+            "%NOT_SET%/logs".to_owned(),
+            format!("{data}{sep}%BLANK%"),
+            format!("{data}{sep}100%"),
+            format!("{data}{sep}%%"),
+            format!("{data}{sep}%USERNAME%{sep}%"),
+            format!("{data}{sep}a%b{sep}c%"),
+            "%USERNAME%/logs".to_owned(),
+            format!("%PROGRAMDATA%{sep}{}", "x".repeat(MAX_LOG_FOLDER)),
+            "%".repeat(MAX_LOG_FOLDER),
+        ] {
+            assert_eq!(folder(&refused), None, "{refused}");
+        }
+        let long = format!("{data}{sep}%USERNAME%");
+        let huge = |_: &str| Some("x".repeat(MAX_LOG_FOLDER));
+        assert_eq!(log_folder_in(&Value::Text(long), &huge), None, "the filled-in path is held to the same length");
+        let newline = |_: &str| Some("a\nb".to_owned());
+        assert_eq!(log_folder_in(&Value::Text(format!("{data}{sep}%USERNAME%")), &newline), None, "a variable can't add a second line");
     }
 
     #[test]
@@ -1861,6 +1994,7 @@ mod tests {
         let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
         let adml = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/en-US/solidcraft.adml"));
         for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([
+            LOG_FOLDER,
             ORGANIZATION_NAME,
             USAGE_STATISTICS,
             UPDATE_CHECK_INTERVAL,

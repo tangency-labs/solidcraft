@@ -6,9 +6,9 @@
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
 use crate::ui_kit::{Container, Surface};
+use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::geom::prelude::*;
@@ -1193,6 +1193,8 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                     // `Response::has_focus` is false while the window is not the focused one, which
                     // would drop a script's Enter (`ui.key`) sent from another window.
                     any_focused |= ui.memory(|m| m.has_focus(r.id)) || r.has_focus() || r.lost_focus() || focus;
+                    // A newly activated field receives focus inside this sizing pass too.
+                    // Preserve that request until the area becomes visible.
                     if (has_focus || (focus && i == 0)) && ui.is_sizing_pass() {
                         ui.ctx().data_mut(|d| d.insert_temp(refocus, Some(id)));
                     }
