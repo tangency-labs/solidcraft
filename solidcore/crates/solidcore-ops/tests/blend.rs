@@ -12786,23 +12786,28 @@ fn setbacks_that_cross_past_the_rim_s_curvature_are_retried_as_offsets_and_say_s
     }
 }
 
-/// A chamfer of setbacks whose chord would cut into the boss it lands on is not built on the
-/// setback path but as today's chamfer of offsets, and one that leaves the boss is (#13710). A plate (the box x -60..60,
-/// y 0..30, z 0..20) with a boss (the cylinder of radius R = 12.9034879 about the line x = 0,
-/// y = -c, c = 3.5383014, z 0..20) standing out of its front face y = 0: the concave edge is
-/// the line x = e = sqrt(R^2 - c^2), y = 0 (or its mirror image, x = -e). In each station plane (z = const) the plate's foot
-/// is p = (e + d1, 0) and the boss's is q, a chord d2 round the circle from the edge, the
-/// angle 2 asin(d2 / 2R) away. With 9 and 12 the line from q to p leaves the circle at q: the
-/// chamfer's section is the triangle of the edge, p and q less the circle's segment on the
-/// edge and q, and its material that over the 20 mm. With 12 and 15 the line from q towards
-/// p runs into the circle (q's outward normal makes an obtuse angle with p - q): that chamfer
-/// would gouge the boss, and the setback path does not build it (on this body it is refused
-/// before the station's gouge check, which `setback.rs`'s unit test and the SolidCraft
-/// kernel's carried-on boss chamfers pin), so it is today's, its offsets `(d2 - d1 cos a) / sin a` off the plate
-/// and `(d1 - d2 cos a) / sin a` off the boss at the edge's wedge a (cos a = c / R), its
-/// contacts the feet of the point that far from each.
+/// A two-distance chamfer of a boss's concave base edge keeps its feet at the asked distances
+/// from the edge, also where the line between them cuts into the boss (#13710, #25592). A plate
+/// (the box x -60..60, y 0..30, z 0..20) with a boss (the cylinder of radius R = 12.9034879
+/// about the line x = 0, y = -c, c = 3.5383014, z 0..20) standing out of its front face y = 0:
+/// the concave edge is the line x = e = sqrt(R^2 - c^2), y = 0 (or its mirror image, x = -e).
+/// In each station plane (z = const) the plate's foot is p = (e + d1, 0) and the boss's is q, a
+/// chord d2 round the circle from the edge, the angle t = 2 asin(d2 / 2R) away.
+///
+/// With 9 and 12 the line from q to p leaves the circle at q: the chamfer's section is the
+/// triangle of the edge, p and q less the circle's segment on the edge and q.
+///
+/// With 12 and 15 the line from q towards p runs into the circle (q's outward normal makes an
+/// obtuse angle with p - q) and leaves it again at r, between q and the edge. The setback path
+/// refuses it (`NoRoom(SetbacksChordIntoSupport)`) and the chain is retried as offsets, which
+/// on this exact section (a slide along the boss's axis) put the feet at the same p and q. The
+/// body's boundary in the section runs along the plate to p, along the chamfer's line to q and
+/// on round the boss away from the edge: the boss's cap between the line's q..r and the arc
+/// q..r lies on the far side of the chamfer's face and is cut off. The material added is the
+/// triangle outside the circle less that cap, which is again the triangle less the segment on
+/// the edge and q (the cap is the part of that segment outside the triangle).
 #[test]
-fn a_setback_chamfer_that_would_cut_into_its_boss_is_built_as_today_s() {
+fn a_two_distance_chamfer_on_a_boss_keeps_its_feet_where_its_line_cuts_the_boss() {
     all_fixes();
     let (big, c, h) = (12.90348790056394_f64, 3.538301415494109_f64, 20.0);
     let e = (big * big - c * c).sqrt();
@@ -12816,16 +12821,6 @@ fn a_setback_chamfer_that_would_cut_into_its_boss_is_built_as_today_s() {
         // q's outward normal against the chord back to p: positive where the chord leaves
         let leaves = (p.0 - q.0) * q.0 + (p.1 - q.1) * (q.1 + c);
         (triangle(p, q) - segment(turn), leaves > 0.0)
-    };
-    let offsets = |d1: f64, d2: f64| {
-        let (cos, sin) = (c / big, e / big);
-        let (rp, rb) = ((d2 - d1 * cos) / sin, (d1 - d2 * cos) / sin);
-        let oy = -rp + c;
-        let ox = ((big + rb).powi(2) - oy * oy).sqrt();
-        let p = (ox, 0.0);
-        let q = (ox * big / (big + rb), -c + oy * big / (big + rb));
-        let turn = a0 - det::atan2(q.1 + c, q.0);
-        triangle(p, q) - segment(turn)
     };
     for (d1, d2, gouges) in [(9.0, 12.0, false), (12.0, 15.0, true)] {
         let (area, leaves) = setbacks(d1, d2);
@@ -12844,7 +12839,7 @@ fn a_setback_chamfer_that_would_cut_into_its_boss_is_built_as_today_s() {
         chamfer_sides(&b, &[edge], &[front], d1, ChamferSecond::Distance(d2)).unwrap();
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{d1} and {d2}: {report:?}");
-        let want = h * if gouges { offsets(d1, d2) } else { area };
+        let want = h * area;
         let added = volume(&b) - before;
         assert!(
             rel(added, want) < 1e-7,
