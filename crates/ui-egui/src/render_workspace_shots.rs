@@ -22,7 +22,7 @@ pub(super) enum ImageSource {
 }
 
 pub(super) fn completed_shot_job(app: &SolveApp, shot: &str) -> Option<JobId> {
-    app.session.doc.render.setups.get(shot)?;
+    let camera = app.session.doc.render.setups.get(shot)?.camera;
     // Retention is oldest first. Never substitute either the global selection or
     // an unrelated job after eviction; only consider explicit shot associations.
     app.render_workspace
@@ -30,7 +30,11 @@ pub(super) fn completed_shot_job(app: &SolveApp, shot: &str) -> Option<JobId> {
         .retained
         .iter()
         .rev()
-        .find(|image| image.shot.as_deref() == Some(shot) && app.session.render_job_handle(image.frame.job).is_ok())
+        .find(|image| {
+            image.shot.as_deref() == Some(shot)
+                && app.render_workspace.thumbnails.completed_after_delete(app.session.uid, shot, image.frame.job.serial)
+                && app.session.render_job_handle(image.frame.job).ok().is_some_and(|handle| handle.captured_camera() == camera)
+        })
         .map(|image| image.frame.job)
 }
 
@@ -148,10 +152,12 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         save = response.clicked();
         for name in app.session.doc.render.setups.keys() {
             let active = name == &app.render_workspace.view.name;
+            let source = image_source(app, name);
+            let provisional_label = (source == Some(ImageSource::Provisional)).then(|| format!("{name} · {}", tr!(app, "render.result_provisional")));
             let response = ui_kit::thumbnail_choice(
                 ui,
                 &format!("shot:{name}"),
-                name,
+                provisional_label.as_deref().unwrap_or(name),
                 ui_kit::ThumbnailChoice {
                     texture: app.render_workspace.thumbnails.texture(name),
                     selected: active,
@@ -167,7 +173,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
             if response.clicked() {
                 chosen = Some(name.clone());
             }
-            let source = image_source(app, name);
+            let response = if let Some(label) = provisional_label { response.backing_on_hover_text(label) } else { response };
             if let Some(picked) = ui_kit::Menu::context_items(&response, &shot_menu(app, name, source)) {
                 match picked.id.as_str() {
                     "render.shot.remove" => delete = Some(name.clone()),

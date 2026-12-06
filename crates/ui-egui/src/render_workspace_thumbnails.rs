@@ -50,6 +50,7 @@ pub(super) struct Cache {
     pending: Option<Pending>,
     provisional: BTreeMap<(u64, String), Provisional>,
     provisional_order: u64,
+    deleted_through: BTreeMap<(u64, String), u64>,
 }
 #[derive(Clone)]
 struct Provisional {
@@ -94,8 +95,15 @@ impl Cache {
         }
     }
 
-    pub(super) fn forget_shot(&mut self, owner: u64, name: &str) {
-        self.provisional.remove(&(owner, name.to_owned()));
+    pub(super) fn forget_shot(&mut self, owner: u64, name: &str, through: u64) {
+        let key = (owner, name.to_owned());
+        self.provisional.remove(&key);
+        let boundary = self.deleted_through.entry(key).or_default();
+        *boundary = (*boundary).max(through);
+    }
+
+    pub(super) fn completed_after_delete(&self, owner: u64, shot: &str, serial: u64) -> bool {
+        self.deleted_through.get(&(owner, shot.to_owned())).is_none_or(|through| serial > *through)
     }
 
     pub fn show(&mut self, names: Vec<String>, ctx: &egui::Context) {
@@ -179,16 +187,8 @@ pub(super) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
             // Deleting or renaming a shot cannot leave an image for a
             // different setup under that label. Only use a result captured
             // from the saved camera; CAD fill remains the empty-take state.
-            let result = app
-                .render_workspace
-                .view
-                .retained
-                .iter()
-                .filter(|r| r.shot.as_ref() == Some(name))
-                .filter(|r| {
-                    app.session.render_job_handle(r.frame.job).ok().and_then(|h| h.status().ok()).is_some_and(|s| s.request.camera == setup.camera)
-                })
-                .max_by_key(|r| r.frame.job.serial);
+            let result = super::shots::completed_shot_job(app, name)
+                .and_then(|job| app.render_workspace.view.retained.iter().find(|image| image.frame.job == job));
             if let Some(result) = result {
                 key.revision = 0;
                 key.scene = 0;

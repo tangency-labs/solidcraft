@@ -686,6 +686,10 @@ impl JobHandle {
     pub fn completed_duration(&self) -> Result<Option<std::time::Duration>> {
         self.0.data.lock().map(|data| data.completed_duration).map_err(|_| JobError::new(ErrorCode::Internal, "render duration lock poisoned"))
     }
+    /// The immutable camera captured at submission, without cloning status resources.
+    pub fn captured_camera(&self) -> solidcraft_viewport::Camera {
+        self.0.request.camera
+    }
     pub fn status(&self) -> Result<JobStatus> {
         let data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
         Ok(JobStatus {

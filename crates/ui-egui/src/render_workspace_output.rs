@@ -169,7 +169,17 @@ fn perform_action(app: &mut SolveApp, action: PendingAction) -> Result<(), Strin
         }
         PendingAction::Remove(name) => {
             app.run("render.shot.remove", json!({"name":name,"expected_revision":app.session.revision}))?;
-            app.render_workspace.thumbnails.forget_shot(app.session.uid, &name);
+            let through = app
+                .render_workspace
+                .view
+                .retained
+                .iter()
+                .filter(|result| result.shot.as_deref() == Some(name.as_str()))
+                .map(|result| result.frame.job.serial)
+                .chain(app.render_workspace.view.job.filter(|_| app.render_workspace.view.job_shot.as_ref() == Some(&name)).map(|job| job.serial))
+                .max()
+                .unwrap_or(0);
+            app.render_workspace.thumbnails.forget_shot(app.session.uid, &name, through);
             if name == app.render_workspace.view.name {
                 app.render_workspace.view.name = app.session.doc.render.setups.keys().next().cloned().unwrap_or_else(|| "Studio".into());
                 setups::load(app);
