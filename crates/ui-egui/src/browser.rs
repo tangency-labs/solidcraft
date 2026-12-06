@@ -41,11 +41,12 @@ pub(crate) fn rows_start_open(app: &SolveApp) -> bool {
     !app.preferences.browser_rows_start_closed
 }
 
-/// Whether the Browser follows the 3D view: a body picked there opens the Browser down to its row
-/// (#3005), and the rows above what is selected or under the pointer are marked (#3009). It does
-/// while the rows start open; while they start closed, only Find in Browser opens them.
-fn follows_view(app: &SolveApp) -> bool {
-    rows_start_open(app)
+/// Whether the Browser follows the 3D view: a body or placement picked there opens the Browser
+/// down to its row (#3005), and the rows above what is selected or under the pointer are marked
+/// (#3009). It always does: "Browser rows start closed" only decides how rows are first drawn,
+/// and no longer stops picks from revealing their row (#25420).
+fn follows_view(_app: &SolveApp) -> bool {
+    true
 }
 
 /// Whether the Browser tree panel is open now. The panel layout holds the effective state (a
@@ -1849,6 +1850,7 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
     vec![
         ("hide-sketches-folder", "prefs.browser_hide_sketches_folder", app.preferences.browser_hide_sketches_folder),
         ("hide-construction-folder", "prefs.browser_hide_construction_folder", app.preferences.browser_hide_construction_folder),
+        ("hide-features-folder", "prefs.browser_hide_features_folder", app.preferences.browser_hide_features_folder),
         ("history-without-folder", "prefs.browser_history_without_folder", app.preferences.browser_history_without_folder),
         ("fold-other-components", "prefs.browser_fold_other_components", app.preferences.browser_fold_other_components),
     ]
@@ -1867,6 +1869,7 @@ pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String
     let setting = match action {
         "hide-sketches-folder" => "browser_hide_sketches_folder",
         "hide-construction-folder" => "browser_hide_construction_folder",
+        "hide-features-folder" => "browser_hide_features_folder",
         "history-without-folder" => "browser_history_without_folder",
         "fold-other-components" => "browser_fold_other_components",
         _ => {

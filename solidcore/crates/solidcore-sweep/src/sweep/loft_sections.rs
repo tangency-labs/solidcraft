@@ -55,8 +55,14 @@
 //! they pair among themselves, so a section keeps as many as the section with more, not the
 //! vertices of every section paired before it), starts the pairing at the
 //! first section with a feature, starts a section that is one smooth run at its point nearest the
-//! start of the section it is paired with, and gives the runs to [`runs`], which joins each into
-//! one curve at the speed its pieces meet with.
+//! start of the section it is paired with (or, where the walls from there would fold through
+//! themselves and the start of another does not, at the start whose walls turn least,
+//! [`folds`]), and gives the runs to [`runs`], which joins each into one curve at the speed its
+//! pieces meet with.
+//!
+//! **Folds.** Two sections in parallel planes whose ruled walls, paired as matched, would fold
+//! through themselves are refused ([`SweepFailure::LoftWallsFold`]): the skin would build a wall
+//! that passes through itself.
 //!
 //! **Connectors and rails.** A connector is a point on every section the walls must join: each
 //! point is a vertex of its section, and the vertices between two connectors pair as they would
@@ -78,6 +84,7 @@ use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, Seg2, H2};
 
+mod folds;
 pub mod handles;
 pub mod open;
 pub mod points;
@@ -3204,6 +3211,17 @@ fn match_runs(
         });
         givens.push(given);
     }
+    // Each section's plane, its loop placed in space.
+    let planes: Vec<folds::Placed> = sections
+        .iter()
+        .zip(&wound)
+        .map(|(s, w)| folds::Placed {
+            origin: s.origin,
+            x: w.x,
+            y: w.y,
+        })
+        .collect();
+    let placed = |k: usize| planes.get(k).copied();
     // The connectors' and rails' points, checked; each connector's point a pinned vertex (the
     // frames stay those of the loops as given).
     let backs: Vec<bool> = wound.iter().map(|w| w.back).collect();
@@ -3284,7 +3302,20 @@ fn match_runs(
                     l = r;
                     pair_starts = true;
                 } else if let Some(at) = before {
-                    l = started_nearest(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
+                    let near = nearest_place(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
+                    // Where the walls from the nearest start would fold through themselves
+                    // between two smooth sections whose starts the skin keeps, the start
+                    // whose walls turn least (`folds`).
+                    let unfolded = neighbour.and_then(|q| {
+                        let other = done.get(q)?.as_ref()?;
+                        let (there, here) = (placed(q)?, placed(k)?);
+                        let smooth = (1..other.segs.len()).all(|i| !other.is_hard(i));
+                        (smooth && there.parallel(&here))
+                            .then(|| folds::unfolded_start(other, &there, &l, &here, near))
+                            .flatten()
+                    });
+                    let (e, t) = unfolded.unwrap_or(near);
+                    l = started_at(&l, e, t).ok_or_else(unpaired)?;
                     pair_starts = true;
                 }
                 if let Some(h) = l.hard.first_mut() {
@@ -3466,6 +3497,21 @@ fn match_runs(
     for (_, t) in &mut out {
         t.rotate_left(start);
     }
+    // Two sections in parallel planes are skinned as matched, by ruled walls: walls that would
+    // fold through themselves are refused, not built (`folds`). Rails make the walls of their
+    // own.
+    if let ([(i, a), (j, b)], true) = (out.as_slice(), guides.is_empty()) {
+        if let (Some(pa), Some(pb)) = (placed(*i), placed(*j)) {
+            if pa.parallel(&pb) && folds::walls_fold(a, &pa, b, &pb, &joins) {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftWallsFold {
+                        section: (*i).min(*j),
+                    },
+                ));
+            }
+        }
+    }
     let shown = shown_connectors(sections, &wound, &out, count);
     Ok(LoftMatch {
         sections: out
@@ -3582,10 +3628,10 @@ fn nearest_closely(s: &Seg2, p: Vec2) -> (f64, f64) {
     (t, d(t))
 }
 
-/// The closed loop `l` (one smooth run) started at its point nearest the plane point `q`: the
-/// first of equal nearest points (within rounding of its size) along it from its own start, cut
-/// there unless it is a vertex (or within [`MIN_EDGE`] of one along the loop).
-fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
+/// The segment and parameter of the closed loop `l` (one smooth run) nearest the plane point
+/// `q`: the first of equal nearest points (within rounding of its size) along it from its own
+/// start; [`started_at`] starts it there.
+fn nearest_place(l: &Traced, q: Vec2) -> Option<(usize, f64)> {
     let size = extent(&l.segs).max(1.0);
     let mut best: Option<(usize, f64, f64)> = None;
     for (e, s) in l.segs.iter().enumerate() {
@@ -3595,7 +3641,7 @@ fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
         }
     }
     let (e, t, _) = best?;
-    started_at(l, e, t)
+    Some((e, t))
 }
 
 /// The closed loop `l` started at the parameter `t` of its segment `e`: cut there unless it is
