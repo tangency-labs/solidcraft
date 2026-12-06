@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """brep-bench on this checkout, on the kernel the router asks first (local, not CI).
 
-    python3 scripts/dev/brep-bench.py BENCH KERNEL [--case PREFIX] [--timeout S] [--check]
+    python3 scripts/dev/brep-bench.py BENCH KERNEL [--case PREFIX] [--timeout S] [--skip CASE]... [--check]
 
 BENCH is a checkout of brep-bench (https://github.com/bmander/brep-bench, MIT OR Apache-2.0),
 KERNEL `solidcore` or a kernel the router builds in (`loopback`). This is the brep-bench row
@@ -23,6 +23,10 @@ KERNEL is. Compare two runs case by case (`--compare A.json B.json`) to see what
 changed.
 
 --check only checks that the runner builds against this checkout.
+
+--skip CASE (`fill/coons-patch-of-four-lines`, repeatable) leaves that case's implementation out
+of the runner: for a case written to an older SolidCraft API that no longer builds here (the
+runner pins a release). The bench then reports it as not run.
 """
 
 import json
@@ -76,7 +80,7 @@ def rewrite_manifest(path, kernel):
     open(path, "w", encoding="utf-8").write(text)
 
 
-def prepare(bench, kernel):
+def prepare(bench, kernel, skip=()):
     """A copy of the bench whose SolidCraft runner builds against this checkout."""
     out = os.path.join(ROOT, "target", "brep-bench", kernel)
     if os.path.isdir(out):
@@ -94,6 +98,12 @@ def prepare(bench, kernel):
     os.makedirs(os.path.join(out, "results"), exist_ok=True)
     runner = os.path.join(out, "kernels", "solidcraft")
     rewrite_manifest(os.path.join(runner, "Cargo.toml"), kernel)
+    for case in skip:
+        category, _, name = case.partition("/")
+        source = os.path.join(runner, "src", "cases", category, name.replace("-", "_") + ".rs")
+        if not os.path.isfile(source):
+            sys.exit(f"brep-bench: --skip {case}: the runner has no {os.path.relpath(source, runner)}")
+        os.remove(source)
     # The runner's Cargo.lock pins the release's crates: let cargo resolve this checkout's.
     lock = os.path.join(runner, "Cargo.lock")
     if os.path.exists(lock):
@@ -165,7 +175,7 @@ def main(argv):
         usage(f"no kernel {kernel!r} built into the router (have {', '.join(FEATURES)})")
     if not os.path.isfile(os.path.join(bench, "kernels", "solidcraft", "Cargo.toml")):
         usage(f"{bench} is not a brep-bench checkout with a SolidCraft runner")
-    case, timeout, check = "", 60.0, False
+    case, timeout, check, skip = "", 60.0, False, []
     it = iter(opts)
     for o in it:
         if o == "--case":
@@ -174,9 +184,11 @@ def main(argv):
             timeout = float(next(it, "60"))
         elif o == "--check":
             check = True
+        elif o == "--skip":
+            skip.append(next(it, ""))
         else:
             usage(f"unknown option {o}")
-    out, runner, _ = prepare(bench, kernel)
+    out, runner, _ = prepare(bench, kernel, skip)
     build(runner, out)
     if check:
         print("brep-bench: the runner builds against this checkout")
