@@ -1590,10 +1590,15 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
-    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt; absent
-    /// when its solids came in as one Import feature.
+    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
+    /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
+    /// absent when its solids came in alone as one Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    /// A FreeCAD file only, with `history`: the ids of the features the rebuild added (with
+    /// `sketches`, the sketches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_added: Option<Vec<u64>>,
     /// A KiCad PCB opened from a project file: the board file that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_path: Option<String>,
