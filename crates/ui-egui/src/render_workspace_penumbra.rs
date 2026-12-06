@@ -147,11 +147,15 @@ fn default_route(app: &SolveApp) -> Option<DefaultRoute> {
         return None;
     }
     Some(match &app.render_workspace.penumbra_host {
+        // Headless and software-window configurations do not provision a native
+        // adapter. Honour the desktop's existing previous-driver-crash guard.
+        PathHost::NotStarted if app.render_workspace.setup_key.is_none() || app.render_workspace.setup_crashed() => DefaultRoute::Existing,
         PathHost::NotStarted | PathHost::Preparing(..) => DefaultRoute::Preparing,
         PathHost::Ready(host)
             if host.is_available()
                 && host.descriptor().is_ok_and(|descriptor| {
-                    descriptor.profiles.iter().any(|profile| profile.features.contains(&solidcraft_engine::render::RenderFeature::Progressive))
+                    descriptor.availability == solidcraft_engine::render::Availability::Available
+                        && descriptor.profiles.iter().any(|profile| profile.features.contains(&solidcraft_engine::render::RenderFeature::Progressive))
                 }) =>
         {
             DefaultRoute::Penumbra
@@ -249,6 +253,8 @@ mod tests {
         let method = h.app.render_workspace.view.method;
         let before = h.app.session.doc.clone();
         let history = (h.app.session.revision, h.app.session.undo.len());
+        assert!(super::super::single_image_params(&h.app).is_ok(), "an adapter-less app retains its ordinary route");
+        h.app.render_workspace.setup_key = Some("Test GPU".into());
         assert!(super::super::single_image_params(&h.app).is_err(), "wait while host capability is unknown");
         h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(false))).unwrap());
         let ordinary = super::super::image_params(&h.app).expect("existing CPU route available");
