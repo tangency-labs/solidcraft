@@ -1152,7 +1152,8 @@ fn imports_past_the_naming_limit_are_not_read_ahead_for_nothing() {
     // PartA goes: the design's components change, so nothing is taken as the last evaluation left
     // it, and PartB and PartC replay their kept changes without their files being read again.
     doc.remove_component_tree(comp_a).unwrap();
-    let work = counted(|| model.evaluate(&doc));
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
     assert!(model.results.iter().all(|r| r.error.is_none()));
     assert_eq!(work.imports_read, 0, "PartB and PartC replay: {work:?}");
     assert_eq!(work.imports_prefetched, 0, "and are not read ahead for nothing: {work:?}");
@@ -1185,7 +1186,8 @@ fn an_insert_past_the_naming_limit_reads_no_import_ahead() {
     assert!(crate::naming::past_limit(&model.results[model.results.len() - 2].state), "PartD stands past the naming limit");
 
     doc.body_components.insert("BlockD".into(), comp_d);
-    let placed = counted(|| model.evaluate(&doc));
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let placed = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
     assert!(model.results.iter().all(|r| r.error.is_none()));
     assert_eq!(placed.imports_read, 0, "every import replays its kept change: {placed:?}");
     assert_eq!(placed.imports_prefetched, 0, "and none is read ahead for nothing: {placed:?}");
@@ -1212,7 +1214,8 @@ fn an_import_held_for_its_feature_is_not_read_ahead() {
     // PartA goes: PartB and PartC move up the timeline, so neither is taken as the last evaluation
     // left it, and both replay their held changes without their files being read again.
     doc.remove_component_tree(comp_a).unwrap();
-    let work = counted(|| model.evaluate(&doc));
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
     assert!(model.results.iter().all(|r| r.error.is_none()));
     assert_eq!(work.imports_read, 0, "PartB and PartC replay: {work:?}");
     assert_eq!(work.imports_prefetched, 0, "and are not read ahead for nothing: {work:?}");

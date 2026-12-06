@@ -71,28 +71,35 @@ impl PrefetchedComponents {
 
 #[cfg(test)]
 thread_local! {
-    /// Forces [`available_cores`] to return 1 on this thread so tests can compare parallel cold
-    /// evaluation against an otherwise identical sequential run (with caching still enabled).
-    static FORCE_SEQUENTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Forces [`available_cores`] to return this many cores on this thread: 1 so tests can compare
+    /// parallel cold evaluation against an otherwise identical sequential run (with caching still
+    /// enabled), or more so tests of the work done ahead of the timeline run it on any machine.
+    static FORCED_CORES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Runs `f` with [`available_cores`] giving `cores` on this thread.
 #[cfg(test)]
-fn without_parallel<R>(f: impl FnOnce() -> R) -> R {
-    let prev = FORCE_SEQUENTIAL.with(|flag| flag.replace(true));
-    struct Restore(bool);
+pub(super) fn with_cores<R>(cores: usize, f: impl FnOnce() -> R) -> R {
+    let prev = FORCED_CORES.with(|forced| forced.replace(Some(cores)));
+    struct Restore(Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            FORCE_SEQUENTIAL.with(|flag| flag.set(self.0));
+            FORCED_CORES.with(|forced| forced.set(self.0));
         }
     }
     let _restore = Restore(prev);
     f()
 }
 
+#[cfg(test)]
+fn without_parallel<R>(f: impl FnOnce() -> R) -> R {
+    with_cores(1, f)
+}
+
 pub(super) fn available_cores() -> usize {
     #[cfg(test)]
-    if FORCE_SEQUENTIAL.with(std::cell::Cell::get) {
-        return 1;
+    if let Some(cores) = FORCED_CORES.with(std::cell::Cell::get) {
+        return cores;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
