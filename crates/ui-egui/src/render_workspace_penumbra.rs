@@ -172,7 +172,7 @@ fn request_for_automatic_shot(app: &SolveApp) -> Result<Value, String> {
             params["seed"] = json!(progressive.seed);
         }
         if let Some(hdr) = options.hdr {
-            if app.session.doc.render.resources.get(hdr.resource).is_none() {
+            if app.session.doc.render.resources.get(&hdr.resource).is_none() {
                 return Err(tr!(app, "render.hdr_resource_missing").to_string());
             }
             params["environment"] = json!({
