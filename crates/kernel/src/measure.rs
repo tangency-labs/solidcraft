@@ -127,12 +127,11 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // duplicating SMLib work on clones of the same body.
         let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = *slot {
+        if let Some(cached) = slot.values {
             cached
         } else {
-            let computed = integrate(b)?;
-            *slot = Some(computed);
-            computed
+            *slot = integrate(b)?;
+            slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
         }
     };
     if let Some(cell) = &b.volume
@@ -145,18 +144,17 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 }
 
 /// SMLib's integration of `b`: its `(volume, area, centroid)`, and its inertia about the centroid
-/// kept in `b.inertia` for [`measure_inertia`]. The caller holds `b.mass`'s lock, so another
-/// thread asking for either waits for this one instead of integrating again.
-fn integrate(b: &Body) -> Result<(f64, f64, Vec3)> {
+/// for [`measure_inertia`] when the volume is positive and the tensor finite. The caller holds
+/// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
+/// either waits for this one instead of integrating again.
+fn integrate(b: &Body) -> Result<crate::body::MassKept> {
     let m = crate::guard("SMLib mass properties", || {
         b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::KernelError::smlib("SMLib mass properties", e))
     })?;
     let tensor = m.inertia_tensor();
-    if m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite()) {
-        *b.inertia.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tensor);
-    }
+    let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;
-    Ok((m.volume, m.area, Vec3::new(x, y, z)))
+    Ok(crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia })
 }
 
 /// The inertia tensor of `b` about its centre of mass at unit density (mm⁵; world axes, row by
@@ -174,17 +172,15 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
     if !b.caches_smlib_mass() {
         return Ok(None);
     }
-    // `b.mass` first, then `b.inertia`, as [`measure_mass`] takes them.
     let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let kept = *b.inertia.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if kept.is_some() {
-        return Ok(kept);
+    if slot.inertia.is_some() {
+        return Ok(slot.inertia);
     }
     // Not integrated yet, or its values seeded from a saved cache that keeps no inertia.
-    let computed = integrate(b)?;
-    *slot = Some(computed);
-    let kept = *b.inertia.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    kept.map(Some).ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material, or its integration is not finite".into()))
+    *slot = integrate(b)?;
+    slot.inertia
+        .map(Some)
+        .ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material, or its integration is not finite".into()))
 }
 
 /// Measure every body in `bodies` in parallel on desktop (serially in the browser build or for a
@@ -915,15 +911,15 @@ mod tests {
     fn mass_properties_are_cached_per_record_and_reset_on_move() {
         let post = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
         let clone = post.clone();
-        assert!(post.mass.lock().unwrap().is_none());
+        assert!(post.mass.lock().unwrap().values.is_none());
         let first = measure_mass(&post).unwrap();
-        assert!(clone.mass.lock().unwrap().is_some());
+        assert!(clone.mass.lock().unwrap().values.is_some());
         let second = measure_mass(&clone).unwrap();
         assert_eq!(first.volume.to_bits(), second.volume.to_bits());
         assert_eq!(first.area.to_bits(), second.area.to_bits());
         assert_eq!(first.centroid, second.centroid);
         let moved = transform(&post, Vec3::new(12.0, -4.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-        assert!(moved.mass.lock().unwrap().is_none(), "moved body must compute its own centroid");
+        assert!(moved.mass.lock().unwrap().values.is_none(), "moved body must compute its own centroid");
         let m = measure_mass(&moved).unwrap();
         assert!((m.centroid - (first.centroid + Vec3::new(12.0, -4.0, 3.0))).len() < 1e-9);
     }
@@ -949,11 +945,11 @@ mod tests {
         let post = cylinder(Vec3::ZERO, Vec3::Z, r, h).unwrap();
         let clone = post.clone();
         let inertia = measure_inertia(&post).unwrap().unwrap();
-        assert!(clone.mass.lock().unwrap().is_some(), "one integration fills the mass too");
+        assert!(clone.mass.lock().unwrap().values.is_some(), "one integration fills the mass too");
         assert_eq!(measure_inertia(&clone).unwrap(), Some(inertia));
         near(inertia, [side, side, axial]);
         let moved = transform(&post, Vec3::new(1e5, -2e5, 5e4), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2).unwrap();
-        assert!(moved.inertia.lock().unwrap().is_none(), "a moved body integrates its own");
+        assert!(moved.mass.lock().unwrap().inertia.is_none(), "a moved body integrates its own");
         near(measure_inertia(&moved).unwrap().unwrap(), [side, axial, side]);
         let positions = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
         let mesh = crate::mesh_body(&positions, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
