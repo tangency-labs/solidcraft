@@ -862,6 +862,7 @@ impl ContactGeometry {
     /// placement, a move in which no point of a pair goes further than the pair's gap keeps it clear.
     /// Only clear placements are measured, so no intersection is asked to tell touching bodies from
     /// overlapping ones within its tolerance. `place` puts `s` at a fraction; `s` stands at `bracket.hi`.
+    /// A budget that runs out is an error ([`ran_out`]): of the way, only `bracket.lo` is known clear.
     ///
     /// Of flat parts only the layers that met are measured (a part lying on another has no gap to it,
     /// and still a way to go), so the way there is searched for others that met before.
@@ -889,7 +890,9 @@ impl ContactGeometry {
             match self.met_before(&mut stand, (lo.clone(), rest.clone()), &watched, &hits, &mut looks, spent) {
                 Ok(None) => return Ok((rest.t, hits)),
                 Ok(Some((way, met))) => ((lo, hi), hits) = (way, met),
-                // Out of a budget, or a pair could not be decided: nothing past `lo` is known clear.
+                // Out of a budget: the drive's to report, as at a sample.
+                Err(e) if ran_out(&e).is_some() => return Err(e),
+                // A pair could not be decided: nothing past `lo` is known clear.
                 Err(_) => return Ok((lo.t, hits)),
             }
         }

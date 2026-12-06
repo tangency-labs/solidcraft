@@ -628,3 +628,75 @@ fn what_is_too_far_away_or_too_large_is_refused() {
     let usable = |s: Seg2| Layer::new(0.0, 1.0, vec![Region2 { outer: Loop2 { segs: vec![s] }, holes: Vec::new() }]).is_usable();
     assert!(usable(arc(0.9e6)) && !usable(arc(1.1e6)) && !usable(Seg2::Line { a: Vec2::ZERO, b: Vec2::new(f64::NAN, 0.0) }));
 }
+
+/// A round boss 0.00005 high on each broad face of a plate 100 m long, where a millionth of a
+/// millimetre per metre of the body merges levels 0.0001 apart: a probe 0.00004 into the top boss,
+/// deeper than a touch, is not taken for clear.
+#[test]
+fn bosses_a_hair_high_on_a_very_long_plate_are_not_lost() {
+    let base = plate(rect(0.0, 0.0, 100_000.0, 20.0), Vec::new(), 0.0, 10.0);
+    let body = joined(&joined(&base, &round(10.0, 10.0, 5.0, 10.0, 10.000_05)), &round(10.0, 10.0, 5.0, -0.000_05, 0.0));
+    let probe = plate(rect(8.0, 8.0, 4.0, 4.0), Vec::new(), 10.000_01, 15.0);
+    let (ob, op) = (outlines(&body), outlines(&probe));
+    let said = FlatPair::new(&ob, &IDENTITY, &op, &IDENTITY).map(|p| p.overlap(TOUCH));
+    assert!(!matches!(said, Some(Some(ref m)) if m.is_empty()), "{said:?}, levels {:?}", layers_along_z(&body));
+}
+
+/// Two discs of radius 100 m, one turned 8e-10 rad out of the other's plane (within what reads as
+/// parallel) and 0.00004 above it at the centre: 100 m out, the turn takes its rim 0.00008 lower,
+/// 0.00004 into the other, deeper than a touch. Not decided clear.
+#[test]
+fn a_turn_too_small_to_read_is_not_taken_as_none_across_a_large_outline() {
+    let disc = outlines(&round(0.0, 0.0, 100_000.0, 0.0, 10.0));
+    let at = turned(Vec3::new(0.0, 0.0, 10.000_04), 8e-10, 0.0);
+    let said = FlatPair::new(&disc, &IDENTITY, &disc, &at).map(|p| p.overlap(TOUCH));
+    assert!(!matches!(said, Some(Some(ref m)) if m.is_empty()), "{said:?}");
+    // Parallel, the same discs are decided as before.
+    let level = FlatPair::new(&disc, &IDENTITY, &disc, &shift(0.0, 0.0, 10.000_04)).expect("flat").overlap(TOUCH);
+    assert_eq!(level.map(|m| m.is_empty()), Some(true));
+}
+
+/// A pin in the bore of a plate 4 x 4 x 1, with the touch band the engine gives there (a millionth of
+/// the plate's size, less than the depth of an overlap): 0.00001 wider than the bore is a touch, 0.00005 is
+/// an overlap, and 0.00001 narrower is clear.
+#[test]
+fn a_pin_a_touch_wider_than_its_bore_is_no_overlap() {
+    let v = Vec2::new;
+    let touch = 1e-6 * 4.0_f64.hypot(4.0).hypot(1.0);
+    let layer = |outer: Loop2, holes: Vec<Loop2>| Layer::new(0.0, 1.0, vec![Region2 { outer, holes }]);
+    let plate = layer(rect(0.0, 0.0, 4.0, 4.0), vec![Loop2::circle(v(2.0, 2.0), 0.5).reversed()]);
+    for (radius, hit) in [(0.500_01, false), (0.500_05, true), (0.499_99, false)] {
+        let pin = layer(Loop2::circle(v(2.0, 2.0), radius), Vec::new());
+        assert_eq!(pair::overlap(&plate, &pin, touch), Some(hit), "{radius}");
+        assert_eq!(pair::overlap(&pin, &plate, touch), Some(hit), "{radius}, the other way round");
+    }
+}
+
+/// Two plates 10 x 4 with a bore away from the corner, one moved corner into corner of the other: by
+/// 0.00003 each way its corner is that deep in the other, deeper than a touch; by 0.00001 it is not.
+#[test]
+fn plates_corner_into_corner_overlap_once_deeper_than_a_touch() {
+    let part = plate(rect(0.0, 0.0, 10.0, 4.0), vec![Loop2::circle(Vec2::new(3.0, 2.0), 0.5)], 0.0, 5.0);
+    for (depth, hit) in [(3e-5, true), (1e-5, false)] {
+        let at = shift(10.0 - depth, 4.0 - depth, 1.0);
+        let said = outlines_say(&part, &part, &at);
+        eprintln!("corner {depth}: outlines {said}, solids {:?}", shared_volume(&part, &part, &at));
+        assert_eq!(said, hit, "{depth}");
+    }
+}
+
+/// Two round walls about one centre 0.000008 apart, a wall that thin: a section that shows one of
+/// them does not show both. A wall in two faces of one radius shows in one loop.
+#[test]
+fn one_loop_does_not_stand_for_two_walls_a_hair_apart() {
+    let c = Vec2::ZERO;
+    let circle = |radius: f64| Trace { lo: 0.0, hi: 10.0, of: Mark::Circle { center: c, radius } };
+    let (outer, inner) = (Loop2::circle(c, 5.0), Loop2::circle(c, 5.0 - 8e-6).reversed());
+    let section = |loops: Vec<Loop2>| Layer::new(0.0, 10.0, loops.into_iter().map(|outer| Region2 { outer, holes: Vec::new() }).collect());
+    let walls = [circle(5.0), circle(5.0 - 8e-6)];
+    let ring = Layer::new(0.0, 10.0, vec![Region2 { outer: outer.clone(), holes: vec![inner.clone()] }]);
+    assert!(is_whole(&ring, 5.0, &walls));
+    assert!(!is_whole(&section(vec![outer.clone()]), 5.0, &walls), "without the inner wall");
+    assert!(!is_whole(&section(vec![inner]), 5.0, &walls), "without the outer wall");
+    assert!(is_whole(&section(vec![outer]), 5.0, &[circle(5.0), circle(5.0)]), "one wall in two faces");
+}

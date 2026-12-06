@@ -384,6 +384,13 @@ fn a_flat_and_a_round_part_stop_one_drive_whichever_is_first() {
         let (value, stopped) = drive(&mut s, json!(-30));
         // Short of contact, never past it.
         assert!(stopped && value > want - 2e-5 && value < want + tol, "{front}: {value}");
+        // Where both are in the wall, the box is found on its outlines and the ball on the solids.
+        let g = super::ContactGeometry::new(&s).unwrap();
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        drive(&mut s, json!(-10));
+        let mut flat: Vec<bool> = g.overlaps(&s, &mut super::Spent::default(), true).unwrap().iter().map(super::Overlap::is_flat).collect();
+        flat.sort_unstable();
+        assert_eq!(flat, [false, true], "{front}");
     }
 }
 
@@ -504,5 +511,62 @@ fn flat_parts_past_the_outlines_budget_stop_on_their_solids() {
         let (t, hits) = g.first_contact(&mut s, &mut place, super::Bracket { lo: 0.0, hi: 1.0, hits }, &mut spent).unwrap();
         let gap = 10.0 - 15.0 * t;
         assert!(hits.len() == 1 && gap > -1e-9 && gap < 1e-4, "{compared}: {gap}");
+    }
+}
+
+/// A box `from` to `to` along x and `z`, 10 wide from y = 0, made by `operation`.
+fn slab(from: f64, to: f64, z: [f64; 2], operation: &str) -> (&'static str, Value) {
+    ("solid.box", json!({"length": to - from, "width": 10, "height": z[1] - z[0], "corner": [from, 0, z[0]], "operation": operation}))
+}
+
+/// The rib of [`a_lug_stops_at_a_rib_passed_between_two_samples`] (0.4 from the lug, both 0.5 thick)
+/// as a body of its own: the drive samples a quarter of its thickness apart, finds the lug in it, and
+/// stops there, 0.4 along, not at the wall after 1.7.
+#[test]
+fn a_lug_stops_at_a_rib_of_its_own() {
+    let mut s = Session::default();
+    let hole = |x: f64| ("solid.cylinder", json!({"radius": 1, "height": 30, "base": [x, 5, 0], "operation": "cut"}));
+    let rib = -9.6;
+    part(
+        &mut s,
+        "Frame",
+        &[slab(1.7, 20.0, [0.0, 20.0], "new"), slab(-20.0, 20.0, [20.0, 30.0], "join"), hole(15.0), slab(rib, rib + 0.5, [11.0, 20.0], "new")],
+    );
+    part(&mut s, "Bar", &[slab(-20.0, 0.0, [0.0, 10.0], "new"), slab(-10.5, -10.0, [10.0, 19.0], "join"), hole(-15.0)]);
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Frame", "Bar");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    assert_eq!((g.bodies.len(), g.step), (3, 0.125));
+    let (value, stopped) = drive(&mut s, json!(10));
+    let bands = (0.4 - value) / (2600_f64.sqrt() * 1e-6);
+    assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+}
+
+/// The stepped plug of [`a_stepped_plug_stops_on_its_flange`] closed in on with the outlines' budget
+/// spent at the sample and the intersections' too: the search of the way there runs out of work,
+/// which the drive is told, instead of a contact where it started.
+#[test]
+fn running_out_of_work_on_the_way_to_a_contact_is_no_contact() {
+    let mut s = Session::default();
+    let pocket = json!({"length": 20, "width": 20, "height": 8, "corner": [10, 10, 12], "operation": "cut"});
+    part(&mut s, "Block", &[("solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0]})), ("solid.box", pocket)]);
+    let flange = json!({"length": 30, "width": 30, "height": 5, "corner": [5, 5, 31], "operation": "join"});
+    part(&mut s, "Plug", &[("solid.box", json!({"length": 19, "width": 19, "height": 6, "corner": [10.5, 10.5, 25]})), ("solid.box", flange)]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Block", "Plug");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    // From where it stands to 15 down, 4 past the flange's contact.
+    let mut place = |s: &mut Session, t: f64| {
+        run(s, "joint.drive", json!({"joint": "Joint", "value": -30.0 * t}));
+    };
+    place(&mut s, 0.5);
+    let frames = g.frames(&s).unwrap();
+    let compared: usize = g.pairs.iter().filter_map(|(a, b, ..)| g.flat_pair((*a, *b), &frames)).map(|p| p.compared()).sum();
+    let mut spent = super::Spent { compared: super::MAX_COMPARED - compared, intersections: super::MAX_INTERSECTIONS };
+    let hits = g.overlaps(&s, &mut spent, true).unwrap();
+    assert_eq!(hits.iter().map(super::Overlap::is_flat).collect::<Vec<_>>(), [true]);
+    let found = g.first_contact(&mut s, &mut place, super::Bracket { lo: 0.0, hi: 0.5, hits }, &mut spent);
+    match found {
+        Err(e) => assert_eq!(super::ran_out(&e), Some("intersections"), "{e}"),
+        Ok((t, hits)) => panic!("a contact at {t} with {}", hits.len()),
     }
 }

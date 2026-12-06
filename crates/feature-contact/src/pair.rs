@@ -5,7 +5,7 @@ use solidcraft_math::prelude::*;
 use solidcraft_math::{ArcMap, Rigid3};
 
 use crate::segments::{Boxed, MEET, area, box_gap, clearance, distance, inside, meetings};
-use crate::{Layer, Outline, PARALLEL, parallel};
+use crate::{Layer, Outline, PARALLEL, READ, parallel};
 
 /// How deep a boundary has to go into the other part to be an overlap (mm). The kernel's exact
 /// intersections find no shared volume in a contact less deep than about this. Parts placed touching,
@@ -47,6 +47,12 @@ impl<'a> FlatPair<'a> {
             b.iter().position(|ob| parallel(n, at_b.vector(ob.plane.normal()))).map(|ib| (ia, ib))
         })?;
         let (a, b) = (a.get(ia)?, b.get(ib)?);
+        // `b` is placed as if square to `a`'s plane: off by the turn between the two, times how far it
+        // reaches, which has to stay within what an outline is read to.
+        let turn = at_a.vector(a.plane.normal()).cross(at_b.vector(b.plane.normal())).len();
+        if turn * b.reach > READ {
+            return None;
+        }
         let b_segs: usize = b.layers.iter().map(|l| l.segs.len()).sum();
         if a.layers.iter().map(|l| l.segs.len()).sum::<usize>().saturating_mul(b_segs) > MAX_COMPARED {
             return None;
@@ -134,8 +140,14 @@ pub(crate) fn overlap(a: &Layer, b: &Layer, touch: f64) -> Option<bool> {
     if thickness(a, b) <= DEPTH {
         return Some(false);
     }
-    if boundary_distance(a, b) > touch {
-        return Some(one_in_other(a, b));
+    let apart = boundary_distance(a, b);
+    if apart > touch {
+        // A boundary inside the other part, all of it more than `DEPTH` in, is an overlap; one that may
+        // be less deep is looked at as one that meets the other boundary.
+        let within = one_in_other(a, b);
+        if !within || apart > DEPTH {
+            return Some(within);
+        }
     }
     // The boundary of a shared region is made of pieces of the two boundaries, each between two points
     // where they meet and inside the other outline or along its boundary: one point of each tells.
@@ -188,11 +200,17 @@ fn one_in_other(a: &Layer, b: &Layer) -> bool {
 }
 
 /// Whether a piece of the boundary `from`, cut where it meets the boundary `into`, shows that the two
-/// share area: it runs inside the other part, or along its boundary on the same side. `beside` is how
+/// share area: it runs inside the other part, or along its boundary on the same side; or whether a
+/// corner of `from` lies more than `DEPTH` inside the other part. `beside` is how
 /// far into its own part a piece that runs along the other boundary is looked at. `None`: unsure.
 fn enters(from: &[Boxed], into: &[Boxed], beside: f64) -> Option<bool> {
     let mut unsure = false;
     for (s, bounds) in from {
+        // A corner further in than a touch: the pieces either side of it may be too short to show it.
+        let corner = s.start();
+        if clearance(corner, into) > DEPTH && inside(corner, into) {
+            return Some(true);
+        }
         let mut cuts = vec![0.0, 1.0];
         for (t, other) in into {
             if box_gap(bounds, other) <= MEET {

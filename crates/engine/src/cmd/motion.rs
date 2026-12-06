@@ -792,13 +792,24 @@ fn drive_with_contact_within(
                 // Where `s` stands, and the solve that put it there.
                 let mut last = None;
                 let mut place = |s: &mut Session, t: f64| last = Some((t, set(s, t)));
-                let (lo, hits) = cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent)?;
-                sol = match last {
-                    Some((t, solved)) if t == lo => solved,
-                    _ => set(s, lo),
-                };
-                let (a, b) = hits.first().map(|h| (h.a.clone(), h.b.clone())).unwrap_or_default();
-                stopped = Some(json!({"a": a, "b": b, "fraction": lo}));
+                match cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent) {
+                    // A check closing in ran out: the drive stops at the last clear sample, as when one
+                    // of the samples runs out.
+                    Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
+                        ran = contact_sweep::ran_out(&e);
+                        budget_lo = Some(lo);
+                        sol = set(s, lo);
+                    }
+                    found => {
+                        let (lo, hits) = found?;
+                        sol = match last {
+                            Some((t, solved)) if t == lo => solved,
+                            _ => set(s, lo),
+                        };
+                        let (a, b) = hits.first().map(|h| (h.a.clone(), h.b.clone())).unwrap_or_default();
+                        stopped = Some(json!({"a": a, "b": b, "fraction": lo}));
+                    }
+                }
             } else if let Some(lo) = budget_lo {
                 sol = set(s, lo);
             } else {

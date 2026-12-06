@@ -43,6 +43,9 @@ const MAX_REACH: f64 = 1e6;
 pub struct Outline {
     plane: Plane,
     layers: Vec<Layer>,
+    /// How far its outlines reach from the origin in the plane, and its levels from the plane, put
+    /// together: turning the plane by an angle moves no point of the part further than this times it.
+    reach: f64,
 }
 
 /// The part between two levels, the same section from one to the other.
@@ -157,11 +160,21 @@ fn traces(body: &Body, surfaces: &[FaceSurface], plane: &Plane) -> Option<Vec<Tr
 /// walls, or is the circle of one round wall, and no other loop runs through the same place.
 fn is_whole(layer: &Layer, level: f64, traces: &[Trace]) -> bool {
     const NEAR: f64 = 10.0 * READ;
-    traces.iter().filter(|t| t.lo <= level && level <= t.hi).all(|t| match t.of {
+    let crossed: Vec<&Trace> = traces.iter().filter(|t| t.lo <= level && level <= t.hi).collect();
+    // The radii of the other round walls about a centre: an arc that shows one of them shows only the
+    // one it is nearest to. (A wall in several faces has one radius.)
+    let others = |c: Vec2, r: f64| {
+        crossed.iter().filter_map(move |t| match t.of {
+            Mark::Circle { center, radius } if center.dist(c) <= NEAR && (radius - r).abs() > READ => Some(radius),
+            _ => None,
+        })
+    };
+    crossed.iter().all(|t| match t.of {
         Mark::Foot(p) => clearance(p, &layer.segs) <= NEAR,
-        Mark::Circle { center: c, radius: r } => {
-            layer.segs.iter().any(|(s, _)| matches!(s, Seg2::Arc { center, radius, .. } if center.dist(c) <= NEAR && (radius - r).abs() <= NEAR))
-        }
+        Mark::Circle { center: c, radius: r } => layer.segs.iter().any(|(s, _)| {
+            matches!(s, Seg2::Arc { center, radius, .. } if center.dist(c) <= NEAR && (radius - r).abs() <= NEAR
+                && others(c, r).all(|o| (radius - o).abs() > (radius - r).abs()))
+        }),
     })
 }
 
@@ -178,10 +191,13 @@ fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outli
             _ => return None,
         }
     }
+    // Caps a rounding error apart are at one level. Past a metre that error may be more than a section
+    // is read to, and caps further apart than that, but too near to tell apart, leave the body unread:
+    // a boss lost between them could be deeper than a touch.
     let same = 1e-9 * body.size().max(1.0);
     levels.sort_by(f64::total_cmp);
-    levels.dedup_by(|x, y| (*x - *y).abs() <= same);
-    if levels.len() > MAX_LEVELS {
+    levels.dedup_by(|x, y| (*x - *y).abs() <= same.min(READ));
+    if levels.len() > MAX_LEVELS || levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same)) {
         return None;
     }
     let traces = traces(body, surfaces, &plane)?;
@@ -199,7 +215,10 @@ fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outli
             layers.push(layer);
         }
     }
-    (!layers.is_empty()).then_some(Outline { plane, layers })
+    let far = |x: f64, y: f64| x.abs().max(y.abs());
+    let across = layers.iter().flat_map(|l| &l.segs).map(|(_, b)| far(b.min.x, b.max.x).hypot(far(b.min.y, b.max.y)));
+    let reach = across.fold(0.0, f64::max) + levels.iter().fold(0.0, |most: f64, h| most.max(h.abs()));
+    (!layers.is_empty()).then_some(Outline { plane, layers, reach })
 }
 
 #[cfg(test)]
