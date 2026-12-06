@@ -615,14 +615,20 @@ fn convert_tolerance(param: ToleranceParam, kind: &DimensionKind, units: &str, c
         return Err(bad(cmd, "a set shows each target's number, never a tolerance"));
     }
     let is_angle = kind.is_angle();
+    let tol = tolerance_in(param, is_angle, units);
+    tol.validate(is_angle).map_err(|why| bad(cmd, why))?;
+    Ok(tol)
+}
+
+/// `param` from `units` (or degrees for an angle) in internal units (mm, or radians): the one
+/// reading of a tolerance a drawing dimension and a sketch dimension share.
+pub(super) fn tolerance_in(param: ToleranceParam, is_angle: bool, units: &str) -> DimensionTolerance {
     let to_internal = |v: f64| if is_angle { v.to_radians() } else { v / unit_scale(units).0 };
-    let tol = match param {
+    match param {
         ToleranceParam::PlusMinus(p) => DimensionTolerance::PlusMinus { plus: to_internal(p.plus), minus: to_internal(p.minus) },
         ToleranceParam::Limits(l) => DimensionTolerance::Limits { upper: to_internal(l.upper), lower: to_internal(l.lower) },
         ToleranceParam::Fit(f) => DimensionTolerance::Fit { fit: f.fit },
-    };
-    tol.validate(is_angle).map_err(|why| bad(cmd, why.to_string()))?;
-    Ok(tol)
+    }
 }
 
 /// The drag `set` asks for, if any: one point, given without the `offset_mm` and `text` it sets.

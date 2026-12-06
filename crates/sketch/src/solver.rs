@@ -5345,6 +5345,9 @@ mod typed_dimension_tests {
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
         let rep = solve(&mut sk);
         assert!(rep.ok(), "{rep:?}");

@@ -2211,6 +2211,9 @@ EOF
                 driven: false,
                 driven_param: None,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
         }
         *s.doc_mut() = doc;
