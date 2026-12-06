@@ -674,6 +674,95 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     assert!(model.state().bodies[0].body.size() > size, "the patch reaches the moved corner");
 }
 
+/// A pipe along curves of a sketch of its own part reads that sketch and the bodies it cuts or
+/// joins (a new body: none), as an extrude of such a sketch does (#27046). A change before it in
+/// another part leaves it as it was. Every pipe was built again after any change before it.
+#[test]
+fn a_pipe_keeps_its_result_when_a_feature_before_it_changes() {
+    let mut doc = Document::new("Pipe");
+    let other_part = doc.add_component(Some("Other"), 0).unwrap();
+    block(&mut doc, "Other", Vec3::new(40.0, 0.0, 0.0), [5.0; 3]);
+    let other = doc.features[0].id;
+    doc.feature_mut(other).unwrap().component = other_part;
+    // The pipe's part is placed away from the origin, so its path is mapped into the part's frame.
+    let cable_part = doc.add_component(Some("Cable"), 0).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.component == cable_part).unwrap().transform = rigid(Vec3::new(0.0, 50.0, 5.0), Vec3::ZERO, Vec3::Z, 0.3);
+    // A line, an arc and a line, tangent where they meet.
+    let mut path = Sketch::new();
+    let start = path.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let bend = path.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+    let first = path.add_line_pts(start, bend, None).unwrap();
+    let arc = path.add_arc(Vec2::new(20.0, 10.0), Vec2::new(20.0, 0.0), Vec2::new(30.0, 10.0), [None, Some(bend), None], None).unwrap();
+    let arc_end = path.points.len() - 1;
+    let end = path.add_point(Vec2::new(30.0, 30.0), None).unwrap();
+    let last = path.add_line_pts(arc_end, end, None).unwrap();
+    let curves = [first, arc, last].iter().map(|&c| path.curves[c].id.clone()).collect();
+    let path_sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: path }, None).unwrap();
+    doc.feature_mut(path_sketch).unwrap().component = cable_part;
+    let pipe = doc
+        .add_feature(
+            FeatureKind::Pipe {
+                path_sketch: path_sketch.into(),
+                path: curves,
+                path_body: None,
+                path_edges: Vec::new(),
+                diameter: "4".into(),
+                wall: Some("1".into()),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let f = doc.feature_mut(pipe).unwrap();
+    f.component = cable_part;
+    f.body_names = vec!["Cable".into()];
+    // Each body's name, volume and face names, to compare with what a fresh evaluation makes.
+    let shape = |m: &Model| -> Vec<(String, i64, Vec<String>)> {
+        let mut bodies: Vec<_> = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64, (*crate::naming::face_names(b)).clone()))
+            .collect();
+        bodies.sort();
+        bodies
+    };
+    let fresh = |doc: &Document| {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        shape(&m)
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().bodies.len(), 2);
+    let cable = |m: &Model| shape(m).into_iter().find(|b| b.0 == "Cable").unwrap().1;
+
+    // The block in the other part grows: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(other).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the block");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The block goes: nothing is built again.
+    doc.feature_mut(other).unwrap().suppressed = true;
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 0);
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // Its path gets longer: the sketch and the pipe are built again.
+    doc.sketch_mut(path_sketch).unwrap().points[end].pos = Vec2::new(30.0, 40.0);
+    let volume = cable(&model);
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the sketch and the pipe");
+    assert!(model.result(pipe).unwrap().error.is_none());
+    assert!(cable(&model) > volume, "the pipe follows its longer path");
+    assert_eq!(shape(&model), fresh(&doc));
+}
+
 /// A sketch's own colour (#18115): a design saved without one reads and saves as before, and a
 /// colour given to one sketch is read back from the file on that sketch only.
 #[test]
@@ -12682,5 +12771,297 @@ fn bench_multibody_cut_join_eval_scaling() {
         cold_counts.body_searches,
         cold_counts.kept_before_scanned,
         helper_counts.body_searches,
+    );
+}
+
+/// RAII guard for [`super::JOINED_TOOLS_LIMIT`] so panics in a test never leak a custom limit to
+/// other tests on the same thread.
+struct JoinedToolsLimitGuard(usize);
+
+impl JoinedToolsLimitGuard {
+    fn set(limit: usize) -> Self {
+        let prev = super::JOINED_TOOLS_LIMIT.with(|l| {
+            let old = l.get();
+            l.set(limit);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for JoinedToolsLimitGuard {
+    fn drop(&mut self) {
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(self.0));
+    }
+}
+
+/// Evaluate a plate + seed hole, then append `pattern` and measure the pattern evaluation's work,
+/// body volume, face count, and sorted persistent face names under `limit`.
+fn run_hole_pattern_case(
+    base: serde_json::Value,
+    hole_spec: serde_json::Value,
+    pattern_spec: serde_json::Value,
+    limit: usize,
+) -> (f64, usize, Vec<String>, Counts) {
+    let _guard = JoinedToolsLimitGuard::set(limit);
+    let mut doc = Document::new("cbore-pattern");
+    doc.add_feature(serde_json::from_value(base).unwrap(), Some("Plate")).unwrap();
+    let hole = doc.add_feature(serde_json::from_value(hole_spec).unwrap(), Some("Hole")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let mut pat = pattern_spec;
+    if let Some(obj) = pat.as_object_mut() {
+        obj.insert("features".into(), serde_json::json!([hole]));
+    }
+    doc.add_feature(serde_json::from_value(pat).unwrap(), Some("Pattern")).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let body = &st.bodies[0];
+    let mut names = crate::naming::face_names(body).to_vec();
+    names.sort();
+    (disc_volume(&model), body.body.face_count(), names, work)
+}
+
+/// Rectangular patterns of counterbored and countersunk holes batch disjoint copies per tool slot
+/// (all counterbores/countersinks, then all bores) and match unbatched sequential subtraction in
+/// volume, face count, and persistent face names (#19378).
+#[test]
+fn rectangular_counterbore_and_countersink_hole_patterns_batch_per_slot() {
+    let plate = serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "100", "width": "100", "height": "10"});
+    let rect_4x4 = serde_json::json!({
+        "type": "pattern",
+        "pattern": {
+            "type": "rectangular",
+            "dir1": [1, 0, 0], "count1": "4", "spacing1": "20",
+            "dir2": [0, 1, 0], "count2": "4", "spacing2": "20"
+        }
+    });
+    // Counterbore: bore d=4 (r=2), cbore d=8 (r=4) x depth 3 through 10 mm plate (16 holes total).
+    let cb_hole = serde_json::json!({
+        "type": "hole", "position": [15, 15, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "3"}
+    });
+    let (v_batch, f_batch, n_batch, w_batch) = run_hole_pattern_case(plate.clone(), cb_hole.clone(), rect_4x4.clone(), super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run_hole_pattern_case(plate.clone(), cb_hole, rect_4x4.clone(), 1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools, w_batch.apart_unions, w_batch.miss_intersects), (1, 2, 0, 0), "{w_batch:?}");
+    assert_eq!(w_batch.hole_tools, 1, "pattern reuses one counterbore template: {w_batch:?}");
+    let one_cb = std::f64::consts::PI * (2.0 * 2.0 * 10.0 + (4.0 * 4.0 - 2.0 * 2.0) * 3.0);
+    let expected_cb = 100_000.0 - 16.0 * one_cb;
+    assert!((v_batch - expected_cb).abs() < 1e-4 * one_cb, "{v_batch} vs {expected_cb}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * expected_cb, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+
+    // Countersink: bore d=4 (r=2), csink d=8 (r=4) at 90 deg through 10 mm plate (16 holes total).
+    let cs_hole = serde_json::json!({
+        "type": "hole", "position": [15, 15, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "countersink", "cs_diameter": "8", "cs_angle": "90 deg"}
+    });
+    let (v_batch, f_batch, n_batch, w_batch) = run_hole_pattern_case(plate.clone(), cs_hole.clone(), rect_4x4.clone(), super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run_hole_pattern_case(plate, cs_hole, rect_4x4, 1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools, w_batch.apart_unions, w_batch.miss_intersects), (1, 2, 0, 0), "{w_batch:?}");
+    assert_eq!(w_batch.hole_tools, 1, "pattern reuses one countersink template: {w_batch:?}");
+    // Frustum from r=4 to r=2 over height h=2 adds PI*h/3*(4^2 + 4*2 + 2^2) - PI*2^2*2 to the bore.
+    let frustum_extra = std::f64::consts::PI * 2.0 / 3.0 * (16.0 + 8.0 + 4.0) - std::f64::consts::PI * 4.0 * 2.0;
+    let one_cs = std::f64::consts::PI * 4.0 * 10.0 + frustum_extra;
+    let expected_cs = 100_000.0 - 16.0 * one_cs;
+    assert!((v_batch - expected_cs).abs() < 1e-3 * one_cs, "{v_batch} vs {expected_cs}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * expected_cs, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+}
+
+/// Circular patterns of counterbored and countersunk holes (both wide bolt circles with disjoint
+/// AABBs and tight bolt circles whose diagonal AABBs overlap) batch per tool slot and match
+/// sequential subtraction identically (#19378).
+#[test]
+fn circular_counterbore_and_countersink_hole_patterns_batch_per_slot() {
+    let disc = serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": "50", "height": "10"});
+    let circ_12 = serde_json::json!({
+        "type": "pattern",
+        "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "12", "angle": "360 deg"}
+    });
+    // Wide bolt circle (R = 35): counterbore AABBs are all mutually disjoint (0 apart_unions).
+    let cb_wide = serde_json::json!({
+        "type": "hole", "position": [35, 0, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "3"}
+    });
+    let (v_batch, f_batch, n_batch, w_batch) = run_hole_pattern_case(disc.clone(), cb_wide.clone(), circ_12.clone(), super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run_hole_pattern_case(disc.clone(), cb_wide, circ_12.clone(), 1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools, w_batch.apart_unions, w_batch.miss_intersects), (1, 2, 0, 0), "{w_batch:?}");
+    let disc_v = std::f64::consts::PI * 2500.0 * 10.0;
+    let one_cb = std::f64::consts::PI * (4.0 * 10.0 + 12.0 * 3.0);
+    let expected = disc_v - 12.0 * one_cb;
+    assert!((v_batch - expected).abs() < 1e-3 * one_cb, "{v_batch} vs {expected}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * expected, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+
+    // Tight bolt circle (R = 20): chord 10.35 mm > cb_diameter 8 mm (disjoint cylinders), while
+    // adjacent copies near 45° have overlapping AABBs (dx = dy = 7.32 < 8), exercising exact-shape
+    // disjointness per slot.
+    let cb_tight = serde_json::json!({
+        "type": "hole", "position": [20, 0, 10], "direction": [0, 0, -1], "diameter": "3.5",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "3"}
+    });
+    let (v_batch, f_batch, n_batch, w_batch) = run_hole_pattern_case(disc.clone(), cb_tight.clone(), circ_12.clone(), super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run_hole_pattern_case(disc.clone(), cb_tight, circ_12.clone(), 1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools, w_batch.apart_unions, w_batch.miss_intersects), (1, 2, 1, 0), "{w_batch:?}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * v_seq, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+
+    // Circular countersink pattern (R = 30).
+    let cs_circ = serde_json::json!({
+        "type": "hole", "position": [30, 0, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "countersink", "cs_diameter": "8", "cs_angle": "90 deg"}
+    });
+    let (v_batch, f_batch, n_batch, w_batch) = run_hole_pattern_case(disc.clone(), cs_circ.clone(), circ_12.clone(), super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run_hole_pattern_case(disc, cs_circ, circ_12, 1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools, w_batch.miss_intersects), (1, 2, 0), "{w_batch:?}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * v_seq, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+}
+
+/// When patterned counterbore copies actually intersect each other (rectangular or circular),
+/// slot batching falls back to the original interleaved sequential order and matches `limit = 1`
+/// identically (#19378).
+#[test]
+fn overlapping_counterbore_hole_pattern_falls_back_to_sequential() {
+    // Rectangular: cb_diameter 10 mm on 8 mm pitch (counterbores overlap by 2 mm; bores d=4 are apart).
+    let plate = serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "100", "width": "40", "height": "10"});
+    let cb_rect = serde_json::json!({
+        "type": "hole", "position": [20, 20, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "counterbore", "cb_diameter": "10", "cb_depth": "3"}
+    });
+    let rect_overlap = serde_json::json!({
+        "type": "pattern",
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "4", "spacing1": "8"}
+    });
+    let (v_batch, f_batch, n_batch, w_batch) = run_hole_pattern_case(plate.clone(), cb_rect.clone(), rect_overlap.clone(), super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run_hole_pattern_case(plate, cb_rect, rect_overlap, 1);
+    assert_eq!(w_batch.cut_tools, 6, "3 overlapping copies fall back to 6 sequential tools: {w_batch:?}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * v_seq, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+
+    // Circular: R = 12, 12 copies -> chord 6.21 mm < cb_diameter 8 mm (adjacent counterbores overlap).
+    let disc = serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": "30", "height": "10"});
+    let cb_circ = serde_json::json!({
+        "type": "hole", "position": [12, 0, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "3"}
+    });
+    let circ_overlap = serde_json::json!({
+        "type": "pattern",
+        "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "12", "angle": "360 deg"}
+    });
+    let (v_batch, f_batch, n_batch, w_batch) = run_hole_pattern_case(disc.clone(), cb_circ.clone(), circ_overlap.clone(), super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run_hole_pattern_case(disc, cb_circ, circ_overlap, 1);
+    assert_eq!(w_batch.cut_tools, 22, "11 overlapping copies fall back to 22 sequential tools: {w_batch:?}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * v_seq, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+}
+
+/// A multi-point sketch counterbored hole also batches per tool slot (all counterbores, then all
+/// bores) and matches sequential subtraction identically (#19378).
+#[test]
+fn multi_point_counterbore_hole_batches_per_slot() {
+    let run = |limit: usize| {
+        let _guard = JoinedToolsLimitGuard::set(limit);
+        let mut doc = Document::new("multi-point-cbore");
+        block(&mut doc, "Plate", Vec3::ZERO, [120.0, 40.0, 10.0]);
+        let mut sk = Sketch::new();
+        let ids: Vec<String> = (0..6)
+            .map(|i| {
+                let idx = sk.add_point(Vec2::new(15.0 + 18.0 * i as f64, 20.0), None).unwrap();
+                sk.points[idx].id.clone()
+            })
+            .collect();
+        let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "10 mm".into() };
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "4",
+            "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "3"},
+            "points": {"sketch": sketch, "ids": ids},
+        }))
+        .unwrap();
+        doc.add_feature(hole_kind, Some("Holes")).unwrap();
+        let work = counted(|| model.evaluate(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        let state = model.state();
+        let body = &state.bodies[0];
+        let mut names = crate::naming::face_names(body).to_vec();
+        names.sort();
+        (disc_volume(&model), body.body.face_count(), names, work)
+    };
+    let (v_batch, f_batch, n_batch, w_batch) = run(super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _) = run(1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools, w_batch.apart_unions), (1, 2, 0), "{w_batch:?}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * v_seq, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+}
+
+/// A+B benchmark comparing sequential (`JOINED_TOOLS_LIMIT = 1`) vs per-slot batched counterbore
+/// hole patterns on a 6x6 rectangular grid (35 copies = 70 tools) and a 24-copy circular pattern
+/// (23 copies = 46 tools) (#19378).
+#[test]
+#[ignore = "benchmark"]
+fn bench_counterbore_hole_patterns_rect_6x6_and_circular_24() {
+    let plate = serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "160", "width": "160", "height": "10"});
+    let rect_hole = serde_json::json!({
+        "type": "hole", "position": [20, 20, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "3"}
+    });
+    let rect_6x6 = serde_json::json!({
+        "type": "pattern",
+        "pattern": {
+            "type": "rectangular",
+            "dir1": [1, 0, 0], "count1": "6", "spacing1": "20",
+            "dir2": [0, 1, 0], "count2": "6", "spacing2": "20"
+        }
+    });
+    let t0 = std::time::Instant::now();
+    let (v_seq_r, f_seq_r, n_seq_r, _) = run_hole_pattern_case(plate.clone(), rect_hole.clone(), rect_6x6.clone(), 1);
+    let seq_rect_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t1 = std::time::Instant::now();
+    let (v_bat_r, f_bat_r, n_bat_r, w_bat_r) = run_hole_pattern_case(plate, rect_hole, rect_6x6, super::MAX_JOINED_TOOLS);
+    let bat_rect_ms = t1.elapsed().as_secs_f64() * 1e3;
+    assert_eq!((w_bat_r.cut_tools, w_bat_r.apart_unions), (4, 0), "{w_bat_r:?}");
+    assert!((v_bat_r - v_seq_r).abs() < 1e-6 * v_seq_r);
+    assert_eq!(f_bat_r, f_seq_r);
+    assert_eq!(n_bat_r, n_seq_r);
+
+    let disc = serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": "60", "height": "10"});
+    let circ_hole = serde_json::json!({
+        "type": "hole", "position": [40, 0, 10], "direction": [0, 0, -1], "diameter": "4",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "3"}
+    });
+    let circ_24 = serde_json::json!({
+        "type": "pattern",
+        "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "24", "angle": "360 deg"}
+    });
+    let t2 = std::time::Instant::now();
+    let (v_seq_c, f_seq_c, n_seq_c, _) = run_hole_pattern_case(disc.clone(), circ_hole.clone(), circ_24.clone(), 1);
+    let seq_circ_ms = t2.elapsed().as_secs_f64() * 1e3;
+    let t3 = std::time::Instant::now();
+    let (v_bat_c, f_bat_c, n_bat_c, w_bat_c) = run_hole_pattern_case(disc, circ_hole, circ_24, super::MAX_JOINED_TOOLS);
+    let bat_circ_ms = t3.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(w_bat_c.cut_tools, 2, "{w_bat_c:?}");
+    assert!((v_bat_c - v_seq_c).abs() < 1e-6 * v_seq_c);
+    assert_eq!(f_bat_c, f_seq_c);
+    assert_eq!(n_bat_c, n_seq_c);
+
+    println!(
+        "[bench #19378] rect 6x6 cbore: seq={seq_rect_ms:.1} ms, batched={bat_rect_ms:.1} ms ({:.2}x); circ 24 cbore: seq={seq_circ_ms:.1} ms, batched={bat_circ_ms:.1} ms ({:.2}x)",
+        seq_rect_ms / bat_rect_ms.max(0.001),
+        seq_circ_ms / bat_circ_ms.max(0.001),
     );
 }
