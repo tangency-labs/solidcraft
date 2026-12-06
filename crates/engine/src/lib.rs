@@ -985,6 +985,37 @@ pub type EasyPrintUpload = Arc<dyn Fn(&str, Vec<u8>) -> std::result::Result<(), 
 /// See [`Session::made_bodies`].
 type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>)>;
 
+/// What the joints' last solve after a change to the design said of the joints it could not apply
+/// and of those in conflict, each joint's why by its id (#27039). The Browser and the History mark
+/// these joints every frame from it, without solving again; a drag's, a drive's or a motion
+/// study's solves leave it as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JointIssues {
+    /// Joints the solve left out (an origin no longer found, an expression that failed).
+    pub errors: std::collections::BTreeMap<u64, String>,
+    /// Joints that disagree with where the others put their parts.
+    pub conflicts: std::collections::BTreeMap<u64, String>,
+}
+
+impl JointIssues {
+    /// What `solved` says of each joint, the first why of a joint it names twice.
+    pub fn of(solved: &solidcraft_doc::joints::Solution) -> Self {
+        let by_id = |list: &[(u64, String, String)]| {
+            let mut out = std::collections::BTreeMap::new();
+            for (id, _, why) in list {
+                out.entry(*id).or_insert_with(|| why.clone());
+            }
+            out
+        };
+        Self { errors: by_id(&solved.errors), conflicts: by_id(&solved.conflicts) }
+    }
+
+    /// No joint in error or in conflict.
+    pub fn is_empty(&self) -> bool {
+        self.errors.is_empty() && self.conflicts.is_empty()
+    }
+}
+
 /// Pre-key document and model snapshot retained across consecutive `motion.play` steps on a
 /// model-keyed study so stepping backward restores parameters and configurations cleanly.
 #[derive(Clone)]
@@ -992,6 +1023,12 @@ pub(crate) struct StudyModelBaseline {
     pub(crate) study_id: u64,
     pub(crate) base_doc: Arc<Document>,
     pub(crate) base_model: solidcraft_doc::Model,
+    /// The base carries occurrences a keyed study generated beyond its own parameters,
+    /// merged in when a route-only edit kept this baseline: they are deliberately not in
+    /// `base_model`, so a step with no keyed config or parameter settles the model before
+    /// the baseline is captured, keeping the document the play ends with and the one it
+    /// records the same.
+    pub(crate) carries_generated: bool,
     pub(crate) after_doc: Arc<Document>,
 }
 
@@ -1228,6 +1265,11 @@ pub struct Session {
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
     joints_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
+    joint_issues: Arc<JointIssues>,
+    /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
+    /// their occurrences keep the parts where they are before it solves them (#26624).
+    hold_after_body_move: std::collections::BTreeSet<u64>,
     /// The design and model the last body-name pinning pass saw: a command that changes neither
     /// the features nor the model's results (a joint drag frame) has no new body to pin.
     names_pinned: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
@@ -1305,6 +1347,10 @@ pub struct Session {
     /// The faces Isocurve Analysis shows the isoparametric curves of, for the viewport to draw
     /// ([`Session::isocurve_lines`]). View state: not part of the design and not an undo step.
     pub isocurves: Vec<IsoPick>,
+    /// The faces Control Net Analysis shows the control nets of, for the viewport to draw
+    /// ([`Session::control_net_overlay`]). View state: not part of the design and not an undo
+    /// step. Shown beside the other analyses, not in their one-at-a-time group.
+    pub control_nets: Vec<NetPick>,
     /// The curvature combs `inspect.curvature_comb` shows, for the viewport to draw; `None` when
     /// the analysis is off. View state: not part of the design and not an undo step.
     pub comb: Option<CombView>,
@@ -1647,6 +1693,18 @@ pub struct IsoPick {
     pub count: usize,
 }
 
+/// A face Control Net Analysis shows: the body, the picked point on the face (its face is found
+/// from it again whenever the body changes) and what of its net is drawn. View state only.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct NetPick {
+    pub body: String,
+    pub at: Vec3,
+    /// A marker at each control point.
+    pub points: bool,
+    /// The lines joining neighbouring control points.
+    pub polygon: bool,
+}
+
 /// What Curvature Comb Analysis shows: the picks, the options every comb is drawn with, and
 /// the teeth drawn, all at one scale so their lengths compare. View state only.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -1688,6 +1746,7 @@ pub struct InspectState {
     pub analysis: Option<SurfaceAnalysis>,
     pub continuity: Vec<ContinuitySeam>,
     pub isocurves: Vec<IsoPick>,
+    pub control_nets: Vec<NetPick>,
     pub comb: Option<CombView>,
 }
 
@@ -1701,6 +1760,7 @@ impl Session {
             analysis: self.analysis,
             continuity: self.continuity.clone(),
             isocurves: self.isocurves.clone(),
+            control_nets: self.control_nets.clone(),
             comb: self.comb.clone(),
         }
     }
@@ -1717,6 +1777,7 @@ impl Session {
         // Requested analysis survives an edit; sampled world geometry does not.
         self.continuity = if current { state.continuity } else { Vec::new() };
         self.isocurves = state.isocurves;
+        self.control_nets = state.control_nets;
         self.comb = state.comb.map(|mut comb| {
             if !current {
                 comb.teeth.clear();
@@ -2002,6 +2063,8 @@ impl Session {
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
+            joint_issues: Default::default(),
+            hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -2033,6 +2096,7 @@ impl Session {
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
+            control_nets: Vec::new(),
             comb: None,
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
@@ -3223,8 +3287,12 @@ impl Session {
             self.sync_capture_position_state();
         }
         self.prune_sheet_sketch_edit();
+        let held = std::mem::take(&mut self.hold_after_body_move);
         // Joints follow the geometry their origins snap to.
         if !self.doc.assembly.joints.is_empty() {
+            if !held.is_empty() {
+                cmd::joints::hold_after_body_move(self, &held);
+            }
             // A solve that moves parts changes what features reading where a part is placed
             // (a mirror of a placed body) make: the model is evaluated again for the placements
             // the design now holds, and the joints solved for that model, a few times at most.
@@ -3245,6 +3313,13 @@ impl Session {
             }
             if want_joint_report && evaluated_after_solve {
                 solved = Some(solidcraft_doc::joints::solve(&self.doc, &self.model.state()));
+            }
+        } else {
+            // No joints: nothing is in error, and a later solve (an undo that brings a joint back
+            // to the same design and model) is not skipped as settled (#27039).
+            self.joints_settled = None;
+            if !self.joint_issues.is_empty() {
+                self.joint_issues = Default::default();
             }
         }
         cmd::motion::associative::refresh(self);
@@ -3315,7 +3390,17 @@ impl Session {
         }
         let solved = cmd::joints::place(self);
         self.joints_placed();
+        let issues = JointIssues::of(&solved);
+        if *self.joint_issues != issues {
+            self.joint_issues = Arc::new(issues);
+        }
         Some(solved)
+    }
+
+    /// The joints in error and in conflict as the last solve after a change to the design found
+    /// them (#27039); a joint no longer in the design may still be named.
+    pub fn joint_issues(&self) -> &JointIssues {
+        &self.joint_issues
     }
 
     /// The joints were just solved for this design and model and the design moved to the
@@ -3821,8 +3906,9 @@ impl Session {
         if self.doc.cable_routes == previous.cable_routes {
             return false;
         }
-        // Routes read placements but don't change them. The only other field a route edit
-        // may change is the shared ID counter when a route is created (or creation is undone).
+        // Routes read placements but don't change them. A route edit no longer moves the
+        // shared ID counter (route ids come from the routes alone); designs saved before
+        // that may still differ by it, so it is normalized away here too.
         let mut normalized = previous.clone();
         normalized.cable_routes.clone_from(&self.doc.cable_routes);
         normalized.next_id = self.doc.next_id;
@@ -5064,6 +5150,8 @@ impl Session {
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
+            joint_issues: self.joint_issues.clone(),
+            hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
@@ -5097,6 +5185,7 @@ impl Session {
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
+            control_nets: Vec::new(),
             comb: None,
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
@@ -5249,7 +5338,10 @@ impl Session {
                 // while the editor was open (#9223).
                 let base = base.unwrap_or(original);
                 computed.doc = base.doc;
-                computed.model = base.model;
+                // What this session was offered (a preview's build, the window's Join) is
+                // offered to the editor's model too.
+                let offered = std::mem::replace(&mut computed.model, base.model);
+                computed.model.prime_as(&offered);
                 computed.world_cache = base.world_cache;
                 computed.pending_joint_bases = base.pending_joint_bases;
                 computed.last_capture_state = base.last_capture_state;
@@ -5552,6 +5644,13 @@ impl Session {
         self.model.prime(&evaluated.0);
     }
 
+    /// Offer what `evaluated` computed as well as what was offered already ([`Session::prime`]):
+    /// a dialog's OK takes its live preview's build of the feature this way and only checks it
+    /// (#27101).
+    pub fn prime_also(&mut self, evaluated: &Evaluated) {
+        self.model.prime_also(&evaluated.0);
+    }
+
     /// Stop offering what [`Session::prime`] offered.
     pub fn unprime(&mut self) {
         self.model.unprime();
@@ -5729,6 +5828,8 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        // The joints in error for that model, as the computation's own refresh found them (#27039).
+        self.joint_issues = computed.joint_issues;
         self.release_left();
         self.world_cache = computed.world_cache;
         self.forms_prototype = computed.forms_prototype;
@@ -5877,6 +5978,16 @@ impl Session {
             .map(|(after, replies)| Preview::new(self.model.state(), after.model.state(), self, &after, replies))
     }
 
+    /// [`Session::preview`], with the model it evaluated: OK offers it to its own evaluation
+    /// ([`Session::prime_also`]), which takes its builds of rounds and chamfers and only checks
+    /// them (#27101).
+    pub fn preview_evaluated(&self, commands: &[(String, Value)]) -> Result<(Preview, Evaluated)> {
+        self.preview_scratch().preview_in_place(commands, None).map(|(after, replies)| {
+            let preview = Preview::new(self.model.state(), after.model.state(), self, &after, replies);
+            (preview, Evaluated(after.model))
+        })
+    }
+
     /// The same evaluated preview in occurrence coordinates, including uncaptured moves.
     pub fn preview_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
@@ -5894,13 +6005,18 @@ impl Session {
     /// - The bodies it builds are not checked ([`solidcraft_kernel::Validation::Off`]): the check
     ///   took one to three times as long as the fillet it followed, on every preview. OK runs the
     ///   commands on the session, where the features are checked as before; the cache keeps
-    ///   results apart by check mode, so OK never takes up an unchecked preview.
+    ///   results apart by check mode, so OK never takes an unchecked preview as checked.
     /// - A feature that fails with "Certify geometry" off shows the fast run's refusal instead of
     ///   being run again certified ([`solidcraft_doc::Model::set_preview`]); OK runs it certified.
+    /// - A round or chamfer keeps what its steps combined, unchecked
+    ///   ([`solidcraft_doc::Model::set_records_unchecked`]): OK offered the preview's model
+    ///   ([`Session::preview_evaluated`]) takes that build and runs only the check, which refuses
+    ///   what it refuses as before (#27101).
     fn preview_scratch(&self) -> Session {
         let mut scratch = self.scratch();
         scratch.model.set_preview(true);
         scratch.model.set_validation(solidcraft_kernel::Validation::Off);
+        scratch.model.set_records_unchecked(true);
         scratch
     }
 

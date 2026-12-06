@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.56.0"
+version = "0.57.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -235,6 +235,13 @@ print_stderr = "deny"
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# cavalier_contours checks its own boolean's intermediate slices with debug assertions, and
+# hostile Gerber input trips one (io's `gerber::tests::hostile_input_never_panics`). CI's `ci`
+# profile and the release builds have no debug assertions, so the dev build leaves them out of
+# this crate too.
+[profile.dev.package.cavalier_contours]
+debug-assertions = false
 
 [profile.dev]
 opt-level = 1

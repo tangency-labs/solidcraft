@@ -129,6 +129,7 @@ pub use solidcore::eval::ray_tensor;
 pub mod record_check;
 pub mod ruled_strip;
 pub mod section_corners;
+pub mod section_nearest;
 pub mod session;
 pub mod sketch_arc;
 pub mod spline;

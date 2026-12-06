@@ -3730,6 +3730,7 @@ fn route_check_names_the_mesh_body_it_cannot_measure() {
                     triangles: vec![0, 1, 2].into(),
                     color: None,
                     corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
                 }],
             },
             Some("Imported guard"),
@@ -4126,6 +4127,16 @@ fn a_route_edit_between_keyed_study_steps_keeps_the_baseline() {
     assert_eq!(reach(&mut s), 30.0);
     assert_eq!((s.doc.cable_routes.len(), s.doc.cable_routes[0].name.as_str()), (1, "Dress pack"), "the step back kept the deletion");
 
+    // A route created and deleted again leaves the routes as they were and moves only the
+    // id counter: the baseline is kept all the same.
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    let net_zero =
+        run(&mut s, "route.create", json!({"anchors": [{"occurrence": "root", "point": [0, 0, 1]}, {"occurrence": "root", "point": [5, 0, 1]}]}));
+    run(&mut s, "route.delete", json!({"route": net_zero["name"].as_str().unwrap()}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 30.0, "a net-zero route edit keeps the baseline");
+    assert_eq!(s.doc.cable_routes.len(), 1, "the routes stand as they were");
+
     // A model edit is not a route-only change: the pre-study baseline is discarded, so the
     // step back does not revert the edit, and the study-modified value stands.
     run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
@@ -4137,6 +4148,49 @@ fn a_route_edit_between_keyed_study_steps_keeps_the_baseline() {
         run(&mut s, "parameters.list", json!({}))["parameters"].as_array().unwrap().iter().any(|p| p["name"] == "spare"),
         "the step back kept the model edit"
     );
+}
+
+/// A keyed study grows a pattern, a route is made on the grown copy, and the same step is
+/// played again: the replay must regrow the copy under its saved id, so the anchor keeps
+/// holding instead of naming an occurrence that was never made again. A step without the
+/// growth removes the copy and breaks the anchor; the step back regrows it under the same
+/// id again.
+#[test]
+fn a_route_anchor_keeps_its_generated_copy_through_a_replayed_step() {
+    let anchor = |s: &mut Session| {
+        let listed = run(s, "route.list", json!({}));
+        let a = &listed["routes"][0]["anchors"][0];
+        (a["state"].as_str().unwrap_or("missing").to_string(), a["reason"].as_str().unwrap_or("").to_string(), a["at"].clone())
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "copies", "expression": "2", "unit": ""}));
+    run(&mut s, "component.create", json!({"name": "Guide"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"name": "Guides", "components": ["Guide"], "dir1": [1, 0, 0], "count1": "copies", "spacing1": 50}),
+    );
+    run(&mut s, "motion.study", json!({"name": "Grow", "steps": 2, "params": [{"step": 2, "name": "copies", "value": "3"}]}));
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 2, "quiet": true}));
+    assert!(s.doc.occurrences.iter().any(|o| o.name == "Guide:3"), "the study grew the pattern");
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "Guide:3", "point": [102, 2, 2]}, {"occurrence": "root", "point": [160, 2, 2]}]}));
+
+    // The same step again: the replay regrows the copy under the id the anchor names.
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 2, "quiet": true}));
+    let (state, _, at) = anchor(&mut s);
+    assert_eq!((state.as_str(), at), ("at", json!([102.0, 2.0, 2.0])), "the generated copy keeps its id");
+
+    // A step without the growth: the copy is gone, and the anchor says so.
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 0, "quiet": true}));
+    let (state, reason, _) = anchor(&mut s);
+    assert_eq!((state.as_str(), reason.as_str()), ("broken", "path"), "the pattern is back to two copies");
+
+    // Back to the growing step: the copy returns under the same id.
+    run(&mut s, "motion.play", json!({"study": "Grow", "step": 2, "quiet": true}));
+    let (state, _, at) = anchor(&mut s);
+    assert_eq!((state.as_str(), at), ("at", json!([102.0, 2.0, 2.0])), "the copy regrows under its saved id");
 }
 
 /// Corrupt stored counts or bends are not valid polylines, even when a call supplies a radius.

@@ -511,6 +511,7 @@ pub mod weld_symbol_paint;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
+pub(crate) mod worker;
 pub mod workshop;
 pub mod workspace;
 
@@ -2184,6 +2185,9 @@ impl SolveApp {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
+            if id == "edit.undo" && forms_prototype::undo_insert_point(self) {
+                return self.session.execute("form.prototype.inspect", &params).map_err(|e| e.to_string());
+            }
             let prototype_command = match id {
                 "edit.undo" => Some("form.prototype.undo"),
                 "edit.redo" => Some("form.prototype.redo"),
@@ -2903,6 +2907,7 @@ impl SolveApp {
                             None => tr!(self, "ui.design_saved", path = shown),
                         };
                         self.set_localized_status(saved, false);
+                        self.say_link_open_warning(v);
                     }
                 }
             }
@@ -3996,6 +4001,7 @@ impl SolveApp {
             if self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchModify(_))) {
                 dialogs::cancel(self);
             }
+            sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
@@ -4745,7 +4751,8 @@ impl SolveApp {
         }
     }
 
-    /// Say why an opened design kept its saved linked bodies.
+    /// Say why an opened design kept its saved linked bodies, or that the link check for an
+    /// opened or newly saved design stopped at its limit.
     pub(crate) fn say_link_open_warning(&mut self, result: &Value) {
         if let Some(warning) = result.get("link_warning").and_then(Value::as_str) {
             let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
