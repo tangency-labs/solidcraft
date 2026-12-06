@@ -316,6 +316,7 @@ pub use eval::world_body_paths;
 pub use eval::world_state;
 pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
+pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
