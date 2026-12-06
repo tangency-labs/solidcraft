@@ -5128,6 +5128,14 @@ fn hole_extra(st: &ModelState, f: &Feature, size: f64, reach: f64, read: &[usize
 
 /// A primitive or a coil of its own section: tools from numbers alone. A coil sweeping a
 /// sketch's profile reads that sketch.
+/// A Wedge feature's body: its corner, its size (length, width, height) and the x and z spans of
+/// its narrowed face (`[x min, x max, z min, z max]`), each evaluated.
+fn wedge_body(vals: &BTreeMap<String, Value>, corner: &crate::PointExpr, [l, w, h]: [&str; 3], [x0, x1, z0, z1]: [&str; 4]) -> Result<Body> {
+    let len = |e: &str| val(vals, e, Kind::Length);
+    let size = Vec3::new(len(l)?, len(w)?, len(h)?);
+    Ok(kernel::wedge(point(vals, corner)?, size, [len(x0)?, len(x1)?], [len(z0)?, len(z1)?])?)
+}
+
 fn numeric_tool(kind: &FeatureKind) -> bool {
     matches!(
         kind,
@@ -5135,6 +5143,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
     )
 }
@@ -11202,6 +11211,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -11338,6 +11348,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -13879,6 +13890,8 @@ pub(crate) fn blend_edges_on(
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
     let mut lost = Vec::new();
+    // The edges lost names were moved to (see `replaced_blend_edge`).
+    let mut replaced: Vec<usize> = Vec::new();
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -13945,6 +13958,13 @@ pub(crate) fn blend_edges_on(
                         continue;
                     }
                 }
+                // Both faces are still there but no longer meet: the edge that took its place.
+                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced) {
+                    replaced.push(hit.edge);
+                    out.push((i, hit.point));
+                    notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
+                    continue;
+                }
                 if collect_lost {
                     lost.push(i);
                     continue;
@@ -14009,6 +14029,57 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     lost.sort_unstable();
     lost.dedup();
     Ok(lost)
+}
+
+/// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
+/// on body `mb` when its stored name finds nothing although both its faces are still there (see
+/// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
+/// nor one in `replaced`, which earlier lost names took.
+fn replaced_blend_edge(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    i: usize,
+    replaced: &[usize],
+) -> Option<crate::naming::EdgeHit> {
+    let pick = |j: usize| edges.get(j).map(|p| p.0);
+    let p = pick(i)?;
+    let name = trusted_edge_name(f, i, p)?;
+    let dir = f.edge_refs.get(i)?.dir;
+    let mut taken: Vec<usize> = idx
+        .iter()
+        .filter(|j| **j != i)
+        .filter_map(|j| {
+            let q = pick(*j)?;
+            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, *j, q)?, q).ok().map(|h| h.edge)
+        })
+        .collect();
+    taken.extend_from_slice(replaced);
+    crate::naming::successor_edge(mb, name, p, dir, &taken)
+}
+
+/// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it
+/// does: the named edge, or, when the name finds nothing although both its faces are still
+/// there, the edge that took its place. An edit dialog shows that edge rather than whatever the
+/// stale pick now lies on (a corner where three edges meet, or another edge). `None`: not by name.
+pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
+    let p = edges.get(i)?.0;
+    let name = trusted_edge_name(f, i, p)?;
+    if let Ok(hit) = crate::name_lookup::locate_projected_edge(mb, name, p) {
+        return Some(hit);
+    }
+    // Lost names before this one take their replacements first, as evaluating the blend does.
+    let all: Vec<usize> = (0..edges.len()).collect();
+    let mut replaced = Vec::new();
+    for j in 0..i {
+        let Some(q) = edges.get(j).map(|q| q.0) else { continue };
+        let lost = trusted_edge_name(f, j, q).is_some_and(|n| crate::name_lookup::locate_projected_edge(mb, n, q).is_err());
+        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced) {
+            replaced.push(hit.edge);
+        }
+    }
+    replaced_blend_edge(mb, f, edges, &all, i, &replaced)
 }
 
 /// Whether an earlier step places this body's definition or one of its source bodies whole.
@@ -18727,6 +18798,10 @@ fn feature_tools_with_constructor(
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, turn, .. } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            Ok(unnamed(vec![turned_box(b, point(vals, corner)?, turn.as_ref())?]))
+        }
         FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
             let axis = direction(vals, axis, "axis")?;
             Ok(vec![more::cone(
@@ -19677,7 +19752,8 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
-        | FeatureKind::Cone { operation, .. } => (*operation, Vec::new()),
+        | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
         FeatureKind::Pipe { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Loft { operation, targets, .. } | FeatureKind::Sweep { operation, targets, .. } => (*operation, crate::plain(targets)),
@@ -28018,6 +28094,11 @@ fn eval_feature_kind(
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
             apply_op(doc, st, f, vec![b], *operation, &[])
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
+            apply_op(doc, st, f, vec![b], *operation, &[])
+        }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
             let (radius, top_radius, height) =
                 (val(vals, radius, Kind::Length)?, val(vals, top_radius, Kind::Length)?, val(vals, height, Kind::Length)?);
@@ -29198,6 +29279,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Loft { operation, .. }
