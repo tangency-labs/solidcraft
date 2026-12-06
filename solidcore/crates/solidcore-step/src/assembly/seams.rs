@@ -357,8 +357,8 @@ fn meridian(profile: &BCurve, o: Vec3, k: Vec3, angle: f64) -> R<BCurve> {
 /// its knot width) started at `s` instead, exactly: `s` inserted to full multiplicity, then the
 /// piece from `s` to the end followed by the piece from the start to `s`, moved on by a period.
 /// The same points at parameters a period apart before `s`; `None` for another surface or an `s`
-/// outside the open domain.
-fn restarted(surface: &BSurface, s: f64, period: f64) -> Option<BSurface> {
+/// outside the open domain. An `s` within rounding of a knot is taken at the knot.
+pub(crate) fn restarted(surface: &BSurface, s: f64, period: f64) -> Option<BSurface> {
     use solidcore::eval::pcurve::segment;
     let (u_knots, v_knots, rows): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>) = match surface {
         BSurface::Spline { u_knots, v_knots, points } => {
@@ -370,7 +370,13 @@ fn restarted(surface: &BSurface, s: f64, period: f64) -> Option<BSurface> {
     let n = rows.len();
     let p = u_knots.len().checked_sub(n + 1)?;
     let (u0, u1) = (*u_knots.get(p)?, *u_knots.get(n)?);
-    if !(u0 < s && s < u1) || !((u1 - u0 - period).abs() <= 1e-9 * period.max(1.0)) {
+    let rounding = 1e-9 * period.max(1.0);
+    // A start within rounding of a knot is that knot. One found from samples lands a rounding
+    // error off a knot where the stretch a face leaves free has a knot at its middle; started
+    // there, the span between the two is narrower than any trim can use, and its two ends read
+    // as one knot repeated more often than the degree allows.
+    let s = u_knots.iter().copied().find(|k| (k - s).abs() <= rounding).unwrap_or(s);
+    if !(u0 < s && s < u1) || !((u1 - u0 - period).abs() <= rounding) {
         return None;
     }
     // Each v column of control points across u is a curve along u.
@@ -413,8 +419,10 @@ impl Assembly<'_> {
     /// winding round it, in the middle of the widest stretch of u the face leaves free, or at the
     /// face's own seam where it goes once round bounded by one: the face's pcurves then run inside
     /// the surface's knots, as a kernel's trims have to (one crossing the start had its pcurve
-    /// clamped there, mm off its edge). Exact ([`restarted`]). Returns how many surfaces were
-    /// started anew.
+    /// clamped there, mm off its edge). A face that winds round it is started anew only where one
+    /// of its other loops lies across the start, in the middle of the widest stretch those loops
+    /// leave free: the seam it is given runs along the start (`band_seam`), and would run through
+    /// that loop. Exact ([`restarted`]). Returns how many surfaces were started anew.
     pub(crate) fn start_splines_clear_of_faces(&mut self) -> R<usize> {
         let mut turned = 0;
         for fi in 0..self.faces.len() {
@@ -432,9 +440,12 @@ impl Assembly<'_> {
             // widest loop bounds the face, with the seam it has: an edge it uses twice.
             let mut widest: Option<(f64, f64, Option<u32>)> = None;
             let mut winds = false;
+            // The reach of each loop that does not wind round: a hole in a face that does.
+            let mut holes: Vec<[f64; 2]> = Vec::new();
             for l in &face.loops {
                 let Bound::Edges(es) = l else { continue };
-                winds |= self.winding(&eval, es, [Some(period), None], &poles)?[0] != 0;
+                let round = self.winding(&eval, es, [Some(period), None], &poles)?[0] != 0;
+                winds |= round;
                 let seam = es.iter().enumerate().find_map(|(i, &(e, _))| es.get(i + 1..)?.iter().any(|&(f, _)| f == e).then_some(e));
                 let mut last: Option<f64> = None;
                 let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -450,6 +461,9 @@ impl Assembly<'_> {
                         last = Some(u);
                     }
                 }
+                if !round && lo <= hi {
+                    holes.push([lo, hi]);
+                }
                 if hi - lo > widest.map_or(f64::NEG_INFINITY, |(a, b, _)| b - a) {
                     widest = Some((lo, hi, seam));
                 }
@@ -457,13 +471,25 @@ impl Assembly<'_> {
             let Some((lo, hi, seam)) = widest else { continue };
             // Across the start: a whole number of periods from it lies inside the reach, clear of
             // its ends (a face that only meets the start there runs inside the knots already).
-            let start = u0 + ((hi - u0) / period).floor() * period;
             let clear = 1e-9 * period;
-            let crossing = hi - start > clear && start - lo > clear;
-            if winds {
-                continue;
-            }
-            let at = if hi - lo < period {
+            let across = |lo: f64, hi: f64| {
+                let start = u0 + ((hi - u0) / period).floor() * period;
+                hi - start > clear && start - lo > clear
+            };
+            let crossing = across(lo, hi);
+            let at = if winds {
+                // A face that winds round is the seams' to handle: its seam runs along the
+                // start, the one place a spline has for it. A hole of the face across the start
+                // would be cut in two by that seam (its edges ran over the seam, no trim of
+                // theirs fitted the knots, and the face was left out), so the surface starts in
+                // the middle of the widest stretch the holes leave free. Where no hole lies
+                // across the start, or the holes leave no stretch free, it stays as written.
+                if !holes.iter().any(|&[lo, hi]| across(lo, hi)) {
+                    continue;
+                }
+                let Some(at) = super::reseam::gap_middle_of(&holes, [u0, u0 + period]) else { continue };
+                at
+            } else if hi - lo < period {
                 if !crossing {
                     continue;
                 }
