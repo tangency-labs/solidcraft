@@ -2089,6 +2089,15 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
         own.push(
             act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
         );
+        // The part file of a Linked design (`.scprt`), offered only at the top of the design.
+        if doc.components.iter().any(|c| c.id == id && c.parent == 0) {
+            own.push(
+                act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
+            );
+        }
+    }
+    if id == 0 {
+        own.push(act("ui.splitPartFiles", "Split into Part Files", "export").off_because(crate::linked_source::split_refusal(app)));
     }
     own.push(Item::sep());
     own.push(
@@ -2857,6 +2866,12 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::linked_source::extract(app, component);
             }
         }
+        "ui.savePartFile" => {
+            if let Some(component) = id_of(&p, "component") {
+                crate::linked_source::save_part(app, component);
+            }
+        }
+        "ui.splitPartFiles" => crate::linked_source::split_all(app),
         "ui.copy" => drop(crate::edit_clipboard::copy(app)),
         "ui.copyDesign" => drop(crate::edit_clipboard::copy_design(app)),
         "ui.cut" => drop(crate::edit_clipboard::cut(app)),

@@ -101,7 +101,8 @@ pub(crate) const OPS: [&str; 4] = ["new", "join", "cut", "intersect"];
 pub(crate) const OP_LABELS: [&str; 4] = ["New Body", "Join", "Cut", "Intersect"];
 
 /// Whether `kind` is a feature whose command takes `body_name`, and if so whether its operation is
-/// New Body: only then does the feature name a body of its own (#20776).
+/// New Body (or Extrude's New Component, which has no entry in [`OPS`]): only then does the
+/// feature name a body of its own (#20776).
 pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
     let operation = match kind {
         Kind::Extrude { operation, .. }
@@ -8738,6 +8739,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands(app, &normalized)?;
     apply_body_name(d, &mut cmds);
+    crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);
     }
@@ -9139,8 +9141,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 if let (Value::Object(m), Value::Object(e)) = (&mut p, extra) {
                     m.extend(e);
                     for (k, v) in &d.extra {
-                        // The edited targets are in Target Bodies, emptied or not.
-                        if k == "targets" && extrude_targets.is_some() {
+                        // The edited targets are in Target Bodies, emptied or not; the Component
+                        // Name goes with New Component only (`dialogs_new_component::apply`).
+                        if k == "targets" && extrude_targets.is_some() || k == crate::dialogs_new_component::NAME {
                             continue;
                         }
                         m.entry(k.clone()).or_insert_with(|| v.clone());
@@ -13311,6 +13314,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     };
     // Join, Cut and Intersect show their stored target bodies so the picks can be edited.
     targets::seed_edit(&mut d, &f);
+    crate::dialogs_new_component::seed_edit(app, &mut d, id);
     if crate::length_input::unit(&s.doc) != "mm" {
         for value in crate::length_input::fields(&s.doc, &mut d.kind) {
             *value = crate::length_input::stored(&s.doc, value);

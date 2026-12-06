@@ -638,7 +638,8 @@ a part file (`.scprt`), an assembly file (`.scasm`) that links part files, and a
 - **In SolidCraft:** the file types in Save As and in the file managers; the extension is only a
   label and a starting template. A `.scprt` and a `.scasm` hold the same design file as a `.sc`,
   and renaming between them loses nothing. `drawing.save_file` and `drawing.open_file` keep a
-  drawing in a `.scdwg` file.
+  drawing in a `.scdwg` file. `component.save_part` and `component.split_all` move a Unified
+  design's components to part files; `file.package` makes one Unified design again.
 - **Don't use:** distributed design, split files, hybrid design.
 - **Elsewhere:** part and assembly files.
 - **For translators:** "linked" as a component link is linked: the files point to each other.
