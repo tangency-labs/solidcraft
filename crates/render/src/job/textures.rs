@@ -185,6 +185,17 @@ impl TextureMap {
         }
         self.decode_with_source(cancel).map(|(_, linear)| linear)
     }
+    /// Normalized RGBA8 channel codes, before linearization. This uses exactly
+    /// the same validated and cancellable codec entry as the float lane.
+    pub fn decode_encoded(&self, cancel: &CancelToken) -> Result<crate::texture_input::DecodedTexture> {
+        cancel.check()?;
+        self.source.decode(|| cancel.is_cancelled()).map_err(|e| {
+            if cancel.is_cancelled() { JobError::new(ErrorCode::Cancelled, "texture decoding cancelled") } else { invalid(e.to_string()) }
+        })
+    }
+    /// Codec admission bound, not a measured RSS or a guarantee about external drivers.
+    pub const CODEC_ALLOCATION_LIMIT: u64 = crate::texture_input::MAX_CODEC_BYTES;
+
     /// Decode once and retain exact source bytes for compact GPU upload alongside
     /// normalized linear pixels for mip generation.
     pub fn decode_with_source(&self, cancel: &CancelToken) -> Result<(crate::texture_input::DecodedTexture, Vec<f32>)> {
@@ -192,10 +203,7 @@ impl TextureMap {
     }
 
     fn decode_with_source_cap(&self, cancel: &CancelToken, max_cached_bytes: usize) -> Result<(crate::texture_input::DecodedTexture, Vec<f32>)> {
-        cancel.check()?;
-        let decoded = self.source.decode(|| cancel.is_cancelled()).map_err(|e| {
-            if cancel.is_cancelled() { JobError::new(ErrorCode::Cancelled, "texture decoding cancelled") } else { invalid(e.to_string()) }
-        })?;
+        let decoded = self.decode_encoded(cancel)?;
         if let Some(linear) = self.decoded_linear.get() {
             return Ok((decoded, linear.as_ref().clone()));
         }
@@ -1391,6 +1399,22 @@ mod cache_tests {
         let cancelled = CancelToken::default();
         cancelled.cancel();
         assert_eq!(map.decode(&cancelled).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn encoded_texture_upload_stays_exact_and_does_not_populate_linear_cache() {
+        let rgba = [128, 64, 32, 127];
+        let map = TextureMap::new(png(1, 1, &rgba), MapRole::BaseColor).unwrap();
+        let cancel = CancelToken::default();
+        assert_eq!(map.decode_encoded(&cancel).unwrap().rgba(), &rgba);
+        assert!(map.decoded_linear.get().is_none());
+
+        let (encoded, linear) = map.decode_with_source(&cancel).unwrap();
+        assert_eq!(encoded.rgba(), &rgba);
+        assert!(map.decoded_linear.get().is_some());
+        assert_ne!(linear[0], f32::from(rgba[0]) / 255.0);
+        cancel.cancel();
+        assert_eq!(map.decode_encoded(&cancel).err().unwrap().code, ErrorCode::Cancelled);
     }
 
     #[test]

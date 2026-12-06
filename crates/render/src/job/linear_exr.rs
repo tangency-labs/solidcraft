@@ -53,7 +53,11 @@ pub(super) fn native_header(bytes: &[u8], width: u32, height: u32) -> Result<Vec
     }
     Err(invalid("master is not a retained native FLOAT32 linear-sRGB/D65 profile"))
 }
+const RAW_COMMENT:&[u8]=b"Raw scene-linear sRGB/D65; RGB coverage-premultiplied; before exposure, denoising, finishing, backdrop and tone mapping. Relative radiance, not calibrated SI units.";
 fn header_for(width: u32, height: u32, software: &[u8]) -> Result<Vec<u8>> {
+    header_for_kind(width,height,software,RAW_COMMENT)
+}
+fn header_for_kind(width:u32,height:u32,software:&[u8],comment:&[u8])->Result<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(4096).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "EXR header allocation failed"))?;
     out.extend_from_slice(&20_000_630_u32.to_le_bytes());
@@ -88,7 +92,7 @@ fn header_for(width: u32, height: u32, software: &[u8]) -> Result<Vec<u8>> {
     }
     attribute(&mut out, b"chromaticities", b"chromaticities", &chromaticities)?;
     attribute(&mut out, b"software", b"string", software)?;
-    attribute(&mut out,b"comments",b"string",b"Raw scene-linear sRGB/D65; RGB coverage-premultiplied; before exposure, denoising, finishing, backdrop and tone mapping. Relative radiance, not calibrated SI units.")?;
+    attribute(&mut out,b"comments",b"string",comment)?;
     out.push(0);
     Ok(out)
 }
@@ -107,6 +111,12 @@ impl ExrTask {
     pub fn new(width: u32, height: u32, pixels: Vec<[f32; 4]>, cancel: CancelToken) -> Result<Self> {
         encoded_limit(width, height)?;
         Self::with_header(width, height, pixels, cancel, header(width, height)?)
+    }
+    pub(super) fn new_filtered(width:u32,height:u32,pixels:Vec<[f32;4]>,cancel:CancelToken)->Result<Self> {
+        encoded_limit(width,height)?;
+        const DERIVATIVE:&[u8]=b"Filtered derivative; scene-linear sRGB/D65; RGB coverage-premultiplied; original alpha retained; before presentation. Not the raw master.";
+        let h=header_for_kind(width,height,b"SolidCraft filtered EXR derivative",DERIVATIVE)?;
+        Self::with_header(width,height,pixels,cancel,h)
     }
     #[cfg(feature = "raytrace-cpu")]
     pub(crate) fn new_cpu(width: u32, height: u32, pixels: Vec<[f32; 4]>, cancel: CancelToken) -> Result<Self> {
