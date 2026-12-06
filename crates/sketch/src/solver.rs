@@ -1012,6 +1012,11 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a, b) = s.line(l);
             2.0 * line_dist(s.p(p), a, b).abs()
         }
+        OffsetDistance { ref output, reverse, .. } => {
+            let index = s.sk.offsets.iter().position(|o| o.owns_output(output))?;
+            let d = s.sk.driven_offset(index)?.distance(&|p| s.p(p), &|c| s.round(c))?;
+            if reverse { -d } else { d }
+        }
         _ => return None,
     })
 }
@@ -1077,6 +1082,9 @@ enum Block<'a> {
     /// The members of a sketch group that the solve leaves out (see [`carried`]): no rows, and
     /// moving the group's axis from `o` to `x` costs LM's damping what moving them would.
     Carried(carried::Moments),
+    /// An offset whose dimension is driven: its curves stay one offset of their sources, at a
+    /// distance the solve finds.
+    Offset(std::rc::Rc<crate::offset::DrivenOffset>),
     User(usize, &'a ConstraintKind),
     TangentAt(usize, &'a ConstraintKind, usize),
 }
@@ -1089,6 +1097,7 @@ fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
         Block::FrameLength { o, x, l0 } => Block::FrameLength { o: *o, x: *x, l0: *l0 },
         Block::FrameRadius { r, o, x, k, l0, f } => Block::FrameRadius { r: *r, o: *o, x: *x, k: *k, l0: *l0, f: *f },
         Block::Carried(m) => Block::Carried(*m),
+        Block::Offset(o) => Block::Offset(o.clone()),
         Block::User(i, k) => Block::User(*i, k),
         Block::TangentAt(i, k, p) => Block::TangentAt(*i, k, *p),
     }
@@ -1118,6 +1127,7 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
             out.push(s.radius_of(*r) - k * l);
         }
         Block::Carried(_) => {}
+        Block::Offset(o) => o.rows(&|p| s.p(p), &|c| s.round(c), out),
         Block::User(_, k) => residuals(s, k, out),
         Block::TangentAt(_, k, p) => {
             let ConstraintKind::Tangent { a, b } = **k else { return };
@@ -1373,6 +1383,10 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
         Block::FrameRadius { r, l0: Some(_), .. } => vec![C(*r)],
         Block::FrameRadius { r, o, x, l0: None, .. } => vec![C(*r), P(*o), P(*x)],
         Block::Carried(m) => vec![P(m.o), P(m.x)],
+        Block::Offset(o) => {
+            let (points, curves) = o.reads();
+            points.into_iter().map(P).chain(curves.into_iter().map(C)).collect()
+        }
         Block::User(_, k) => match **k {
             PatternPoint { p, q, center, directions, .. } => {
                 vec![P(p), P(q)].into_iter().chain(center.map(P)).chain(directions.into_iter().flatten().map(|(l, _)| L(l))).collect()
@@ -3171,6 +3185,9 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
         {
             raw.push(Block::Arc { c, a, b });
         }
+    }
+    for (_, offset) in sk.driven_offsets() {
+        raw.push(Block::Offset(std::rc::Rc::new(offset)));
     }
     for (fi, f) in sk.frame_rows().into_iter().enumerate() {
         let (o, x) = (f.o, f.x);
@@ -5208,6 +5225,17 @@ fn refresh_driven_dimensions(sk: &mut Sketch) {
             && v.is_finite()
         {
             c.kind.set_value(v);
+        }
+    }
+    // A driven offset's next refresh starts from the distance it was solved for.
+    for c in &sk.constraints {
+        if let ConstraintKind::OffsetDistance { output, value, reverse } = &c.kind
+            && c.driven
+            && value.is_finite()
+            && value.abs() > 1e-9
+            && let Some(offset) = sk.offsets.iter_mut().find(|o| o.owns_output(output))
+        {
+            offset.distance = if *reverse { -*value } else { *value };
         }
     }
 }

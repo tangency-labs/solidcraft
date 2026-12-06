@@ -1824,6 +1824,47 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_workspace_panel_declared_hidden_opens_with_its_content_on_show_panel() {
+        // #26931: show-panel(true) on a panel the plugin's workspace keeps closed.
+        use solidcraft_engine::plugin::PanelPackage;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.plugin_menu.loaded = true;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        let mut plugin = workspace_plugin();
+        plugin.declarations.panels[0].initially_visible = false;
+        let mut package = PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        };
+        package.visible.insert("operations".into(), false);
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), package);
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.frames(3);
+        let key = crate::plugin_workspaces::panel_instance(&plugin, "operations").unwrap();
+        assert!(!h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&key).unwrap().requested_open);
+        let package = h.app.session.plugin_state.panels.get_mut("manufacture").unwrap();
+        package.visible.insert("operations".into(), true);
+        package.visibility_revision.insert("operations".into(), 1);
+        h.frames(3);
+        let integration = h.app.panel_runtime.as_ref().unwrap();
+        let layout = integration.runtime().layout().layout();
+        assert!(layout.instance(&key).unwrap().requested_open, "show-panel(true) opens it");
+        let section = layout.containing(&key).unwrap();
+        assert!(!section.collapsed, "it opens expanded");
+        assert_eq!(section.location.zone(), solidcraft_engine::panels::Zone::Right);
+        let frame = integration.host().unwrap().frame().unwrap();
+        let card = frame.layout.sections.iter().find(|card| card.instance == key).expect("the panel is presented");
+        let body = card.outer.size.height - card.header.size.height;
+        assert!(body >= 160.0, "the shown panel has room for its content, got a {body} px body");
+    }
+
+    #[test]
     fn plugin_workspaces_keep_builtin_panels_when_switching_between_plugins() {
         let mut h = crate::scenario::Harness::new();
         let mut plugin = workspace_plugin();
