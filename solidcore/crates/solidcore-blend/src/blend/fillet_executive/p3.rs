@@ -2411,6 +2411,10 @@ pub struct FaceFit<O> {
     pub face: Option<O>,
     /// The point of that face's boundary the blend's rail reaches at `size`, when named.
     pub at: Option<Point3>,
+    /// Not the fork's (#26589): the boundary edge there is a smooth edge of the face, one
+    /// the rail would roll over onto the face beyond (not a cliff, past which the overflow's
+    /// construction continues the face). `false` where it is not told.
+    pub smooth_bound: bool,
 }
 
 /// Where a solver's convex blend would cut the part
@@ -4055,15 +4059,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// (`failed`, "Fillet Corner Error: Unable to Compute Geometry") where a constant round
     /// meeting it is larger than its faces allow: its radius exceeds the largest at which its
     /// rails stay on their own faces ([`BrepCreationAccess::creation_largest_size_on_its_faces`],
-    /// `LargestSizeOnItsFaces`, the size the other refusals of an overflow name). Along the
-    /// edge such a rail rolls over a smooth edge of its face onto the face beyond (a narrow
-    /// strip of a round, tangent to a wall below it), which the corner does not build.
-    /// Refused as larger than its faces ([`NoRoomReason::RailLeavesFace`]), naming the least
-    /// such size among the rounds of the edges the corner blends, open, so less the fit
-    /// margin, with the corner's failure kept as its cause.
-    /// It runs only after the corner has failed, so no corner that builds is refused; any
-    /// other failure, or one where every round meeting the corner lies within that size,
-    /// stays the corner's failure.
+    /// `LargestSizeOnItsFaces`, the size the other refusals of an overflow name), bounded at a
+    /// smooth edge of its face ([`FaceFit::smooth_bound`]). Along the edge such a rail rolls
+    /// over that edge onto the face beyond (a narrow strip of a round, tangent to a wall below
+    /// it), which the corner does not build. Refused as larger than its faces
+    /// ([`NoRoomReason::RailLeavesFace`]), naming the least such size among the rounds of the
+    /// edges the corner blends, open, so less the fit margin, with the corner's failure kept
+    /// as its cause. A round bounded at a cliff is not refused here: the overflow's
+    /// construction builds it, here or in a later pass of the caller (a round classified
+    /// alone, a run-on), so the corner's failure stays. It runs only after the corner has
+    /// failed, so no corner that builds is refused; any other failure, or one where every
+    /// round meeting the corner lies within that size, stays the corner's failure.
     ///
     /// # Errors
     /// The refusal, or `failed`; those of the sizing.
@@ -4108,9 +4114,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let Some([d0, d1]) = fit.offsets else {
                 continue;
             };
+            // only a bound at a smooth edge of the face: past a cliff the overflow's
+            // construction builds the round (on the face continued, trimmed at the cliff's
+            // far face), which another pass may take; that is not this refusal's to decide
             let Some(FaceFit {
                 size: limit,
                 kind: FitKind::Radius,
+                smooth_bound: true,
                 ..
             }) = access.creation_largest_size_on_its_faces(k, solver, None)?
             else {
