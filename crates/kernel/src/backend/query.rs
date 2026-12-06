@@ -67,6 +67,14 @@ impl Queries for Solidcore {
         query.face_normal(f, uv)
     }
 
+    fn query_face_holds(&self, query: &Query<'_>, f: usize, uv: [f64; 2]) -> Option<bool> {
+        query.face_holds(f, uv)
+    }
+
+    fn query_face_trim_extent(&self, query: &Query<'_>, f: usize) -> Option<[[f64; 2]; 2]> {
+        query.face_trim_extent(f)
+    }
+
     fn query_face_contains(&self, query: &Query<'_>, f: usize, p: Vec3, accept: f64) -> bool {
         query.face_contains(f, p, accept)
     }

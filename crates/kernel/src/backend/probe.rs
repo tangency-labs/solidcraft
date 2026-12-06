@@ -72,6 +72,10 @@ impl Probes for Solidcore {
     fn surface_net(&self, surface: &SurfaceEvaluator) -> Option<SplineNet> {
         surface.net().map(|n| SplineNet { degree: n.degree, count: n.count, knots: n.knots, ctrl: n.ctrl })
     }
+
+    fn surface_periods(&self, surface: &SurfaceEvaluator) -> [Option<f64>; 2] {
+        surface.periods()
+    }
 }
 
 #[cfg(test)]

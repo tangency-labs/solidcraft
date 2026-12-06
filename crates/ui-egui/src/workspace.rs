@@ -783,6 +783,7 @@ pub const SECTIONS: &[Section] = &[
             "scan.align",
             "solid.pattern.circular",
             "solid.pattern.path",
+            "solid.pattern.face",
         ],
     },
     Section { tab: "MODEL", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },

@@ -120,6 +120,12 @@ pub trait Queries: Backend {
     fn query_face_uv(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]>;
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.
     fn query_face_normal(&self, query: &Self::Query<'_>, f: usize, uv: [f64; 2]) -> Option<Vec3>;
+    /// Whether `uv` lies inside face `f`'s loops, decided exactly in its parameters; `None` where
+    /// its loops can't be read.
+    fn query_face_holds(&self, query: &Self::Query<'_>, f: usize, uv: [f64; 2]) -> Option<bool>;
+    /// The box in face `f`'s parameters round its edge loops, `[[u0, u1], [v0, v1]]`, within its
+    /// domain: its domain where it has no edge loop, `None` where a loop can't be read.
+    fn query_face_trim_extent(&self, query: &Self::Query<'_>, f: usize) -> Option<[[f64; 2]; 2]>;
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     fn query_face_contains(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> bool;

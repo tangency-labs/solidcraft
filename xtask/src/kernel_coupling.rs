@@ -53,6 +53,7 @@ pub const STAGE_A: &[&str] = &[
     "crates/feature-fabrication",
     "crates/feature-frames",
     "crates/feature-holes",
+    "crates/feature-pattern",
     "crates/feature-plastic",
     "crates/feature-shaft-spline",
     "crates/feature-weld",

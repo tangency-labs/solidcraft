@@ -175,6 +175,20 @@ impl<'a> Query<'a> {
         self.inner.face_normal(f, uv).map(record_vec3)
     }
 
+    /// Whether `uv` lies inside face `f`'s loops, decided exactly in its parameters; `None` where
+    /// its loops can't be read.
+    #[must_use]
+    pub fn face_holds(&self, f: usize, uv: [f64; 2]) -> Option<bool> {
+        self.inner.holds(f, uv)
+    }
+
+    /// The box in face `f`'s parameters round its edge loops, `[[u0, u1], [v0, v1]]`, within its
+    /// domain; its domain where it has no edge loop, `None` where a pcurve can't be read.
+    #[must_use]
+    pub fn face_trim_extent(&self, f: usize) -> Option<[[f64; 2]; 2]> {
+        self.inner.trim_extent(f)
+    }
+
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     #[must_use]
