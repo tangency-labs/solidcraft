@@ -412,7 +412,7 @@ impl WeakRecord {
             }
             (Self::Ready(r), RecordCell::Moved(m)) => m.made.get().is_some_and(|made| std::ptr::eq(r.as_ptr(), std::sync::Arc::as_ptr(made))),
             (Self::Held(a), RecordCell::Held(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
-            (Self::Held(_), _) | (_, Self::Held(_)) => false,
+            (Self::Held(_), _) | (_, RecordCell::Held(_)) => false,
         }
     }
 
