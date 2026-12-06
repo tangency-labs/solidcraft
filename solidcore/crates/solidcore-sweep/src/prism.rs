@@ -25,6 +25,7 @@ pub mod circles;
 pub mod extrude;
 pub mod fill;
 pub mod fit;
+pub use solidcore_kernel::prism::band;
 pub use solidcore_kernel::prism::measure;
 pub use solidcore_kernel::prism::placement;
 pub use solidcore_kernel::prism::profile;

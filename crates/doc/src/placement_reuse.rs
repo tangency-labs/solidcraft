@@ -975,7 +975,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::MeshConvert { .. }
         | FeatureKind::MeshReduce { .. }
-        | FeatureKind::Repair { .. } => false,
+        | FeatureKind::Repair { .. }
+        | FeatureKind::Stretch { .. } => false,
     }
 }
 

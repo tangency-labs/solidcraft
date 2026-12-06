@@ -6360,6 +6360,7 @@ dependencies = [
  "solidcraft-feature-plastic",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-stretch",
  "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
@@ -6425,6 +6426,7 @@ dependencies = [
  "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-stretch",
  "solidcraft-feature-weld",
  "solidcraft-geom",
  "solidcraft-icon-svg",
@@ -6607,6 +6609,14 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-stretch"
+version = "0.56.0"
+dependencies = [
+ "solidcraft-kernel",
+ "solidcraft-math",
 ]
 
 [[package]]
@@ -6968,6 +6978,7 @@ dependencies = [
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-frames",
+ "solidcraft-feature-stretch",
  "solidcraft-feature-weld",
  "solidcraft-gpu",
  "solidcraft-io",

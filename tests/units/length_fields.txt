@@ -1413,6 +1413,12 @@ solid.split_face .plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.split_face .plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.split_face .plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.split_face .tool<ToolFace>.point Point3
+solid.stretch .at LengthExpr
+solid.stretch .distance LengthExpr
+solid.stretch .from Point3
+solid.stretch .stretches[]<AxisStretchParams>.at LengthExpr
+solid.stretch .stretches[]<AxisStretchParams>.distance LengthExpr
+solid.stretch .stretches[]<AxisStretchParams>.from Point3
 solid.sweep .face Point3
 solid.sweep .path_edges<PathEdgePoints>[] Point3
 solid.sweep .profiles<Profiles>[].point Point2
