@@ -162,6 +162,45 @@ fn a_route_anchor_pins_the_selected_link_configuration() {
     assert_eq!(listed["routes"][0]["anchors"][0]["reason"], "source", "{listed}");
 }
 
+/// A STEP file linked by Insert STEP keeps its payload as the link's own text: the file's
+/// fingerprint pins source and payload together, so an anchor on it is made, kept and broken
+/// like any other linked source, instead of being refused for a records digest it cannot have.
+#[test]
+fn a_route_anchor_pins_a_directly_linked_step_file_by_its_own_fingerprint() {
+    let dir = scratch("route-step");
+    let step = dir.join("bracket.step");
+    let make_bracket = |corner: i32| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"corner": [corner, 0, 0], "length": 20, "width": 4, "height": 6}));
+        run(&mut source, "file.export", json!({"path": step}));
+    };
+    make_bracket(0);
+    let mut host = Session::default();
+    let linked = run(&mut host, "file.insert_step", json!({"path": step}));
+    let component = linked["component"].as_u64().unwrap();
+    let occurrence = linked["occurrence"].as_u64().unwrap();
+    assert!(host.doc.links[&component].file_sha256.is_some(), "the STEP link keeps its file fingerprint");
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": [occurrence], "point": [10, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+    run(&mut host, "component.update_links", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at", "an unchanged read keeps the route");
+
+    // The same file path with other contents: a re-sourced link, and the anchor breaks
+    // rather than standing on a part the anchor was not made against.
+    make_bracket(50);
+    run(&mut host, "component.update_links", json!({}));
+    let after = run(&mut host, "route.list", json!({}));
+    assert_eq!(after["routes"][0]["anchors"][0]["reason"], "source", "{after}");
+    run(&mut host, "edit.undo", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+}
+
 /// A bill of materials as (part number, count), in its order.
 fn counts(bom: &Value) -> Vec<(String, u64)> {
     bom["rows"].as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap().to_string(), r["count"].as_u64().unwrap())).collect()

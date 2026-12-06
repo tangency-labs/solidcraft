@@ -120,6 +120,8 @@ pub enum PanelAction {
     SwitchTab(usize),
     /// Select, reveal, and frame a model entity (or switch to an open tab) linked from a reply.
     NavigateEntity(super::entity_links::EntityRef),
+    /// Toggle whether Assistant-opened tabs automatically become the active tab.
+    SetFollowOpenedTabs(bool),
     /// Insert a quoted excerpt from an Assistant reply into the composer.
     QuoteSelection {
         text: String,
@@ -197,6 +199,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::AddAgent => super::settings::open_add(app),
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
         PanelAction::NavigateEntity(entity) => super::entity_links::navigate(app, ctx, &entity),
+        PanelAction::SetFollowOpenedTabs(follow) => app.preferences.agent_follow_opened_tabs = follow,
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
@@ -283,6 +286,8 @@ pub struct PanelView {
     pub busy_other_tab: Option<(usize, String)>,
     /// Linkable entities in the active design and background tabs.
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
+    /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
+    pub follow_opened_tabs: bool,
 }
 
 impl PanelView {
@@ -320,6 +325,7 @@ impl PanelView {
             mixed_picker: app.services.pick_files_or_folders.is_some(),
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
+            follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
         }
     }
 }
@@ -1133,7 +1139,7 @@ fn glyph_button(ui: &mut egui::Ui, kind: &str, tip: &str) -> egui::Response {
 
 /// The standalone Assistant window title and actions.
 #[cfg(not(target_arch = "wasm32"))]
-fn header(chat: &mut AgentChat, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) {
+fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) {
     let t = Tokens::get();
     let state = chat.state();
     ui_kit::assistant_header(ui, |ui| {
@@ -1195,6 +1201,16 @@ fn header(chat: &mut AgentChat, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) 
                 } else if !enabled {
                     button.backing_on_disabled_hover_text(tr!("ui.agent_chat_export_empty"));
                 }
+                let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
+                if view.follow_opened_tabs {
+                    ui.painter().rect_filled(rect.shrink(t.space_2), t.radius_sm, t.selected_bg);
+                }
+                let follow = ui_kit::icon_button_at(ui, rect, "eye", tr!("ui.agent_follow_opened_tabs_tip"));
+                solidcraft_ui_registry::publish_target("agent_chat:follow-opened-tabs", follow.rect);
+                solidcraft_ui_registry::publish_handle("agent_chat:follow-opened-tabs", follow.rect.center());
+                if follow.clicked() {
+                    chat.actions.push(PanelAction::SetFollowOpenedTabs(!view.follow_opened_tabs));
+                }
             });
         });
     });
@@ -1202,7 +1218,7 @@ fn header(chat: &mut AgentChat, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut AgentPanelPrefs) {
-    header(chat, ui, prefs);
+    header(chat, view, ui, prefs);
     content(chat, view, ui, Flow::Tall, prefs);
     export_dialog(chat, ui.ctx());
 }
@@ -4275,6 +4291,7 @@ mod tests {
             mixed_picker: false,
             busy_other_tab: None,
             entity_index: Default::default(),
+            follow_opened_tabs: true,
         }
     }
 
@@ -4382,7 +4399,7 @@ mod tests {
                         ui_kit::scope(ui, |ui| {
                             let mut prefs = AgentPanelPrefs::read(&app.preferences);
                             let view = PanelView::of(&mut app, ui.ctx());
-                            header(&mut app.agent_chat, ui, &mut prefs);
+                            header(&mut app.agent_chat, &view, ui, &mut prefs);
                             desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs);
                         });
                     });
@@ -4607,7 +4624,7 @@ mod tests {
             let mut output = ctx.run_ui(input.clone(), |ui| {
                 let mut prefs = AgentPanelPrefs::read(&app.preferences);
                 let view = PanelView::of(&mut app, ui.ctx());
-                header(&mut app.agent_chat, ui, &mut prefs);
+                header(&mut app.agent_chat, &view, ui, &mut prefs);
                 desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs);
             });
             texts = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_string()).collect();

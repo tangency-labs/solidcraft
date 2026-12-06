@@ -1536,7 +1536,7 @@
   "cmd.file_copy": "Копіювати файл проєкту",
   "cmd.file_export": "Експорт",
   "cmd.file_gerber_files": "Файли плати",
-  "cmd.file_insert_gerber": "Вставити плату (Gerber)",
+  "cmd.file_insert_gerber": "Вставити плату",
   "cmd.file_insert_mesh": "Вставити сітку",
   "cmd.file_insert_step": "Вставити STEP",
   "cmd.file_move": "Перемістити файл проєкту",
