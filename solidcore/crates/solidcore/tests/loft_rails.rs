@@ -496,12 +496,13 @@ fn four_rails_bulge_the_sides_of_a_square_loft_through_their_bulges() {
 /// `a_fuselage_lofted_along_four_rails_can_be_shelled` (#12188) with each ellipse given as one
 /// closed curve, as a sketch's ellipse is: a rational
 /// quadratic of four quarter arcs, starting at the end of its major axis. Four rails, each a
-/// natural cubic through its fit points, run along the top, the bottom and both sides; the side
-/// rail at +y runs through every ellipse's start, so it lies along the seam of the loft's one
-/// closed wall. Each guided edge is certified within the tolerance, and sampled along each rail
-/// the skin is within it.
+/// natural cubic through its fit points, run along the top, the bottom and both sides. The side
+/// rail at +y runs through the first ellipse's start and a little round from the others' (about
+/// 7 and 30 degrees), so it runs beside the seam of the loft's one closed wall, its points found
+/// on either side of it. Each guided edge is certified within the tolerance, and sampled along
+/// each rail the skin is within it.
 #[test]
-fn a_fuselage_of_one_curve_ellipses_follows_a_rail_along_its_seam() {
+fn a_fuselage_of_one_curve_ellipses_follows_a_rail_beside_its_seam() {
     let mut k = Kernel::default();
     // the ellipse in the plane x, centred at height z, semi-axes a along y and b along z
     let ellipse = |x: f64, z: f64, a: f64, b: f64| {
@@ -588,7 +589,7 @@ fn a_fuselage_of_one_curve_ellipses_follows_a_rail_along_its_seam() {
         cap: true,
         ..RailLoftOptions::new(tol)
     };
-    let made = loft_rails(&mut k, &sections, &rail_refs, &opts).unwrap();
+    let mut made = loft_rails(&mut k, &sections, &rail_refs, &opts).unwrap();
     assert_eq!(
         made.skin.side_faces.len(),
         1,
@@ -600,6 +601,8 @@ fn a_fuselage_of_one_curve_ellipses_follows_a_rail_along_its_seam() {
         let off = sampled_off(&k, &made, rail, 50);
         assert!(off <= tol, "{off}");
     }
+    // closed and capped: one wall and two end caps make a solid
+    assert!(solidcore::topology::brep::is_outward_solid(&mut k, &mut made.skin.brep).unwrap());
 }
 
 /// Six rails round a circle-to-circle frustum, each from a point of the lower circle to the
