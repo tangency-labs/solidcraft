@@ -10826,3 +10826,435 @@ fn shutdown_stops_all_tab_agents_in_parallel() {
     assert_eq!(app.agent_chat.state(), State::Off);
     assert_eq!(app.docs.slot(0).unwrap().agent_chat.state(), State::Off);
 }
+
+#[test]
+fn startup_probe_targets_skips_primary_and_already_cached_harnesses() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-primary".into(),
+        name: "Primary".into(),
+        kind: agents::Kind::Acp,
+        command: "primary-acp".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-cached".into(),
+        name: "Cached ACP".into(),
+        kind: agents::Kind::Acp,
+        command: "cached-acp".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-needs-configs".into(),
+        name: "Antigravity".into(),
+        kind: agents::Kind::Acp,
+        command: "antigravity-acp".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "api-needs-models".into(),
+        name: "OpenAI".into(),
+        kind: agents::Kind::Api,
+        base_url: "https://api.openai.com/v1".into(),
+        ..Default::default()
+    });
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "api-empty-url".into(),
+        name: "Blank API".into(),
+        kind: agents::Kind::Api,
+        base_url: "   ".into(),
+        ..Default::default()
+    });
+    app.preferences
+        .agent_model_cache
+        .insert("acp-cached".into(), vec![agents::CachedAgentModel { id: "m1".into(), name: "M1".into(), description: String::new() }]);
+    app.preferences.agent_config_cache.insert(
+        "acp-cached".into(),
+        vec![acp::ConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            description: String::new(),
+            category: "mode".into(),
+            current_value: "default".into(),
+            options: vec![acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None }],
+        }],
+    );
+    app.preferences.agent_model_cache.insert(
+        "acp-needs-configs".into(),
+        vec![agents::CachedAgentModel { id: "gemini".into(), name: "Gemini".into(), description: String::new() }],
+    );
+
+    let entries = agents::entries(&app);
+    assert!(startup_probe_targets(&entries, "acp-primary", &app.preferences).is_empty(), "disabled when connect_at_start is off");
+
+    app.preferences.agent_connect_at_start = true;
+    let ids: Vec<String> = startup_probe_targets(&entries, "acp-primary", &app.preferences).into_iter().map(|e| e.id).collect();
+    assert_eq!(ids, vec!["acp-needs-configs", "api-needs-models"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_controls_background_opening_without_stealing_active_tab() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-follow-opened-tabs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first_path = dir.join("first.solidcraft");
+    let next_path = dir.join("next.solidcraft");
+    save_box_design(&first_path, 20.0);
+    save_box_design(&next_path, 90.0);
+
+    for shared in [false, true] {
+        // Default (`agent_follow_opened_tabs == true`): opening switches active tab as before.
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        assert!(app.preferences.agent_follow_opened_tabs);
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        send(&mut app, &ctx, "open next with default follow".into());
+        let resp =
+            chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.open", "params": {"path": next_path}, "allow_paths": [dir]}));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 1), "default follows newly opened tab (shared={shared})");
+        ended(&script, "");
+        frame(&mut app);
+
+        // Toggled OFF (`agent_follow_opened_tabs == false`): stays on user's non-blank active tab,
+        // opens new tab in background, and routes the turn's subsequent tools + undo there.
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.preferences.agent_follow_opened_tabs = false;
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        app.run("file.save_as", json!({"path": first_path})).unwrap();
+        let origin_doc = app.session.document_id.clone();
+
+        send(&mut app, &ctx, "open next in background and edit it".into());
+        let resp =
+            chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.open", "params": {"path": next_path}, "allow_paths": [dir]}));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(app.docs.count(), 2, "next opened in a new tab (shared={shared})");
+        assert_eq!(app.docs.active, 0, "user stays uninterrupted on active tab 0 (shared={shared})");
+        assert_eq!(app.session.document_id, origin_doc);
+        assert!(busy_other_tab(&app).is_some(), "banner shows background working tab (shared={shared})");
+
+        let built = chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(130.0));
+        assert_eq!(built["ok"], true, "{built}");
+        assert_eq!(app.session.doc.features.len(), 1, "active tab 0 must remain untouched (shared={shared})");
+        assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "background tab 1 received the box (shared={shared})");
+
+        ended(&script, "");
+        frame(&mut app);
+        assert!(busy_other_tab(&app).is_none());
+        assert_eq!(app.session.undo.len(), 1, "active tab 0 undo stays untouched (shared={shared})");
+        crate::documents::switch(&mut app, 1);
+        assert_eq!(app.session.doc.features.len(), 2);
+        assert_eq!(app.session.undo.len(), 1, "background tab owns the grouped turn undo (shared={shared})");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn probe_missing_agents_queues_uncached_entries_and_respects_active_probe() {
+    let mut app = app_with_endpoints();
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "acp-antigravity".into(),
+        name: "Google Antigravity".into(),
+        kind: agents::Kind::Acp,
+        command: "antigravity-acp".into(),
+        ..Default::default()
+    });
+    app.preferences
+        .agent_model_cache
+        .insert("api-1".into(), vec![agents::CachedAgentModel { id: "m1".into(), name: "m1".into(), description: String::new() }]);
+    app.agent_chat.running_id = "api-2".into();
+    app.agent_chat.state = Some(State::Ready);
+    app.agent_chat.models = vec![acp::ModelInfo { id: "m".into(), name: "m".into(), description: String::new() }];
+
+    probe_missing_agents(&mut app);
+    let queued: Vec<String> = app.agent_chat.pending_model_probes.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(queued, vec!["acp-antigravity"], "skips cached api-1 and running api-2 with models");
+
+    // Calling again while pending probes are queued does not overwrite/duplicate them.
+    app.preferences.agent_model_cache.clear();
+    probe_missing_agents(&mut app);
+    assert_eq!(app.agent_chat.pending_model_probes.len(), 1);
+}
+
+#[test]
+fn config_option_with_id_model_extracts_models_and_excludes_from_config_cache() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "antigravity".into();
+    script.report(Event::ConfigOptions(vec![
+        acp::ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: String::new(),
+            category: String::new(),
+            current_value: "gemini-2.5-pro".into(),
+            options: vec![
+                acp::ConfigChoice { value: "gemini-2.5-pro".into(), name: "Gemini 2.5 Pro".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "claude-sonnet-4".into(), name: "Claude Sonnet 4".into(), description: String::new(), group: None },
+            ],
+        },
+        acp::ConfigOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            description: String::new(),
+            category: "thought_level".into(),
+            current_value: "medium".into(),
+            options: vec![
+                acp::ConfigChoice { value: "medium".into(), name: "Medium".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "max".into(), name: "Max".into(), description: String::new(), group: None },
+            ],
+        },
+    ]));
+    poll(&mut app, &ctx);
+
+    assert_eq!(app.agent_chat.model, "gemini-2.5-pro");
+    assert_eq!(app.agent_chat.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gemini-2.5-pro", "claude-sonnet-4"]);
+    assert!(custom_models_accepted(&app));
+    assert_eq!(
+        app.preferences.agent_model_cache.get("antigravity").map(|ms| ms.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()),
+        Some(vec!["gemini-2.5-pro", "claude-sonnet-4"])
+    );
+    assert_eq!(
+        app.preferences.agent_config_cache.get("antigravity").map(|os| os.iter().map(|o| o.id.as_str()).collect::<Vec<_>>()),
+        Some(vec!["effort"]),
+        "id == model must not be duplicated into non-model config cache"
+    );
+
+    set_model(&mut app, "claude-sonnet-4");
+    assert!(script.calls().iter().any(|c| c == "set_config_option: model=claude-sonnet-4"), "{:?}", script.calls());
+}
+
+#[test]
+fn saved_agent_config_values_persist_and_restore_on_connect() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "claude-custom".into();
+    app.preferences.agent_config_cache.insert(
+        "claude-custom".into(),
+        vec![
+            acp::ConfigOption {
+                id: "mode".into(),
+                name: "Session mode".into(),
+                description: String::new(),
+                category: "mode".into(),
+                current_value: "default".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "bypassPermissions".into(), name: "YOLO".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "effort".into(),
+                name: "Effort".into(),
+                description: String::new(),
+                category: "thought_level".into(),
+                current_value: "medium".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "medium".into(), name: "Medium".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "max".into(), name: "Max".into(), description: String::new(), group: None },
+                ],
+            },
+        ],
+    );
+
+    // Persisting while disconnected stores both overrides and updates cached current_value.
+    app.agent_chat.state = Some(State::Off);
+    set_agent_config_option(&mut app, "claude-custom", "mode", "bypassPermissions");
+    set_agent_config_option(&mut app, "claude-custom", "effort", "max");
+    let effective = effective_config_options(&app, "claude-custom");
+    assert_eq!(effective[0].current_value, "bypassPermissions");
+    assert_eq!(effective[1].current_value, "max");
+
+    // Reconnecting and receiving the backend's default snapshot restores each saved option in turn.
+    app.agent_chat.state = Some(State::Ready);
+    let snapshot = vec![
+        acp::ConfigOption {
+            id: "mode".into(),
+            name: "Session mode".into(),
+            description: String::new(),
+            category: "mode".into(),
+            current_value: "default".into(),
+            options: vec![
+                acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "bypassPermissions".into(), name: "YOLO".into(), description: String::new(), group: None },
+            ],
+        },
+        acp::ConfigOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            description: String::new(),
+            category: "thought_level".into(),
+            current_value: "medium".into(),
+            options: vec![
+                acp::ConfigChoice { value: "medium".into(), name: "Medium".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "max".into(), name: "Max".into(), description: String::new(), group: None },
+            ],
+        },
+    ];
+    script.report(Event::ConfigOptions(snapshot.clone()));
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c == "set_config_option: mode=bypassPermissions"), "{:?}", script.calls());
+
+    let mut second_snap = snapshot;
+    second_snap[0].current_value = "bypassPermissions".into();
+    script.report(Event::ConfigOptionFinished { id: "mode".into(), result: Ok(second_snap) });
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c == "set_config_option: effort=max"), "{:?}", script.calls());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_mcp_document_selector_targets_background_tab_without_switching_active_tab() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-bg-doc-selector-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other_dir = dir.join("outside");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let part_path = dir.join("bg_part.solidcraft");
+    let out_path = other_dir.join("outside_part.solidcraft");
+    save_box_design(&part_path, 40.0);
+    save_box_design(&out_path, 60.0);
+
+    let (mut app, _script, ctx) = app_with_script();
+    let (mcp_tx, mcp_rx) = channel();
+    app.control_rx = Some(mcp_rx);
+    app.session.doc_mut().name = "FrontPart".into();
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+
+    let mut bg = solidcraft_engine::Session::default();
+    bg.execute("doc.open", &json!({"path": part_path})).unwrap();
+    bg.doc_mut().name = "BackPart".into();
+    let bg_doc_id = bg.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, bg).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+
+    let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for control reply");
+            std::thread::yield_now();
+        }
+    };
+
+    // Inspect background tab by document_id.
+    let inspected = pump(&mut app, ask(&mcp_tx, "document.inspect", json!({"document": bg_doc_id, "measure": false})));
+    assert_eq!(inspected["ok"], true, "{inspected}");
+    assert_eq!(inspected["result"]["name"], "BackPart");
+    let rev = pump(&mut app, ask(&mcp_tx, "document.revision", json!({"document": bg_doc_id})));
+    assert_eq!(rev["ok"], true, "{rev}");
+    assert_eq!(rev["result"]["document_id"], bg_doc_id);
+    assert_eq!(app.docs.active, 0);
+
+    // Mutate background tab by title without switching tabs.
+    let mut_step = boxed(80.0);
+    let added =
+        pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"document": "BackPart", "command": mut_step["command"], "params": mut_step["params"]})));
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(app.docs.active, 0, "active tab must stay on FrontPart");
+    assert_eq!(app.session.doc.features.len(), 1, "FrontPart unchanged");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "BackPart updated in background");
+
+    // Batch on background tab by file path.
+    let batched = pump(&mut app, ask(&mcp_tx, "engine.batch", json!({"document": part_path, "commands": [boxed(120.0)]})));
+    assert_eq!(batched["ok"], true, "{batched}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 3);
+    assert_eq!(app.docs.active, 0);
+
+    // Scoped caller cannot inspect or target a tab outside its allowed paths.
+    let mut outside = solidcraft_engine::Session::default();
+    outside.execute("doc.open", &json!({"path": out_path})).unwrap();
+    let out_doc_id = outside.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, outside).unwrap();
+    let denied = pump(
+        &mut app,
+        ask(&mcp_tx, "document.inspect", json!({"document": out_doc_id, "allow_paths": [part_path.parent().unwrap().join("nonexistent")]})),
+    );
+    assert_eq!(denied["ok"], false, "{denied}");
+
+    // Unknown document returns error without crashing.
+    let missing = pump(&mut app, ask(&mcp_tx, "document.inspect", json!({"document": "DoesNotExist"})));
+    assert_eq!(missing["ok"], false, "{missing}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-linked-hierarchy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plate_path = dir.join("plate.solidcraft");
+    let assy_path = dir.join("assembly.solidcraft");
+    save_box_design(&plate_path, 30.0);
+
+    let mut assy = solidcraft_engine::Session::default();
+    assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    assy.doc_mut().name = "MasterAssy".into();
+    assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
+    let assy_doc_id = assy.document_id.clone();
+
+    let (mut app, _script, ctx) = app_with_script();
+    let (mcp_tx, mcp_rx) = channel();
+    app.control_rx = Some(mcp_rx);
+    app.session = assy;
+
+    let mut plate = solidcraft_engine::Session::default();
+    plate.execute("doc.open", &json!({"path": plate_path})).unwrap();
+    plate.doc_mut().name = "ChildPlate".into();
+    crate::documents::open_tab(&mut app, plate).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+
+    // User opens an interactive sketch in ChildPlate (active tab 1).
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(app.session.active_sketch.is_some());
+
+    let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for control reply");
+            std::thread::yield_now();
+        }
+    };
+
+    // Mutating linked parent MasterAssy over MCP while ChildPlate has an active sketch is prevented.
+    let mut_step = boxed(50.0);
+    let refused = pump(
+        &mut app,
+        ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused}");
+
+    // Read-only inspection of MasterAssy still succeeds while reserved.
+    let read_ok = pump(&mut app, ask(&mcp_tx, "document.inspect", json!({"document": assy_doc_id, "measure": false})));
+    assert_eq!(read_ok["ok"], true, "{read_ok}");
+
+    // Finish the sketch; MasterAssy is now unreserved and mutating succeeds.
+    app.run("sketch.finish", json!({})).unwrap();
+    let after = pump(
+        &mut app,
+        ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(after["ok"], true, "{after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -89,6 +89,7 @@ fn schemas_and_the_key_check_agree() {
             "silkscreen",
             "split_folder",
             "split_to_files",
+            "structure",
             "tab",
             "thickness",
             "units",
@@ -226,6 +227,7 @@ fn replies_match_the_output_schema() {
         link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
+        drawing_file: None,
     };
     matches(output_schema_for::<OpenResult>(), "doc.open", &serde_json::to_value(OpenResult::Design(busy)).unwrap_or_default());
     // A design a newer SolidCraft saved: the notice and what wasn't read.
@@ -247,6 +249,7 @@ fn replies_match_the_output_schema() {
         link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
+        drawing_file: None,
     };
     matches(output_schema_for::<OpenResult>(), "doc.open", &serde_json::to_value(OpenResult::Design(newer)).unwrap_or_default());
     let warned = run(&mut s, "doc.open", json!({"path": at("part.sc"), "pathh": 1}));
