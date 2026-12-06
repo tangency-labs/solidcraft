@@ -1099,6 +1099,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         requested_body_names: _, // Naming provenance never changes evaluated geometry.
         param_names,
         component,
+        started_component,
         edge_refs,
         edge_names,
         face_names,
@@ -1122,6 +1123,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *body_names == b.body_names
         && *param_names == b.param_names
         && *component == b.component
+        && *started_component == b.started_component
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
         && *face_names == b.face_names
@@ -1142,12 +1144,13 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
                 a == b
                     && meshes.len() == other.len()
                     && meshes.iter().zip(other).all(|(a, b)| {
-                        let crate::MeshData { name, positions, triangles, corner_normals, color } = a;
+                        let crate::MeshData { name, positions, triangles, corner_normals, fan_diagonals, color } = a;
                         *name == b.name
                             && *color == b.color
                             && Arc::ptr_eq(positions, &b.positions)
                             && Arc::ptr_eq(triangles, &b.triangles)
                             && Arc::ptr_eq(corner_normals, &b.corner_normals)
+                            && Arc::ptr_eq(fan_diagonals, &b.fan_diagonals)
                     })
             }
             (
