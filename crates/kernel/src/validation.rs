@@ -129,13 +129,6 @@ pub(crate) fn current() -> Option<Arc<Scope>> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
-/// The mode this thread's work is checked under, `None` outside [`validating`].
-pub(crate) fn current_mode() -> Option<Validation> {
-    // A caller that reads the mode may do something else under each mode.
-    not_recordable();
-    CURRENT.with(|c| c.borrow().as_deref().map(|s| s.mode))
-}
-
 /// Run `f` in `scope` (one [`current`] gave on another thread), restoring this thread's own
 /// afterwards, also when `f` panics.
 pub(crate) fn within<R>(scope: Option<Arc<Scope>>, f: impl FnOnce() -> R) -> R {

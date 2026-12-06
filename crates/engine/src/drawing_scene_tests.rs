@@ -1189,6 +1189,25 @@ fn a_title_block_reads_name_split_properties_through_rename_undo_and_reopen() {
     shown(&mut s, ["", ""]);
 }
 
+/// A pick that follows the pointer reads the sheet as it shows, drawing nothing: with the views out
+/// of date after a change to the model it finds no line and draws no view, while a click's pick
+/// draws them first and finds the line.
+#[test]
+fn a_line_picked_under_the_pointer_draws_no_view() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    let d = s.drawing("test").unwrap().clone();
+    let centre = super::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == front).map(|(.., c)| c).unwrap();
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a drawn view's line is found as it shows");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 200, 0], "operation": "new"}));
+    let projections = s.drawing_scenes.projections;
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_none(), "a view out of date has no lines yet");
+    assert_eq!(s.drawing_scenes.projections, projections, "following the pointer draws no view");
+    assert!(!extract(&mut s, sheet).unwrap().stale.is_empty());
+    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a click draws the view first");
+    assert!(s.drawing_scenes.projections > projections);
+}
+
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
 /// a script the drawing's font lacks is off the sheet until the search answers, `step` says there
 /// is more to do though no view is waiting, and the settled sheet is the one `build` gives (which
@@ -4419,6 +4438,32 @@ fn views_drawn_beside_the_window_prepare_each_body_once() {
     assert_eq!(drawn(&mut s), [(0, 0), (0, 0)]);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Cube", "operation": "new"}));
     assert_eq!(drawn(&mut s), [(1, 1), (0, 1)]);
+}
+
+/// After a change to the design, a section view cuts and prepares again only the bodies the change
+/// made anew: a body the change left as it was takes its earlier cut, the same cut body, so what was
+/// prepared of it is kept. The cuts are the same as cutting every body again.
+#[test]
+fn a_section_view_prepares_again_only_the_bodies_a_change_made_anew() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 30, 0], "body_name": "B", "operation": "new"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let section = add_full_section(&mut s, front, 10.0);
+    // Per view, the bodies it prepared.
+    let prepared = |s: &mut Session| -> std::collections::BTreeMap<u64, usize> {
+        extract(s, sheet).unwrap();
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats.map(|stats| (view.view, stats.prepared))).collect()
+    };
+    assert_eq!(prepared(&mut s)[&section], 2, "the section prepares both cut bodies once");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "25 mm"}));
+    assert_eq!(prepared(&mut s)[&section], 1, "only the box the change made anew is cut and prepared again");
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(bytes(&as_shown(&mut s, &d, sheet).unwrap().scene), bytes(&built(&s, sheet).scene), "the same as cutting every body again");
 }
 
 /// A command that reads a sheet the window has drawn draws no view again (#25781): it takes each

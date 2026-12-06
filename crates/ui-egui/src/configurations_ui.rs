@@ -153,8 +153,8 @@ pub(super) fn configurations_rows(
     // A view choice, this viewer's own (T-690): configurations as rows, or as columns.
     let swapped = ui
         .horizontal(|ui| {
-            column_menu(app, ui, error, &tb.columns, rule_editor);
             let mut swapped = ui.ctx().data_mut(|m| m.get_persisted::<bool>(swapped_id())).unwrap_or(false);
+            column_menu(app, ui, error, &tb.columns, rule_editor, swapped);
             let toggle = ui_kit::checkbox(ui, tr!("config.as_columns"), &mut swapped);
             crate::scenario::publish_handle("config:as_columns", toggle.rect.center());
             if toggle.changed() {
@@ -517,6 +517,7 @@ fn column_menu(
     error: &mut Option<String>,
     columns: &[String],
     rule_editor: &mut configuration_rules_ui::Editor,
+    swapped: bool,
 ) {
     let run = |app: &mut SolveApp, error: &mut Option<String>, id: &str, params: Value| {
         *error = app.run(id, params).err();
@@ -571,14 +572,15 @@ fn column_menu(
     let filter = &mut rule_editor.column_filter;
     let was_open = rule_editor.column_menu_open;
     let face_appearance = solidcraft_ui_text::tr_label("Face Appearance");
-    let shown = ui_kit::add_column_button(ui, |ui| {
+    let filter_handle = if swapped { "dialog:menu:Add Row:filter" } else { "dialog:menu:Add Column:filter" };
+    let draw_menu = |ui: &mut egui::Ui| {
         // A design has many parameters, features and bodies: a filter narrows the list as the
         // Parameters dialog's does. It takes focus as the menu opens, so typing filters at once.
         let search = ui_kit::menu_filter(ui, ui.make_persistent_id("config_column_filter"), filter, "Filter");
         if !was_open {
             search.request_focus();
         }
-        crate::scenario::publish_handle("dialog:menu:Add Column:filter", search.rect.center());
+        crate::scenario::publish_handle(filter_handle, search.rect.center());
         let query = filter.trim().to_lowercase();
         let matching: Vec<&(String, Value)> = options.iter().filter(|(label, _)| query.is_empty() || label.to_lowercase().contains(&query)).collect();
         // Enter with one match left picks it, as in the command search.
@@ -668,7 +670,8 @@ fn column_menu(
                 ui.close();
             }
         });
-    });
+    };
+    let shown = if swapped { ui_kit::add_row_button(ui, draw_menu) } else { ui_kit::add_column_button(ui, draw_menu) };
     rule_editor.column_menu_open = shown.is_some();
     if shown.is_none() {
         rule_editor.column_filter.clear();
@@ -949,7 +952,7 @@ fn swapped_table(
         let width = (ui_kit::ContentWidth::name(ui, name) + t.space_24).max(status_width).max(ui_kit::row_height() * 2.0 + t.space_24);
         columns.push(ui_kit::Column::new(name, 1.0).flex().min_content_width(width).manual_width(dragged.get(index + 1).copied().flatten()));
     }
-    columns.push(ui_kit::Column::new("", 0.0).icon_only().min_content_width(t.control_height + t.space_12));
+    columns.push(ui_kit::Column::new("", 0.0).icon_only().min_content_width(t.control_height).frozen_right());
     let cells = egui::Id::unique("configuration_cells");
     let names: Vec<&str> = tb.rows.iter().map(|(name, _)| name.as_str()).collect();
     // `config` indexes the configurations (the table's rows), `item` its columns.
@@ -967,9 +970,17 @@ fn swapped_table(
     // A keyboard move may land in a row off screen: build every row until it has.
     let landing = names.iter().any(|name| ui_kit::landing_in_row(ui.ctx(), cells, name));
     ui_kit::table_custom(ui, "configuration_table_swapped", &columns, tr!("manage.empty"), |ui, table| {
+        let mut add_config = false;
         table.headers_resizable(ui, widths_by_index(), |ui, index| {
             if let Some(name) = names.get(index.wrapping_sub(1)) {
                 ui_kit::text(ui, name, ui_kit::Text::NameCell(true));
+            } else if index == names.len() + 1 {
+                let add = ui_kit::plus_button(ui, "Add configuration");
+                crate::scenario::publish_handle("dialog:table:configuration_table_swapped:add", add.rect.center());
+                crate::scenario::publish_rect("dialog:table:configuration_table_swapped:add", add.rect);
+                if add.clicked() {
+                    add_config = true;
+                }
             }
             true
         });
@@ -1009,7 +1020,8 @@ fn swapped_table(
                 });
             });
         }
-        if table.add_prompt(ui, "Add configuration", "A new configuration, a copy of the active one").clicked() {
+        // Run after value cells so a same-frame click commits any focused draft before copying.
+        if add_config {
             let name = (tb.rows.len() + 1..).map(|k| format!("Configuration{k}")).find(|n| !tb.rows.iter().any(|r| &r.0 == n)).unwrap_or_default();
             let mut params = json!({"name":name});
             if let Some(active) = &tb.active {

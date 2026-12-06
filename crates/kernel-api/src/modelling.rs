@@ -34,6 +34,9 @@ pub enum FilletTurn {
     /// Each turn swept where it is built, as [`FilletTurn::Swept`], and mitred where it is not:
     /// decided per corner before anything is built, so never refused where a mitre is made.
     Auto,
+    /// Every turn mitred, as [`FilletTurn::Mitre`]; only where that does not build, each turn as
+    /// [`FilletTurn::Auto`] turns it. Where the mitre builds it is the mitre, as fast.
+    MitreFirst,
 }
 
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the

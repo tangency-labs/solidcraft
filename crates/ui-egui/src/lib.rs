@@ -196,6 +196,7 @@ mod menu_tests;
 pub(crate) mod mesh_lod;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod model_notes;
 pub(crate) mod motion;
 pub mod occurrence_drag;
 #[cfg(test)]
