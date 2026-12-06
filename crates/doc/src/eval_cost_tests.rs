@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 
@@ -3792,7 +3792,7 @@ fn grouped_thread_work(mode: kernel::Validation, refuse_trim: bool, continuous_f
 /// Separate tools share one target cut and one full native-result validity check.
 #[test]
 fn a_grouped_modelled_thread_cuts_and_checks_each_target_once() {
-    use solidcore_record::brep::Surface;
+    use solidcraft_kernel::api::record::brep::Surface;
     for continuous_flanks in [false, true] {
         let (work, model, _) = grouped_thread_work(kernel::Validation::EachFeature, false, continuous_flanks);
         assert_eq!(work.thread_cuts, 1);
