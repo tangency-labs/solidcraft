@@ -25,18 +25,31 @@ pub(super) fn face_normal(s: &Session, p: Vec3) -> Option<Vec3> {
     face_normal_in(s, p, None)
 }
 
-/// The outward normal of the planar face at `p` of `body` (any body when `None`).
+/// The outward normal of the planar face at `p` of `body` (any body when `None`); `None` for a
+/// curved face.
 pub(super) fn face_normal_in(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec3> {
-    let (m, f, d, _) = face_at_in(s, p, body).ok().flatten()?;
+    let (m, f, d, name) = face_at_in(s, p, body).ok().flatten()?;
     if !near_face(&m, d) {
         return None;
     }
+    if let Some(exact) = exact_plane_normal(&s.model.state(), &name, f) {
+        return exact;
+    }
+    // A mesh body has no exact faces: its facet's own triangles give the normal.
     m.triangles
         .iter()
         .zip(&m.tri_face)
         .filter(|(_, tf)| **tf == f)
         .filter_map(|(t, _)| m.tri(t))
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
+}
+
+/// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
+/// kernel gives it: `Some(None)` for a curved face, which the display mesh's first triangle gave
+/// a normal too. `None` for a mesh body, which has no exact faces, or no body of that name.
+fn exact_plane_normal(st: &solidcraft_doc::ModelState, name: &str, f: u32) -> Option<Option<Vec3>> {
+    let b = st.body(name)?;
+    (!b.body.is_mesh()).then(|| b.body.planar_face(f as usize).map(|plane| plane.normal()))
 }
 
 /// Is a face `d` from a point near enough to hold it: within a thousandth of the body's
@@ -47,13 +60,17 @@ fn near_face(m: &Mesh, d: f64) -> bool {
 }
 
 /// The outward normal of the planar face at the world point `p`: on the model as the view
-/// places it (moved components where they are shown).
+/// places it (moved components where they are shown); `None` for a curved face.
 pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
-    let (m, f, d, _) = face_at_state(&*s.world_state().ok()?, p, None).ok().flatten()?;
-    let tol = (m.bounds().diagonal() * 1e-3).max(1e-3);
-    if d > tol * 10.0 {
+    let world = s.world_state().ok()?;
+    let (m, f, d, name) = face_at_state(&world, p, None).ok().flatten()?;
+    if !near_face(&m, d) {
         return None;
     }
+    if let Some(exact) = exact_plane_normal(&world, &name, f) {
+        return exact;
+    }
+    // A mesh body has no exact faces: its facet's own triangles give the normal.
     m.triangles
         .iter()
         .zip(&m.tri_face)
@@ -62,11 +79,16 @@ pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
 }
 
-/// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)?
+/// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)? A face
+/// is planar when its exact surface is a plane; a mesh body's facet when its triangles all face
+/// one way.
 pub(super) fn face_is_planar(s: &Session, p: Vec3, body: Option<&str>) -> Option<bool> {
-    let (m, f, d, _) = face_at_in(s, p, body).ok().flatten()?;
+    let (m, f, d, name) = face_at_in(s, p, body).ok().flatten()?;
     if !near_face(&m, d) {
         return None;
+    }
+    if let Some(exact) = exact_plane_normal(&s.model.state(), &name, f) {
+        return Some(exact.is_some());
     }
     let ns: Vec<Vec3> = m
         .triangles
