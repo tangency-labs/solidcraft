@@ -39,8 +39,9 @@
 //! Curved faces and curved edges are not searched yet (tubes, pipes, bent sheet), and a mesh part
 //! has no joints.
 
+use cad_values::Vec3;
 use solidcraft_feature_weld::run;
-use solidcraft_kernel::{Body, Result, api::record::Vec3, flush_edges};
+use solidcraft_kernel::{Body, Result, flush_edges};
 
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_tab_slot::tab_in_slot;

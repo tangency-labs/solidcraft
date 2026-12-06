@@ -7,10 +7,10 @@ use crate::boundary_curves::{CurveSetting, chosen, sent, set};
 use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, Operation, kernel::Continuity};
-use solidcraft_kernel::api::record::Vec3;
 
 fn ok(h: &mut Harness) {
     h.frames(2);
