@@ -146,6 +146,11 @@ pub struct PointAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// Whether an edge path brings the edges that continue it tangentially, so `t` runs along
+    /// the whole chain (the edges Fillet's Tangent chain takes). A sketch curve path ignores it.
+    /// Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }
@@ -255,6 +260,11 @@ pub struct PlaneAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// Whether an edge path brings the edges that continue it tangentially, so `t` runs along
+    /// the whole chain (the edges Fillet's Tangent chain takes). A sketch curve path ignores it.
+    /// Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
