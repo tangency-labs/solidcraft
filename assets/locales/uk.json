@@ -2195,7 +2195,6 @@
   "document.save_selected": "Зберегти вибрані",
   "document.tab_unsaved_changes": "Незбережені зміни",
   "document.unsaved_changes": "У {name} є незбережені зміни. Якщо не зберегти, вони будуть втрачені.",
-  "drawing.template_saved_as_scdwg": "Збережено як {name} (шаблони із зображеннями зберігаються як .scdwg)",
   "drawing_export.cancelled": "Експорт аркуша скасовано",
   "drawing_export.exporting": "Експортування аркуша",
   "drawing_export.progress.rows": "Малювання рядків аркуша",

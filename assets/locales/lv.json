@@ -2487,7 +2487,6 @@
   "document.save_selected": "Saglabāt atlasītos",
   "document.tab_unsaved_changes": "Nesaglabātas izmaiņas",
   "document.unsaved_changes": "Failā {name} ir nesaglabātas izmaiņas. Ja nesaglabāsiet, tās tiks zaudētas.",
-  "drawing.template_saved_as_scdwg": "Saglabāts kā {name} (veidnes ar attēliem tiek saglabātas kā .scdwg)",
   "drawing_export.cancelled": "Lapas eksportēšana atcelta",
   "drawing_export.exporting": "Eksportē lapu",
   "drawing_export.progress.rows": "Zīmē lapas rindas",

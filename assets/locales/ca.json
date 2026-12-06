@@ -2487,7 +2487,6 @@
   "document.save_selected": "Desar els seleccionats",
   "document.tab_unsaved_changes": "Canvis sense desar",
   "document.unsaved_changes": "{name} té canvis sense desar. Si no els deseu, es perdran.",
-  "drawing.template_saved_as_scdwg": "Desat com a {name} (les plantilles amb imatges es desen com a .scdwg)",
   "drawing_export.cancelled": "Exportació del full cancel·lada",
   "drawing_export.exporting": "Exportant el full",
   "drawing_export.progress.rows": "Dibuixant les files del full",

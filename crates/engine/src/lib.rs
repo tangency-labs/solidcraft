@@ -779,6 +779,8 @@ pub struct Preview {
     /// are as the solver placed them, after motion links and limits, as `joint.inspect` and
     /// `joint.drive` give them. Empty when the commands posed no joint.
     pub joints: Vec<crate::schema::joints::ReachedJoint>,
+    /// Routes resolved in the same solved pose as the parts, for a preview that posed joints.
+    pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The document after the commands: for what a front end works out of a previewed feature
     /// (Frame Member's centrelines).
     pub doc: Arc<Document>,
@@ -791,7 +793,8 @@ impl Preview {
         let shown_sketches = after.sketches.iter().filter(|sketch| view::sketch_shown(result, sketch.feature)).map(|sketch| sketch.feature).collect();
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
-        Self { before, after, shown_sketches, replies, joints, doc: result.doc.clone(), model: result.model.clone() }
+        let routes = (!joints.is_empty() && !result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
+        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
     }
 
     fn visible_world(before: &Session, after: &Session, replies: Vec<Value>) -> Result<Self> {
@@ -1022,6 +1025,13 @@ pub struct Session {
     /// The drawing open (by id): drawing commands change it. The model's commands work with it
     /// open too ([`cmd::Part`]); the views they leave out of date wait for the drawing's Update.
     pub open_drawing: Option<u64>,
+    /// The design's drawings kept in a drawing file (`.scdwg`) of their own, by id, each with its
+    /// file, whole: saving the design writes each there and leaves it out of the design's own file
+    /// (`drawing.open_file`, `drawing.save_file`). Not part of the design: opening another forgets them.
+    pub drawing_files: std::collections::BTreeMap<u64, String>,
+    /// The extension an unsaved design's first Save offers: `scprt` for New Part, `scasm` for New
+    /// Assembly, none (`.sc`) otherwise. Only a label for the file: the design is the same.
+    pub save_extension: Option<&'static str>,
     /// The host shows the model (the app's Design and Render): undo, redo and the shared sketch
     /// tools take the model's part even with a drawing open or a sheet sketch entered in it, so
     /// each workspace works on its own part and none holds another. Off (the default), they take
@@ -1841,6 +1851,8 @@ impl Session {
             prepared_edit_intent: None,
             active_sheet_sketch: None,
             open_drawing: None,
+            drawing_files: std::collections::BTreeMap::new(),
+            save_extension: None,
             model_focus: false,
             sketch_entry: None,
             feature_edit_sketch: None,
@@ -2201,6 +2213,33 @@ impl Session {
         self.forget_dirty_answer();
         self.saved = self.doc.clone();
         self.saved_visibility = self.visibility.clone();
+    }
+
+    /// The drawing `id` was just written to a drawing file of its own (`drawing.save_file`): whether
+    /// the design's file holds it too, until the design is saved again. When it doesn't (a drawing
+    /// made since), it is no change to save: its file holds it.
+    pub(crate) fn drawing_kept_in_its_file(&mut self, id: u64) -> bool {
+        if self.saved.drawing(id).is_some() {
+            return true;
+        }
+        if let Some(drawing) = self.doc.drawing(id).cloned() {
+            self.forget_dirty_answer();
+            Arc::make_mut(&mut self.saved).put_drawing(drawing);
+        }
+        false
+    }
+
+    /// Put `drawing`, read from a drawing file of its own, in the design without making it a
+    /// change to save: the file holds it already (`drawing.open_file`).
+    pub(crate) fn join_saved_drawing(&mut self, drawing: Arc<solidcraft_doc::drawing::Drawing>) {
+        let unchanged = !self.document_differs();
+        self.doc_mut().put_drawing(drawing.clone());
+        self.forget_dirty_answer();
+        if unchanged {
+            self.saved = self.doc.clone();
+        } else {
+            Arc::make_mut(&mut self.saved).put_drawing(drawing);
+        }
     }
 
     /// The name Save As offers for the design's file, without its extension: the name of the
@@ -3665,7 +3704,7 @@ impl Session {
     }
 
     /// Only persistent render intent, part properties, appearances, the browser's groups, drawings
-    /// or sketches' own colours changed. Never evaluate or clear a stale model here.
+    /// sketches' own colours or cable routes changed. Never evaluate or clear a stale model here.
     fn render_only_change(&self, before: &Snapshot) -> bool {
         self.active_sketch == before.active_sketch
             && self.sketching_view == before.sketching_view
@@ -3677,7 +3716,20 @@ impl Session {
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
-                || self.doc.differs_only_in_sketch_colors(&before.doc))
+                || self.doc.differs_only_in_sketch_colors(&before.doc)
+                || self.cable_routes_only_change(&before.doc))
+    }
+
+    fn cable_routes_only_change(&self, previous: &Document) -> bool {
+        if self.doc.cable_routes == previous.cable_routes {
+            return false;
+        }
+        // Routes read placements but don't change them. The only other field a route edit
+        // may change is the shared ID counter when a route is created (or creation is undone).
+        let mut normalized = previous.clone();
+        normalized.cable_routes.clone_from(&self.doc.cable_routes);
+        normalized.next_id = self.doc.next_id;
+        normalized == *self.doc
     }
 
     /// Only what is hidden or shown changed (`browser.visibility`): the document and the model
@@ -4841,6 +4893,8 @@ impl Session {
             prepared_edit_intent: self.prepared_edit_intent.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
+            drawing_files: self.drawing_files.clone(),
+            save_extension: self.save_extension,
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
             feature_edit_sketch: self.feature_edit_sketch,
@@ -4973,6 +5027,13 @@ impl Session {
     /// window.
     pub fn scratch_as_shown(&self) -> Session {
         Session { drawing_scenes: self.drawing_scenes.shown_copy(self.open_drawing), ..self.scratch() }
+    }
+
+    /// [`Session::scratch`], with the open drawing's view boxes as its page last drew them, those it would
+    /// draw so now ([`drawing_scene::preview_cache`]): the copy a dimension's preview is added on, so it keeps
+    /// off the other views as its sheet will.
+    pub(crate) fn scratch_for_preview(&self) -> Session {
+        Session { drawing_scenes: drawing_scene::preview_cache(self), ..self.scratch() }
     }
 
     /// Evaluate a feature dialog's complete transaction, including the dependent timeline.
@@ -6172,6 +6233,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         components,
         occurrences,
         assembly,
+        cable_routes,
         sheet,
         plastic,
         parts,
@@ -6227,6 +6289,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *components == b.components
         && *occurrences == b.occurrences
         && *assembly == b.assembly
+        && *cable_routes == b.cable_routes
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts

@@ -2487,7 +2487,6 @@
   "document.save_selected": "Guardar seleccionados",
   "document.tab_unsaved_changes": "Cambios sin guardar",
   "document.unsaved_changes": "{name} tiene cambios sin guardar. Si no los guardas, se perderán.",
-  "drawing.template_saved_as_scdwg": "Guardado como {name} (las plantillas con imágenes se guardan como .scdwg)",
   "drawing_export.cancelled": "Exportación de la hoja cancelada",
   "drawing_export.exporting": "Exportando la hoja",
   "drawing_export.progress.rows": "Dibujando las filas de la hoja",
