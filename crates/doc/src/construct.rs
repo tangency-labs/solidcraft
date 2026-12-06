@@ -1372,11 +1372,10 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
     let ends = |e: usize| record.edges.get(e).map(|x| x.vertices);
     let mut at_vertex: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for &e in &members {
+        // Each end counts, so an edge closed on itself meets its vertex twice.
         if let Some([a, z]) = ends(e) {
             at_vertex.entry(a).or_default().push(e);
-            if z != a {
-                at_vertex.entry(z).or_default().push(e);
-            }
+            at_vertex.entry(z).or_default().push(e);
         }
     }
     let mut taken = vec![false; record.edges.len()];
@@ -1402,7 +1401,10 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
     let mut order: Vec<(usize, bool)> = behind.into_iter().rev().map(|(e, r)| (e, !r)).collect();
     order.push((i, false));
     order.extend(ahead);
-    if order.len() != members.len() {
+    // A vertex met by more than two member ends is a branch: the walks may still reach every
+    // member (a loop hanging off it), but which way they turn there would be a guess. A branch
+    // they miss leaves members out.
+    if order.len() != members.len() || at_vertex.values().any(|es| es.len() > 2) {
         return Err(bad(
             "the tangent chain branches at a vertex, so it has no one way round: turn Tangent chain off or pick an edge of a chain that doesn't branch",
         ));
