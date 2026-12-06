@@ -1101,10 +1101,13 @@ impl Expect {
     }
 
     /// `self`, holding the result to its input's validity as `held` does
-    /// ([`Expect::with_valid`]): for an expectation made again from the same input.
+    /// ([`Expect::with_valid`]): for an expectation made again from the same input. It holds
+    /// even where `self` asks no solid: a Roll-over's expectation under [`Contract::Closed`]
+    /// asks the proof only where the input is proved ([`Expect::of`]), and an input whose
+    /// volume sign is negative or undecided passes the check without it ([`finish_proved`]).
     pub(crate) fn valid_as(self, held: Expect) -> Expect {
         Expect {
-            valid: self.solid && held.valid,
+            valid: held.valid,
             ..self
         }
     }
@@ -1170,6 +1173,10 @@ pub(crate) fn finish_proved(
         return Ok(Err(Error::Empty));
     }
     if !expect.solid {
+        // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
+        if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+            return Ok(Err(Error::NotSolidBecause(test)));
+        }
         return Ok(Ok((b, None)));
     }
     // is_outward_touching_solids / is_outward_solid, step by step, keeping the proof
