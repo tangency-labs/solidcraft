@@ -1887,10 +1887,20 @@ impl KicadPaths {
 
     /// These paths with the variables of the project beside `board_path`. A project that is
     /// missing, refused or malformed defines none.
+    ///
+    /// The project is looked for in the case the board's own extension is written in, then the
+    /// other one: a case-sensitive filesystem has `DEMO.KICAD_PRO` beside `DEMO.KICAD_PCB` only.
     fn for_board(&self, board_path: &str) -> Self {
-        let project = std::path::Path::new(board_path).with_extension("kicad_pro").to_string_lossy().into_owned();
-        let bytes = solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20));
-        Self { project: bytes.map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
+        let board = std::path::Path::new(board_path);
+        let upper = board.extension().is_some_and(|e| e.to_str().is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb") && e != "kicad_pcb"));
+        let names = if upper { ["KICAD_PRO", "kicad_pro"] } else { ["kicad_pro", "KICAD_PRO"] };
+        let project = names
+            .iter()
+            .map(|extension| board.with_extension(extension).to_string_lossy().into_owned())
+            .find(|path| solidcraft_io::vfs::is_file(path));
+        let bytes = project
+            .map(|project| solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20)));
+        Self { project: bytes.and_then(std::result::Result::ok).map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -5519,6 +5529,35 @@ Shape { geometry Box { size 2 2 2 } }",
         let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
         let warnings = reply["warnings"].to_string();
         assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_PROJECT_LIB"), "{warnings}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The project is looked for beside a board written in capitals too: a case-sensitive
+    /// filesystem has `BOARD.KICAD_PRO` there, not `BOARD.kicad_pro` (#26309).
+    #[test]
+    fn an_uppercase_project_supplies_its_variables_to_its_board() {
+        let base = std::env::temp_dir().join(format!("solidcraft-kicad-upper-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (project, library) = (base.join("hw"), base.join("hw").join("lib"));
+        for dir in [&project, &library] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(library.join("part.wrl"), b"#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }").unwrap();
+        let board = project.join("BOARD.KICAD_PCB");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\"))
+  (footprint \"part\" (at 5 5) (layer \"F.Cu\") (property \"Reference\" \"U1\")
+    (model \"${SC_TEST_UPPER_LIB}/part.wrl\")))",
+        )
+        .unwrap();
+        std::fs::write(project.join("BOARD.KICAD_PRO"), r#"{"text_variables": {"SC_TEST_UPPER_LIB": "${KIPRJMOD}/lib"}}"#).unwrap();
+        let mut s = Session::default();
+        let options = solidcraft_io::KicadOptions::default();
+        let reply = add_kicad_with(&mut s, &board.to_string_lossy(), None, &options, false, &KicadPaths::default()).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(!warnings.contains("part.wrl") && !warnings.contains("SC_TEST_UPPER_LIB"), "{warnings}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

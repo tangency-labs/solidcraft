@@ -486,8 +486,13 @@ pub fn kicad_board_path(path: &Path) -> Result<PathBuf> {
     match extension.map(str::to_ascii_lowercase).as_deref() {
         Some("kicad_pro") => {
             // The underscore is not a letter, so the case is read from the extension as written.
-            let board = if extension == Some("KICAD_PRO") { "KICAD_PCB" } else { "kicad_pcb" };
-            Ok(path.with_extension(board))
+            let upper = extension == Some("KICAD_PRO");
+            let names = if upper { ["KICAD_PCB", "kicad_pcb"] } else { ["kicad_pcb", "KICAD_PCB"] };
+            let candidates: Vec<PathBuf> = names.iter().map(|board| path.with_extension(board)).collect();
+            // The board beside the project in its own case, else the one in the other case: a
+            // case-sensitive filesystem has one of them. With neither there, the first stands, so
+            // the failure names the board the project is expected to have.
+            Ok(candidates.iter().find(|board| crate::vfs::is_file(&board.to_string_lossy())).unwrap_or(&candidates[0]).clone())
         }
         Some("kicad_pcb") => Ok(path.to_path_buf()),
         _ => Err(IoError::Format(extension.unwrap_or("unknown").to_string())),

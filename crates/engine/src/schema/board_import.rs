@@ -48,7 +48,8 @@ pub struct InsertGerberParams {
     /// Excellon drill files' text, instead of or as well as `drills`: one or a list of up to 16.
     #[serde(default)]
     pub drills_text: Option<StringList>,
-    /// The board's thickness, in mm: more than 0, at most 20. Default: 1.6.
+    /// The board's thickness, in mm: more than 0. A KiCad board takes what `doc.open` takes, at
+    /// most 1000; a board built from its files takes at most 20. Default: 1.6, or the board's own.
     #[serde(default, deserialize_with = "thickness")]
     #[schemars(schema_with = "thickness_schema")]
     pub thickness: Option<f64>,
@@ -132,17 +133,23 @@ fn finish_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["hasl", "enig", null]})
 }
 
-/// The board's thickness as the handler reads it, with its message; `null` is the default.
+/// The thickness a KiCad board may take, as `doc.open` reads it.
+const KICAD_THICKNESS_MAX: f64 = 1000.0;
+
+/// The board's thickness as the handler reads it, `null` as the default. The check keeps the range
+/// a KiCad board takes, so a board is not refused by the narrower bound of a set of files: the
+/// handler refuses more than 20 mm for a set, in these very words, so a value that fails the check
+/// for either route reads the same with the check on and off.
 fn thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        Value::Number(n) if n.as_f64().is_some_and(|t| t > 0.0 && t <= 20.0) => Ok(n.as_f64()),
+        Value::Number(n) if n.as_f64().is_some_and(|t| t > 0.0 && t <= KICAD_THICKNESS_MAX) => Ok(n.as_f64()),
         _ => Err(D::Error::custom(whole("`thickness` must be a number of mm, more than 0 and at most 20"))),
     }
 }
 
 fn thickness_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 20})
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": KICAD_THICKNESS_MAX})
 }
 
 /// `file` or `corner`, with the handler's message; `null` is `file`.

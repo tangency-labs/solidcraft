@@ -867,8 +867,15 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         }
         let r = match &request.kind {
             Kind::Insert if request.pcb => {
-                let (command, params) = request.command();
-                app.run(command, params)
+                // The board goes into the design whose tab asked for it, as the native queue sees to
+                // it: the browser has no queue for one that waits, so it says so instead of putting
+                // the board into a design the person did not pick (#26309).
+                if request.tab.is_some_and(|tab| tab != app.docs.active_tab()) {
+                    Err(tr!("ui.insert_pcb.design_gone").to_string())
+                } else {
+                    let (command, params) = request.command();
+                    app.run(command, params)
+                }
             }
             // A failed import is the request's answer, as a staged one's is.
             Kind::Insert => app.insert_path_with(&request.path, &request.options, request.mesh).map(|()| Value::Null),
