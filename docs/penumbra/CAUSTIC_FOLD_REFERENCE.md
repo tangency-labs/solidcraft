@@ -41,3 +41,5 @@ single-root regressions before testing finite emitters, a refractive
 lens, mutual occlusion, PDFs and MIS in 3-D. See the
 [research queue](IMPLEMENTATION_RESEARCH_QUEUE.md) for the candidate
 methods, literature and system-level acceptance.
+
+The next reference adds [two refractive interfaces, a finite source and an opaque stop](REFRACTIVE_FOLD_REFERENCE.md).
