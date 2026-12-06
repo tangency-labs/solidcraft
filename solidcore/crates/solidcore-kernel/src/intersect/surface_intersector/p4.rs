@@ -626,9 +626,11 @@ impl SurfaceIntersector<'_> {
     /// True when `point` is within `this_approx_tol_3d` of one of `curves_3d`: of the
     /// start of a degenerate curve (`IsDegenerate()`, tolerance `SM_EFF_ZERO`), or of
     /// the drop point of another (`DropPoint`, `SM_SO_INTERSECT` with
-    /// `10 * this_approx_tol_3d`): the first two tests of
+    /// `this_approx_tol_3d`): the first two tests of
     /// [`SurfaceIntersector::is_point_on_curve`] at the tolerance itself, without its
-    /// ten-times-the-tolerance acceptance (fix WR-76).
+    /// ten-times-the-tolerance acceptance (fix WR-76). The drop is asked for at the
+    /// tolerance (not upstream, #18488): at ten times it, it answers with the first curve
+    /// point it finds within that, not the nearest.
     ///
     /// # Errors
     ///
@@ -654,7 +656,7 @@ impl SurfaceIntersector<'_> {
                 &ivl,
                 point,
                 None,
-                tol * 10.0,
+                tol,
                 None,
                 SolverOperation::Intersect,
                 &mut caches,
@@ -1421,6 +1423,9 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     v.intersector_mut().curve_is_closed = false;
 
     let mut point_count: usize = 0;
+    // not upstream (#18488): the trace just turned a corner (`turn_corner_at_stall`), and
+    // the corner's next step gets the "already traced" tests of a trace's first step
+    let mut after_corner = false;
     let mut step_size = 0.0;
     let mut done = false;
     // (dAngleFound is uninitialised upstream; it is only read after a good point,
@@ -1507,8 +1512,14 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
         }
 
-        // no good point even with smaller steps - quit
+        // no good point even with smaller steps - quit (not upstream, #18488: unless the
+        // trace stalled beside a C0 knot line, where it turns the corner)
         if !st.found_good_point {
+            if turn_corner_at_stall(v, k, tsp)? {
+                step_size = 0.0;
+                after_corner = true;
+                continue;
+            }
             break;
         }
 
@@ -1517,15 +1528,17 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         trace_test(v, k, next, &mut done)?;
         if done || v.intersector().point(next)?.curve_parameter != last_curve_param {
             // fix (WR-76, #392): don't retrace an already found curve
-            if point_count == 0
+            if (point_count == 0 || after_corner)
                 && v.intersector()
                     .span_on_found_curve(k, tsp, next, curves_3d)?
             {
+                drop_unturned_corner(v.intersector_mut());
                 note_lone_start_on_found_curve(v.intersector_mut());
                 break;
             }
             approach_certified(v, k, tsp, next, uv_tol)?;
             v.intersector_mut().add_point_to_curve(next)?;
+            after_corner = false;
             if done {
                 break;
             }
@@ -1573,10 +1586,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 if done || v.intersector().point(next)?.curve_parameter != last_curve_param {
                     if done {
                         // fix (WR-76, #392): don't retrace an already found curve
-                        if point_count == 0
+                        if (point_count == 0 || after_corner)
                             && v.intersector()
                                 .span_on_found_curve(k, tsp, next, curves_3d)?
                         {
+                            drop_unturned_corner(v.intersector_mut());
                             note_lone_start_on_found_curve(v.intersector_mut());
                             return Ok(());
                         }
@@ -1629,12 +1643,19 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         let dist_moved = next_pos.distance(tsp_pos);
         let tol = EFF_ZERO * 100.0 * (1.0 + tsp_pos.max_dimension());
         if dist_moved < tol {
+            // (not upstream, #18488: unless the trace stalled beside a C0 knot line)
+            if turn_corner_at_stall(v, k, tsp)? {
+                step_size = 0.0;
+                after_corner = true;
+                continue;
+            }
             // (bDone = TRUE: done tracing)
             break;
         }
 
-        // the second point of the trace on a curve already found
-        if point_count == 0
+        // the second point of the trace (or the first after a corner, #18488) on a curve
+        // already found
+        if (point_count == 0 || after_corner)
             && (next_type != IntersectionPointType::Singularity
                 && v.intersector()
                     .is_point_on_curve(k, next_pos, curves_3d, None)?)
@@ -1678,6 +1699,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // 4i. count the points
         point_count += 1;
+        after_corner = false;
         if point_count == MAX_TRACE_POINTS {
             // the tolerance is too small or a surface is poorly defined
             return Err(SolidError::intersect(
@@ -1688,7 +1710,45 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             ));
         }
     }
+    drop_unturned_corner(v.intersector_mut());
     Ok(())
+}
+
+/// Not upstream (#18488): a trace that stopped right after turning a corner
+/// (`turn_corner_at_stall`), with no point beyond it, does not turn it: the corner's
+/// second point (both, for two lines turned at one point) is dropped and the curve ends at
+/// the first, on the line, as a trace that stalls there on main. That is the trace whose
+/// next step runs onto a curve already traced (another trace from the corner's other side
+/// stalled at the same line and ended there), or that stops there for any other reason.
+fn drop_unturned_corner(si: &mut SurfaceIntersector<'_>) {
+    while si
+        .curve_points
+        .last()
+        .is_some_and(|&last| si.point(last).is_ok_and(|p| p.corner))
+    {
+        si.curve_points.pop();
+    }
+}
+
+/// Not upstream (#18488): when the trace stalled at its last point `tsp` beside a `C0`
+/// knot line ([`SurfaceIntersector::corner_at_stall`]), `tsp` is
+/// put on the line and the point the trace goes on from, `tsp` seen from the line's other
+/// side, follows it at the same curve parameter: the curve turns a corner there
+/// (`flush_curve` starts the next span at the second point). `false` when there is no
+/// such line, and nothing is changed. The trace's next step gets the "already traced"
+/// tests of its first step; a trace that ends there drops the second point
+/// ([`drop_unturned_corner`]).
+fn turn_corner_at_stall<'s, V: IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    tsp: TsectId,
+) -> Result<bool> {
+    let Some(corner) = v.intersector_mut().corner_at_stall(k, tsp)? else {
+        return Ok(false);
+    };
+    let id = v.intersector_mut().alloc_point(corner);
+    v.intersector_mut().add_point_to_curve(id)?;
+    Ok(true)
 }
 
 /// Fix WR-76: a trace stopped because its first span from `tsp`, the curve's last point,

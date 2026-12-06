@@ -320,9 +320,24 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "parameter.list",
     "material.list",
     "joint.list",
+    "joint.inspect",
     "configuration.list",
     "view.list",
+    "inspect.measure",
+    "model.edges",
+    "model.faces",
+    "sketch.inspect",
 ];
+
+/// Metadata/status/catalog commands whose replies do not depend on the active design's evaluated
+/// geometry, so they still answer immediately while an in-place reload (`UpdateLinks` /
+/// `ReloadCloud`) updates the active tab.
+const METADATA_ONLY_COMMANDS: &[&str] = &["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
+
+fn is_in_command_list(command: &str, list: &[&str]) -> bool {
+    let trimmed = command.trim();
+    list.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed)) || spec_id(trimmed).is_some_and(|id| list.contains(&id))
+}
 
 /// Pure read-only control/engine requests that do not mutate design state and must not stall
 /// behind a loading document (`doc.open new_tab`) or queued edit.
@@ -334,8 +349,20 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
             // Read-only commands match by name first: some (`body.list`) are not engine specs.
             // Anything else the engine does not know, such as a namespaced plugin command that
             // later runs as `plugin.run`, may change the design, so it waits like any change.
-            READ_ONLY_COMMANDS.contains(&command) || spec_id(command).is_some_and(|id| READ_ONLY_COMMANDS.contains(&id))
+            is_in_command_list(command, READ_ONLY_COMMANDS)
         }),
+        _ => false,
+    }
+}
+
+/// Whether a read-only request inspects the active design's contents or geometry (as opposed to
+/// tab/status/catalog metadata) and should wait for an in-place link or cloud reload on the active
+/// tab before reading.
+pub(crate) fn reads_design_contents(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" => true,
+        "engine.execute" | "command" => executed(&req.params)
+            .is_some_and(|(command, _)| is_in_command_list(command, READ_ONLY_COMMANDS) && !is_in_command_list(command, METADATA_ONLY_COMMANDS)),
         _ => false,
     }
 }
@@ -1218,6 +1245,10 @@ impl SolveApp {
             && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
         {
             return self.answer_on_a_copy_into(req, id, params, target);
+        }
+        // Read-only queries never evaluate ahead onto `control_job` (which could overwrite an in-flight job).
+        if is_read_only_request(&req) {
+            return Some(req);
         }
         let commands = ahead_commands(&req.method, &req.params);
         let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
@@ -2192,6 +2223,9 @@ fn offload_background_chat_control(
             #[cfg(test)]
             apply_gate,
         );
+    }
+    if is_read_only_request(&req) {
+        return Some(req);
     }
     let commands = ahead_commands(&req.method, &req.params);
     let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
