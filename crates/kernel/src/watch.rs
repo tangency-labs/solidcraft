@@ -10,6 +10,11 @@ use std::sync::Arc;
 pub trait Watch: Send + Sync {
     /// Stop at the next check.
     fn cancelled(&self) -> bool;
+    /// Begin an irreversible write, or return false if cancellation was already requested.
+    /// A watch shared with the caller must arbitrate this transition against cancellation.
+    fn begin_commit(&self) -> bool {
+        !self.cancelled()
+    }
     /// `done` of `total` units of the current step (`stage`, such as "reading" or "converting").
     fn progress(&self, stage: &'static str, done: usize, total: usize);
 }
