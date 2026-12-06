@@ -83,7 +83,7 @@ fn evaluate_members(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
             return Err(DocError::Invalid("not a frame member feature".into()));
         };
         let (ids, _) = member_parts(st, &f.kind)?;
-        let default = profile_regions(vals, st, profile)?.1;
+        let default = profile_regions(doc, vals, st, profile)?.1;
         let bases = group_bases(&f.kind, &default, ids.len());
         let pinned = ids.iter().cloned().zip(group_member_names(st, &ids, &bases, names)).collect::<BTreeMap<_, _>>();
         let mut joint = f.clone();
@@ -97,7 +97,7 @@ fn evaluate_members(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
             return Err(DocError::Invalid("not a frame member feature".into()));
         };
         let (ids, _) = member_parts(st, &f.kind)?;
-        let default = profile_regions(vals, st, profile)?.1;
+        let default = profile_regions(doc, vals, st, profile)?.1;
         let bases = group_bases(&f.kind, &default, ids.len());
         let pinned = ids.iter().cloned().zip(group_member_names(st, &ids, &bases, names)).collect::<BTreeMap<_, _>>();
         let (start, counter) = (st.bodies.len(), st.body_counter);
@@ -2237,7 +2237,7 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
         frame::check_group_options(&f.kind)?;
     }
     let first = groups.first().cloned().unwrap_or_default();
-    let (mut regions, description, origin) = profile_regions(vals, st, profile)?;
+    let (mut regions, description, origin) = profile_regions(doc, vals, st, profile)?;
     // Several groups share one section: they agree on Mirror ([`frame::check_group_options`]).
     let mirror = first.mirror;
     if mirror {
@@ -2333,8 +2333,7 @@ fn segments(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mo
     };
     let (mut segments, sketch, plane) = match path_sketch {
         Some(path_sketch) => {
-            let ps =
-                st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+            let ps = super::require_sketch(doc, st, path_sketch.0, "sketch")?;
             // The frame sketch in this feature's component frame: its plane, and its 3D lines.
             let mapped = if ps.sketch.wires.is_empty() {
                 Cow::Owned(sketch_in_feature_frame(doc, ps, f.component)?)
@@ -2811,7 +2810,7 @@ pub(super) fn members_at(doc: &Document, st: &ModelState, f: &Feature, bodies: &
         return Ok(bodies.iter().map(|b| if made == ids.len() { at(b) } else { None }).collect());
     }
     if matches!(&f.kind, FeatureKind::FrameMember { groups, .. } if !groups.is_empty()) {
-        let default = profile_regions(&doc.evaluation_values(), st, profile).map(|r| r.1).unwrap_or_default();
+        let default = profile_regions(doc, &doc.evaluation_values(), st, profile).map(|r| r.1).unwrap_or_default();
         let bases = group_bases(&f.kind, &default, ids.len());
         let before = state_before(doc, st, f);
         let named = match before.as_deref() {
@@ -2823,7 +2822,7 @@ pub(super) fn members_at(doc: &Document, st: &ModelState, f: &Feature, bodies: &
     // The names evaluation gives (`built`): against the bodies of everything but this feature.
     let base = match body_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => n.to_string(),
-        None => profile_regions(&doc.evaluation_values(), st, profile).map(|r| r.1).unwrap_or_default(),
+        None => profile_regions(doc, &doc.evaluation_values(), st, profile).map(|r| r.1).unwrap_or_default(),
     };
     // Against the state just before the frame was built when its bodies keep it, so a later join that frees a name
     // moves no unpinned name; else against everything but this feature's bodies now.
@@ -3140,7 +3139,7 @@ fn wire_line(w: &solidcraft_sketch::Wire) -> Result<Option<(Vec3, Vec3)>> {
 
 /// The regions of a member's profile, in the profile's own coordinates: one piece of material,
 /// holes and all; and what its members are named after when they have no name of their own.
-fn profile_regions(vals: &BTreeMap<String, Value>, st: &ModelState, profile: &MemberProfile) -> Result<(Vec<Region2>, String, Vec2)> {
+fn profile_regions(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, profile: &MemberProfile) -> Result<(Vec<Region2>, String, Vec2)> {
     let (regions, description, origin) = match profile {
         MemberProfile::Library { profile } => {
             let p = profile.resolve(|name, e, kind| val(vals, e, kind).map_err(|err| DocError::Invalid(format!("profile `{name}`: {err}"))))?;
@@ -3148,7 +3147,7 @@ fn profile_regions(vals: &BTreeMap<String, Value>, st: &ModelState, profile: &Me
             (vec![p.region()?], profile.size.clone().unwrap_or_else(|| p.description()), origin)
         }
         MemberProfile::Sketch { sketch, profiles } => {
-            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?;
+            let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             let picked = match profiles {
                 ProfileSel::All => material(ss)?,
                 sel => select_profiles(ss, sel)?,
