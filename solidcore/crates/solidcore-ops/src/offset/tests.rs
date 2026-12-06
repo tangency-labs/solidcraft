@@ -211,31 +211,87 @@ fn a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs
     assert_eq!(b.counts().unwrap(), [8, 19, 14]);
 }
 
+/// The edges of [`split_sphere`]'s body cut as Split Body cuts it that run along its floor rim:
+/// open edges with both ends on the circle of radius 1175.76 at `z = -240`.
+fn floor_rim(brep: &solidcore::Brep) -> Vec<solidcore::EdgeId> {
+    use solidcore::topology::vertex;
+    // the rim's radius squared, 1200^2 - 240^2; within 1e-2 mm^2 is within about 4e-6 mm
+    let radius_squared = 1_382_400.0;
+    brep.edge_list()
+        .iter()
+        .copied()
+        .filter(|&e| {
+            let v = brep.edge(e).unwrap().vertices;
+            v[0] != v[1]
+                && v.iter().all(|&x| {
+                    let p = vertex::point(brep, x).unwrap();
+                    (p.z + 240.0).abs() < 1e-6
+                        && (p.x * p.x + p.y * p.y - radius_squared).abs() < 1e-2
+                })
+        })
+        .collect()
+}
+
+/// Splits the floor rim of [`split_sphere`]'s body cut as Split Body cuts it where the
+/// direction `toward` (in the `xy` plane, from the axis; the seam's foot is at `+x`) meets it,
+/// wherever along the chain that lies: the point of the rim edges, sampled 4000 times each,
+/// farthest along that direction.
+fn split_floor_rim_at(b: &Body, toward: [f64; 2]) {
+    use solidcore::geom::object::ObjectRef;
+    use solidcore::topology::brep::{p3, p9};
+    use solidcore::topology::{edge, vertex};
+    use solidcore::EntityRef;
+    let [c, s] = toward;
+    session::with_body("MakeVertexSplitEdge", b, |k, brep| {
+        let mut best = None;
+        for e in floor_rim(brep) {
+            let interval = brep.edge(e)?.interval;
+            let curve = edge::evaluation_curve(brep, e)?.unwrap();
+            for i in 0..=4000_u32 {
+                let t = interval.min() + (interval.max() - interval.min()) * f64::from(i) / 4000.0;
+                let p = curve.evaluate_point(k, t)?;
+                let along = p.x * c + p.y * s;
+                if best.is_none_or(|(most, _, _)| along > most) {
+                    best = Some((along, e, t));
+                }
+            }
+        }
+        let (_, e, t) = best.unwrap();
+        let editing = brep.editing_enabled();
+        brep.set_editing_enabled(true);
+        let out = p3::with_kernel_callbacks(k, brep, |k, b, env| {
+            let serial = b.notify_serial().expect("serial");
+            p9::make_vertex_split_edge(k, b, e, t, env, &|edge, kind| ObjectRef {
+                key: p3::topology_ref(serial, EntityRef::Edge(edge)).key,
+                type_code: kind,
+            })
+        })?;
+        brep.set_editing_enabled(editing);
+        assert!(out.split, "{toward:?}");
+        // the new vertex lies within about a tenth of a degree of the direction asked for
+        // (cos(0.1 degree)^2 is 0.999997)
+        let near = brep.vertex_list().iter().any(|&v| {
+            let p = vertex::point(brep, v).unwrap();
+            let along = p.x * c + p.y * s;
+            (p.z + 240.0).abs() < 1e-6
+                && along > 0.0
+                && along * along > 0.999_996 * 1_382_400.0 * (c * c + s * s)
+        });
+        assert!(near, "{toward:?}");
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Splits the first `arcs` of the two floor-rim arcs of [`split_sphere`]'s body cut as Split
 /// Body cuts it (the edges with both ends on the rim, radius 1175.76 at `z = -240`) at the
 /// middle of their parameter intervals, so the rim becomes a closed chain of `2 + arcs` edges.
 fn split_floor_rim(b: &Body, arcs: usize) {
     use solidcore::geom::object::ObjectRef;
     use solidcore::topology::brep::{p3, p9};
-    use solidcore::topology::vertex;
     use solidcore::EntityRef;
-    // the rim's radius squared, 1200^2 - 240^2; within 1e-2 mm^2 is within about 4e-6 mm
-    let radius_squared = 1_382_400.0;
     session::with_body("MakeVertexSplitEdge", b, |k, brep| {
-        let rim: Vec<_> = brep
-            .edge_list()
-            .iter()
-            .copied()
-            .filter(|&e| {
-                let v = brep.edge(e).unwrap().vertices;
-                v[0] != v[1]
-                    && v.iter().all(|&x| {
-                        let p = vertex::point(brep, x).unwrap();
-                        (p.z + 240.0).abs() < 1e-6
-                            && (p.x * p.x + p.y * p.y - radius_squared).abs() < 1e-2
-                    })
-            })
-            .collect();
+        let rim = floor_rim(brep);
         assert_eq!(rim.len(), 2);
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
@@ -293,6 +349,61 @@ fn a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_three_or
             [8, 19 + 2 * arcs, 14 + 2 * arcs],
             "{arcs}"
         );
+    }
+}
+
+/// The split sphere of
+/// [`a_split_sphere_notched_across_its_seam_shells_closed_with_its_rim_in_two_arcs`] with a
+/// vertex on its floor rim about 2 degrees to either side of the seam's foot (at `+x`; the
+/// directions (1, 0.035) and (1, -0.035) are 2.004 degrees from it). The roots lie
+/// at about -4.8 and 18.5 degrees, so the vertex is inside the piece of the rim the cut leaves
+/// out, and the chain's edge between it and the foot lies wholly on that side: the cut keeps
+/// nothing of it. The volumes are the hand values again. The body gains an edge and a vertex
+/// ([4, 12, 9]); the cavity's rim does not, so the shell has the two-arc counts plus the body's
+/// one ([8, 20, 15]), and no vertex of the cavity's floor (`z = -120`, radius squared
+/// 1080^2 - 120^2) lies within a degree of the split.
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed_with_a_rim_edge_wholly_cut_away() {
+    use solidcore::topology::vertex;
+    all_fixes();
+    for toward in [[1.0, 0.035], [1.0, -0.035]] {
+        let side = toward[1];
+        let b = split_sphere((-240.0, 960.0), true);
+        split_floor_rim_at(&b, toward);
+        assert_eq!(b.counts().unwrap(), [4, 12, 9], "{side}");
+        assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9, "{side}");
+        let o = order(&b);
+        shell(&b, &o, &[], -120.0).unwrap();
+        assert!(
+            rel(volume(&b), 1_571_977_505.580_737_1) < 1e-9,
+            "{side}: {}",
+            volume(&b)
+        );
+        assert!(b.is_manifold_solid().unwrap(), "{side}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{side}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{side}");
+        assert_eq!(b.counts().unwrap(), [8, 20, 15], "{side}");
+        let [c, s] = toward;
+        let kept = session::with_body("VertexList", &b, |_, brep| {
+            Ok(brep
+                .vertex_list()
+                .iter()
+                .filter(|&&v| {
+                    let p = vertex::point(brep, v).unwrap();
+                    let along = p.x * c + p.y * s;
+                    // cos(1 degree)^2 is 0.999695
+                    (p.z + 120.0).abs() < 1e-6
+                        && along > 0.0
+                        && along * along > 0.999_695 * 1_152_000.0 * (c * c + s * s)
+                })
+                .count())
+        })
+        .unwrap();
+        assert_eq!(kept, 0, "{side}");
     }
 }
 

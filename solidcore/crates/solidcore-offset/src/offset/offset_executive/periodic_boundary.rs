@@ -984,10 +984,12 @@ impl OffsetExecutive {
         ))
     }
 
-    /// (#22792) The image of `source_face`, beyond cut rims, when every use of its loops is
-    /// a rim of `cuts`, two or more, each cut at the same two roots: the loops join into one,
-    /// each rim cut to its arc between the roots that leaves out its own vertex. `None` for
-    /// any other face, which the later steps resolve as before.
+    /// (#22792) The image of `source_face`, beyond cut rims, when it has two or more loops and
+    /// every use of them is a rim of `cuts`, each cut at the same two roots: the loops join
+    /// into one, each rim cut to its arc between the roots that leaves out its own vertex
+    /// (its seam's foot, for a rim that is a chain of edges). Loops are counted, not uses: a
+    /// face with one loop has nothing to join, though its loop may be a chain of several
+    /// edges. `None` for any other face, which the later steps resolve as before.
     fn joined_rims_plan(
         &mut self,
         k: &Kernel,
@@ -1004,8 +1006,11 @@ impl OffsetExecutive {
         if eu::faceuse_orientation(b, fu)? != OrientType::Same {
             fu = required!(eu::faceuse_mate(b, fu)?)?;
         }
+        // one entry per use: a rim that is a chain of edges gives one per edge, so the loops
+        // are counted apart
         let mut on_face = Vec::new();
-        for lu in eu::faceuse_loopuses(b, fu, false, None)? {
+        let loops = eu::faceuse_loopuses(b, fu, false, None)?;
+        for &lu in &loops {
             for u in eu::loopuse_edgeuses(b, lu)? {
                 let source = self.source_edge_of_use(original, b, u)?;
                 let Some(&cut) = cuts.iter().find(|c| c.rim == source) else {
@@ -1017,7 +1022,7 @@ impl OffsetExecutive {
         let Some(&RimCut { p, q, .. }) = on_face.first() else {
             return Ok(None);
         };
-        if on_face.len() < 2
+        if loops.len() < 2
             || !on_face
                 .iter()
                 .all(|c| (same(c.p, p) && same(c.q, q)) || (same(c.p, q) && same(c.q, p)))
