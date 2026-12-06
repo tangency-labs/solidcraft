@@ -116,7 +116,9 @@ pub(crate) fn attach(cmd: &str, s: &mut Session, file: &str, mut drawing: Drawin
         return Err(bad(cmd, format!("{file} draws {drawn}, not this design: open the drawing file with doc.open to open the design it draws")));
     }
     // The same file open again: its drawing is the one already here.
-    if let Some((&id, _)) = s.drawing_files.iter().find(|(id, path)| s.doc.drawing(**id).is_some() && same_file(Path::new(path), Path::new(&whole_file))) {
+    if let Some((&id, _)) =
+        s.drawing_files.iter().find(|(id, path)| s.doc.drawing(**id).is_some() && same_file(Path::new(path), Path::new(&whole_file)))
+    {
         s.open_drawing = Some(id);
         return Ok(opened(&whole_file, id, s, &design));
     }
@@ -171,10 +173,7 @@ fn save_file(s: &mut Session, p: &Value) -> Result<Value> {
     let was_kept = s.drawing_files.insert(id, whole_file.clone()).is_some();
     let in_design_file = s.drawing_kept_in_its_file(id);
     let moved_out = !was_kept && in_design_file;
-    to_reply(
-        cmd,
-        SaveFileResult { path: whole_file, bytes: bytes.len(), drawing: ids::encode(id), design, moved_out, param_warnings: Vec::new() },
-    )
+    to_reply(cmd, SaveFileResult { path: whole_file, bytes: bytes.len(), drawing: ids::encode(id), design, moved_out, param_warnings: Vec::new() })
 }
 
 /// The bytes of the drawing file at `file` for the design's drawing `id`, with the design saved at

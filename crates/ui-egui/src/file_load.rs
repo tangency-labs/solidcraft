@@ -2508,7 +2508,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
                     // A drawing file opens the design it draws on the drawing.
-                    if let Some(id) = made.result.pointer("/drawing_file/drawing").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                    if let Some(id) =
+                        made.result.pointer("/drawing_file/drawing").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
+                    {
                         crate::drawing_workspace::show_drawing_file(app, id);
                     }
                 }

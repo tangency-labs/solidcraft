@@ -4028,7 +4028,10 @@ mod header_report_tests {
         FileAction::Save.run(&mut h.app);
         h.frames(3);
         h.settle();
-        assert_eq!(offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())), Some(("Bracket.sc", ["sc", "scprt", "scasm", "json"].map(String::from).to_vec())));
+        assert_eq!(
+            offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())),
+            Some(("Bracket.sc", ["sc", "scprt", "scasm", "json"].map(String::from).to_vec()))
+        );
         assert!(h.dir.join("Bracket.sc").is_file(), "a new design is saved as .sc");
 
         // A design from an earlier release.
