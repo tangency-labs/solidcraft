@@ -886,6 +886,26 @@ fn mass_properties_are_translation_invariant_about_the_centroid() {
 }
 
 #[test]
+fn a_distant_tetrahedron_keeps_its_centroidal_inertia() {
+    let base = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let (a, b, c) = (4.0, 8.0, 12.0);
+    let mesh = Mesh {
+        positions: vec![base, base + Vec3::X * a, base + Vec3::Y * b, base + Vec3::Z * c],
+        triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        ..Default::default()
+    };
+    let m = mesh.mass_properties().unwrap();
+    let volume = a * b * c / 6.0;
+    assert!(close(m.volume, volume, 1e-12), "{m:?}");
+    assert!((m.centroid - (base + Vec3::new(a, b, c) / 4.0)).len() < 1e-9, "{m:?}");
+    // For a uniform right tetrahedron Var(x) = 3a²/80 and Cov(x,y) = -ab/80.
+    let expected = [[3.0 * (b * b + c * c), a * b, a * c], [a * b, 3.0 * (a * a + c * c), b * c], [a * c, b * c, 3.0 * (a * a + b * b)]];
+    for (got, want) in m.inertia.iter().flatten().zip(expected.iter().flatten()) {
+        assert!(close(*got, volume * want / 80.0, 1e-10), "{m:?}");
+    }
+}
+
+#[test]
 fn mass_properties_of_an_inward_facing_box_are_positive() {
     let mut m = offset_box(Vec3::ZERO, 2.0, 3.0, 4.0);
     for t in &mut m.triangles {
