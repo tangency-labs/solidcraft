@@ -1345,7 +1345,7 @@ fn split_to_files_writes_leaves_once_and_nested_assemblies() {
     assert_eq!(arm_s.doc.links.len(), 2, "Arm links Beam and Pin: {:?}", arm_s.doc.links);
     let pin_links: Vec<_> = arm_s.doc.links.values().filter(|l| l.path.contains("Pin")).collect();
     assert_eq!(pin_links.len(), 1);
-    for (id, _) in &arm_s.doc.links {
+    for id in arm_s.doc.links.keys() {
         let parent = arm_s.doc.components.iter().find(|c| c.id == *id).map(|c| c.parent);
         assert_eq!(parent, Some(0), "linked component {id} sits on the design, not in an envelope");
     }
@@ -1382,7 +1382,7 @@ fn split_to_files_structure_false_flattens_a_linked_subassembly() {
     let arm = out.join("Arm.sc");
     let mut arm_s = Session::default();
     run(&mut arm_s, "doc.open", json!({"path": arm.to_string_lossy()}));
-    for (id, _) in &arm_s.doc.links {
+    for id in arm_s.doc.links.keys() {
         let parent = arm_s.doc.components.iter().find(|c| c.id == *id).map(|c| c.parent);
         assert_eq!(parent, Some(0), "envelope is stripped even with structure: false");
     }
