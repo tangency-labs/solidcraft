@@ -17,6 +17,18 @@ fn kernel() -> String {
     asked.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).unwrap_or_else(|| "solidcore".into())
 }
 
+/// An error when `SOLIDCRAFT_KERNEL` names a kernel this build has none of: the cases would run
+/// on solidcore under that kernel's name. The router's own (solidcore, the loopback, Open
+/// CASCADE) and the kernels this binary is built with ([`crate::compiled_kernels`]) are known.
+fn kernel_known() -> Result<(), String> {
+    let name = kernel();
+    let built_in = ["solidcore", "loopback", "occt"].contains(&name.as_str());
+    if built_in || crate::compiled_kernels().iter().any(|k| k.backend().0 == name) {
+        return Ok(());
+    }
+    Err(format!("kernel-cases: SOLIDCRAFT_KERNEL={name}: this build has no such kernel, so the cases would run on solidcore"))
+}
+
 /// How many cases a chain of `base` recipes may go through (a ladder case builds on the one
 /// before it, which builds on the one before that).
 const MAX_BASE_DEPTH: usize = 32;
@@ -794,6 +806,8 @@ fn check_case_in(
     let recording = solidcraft_engine::profile::enabled();
     solidcraft_engine::profile::set_enabled(true);
     let mark = solidcraft_engine::profile::mark();
+    // The fallbacks counted before this case: the process counts across every case it runs.
+    let fell_before: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks().into_iter().collect();
     let clock = std::time::Instant::now();
     if capture.is_some() {
         solidcraft_engine::kernel::smlib_trace::start();
@@ -811,9 +825,15 @@ fn check_case_in(
     out["seconds"] = json!(clock.elapsed().as_secs_f64());
     // On another kernel, what of the commands' work fell back to solidcore, by kind (the rig's
     // `--strict` grades on it); nothing on solidcore.
-    let fallbacks = solidcraft_engine::kernel::held_kernel::fallbacks();
+    let fallbacks: std::collections::BTreeMap<String, u64> = solidcraft_engine::kernel::held_kernel::fallbacks()
+        .into_iter()
+        .filter_map(|(what, n)| {
+            let own = n.saturating_sub(fell_before.get(&what).copied().unwrap_or(0));
+            (own > 0).then_some((what, own))
+        })
+        .collect();
     if !fallbacks.is_empty() {
-        out["fallbacks"] = json!(fallbacks.into_iter().collect::<std::collections::BTreeMap<_, _>>());
+        out["fallbacks"] = json!(fallbacks);
     }
     // Grading is not the commands' work: recording stops here unless it was on before the case.
     let spent = mark.report();
@@ -1119,6 +1139,7 @@ fn failures(results: &[Value]) -> Option<String> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    kernel_known()?;
     let dirs: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if dirs.is_empty() {
         return Err("kernel-cases: give one or more case directories (each with recipe.json and expected.json)".into());

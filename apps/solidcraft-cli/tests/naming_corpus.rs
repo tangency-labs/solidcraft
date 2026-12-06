@@ -388,6 +388,8 @@ enum Compared {
     VerifiedDiffer,
     /// It does not load on the other kernel (where it does on solidcore).
     FailsToBuild,
+    /// It loads on neither kernel, for reasons put differently.
+    FailsOnBoth,
 }
 
 impl Compared {
@@ -397,6 +399,7 @@ impl Compared {
             Compared::OnlyUnverifiedDiffer => "only unverified names differ",
             Compared::VerifiedDiffer => "verified names differ",
             Compared::FailsToBuild => "fails to build",
+            Compared::FailsOnBoth => "fails to build on both, differently",
         }
     }
 }
@@ -411,6 +414,8 @@ fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
         Compared::FailsToBuild
     } else if apart.is_empty() && ours.len() == other.len() {
         Compared::Identical
+    } else if fails(other) && fails(ours) {
+        Compared::FailsOnBoth
     } else if !apart.is_empty() && apart.iter().all(|l| l.contains("\tref\t") && l.contains("[geometric]")) {
         Compared::OnlyUnverifiedDiffer
     } else {
@@ -581,6 +586,12 @@ const HEAVIEST: [&str; 23] = [
 
 #[test]
 fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
+    // Comparing with another kernel (`NAMING_CORPUS_KERNEL`), this run is the reference: solidcore.
+    let asked = std::env::var("SOLIDCRAFT_KERNEL").unwrap_or_default();
+    assert!(
+        std::env::var_os("NAMING_CORPUS_KERNEL").is_none() || ["", "solidcore"].contains(&asked.trim()),
+        "NAMING_CORPUS_KERNEL compares with solidcore: unset SOLIDCRAFT_KERNEL (it is `{asked}`)"
+    );
     // The kernel `SOLIDCRAFT_KERNEL` names, as the CLI registers it (none by default, and none for
     // the loopback, which the router handles itself).
     solidcraft_cli::install_kernel();

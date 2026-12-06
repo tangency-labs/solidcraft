@@ -567,8 +567,7 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
     if let Some(k) = &o.kernel {
         // Another kernel's run: its results.json is the comparison's input; the report stays
         // solidcore's.
-        println!("{}", kernel_summary(k, &results, &o.out));
-        return Ok(());
+        return both(Ok(kernel_summary(k, &results, &o.out)), perf);
     }
     println!("{}", write_report(&dir, &list, &results, Path::new("docs/kernel-cases.md"))?);
     Ok(())
