@@ -45,6 +45,15 @@ pub fn beside(run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3]) -> (Vec<[f64; 3]
     (tries.into_iter().map(Into::into).collect(), off)
 }
 
+/// An inside corner's `run` moved into the corner's open space, `reach` off both faces of a square
+/// corner (`reach` × √2 along the unit `air`), where a part closing the corner would be found; with
+/// `back`, a run so moved put back on the corner.
+#[must_use]
+pub fn off_corner(run: [[f64; 3]; 2], air: [f64; 3], reach: f64, back: bool) -> [[f64; 3]; 2] {
+    let by = Vec3::from(air) * (reach * std::f64::consts::SQRT_2 * if back { -1.0 } else { 1.0 });
+    run.map(|p| (Vec3::from(p) + by).into())
+}
+
 /// The unit direction across `run`, square to it and to `air`; None when the run has no
 /// length or runs along `air`.
 #[must_use]
