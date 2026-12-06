@@ -3090,33 +3090,49 @@ impl HeldReads {
 }
 
 /// The reads of the imports the evaluation on this thread made, whose check runs on after them
-/// ([`HeldReads`]): collected only while a [`Model::evaluate`] runs here (`None` otherwise, so a
-/// worker thread that evaluates a feature keeps nothing).
+/// ([`HeldReads`]), and how many bodies each file it read has ([`ImportLayout::bodies`]):
+/// collected only while a [`Model::evaluate`] runs here (`None` otherwise, so a worker thread
+/// that evaluates a feature keeps nothing).
 struct ImportReads {
-    outer: Option<Vec<(u64, Arc<kernel::StepImport>)>>,
+    outer: Option<ImportsRead>,
+}
+
+/// What [`ImportReads`] collected.
+#[derive(Default)]
+struct ImportsRead {
+    /// The reads whose check runs on after them, by import feature.
+    checked: Vec<(u64, Arc<kernel::StepImport>)>,
+    /// How many bodies each file read has, by import feature.
+    bodies: Vec<(u64, usize)>,
 }
 
 impl ImportReads {
     /// Collect the reads from here until [`Self::finish`]; an evaluation already collecting on
     /// this thread (a linked design's, inside the design's) gets its own back after.
     fn begin() -> ImportReads {
-        ImportReads { outer: IMPORT_READS.with(|r| r.borrow_mut().replace(Vec::new())) }
+        ImportReads { outer: IMPORT_READS.with(|r| r.borrow_mut().replace(ImportsRead::default())) }
+    }
+
+    /// How many bodies each file read since [`Self::begin`] has, by import feature: taken, so a
+    /// later call gives only the files read after it.
+    fn take_bodies(&self) -> Vec<(u64, usize)> {
+        IMPORT_READS.with(|r| r.borrow_mut().as_mut().map(|reads| std::mem::take(&mut reads.bodies))).unwrap_or_default()
     }
 
     fn finish(mut self) -> Vec<(u64, Arc<kernel::StepImport>)> {
         let outer = self.outer.take();
-        IMPORT_READS.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default()
+        IMPORT_READS.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default().checked
     }
 
-    /// Note the read `imp` of import `feature`, when an evaluation collects them and its check
-    /// runs on after it.
+    /// Note the read `imp` of import `feature`, when an evaluation collects them: how many bodies
+    /// its file has, and the read itself when its check runs on after it.
     fn note(feature: u64, imp: &Arc<kernel::StepImport>) {
-        if imp.report.checks.is_empty() {
-            return;
-        }
         IMPORT_READS.with(|r| {
             if let Some(reads) = r.borrow_mut().as_mut() {
-                reads.push((feature, imp.clone()));
+                reads.bodies.push((feature, imp.bodies.len()));
+                if !imp.report.checks.is_empty() {
+                    reads.checked.push((feature, imp.clone()));
+                }
             }
         });
     }
@@ -3138,6 +3154,10 @@ struct ImportLayout {
     input: u64,
     result: u64,
     skip: Vec<u64>,
+    /// How many bodies the file has, as the last read of it found (the same file while `input`
+    /// is the same); `None` when this process has not read it (an import taken from a saved
+    /// model).
+    bodies: Option<usize>,
 }
 
 impl ImportLayout {
@@ -3153,7 +3173,7 @@ impl ImportLayout {
             skip.clear();
         }
         let input = fingerprint(doc, shared, &source, vals, false, digests);
-        Some(Self { input, result: 0, skip: skip.clone() })
+        Some(Self { input, result: 0, skip: skip.clone(), bodies: None })
     }
 
     /// Reuse only pinned, previously visible slots. Replacing the source, restoring an unseen
@@ -3183,7 +3203,10 @@ impl ImportLayout {
         }
         let names: HashSet<_> = kept.iter().map(|b| b.name.as_str()).collect();
         // The ordinary importer reserves pins past the file's bodies before assigning names.
-        // The last previously visible slot gives a conservative bound when its tail was skipped.
+        // The last previously visible slot gives a conservative bound when its tail was skipped;
+        // the file's own count, when known, is exact: a skipped part's stored name before it (a
+        // later instance of a repeated part keeps the file's name) is no pin.
+        let end = self.bodies.filter(|n| *n >= end).unwrap_or(end);
         if names.len() != kept.len()
             || st.bodies.iter().any(|b| names.contains(b.name.as_str()))
             || f.body_names.iter().skip(end).any(|name| names.contains(name.trim()))
@@ -8368,8 +8391,16 @@ impl Model {
         self.certify_at = certify;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
-        let mut import_layouts: BTreeMap<_, _> =
-            doc.features.iter().filter_map(|f| Some((f.id, ImportLayout::of(doc, &base_vals, f, base_shared_ctx, &self.import_digests)?))).collect();
+        let mut import_layouts: BTreeMap<_, _> = doc
+            .features
+            .iter()
+            .filter_map(|f| {
+                let mut layout = ImportLayout::of(doc, &base_vals, f, base_shared_ctx, &self.import_digests)?;
+                // The same file as the last evaluation's has as many bodies.
+                layout.bodies = self.import_layouts.get(&f.id).filter(|old| old.input == layout.input).and_then(|old| old.bodies);
+                Some((f.id, layout))
+            })
+            .collect();
         let primed: Vec<Primed> = self.primed.iter().filter(|p| !self.no_cache && p.context == base_ctx).cloned().collect();
         // Per-component ancestor-chain digests and feature->component map, built once per pass.
         let component_digests = ComponentDigests::of(doc);
@@ -9277,6 +9308,11 @@ impl Model {
         for r in &self.results {
             if let Some(layout) = import_layouts.get_mut(&r.id) {
                 layout.result = r.fingerprint;
+            }
+        }
+        for (feature, bodies) in reads.take_bodies() {
+            if let Some(layout) = import_layouts.get_mut(&feature) {
+                layout.bodies = Some(bodies);
             }
         }
         self.import_layouts = import_layouts;
@@ -11284,7 +11320,7 @@ thread_local! {
     /// ([`ImportDigests::heals`]); set by [`Model::evaluate`] for that one feature.
     static IMPORT_HEALS: std::cell::RefCell<Option<Arc<kernel::ImportHeals>>> = const { std::cell::RefCell::new(None) };
     /// The reads [`ImportReads`] collects for the evaluation running on this thread.
-    static IMPORT_READS: std::cell::RefCell<Option<Vec<(u64, Arc<kernel::StepImport>)>>> = const { std::cell::RefCell::new(None) };
+    static IMPORT_READS: std::cell::RefCell<Option<ImportsRead>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The body that the target `name`, gone from the model, is part of now: a Combine before `f`
