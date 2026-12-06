@@ -18,7 +18,8 @@ function frameRate(x) {
 }
 function uniqueTargets(values, kind) {
   if (!Array.isArray(values) || values.length > 512) fail(`Invalid ${kind} targets`);
-  const result = values.map(x => token(x, kind));
+  const result = Array.from({ length: values.length }, (_, i) =>
+    token(Object.hasOwn(values, i) ? values[i] : undefined, kind));
   if (new Set(result).size !== result.length) fail(`Duplicate ${kind} ID`);
   return Object.freeze(result);
 }

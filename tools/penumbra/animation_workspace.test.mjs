@@ -62,6 +62,13 @@ test("rejects ambiguous targets, malformed snapshot or out-of-range settings", (
   assert.throws(() => makeClip(source, { ...settings, width: 8192 }), /width/);
   assert.throws(() => makeClip(source, { ...settings, frames: 3601 }), /frame count/);
 });
+test("sparse target arrays never produce a null target ID", () => {
+  for (const kind of ["camera", "light", "occurrence", "explodeView"]) {
+    const source = snapshot();
+    source.targets[kind] = Array(1);
+    assert.throws(() => makeClip(source, settings), new RegExp(`Invalid ${kind} ID`));
+  }
+});
 test("final export refuses capabilities without exact clip and raw budget authorization", () => {
   const source = snapshot();
   const clip = makeClip(source, { ...settings, width: 3840, height: 2160 });
