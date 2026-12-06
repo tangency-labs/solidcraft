@@ -28,6 +28,9 @@ pub struct WeldDialog {
     pub(crate) preview: Preview,
     /// Work on the clicks running off the window thread, so the panel never waits for it.
     jobs: Jobs,
+    /// Why the preview has no bead: shown in red at the top of the panel (not as the dialog's
+    /// refusal, which scrolls the panel down to itself each time it changes).
+    pub(crate) why: Option<String>,
 }
 
 /// A result coming from another thread: empty until it is done.
@@ -95,8 +98,16 @@ impl std::fmt::Debug for Preview {
     }
 }
 
-/// The preview's colour: ghost white, a touch of weld blue (placed beads are weld blue).
-const PREVIEW_WHITE: [f32; 3] = [0.93, 0.95, 0.98];
+/// The preview's colour: ghost white with a tint of weld blue (placed beads are weld blue).
+const PREVIEW_WHITE: [f32; 3] = [0.84, 0.90, 1.0];
+
+/// How much of the preview bead the view draws: a see-through ghost.
+pub(crate) const PREVIEW_OPACITY: f64 = 0.45;
+
+/// Whether `name` is a bead of the open Weld panel's preview ("W1 preview 1").
+pub(crate) fn is_preview(app: &SolveApp, name: &str) -> bool {
+    name.contains(" preview ") && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_)))
+}
 
 /// `world` with the bead the open Weld panel would place, if it has one.
 pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelState> {
@@ -148,14 +159,14 @@ fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'
 
 /// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
 /// placed in red under the panel.
-fn show_preview(state: &WeldDialog, error: &mut Option<String>, built: Result<Vec<Body>, String>) {
+fn show_preview(state: &mut WeldDialog, built: Result<Vec<Body>, String>) {
     let beads = match built {
         Ok(beads) => {
-            *error = None;
+            state.why = None;
             beads
         }
         Err(why) => {
-            *error = Some(why);
+            state.why = Some(why);
             Vec::new()
         }
     };
@@ -213,15 +224,15 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Ok(Some((settings, world))) => {
                 state.jobs.build = Some((key, off_thread(move || solidcraft_engine::weld_beads::build_weld_preview(&settings, &world))));
             }
-            Ok(None) => show_preview(state, &mut d.error, Ok(Vec::new())),
-            Err(why) => show_preview(state, &mut d.error, Err(why)),
+            Ok(None) => show_preview(state, Ok(Vec::new())),
+            Err(why) => show_preview(state, Err(why)),
         }
     }
     let built = state.jobs.build.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
     if let Some((key, built)) = built {
         state.jobs.build = None;
         if key == state.previewed {
-            show_preview(state, &mut d.error, built);
+            show_preview(state, built);
         }
     }
     state.jobs.build.is_some()
@@ -238,9 +249,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         };
         // the type the panel opens with counts as told: choosing another before clicking keeps it
         state.told_type = Some(state.panel.weld_type);
-        // The faces, edges and vertices picked in the view are the weld's picks.
-        use crate::selection::{EDGES, FACES, SelInput, VERTICES};
-        (Kind::Weld(Box::new(state)), vec![SelInput::new("Weld picks", FACES | EDGES | VERTICES, true)])
+        // The faces, edges, vertices and sketch points picked in the view are the weld's picks;
+        // each click on a face is a place of its own (a seam's corners, spots on one sheet).
+        use crate::selection::{EDGES, FACES, POINTS, SelInput, VERTICES};
+        (Kind::Weld(Box::new(state)), vec![SelInput::new("Weld picks", FACES | EDGES | VERTICES | POINTS, true).places()])
     })
 }
 fn next_number(app: &SolveApp) -> String {
@@ -553,6 +565,17 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             Sel::Face { body, .. } | Sel::Edge { body, .. } => world.body(body).is_some(),
             _ => true,
         });
+        // a sketch point picked is a fixed point where its sketch puts it now
+        for sel in &mut input.items {
+            let Sel::SketchPoint { id } = sel else { continue };
+            let at = id.split_once(':').and_then(|(sketch, point)| {
+                let sketch = sketch.parse::<u64>().ok()?;
+                crate::primitive_placement::world_point(&app.session, &Sel::ExternalSketchPoint { sketch, id: point.to_string() })
+            });
+            if let Some(point) = at {
+                *sel = Sel::Vertex { body: String::new(), point };
+            }
+        }
     }
     chips(d, false);
     if follow_picks(app, d) {
@@ -563,6 +586,10 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     if let Kind::Weld(state) = &mut d.kind {
         if state.editing.is_none() {
             state.panel.number = next_number(app);
+        }
+        // why the weld cannot be placed yet, in red above the fields (never scrolls the panel)
+        if let Some(why) = &state.why {
+            host.show([crate::tool_form::Field::warning("weld_why", why)]);
         }
         let requested = crate::weld_panel::show_body(host, &mut state.panel);
         event(app, d, requested);

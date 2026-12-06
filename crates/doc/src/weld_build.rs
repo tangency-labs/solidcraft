@@ -363,8 +363,22 @@ fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
 }
 
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
-    let groove = picked(s, "groove", parts)?;
+    let mut groove = picked(s, "groove", parts)?;
     let area = picked(s, "area", parts)?;
+    // one plate picked (its bevel, say): the other is the part nearest across the gap, its face
+    // nearest the pick as its pick
+    if let [a] = named(&[&groove])[..]
+        && let Some(q) = groove.iter().find_map(|p| p.at)
+    {
+        let across = (0..parts.len())
+            .filter(|&i| i != a)
+            .filter_map(|i| parts[i].1.nearest_face(q.into()).map(|(d, f)| (i, d, f)))
+            .filter(|&(_, d, _)| d <= NEIGHBOUR_REACH)
+            .min_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((part, _, index)) = across {
+            groove.push(Picked { part, index, at: None, edge: false });
+        }
+    }
     let order = named(&[&groove]);
     let [a, b] = order[..] else {
         return Err(WeldBuildRefusal::Picks("a butt weld needs faces or edges of two plates in `groove`"));
@@ -375,7 +389,13 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
     }
     let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
-    let options = FillOptions { face: contour(s), second_face: None, depth };
+    // blended toes: a convex face running out over the plates by the overlap (T142)
+    let face = if s.blend_toes {
+        Contour::ConvexBlended { height: s.size.get("h").copied().unwrap_or(FACE_HEIGHT), overlap: s.overlap.unwrap_or(BLEND_OVERLAP) }
+    } else {
+        contour(s)
+    };
+    let options = FillOptions { face, second_face: None, depth };
     let passes_not_shown = || if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
     let groove_notes = |notes: Vec<WeldNote>| notes.into_iter().map(WeldNotice::Groove).chain(passes_not_shown()).collect();
     // a joint with no groove (square ends touching): its flat mark on each side it has
@@ -470,8 +490,42 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         }
         out
     };
+    // whether face `f` faces the other plate (a face in the gap, a bevel) rather than lying beside
+    // it (the top): a millimetre's step along its normal changes the distance to the other plate
+    let faces_other = |f: usize| {
+        let Some(pl) = body.planar_face(f) else { return false };
+        let n = cross([pl.x.x, pl.x.y, pl.x.z], [pl.y.x, pl.y.y, pl.y.z]);
+        let len = dot(n, n).sqrt();
+        let pts: Vec<[f64; 3]> = edges_of(f).flat_map(|(_, pts)| pts.iter().map(|v| [v.x, v.y, v.z])).collect();
+        if len <= 0.0 || pts.is_empty() {
+            return false;
+        }
+        let k = pts.len() as f64;
+        let o = pts.iter().fold([0.0; 3], |s, p| [s[0] + p[0] / k, s[1] + p[1] / k, s[2] + p[2] / k]);
+        let step = |t: f64| distance(other, [o[0] + n[0] / len * t, o[1] + n[1] / len * t, o[2] + n[2] / len * t]);
+        (step(1.0) - step(-1.0)).abs() > 0.5
+    };
+    // the mean distance from the other plate of the edge faces `f` and `g` share
+    let shared_far = |f: usize, g: usize| {
+        let shared = adjacency.iter().filter(|(fs, _)| fs.iter().any(|&x| x as usize == f) && fs.iter().any(|&x| x as usize == g));
+        mean_distance(other, shared.flat_map(|(_, pts)| pts.iter().map(|v| [v.x, v.y, v.z])))
+    };
     let (outer, groove) = match faces[..] {
         [] => return Err(WeldBuildRefusal::Picks("a butt weld needs a face or an edge picked on each plate")),
+        // a bevel or a face in the gap: the arrow side is where the groove opens, across its edge
+        // farthest from the other plate; a square face (both edges as far) takes its largest neighbour
+        [f] if faces_other(f) => {
+            let ns = neighbours(f);
+            let fars: Vec<f64> = ns.iter().map(|&g| shared_far(f, g)).filter(|d| d.is_finite()).collect();
+            let spread = fars.iter().copied().fold(f64::NEG_INFINITY, f64::max) - fars.iter().copied().fold(f64::INFINITY, f64::min);
+            let area = |g: usize| body.face_area(g).ok().flatten().unwrap_or(0.0);
+            let outer = if spread > 0.1 {
+                ns.iter().copied().filter(|&g| shared_far(f, g).is_finite()).max_by(|x, y| shared_far(f, *x).total_cmp(&shared_far(f, *y)))
+            } else {
+                ns.iter().copied().max_by(|x, y| area(*x).total_cmp(&area(*y)))
+            };
+            (outer.ok_or(WeldBuildRefusal::Picks("the face picked in the gap has no neighbour"))?, vec![f])
+        }
         // the top face: its groove face is across its edge nearest the other plate
         [f] if neighbours(f).into_iter().any(|g| far(g) < far(f)) => {
             let nearest = edges_of(f).filter(|(_, pts)| !pts.is_empty()).min_by(|x, y| {
@@ -741,11 +795,22 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         return Err(WeldBuildRefusal::Picks("a plug weld is picked on its hole's wall (a face), not an edge"));
     }
     // the wall: the first curved face picked, else the first face
-    let wall = *hole
+    let mut wall = *hole
         .iter()
         .find(|p| parts[p.part].1.planar_face(p.index).is_none())
         .or(hole.first())
         .ok_or(WeldBuildRefusal::Picks("a plug weld needs its hole's wall in `hole`"))?;
+    // a slot's flat side picked: its wall is the round end beside it
+    let body = parts[wall.part].1;
+    if body.planar_face(wall.index).is_some() {
+        let round = body.edge_faces_and_points().into_iter().find_map(|(fs, _)| {
+            fs.contains(&(wall.index as u32)).then(|| fs.iter().map(|&f| f as usize).find(|&f| f != wall.index && body.planar_face(f).is_none()))?
+        });
+        if let Some(index) = round {
+            wall.index = index;
+            wall.at = None;
+        }
+    }
     let top = parts[wall.part].1;
     // the part below: the other part picked, else the part nearest the hole's rim (the wall alone is enough)
     let below = match hole.iter().chain(&area).find(|p| p.part != wall.part) {
@@ -786,7 +851,18 @@ fn joint_between<'a>(
 ) -> Result<([&'a Body; 2], FoundJoint)> {
     let line = picked(s, "line", parts)?;
     let area = picked(s, "area", parts)?;
-    let order = named(&[&line, &area]);
+    let mut order = named(&[&line, &area]);
+    // one part picked: the part nearest the first pick is the other
+    if let [a] = order[..]
+        && let Some(q) = line.iter().chain(&area).find_map(|p| p.at)
+        && let Some((_, b)) = (0..parts.len())
+            .filter(|&i| i != a)
+            .map(|i| (distance(parts[i].1, q), i))
+            .filter(|(d, _)| *d <= NEIGHBOUR_REACH)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+    {
+        order.push(b);
+    }
     let [a, b] = order[..] else {
         return Err(WeldBuildRefusal::Picks(what));
     };
@@ -816,7 +892,11 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     let what = "an edge weld from the saved weld joins two plates: faces of both in `area`";
     let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
-    let face = if s.face == "flat" { Some(EdgeFace::Flush) } else { None };
+    let face = match (s.face.as_str(), s.size.get("h")) {
+        ("flat", _) => Some(EdgeFace::Flush),
+        ("convex", Some(&height)) => Some(EdgeFace::Convex { height }),
+        _ => None,
+    };
     let e = edge_weld_found(pair, &joint, face, s, level)?;
     Ok(BuiltWeld { bodies: vec![e.body], notices: e.notices.into_iter().map(WeldNotice::Edge).collect() })
 }
@@ -836,6 +916,17 @@ fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<B
 fn stud(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     let ring = picked(s, "ring", parts)?;
     let base = picked(s, "point", parts)?.into_iter().chain(picked(s, "area", parts)?).find(|p| !p.edge && ring.iter().all(|r| r.part != p.part));
+    // the stud alone picked: it stands on the part nearest its pick, on that part's nearest face
+    let base = base.or_else(|| {
+        let r = ring.first()?;
+        let q = r.at?;
+        (0..parts.len())
+            .filter(|&i| i != r.part)
+            .filter_map(|i| parts[i].1.nearest_face(q.into()).map(|(d, f)| (i, d, f)))
+            .filter(|&(_, d, _)| d <= BELOW_REACH)
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .map(|(part, _, index)| Picked { part, index, at: Some(q), edge: false })
+    });
     let Some(base) = base else {
         return Err(WeldBuildRefusal::Picks("a stud weld needs the face it stands on in `point` or `area`"));
     };
@@ -896,6 +987,9 @@ pub fn joint_weld_type(parts: [&Body; 2], picked: &[(usize, usize, bool)]) -> Op
     let level = faces.iter().all(|f| f.1.is_some_and(|(_, q)| dot(n, [q[0] - o[0], q[1] - o[1], q[2] - o[2]]).abs() <= TOUCH));
     Some(if level { "butt" } else { "spot" })
 }
+
+/// How far blended toes run out over the plates when the weld gives no overlap (mm).
+const BLEND_OVERLAP: f64 = 2.0;
 
 /// How far from a single pick the parts it may be welded to are looked for (mm).
 const NEIGHBOUR_REACH: f64 = 25.0;

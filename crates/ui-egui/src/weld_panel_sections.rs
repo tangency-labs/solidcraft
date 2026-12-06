@@ -85,7 +85,13 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
         }
         let description = format!("{}.desc", state.weld_type.info().label);
         // the chosen type by name first, as the row's icons have no words
-        let named = format!("{}: {}", tr(state.weld_type.info().label), solidcraft_ui_text::tr_by_id(&description));
+        // weld playground (English only, never shipped): what the process number builds as
+        let builds_as = match state.weld_type {
+            WeldType::Spot => " Process 21: resistance spot. 23: projection weld (click each projection on one face). 135/141: fusion spot through a lap. 51/52: beam fusion spot.",
+            WeldType::Seam => " Process 22: resistance seam. 135/141/51/52: fusion lap seam; over a web standing under the sheet it builds as a stake weld.",
+            _ => "",
+        };
+        let named = format!("{}: {}{builds_as}", tr(state.weld_type.info().label), solidcraft_ui_text::tr_by_id(&description));
         let rows = [Report::Note("type_description".into(), named)];
         render(sink, [Field::content("type_description", Content::Report(&rows))]);
     });
@@ -206,16 +212,16 @@ fn face(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     }
     group(host, "face", |sink| {
         // only the finishes this type's bead can be built with, as named buttons, the chosen one
-        // lit (the finish icons have no pictures yet); an edge weld is flat or standard only
+        // lit (the finish icons have no pictures yet)
         let all = [
             (Face::Standard, "ui.weld.face.standard"),
             (Face::Flat, "ui.weld.face.flat_flush"),
             (Face::Convex, "ui.weld.convex"),
             (Face::Concave, "ui.weld.concave"),
         ];
+        // an edge weld builds flat (flush) or with its natural crown (convex); no concave
         let count = match state.weld_type {
-            WeldType::Edge => 2,
-            WeldType::Butt => 3,
+            WeldType::Edge | WeldType::Butt => 3,
             _ => 4,
         };
         let faces = &all[..count];
@@ -256,6 +262,20 @@ fn extent(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             format!("ui.weld.extent.{}", state.weld_type.info().label.trim_start_matches("ui.weld.type."))
         };
         grey(host, "extent", solidcraft_ui_text::tr_by_id(&id));
+        return;
+    }
+    // a groove weld: no spans (the builder makes none); both sides only for a double groove (X, K)
+    if state.weld_type == WeldType::Butt {
+        state.spans = false;
+        let double = solidcraft_engine::doc::weld::GROOVES.get(state.groove).is_some_and(|g| matches!(*g, "x" | "k"));
+        if !double {
+            state.both_sides = false;
+            grey(host, "extent", tr!("ui.weld.extent.whole_hint"));
+            return;
+        }
+        group(host, "extent", |sink| {
+            render(sink, [Field::toggle("both_sides", tr!("ui.weld.both_sides"), &mut state.both_sides)]);
+        });
         return;
     }
     group(host, "extent", |sink| {

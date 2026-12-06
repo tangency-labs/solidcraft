@@ -4423,6 +4423,10 @@ impl SolveApp {
     /// at 0% that the open dialog takes its source from is drawn so too.
     #[inline]
     pub(crate) fn display_opacity(&self, name: &str) -> f64 {
+        // the open Weld panel's preview bead: a ghost
+        if crate::dialogs_weld::is_preview(self, name) {
+            return crate::dialogs_weld::PREVIEW_OPACITY;
+        }
         if self.session.visibility.opacity.is_empty() || render_workspace::active(self) {
             return 1.0;
         }
