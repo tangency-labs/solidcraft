@@ -33,7 +33,7 @@ use solidcraft_viewport::Camera;
 /// too, so the schema, the strict check and the handler cannot disagree.
 pub(crate) const MAX_FRAMES: usize = 1000;
 /// The largest frame side, in pixels.
-pub(crate) const MAX_SIDE: u32 = 4096;
+pub const MAX_SIDE: u32 = 4096;
 /// The previous default pixel ceiling for an animated GIF when `samples` is omitted, preserving
 /// historical implicit frame counts.
 pub(crate) const DEFAULT_GIF_PIXELS: usize = 64 * 1024 * 1024;

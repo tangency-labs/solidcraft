@@ -89,6 +89,8 @@ pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
+mod animation_export_settings;
+mod render_quick_catalog;
 mod animation_workspace;
 pub mod dialogs_move;
 mod dialogs_new_component;

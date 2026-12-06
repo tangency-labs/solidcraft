@@ -1,3 +1,4 @@
+use crate::render_quick_catalog::{QUICK_ENVIRONMENTS, QUICK_QUALITIES, QUALITY_IDS, SIZE_PRESETS};
 //! Output, sampling, checks and shared Render editor adapters.
 //! Unsupported backend capabilities remain visible with a reason.
 use super::{ImageMethod, cpu, library, materials, setups, studio};
@@ -251,12 +252,7 @@ fn all_shots_button(app: &mut SolveApp, ui: &mut egui::Ui, label: &str, target: 
     }
 }
 
-const QUICK_ENVIRONMENTS: &[(&str, &str, &str)] = &[
-    ("studio", "render.quick_environment_studio", "NATIVE-STUDIO-001"),
-    ("workbench", "render.quick_environment_workbench", "NATIVE-STUDIO-006"),
-    ("dark", "render.quick_environment_dark", "NATIVE-STUDIO-005"),
-    ("overcast", "render.quick_environment_overcast", "NATIVE-STUDIO-017"),
-];
+
 
 fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     let title = tr!(app, "render.quick_setup").to_string();
@@ -287,13 +283,7 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
         let selected = quality_selection_with_size(app, false);
         ui_kit::catalog_scope(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (index, (key, label)) in [
-                    ("quick", "render.quick_quality_quick"),
-                    ("standard", "render.quick_quality_standard"),
-                    ("final", "render.quick_quality_final"),
-                    ("custom", "render.quality_custom"),
-                ]
-                .into_iter()
+                for (index, (key, label)) in QUICK_QUALITIES.into_iter().chain([("custom", "render.quality_custom")])
                 .enumerate()
                 {
                     let target = format!("render:quick:quality:{key}");
@@ -898,7 +888,7 @@ pub(super) fn largest_output(app: &SolveApp) -> Option<(u64, u64)> {
     let draft = &app.render_workspace.view.draft;
     limits.fit(u64::from(draft.width).checked_mul(limits.max_dimension)?, u64::from(draft.height).checked_mul(limits.max_dimension)?, None)
 }
-const QUALITY_IDS: [&str; 3] = ["Q-001", "Q-002", "Q-003"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QualitySource {
     method: ImageMethod,
@@ -1147,14 +1137,7 @@ pub(super) fn check_summary(app: &SolveApp) -> String {
     format!("{} · {}", tr!(app, "render.output_check"), app.tr_by_id(state))
 }
 
-const SIZE_PRESETS: [(&str, &str, Option<(u32, u32)>); 6] = [
-    ("720", "render.size_preview", Some((1280, 720))),
-    ("1080", "render.size_full_hd", Some((1920, 1080))),
-    ("4k", "render.size_4k", Some((3840, 2160))),
-    ("8k", "render.size_8k_uhd", Some((7680, 4320))),
-    ("square", "render.size_square", Some((2048, 2048))),
-    ("custom", "render.size_custom", None),
-];
+
 /// Keep the same sizes and backend admission checks as Output. Choosing a size
 /// never applies a sampling preset and Custom opens the existing editor.
 fn quick_resolution(app: &mut SolveApp, ui: &mut egui::Ui) {

@@ -3,6 +3,7 @@
 //! timeline semantics. This module owns only selection and workspace navigation.
 
 use crate::SolveApp;
+use crate::animation_export_settings::{self, ExportSettings};
 use crate::ui_kit::{self, BackingTooltipExt as _, HistoryTransport};
 use serde_json::{Value, json};
 use solidcraft_engine::panels::Direction;
@@ -82,6 +83,7 @@ pub(crate) struct Pose {
 pub(crate) struct State {
     owner: Option<(u64, u64)>,
     selected: Option<Clip>,
+    export: ExportSettings,
     back: bool,
     cursor: f64,
     playing: bool,
@@ -365,15 +367,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if clip_action(ui, tr!(app, "cmd.explode_create"), "explode", idle, row_width).clicked() {
                     app.start("explode.create");
                 }
-                if clip_action(ui, tr!(app, "animation.workspace.export_viewport"), "export", idle && state.selected.is_some(), row_width).clicked()
-                    && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
-                {
-                    crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name);
-                }
                 if matches!(state.selected, Some(Clip::Exploded(_))) {
                     ui.add_enabled_ui(idle, |ui| ui_kit::checkbox(ui, tr!(app, "animation.workspace.reassemble"), &mut state.back));
                 }
             });
+            if animation_export_settings::show(app, ui, id, &mut state.export, idle && state.selected.is_some())
+                && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
+            {
+                crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name, state.export.size);
+            }
             if prior != state.selected || was_back != state.back {
                 state.cursor = 0.0;
                 state.playing = false;

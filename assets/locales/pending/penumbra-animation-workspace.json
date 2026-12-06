@@ -8,7 +8,11 @@
     "animation.workspace.timeline": "Timeline",
     "animation.workspace.preview_stopped": "The animation preview stopped.",
     "animation.workspace.previous_key": "Previous keyframe",
-    "animation.workspace.next_key": "Next keyframe"
+    "animation.workspace.next_key": "Next keyframe",
+    "animation.workspace.export_settings": "Export settings",
+    "animation.workspace.export_cad": "CAD viewport",
+    "animation.workspace.export_scene": "Use scene lighting",
+    "animation.workspace.export_penumbra_unavailable": "Penumbra video export is not connected in this build."
   },
   "ar": {
     "animation.workspace.empty": "لا يوجد مقطع محفوظ",
@@ -56,7 +60,11 @@
     "animation.workspace.timeline": "Línia de temps",
     "animation.workspace.preview_stopped": "La previsualització de l’animació s’ha aturat.",
     "animation.workspace.previous_key": "Fotograma clau anterior",
-    "animation.workspace.next_key": "Fotograma clau següent"
+    "animation.workspace.next_key": "Fotograma clau següent",
+    "animation.workspace.export_settings": "Ajustos d’exportació",
+    "animation.workspace.export_cad": "Vista CAD",
+    "animation.workspace.export_scene": "Fes servir la il·luminació de l’escena",
+    "animation.workspace.export_penumbra_unavailable": "L’exportació de vídeo amb Penumbra encara no està connectada en aquesta compilació."
   },
   "cs": {
     "animation.workspace.empty": "Žádný uložený klip",
@@ -120,7 +128,11 @@
     "animation.workspace.timeline": "Línea de tiempo",
     "animation.workspace.preview_stopped": "La vista previa de la animación se ha detenido.",
     "animation.workspace.previous_key": "Clave anterior",
-    "animation.workspace.next_key": "Clave siguiente"
+    "animation.workspace.next_key": "Clave siguiente",
+    "animation.workspace.export_settings": "Ajustes de exportación",
+    "animation.workspace.export_cad": "Vista CAD",
+    "animation.workspace.export_scene": "Usar la iluminación de la escena",
+    "animation.workspace.export_penumbra_unavailable": "La exportación de vídeo con Penumbra aún no está conectada en esta build."
   },
   "eu": {
     "animation.workspace.empty": "Ez dago gordetako klipik",
