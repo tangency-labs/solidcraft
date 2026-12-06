@@ -236,8 +236,9 @@ by at most 1.45× on a machine busy with other work (170 cases, #26304). Between
 runs on different runners, a case's time differed by 1.11× at the median and 1.30× at most. A
 slow runner only adds time, and this build's fastest of 4 runs is what is compared, so a failure is
 the change's, not the runner's. The exact signals (faces, the mesh, the kernel calls) are the same
-on every machine. Smaller slowdowns are left to a comparison with the best version over many
-changes.
+on every machine. **What the gate does not catch:** smaller slowdowns, which add up over many
+changes. Nothing catches them yet: a nightly comparison with the best version is a planned
+follow-up of #26304, not part of this gate.
 
 **A slowdown worth its price** (an exact result where an approximate one was, a case that used to
 be refused) is accepted in [`SLOWDOWNS_ACCEPTED`](SLOWDOWNS_ACCEPTED): `<case> <limit> <why>`, one

@@ -34,9 +34,9 @@
 //!
 //! The thresholds are wide on purpose. The gate on one build against itself saw the ladder's cases
 //! of 0.25 s or more differ by at most 1.07× on a quiet machine, and 1.45× on a busy one (#26304,
-//! 170 cases). So a failure is a real regression, never noise. Smaller
-//! slowdowns add up over many changes; the nightly comparison with the best version catches
-//! those.
+//! 170 cases). So a failure is a real regression, never noise. The gate does not catch smaller
+//! slowdowns, which add up over many changes. Nothing catches them yet: a nightly comparison with
+//! the best version is a planned follow-up of #26304, not part of this gate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
