@@ -281,11 +281,18 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, and the sketches the view draws (not ones used by a feature,
-/// hidden ones, or ones in hidden components). What Home, Fit and the orbit pivot frame. A model
-/// that cannot be placed is the error.
+/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
+/// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, true, |body| body.mesh_bounds())
+    bounds_by(s, true, |body| body.mesh_bounds(), true)
+}
+
+/// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
+/// this and scales its controls by it, and Render draws no routes, so a route reaching past
+/// the bodies must not move the lights' aim.
+pub fn product_bounds(s: &Session) -> Result<Aabb3> {
+    bounds_by(s, true, |body| body.mesh_bounds(), false)
 }
 
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
@@ -301,10 +308,10 @@ pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::
 /// ([`solidcraft_kernel::Body::outline_bounds`]), which a face curving out past all of its edges
 /// can exceed. Frames a design whose bodies are still being meshed.
 pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()))
+    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
 }
 
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3) -> Result<Aabb3> {
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, routes: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
     let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
     if warm {
@@ -320,6 +327,15 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     for c in shown_point_clouds(s) {
         for p in c.world_corners().into_iter().flatten() {
             b.add(p);
+        }
+    }
+    // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
+    // broken anchor is not drawn, and stays out.
+    if routes {
+        for (_, points) in s.shown_routes() {
+            for p in points {
+                b.add(p);
+            }
         }
     }
     Ok(b)
@@ -839,18 +855,41 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
 }
 
-/// [`sketch_lines_with_sampler`] in the colours of `p`.
+/// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
+/// the caller reads from the design ([`solidcraft_doc::Document::sketch_color`]): the model's
+/// solved copy may still hold an older one, as a colour rebuilds nothing.
+pub fn sketch_lines_in_own_color(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+}
+
+/// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
+/// takes the place of the finished-sketch colour while the sketch is not being edited: its
+/// ordinary curves and drawn 3D curves. Projected, lost, locked, construction and centreline
+/// curves keep the palette's colours, and an edited sketch keeps its state colours, which tell
+/// what is still free.
 fn sketch_lines_in(
     sk: &Sketch,
     plane: &Plane,
     active: bool,
     determined: &[bool],
+    own: Option<[u8; 3]>,
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    let done = match own {
+        Some([r, g, b]) if !active => Rgb(r, g, b),
+        _ => p.sketch_done,
+    };
     let mut out = Vec::new();
     let in_group: std::collections::HashSet<&str> =
         sk.groups.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis))).map(String::as_str).collect();
@@ -878,7 +917,7 @@ fn sketch_lines_in(
         } else if c.construction {
             if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
-            p.sketch_done
+            done
         } else if determined_now {
             p.sketch_fixed
         } else {
@@ -904,7 +943,7 @@ fn sketch_lines_in(
         } else if active {
             p.sketch
         } else {
-            p.sketch_done
+            done
         };
         out.push((w.pts.clone(), col, false));
     }
@@ -1185,7 +1224,9 @@ fn build_scene(
     cosmetic_threads: bool,
     tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
 ) -> Result<Scene> {
-    let track_motions = tracked_out.is_some();
+    // A route can join independently moving occurrences and change shape between frames.
+    // Do not freeze the line in the first scene of an animation that only updates motion slots.
+    let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
     let st = s.world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
@@ -1327,17 +1368,21 @@ fn build_scene(
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
+        let mut all_faces_opaque: Option<bool> = None;
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
         } else {
             let mut out = Vec::new();
+            let mut opaque = true;
             for (f, l) in s.doc.face_colors(body) {
+                opaque &= l.opacity >= 0.999;
                 // A face with a look of its own takes that look's finish; a see-through one is
                 // drawn as glass, without one.
                 let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
                 let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
                 out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
             }
+            all_faces_opaque = Some(opaque);
             out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
@@ -1365,6 +1410,7 @@ fn build_scene(
             // A Thickness analysis's values, measured at this mesh's positions.
             values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
                 .then(|| s.thickness_map(body))
+                .flatten()
                 .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
                 .map(|m| m.values.clone()),
             motion_slot,
@@ -1374,7 +1420,7 @@ fn build_scene(
             && thread_budget.available()
             && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
-            && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
+            && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
             for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
@@ -1424,7 +1470,8 @@ fn build_scene(
         if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
             tracked_ok = false;
         }
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
+        let own = s.doc.sketch_color(ss.feature);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
@@ -1440,6 +1487,9 @@ fn build_scene(
                 });
             }
         }
+    }
+    for (_, points) in s.shown_routes() {
+        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0 });
     }
     if let Some(out) = tracked_out {
         *out = tracked_ok.then_some(tracked);
@@ -1999,6 +2049,58 @@ mod tests {
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
         assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
+    }
+
+    #[test]
+    fn a_saved_route_does_not_freeze_in_a_reused_animation_scene() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let capture = |s: &Session| scene_with_motion_slots(s, &cam, &[], &Palette::DEFAULT, Guides::default()).unwrap();
+        assert!(capture(&s).1.is_some(), "the same assembly without a route can reuse its scene");
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [0, 0, 24]}, {"occurrence": [], "point": [10, 0, 24]}]})).unwrap();
+        let (scene, tracked) = capture(&s);
+        assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
+        assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
+    }
+
+    /// Home and Fit frame the healthy routes the view draws too: a route reaching past the
+    /// bodies is inside the fitted view, and one whose anchor broke stays out, as it is
+    /// not drawn.
+    #[test]
+    fn bounds_frame_the_healthy_routes_the_view_draws() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("component.create", &json!({"name": "Guide"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        s.execute(
+            "route.create",
+            &json!({"name": "Far", "anchors": [{"occurrence": "Guide:1", "point": [2000, 0, 3]}, {"occurrence": "Guide:1", "point": [2010, 0, 3]}]}),
+        )
+        .unwrap();
+        let far = bounds(&s).unwrap();
+        assert_eq!(far.max.x, 2010.0, "both healthy routes are framed: {far:?}");
+        let guide = s.doc.occurrences.iter().find(|o| o.name == "Guide:1").unwrap().id;
+        s.execute("selection.delete", &json!({"occurrences": [guide]})).unwrap();
+        let broken = bounds(&s).unwrap();
+        assert_eq!(broken.max.x, 1010.0, "the broken-anchor route is not drawn, so it does not stretch the frame: {broken:?}");
+    }
+
+    /// Render lights aim at the product and scale their controls by it, and Render draws no
+    /// routes: the product's own bounds stay clear of the route lines Home and Fit frame.
+    #[test]
+    fn product_bounds_leave_the_route_lines_out() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        let framed = bounds(&s).unwrap();
+        let product = product_bounds(&s).unwrap();
+        assert_eq!(framed.max.x, 1010.0, "Home and Fit frame the route: {framed:?}");
+        assert_eq!(product.max.x, 40.0, "Render aims at the product alone: {product:?}");
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

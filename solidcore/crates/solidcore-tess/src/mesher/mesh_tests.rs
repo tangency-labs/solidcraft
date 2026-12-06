@@ -1172,3 +1172,39 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, f64::NAN]).is_empty(), "no pole side: no split");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, 0.0]).is_empty(), "the pole on the ring line: no split");
 }
+
+/// SolidCraft #26953: a rod Ø16 × 3000 meshed at a chord of its diameter or more. Its wall's
+/// strip in (u, v) is 50 mm wide, under the side asked (150 mm), so it takes no seeds, and its
+/// triangles joined the seam's two copies, one point in 3D, with the far side of the rod under
+/// them, 16 mm off: from a chord of 16 on, no sag split them and the wall was refused ("does
+/// not follow the boundary"), so the export left the rod out. A chord of 15 built, its sag
+/// splitting most of them, but left a triangle folded over. At every chord from 15 to the largest taken (1000 mm), the mesh is closed, every
+/// face drawn, nothing folded, and no larger than the rod.
+#[test]
+fn a_thin_rod_meshes_closed_at_a_chord_of_its_diameter_or_more() {
+    let (r, len) = (8.0, 3000.0);
+    let body = record(&make_cylinder([0.0; 3], r, len).expect("rod"));
+    let size = (4.0 * r * r * 2.0 + len * len).sqrt();
+    for chord in [15.0, 16.0, 50.0, 100.0, 1000.0] {
+        let (plan, _) = meshed(&body, &MeshSpec::chord(chord), size, None);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_nothing_folds(&m, &format!("rod at chord {chord}"));
+        let (w, refused) = plan.welded().expect("welded rod");
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_closed(&w, &format!("rod at chord {chord}"));
+        for f in 0..body.faces.len() as u32 {
+            assert!(w.tri_face.contains(&f), "chord {chord}: face {f} has no triangles");
+        }
+        let volume: f64 = w
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        let rod = std::f64::consts::PI * r * r * len;
+        assert!(volume > 0.0 && volume <= rod * (1.0 + 1e-9), "chord {chord}: volume {volume}, the rod's {rod}");
+    }
+}

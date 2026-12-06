@@ -102,6 +102,40 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
+        let twist = setting::touch_twist_turns(app, ui);
+        crate::scenario::publish_target("prefs:touch_twist_turns", twist.rect);
+        if app.preferences.touch_twist_turns {
+            ui_kit::row(ui, tr!(app, "prefs.touch_twist_snap"), |ui| {
+                ui_kit::settings_search::note_choices(
+                    ui,
+                    &[
+                        tr!(app, "prefs.touch_twist_snap_off"),
+                        tr!(app, "prefs.touch_twist_snap_15"),
+                        tr!(app, "prefs.touch_twist_snap_45"),
+                        tr!(app, "prefs.touch_twist_snap_90"),
+                    ],
+                );
+                let selected = app.tr_by_id(app.preferences.touch_twist_snap.label()).to_string();
+                let response = ui_kit::dropdown_menu(ui, "touch_twist_snap", &selected, |ui| {
+                    for (key, choice) in [
+                        ("off", TouchTwistSnap::Off),
+                        ("15", TouchTwistSnap::Fifteen),
+                        ("45", TouchTwistSnap::FortyFive),
+                        ("90", TouchTwistSnap::Ninety),
+                    ] {
+                        let label = app.tr_by_id(choice.label());
+                        let response = ui_kit::list_picker(ui, key, label, app.preferences.touch_twist_snap == choice);
+                        crate::scenario::publish_target(&format!("prefs:touch_twist_snap:{key}"), response.rect);
+                        if response.clicked() {
+                            app.preferences.touch_twist_snap = choice;
+                        }
+                    }
+                })
+                .backing_on_hover_text(tr!(app, "prefs.touch_twist_snap_tip"));
+                crate::scenario::publish_target("prefs:touch_twist_snap", response.rect);
+                response
+            });
+        }
     });
 }
 
@@ -347,10 +381,11 @@ mod tests {
         frame.push(event);
         app.pointers.begin_frame(frame, &[]);
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             super::device(&mut app, ui);
             super::reports(&mut app, ui);
         });
+        output.textures_delta.clear();
         let texts: Vec<_> = output
             .shapes
             .iter()
@@ -385,7 +420,8 @@ mod tests {
         assert_eq!(app.pen_detector.reply, None, "nothing requested on startup");
         app.pen_detector.start();
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(Default::default(), |ui| super::device(&mut app, ui));
+        let mut output = ctx.run_ui(Default::default(), |ui| super::device(&mut app, ui));
+        output.textures_delta.clear();
         let texts: Vec<_> = output
             .shapes
             .iter()

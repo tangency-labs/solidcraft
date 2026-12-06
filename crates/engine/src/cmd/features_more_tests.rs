@@ -2049,6 +2049,46 @@ fn replace_face_align_remove() {
     assert_eq!(measure(&mut s)["body_count"], 1);
 }
 
+/// Align onto a cylinder's side is refused as a face that is not planar: a face's normal comes
+/// from its exact plane, and a curved face has none. The display mesh's first triangle gave it
+/// one, so the plate turned to that facet and stood half inside the rod. A mesh body has no exact
+/// faces: its facet's own triangles still give the normal, as before.
+#[test]
+fn align_refuses_a_curved_face_and_still_takes_a_mesh_bodys_facet() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [60, 0, 0], "operation": "new_body", "body_name": "Rod"}));
+    let features = s.doc.features.len();
+    let e = s
+        .execute("solid.align", &json!({"bodies": ["Plate"], "from_face": [10, 10, 5], "to_face": [70, 0, 15]}))
+        .expect_err("a cylinder's side is not planar")
+        .to_string();
+    assert!(e.contains("`to_face` must be on a planar face"), "{e}");
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-align-mesh-facet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0], "body_name": "Cube"}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // The plate's underside onto the mesh cube's top facet: the plate sits on the cube, as on a
+    // B-rep face.
+    run(&mut s, "solid.align", json!({"bodies": ["Plate"], "from_face": [10, 10, 0], "to_face": [110, 10, 20]}));
+    let m = measure(&mut s);
+    let b = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Plate").unwrap().clone();
+    let (lo, hi) = (b["bbox"]["min"].clone(), b["bbox"]["max"].clone());
+    for (got, want) in [(&lo[0], 100.0), (&lo[2], 20.0), (&hi[0], 120.0), (&hi[2], 25.0)] {
+        assert!((got.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "{b}");
+    }
+}
+
 #[test]
 fn align_can_keep_the_offset_to_chosen_axes() {
     let aligned = |axes: Option<Value>| {
@@ -2634,22 +2674,24 @@ fn cylinder_auto_inference_refuses_ambiguity_and_seam_crossing_atomically_and_wr
     assert_eq!(s.doc.to_json(), before);
     run(&mut s, "solid.emboss", json!({"sketch":"Badge","depth":1,"targets":["Sleeve"]}));
     assert!(matches!(&s.doc.features.last().unwrap().kind,solidcraft_doc::FeatureKind::Emboss{face:Some(face),..} if face.body=="Sleeve"));
-    for circle in [false, true] {
+    // A circle (#5358) and a 40 mm wide rectangle across the wall face's seam
+    // (tangency-labs/solidcore#3409) wrap round the wall: their area times (11² - 10²) / 20.
+    // A rectangle longer than the whole turn (2π·10) still can't wrap.
+    for (shape, area) in [("circle", std::f64::consts::PI), ("across the seam", 200.), ("longer than the turn", 0.)] {
         let mut s = cylinder_badge();
         run(&mut s, "sketch.create", json!({"plane":{"origin":[0,10,0],"x_dir":[-1,0,0],"y_dir":[0,0,1]},"name":"Unsupported"}));
-        if circle {
-            run(&mut s, "sketch.circle.center", json!({"center":[0,7.5],"radius":1}));
-        } else {
-            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-20,5],"p1":[20,10]}));
-        }
+        match shape {
+            "circle" => run(&mut s, "sketch.circle.center", json!({"center":[0,7.5],"radius":1})),
+            "across the seam" => run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-20,5],"p1":[20,10]})),
+            _ => run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-35,5],"p1":[35,10]})),
+        };
         run(&mut s, "sketch.finish", json!({}));
         let before = s.doc.to_json();
         let volume = exact_cylinder_volume(&s);
-        if circle {
-            // A circle wraps round the wall (#5358): its area times (11² - 10²) / 20.
+        if area > 0. {
             run(&mut s, "solid.emboss", json!({"sketch":"Unsupported","depth":1}));
-            let want = std::f64::consts::PI * 21. / 20.;
-            assert!((exact_cylinder_volume(&s) - volume - want).abs() < 0.02, "{}", exact_cylinder_volume(&s) - volume);
+            let want = area * 21. / 20.;
+            assert!((exact_cylinder_volume(&s) - volume - want).abs() < 0.02, "{shape}: {}", exact_cylinder_volume(&s) - volume);
             continue;
         }
         let error = s.execute("solid.emboss", &json!({"sketch":"Unsupported","depth":1})).unwrap_err().to_string();
@@ -5938,6 +5980,39 @@ fn a_spline_sides_draft_narrows_each_section_by_its_inward_offset() {
     assert_eq!((after.shells, after.merged.faces), (1, 3));
 }
 
+/// #26774: the issue's plate, a closed spline outline extruded 1, with two R0.24 x 0.48 bosses on
+/// its top whose sides come within 1e-5 of each other; its side drafted 3° about XY, leaning in.
+/// The plate is the closed form of the test above at h = 1, A0 and L read off the undrafted
+/// extrusion, and the bosses stand as they were (2 pi r^2 hb). The issue's numbers give
+/// 160507.272948 mm³. It was refused: the body built failed its check.
+#[test]
+fn a_spline_plates_side_drafts_under_two_bosses_that_nearly_touch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    let outline = [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [0.0, -110.0], [329.0, -65.7]];
+    run(&mut s, "sketch.spline.fit_point", json!({"points": outline, "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let h = 1.0_f64;
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": h, "operation": "new", "body_name": "Part"}));
+    let before = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap();
+    let a0 = before.volume / h;
+    let l = (before.area - 2.0 * a0) / h;
+    let (r, hb) = (0.24_f64, 0.48_f64);
+    for y in [-0.240005, 0.240005] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": hb, "base": [300.0, y, 1.0], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+        );
+    }
+    let t = 3.0_f64.to_radians().tan();
+    let expected = a0 * h - l * t * h * h / 2.0 + std::f64::consts::PI * t * t * h * h * h / 3.0 + 2.0 * std::f64::consts::PI * r * r * hb;
+    assert!((expected - 160507.272948).abs() < 1e-5, "{expected}");
+    run(&mut s, "solid.draft", json!({"faces": [[0.0, -110.0, 0.5]], "angle": "3 deg", "neutral": "XY"}));
+    let got = body_volume(&s, "Part");
+    assert!((got - expected).abs() <= 1e-9 * expected, "{got} vs {expected}");
+}
+
 /// #22803: a cylinder R 20 x 60 whose top edge is rounded 2, its side drafted 3° about its circle
 /// on XY, leaning in. The round follows the drafted side, as if the side had been drafted first
 /// and the edge rounded after. With t = tan 3°, q = sqrt(1 + t^2): the round's centre circle is
@@ -6483,6 +6558,57 @@ fn emboss_and_deboss_wrap_onto_a_tube_with_slots_cut_across_its_end() {
     badge_sketch(&mut s, "Badge", &[([-2.0, 5.0], [2.0, 10.0])]);
     // The slot lies along X at the top (z 10 to 20): the wall at +Y is cut by it only above the badge.
     check_wrapped_badge(s, 20.0);
+}
+
+/// A chamfer as large as the depth of a round pocket debossed into a cylinder wall.
+/// At distance = depth the chamfer's top rail runs along the rim, and where the wall is
+/// circumferential it meets the rim tangentially. A chamfer of distance just under the
+/// depth builds; this limiting case was refused (radius 22) or built a body whose volume
+/// fell (radius 10), though a concave chamfer only adds material.
+///
+/// Oracle: a flat pocket of radius rho gets the chamfer ring of cross-section d^2/2 with
+/// its centroid d/3 inside the rim, V = 2 pi (rho - d/3) d^2/2 = pi (rho d^2 - d^3/3).
+/// Wrapping onto radius R scales lengths by r/R with r in [R - d, R] and tilts the radial
+/// walls by at most rho/R across the outline, so the wrapped ring differs from the flat
+/// one by at most (rho + d)/R + (rho/R)^2 of it.
+#[test]
+fn wrapped_round_pocket_takes_a_chamfer_as_deep_as_the_pocket() {
+    let (rho, depth) = (1.0_f64, 0.2_f64);
+    // Every case runs; the failures are collected and reported together.
+    let mut failures = Vec::new();
+    for radius in [10.0_f64, 22.0] {
+        for distance in [depth, 0.999 * depth] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 20, "body_name": "Sleeve"}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, radius, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Badge"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 7], "radius": rho}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.emboss",
+                json!({"sketch": "Badge", "profiles": "all", "face": [0, radius, 7.0], "depth": depth, "mode": "deboss", "targets": ["Sleeve"]}),
+            );
+            let before = exact_cylinder_volume(&s);
+            // A point on the floor edge: sketch (rho, 7) wrapped onto the floor radius.
+            let edge = round_z(radius - depth, rho / radius, 7.0);
+            let case = format!("R {radius}, distance {distance}");
+            if let Err(e) = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": distance, "tangent_chain": true, "body": "Sleeve"})) {
+                failures.push(format!("{case}: refused: {e}"));
+                continue;
+            }
+            let validity = s.model.state().body("Sleeve").unwrap().body.validity();
+            if !validity.is_empty() {
+                failures.push(format!("{case}: invalid body: {validity:?}"));
+            }
+            let added = exact_cylinder_volume(&s) - before;
+            let flat = std::f64::consts::PI * (rho * distance * distance - distance.powi(3) / 3.0);
+            let bound = (rho + distance) / radius + (rho / radius).powi(2);
+            if (added - flat).abs() > bound * flat {
+                failures.push(format!("{case}: added {added}, flat ring {flat}, bound {bound}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A 20 mm square at z = 0 (lines `s1` to `s4`, `s1` along y = −10 from x = −10 to 10) and a

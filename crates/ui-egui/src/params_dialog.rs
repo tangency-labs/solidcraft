@@ -1693,7 +1693,17 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     row_ids.push(unit_picker.id);
     left |= unit_picker.lost_focus();
     crate::scenario::publish_handle("param:new:unit", unit_picker.rect.center());
-    let draft_rect = response.rect.union(unit_picker.rect);
+    let mut draft_rect = response.rect.union(unit_picker.rect);
+    // Nor a Comment column: its box follows the unit picker (#26760).
+    if d.redesign.narrow && !order.contains(&COMMENT) && d.redesign.view == redesign::View::Named {
+        let comment =
+            ui_kit::row(ui, "Comment", |ui| ui_kit::expandable_cell_editor(ui, comment_id, &mut d.new_comment, "Comment", "param:new:comment"));
+        comment_rect = comment.rect;
+        crate::scenario::publish_handle("param:new:comment", comment.rect.center());
+        left |= comment.lost_focus();
+        submit |= enter_for(ui, focused_id.is_some());
+        draft_rect = draft_rect.union(comment.rect);
+    }
     crate::scenario::publish_rect("dialog:table:user:new", draft_rect);
     for label in ["", "Name", "Unit", "Expression", "Value", "Comment", "Actions"] {
         if let Some(rect) = crate::scenario::rect_of(&format!("dialog:table:parameters:new:cell:{label}")) {
@@ -2149,6 +2159,51 @@ mod tests {
     }
 
     #[test]
+    fn parameter_cell_text_clears_both_sides_of_the_focus_outline() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"width","expression":"25 mm"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        let state = grid_state(d, "user");
+        let columns = redesign::column_order(d);
+        for (col, key) in [(NAME, "name"), (VALUE, "value"), (redesign::USED, "used_by")] {
+            let index = columns.iter().position(|id| *id == col).unwrap();
+            ui_kit::Grid::select(&h.ctx, state, "width", 0, index);
+            h.frames(3);
+            let cell = crate::scenario::rect_of(&format!("grid:user:width:{key}")).unwrap();
+            let ring = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if cell.contains(r.rect.center())
+                            && r.stroke.color == solidcraft_theme::Tokens::get().form_primary
+                            && r.stroke.width == 1.5 =>
+                    {
+                        Some(r)
+                    }
+                    _ => None,
+                })
+                .expect("selected cell has a focus outline");
+            let (clip, origin) = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if ring.rect.contains(t.pos) && !t.galley.job.text.is_empty() => Some((s.clip_rect, t.pos)),
+                    _ => None,
+                })
+                .expect("cell contains text");
+            assert!(
+                clip.left() > ring.rect.left() + ring.stroke.width && clip.right() < ring.rect.right() - ring.stroke.width,
+                "{key}: text clip {:?}, focus outline {:?}",
+                clip,
+                ring.rect
+            );
+            assert!((origin.x - clip.left()).abs() <= 0.5, "{key}: first glyph starts at {origin:?}, text clip {clip:?}");
+        }
+    }
+
+    #[test]
     fn params_redesign_used_by_is_plain_text_and_still_opens_readers() {
         let mut h = redesign_model();
         h.app.run("parameters.add", json!({"name":"width","expression":"5 mm"})).unwrap();
@@ -2581,6 +2636,30 @@ mod tests {
             let tooltips = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Tooltip).count());
             assert_eq!(tooltips, 1, "{button}");
         }
+    }
+
+    /// #26760: the narrow table has no Comment column; the new parameter still takes one.
+    #[test]
+    fn the_narrow_add_row_takes_a_comment() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":520,"height":900}));
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        assert!(h.app.params.as_ref().unwrap().redesign.narrow);
+        let d = h.app.params.as_mut().unwrap();
+        d.adding = true;
+        d.focus_new = true;
+        d.new_name = "lip".into();
+        d.new_expr = "2 mm".into();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"param:new:comment"}})).unwrap();
+        h.step(&json!({"text":"Height of the lip"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        let p = h.app.session.doc.param("lip").expect("added");
+        assert_eq!(p.comment, "Height of the lip");
     }
 
     /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter

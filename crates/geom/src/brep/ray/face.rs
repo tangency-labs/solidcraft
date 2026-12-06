@@ -553,13 +553,7 @@ fn trim_spline(curve: &Curve2, range: [f64; 2], work: &mut usize) -> Result<Vec<
         Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
     };
     let mut axis = Axis::new(knots, count, work)?;
-    let [lo, hi] = axis.domain()?;
-    if range.iter().any(|x| !x.is_finite()) {
-        return Err(FaceError::UnqualifiedTrim);
-    }
-    // Native pcurve evaluation clamps outside the active knots. A constant
-    // endpoint tail has no boundary image beyond the endpoint itself.
-    let range = range.map(|x| x.clamp(lo, hi));
+    let range = solidcraft_kernel_services::ray_spline::clamp_trim_range(range, axis.domain()?).ok_or(FaceError::UnqualifiedTrim)?;
     ray::spend(work, 4 * count)?;
     let mut controls = ray::allocate(count)?;
     for (i, p) in controls.iter_mut().enumerate() {
