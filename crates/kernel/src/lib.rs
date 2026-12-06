@@ -1188,6 +1188,47 @@ pub fn active_backend() -> &'static str {
     }
 }
 
+/// Which kernels make this process's bodies, as a bug report, a crash report and the
+/// diagnostics record it (`docs/design/kernel-layer.md` §5, "Bug and crash reports record the
+/// kernel too"), the default route included: so triage knows which kernel made a body.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KernelRoute {
+    /// The route in words: "all solidcore" on the route every build we ship runs, else which
+    /// kernel makes the bodies ("loopback", or "probe first, solidcore the rest").
+    pub route: String,
+    /// Each kernel on the route by name, with its version (the app's, for solidcore and the
+    /// kernels the router builds in; the commit the report gives names their source).
+    pub versions: std::collections::BTreeMap<String, String>,
+}
+
+impl KernelRoute {
+    /// One line of a report's text: `Kernel: all solidcore (solidcore 0.57.0)`.
+    pub fn line(&self) -> String {
+        let versions: Vec<String> = self.versions.iter().map(|(name, version)| format!("{name} {version}")).collect();
+        format!("Kernel: {} ({})", self.route, versions.join(", "))
+    }
+}
+
+/// This process's [`KernelRoute`]: the backend it runs ([`active_backend`]) and the kernel the
+/// composition root registered, if any.
+pub fn kernel_route() -> KernelRoute {
+    let built_in = env!("CARGO_PKG_VERSION").to_owned();
+    let mut versions = std::collections::BTreeMap::from([("solidcore".to_owned(), built_in.clone())]);
+    let backend = active_backend();
+    if backend != "solidcore" {
+        versions.insert(backend.to_owned(), built_in);
+    }
+    let route = match route::held_kernel::registered() {
+        Some((name, version)) => {
+            versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
+            format!("{} first, {backend} the rest", name.0)
+        }
+        None if backend == "solidcore" => "all solidcore".to_owned(),
+        None => backend.to_owned(),
+    };
+    KernelRoute { route, versions }
+}
+
 /// The backend whose persistent geometry caches can be trusted. An experimental
 /// process that explicitly changes kernels cannot safely label older geometry.
 pub fn persistent_cache_backend() -> Option<&'static str> {
