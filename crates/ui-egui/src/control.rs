@@ -72,6 +72,7 @@ pub(crate) use solidcraft_control::{ControlRequest, ControlResponse, DOCUMENT_WA
 /// each frame's logic (which runs while the window is hidden too) and of its drawing, so a
 /// change made in either goes out in that frame.
 pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
+    app.finish_module_replies();
     if !watch.subscribed() {
         app.open_designs_seen = None;
         return;
@@ -942,7 +943,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
-    if req.method == "assistant.wait" {
+    if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();
         if let Some(o) = p.as_object_mut() {
             o.remove("allow_paths");
@@ -951,6 +952,20 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
             o.remove("param_check");
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
+            if req.method == "ui.intent" {
+                return match app.post_module_intents(ctx, &p, req.reply.clone()) {
+                    Ok(()) => {
+                        // A caller with folders is authorised against this design and scope only:
+                        // apply its intents now, inside them, rather than in a later frame where
+                        // another request may have switched designs. The reply still follows the frame.
+                        if stored.is_some() {
+                            app.apply_module_intents(ctx);
+                        }
+                        Outcome::Deferred
+                    }
+                    Err(e) => err(e),
+                };
+            }
             let q: params::AssistantWait = match params::parse(&p) {
                 Ok(q) => q,
                 Err(e) => return err(e),
@@ -1145,6 +1160,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "mcp.options" => ok(json!({"compact": app.preferences.mcp_compact})),
         "ui.messages" => ok(crate::messages::control(app, p)),
         "ui.inspect" => ui_inspect(app),
+        "ui.describe" => with(p, |q| wrap(app.describe_modules(ctx, q))),
         "ui.file" => with(p, |q| ui_file(app, q)),
         "ui.documents" => {
             if p.get("ask").and_then(Value::as_bool) == Some(false) && p.get("action").and_then(Value::as_str) == Some("close") {
@@ -2824,6 +2840,174 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    fn units_intent() -> Value {
+        json!({"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"})
+    }
+
+    fn describe_before_paint(h: &crate::scenario::Harness, all: bool) -> Value {
+        h.app.describe_modules(&h.ctx, crate::module_host::Describe { module: None, all }).unwrap()
+    }
+
+    #[test]
+    fn control_describe_status_visibility_and_translated_action() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.app.preferences.language = "de".into();
+        h.frame();
+        // Change the model between paints. Only an on-demand description can see this yet.
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+        let visible = h.call("ui.describe", json!({"module":"status"}));
+        let view = &visible["result"];
+        assert_eq!(view["modules"].as_array().unwrap().len(), 1);
+        let status = &view["modules"][0];
+        assert_eq!(status["id"], "status");
+        assert_eq!(status["role"], "status_line");
+        assert_eq!(status["visible"], true);
+        assert_eq!(view["caps"]["inputs"], json!(["mouse", "keyboard"]));
+        let units = &status["root"]["kind"]["group"]["children"][0];
+        assert_eq!(units["id"], "status/units");
+        assert_eq!(units["kind"]["action"]["label"], json!({"user":"mm"}));
+        assert_eq!(units["kind"]["action"]["help"]["msg"]["id"], "status.units_tip");
+        {
+            let _language = solidcraft_ui_text::scope("de");
+            let tip = solidcraft_ui_text::tr_by_id("status.units_tip");
+            assert_ne!(tip, "status.units_tip");
+            assert_eq!(view["strings"]["status.units_tip"], tip);
+        }
+        h.app.home.open = true;
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        assert_eq!(describe_before_paint(&h, true)["modules"][0]["visible"], false);
+        h.app.home.open = false;
+        h.app.preferences.status_bar = false;
+        // Hidden by a preference before any repaint: not reported as visible.
+        assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
+        h.frame();
+        assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
+        let hidden = h.call("ui.describe", json!({"all":true}));
+        assert_eq!(hidden["result"]["modules"][0]["id"], "status");
+        assert_eq!(hidden["result"]["modules"][0]["visible"], false);
+        assert_eq!(hidden["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+    }
+
+    #[test]
+    fn control_describe_status_after_document_activation_before_paint() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("file.new", json!({"name":"A"})).unwrap();
+        let first = h.app.session.document_id.clone();
+        h.app.run("file.new", json!({"name":"B","new_tab":true})).unwrap();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let units = "/modules/0/root/kind/group/children/0/kind/action/label/user";
+        assert_eq!(describe_before_paint(&h, false).pointer(units), Some(&json!("in")));
+        h.app.run("document.activate", json!({"document_id":first})).unwrap();
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        let current = describe_before_paint(&h, true);
+        assert_eq!(current.pointer(units), Some(&json!("mm")));
+        assert_eq!(current["modules"][0]["visible"], false);
+    }
+
+    #[test]
+    fn control_status_intent_replies_after_units_menu_toggles() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        for open in [true, false] {
+            let (req, rx) = ControlRequest::new("ui.intent", units_intent());
+            assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+            assert!(rx.try_recv().is_err());
+            assert_ne!(h.app.viewport.context_menu.is_some(), open);
+            h.frame();
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(h.app.viewport.context_menu.is_some(), open);
+            assert_eq!(h.app.menu.target, crate::context_menu::Target::Units);
+            let description = h.call("ui.describe", json!({"module":"status"}));
+            assert_eq!(
+                reply,
+                json!({"ok":true,"result":{"frame":description["result"]["frame"],"results":[{"node":"status/units","outcome":"handled"}],"effects":[]}})
+            );
+            assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
+        }
+    }
+
+    #[test]
+    fn control_scoped_intent_applies_inside_its_request() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let folder = std::env::temp_dir();
+        let mut params = units_intent();
+        params["allow_paths"] = json!([folder.to_string_lossy()]);
+        let (req, rx) = ControlRequest::new("ui.intent", params);
+        assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+        // Applied before any later request can switch designs; answered after the frame.
+        assert!(h.app.viewport.context_menu.is_some());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(h.call("ui.describe", json!({"module":"status"}))["result"]["modules"][0]["visible"], true);
+        h.frame();
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(reply["result"]["results"], json!([{"node":"status/units","outcome":"handled"}]));
+    }
+
+    #[test]
+    fn control_status_batch_rejects_stale_unknown_and_malformed_input() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let mut stale = units_intent();
+        stale["instance"]["instance"] = json!(17);
+        let mut unknown = units_intent();
+        unknown["node"] = json!("status/missing");
+        let reply = h.call_queued("ui.intent", json!({"intents":[stale,unknown]})).0;
+        assert_eq!(reply["result"]["results"], json!([{"node":"status/units","outcome":"stale"},{"node":"status/missing","outcome":"unroutable"}]));
+        assert_eq!(reply["result"]["effects"], json!([]));
+        assert!(h.app.viewport.context_menu.is_none());
+        for (field, bad) in [
+            ("act", json!("bogus")),
+            ("act", json!({"activate":null})),
+            ("act", json!({"select":[[],"replace"]})),
+            ("node", json!("//")),
+            ("instance", json!(false)),
+            ("phase", json!(null)),
+            ("extra", json!(0)),
+        ] {
+            let mut malformed = units_intent();
+            malformed[field] = bad;
+            let reply = h.call("ui.intent", json!({"intents":[units_intent(),malformed]}));
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert!(reply["error"].as_str().unwrap().contains(field), "{reply}");
+            assert!(h.app.viewport.context_menu.is_none(), "malformed batch posted its first intent");
+        }
+    }
+
+    #[test]
+    fn control_status_intent_completes_on_minimized_and_headless_logic_ticks() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        let (tx, requests) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(requests);
+        for minimized in [Some(true), None] {
+            let (req, rx) = ControlRequest::new("ui.intent", units_intent());
+            tx.send(req).unwrap();
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = minimized;
+            let _ = h.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+            if minimized.is_none() {
+                assert!(rx.try_recv().is_err(), "give the presenter a frame to post its inputs");
+                let _ = h.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+            }
+            assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+            assert_eq!(h.app.viewport.context_menu.is_some(), minimized.is_some());
+            assert_eq!(h.app.menu.target, crate::context_menu::Target::Units);
+        }
+    }
+
     /// A noninteractive force cannot override a person's in-progress save question.
     #[test]
     fn noninteractive_close_and_quit_leave_existing_save_prompts_untouched() {
