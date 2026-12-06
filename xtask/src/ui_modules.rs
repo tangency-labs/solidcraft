@@ -73,7 +73,27 @@ fn check_revision(root: &Path, rev: &str, current: &BTreeSet<&str>) -> Result<()
 }
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| a.path().is_ident("test") || (a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|id| id == "test")))
+    attrs.iter().any(|a| a.path().is_ident("test") || (a.path().is_ident("cfg") && a.parse_args::<syn::Meta>().is_ok_and(|m| requires_test(&m))))
+}
+
+/// Whether a `cfg` predicate holds only in test builds: `test` itself, an `all` with such a
+/// part, or an `any` whose parts all are. `not(..)` and other predicates can hold in production.
+fn requires_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) => {
+            let parts = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
+            let Ok(parts) = parts else { return false };
+            if list.path.is_ident("all") {
+                parts.iter().any(requires_test)
+            } else if list.path.is_ident("any") {
+                !parts.is_empty() && parts.iter().all(requires_test)
+            } else {
+                false
+            }
+        }
+        syn::Meta::NameValue(_) => false,
+    }
 }
 
 fn functions(items: &[syn::Item], names: &mut BTreeSet<String>) {
@@ -164,6 +184,13 @@ mod tests {
     #[test]
     fn a_retired_owner_cannot_survive_as_a_comment_or_test() {
         let parsed = syn::parse_file("/* fn old() {} */ #[cfg(test)] mod tests { fn old() {} } impl App { fn bar(&self) {} }").unwrap();
+        let composite = syn::parse_file(
+            "#[cfg(all(test, not(target_arch = \"wasm32\")))] fn gone() {} #[cfg(any(test, feature = \"production\"))] fn kept() {} #[cfg(any(test, all(test, unix)))] fn also_gone() {}",
+        )
+        .unwrap();
+        let mut found = BTreeSet::new();
+        functions(&composite.items, &mut found);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), vec!["kept".to_string()]);
         let mut names = BTreeSet::new();
         functions(&parsed.items, &mut names);
         assert_eq!(names, BTreeSet::from(["bar".into()]));

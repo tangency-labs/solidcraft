@@ -29,12 +29,12 @@ fn message(key: &str) -> Text {
     Text::Msg { id: MessageId(key.into()), args: Default::default() }
 }
 
-fn menu(id: &NodeId, label: Text, help: &str, pressed: bool) -> Node {
+fn menu(id: &NodeId, label: Text, help: &str, pressed: bool, availability: Availability) -> Node {
     let action = Action {
         label,
         icon: None,
         action: ActionRef::Ui(UiAction::OpenMenu { target: id.clone() }),
-        availability: Availability::Enabled,
+        availability,
         checked: None,
         pressed,
         busy: false,
@@ -42,6 +42,11 @@ fn menu(id: &NodeId, label: Text, help: &str, pressed: bool) -> Node {
         shortcut: None,
     };
     Node { id: id.clone(), kind: NodeKind::Action(action), hints: Hints::default() }
+}
+
+/// The status menus open only while the status bar is on screen.
+fn menus_available(app: &SolveApp) -> bool {
+    status_bar::shown(app) && !app.home.open
 }
 
 impl Module<SolveApp> for StatusLine {
@@ -60,9 +65,10 @@ impl Module<SolveApp> for StatusLine {
     fn describe(&self, app: &SolveApp) -> Node {
         let contents = status_bar::describe_contents(app);
         let open = |target| app.viewport.context_menu.is_some() && app.menu.target == target;
+        let availability = if menus_available(app) { Availability::Enabled } else { Availability::Disabled(message("status.menus_unavailable")) };
         let mut children = vec![
-            menu(&self.units, Text::User(contents.units), "status.units_tip", open(Target::Units)),
-            menu(&self.navigation, contents.navigation, "status.navigation_tip", open(Target::Navigation)),
+            menu(&self.units, Text::User(contents.units), "status.units_tip", open(Target::Units), availability.clone()),
+            menu(&self.navigation, contents.navigation, "status.navigation_tip", open(Target::Navigation), availability),
         ];
         if let Some(state) = contents.sketch {
             children.push(Node {
@@ -90,7 +96,7 @@ impl Module<SolveApp> for StatusLine {
     }
 
     fn handle(&mut self, app: &mut SolveApp, intent: Intent) -> Outcome {
-        if intent.act == Act::Activate && intent.phase == Phase::Commit && status_bar::shown(app) && !app.home.open {
+        if intent.act == Act::Activate && intent.phase == Phase::Commit && menus_available(app) {
             if intent.node == self.units {
                 status_bar::toggle_menu(app, Target::Units);
             } else if intent.node == self.navigation {
