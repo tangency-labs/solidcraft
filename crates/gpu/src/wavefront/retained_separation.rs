@@ -106,6 +106,7 @@ fn classify_pair(
     let load = |i: usize| b.get(i).map(|t| t.map(v));
     let mut index = ContactIndex::new(b.len())?;
     while !index.step(load, cancel)? {}
+    let mut clearance_unproved = false;
     for tri in a {
         let gap_bounds = |axis: usize| {
             (
@@ -138,10 +139,15 @@ fn classify_pair(
                     return Ok(PairEvidence::SurfaceConflict);
                 }
                 if !proven_gap(source, target, clearance) {
-                    return Ok(PairEvidence::ClearanceUnproved);
+                    clearance_unproved = true;
                 }
             }
         }
+    }
+    // A merely unproved gap must not hide a definite surface conflict in
+    // the same pair. Cancellation or an incomplete budget still wins.
+    if clearance_unproved {
+        return Ok(PairEvidence::ClearanceUnproved);
     }
     let evidence = membership_evidence(a, b, cancel)?;
     if both_shells && evidence == PairEvidence::Separated {
@@ -242,7 +248,12 @@ pub(super) fn transverse_box_evidence(
 }
 
 // Last-resort explanation after the production gate has already refused.
-fn add_convex_diagnosis(error: JobError, shell: &[Triangle], opaque: &[Triangle], cancel: &CancelToken) -> JobError {
+fn add_convex_diagnosis(
+    error: JobError,
+    shell: &[Triangle],
+    opaque: &[Triangle],
+    cancel: &CancelToken,
+) -> JobError {
     match super::convex_contact::inspect(shell, opaque, cancel) {
         Ok(Some(w)) if w.straddling_facets != 0 || w.coplanar_touch_facets != 0 => JobError {
             message: format!(
@@ -323,6 +334,98 @@ fn describe_rejected_pair(
     }
 }
 
+type Bounds = ([f64; 3], [f64; 3]);
+
+struct BodyRange {
+    bounds: Bounds,
+    facets: usize,
+}
+
+fn body_index(occurrence: u32, count: usize) -> Result<usize> {
+    occurrence
+        .checked_sub(1)
+        .map(|i| i as usize)
+        .filter(|&i| i < count)
+        .ok_or_else(|| scene_error("invalid retained optical occurrence"))
+}
+
+fn inventory(
+    packed: &[PackedTriangle],
+    count: usize,
+    cancel: &CancelToken,
+) -> Result<Vec<BodyRange>> {
+    let mut inventory: Vec<_> = (0..count)
+        .map(|_| BodyRange {
+            bounds: ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            facets: 0,
+        })
+        .collect();
+    for tri in packed {
+        cancel.check()?;
+        let body = &mut inventory[body_index(tri.occurrence, count)?];
+        body.facets += 1;
+        for p in tri.vertices {
+            for (axis, x) in p.into_iter().enumerate() {
+                if !x.is_finite() {
+                    return Err(scene_error("nonfinite retained optical coordinate"));
+                }
+                body.bounds.0[axis] = body.bounds.0[axis].min(f64::from(x));
+                body.bounds.1[axis] = body.bounds.1[axis].max(f64::from(x));
+            }
+        }
+    }
+    Ok(inventory)
+}
+
+/// This single candidate predicate governs both materialization and the exact
+/// pass. It preserves the captured shell/body order and the limited waiver.
+fn candidate_clearance(
+    bodies: &[BodyRange],
+    shell: usize,
+    other: usize,
+    other_mesh: bool,
+    certified: Option<(usize, usize)>,
+) -> Option<f64> {
+    if shell == other
+        || bodies[other].facets == 0
+        || (other_mesh && other < shell)
+        || certified == Some((shell, other))
+    {
+        return None;
+    }
+    clearance_if_close(bodies[shell].bounds, bodies[other].bounds)
+}
+
+fn materialize_candidates(
+    packed: &[PackedTriangle],
+    inventory: &[BodyRange],
+    selected: &[bool],
+    cancel: &CancelToken,
+) -> Result<Vec<Vec<Triangle>>> {
+    let mut bodies = Vec::with_capacity(inventory.len());
+    for (body, selected) in inventory.iter().zip(selected) {
+        cancel.check()?;
+        let mut triangles = Vec::new();
+        if *selected {
+            triangles.try_reserve_exact(body.facets).map_err(|_| {
+                JobError::new(
+                    ErrorCode::AllocationFailed,
+                    "Penumbra retained optical candidates exceeded the allocation budget",
+                )
+            })?;
+        }
+        bodies.push(triangles);
+    }
+    for tri in packed {
+        cancel.check()?;
+        let i = body_index(tri.occurrence, inventory.len())?;
+        if selected[i] {
+            bodies[i].push(tri.vertices.map(|p| p.map(f64::from)));
+        }
+    }
+    Ok(bodies)
+}
+
 pub(super) fn validate(
     packed: &[PackedTriangle],
     glass: &[OpticalVolume],
@@ -330,35 +433,53 @@ pub(super) fn validate(
     certified_curved_pair: Option<(usize, usize)>,
     cancel: &CancelToken,
 ) -> Result<()> {
-    let mut bodies = vec![Vec::<Triangle>::new(); count];
-    let mut bounds = vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); count];
-    for tri in packed {
-        cancel.check()?;
-        let i = (tri.occurrence - 1) as usize;
-        let vertices = tri.vertices.map(|p| p.map(f64::from));
-        bodies[i].push(vertices);
-        for p in vertices {
-            for (axis, x) in p.into_iter().enumerate() {
-                bounds[i].0[axis] = bounds[i].0[axis].min(x);
-                bounds[i].1[axis] = bounds[i].1[axis].max(x);
+    let inventory = inventory(packed, count, cancel)?;
+    let mut optics = vec![None; count];
+    for shell in glass {
+        let slot = optics
+            .get_mut(shell.body)
+            .ok_or_else(|| scene_error("invalid retained optical body"))?;
+        if slot.replace(shell).is_some() || inventory[shell.body].facets == 0 {
+            return Err(scene_error("missing or duplicate retained optical body"));
+        }
+    }
+    let shells = || glass.iter().filter(|s| s.mesh);
+    let mut selected = vec![false; count];
+    for shell in shells() {
+        for (i, other) in optics.iter().enumerate() {
+            cancel.check()?;
+            if !other.is_some_and(|g| !g.mesh)
+                && candidate_clearance(
+                    &inventory,
+                    shell.body,
+                    i,
+                    other.is_some_and(|g| g.mesh),
+                    certified_curved_pair,
+                )
+                .is_some()
+            {
+                selected[shell.body] = true;
+                selected[i] = true;
             }
         }
     }
+    // Stage exact f64 facets only where the unchanged broad phase needs them.
+    // Analytic pairs still refuse on bounds and do not need widened geometry.
+    let bodies = materialize_candidates(packed, &inventory, &selected, cancel)?;
     let mut steps = MAX_QUERY_STEPS;
-    for shell in glass.iter().filter(|s| s.mesh) {
-        for (i, body) in bodies.iter().enumerate() {
+    for shell in shells() {
+        for (i, other) in optics.iter().copied().enumerate() {
             cancel.check()?;
-            if i == shell.body || body.is_empty() || certified_curved_pair == Some((shell.body, i))
-            {
-                continue;
-            }
-            let other = glass.iter().find(|g| g.body == i);
-            if other.is_some_and(|g| g.mesh && i < shell.body) {
-                continue;
-            }
-            let Some(clearance) = clearance_if_close(bounds[shell.body], bounds[i]) else {
+            let Some(clearance) = candidate_clearance(
+                &inventory,
+                shell.body,
+                i,
+                other.is_some_and(|g| g.mesh),
+                certified_curved_pair,
+            ) else {
                 continue;
             };
+            let body = &bodies[i];
             let checked = if other.is_some_and(|g| !g.mesh) {
                 Err(scene_error(
                     "Penumbra retains the bounds guard for analytic optical volumes",
@@ -381,7 +502,7 @@ pub(super) fn validate(
                         &bodies[shell.body],
                         body,
                         shell.eye,
-                        bounds[i],
+                        inventory[i].bounds,
                         cancel,
                     )
                 } else {
@@ -410,6 +531,69 @@ mod tests {
             .map(|p| p.map(|x| x * scale + offset));
         [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].map(|f| f.map(|i| vertices[i]))
     }
+    fn packed(occurrence: u32, vertices: [[f32; 3]; 3]) -> PackedTriangle {
+        PackedTriangle {
+            occurrence,
+            vertices,
+            capture_index: 0,
+            delta_receiver: false,
+            ggx_alpha: 0.,
+            dielectric_f0: 0.,
+            passive_stage: false,
+            multiple_scattering: false,
+            brush: [0.; 4],
+            color: [0.; 4],
+            normals: [[0.; 3]; 3],
+            optics_or_coat: [0.; 4],
+        }
+    }
+
+    #[test]
+    fn retained_staging_omits_distant_geometry_without_changing_candidate_facets() {
+        let near = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        let far = near.map(|p| p.map(|x| x + 20.));
+        let input = [
+            packed(3, far),
+            packed(1, near),
+            packed(2, near),
+            packed(3, far),
+        ];
+        let c = CancelToken::default();
+        let mut reverse = input.clone();
+        reverse.reverse();
+        for input in [input, reverse] {
+            let facts = inventory(&input, 4, &c).unwrap();
+            assert!(candidate_clearance(&facts, 0, 1, false, None).is_some());
+            assert!(candidate_clearance(&facts, 0, 2, false, None).is_none());
+            assert!(candidate_clearance(&facts, 0, 3, false, None).is_none());
+            assert!(candidate_clearance(&facts, 1, 0, true, None).is_none());
+            assert!(candidate_clearance(&facts, 0, 1, false, Some((0, 1))).is_none());
+            let exact =
+                materialize_candidates(&input, &facts, &[true, true, false, false], &c).unwrap();
+            assert_eq!(exact[0], vec![near.map(|p| p.map(f64::from))]);
+            assert_eq!(exact[0], exact[1]);
+            assert!(exact[2].is_empty() && exact[3].is_empty());
+        }
+    }
+
+    #[test]
+    fn retained_inventory_refuses_bad_occurrence_nonfinite_and_cancellation() {
+        let c = CancelToken::default();
+        for occurrence in [0, 2] {
+            let e = inventory(&[packed(occurrence, [[0.; 3]; 3])], 1, &c)
+                .err()
+                .unwrap();
+            assert_eq!(e.code, ErrorCode::InvalidScene);
+        }
+        let e = inventory(&[packed(1, [[f32::NAN; 3]; 3])], 1, &c)
+            .err()
+            .unwrap();
+        assert_eq!(e.code, ErrorCode::InvalidScene);
+        c.cancel();
+        let e = inventory(&[packed(1, [[0.; 3]; 3])], 1, &c).err().unwrap();
+        assert_eq!(e.code, ErrorCode::Cancelled);
+    }
+
     #[test]
     fn transverse_geometry_is_evidence_without_contact_admission() {
         let v = [
@@ -492,7 +676,12 @@ mod tests {
         let facet = [[[1., 1., 1.], [-1., 1., 1.], [1., 2., 1.]]].map(|t| t.map(transform));
         let error = scene_error("unchanged production gate");
         let witnessed = add_transverse_diagnosis(
-            error.clone(), &facet, &support, [0.;3], ([0.;3],[0.;3]), &c,
+            error.clone(),
+            &facet,
+            &support,
+            [0.; 3],
+            ([0.; 3], [0.; 3]),
+            &c,
         );
         assert_eq!(witnessed.code, error.code);
         assert!(witnessed.message.starts_with(&error.message));
@@ -662,6 +851,50 @@ mod tests {
             .unwrap_err()
             .code,
             ErrorCode::Cancelled
+        );
+    }
+
+    #[test]
+    fn definite_crossing_takes_precedence_over_unproved_gap_in_either_order() {
+        let c = CancelToken::default();
+        let b0 = [[0., 0., 0.], [2., 0., 0.], [0., 2., 0.]];
+        let b1 = b0.map(|[x, y, z]| [x + 8., y, z]);
+        let near = b0.map(|[x, y, _]| [x, y, 1. / 2048.]);
+        let crossing = [[8.25, 0.25, -1.], [8.75, 0.25, 1.], [8.25, 0.75, 1.]];
+        assert_eq!(
+            classify_pair(
+                &[near],
+                &[b0],
+                false,
+                MIN_CLEARANCE,
+                &mut MAX_QUERY_STEPS.clone(),
+                &c
+            )
+            .unwrap(),
+            PairEvidence::ClearanceUnproved
+        );
+        for a in [[near, crossing], [crossing, near]] {
+            for b in [[b0, b1], [b1, b0]] {
+                assert_eq!(
+                    classify_pair(
+                        &a,
+                        &b,
+                        false,
+                        MIN_CLEARANCE,
+                        &mut MAX_QUERY_STEPS.clone(),
+                        &c
+                    )
+                    .unwrap(),
+                    PairEvidence::SurfaceConflict
+                );
+            }
+        }
+        let max = &mut 0;
+        assert_eq!(
+            classify_pair(&[near, crossing], &[b0, b1], false, MIN_CLEARANCE, max, &c)
+                .unwrap_err()
+                .code,
+            ErrorCode::LimitExceeded
         );
     }
 

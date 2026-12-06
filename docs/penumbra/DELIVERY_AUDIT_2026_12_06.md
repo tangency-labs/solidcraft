@@ -24,3 +24,31 @@ workspace/animation/material checks (one private fixture skipped); 21
 PR and delivery checks. Suites overlap; do not sum them as unique tests.
 No UI was launched for the audit. Retained, synthetic and application
 verification are separate evidence classes.
+
+## Follow-up pass on a5955cf840
+
+Normal Tiled Final now stages exact wide-coordinate facets only for
+bodies in candidate pairs. It computes the original conservative bounds
+from all packed facets, never filters traversal geometry, and uses the
+same candidate predicate for staging and classification. Within a pair,
+an unproved gap no longer masks an actual surface conflict if the check
+can finish within its existing budget. Tests cover both triangle orders,
+insufficient budget, membership, invalid occurrences, nonfinite
+coordinates and cancellation. The allocation change is not a new
+adapter limit or a measured wall-clock speedup.
+
+Fresh normal admission of the frozen Opus V shot with all 981 bodies,
+1,204,191 triangles and the original 11 finite lights still refuses on
+Radeon at both 3840x2160 and the equivalent 480x270 pilot. The specific
+reason is the same transverse crossing (66 retained facets). Software
+Vulkan instead reaches its 128 MiB binding cap before the pair test.
+Neither run launches a frame or mutates the saved design.
+
+Cross-track verification: the material/animation/workspace references
+pass the independent Node and Python checks; the prior OIDN rejection
+still stands. Desktop and native animation sign-off remain outstanding.
+At main `f4ded20f8c0a`, the umbrella and root review draft #26449 show
+merge conflicts; #26451 is unstable. Do not enqueue or flip the default.
+Revalidate the exact rebased review heads and run the native smoke gates
+after resolving conflicts. The retained index rebuild per candidate
+also remains separate from the allocation improvement.
