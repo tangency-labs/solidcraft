@@ -56,7 +56,8 @@ you type, in any case. It also finds a name by the starts of its words, in order
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
 
-Press **Enter** in the new parameter's name, expression or comment field to add it.
+Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
+for its Unit and Comment columns, both fields sit below the new row.
 Valid entries return focus to the name field for the next parameter; invalid entries remain
 editable. In expression fields, type a parameter or dimension name for autocomplete,
 or press **Ctrl+Space** to open suggestions, including in an empty field.
