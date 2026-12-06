@@ -184,6 +184,38 @@ fn keep_component_looks(doc: &mut Document, owners: &BTreeMap<String, u64>, comp
     }
 }
 
+/// Whether [`surface_agreement`] can tell how closely other faces lie like this one: a plane, a
+/// cylinder or a cone.
+fn has_a_lie(body: &ModelBody, face: usize) -> bool {
+    use solidcraft_kernel::FaceSurface;
+    matches!(
+        solidcraft_kernel::face_surface(&body.body, face),
+        Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. })
+    )
+}
+
+/// How closely face `new_face` of `new` lies the way face `old_face` of `old` did: the kernel's
+/// cosine between two planes' outward normals, or between two axes whichever way they point (1
+/// when they are alike); 0 for other surfaces. A cylinder and a cone on one axis agree fully.
+fn surface_agreement(old: &ModelBody, old_face: usize, new: &ModelBody, new_face: usize) -> f64 {
+    use solidcraft_kernel::FaceSurface;
+    let cosine = |a: [f64; 3], b: [f64; 3]| solidcraft_kernel::direction_cosine(a, b).unwrap_or(0.0);
+    match (solidcraft_kernel::face_surface(&old.body, old_face), solidcraft_kernel::face_surface(&new.body, new_face)) {
+        (Some(FaceSurface::Plane { normal: a, .. }), Some(FaceSurface::Plane { normal: b, .. })) => {
+            let (a, b) = (a.vec(), b.vec());
+            cosine([a.x, a.y, a.z], [b.x, b.y, b.z])
+        }
+        (
+            Some(FaceSurface::Cylinder { axis: a, .. } | FaceSurface::Cone { axis: a, .. }),
+            Some(FaceSurface::Cylinder { axis: b, .. } | FaceSurface::Cone { axis: b, .. }),
+        ) => {
+            let (a, b) = (a.vec(), b.vec());
+            cosine([a.x, a.y, a.z], [b.x, b.y, b.z]).abs()
+        }
+        _ => 0.0,
+    }
+}
+
 /// Whether two faces have compatible analytic surface orientations for automatic re-binding:
 /// planar normals must agree within 60° (rejecting perpendicular/opposite faces), cylindrical or
 /// conical axes must align within 60°, and planar vs. round classes must not swap.
@@ -216,17 +248,29 @@ fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Opti
     };
     if let Some(hit) = naming::locate_face(old, name, near) {
         let old_body = old.bodies.get(hit.body);
+        let ranked = old_body.is_some_and(|ob| has_a_lie(ob, hit.face));
         return new.iter().find_map(|b| {
             let i = face_index_at(b, hit.point)?;
-            if old_body.is_none_or(|ob| compatible_face_surface(ob, hit.face, b, i)) {
+            let Some(ob) = old_body else {
+                return naming::face_names(b).get(i).cloned();
+            };
+            let agreement = |j: usize| surface_agreement(ob, hit.face, b, j);
+            // A face within 60° of the face named that lies just as it did, or any such face when
+            // the face named has no lie to compare: no other face at the point can do better.
+            if compatible_face_surface(ob, hit.face, b, i) && (!ranked || agreement(i) >= 1.0 - 1e-12) {
                 return naming::face_names(b).get(i).cloned();
             }
-            // When `hit.point` lies on a shared edge (e.g., an edge snap), `face_index_at` can
-            // tie-break onto the adjacent perpendicular face; recover the matching face on that edge.
-            let ob = old_body?;
+            // A point on an edge (an edge snap's) lies on both faces of the edge, and `face_index_at`
+            // takes either. Of the faces at the point within 60° of the face named, the one whose
+            // normal or axis agrees best is the face: the other face of the edge can be within 60°
+            // too (the end of a tube mitred at 45°), and the first of them used to take the name.
+            // Faces that agree equally (a cylinder and a cone on one axis) keep the first.
             let tol = (b.body.size() * 1e-4).max(1e-4);
-            let matched = faces_within(b, hit.point, tol).into_iter().find(|&j| compatible_face_surface(ob, hit.face, b, j))?;
-            naming::face_names(b).get(matched).cloned()
+            let at = std::iter::once(i).chain(faces_within(b, hit.point, tol).into_iter().filter(|&j| j != i));
+            let fits: Vec<(usize, f64)> = at.filter(|&j| compatible_face_surface(ob, hit.face, b, j)).map(|j| (j, agreement(j))).collect();
+            let most = fits.iter().map(|&(_, a)| a).fold(f64::NEG_INFINITY, f64::max);
+            let (best, _) = fits.into_iter().find(|&(_, a)| a >= most - 1e-9)?;
+            naming::face_names(b).get(best).cloned()
         });
     }
     let p = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok())?;
@@ -1692,6 +1736,62 @@ mod tests {
         assert!(err.contains("Block is placed inside Holder and elsewhere"), "{err}");
         assert_eq!(serde_json::to_value(&*t.doc).unwrap(), before);
         assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Joints on the edge where a tube's side meets its end, mitred at 45° (a clip on a weldment: it
+    /// turned 45° and moved 304 mm when the weldment was linked). The edge's point lies on both
+    /// faces and the end is within 60° of the side, so the side's name could go to the end,
+    /// whichever of the two comes first: one joint is picked on each face, and each keeps its face;
+    /// nothing moves.
+    #[test]
+    fn extract_keeps_a_joints_face_where_its_edge_meets_a_mitred_end() {
+        let dir = folder("mitred-end");
+        let mut s = Session::default();
+        let frame_occ = run(&mut s, "component.create", json!({"name": "Frame"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Rail"}));
+        // The top of the end at x 100 cut back at 45°: the edge at x 90, z 20 joins the top and the cut.
+        run(&mut s, "solid.chamfer", json!({"edges": [[100, 10, 20]], "distance": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut clips = Vec::new();
+        for (name, y) in [("ClipTop", 300), ("ClipCut", 400)] {
+            let occ = run(&mut s, "component.create", json!({"name": name, "grounded": false}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [0, y, 0], "body_name": format!("{name}Body")}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            clips.push((occ, y));
+        }
+        // A point on the top, and one on the cut.
+        let (top_at, cut_at) = ([50.0, 10.0, 20.0], [95.0, 10.0, 15.0]);
+        for ((occ, y), (joint, on)) in clips.iter().zip([("On top", top_at), ("On cut", cut_at)]) {
+            run(
+                &mut s,
+                "joint.create",
+                json!({"name": joint, "type": "rigid", "a": {"occurrence": frame_occ, "edge": [90, 10, 20], "on": on},
+                       "b": {"occurrence": occ, "face": [5, y + 5, 0]}}),
+            );
+        }
+        let placed: Vec<_> = clips.iter().map(|(occ, _)| (*occ, s.doc.occurrences.iter().find(|o| o.id == *occ).map(|o| o.transform))).collect();
+        let out = run(&mut s, "component.extract", json!({"component": "Frame", "path": dir.join("frame.solidcraft")}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        let st = s.model.state();
+        let rail = st.bodies.iter().find(|b| b.name == "Rail").expect("the linked rail");
+        let names = solidcraft_doc::naming::face_names(rail);
+        let name_at = |p: [f64; 3]| {
+            let i = solidcraft_doc::appearance::face_index_at(rail, Vec3::new(p[0], p[1], p[2])).expect("a face of the rail there");
+            names[i].clone()
+        };
+        for (j, (joint, on)) in [("On top", top_at), ("On cut", cut_at)].into_iter().enumerate() {
+            let inspected = run(&mut s, "joint.inspect", json!({"joint": joint}));
+            assert_eq!(inspected["joints"][0]["errors"], json!([]), "{inspected}");
+            let solidcraft_doc::joints::Snap::Edge { face: Some(face), .. } = &s.doc.assembly.joints[j].a.snap else {
+                panic!("not an edge snap with its face: {:?}", s.doc.assembly.joints[j].a.snap);
+            };
+            assert_eq!(*face, name_at(on), "joint {joint} keeps the face it was picked on");
+        }
+        for (id, transform) in placed {
+            let now = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform);
+            assert!(transform.is_some() && now == transform, "clip {id} stays where it was");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

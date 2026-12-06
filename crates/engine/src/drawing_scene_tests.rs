@@ -4,7 +4,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
-use solidcraft_doc::drawing::projection_symbol::title_block_paper;
+use solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{Exploded, ViewDirection, ViewOverrides};
 use solidcraft_geom::cell::Projection;
@@ -21,6 +21,18 @@ use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap()
+}
+
+/// The sheet assembly for fixtures that use the default drawing line group.
+fn assemble_for_test<D: Borrow<Drawn>>(
+    record: &Sheet,
+    projection: Projection,
+    text: &Set,
+    images: &[Group],
+    logos: &[Item],
+    views: impl Iterator<Item = (u64, Vec2, D)>,
+) -> Result<Assembly> {
+    assemble(record, projection, projection_symbol_line_group(record, LineGroup::DEFAULT), text, images, logos, views)
 }
 
 /// A block 100 x 50 x 20 mm along X, Y and Z from the origin, and a drawing of it on A3 with the
@@ -622,7 +634,7 @@ fn a_sheets_title_block_is_drawn_after_its_views() {
     let d = s.drawing("test").unwrap();
     let record = d.sheets.iter().find(|x| x.id == sheet).unwrap();
     let placed = block.layout(&record.border.as_ref().unwrap().layout(&record.sheet).unwrap()).unwrap();
-    let drawn = title_block_paper(&placed, sheet, Projection::Third);
+    let drawn = title_block_paper_in_line_group(&placed, sheet, Projection::Third, Some(LineGroup::DEFAULT));
     assert_eq!(serde_json::to_string(&without_text(scene.groups.last().unwrap())).unwrap(), serde_json::to_string(&drawn).unwrap());
     let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
     let schema = output_schema_for::<SheetSceneResult>();
@@ -648,7 +660,13 @@ fn the_title_blocks_symbol_follows_the_drawings_projection() {
         let d = s.drawing("test").unwrap();
         let record = d.sheets.iter().find(|x| x.id == sheet).unwrap();
         let border = record.border.as_ref().unwrap().layout(&record.sheet).unwrap();
-        serde_json::to_string(&title_block_paper(&record.title_block.as_ref().unwrap().layout(&border).unwrap(), sheet, projection)).unwrap()
+        serde_json::to_string(&title_block_paper_in_line_group(
+            &record.title_block.as_ref().unwrap().layout(&border).unwrap(),
+            sheet,
+            projection,
+            Some(LineGroup::DEFAULT),
+        ))
+        .unwrap()
     };
     let third = settled(&mut s, sheet);
     assert_eq!(serde_json::to_string(&without_text(third.scene.groups.last().unwrap())).unwrap(), block_of(&s, Projection::Third));
@@ -996,10 +1014,11 @@ fn a_view_the_sheet_refuses_names_the_line() {
         why: None,
         chord_mm: None,
     };
-    let (_, states, ..) = assemble(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
-        .unwrap()
-        .finish()
-        .unwrap();
+    let (_, states, ..) =
+        assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
+            .unwrap()
+            .finish()
+            .unwrap();
     let status = states.into_iter().find(|v| v.view == 7).map(|v| v.status);
     let why = "paper scene: non-finite or excessive coordinate";
     assert_eq!(status, Some(Status::Failed(format!("Block's edge 5 can't be drawn on the sheet: {why}"))));
@@ -2451,8 +2470,10 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
         let record = Sheet { title_block, ..(**d.sheets.iter().find(|x| x.id == sheet).unwrap()).clone() };
-        let (empty, ..) =
-            assemble(&record, Projection::Third, &labels(&record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap().finish().unwrap();
+        let (empty, ..) = assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>())
+            .unwrap()
+            .finish()
+            .unwrap();
         assert_eq!(empty.groups.len(), if record.title_block.is_some() { 4 } else { 3 });
         // The block's text and its fonts count too.
         let fonts = |scene: &Scene| Scene::new(scene.size_mm, Vec::new()).font_records_beyond(&scene.fonts);
@@ -2461,7 +2482,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let views = [lines(left - 22), lines(30), lines(18)];
         let centre = Vec2::new(100.0, 100.0);
         let views = views.iter().enumerate().map(|(i, v)| (i as u64, centre, v));
-        let (scene, states, ..) = assemble(&record, Projection::Third, &labels(&record), &[], &[], views).unwrap().finish().unwrap();
+        let (scene, states, ..) = assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], views).unwrap().finish().unwrap();
         let statuses: Vec<&'static str> = states.iter().map(|v| v.status.name()).collect();
         assert_eq!(statuses, ["drawn", "failed", "drawn"]);
         let records = scene.groups.iter().map(Group::records).sum::<usize>() + fonts(&scene);
@@ -2836,7 +2857,7 @@ fn a_views_box_is_what_it_draws() {
             chord_mm: None,
         };
         let (_, _, objects, _, _, _) =
-            assemble(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
+            assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
         let object = objects.iter().find(|o| o.object == 7).unwrap();
         assert!(near(&object.bounds_mm, min, max), "{object:?}");
     }
@@ -3296,7 +3317,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
     let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &mut prepared, None, *id, view)));
-    let mut assembly = assemble(record, d.projection, &text, &[], &[], drawn).unwrap();
+    let mut assembly = assemble_for_test(record, d.projection, &text, &[], &[], drawn).unwrap();
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
     let wanted = dimensions_on(&d, on.iter().map(|(id, ..)| *id));
@@ -3427,7 +3448,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         chord_mm: None,
     };
     let mut assembly =
-        assemble(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
+        assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
     let stroke = |to: Vec2| Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: to }], closed: false, width_mm: 0.25, pattern: None };
     let dimension = |id, items| DrawnDimension {
         dimension: id,
@@ -3489,7 +3510,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         })
         .collect();
     let views = [(top, Vec2::new(70.0, 70.0), view(top, circles)), (front, Vec2::new(190.0, 70.0), view(front, ellipses))];
-    let mut assembly = assemble(record, drawing.projection, &labels(record), &[], &[], views.into_iter()).unwrap();
+    let mut assembly = assemble_for_test(record, drawing.projection, &labels(record), &[], &[], views.into_iter()).unwrap();
     assert!(assembly.states.iter().all(|view| matches!(view.status, Status::Drawn)));
     let view_records = assembly.records;
     let lettering = PaperFonts::new(&drawing.font, &drawing.language, true);
@@ -3599,7 +3620,8 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     let (a, b, too_big) = (text(1, "11", 0), text(2, "22", 0), text(3, "77", MAX_RECORDS));
     let shared = glyphs(&a) + glyphs(&b);
     let mut assembly =
-        assemble(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view.clone()))).unwrap();
+        assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view.clone())))
+            .unwrap();
     assembly.add_dimensions([&a, &too_big, &b].into_iter());
     let (scene, _, objects, states, _, _) = assembly.finish().unwrap();
     assert!(states[0].drawn && !states[1].drawn && states[2].drawn, "{states:?}");
@@ -3611,7 +3633,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
 
     // Past the limit only with its font's records: its group alone would fit. Without them, it joins.
     let mut assembly =
-        assemble(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
+        assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
     let room = MAX_RECORDS - assembly.records;
     let records = |one: &DrawnDimension| one.group.as_ref().unwrap().records();
     let (bare, per_line) = (text(4, "8", 0), records(&text(4, "8", 1)) - records(&text(4, "8", 0)));
@@ -5022,7 +5044,7 @@ fn manual_centre_mark_is_shared_by_one_shot_and_cached_scenes() {
         assert!((path[0].length() - 10.0).abs() < 1e-6);
         let pattern = pattern.as_ref().unwrap();
         let middle = (pattern.phase_mm + path[0].length() / 2.0).rem_euclid(pattern.lengths_mm.iter().sum());
-        assert!((middle - 1.8).abs() < 1e-6);
+        assert!((middle - 2.5).abs() < 1e-6);
     }
     let exported = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}));
     assert!(exported["svg"].as_str().unwrap().contains("stroke-dasharray="));
@@ -5168,6 +5190,72 @@ fn centre_annotations_coexist_with_dimensions_and_title_block() {
     assert_eq!(group_of(&edited_dimension.scene, dimension), group_of(&edited_line.scene, dimension));
     assert_eq!(edited_dimension.dimensions, edited_line.dimensions);
     assert_eq!(bytes(&edited_line.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// Manual centre marks, manual centre lines and automatic centre marks take their stroke width and
+/// dash proportions from their view's resolved `LineGroup` (`LineKind::Centre.width_mm`, ASME
+/// Y14.2-2014 §3.1 Table 2 and ISO 128-20), matching thin dimension lines across drawing, sheet
+/// and view overrides in both one-shot and cached scenes.
+#[test]
+fn centre_marks_and_lines_follow_view_line_group() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 52, "base": [40, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
+    );
+    let state = s.model.state();
+    let mesh = state.body("Block").unwrap().mesh();
+    let centre = solidcraft_kernel::api::record::Vec3::new(40.0, 0.0, 10.0);
+    let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
+    let (mut s, sheet, [front, top]) = front_and_top_of(s);
+    let mark =
+        run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
+    let mark_id = ids::decode(mark["mark"].as_str().unwrap()).unwrap();
+    let line = run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(front), "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}));
+    let line_id = ids::decode(line["line"].as_str().unwrap()).unwrap();
+    let top_line = run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(top), "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}));
+    let top_line_id = ids::decode(top_line["line"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let check_group = |group: &Group, expected: LineGroup| {
+        let want = LineKind::Centre.width_mm(expected);
+        let want_pattern = [20.0 * want, 3.0 * want, want, 3.0 * want];
+        assert!(!group.items.is_empty());
+        for item in &group.items {
+            let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("expected dashed stroke: {item:?}") };
+            assert_eq!(*width_mm, want, "{expected:?} {:?}", group.kind);
+            assert_eq!(pattern.lengths_mm.len(), 4);
+            for (got, want_len) in pattern.lengths_mm.iter().zip(want_pattern) {
+                assert!((got - want_len).abs() < 1e-12, "{expected:?}: {got} vs {want_len}");
+            }
+        }
+    };
+    let check = |s: &mut Session, expected_front: LineGroup, expected_top: LineGroup| {
+        let once = built(s, sheet).scene;
+        let cached = settled(s, sheet).scene;
+        assert_eq!(bytes(&once), bytes(&cached));
+        for scene in [&once, &cached] {
+            let manual_mark = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreMark && g.object == mark_id).unwrap();
+            let manual_line = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreLine && g.object == line_id).unwrap();
+            let projected_line = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreLine && g.object == top_line_id).unwrap();
+            let auto_marks = automatic_scene_groups(scene, front);
+            assert_eq!(auto_marks.len(), 1);
+            for group in [manual_mark, manual_line, &auto_marks[0]] {
+                check_group(group, expected_front);
+            }
+            check_group(projected_line, expected_top);
+        }
+    };
+    check(&mut s, LineGroup::Mm0_5, LineGroup::Mm0_5);
+    run(&mut s, "drawing.set", json!({"line_group": "0.7"}));
+    check(&mut s, LineGroup::Mm0_7, LineGroup::Mm0_7);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "line_group": "1"}));
+    check(&mut s, LineGroup::Mm1, LineGroup::Mm1);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.35"}}));
+    check(&mut s, LineGroup::Mm0_35, LineGroup::Mm0_35);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"line_group": "0.7"}}));
+    check(&mut s, LineGroup::Mm0_35, LineGroup::Mm0_7);
 }
 
 /// View notes, centre annotations and sheet notes share the scene and export without losing one
@@ -5548,7 +5636,7 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
     let (s, sheet, [front, _]) = front_and_top();
     let d = s.drawing("test").unwrap().clone();
     let record = sheet_of(&d, sheet).unwrap();
-    let mut assembly = assemble(record, Projection::Third, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
+    let mut assembly = assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.18, pattern: None };
     // Group records are one plus two per stroke. Leave three or four records for the line.
     let count = (MAX_RECORDS - assembly.records - 4) / 2;
@@ -5969,7 +6057,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let frames = BTreeMap::from([(front, (frame, Vec2::ZERO))]);
     let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)));
     let record = sheet_of(&d, sheet).unwrap();
-    let mut assembly = assemble(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
+    let mut assembly = assemble_for_test(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     assembly.add_centre_annotations(marks);
     assert!(assembly.objects.iter().any(|(_, object)| object.object == manual));
     assert!(!assembly.objects.iter().any(|(_, object)| object.object == front));
@@ -8013,10 +8101,11 @@ fn centre_line_gaps_follow_dimension_edits_and_survive_svg_export() {
     let xml = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
     let Item::Stroke { path, .. } = &cut.items[0] else { panic!("expected stroke") };
     let x = path[0].start().x;
-    // The A3 sheet is 297 mm high, and SVG reverses the paper y axis. The pieces start 0.82 mm and
-    // 3.22 mm into the pattern. Under the round caps each dash is stroked a line width (0.18 mm)
-    // shorter about its middle, so the offsets written are 0.09 mm less: 0.73 and 3.13.
-    for (d, phase) in [(format!("M{x} 182L{x} 133"), "0.73"), (format!("M{x} 131L{x} 112"), "3.13")] {
+    // The A3 sheet is 297 mm high, and SVG reverses the paper y axis. In line group 0.5 (d = 0.25 mm,
+    // pattern [5.0, 0.75, 0.25, 0.75], period 6.75 mm), the pieces start 1.25 mm and 5.0 mm into the
+    // pattern. Under the round caps each dash is stroked a line width (0.25 mm) shorter about its
+    // middle, so the offsets written are 0.125 mm less: 1.125 and 4.875.
+    for (d, phase) in [(format!("M{x} 182L{x} 133"), "1.125"), (format!("M{x} 131L{x} 112"), "4.875")] {
         assert!(
             xml.split("<path ")
                 .filter_map(|path| path.split_once('>'))
@@ -8081,13 +8170,13 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
         run(&mut s, "drawing.create", json!({"first_sheet_paper":{"size":{"standard":paper}},"omit_first_sheet_title_block":true}));
         let drawing = s.drawing("test").unwrap();
         let sheet = &drawing.sheets[0];
-        let mut assembly = assemble(sheet, drawing.projection, &Set::default(), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
+        let mut assembly = assemble_for_test(sheet, drawing.projection, &Set::default(), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
         let view = 42;
         let mut annotations = Vec::new();
         for row in 0..20 {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
-                let group = marks::group(view, centre, 2.0, 0.5).unwrap();
+                let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group).unwrap();
                 annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
@@ -8107,7 +8196,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
 #[test]
 fn centre_gap_pieces_keep_the_original_dash_phase() {
     use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
-    let original = marks::group(42, Vec2::ZERO, 5.0, 2.0).unwrap();
+    let original = marks::group(42, Vec2::ZERO, 5.0, 2.0, LineGroup::DEFAULT).unwrap();
     let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0))], boxes: Vec::new() };
     let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
     assert_eq!(cut.items.len(), 3);
@@ -8166,17 +8255,17 @@ fn automatic_centre_mark_gaps_follow_dimension_and_export_the_same_pattern() {
     assert!((vertical[0].0.end().y - 151.0).abs() < 1e-8);
     assert!((vertical[1].0.start().y - 153.0).abs() < 1e-8);
     assert!((vertical[1].0.end().y - 155.0).abs() < 1e-8);
-    assert!((vertical[0].1.phase_mm - 1.66).abs() < 1e-8);
-    assert!((vertical[1].1.phase_mm - 4.8).abs() < 1e-8);
+    assert!((vertical[0].1.phase_mm - 4.25).abs() < 1e-8);
+    assert!((vertical[1].1.phase_mm - 5.5).abs() < 1e-8);
     assert_eq!(bytes(&crossing.scene), bytes(&built(&s, sheet).scene));
     let svg = run(&mut s, "drawing.export", json!({"sheet":ids::encode(sheet)}));
     let svg = svg["svg"].as_str().unwrap();
     let marker = format!("<g data-object=\"{front}\" data-kind=\"centre_mark\">");
     let xml = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
     assert!(xml.contains("M150 152L150 146") && xml.contains("M150 144L150 142"), "{xml}");
-    // Under the round caps each dash is stroked a line width (0.18 mm) shorter about its middle, so
-    // the offsets written are 0.09 mm less than the pattern's 1.66 and 4.8.
-    assert!(xml.contains("stroke-dashoffset=\"1.57\"") && xml.contains("stroke-dashoffset=\"4.71\""), "{xml}");
+    // Under the round caps each dash is stroked a line width (0.25 mm in line group 0.5) shorter
+    // about its middle, so the offsets written are 0.125 mm less than the pattern's 4.25 and 5.5.
+    assert!(xml.contains("stroke-dashoffset=\"4.125\"") && xml.contains("stroke-dashoffset=\"5.375\""), "{xml}");
     run(&mut s, "drawing.dimension.edit", json!({"dimension":ids::encode(dimension),"set":{"offset_mm":-4.0}}));
     let moved = settled(&mut s, sheet);
     assert_ne!(automatic_scene_groups(&moved.scene, front), groups);
@@ -9415,12 +9504,24 @@ fn four_equal_holes_round_one_circle_get_marks_and_a_bolt_circle() {
     let boxes: Vec<_> = crosses.iter().map(|g| reach(g)).collect();
     let middle = boxes.iter().fold(Vec2::ZERO, |sum, (lo, hi, _)| sum + (*lo + *hi) * 0.5) * 0.25;
     for item in &circles[0].items {
-        let Item::Stroke { path, pattern, .. } = item else { panic!("a stroke") };
+        let Item::Stroke { path, width_mm, pattern, .. } = item else { panic!("a stroke") };
         let Some(solidcraft_kernel::api::record::Seg2::Arc { center, radius, .. }) = path.first() else { panic!("an arc") };
         assert!((radius - 12.5).abs() < 1e-6 && center.dist(middle) < 1e-6, "{center:?} {radius}");
-        assert!(pattern.is_some());
+        let want = LineKind::Centre.width_mm(LineGroup::Mm0_5);
+        assert_eq!(*width_mm, want);
+        let Some(pattern) = pattern else { panic!("dashed bolt circle") };
+        assert_eq!(pattern.lengths_mm, vec![20.0 * want, 3.0 * want, want, 3.0 * want]);
     }
     assert_eq!(circles[0].items.len(), 2);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    let wide = LineKind::Centre.width_mm(LineGroup::Mm0_7);
+    for group in automatic_scene_groups(&settled(&mut s, sheet).scene, front) {
+        for item in &group.items {
+            let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("a dashed stroke") };
+            assert_eq!(*width_mm, wide);
+            assert_eq!(pattern.lengths_mm, vec![20.0 * wide, 3.0 * wide, wide, 3.0 * wide]);
+        }
+    }
 }
 
 /// The view's automatic groups split into crosses (all straight strokes) and bolt circles (all
@@ -9598,7 +9699,7 @@ fn a_detail_view_cuts_its_bolt_circle_and_marks_to_its_window() {
 #[test]
 fn bolt_circle_gaps_keep_the_arcs_dash_phase() {
     use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
-    let original = marks::bolt_circle_group(42, Vec2::ZERO, 10.0);
+    let original = marks::bolt_circle_group(42, Vec2::ZERO, 10.0, LineGroup::DEFAULT);
     let obstacles = GapObstacles { lines: vec![(Vec2::new(0.0, 9.0), Vec2::new(0.0, 11.0))], boxes: Vec::new() };
     let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
     assert_eq!(cut.items.len(), 3, "{cut:?}");
@@ -9771,7 +9872,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
     // Under MAX_RECORDS: untouched.
     let small = [make_view(1, 500), make_view(2, 500)];
     let (scene_small, states_small, ..) =
-        assemble(&record, Projection::Third, &labels(&record), &[], &[], small.iter().enumerate().map(|(i, v)| (i as u64 + 1, centre, v)))
+        assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], small.iter().enumerate().map(|(i, v)| (i as u64 + 1, centre, v)))
             .unwrap()
             .finish()
             .unwrap();
@@ -9791,7 +9892,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
     // Over MAX_RECORDS (60k + 60k > 100k): both views compact to 1 segment each and draw cleanly.
     let big = [make_view(1, 60_000), make_view(2, 60_000)];
     let (scene_big, states_big, ..) =
-        assemble(&record, Projection::Third, &labels(&record), &[], &[], big.iter().enumerate().map(|(i, v)| (i as u64 + 1, centre, v)))
+        assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], big.iter().enumerate().map(|(i, v)| (i as u64 + 1, centre, v)))
             .unwrap()
             .finish()
             .unwrap();
