@@ -2455,7 +2455,11 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
         app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
     };
     let Some(index) = index else { return Ok(false) };
-    if index != app.docs.active && !app.preferences.agent_follow_opened_tabs && app.agent_chat.following_document {
+    if index != app.docs.active
+        && !app.preferences.agent_follow_opened_tabs
+        && app.agent_chat.following_document
+        && !app.edit_in_place.pending_matches(path)
+    {
         let Some(tab_id) = app.docs.slots[index].as_ref().map(|slot| slot.tab) else {
             return Ok(false);
         };
