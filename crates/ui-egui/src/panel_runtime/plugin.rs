@@ -183,12 +183,28 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
             current.panels.values().find(|panel| panel.plugin == plugin && panel.panel.id == event.panel && panel.approval == approval).cloned();
         drop(current);
         if let Some(panel) = panel {
+            let file = file_control(&panel.panel, &event.path);
+            // A change without a value asks the host to choose one: a file for a file control, a
+            // selection otherwise.
             if event.event == model::EventKind::Change && event.value.is_none() {
-                crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event);
+                match file {
+                    Some(file) => browse_file(app, plugin, approval, entry, event, file),
+                    None => crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event),
+                }
                 continue;
             }
+            let consent = match file.filter(|file| file.read) {
+                Some(_) => match file_consent(&plugin, &approval, &entry, &event) {
+                    Ok(consent) => consent,
+                    Err(reason) => {
+                        app.set_status(reason, true);
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let params = json!({"approval":panel.approval,"params":event,"ui_event":event});
-            if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params) {
+            if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params, consent) {
                 app.set_status(reason, true);
             }
         }
@@ -276,6 +292,58 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     Ok(())
 }
 
+/// A declared `file` control: what its file dialog shows, and whether it grants the chosen file.
+#[derive(Debug, PartialEq)]
+pub(super) struct FileControl {
+    pub(super) label: String,
+    pub(super) extensions: Vec<String>,
+    pub(super) read: bool,
+}
+
+pub(super) fn file_control(panel: &model::PanelSpec, id: &str) -> Option<FileControl> {
+    let node = panel.control_node(id).filter(|node| node.get("control").and_then(serde_json::Value::as_str) == Some("file"))?;
+    let text = |name: &str| node.get(name).and_then(serde_json::Value::as_str).unwrap_or_default();
+    Some(FileControl {
+        label: text("label").into(),
+        extensions: crate::ui_kit::plugin_ui::extensions(text("extensions")).unwrap_or_default(),
+        read: text("grant") == "read",
+    })
+}
+
+/// Open the file dialog for a file control; the chosen path goes back as its change.
+fn browse_file(app: &mut crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent, file: FileControl) {
+    let extensions: Vec<&str> = file.extensions.iter().map(String::as_str).collect();
+    app.pick_file(&file.label, &extensions, move |app, path| {
+        if let Some(path) = path {
+            queue_selection(app, plugin, approval, entry, model::UiEvent { value: Some(model::UiValue::Text(path)), ..event });
+        }
+    });
+}
+
+/// The user chose or pasted this file in a file control with `grant: read`: consent to read it,
+/// for this one run of its entry. The engine checks the control again in the approved manifest.
+pub(super) fn file_consent(
+    plugin: &str,
+    approval: &str,
+    entry: &str,
+    event: &model::UiEvent,
+) -> Result<Option<solidcraft_engine::plugin::folders::DialogFolders>, String> {
+    use solidcraft_engine::plugin::folders;
+    let Some(model::UiValue::Text(path)) = event.value.as_ref().filter(|value| !matches!(value, model::UiValue::Text(path) if path.is_empty()))
+    else {
+        return Ok(None);
+    };
+    let file = folders::chosen(std::path::Path::new(path), folders::Chosen::File).map_err(|error| error.to_string())?;
+    Ok(Some(folders::DialogFolders {
+        plugin: plugin.into(),
+        approval: approval.into(),
+        entry: entry.into(),
+        folders: Vec::new(),
+        files: vec![solidcraft_engine::plugin::FileGrant { name: event.path.clone(), folder: file, read: true, write: false }],
+    }))
+}
+
+/// Queue an event that the host completed (a selection picked, a file chosen) as a panel action.
 pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent) {
     if let Some(integration) = app.panel_runtime.as_ref()
         && let Ok(mut state) = integration.plugins.0.try_borrow_mut()
@@ -592,11 +660,20 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
     use crate::ui_kit::plugin_ui;
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
-    let host = plugin_ui::Host { prefix: &prefix, data: &data };
+    // The browser build has no file dialog.
+    let browse = (!cfg!(target_arch = "wasm32")).then(|| tr!("ui.plugin_dialog_browse"));
+    let read_once = tr!("ui.plugin_panel_file_read_once");
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, browse, read_once };
     // Every `on_*` prop was checked against the manifest's command entries at install.
     match plugin_ui::draw(ui, &controls.root, &host, &|_| true) {
-        Ok(fired) => {
-            for fired in fired {
+        Ok(drawn) => {
+            // Browse asks the host for a file: a change without a value, sent once chosen.
+            if let Some(browse) = drawn.browse
+                && let Some(entry) = controls.node(&browse.id).and_then(|node| node.get("on_change")).and_then(serde_json::Value::as_str)
+            {
+                actions.push((entry.into(), event(panel, model::EventKind::Change, &browse.id, None, None)));
+            }
+            for fired in drawn.fired {
                 let (kind, row) = match fired.kind {
                     plugin_ui::EventKind::Press => {
                         (model::EventKind::Press, ui.ctx().data_mut(|data| data.get_temp::<Option<String>>(panel_selection_id(panel))).flatten())

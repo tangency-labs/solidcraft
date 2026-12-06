@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use super::{Control, Event, Fallback, Prop};
-use crate::{Button, Slider, Text, button, checkbox, row, slider, text};
+use crate::{Button, Slider, Text, button, checkbox, row, slider, text, text_field_reserving};
 
 pub static CONTROLS: &[Control] = &[
     Control {
@@ -124,6 +124,71 @@ pub static CONTROLS: &[Control] = &[
             let finished = response.drag_stopped() || (response.changed() && !response.dragged());
             if finished && value != source {
                 out.change(node, number(value));
+            }
+        },
+    },
+    Control {
+        name: "file",
+        since: 3,
+        summary: "A file's path in a labelled row, with Browse… for the system's file dialog. Sends the path when one is chosen, or typed and confirmed with Enter or by leaving the field.",
+        children: false,
+        props: &[
+            Prop::text("label", "The row's label, and the file dialog's title.").required(),
+            Prop::text("value", "The path shown."),
+            Prop::extensions("extensions", "What Browse offers: extensions without dots, comma-separated (`stl,obj`). Any file when left out. A typed path of another kind is still sent.")
+                .fixed(),
+            Prop::choice(
+                "grant",
+                &["none", "read"],
+                "`read` lets the entry its change runs read the chosen file, and only that file, for that run (capability `folders@0.1`). Nothing is remembered.",
+            )
+            .fixed(),
+        ],
+        events: &[Event::CHANGE],
+        draw: |ui, node, out| {
+            let label = node.text("label", out);
+            let source = node.text("value", out);
+            // While the field has focus its text is the user's; then the usual draft holds it until
+            // the plugin's value follows.
+            let editing = ui.scope_id().with(("plugin-ui-file-text", node.id));
+            let mut path = ui.ctx().data_mut(|data| data.get_temp::<String>(editing)).unwrap_or_else(|| {
+                out.shown(ui, node, Value::String(source.clone())).as_str().map_or_else(|| source.clone(), str::to_owned)
+            });
+            let (mut enter, mut browse) = (false, None);
+            let response = row(ui, &label, |ui| {
+                let Some(words) = out.browse_words() else {
+                    let (pressed, response) = text_field_reserving(ui, &mut path, "", 0.0);
+                    enter = pressed;
+                    return response;
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    browse = Some(button(ui, words, Button::Normal));
+                    let (pressed, response) = text_field_reserving(ui, &mut path, "", 0.0);
+                    enter = pressed;
+                    response
+                })
+                .inner
+            });
+            out.publish(node, &response);
+            if response.has_focus() {
+                ui.ctx().data_mut(|data| data.insert_temp(editing, path.clone()));
+            } else {
+                ui.ctx().data_mut(|data| data.remove::<String>(editing));
+            }
+            if (enter || response.lost_focus()) && path != source {
+                out.hold(ui, node, Value::String(source), Value::String(path.clone()));
+                out.change(node, Value::String(path));
+            }
+            if let Some(browse) = browse {
+                solidcraft_ui_registry::publish_rect(&format!("{}:browse", out.handle(node)), browse.rect);
+                if browse.clicked() {
+                    out.browse(node);
+                }
+            }
+            if node.text("grant", out) == "read" {
+                let key = format!("{}:read-once", out.handle(node));
+                let note = text(ui, out.read_once_words(), Text::Note(&key));
+                solidcraft_ui_registry::publish_rect(&key, note.rect);
             }
         },
     },

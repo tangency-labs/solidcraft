@@ -2348,6 +2348,20 @@ fn folder_read_annotations_are_explicit_bounded_and_only_on_top_level_directorie
 }
 
 #[test]
+fn a_schema_file_field_is_plain_text_that_grants_nothing() {
+    // Read access to one chosen file is a panel `file` control's `grant`, not a schema annotation.
+    let file = json!({"type":"string","format":"file"});
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "folders@0.1"]);
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"mesh":file}}}]);
+    assert!(parse(&value).is_ok());
+    assert!(directory_read_fields(&value["runtime"]["entries"][0]["input_schema"]).unwrap().is_empty());
+    value["runtime"]["entries"][0]["input_schema"] =
+        json!({"type":"object","properties":{"mesh":{"type":"string","format":"file","x-solidcraft-grant":"read"}}});
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })));
+}
+
+#[test]
 fn folder_read_annotations_under_other_schema_keywords_are_rejected_at_manifest_load() {
     let directory = json!({"type":"string","format":"directory","x-solidcraft-grant":"read"});
     let plain_directory = json!({"type":"string","format":"directory"});

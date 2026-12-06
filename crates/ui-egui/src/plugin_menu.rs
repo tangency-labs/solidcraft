@@ -2609,6 +2609,7 @@ impl EntryDialog {
             approval: self.plugin.approval.clone(),
             entry: self.entry.clone(),
             folders,
+            files: Vec::new(),
         })
     }
 }
@@ -2816,12 +2817,20 @@ fn queue(app: &mut SolveApp, id: u64, request: Value, consent: Option<solidcraft
 }
 
 /// Panel actions enter the same namespaced command queue as the control channel.
-pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> Result<(), String> {
+pub(crate) fn run_panel(
+    app: &mut SolveApp,
+    command: String,
+    params: Value,
+    consent: Option<solidcraft_engine::plugin::folders::DialogFolders>,
+) -> Result<(), String> {
     if app.plugin_menu.panel_runs.len() >= 16 {
         return Err(tr!(app, "prefs.plugin_busy").into());
     }
     let (request, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":command,"params":params}));
     app.plugin_menu.pending.push((request.serial, app.session.uid));
+    if let Some(consent) = consent {
+        app.plugin_menu.folder_consents.insert(request.serial, consent);
+    }
     app.plugin_menu.panel_runs.push(PanelRun { serial: request.serial, session: app.session.uid, reply, source_guard: None, received: None });
     app.control_held.push_back(request);
     Ok(())

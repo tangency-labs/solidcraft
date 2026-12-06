@@ -980,7 +980,11 @@ fn run_package(
         None
     };
     let params = prepared.as_ref().unwrap_or(params);
-    let input_folders = folders::for_entry(session, &package, entry, params, consent.as_ref())?;
+    let input_folders: Vec<_> = folders::for_entry(session, &package, entry, params, consent.as_ref())?
+        .into_iter()
+        .map(InputGrant::Folder)
+        .chain(folders::for_panel_event(session, &package, entry, ui_event, consent.as_ref())?.into_iter().map(InputGrant::File))
+        .collect();
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         // What this call may reach: the groups both the manifest asks for and the user granted,
@@ -1085,10 +1089,26 @@ mod tests;
 mod tools;
 pub use tools::{explain_importer, explain_named, missing_grant, structured_error as structured_tool_error, tools};
 
+/// A read grant for one run: a folder from an entry's input field, or one file chosen in a panel
+/// `file` control.
+#[derive(Clone, Debug)]
+enum InputGrant {
+    Folder(FileGrant),
+    File(FileGrant),
+}
+
+impl InputGrant {
+    fn grant(&self) -> &FileGrant {
+        match self {
+            Self::Folder(grant) | Self::File(grant) => grant,
+        }
+    }
+}
+
 /// The application adapter owns a scratch transaction. Wasmtime sees only PluginHost.
 pub struct SolidCraftHost {
     pub session: Session,
-    input_folders: Vec<FileGrant>,
+    input_folders: Vec<InputGrant>,
     transaction: Option<Session>,
     sketch_exits: Vec<Option<u64>>,
     /// The last view command in this run. Cleared on rollback, like `sketch_exits`.
@@ -1434,7 +1454,10 @@ impl PluginHost for SolidCraftHost {
         }
     }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
-        self.input_folders.clone()
+        self.input_folders.iter().filter_map(|grant| if let InputGrant::Folder(grant) = grant { Some(grant.clone()) } else { None }).collect()
+    }
+    fn granted_input_files(&self) -> Vec<FileGrant> {
+        self.input_folders.iter().filter_map(|grant| if let InputGrant::File(grant) = grant { Some(grant.clone()) } else { None }).collect()
     }
     fn granted_folders(&self) -> Vec<FileGrant> {
         let scope = solidcraft_io::vfs::current_scope();
@@ -1465,11 +1488,13 @@ impl PluginHost for SolidCraftHost {
             // The session's refusal names absolute folders and `--allow-path` roots; a plugin
             // only ever sees grant names and relative paths.
             return scope.check(&path.to_string_lossy()).map_err(|_| {
-                let grant = self.input_folders.iter().find(|g| path.starts_with(&g.folder)).map_or("input", |g| g.name.as_str());
+                let grant =
+                    self.input_folders.iter().map(InputGrant::grant).find(|g| path.starts_with(&g.folder)).map_or("input", |g| g.name.as_str());
                 HostError::PermissionDenied { permission: format!("folders:{grant}: not allowed in this session") }
             });
         }
-        grant_covers(&self.input_folders, path, false)
+        let grants: Vec<FileGrant> = self.input_folders.iter().map(|grant| grant.grant().clone()).collect();
+        grant_covers(&grants, path, false)
     }
     fn run_usage(&mut self, usage: craft_plugin::RunUsage) {
         self.usage = Some(usage);
