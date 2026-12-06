@@ -251,7 +251,7 @@ fn tall_hole_dialog(mode: Option<crate::ui_kit::LayoutMode>) -> crate::scenario:
     h.call("ui.view", json!({"view": "fit"}));
     h.step(&json!({"start":"solid.hole"})).unwrap();
     let viewport = h.app.viewport.rect.unwrap();
-    let at = crate::viewport::projection(&h.app, viewport).to_screen(solidcore_record::Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let at = crate::viewport::projection(&h.app, viewport).to_screen([20.0, 20.0, 10.0].into()).unwrap();
     h.step(&json!({"click": [at.x, at.y]})).unwrap();
     if let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Hole { kind, opts, .. }, .. }) = h.app.dialog.as_mut() {
         *kind = 1;
