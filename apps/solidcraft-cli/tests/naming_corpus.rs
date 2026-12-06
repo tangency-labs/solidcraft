@@ -424,13 +424,14 @@ fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
 /// run of this test in a child process, so nothing a build caches crosses between the kernels),
 /// and each design's first build there compared with solidcore's here ([`compare`]). The report:
 /// a count of each outcome, then every design that is not identical with its differences.
-/// Written to `NAMING_CORPUS_KERNEL_REPORT=<file>` when given, else printed. `None` without
-/// `NAMING_CORPUS_KERNEL`; with `NAMING_CORPUS_KERNEL_STRICT=1`, an error for any design that is
-/// not identical.
-fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option<Result<(), String>> {
+/// Written to `NAMING_CORPUS_KERNEL_REPORT=<file>` when given, else given back to print. `None`
+/// without `NAMING_CORPUS_KERNEL`; with `NAMING_CORPUS_KERNEL_STRICT=1`, an error for any design
+/// that is not identical (the report written or printed first).
+fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option<(Option<String>, Result<(), String>)> {
     let kernel = std::env::var("NAMING_CORPUS_KERNEL").ok().filter(|k| !k.trim().is_empty())?;
     let kernel = kernel.trim();
-    Some((|| {
+    let mut printed = None;
+    let verdict = (|| {
         let dir = std::env::temp_dir().join(format!("naming-corpus-{}-{kernel}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| format!("NAMING_CORPUS_KERNEL: {}: {e}", dir.display()))?;
         let other_dump = dir.join("dump.txt");
@@ -467,7 +468,7 @@ fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option
         match std::env::var_os("NAMING_CORPUS_KERNEL_REPORT") {
             Some(path) => std::fs::write(&path, &report)
                 .map_err(|e| format!("NAMING_CORPUS_KERNEL_REPORT: could not write {}: {e}", Path::new(&path).display()))?,
-            None => eprintln!("{report}"),
+            None => printed = Some(report),
         }
         let strict = std::env::var("NAMING_CORPUS_KERNEL_STRICT").is_ok_and(|v| v.trim() == "1");
         let off = results.len() - counts.get(&Compared::Identical).copied().unwrap_or(0);
@@ -475,7 +476,8 @@ fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option
             return Err(format!("NAMING_CORPUS_KERNEL_STRICT: {off} design(s) not identical on {kernel}"));
         }
         Ok(())
-    })())
+    })();
+    Some((printed, verdict))
 }
 
 /// When another kernel held bodies in this run (`SOLIDCRAFT_KERNEL=loopback`, say), where their
@@ -621,8 +623,13 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         eprintln!("{report}");
     }
     let mut problems = Vec::new();
-    if let Some(Err(e)) = kernel_report(&results) {
-        problems.push(e);
+    if let Some((report, verdict)) = kernel_report(&results) {
+        if let Some(report) = report {
+            eprintln!("{report}");
+        }
+        if let Err(e) = verdict {
+            problems.push(e);
+        }
     }
     for (name, got) in &results {
         let (first, second) = match got {
