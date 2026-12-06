@@ -342,6 +342,7 @@ impl MovePreview {
             grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             replaced,
             outlines: Vec::new(),
             error: None,
