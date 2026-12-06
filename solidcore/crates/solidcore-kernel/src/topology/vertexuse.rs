@@ -2306,6 +2306,56 @@ mod tests {
     use super::*;
     use crate::error::SM_ERR_NULL_POINTER;
 
+    /// [`uv_on_singular_side`] at a sphere's pole, where the seam's two uses meet on the pole
+    /// side a period apart: the edge use's trim start while the vertex lies within the vertex's
+    /// and the face's tolerances of the surface's point there (on the pole, a hair off it, just
+    /// inside that reach), `None` beyond it (just outside, far outside), where the vertex's foot
+    /// decides. The vertex is moved on the B-rep itself, along the sphere at the pole.
+    #[test]
+    fn a_pole_vertex_takes_its_trim_end_only_within_its_reach() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+        let vus: Vec<VertexuseId> = b.vertexuses().ids().collect();
+        for &vu in &vus {
+            // the trims, made where the primitive does not carry them
+            let _ = compute_uv_point(&k, &mut b, vu, true);
+        }
+        let mut found = None;
+        for &vu in &vus {
+            if let Some(uv) = uv_on_singular_side(&k, &mut b, vu).unwrap() {
+                found = Some((vu, uv));
+                break;
+            }
+        }
+        let (vu, trim_start) = found.expect("a pole vertex whose trims meet on the pole side");
+        let v = vertex(&b, vu).unwrap().unwrap();
+        let eu = edgeuse(&b, vu).unwrap().unwrap();
+        let f = eu1::face(&b, eu).unwrap().unwrap();
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let pole = surface.evaluate_point(&k, trim_start).unwrap();
+        let reach = b.vertex(v).unwrap().tolerance + face_tolerance(&b, f).unwrap();
+        // along the sphere at the pole: square to the radius there
+        let normal = pole / pole.length();
+        let side = Vec3::new(1.0, 0.0, 0.0) - normal * normal.x;
+        let side = side / side.length();
+        for (d, kept) in [
+            (0.0, true),
+            (1e-11, true),
+            (0.9 * reach, true),
+            (1.1 * reach, false),
+            (1000.0 * reach, false),
+        ] {
+            b.vertex_mut(v).unwrap().point = pole + side * d;
+            let got = uv_on_singular_side(&k, &mut b, vu).unwrap();
+            if kept {
+                assert_eq!(got, Some(trim_start), "{d:e} off the pole, reach {reach:e}");
+            } else {
+                assert_eq!(got, None, "{d:e} off the pole, reach {reach:e}");
+            }
+        }
+    }
+
     #[test]
     fn cancellation_status_ignored_preserves_control_errors() {
         for error in [
