@@ -59,6 +59,9 @@ pub(crate) struct Counts {
     pub kept_checks: usize,
     pub detached_checks: usize,
     pub reused_checks: usize,
+    /// Builds a live preview recorded under off that an `each_feature` evaluation took and only
+    /// checked ([`super::UncheckedBuild`]).
+    pub unchecked_builds_taken: usize,
     pub thread_cuts: usize,
     pub thread_face_moves: usize,
     pub grouped_thread_fallbacks: usize,
@@ -113,6 +116,7 @@ thread_local! {
             kept_checks: 0,
             detached_checks: 0,
             reused_checks: 0,
+            unchecked_builds_taken: 0,
             thread_cuts: 0,
             thread_face_moves: 0,
             grouped_thread_fallbacks: 0,
@@ -157,6 +161,29 @@ fn written(f: impl FnOnce()) -> usize {
     WRITTEN.with(|c| c.set(0));
     f();
     WRITTEN.with(Cell::get)
+}
+
+thread_local! {
+    static BODY_CLONES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Zero-sized marker carried on [`ModelBody`] under tests so every `ModelBody::clone` increments
+/// `BODY_CLONES` without altering [`Counts`] assertions in unrelated cost tests.
+#[derive(Debug, Default)]
+pub(super) struct CountedBodyClone;
+
+impl Clone for CountedBodyClone {
+    fn clone(&self) -> Self {
+        BODY_CLONES.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+/// Run `f` and return its result alongside the number of [`ModelBody`] clones made on this thread.
+fn body_clones<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    BODY_CLONES.with(|c| c.set(0));
+    let result = f();
+    (result, BODY_CLONES.with(Cell::get))
 }
 
 /// A search on this thread through all of a design's features for one.
@@ -223,6 +250,7 @@ pub(crate) fn add(delta: Counts) {
         kept_checks,
         detached_checks,
         reused_checks,
+        unchecked_builds_taken,
         thread_cuts,
         thread_face_moves,
         grouped_thread_fallbacks,
@@ -266,6 +294,7 @@ pub(crate) fn add(delta: Counts) {
         c.kept_checks += kept_checks;
         c.detached_checks += detached_checks;
         c.reused_checks += reused_checks;
+        c.unchecked_builds_taken += unchecked_builds_taken;
         c.thread_cuts += thread_cuts;
         c.thread_face_moves += thread_face_moves;
         c.grouped_thread_fallbacks += grouped_thread_fallbacks;
@@ -12301,6 +12330,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
             threads: Arc::from(Vec::new()),
             blocked: Arc::from(vec![format!("b{n}")]),
         }),
+        unchecked: None,
     };
     let mut c = EvalCache::default();
     c.changes.budget = 1;
@@ -12333,6 +12363,7 @@ fn kept_results_are_bounded_by_bytes() {
         lost_projections: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
+        unchecked: None,
     };
     let kept = KeptResults::default();
     kept.put(1, &e, super::kept_bytes() + 1);
@@ -12788,6 +12819,62 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
     });
 }
 
+#[test]
+fn cached_feature_replay_clones_carried_bodies_once() {
+    use super::{Change, Changed, ImportChange, ModelChange, Relative};
+
+    const CARRIED: usize = 8;
+    let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mut base = ModelState::default();
+    for k in 0..CARRIED {
+        base.bodies.push(ModelBody::new(format!("Body{}", k + 1), solid.clone(), k as u64 + 1));
+    }
+    base.body_counter = CARRIED;
+
+    let made = ModelBody::new("Made1".into(), solid.clone(), 100);
+    let kept: Vec<Changed> = (0..CARRIED).map(Changed::Kept).chain(std::iter::once(Changed::Made(Box::new(made.clone())))).collect();
+    let model_change = Change::Model(Box::new(ModelChange {
+        bodies: Arc::from(kept),
+        sketch: None,
+        body_counter: CARRIED + 1,
+        blend: None,
+        fitted: None,
+        tapered: None,
+        kept_separate: None,
+        grown: None,
+        tab_slot: None,
+        pattern_left_out: None,
+        pattern_body_layout: None,
+        member_ends: None,
+        named_faces: None,
+        added_threads: Arc::from([]),
+        modelled_threads: None,
+        clear_of: Arc::from([]),
+        clear_read_indices: Arc::from([]),
+        relative: Some(Arc::new(Relative { read: Vec::new(), made: vec![made], counter: CARRIED + 1 })),
+    }));
+
+    let (next_model, c_model) = body_clones(|| base.with_change(&model_change, 100).unwrap());
+    assert_eq!(next_model.bodies.len(), CARRIED + 1);
+    assert_eq!(next_model.body_counter, CARRIED + 1);
+    assert_eq!(c_model, CARRIED + 1, "with_change(Change::Model) should clone each carried body once (got {c_model} for {CARRIED} carried + 1 made)",);
+
+    let (next_rel, c_rel) = body_clones(|| base.with_relative(&model_change, 100).unwrap());
+    assert_eq!(next_rel.bodies.len(), CARRIED + 1);
+    assert_eq!(next_rel.body_counter, CARRIED + 1);
+    assert_eq!(c_rel, CARRIED + 1, "with_relative should clone each carried body once (got {c_rel} for {CARRIED} carried + 1 made)",);
+
+    let imp_bodies = vec![ModelBody::new("ImportedA".into(), solid.clone(), 200), ModelBody::new("ImportedB".into(), solid, 200)];
+    let import_change = Change::Import(ImportChange { bodies: Arc::from(imp_bodies), threads: Arc::from([]), blocked: Arc::from([]) });
+    let (next_imp, c_imp) = body_clones(|| base.with_change(&import_change, 200).unwrap());
+    assert_eq!(next_imp.bodies.len(), CARRIED + 2);
+    assert_eq!(
+        c_imp,
+        CARRIED + 2,
+        "with_change(Change::Import) should clone each carried body once (got {c_imp} for {CARRIED} carried + 2 imported)",
+    );
+}
+
 /// Stress benchmark for A+B measurement of multi-body cut/join evaluation and notice-helper
 /// scaling: builds a 240-body timeline + 40 cuts + 40 joins, plus a 400-body direct helper
 /// micro-benchmark, printing exact wall-clock ms and `body_searches` / `kept_before_scanned`.
@@ -13188,6 +13275,25 @@ fn bench_counterbore_hole_patterns_rect_6x6_and_circular_24() {
     );
 }
 
+/// A face-based feature with no body named applies to the nearest body to its pick, found by the
+/// distance to each body's exact box. A design of one body has only that body to choose, so no
+/// box is measured: the box of a body whose rounded edge a notch cuts through took 15 s of the
+/// 16 s an Offset Face took (#18294).
+#[test]
+fn a_face_feature_on_the_only_body_measures_no_box() {
+    let mut doc = Document::new("one block");
+    block(&mut doc, "A", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    let kind = FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(10.0, 10.0, 20.0))], distance: "5".into(), body: None };
+    let offset = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(model.result(offset).and_then(|r| r.error.clone()), None);
+    assert_eq!(work.tight_boxes, 0, "{work:?}");
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert!((kernel::measure(&st.bodies[0].body).unwrap().volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
+}
+
 /// Filleted 80 x 60 x 8 plate (`R = 4` on the 4 vertical corners), optionally with joined
 /// cylindrical lugs (`radius = 5`, `height = 12` standing on `z = 8` at `lug_centers`), then a
 /// counterbored through hole (`d = 4`, `cb_d = 8`, `cb_depth = 2.5`) at `(20, 20, 8)` in a 2 x 2
@@ -13355,4 +13461,592 @@ fn bench_2974_counterbored_hole_pattern_with_distant_cylinders() {
     assert_eq!(plain_work.run_on_intersects, 0);
     assert_eq!(lugs_work.run_on_intersects, 0);
     assert_eq!(lugs_work.cut_tools, plain_work.cut_tools);
+}
+
+/// Whether this machine has one core, saying that `test` is skipped there: with one core the
+/// feature checks run in line ([`super::overlap::Checks`]), and OK builds a round again rather
+/// than take its preview's build (#27101), whose check it could only run beside the evaluation.
+fn one_core(test: &str) -> bool {
+    let one = std::thread::available_parallelism().map_or(1, usize::from) < 2;
+    if one {
+        eprintln!("{test}: skipped: one core, the feature checks run in line and OK builds the round again");
+    }
+    one
+}
+
+/// `doc` with feature `name` of `kind` (as a command stores it) added at its end.
+fn with_feature(doc: &Document, name: &str, kind: serde_json::Value) -> (Document, u64) {
+    let mut doc = doc.clone();
+    let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some(name)).unwrap();
+    (doc, id)
+}
+
+/// The model a live preview of `doc` evaluates on a copy of `m` (`Session::preview_scratch`):
+/// unchecked, its rounds and chamfers built as `each_feature` builds them and recorded (#27101).
+fn previewed(m: &Model, doc: &Document) -> Model {
+    let mut preview = m.clone();
+    preview.set_preview(true);
+    preview.set_validation(kernel::Validation::Off);
+    preview.set_records_unchecked(true);
+    preview.evaluate(doc);
+    preview
+}
+
+/// #27101: OK after a live preview takes the preview's build of a round and runs only the
+/// check, beside the features after it, as it checks a round it builds: the round is not built
+/// again, and the model is the one building it gives, its bodies keyed the same. A second
+/// evaluation offered the same build, whose check has taken it, builds the round again.
+#[test]
+fn ok_takes_its_previews_round_and_only_checks_it() {
+    if one_core("ok_takes_its_previews_round_and_only_checks_it") {
+        return;
+    }
+    let mut block = Document::new("rounded block");
+    block
+        .add_feature(
+            serde_json::from_value(
+                serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"}),
+            )
+            .unwrap(),
+            Some("Block"),
+        )
+        .unwrap();
+    let (rounded, round) = with_feature(&block, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+    let mut m = Model::new();
+    m.evaluate(&block);
+    let untouched = m.clone();
+    let preview = previewed(&m, &rounded);
+    let built = preview.result(round).unwrap();
+    assert!(built.error.is_none() && built.unchecked.as_ref().is_some_and(|b| b.deferred), "{:?}", built.error);
+    // The same edit built on a copy of the model with a cache of its own.
+    let mut fresh = untouched.clone();
+    fresh.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    let building = counted(|| fresh.evaluate(&rounded));
+    assert_eq!((building.blends, building.unchecked_builds_taken, fresh.last_recomputed), (1, 0, 1));
+    m.prime_also(&preview);
+    let ok = counted(|| m.evaluate(&rounded));
+    m.unprime();
+    assert_eq!((ok.blends, ok.unchecked_builds_taken, m.last_recomputed), (0, 1, 0), "OK built the round again");
+    // Checked beside the evaluation, as a round it builds is.
+    assert_eq!((ok.detached_checks, building.detached_checks), (1, 1));
+    let (took, made) = (m.result(round).unwrap(), fresh.result(round).unwrap());
+    assert_eq!((&took.error, &took.warning), (&made.error, &made.warning));
+    assert!(took.unchecked.is_none(), "checked now");
+    assert_eq!(m.state().digest(), fresh.state().digest(), "the bodies keyed as building the round keys them");
+    let volume = |m: &Model| kernel::measure(&m.state().bodies[0].body).unwrap().volume;
+    assert_eq!(volume(&m), volume(&fresh));
+    // The model takes its result from now on, and the check took the preview's operands: another
+    // copy offered the same build builds the round itself.
+    m.evaluate(&rounded);
+    assert_eq!(m.last_recomputed, 0);
+    let mut other = untouched.clone();
+    other.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    other.prime_also(&preview);
+    let again = counted(|| other.evaluate(&rounded));
+    assert_eq!((again.blends, again.unchecked_builds_taken), (1, 0));
+    assert_eq!(other.state().digest(), fresh.state().digest());
+    // A preview that built the block again under off built the round on another model (its
+    // bodies keyed otherwise), whatever its definitions: its round is not taken.
+    let mut elsewhere = untouched.clone();
+    elsewhere.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    let mut apart = Model::new();
+    apart.set_preview(true);
+    apart.set_validation(kernel::Validation::Off);
+    apart.set_records_unchecked(true);
+    apart.evaluate(&rounded);
+    assert!(apart.result(round).unwrap().unchecked.is_some());
+    elsewhere.prime_also(&apart);
+    let other_model = counted(|| elsewhere.evaluate(&rounded));
+    assert_eq!((other_model.blends, other_model.unchecked_builds_taken), (1, 0));
+    assert_eq!(elsewhere.state().digest(), fresh.state().digest());
+}
+
+/// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
+/// its face) builds unchecked in the preview; OK takes that build, its check refuses it, and the
+/// round fails with exactly the error and warning it fails with when OK builds it.
+#[test]
+fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
+    if one_core("ok_refuses_its_previews_round_with_the_words_building_it_gives") {
+        return;
+    }
+    let mut imported = Document::new("refused round");
+    let step: Arc<str> = kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let block = imported.add_feature(kind, Some("Block")).unwrap();
+    imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+    let (rounded, round) =
+        with_feature(&imported, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 30.0, 10.0]], "radius": "1", "body": "Block"}));
+    let settled = |m: &mut Model, doc: &Document| {
+        for _ in 0..4 {
+            let refused = m.settle_feature_checks(true);
+            while m.checking_imports() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if !m.settle_import_checks() && !refused {
+                return;
+            }
+            m.evaluate(doc);
+        }
+    };
+    let mut fresh = Model::new();
+    fresh.evaluate(&rounded);
+    settled(&mut fresh, &rounded);
+    let made = fresh.result(round).unwrap().clone();
+    let refusal = made.error.clone().expect("the check refuses the round");
+    assert!(refusal.contains("SMLib's check refuses the result"), "{refusal}");
+    let mut m = Model::new();
+    m.evaluate(&imported);
+    settled(&mut m, &imported);
+    let preview = previewed(&m, &rounded);
+    let built = preview.result(round).unwrap();
+    assert!(built.error.is_none() && built.unchecked.is_some(), "the preview shows the round: {:?}", built.error);
+    m.prime_also(&preview);
+    let ok = counted(|| {
+        m.evaluate(&rounded);
+        settled(&mut m, &rounded);
+    });
+    m.unprime();
+    assert_eq!((ok.blends, ok.unchecked_builds_taken), (0, 1), "OK took the preview's round");
+    let took = m.result(round).unwrap();
+    assert_eq!((&took.error, &took.warning, &took.error_code), (&made.error, &made.warning, &made.error_code));
+}
+
+mod chain_order_tests {
+    use super::*;
+    use crate::eval::chain_order as eval_chain_order;
+    use solidcraft_sketch::CurveKind;
+
+    /// Verbatim pre-optimization [`SolvedSketch::chain_order`] for bit-identical parity and A+B benchmarking.
+    fn naive_solved_sketch_chain_order(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<String>> {
+        let tol = 1e-5;
+        let mut ends = Vec::with_capacity(ids.len());
+        for id in ids {
+            let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+            let segs = ss.sketch.segs(ci);
+            let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
+                return Err(DocError::Invalid(format!("curve `{id}` has no length")));
+            };
+            ends.push((id.clone(), first.start(), last.end()));
+        }
+        let joined = |p: Vec2, skip: usize| ends.iter().enumerate().any(|(k, e)| k != skip && (e.1.dist(p) < tol || e.2.dist(p) < tol));
+        let Some((start, at)) = ends.iter().enumerate().find_map(|(k, e)| match (joined(e.1, k), joined(e.2, k)) {
+            (false, _) => Some((k, e.2)),
+            (_, false) => Some((k, e.1)),
+            _ => None,
+        }) else {
+            return Err(DocError::Invalid("the curves close into a loop: an open chain is needed".into()));
+        };
+        let (mut order, mut at) = (vec![start], at);
+        while order.len() < ends.len() {
+            let Some((k, e)) = ends.iter().enumerate().find(|(k, e)| !order.contains(k) && (e.1.dist(at) < tol || e.2.dist(at) < tol)) else {
+                return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
+            };
+            at = if e.1.dist(at) < tol { e.2 } else { e.1 };
+            order.push(k);
+        }
+        Ok(order.iter().filter_map(|k| ends.get(*k).map(|e| e.0.clone())).collect())
+    }
+
+    /// Verbatim pre-optimization [`crate::eval::chain_order`] for bit-identical parity and A+B benchmarking.
+    fn naive_eval_chain_order<T: Clone>(curves: Vec<T>, joint: f64, ends: impl Fn(&T) -> Option<(Vec3, Vec3)>) -> Vec<T> {
+        let ends: Vec<Option<(Vec3, Vec3)>> = curves.iter().map(ends).collect();
+        let meets = |p: Vec3, q: Vec3| p.dist(q) <= joint;
+        let connected = ends.windows(2).all(|w| match (w[0], w[1]) {
+            (Some((a, b)), Some((c, d))) => meets(a, c) || meets(a, d) || meets(b, c) || meets(b, d),
+            _ => true,
+        });
+        if curves.len() < 3 || connected {
+            return curves;
+        }
+        let n = curves.len();
+        let shared = |i: usize, p: Vec3| (0..n).any(|j| j != i && ends[j].is_some_and(|(a, b)| meets(a, p) || meets(b, p)));
+        let head = (0..n).find(|&i| ends[i].is_some_and(|(a, b)| !shared(i, a) || !shared(i, b))).or_else(|| (0..n).find(|&i| ends[i].is_some()));
+        let Some(head) = head else { return curves };
+        let mut used = vec![false; n];
+        let mut order = vec![head];
+        used[head] = true;
+        let mut tail = match ends[head] {
+            Some((a, b)) if !shared(head, a) => b,
+            Some((a, _)) => a,
+            None => return curves,
+        };
+        while let Some(next) = (0..n).find(|&j| !used[j] && ends[j].is_some_and(|(a, b)| meets(a, tail) || meets(b, tail))) {
+            let Some((a, b)) = ends[next] else { break };
+            tail = if meets(a, tail) { b } else { a };
+            used[next] = true;
+            order.push(next);
+        }
+        order.extend((0..n).filter(|&j| !used[j]));
+        let mut slots: Vec<Option<T>> = curves.into_iter().map(Some).collect();
+        order.into_iter().filter_map(|i| slots.get_mut(i).and_then(Option::take)).collect()
+    }
+
+    fn shuffle_indices(n: usize, mut seed: u64) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let j = (seed as usize) % (i + 1);
+            idx.swap(i, j);
+        }
+        idx
+    }
+
+    fn solved_sketch_from_lines(lines: &[(&str, Vec2, Vec2)]) -> SolvedSketch {
+        let mut sketch = Sketch::new();
+        {
+            let mut batch = sketch.batch();
+            for (i, &(id, p0, p1)) in lines.iter().enumerate() {
+                let a = batch.add_point(p0, Some(&format!("p{i}_a"))).unwrap();
+                let b = batch.add_point(p1, Some(&format!("p{i}_b"))).unwrap();
+                batch.add_curve(CurveKind::Line { a, b }, Some(id)).unwrap();
+            }
+        }
+        let report = solidcraft_sketch::solve(&mut sketch);
+        SolvedSketch {
+            feature: 1,
+            name: "ChainSketch".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        }
+    }
+
+    fn build_2d_open_chain_sketch(n: usize, offset: Vec2, jitter: f64) -> (SolvedSketch, Vec<String>) {
+        let mut sketch = Sketch::new();
+        let mut ids = Vec::with_capacity(n);
+        {
+            let mut batch = sketch.batch();
+            for i in 0..n {
+                let id = format!("c{i}");
+                let p_lo = Vec2::new(offset.x + i as f64 * 10.0, offset.y + (i as f64 * 0.3).sin());
+                let p_hi = Vec2::new(offset.x + (i + 1) as f64 * 10.0, offset.y + ((i + 1) as f64 * 0.3).sin());
+                // Straddle 2 * tol cell boundaries with controlled sub-tolerance jitter.
+                let dx = if i.is_multiple_of(3) { jitter } else { -jitter };
+                let dy = if i.is_multiple_of(2) { -jitter * 0.5 } else { jitter * 0.5 };
+                let (p0, p1) = if !i.is_multiple_of(2) { (p_hi + Vec2::new(dx, dy), p_lo) } else { (p_lo, p_hi + Vec2::new(dx, dy)) };
+                let a = batch.add_point(p0, Some(&format!("p{i}_a"))).unwrap();
+                let b = batch.add_point(p1, Some(&format!("p{i}_b"))).unwrap();
+                batch.add_curve(CurveKind::Line { a, b }, Some(&id)).unwrap();
+                ids.push(id);
+            }
+        }
+        let report = solidcraft_sketch::solve(&mut sketch);
+        let ss = SolvedSketch {
+            feature: 1,
+            name: "ChainSketch".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        (ss, ids)
+    }
+
+    #[test]
+    fn solved_sketch_chain_order_matches_naive_on_open_closed_disconnected_and_edge_cases() {
+        // 1. Empty, single, unknown, zero-length.
+        let mut ss_basic = solved_sketch_from_lines(&[("a", Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0))]);
+        assert_eq!(ss_basic.chain_order(&[]), naive_solved_sketch_chain_order(&ss_basic, &[]));
+        assert!(ss_basic.chain_order(&[]).is_err());
+
+        let one = vec!["a".to_string()];
+        assert_eq!(ss_basic.chain_order(&one), naive_solved_sketch_chain_order(&ss_basic, &one));
+        assert_eq!(ss_basic.chain_order(&one).unwrap(), vec!["a".to_string()]);
+
+        let unknown = vec!["a".to_string(), "missing".to_string()];
+        assert_eq!(ss_basic.chain_order(&unknown), naive_solved_sketch_chain_order(&ss_basic, &unknown));
+        assert!(matches!(ss_basic.chain_order(&unknown), Err(DocError::Unknown(_))));
+
+        // Zero-length curve (out-of-bounds endpoints -> empty segs).
+        let mut empty_curve = ss_basic.sketch.curves[0].clone();
+        empty_curve.id = "empty".into();
+        empty_curve.kind = CurveKind::Line { a: 9999, b: 9998 };
+        ss_basic.sketch.curves.push(empty_curve);
+        let with_empty = vec!["a".to_string(), "empty".to_string()];
+        assert_eq!(ss_basic.chain_order(&with_empty), naive_solved_sketch_chain_order(&ss_basic, &with_empty));
+
+        // 2. Shuffled open chain straddling grid cell boundaries (cell = 2e-5, jitter = 3e-6).
+        let (ss_open, open_ids) = build_2d_open_chain_sketch(40, Vec2::new(-1e-5, -1e-5), 3e-6);
+        for seed in [1u64, 42, 999] {
+            let perm: Vec<String> = shuffle_indices(open_ids.len(), seed).into_iter().map(|i| open_ids[i].clone()).collect();
+            let got = ss_open.chain_order(&perm);
+            let want = naive_solved_sketch_chain_order(&ss_open, &perm);
+            assert_eq!(got, want, "open chain mismatch for seed {seed}");
+            assert_eq!(got.unwrap().len(), 40);
+        }
+
+        // 3. Closed loop: both must return the exact loop refusal error.
+        let ss_loop = solved_sketch_from_lines(&[
+            ("e0", Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+            ("e1", Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)),
+            ("e2", Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)),
+            ("e3", Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0)),
+        ]);
+        let loop_ids: Vec<String> = ["e2", "e0", "e3", "e1"].into_iter().map(str::to_string).collect();
+        let got_loop = ss_loop.chain_order(&loop_ids);
+        assert_eq!(got_loop, naive_solved_sketch_chain_order(&ss_loop, &loop_ids));
+        assert!(got_loop.is_err());
+
+        // 4. Disconnected chain: exact error parity.
+        let ss_disc = solved_sketch_from_lines(&[
+            ("a0", Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+            ("a1", Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0)),
+            ("b0", Vec2::new(50.0, 0.0), Vec2::new(60.0, 0.0)),
+        ]);
+        let disc_ids: Vec<String> = ["a1", "b0", "a0"].into_iter().map(str::to_string).collect();
+        let got_disc = ss_disc.chain_order(&disc_ids);
+        assert_eq!(got_disc, naive_solved_sketch_chain_order(&ss_disc, &disc_ids));
+        assert!(got_disc.is_err());
+
+        // 5. Duplicate ids in the input slice `ids`.
+        let dup_ids: Vec<String> = ["a0", "a0", "a1"].into_iter().map(str::to_string).collect();
+        assert_eq!(ss_disc.chain_order(&dup_ids), naive_solved_sketch_chain_order(&ss_disc, &dup_ids));
+
+        // 6. Duplicate curve names in `sketch.curves` must resolve to the FIRST index (matching Iterator::position).
+        let mut ss_dup_name = solved_sketch_from_lines(&[
+            ("c0", Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+            ("c1", Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0)),
+            ("c2", Vec2::new(20.0, 0.0), Vec2::new(30.0, 0.0)),
+            ("decoy", Vec2::new(500.0, 0.0), Vec2::new(510.0, 0.0)),
+        ]);
+        ss_dup_name.sketch.curves[3].id = "c1".into();
+        let dup_name_ids: Vec<String> = ["c2", "c0", "c1"].into_iter().map(str::to_string).collect();
+        let got_dup_name = ss_dup_name.chain_order(&dup_name_ids);
+        assert_eq!(got_dup_name, naive_solved_sketch_chain_order(&ss_dup_name, &dup_name_ids));
+        assert_eq!(got_dup_name.unwrap(), vec!["c2", "c1", "c0"]);
+
+        // 7. Branching / multi-vertex tie-breaking: 3 curves meet at (10, 0) plus a loop continuation.
+        let ss_branch = solved_sketch_from_lines(&[
+            ("stem", Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+            ("b_hi", Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)),
+            ("b_lo", Vec2::new(10.0, 10.0), Vec2::new(10.0, 0.0)),
+            ("tail", Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0)),
+        ]);
+        let branch_base: Vec<String> = ["stem", "b_hi", "b_lo", "tail"].into_iter().map(str::to_string).collect();
+        for seed in 1u64..=12 {
+            let perm: Vec<String> = shuffle_indices(branch_base.len(), seed).into_iter().map(|i| branch_base[i].clone()).collect();
+            assert_eq!(ss_branch.chain_order(&perm), naive_solved_sketch_chain_order(&ss_branch, &perm), "branch seed {seed}");
+        }
+
+        // 8. Large coordinates (>= 1e11 * tol = 1e6) exercising linear fallback.
+        let (ss_far, far_ids) = build_2d_open_chain_sketch(16, Vec2::new(2.0e6, -2.0e6), 2e-6);
+        let far_perm: Vec<String> = shuffle_indices(far_ids.len(), 77).into_iter().map(|i| far_ids[i].clone()).collect();
+        let got_far = ss_far.chain_order(&far_perm);
+        assert_eq!(got_far, naive_solved_sketch_chain_order(&ss_far, &far_perm));
+        assert_eq!(got_far.unwrap().len(), 16);
+
+        // 9. Non-finite coordinate (NaN) exercising linear fallback.
+        let mut ss_nan = solved_sketch_from_lines(&[
+            ("n0", Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+            ("n1", Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0)),
+            ("n2", Vec2::new(20.0, 0.0), Vec2::new(30.0, 0.0)),
+        ]);
+        ss_nan.sketch.points[0].pos = Vec2::new(f64::NAN, 0.0);
+        let nan_ids: Vec<String> = ["n2", "n0", "n1"].into_iter().map(str::to_string).collect();
+        assert_eq!(ss_nan.chain_order(&nan_ids), naive_solved_sketch_chain_order(&ss_nan, &nan_ids));
+    }
+
+    #[test]
+    fn eval_chain_order_matches_naive_on_open_closed_disconnected_none_and_fallbacks() {
+        type Item = (usize, Option<(Vec3, Vec3)>);
+        let ends_of = |it: &Item| it.1;
+        let ids_of = |items: &[Item]| -> Vec<usize> { items.iter().map(|it| it.0).collect() };
+        let assert_parity = |label: &str, items: Vec<Item>, joint: f64| {
+            let got = eval_chain_order(items.clone(), joint, ends_of);
+            let want = naive_eval_chain_order(items, joint, ends_of);
+            assert_eq!(ids_of(&got), ids_of(&want), "eval::chain_order parity mismatch on {label}");
+        };
+
+        let joint = 1e-4;
+
+        // 1. Short slices (0, 1, 2) and already-connected chain.
+        assert_parity("empty", vec![], joint);
+        assert_parity("one", vec![(0, Some((Vec3::ZERO, Vec3::X)))], joint);
+        assert_parity("two", vec![(0, Some((Vec3::ZERO, Vec3::X))), (1, Some((Vec3::new(10.0, 0.0, 0.0), Vec3::new(11.0, 0.0, 0.0))))], joint);
+        assert_parity(
+            "already_connected",
+            vec![
+                (0, Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)))),
+                (1, Some((Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)))),
+                (2, Some((Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)))),
+            ],
+            joint,
+        );
+
+        // 2. Shuffled 3D open chain with boundary-straddling jitter and exact == joint distance.
+        let mut open_3d: Vec<Item> = (0..50usize)
+            .map(|i| {
+                let p0 = Vec3::new(i as f64 * 5.0 - 1e-4, (i as f64 * 0.2).sin() * 3.0, (i as f64 * 0.15).cos() * 2.0);
+                let p1 = Vec3::new((i + 1) as f64 * 5.0 - 1e-4, ((i + 1) as f64 * 0.2).sin() * 3.0, ((i + 1) as f64 * 0.15).cos() * 2.0);
+                // Exact `== joint` gap on every 5th joint, sub-joint jitter elsewhere.
+                let gap = if i.is_multiple_of(5) { Vec3::new(joint, 0.0, 0.0) } else { Vec3::new(0.3 * joint, -0.2 * joint, 0.2 * joint) };
+                let seg = if !i.is_multiple_of(2) { (p1, p0 + gap) } else { (p0 + gap, p1) };
+                (i, Some(seg))
+            })
+            .collect();
+        for seed in [7u64, 13, 2026] {
+            let perm: Vec<Item> = shuffle_indices(open_3d.len(), seed).into_iter().map(|i| open_3d[i]).collect();
+            assert_parity(&format!("open_3d_seed_{seed}"), perm, joint);
+        }
+
+        // 3. Shuffled 3D closed loop (ring): must pick first Some as head and walk from tail = a.
+        let ring_n = 24usize;
+        let ring: Vec<Item> = (0..ring_n)
+            .map(|i| {
+                let a0 = (i as f64) * std::f64::consts::TAU / (ring_n as f64);
+                let a1 = ((i + 1) % ring_n) as f64 * std::f64::consts::TAU / (ring_n as f64);
+                let p0 = Vec3::new(a0.cos() * 10.0, a0.sin() * 10.0, a0.cos() * 2.0);
+                let p1 = Vec3::new(a1.cos() * 10.0, a1.sin() * 10.0, a1.cos() * 2.0);
+                (i, Some(if i.is_multiple_of(3) { (p1, p0) } else { (p0, p1) }))
+            })
+            .collect();
+        for seed in [3u64, 19, 88] {
+            let perm: Vec<Item> = shuffle_indices(ring.len(), seed).into_iter().map(|i| ring[i]).collect();
+            assert_parity(&format!("closed_ring_seed_{seed}"), perm, joint);
+        }
+
+        // 4. Disconnected components + mixed None endpoints (leading, middle, trailing, all None).
+        let mixed: Vec<Item> = vec![
+            (0, None),
+            (1, Some((Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)))),
+            (2, Some((Vec3::new(100.0, 0.0, 0.0), Vec3::new(110.0, 0.0, 0.0)))),
+            (3, None),
+            (4, Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)))),
+            (5, Some((Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)))),
+            (6, Some((Vec3::new(110.0, 0.0, 0.0), Vec3::new(120.0, 0.0, 0.0)))),
+            (7, None),
+        ];
+        for seed in 1u64..=10 {
+            let perm: Vec<Item> = shuffle_indices(mixed.len(), seed).into_iter().map(|i| mixed[i]).collect();
+            assert_parity(&format!("mixed_none_seed_{seed}"), perm, joint);
+        }
+        assert_parity("all_none", vec![(0, None), (1, None), (2, None), (3, None)], joint);
+
+        // 5. Branching vertices & duplicate segments (minimum-index tie-breaking parity).
+        let branch: Vec<Item> = vec![
+            (0, Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)))),
+            (1, Some((Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)))),
+            (2, Some((Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 10.0)))),
+            (3, Some((Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)))),
+            (4, Some((Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 0.0, 0.0)))),
+            (5, Some((Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)))),
+        ];
+        for seed in 1u64..=16 {
+            let perm: Vec<Item> = shuffle_indices(branch.len(), seed).into_iter().map(|i| branch[i]).collect();
+            assert_parity(&format!("branch_3d_seed_{seed}"), perm, joint);
+        }
+
+        // 6. Large coordinates (>= 1e11 * joint) exercising linear fallback.
+        let far_shift = Vec3::new(2.0e11 * joint, -2.0e11 * joint, 1.5e11 * joint);
+        let far_chain: Vec<Item> = (0..12)
+            .map(|i| {
+                let p0 = far_shift + Vec3::new(i as f64 * 10.0, 0.0, 0.0);
+                let p1 = far_shift + Vec3::new((i + 1) as f64 * 10.0, 0.0, 0.0);
+                (i, Some((p0, p1)))
+            })
+            .collect();
+        let far_perm: Vec<Item> = shuffle_indices(far_chain.len(), 55).into_iter().map(|i| far_chain[i]).collect();
+        assert_parity("large_coords_fallback", far_perm, joint);
+
+        // 7. Non-finite coordinates exercising linear fallback.
+        open_3d[3] = (3, Some((Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0))));
+        open_3d[7] = (7, Some((Vec3::new(f64::INFINITY, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0))));
+        let nan_perm: Vec<Item> = shuffle_indices(open_3d.len(), 91).into_iter().map(|i| open_3d[i]).collect();
+        assert_parity("non_finite_coords_fallback", nan_perm, joint);
+
+        // 8. `joint <= 0.0`, `NaN`, and `INFINITY` exercising linear fallback.
+        let exact_touch: Vec<Item> = vec![
+            (0, Some((Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)))),
+            (1, Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)))),
+            (2, Some((Vec3::new(30.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 0.0)))),
+            (3, Some((Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)))),
+        ];
+        for bad_joint in [0.0, -1e-4, f64::NAN, f64::INFINITY] {
+            assert_parity(&format!("joint_{bad_joint}"), exact_touch.clone(), bad_joint);
+        }
+    }
+
+    /// A+B benchmark for #27233: compares verbatim naive BEFORE vs spatial-indexed AFTER on
+    /// [`SolvedSketch::chain_order`] (`N = 512, 1024`) and [`crate::eval::chain_order`] (`N = 1024, 4096`),
+    /// asserting bit-identical outputs. Run with `--release --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_chain_order_ab() {
+        let median_ms = |mut samples: [f64; 3]| -> f64 {
+            samples.sort_by(f64::total_cmp);
+            samples[1]
+        };
+
+        for n in [512usize, 1024] {
+            let (ss, ids) = build_2d_open_chain_sketch(n, Vec2::ZERO, 2e-6);
+            let shuffled: Vec<String> = shuffle_indices(n, 0x5EED_2D00 ^ n as u64).into_iter().map(|i| ids[i].clone()).collect();
+
+            let mut before_out = None;
+            let mut before_times = [0.0; 3];
+            for slot in &mut before_times {
+                let t0 = std::time::Instant::now();
+                let res = naive_solved_sketch_chain_order(&ss, std::hint::black_box(&shuffled));
+                *slot = t0.elapsed().as_secs_f64() * 1000.0;
+                before_out = Some(res);
+            }
+
+            let mut after_out = None;
+            let mut after_times = [0.0; 3];
+            for slot in &mut after_times {
+                let t0 = std::time::Instant::now();
+                let res = ss.chain_order(std::hint::black_box(&shuffled));
+                *slot = t0.elapsed().as_secs_f64() * 1000.0;
+                after_out = Some(res);
+            }
+
+            assert_eq!(after_out, before_out, "SolvedSketch::chain_order bit-identical output mismatch at N={n}");
+            assert_eq!(after_out.unwrap().unwrap().len(), n);
+            let before_ms = median_ms(before_times);
+            let after_ms = median_ms(after_times);
+            let speedup = if after_ms > 0.0 { before_ms / after_ms } else { f64::INFINITY };
+            println!("[#27233] SolvedSketch::chain_order N={n}: before={before_ms:.3} ms, after={after_ms:.3} ms, speedup={speedup:.1}x");
+        }
+
+        let joint = 1e-4;
+        for n in [1024usize, 4096] {
+            let chain: Vec<(usize, (Vec3, Vec3))> = (0..n)
+                .map(|i| {
+                    let p0 = Vec3::new(i as f64 * 5.0, (i as f64 * 0.1).sin() * 10.0, (i as f64 * 0.07).cos() * 10.0);
+                    let p1 = Vec3::new((i + 1) as f64 * 5.0, ((i + 1) as f64 * 0.1).sin() * 10.0, ((i + 1) as f64 * 0.07).cos() * 10.0);
+                    (i, if !i.is_multiple_of(2) { (p1, p0) } else { (p0, p1) })
+                })
+                .collect();
+            let shuffled: Vec<(usize, (Vec3, Vec3))> = shuffle_indices(n, 0x5EED_3D00 ^ n as u64).into_iter().map(|i| chain[i]).collect();
+
+            let mut before_out = Vec::new();
+            let mut before_times = [0.0; 3];
+            for slot in &mut before_times {
+                let input = shuffled.clone();
+                let t0 = std::time::Instant::now();
+                before_out = naive_eval_chain_order(std::hint::black_box(input), joint, |c| Some(c.1));
+                *slot = t0.elapsed().as_secs_f64() * 1000.0;
+            }
+
+            let mut after_out = Vec::new();
+            let mut after_times = [0.0; 3];
+            for slot in &mut after_times {
+                let input = shuffled.clone();
+                let t0 = std::time::Instant::now();
+                after_out = eval_chain_order(std::hint::black_box(input), joint, |c| Some(c.1));
+                *slot = t0.elapsed().as_secs_f64() * 1000.0;
+            }
+
+            assert_eq!(after_out, before_out, "eval::chain_order bit-identical output mismatch at N={n}");
+            assert_eq!(after_out.len(), n);
+            let before_ms = median_ms(before_times);
+            let after_ms = median_ms(after_times);
+            let speedup = if after_ms > 0.0 { before_ms / after_ms } else { f64::INFINITY };
+            println!("[#27233] eval::chain_order N={n}: before={before_ms:.3} ms, after={after_ms:.3} ms, speedup={speedup:.1}x");
+        }
+    }
 }
