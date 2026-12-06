@@ -6232,6 +6232,10 @@ impl Renderer {
         // A picked profile or face x-rayed through the bodies covering it is not drawn over the
         // preview grown from it: the preview's faces again where they are nearest, then its edges.
         if h.xray.is_some() && (pv.tris.is_some() || pv.open_tris.is_some()) {
+            // Their pipeline's groups again: the ground shadow and the images drawn before leave
+            // their own image in group 1, and wgpu refuses the whole frame for that (#27428).
+            pass.set_bind_group(1, &res.access_bind, &[]);
+            pass.set_bind_group(2, &res.ao.maps.bind, &[]);
             pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
             tris(pass, &res.preview_over, &pv.tris);
             tris(pass, &res.preview_over, &pv.open_tris);
@@ -8153,12 +8157,19 @@ mod glass_tests {
             }
         };
         // The body the profile lies on, at z 0 (the eye looks down from +z), and a body covering
-        // everything at z 10.
-        let model = |cover: bool| {
+        // everything at z 10. With `shadow`, the projected ground shadow under them is on: its
+        // image was left bound in group 1 for the preview's faces drawn over the pick, which
+        // wgpu refused, dropping the whole frame (#27428).
+        let model = |cover: bool, shadow: bool| {
             let mut sc = GpuScene::default();
             square(&mut sc, 0.0, [128, 128, 128, 255], false);
             if cover {
                 square(&mut sc, 10.0, [128, 128, 128, 255], false);
+            }
+            if shadow {
+                let bounds = solidcraft_viewport::vec::Bounds { min: Vec3::new(-9.0, -9.0, 0.0), max: Vec3::new(9.0, 9.0, 10.0) };
+                let projection = ground_shadow::Projection::new(bounds, -1.0, &solidcraft_viewport::Camera::default(), 0.3, Vec::new());
+                sc.projected_shadow = Some(Arc::new(projection.expect("the shadow's projection")));
             }
             sc
         };
@@ -8174,22 +8185,30 @@ mod glass_tests {
             square(&mut sc, 5.0, [0, 0, 255, 255], false);
             Some(sc)
         };
-        // With order-independent transparency and without.
-        for oit in [false, true] {
+        let Ok((_, device, _)) = crate::open_headless(crate::test_env::policy()) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        // With order-independent transparency and without, with the ground shadow and without.
+        for (oit, shadow) in [(false, false), (true, false), (false, true), (true, true)] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let pixel = |cover: bool, [highlight, pv]: [Option<GpuScene>; 2]| {
-                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), [highlight, pv], oit, 1, [0.0; 4])
+                let model = model(cover, shadow);
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model, GpuScene::default(), [highlight, pv], oit, 1, [0.0; 4])
             };
             let Some(preview_alone) = pixel(false, [None, preview()]) else {
                 eprintln!("skipping: no GPU adapter");
                 return;
             };
-            assert_eq!(pixel(false, [pick(), preview()]), Some(preview_alone), "the preview covers the pick it grows from (oit {oit})");
-            assert_ne!(
-                pixel(true, [pick(), preview()]),
-                pixel(true, [None, preview()]),
-                "a body in front of both still shows the pick through it (oit {oit})"
-            );
-            assert_ne!(pixel(false, [pick(), None]), pixel(false, [None, None]), "with no preview the pick shows as before (oit {oit})");
+            let over = pixel(false, [pick(), preview()]);
+            let covered = [pixel(true, [pick(), preview()]), pixel(true, [None, preview()])];
+            let no_preview = [pixel(false, [pick(), None]), pixel(false, [None, None])];
+            let at = format!("oit {oit}, shadow {shadow}");
+            let error = pollster::block_on(scope.pop());
+            assert!(error.is_none(), "the frames are drawn without a validation error ({at}): {error:?}");
+            assert_eq!(over, Some(preview_alone), "the preview covers the pick it grows from ({at})");
+            assert_ne!(covered[0], covered[1], "a body in front of both still shows the pick through it ({at})");
+            assert_ne!(no_preview[0], no_preview[1], "with no preview the pick shows as before ({at})");
         }
     }
 

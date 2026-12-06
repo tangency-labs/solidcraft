@@ -56,6 +56,7 @@ required-features = ["solver-profiling"]
 # does nothing in any other build.
 solidcraft-bookmarks = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-contact = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
@@ -80,6 +81,7 @@ solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+cad-values = { workspace = true }
 solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }

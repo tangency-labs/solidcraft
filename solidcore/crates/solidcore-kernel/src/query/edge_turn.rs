@@ -10,6 +10,7 @@
 //! | [`turn_at`]   | (none)   |
 //! | [`convex_at`] | (none)   |
 //! | [`crease_closings`] | (none) |
+//! | [`cylinders_touch`] | (none) |
 //! | [`joint_turn`] | (none)  |
 //! | [`turn_to_parallel`] | (none) |
 //!
@@ -326,6 +327,37 @@ pub fn crease_closings(k: &Kernel, b: &mut Brep, angle: f64) -> Result<Vec<Verte
         }
     }
     Ok(out)
+}
+
+/// A cylinder for [`cylinders_touch`]: a point of its axis, its frame's x and y axes (the axis
+/// along their cross product) and its radius.
+pub type CylinderFrame = (Vec3, Vec3, Vec3, f64);
+
+/// Whether two cylinders can touch: have parallel normals at a common point. Both normals are
+/// square to both axes there, so for axes not parallel the normal lies along their cross
+/// product `n`, and the cylinders touch only where their axes lie `r1 + r2` or `|r1 - r2|`
+/// apart along `n` (two equal tubes whose axes meet, as at a mitre, touch so). Within a
+/// ten-thousandth of the larger radius counts as touching. Two cylinders with parallel axes
+/// meet along lines, each with one pair of normals all along it, and are given as not
+/// touching: no crease between them turns over. `None` for a frame whose axes give no
+/// direction, a point that is not finite, or a radius that is not finite and non-zero.
+#[must_use]
+pub fn cylinders_touch(a: CylinderFrame, b: CylinderFrame) -> Option<bool> {
+    let usable = |(origin, x, y, radius): CylinderFrame| {
+        let axis = x.cross(y).unitize().ok()?;
+        let r = radius.abs();
+        let finite = origin.to_array().iter().all(|c| c.is_finite());
+        (finite && r.is_finite() && r > 0.0).then_some((origin, axis, r))
+    };
+    let ((o1, z1, r1), (o2, z2, r2)) = (usable(a)?, usable(b)?);
+    let n = z1.cross(z2);
+    if n.length() <= 1e-9 {
+        return Some(false);
+    }
+    let n = n.unitize().ok()?;
+    let apart = (o2 - o1).dot(n).abs();
+    let tol = 1e-4 * r1.max(r2);
+    Some((apart - (r1 + r2)).abs() <= tol || (apart - (r1 - r2).abs()).abs() <= tol)
 }
 
 /// The angle in radians, in `[0, PI]`, between the planar directions `before` (the first

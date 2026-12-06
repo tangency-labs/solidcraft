@@ -1,8 +1,8 @@
 //! Quick measurement in the view's corner (#7000): what the selection measures, computed off the
 //! window thread, shown above History, copied on a click.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
