@@ -19,14 +19,21 @@ fn display(value: &ValueData) -> String {
     }
 }
 
-fn parse(v: &ValueNode, text: &str) -> Option<ValueData> {
+/// The draft `text` as a value of `v`'s type. Integers accept the spellings `parse_number` does
+/// (spaces, "−") and are parsed exactly, never through `f64`. Lengths are millimetres; with an
+/// [`crate::fields::Expressions`] host installed, a typed unit such as "1 in" is converted.
+pub(super) fn parse(ctx: &egui::Context, v: &ValueNode, text: &str) -> Option<ValueData> {
     let real = || crate::parse_number(text);
     match &v.ty {
         ValueType::Number { min, max, .. } => real().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Number),
         ValueType::Integer { min, max } => {
-            text.trim().parse().ok().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Integer)
+            let digits: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+            digits.parse().ok().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Integer)
         }
-        ValueType::Length => real().map(ValueData::Length),
+        ValueType::Length => match crate::fields::expressions(ctx) {
+            Some(host) => host.parse_length_mm(text, 1.0).filter(|mm| mm.is_finite()).map(ValueData::Length),
+            None => real().map(ValueData::Length),
+        },
         ValueType::Angle => real().map(|degrees| match v.value {
             ValueData::Angle(radians) if degrees == radians.to_degrees() => ValueData::Angle(radians),
             _ => ValueData::Angle(degrees.to_radians()),
@@ -125,7 +132,7 @@ impl Presenter<'_> {
         });
         edit.editor = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
         edit.focused = r.has_focus();
-        let set = parse(v, &edit.buffer);
+        let set = parse(ui.ctx(), v, &edit.buffer);
         let lost = r.lost_focus() || (was_focused && !edit.focused);
         let original = edit.original.clone().unwrap_or_else(|| v.value.clone());
         if escape {
@@ -306,6 +313,10 @@ impl Presenter<'_> {
                             .inner;
                         if many {
                             self.control(&node.id, &r);
+                        } else if r.enabled() {
+                            // Only the dropdown trigger is the node's target; its open rows still
+                            // belong to the enclosing focus scope.
+                            self.focus_order.push(r.id);
                         }
                         if r.clicked() {
                             pick = Some(*o);

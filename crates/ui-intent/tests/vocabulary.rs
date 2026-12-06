@@ -323,6 +323,19 @@ fn numeric_values_and_constraints_must_be_finite() {
 }
 
 #[test]
+fn numeric_bounds_must_be_in_order_but_values_may_lie_outside_them() {
+    let integer = |min, max, v| validate(&node("field", value(ValueType::Integer { min: Some(min), max: Some(max) }, ValueData::Integer(v))));
+    assert_eq!(integer(10, 0, 5), Err(vec![ValidationError::ReversedBounds { node: id("field") }]));
+    assert!(integer(4, 4, 4).is_ok());
+    assert!(integer(0, 10, 20).is_ok());
+    let number = |min, max| {
+        validate(&node("field", value(ValueType::Number { unit: None, min: Some(min), max: Some(max), step: None }, ValueData::Number(5.0))))
+    };
+    assert_eq!(number(1.0, -1.0), Err(vec![ValidationError::ReversedBounds { node: id("field") }]));
+    assert!(number(-1.0, 1.0).is_ok());
+}
+
+#[test]
 fn message_arguments_must_be_finite_in_nested_content() {
     let message = Text::Msg { id: MessageId("test".into()), args: BTreeMap::from([("amount".into(), Arg::Number(f64::NAN))]) };
     let mut r = row();

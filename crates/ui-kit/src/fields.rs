@@ -1347,11 +1347,17 @@ fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: boo
 
 /// The form editor with a caller-owned draft and widget identity.
 pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expression: bool) -> Response {
-    editor_with(ui, value, "", expression, 0.0, |ui, edit| {
+    let before = value.clone();
+    let mut response = editor_with(ui, value, "", expression, 0.0, |ui, edit| {
         let edit = if expression { edit } else { edit.font(egui::FontId::proportional(Tokens::get().font_label)) };
         ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(id))
     })
-    .2
+    .2;
+    // An accepted completion rewrites the text after the editor answered: report it as a change.
+    if *value != before {
+        response.mark_changed();
+    }
+    response
 }
 
 fn editor_with(
