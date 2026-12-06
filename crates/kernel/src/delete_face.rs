@@ -13,6 +13,11 @@
 //! between neighbours on one plane, that plane extends across it: the region is filled and the
 //! faces on the plane become one. If the planes cannot close the gap, a chain of curved fillet
 //! faces can also be taken off together where the kernel can restore their sharp edges.
+//!
+//! A cone beside the gap (a countersink's end, when one of its flat strips goes) stretches as a
+//! cylinder does: its corners slide round it to where the planes across the gap meet it, and
+//! where it closes along one of those planes it meets it in that plane's section of it, an exact
+//! conic ([`cone`]).
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -27,6 +32,9 @@ use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side, faces_of};
 use crate::offset::{Surf, surf_of};
 use crate::{KernelError, Result, guard};
+
+mod cone;
+use cone::Cone;
 
 fn fail(m: impl Into<String>) -> KernelError {
     KernelError::Invalid(format!("Delete Face: {}", m.into()))
@@ -187,6 +195,7 @@ struct Shared {
     vertices: HashMap<Key, u32>,
     lines: HashMap<(Key, Key), u32>,
     arcs: HashMap<(Key, Key, Key), u32>,
+    conics: HashMap<(Key, Key), u32>,
 }
 
 impl Shared {
@@ -213,6 +222,67 @@ impl Shared {
         let e = asm.line(va, vb)?;
         self.lines.insert((ka, kb), e);
         Ok(AUse { edge: e, forward: true, given: None })
+    }
+
+    /// The conic section `curve` from `a` to `b` (t from 0 to 1), made once and used both ways.
+    fn conic(&mut self, asm: &mut Assembly, a: Vec3, b: Vec3, curve: Curve) -> Result<AUse> {
+        let (ka, kb) = (key(a, self.q), key(b, self.q));
+        if let Some(e) = self.conics.get(&(ka, kb)) {
+            return Ok(AUse { edge: *e, forward: true, given: None });
+        }
+        if let Some(e) = self.conics.get(&(kb, ka)) {
+            return Ok(AUse { edge: *e, forward: false, given: None });
+        }
+        let (va, vb) = (self.vertex(asm, a)?, self.vertex(asm, b)?);
+        let e = asm.edge(curve, [0.0, 1.0], va, vb)?;
+        self.conics.insert((ka, kb), e);
+        Ok(AUse { edge: e, forward: true, given: None })
+    }
+
+    /// The edge closing a gap from `x` to `y`: where both lie on a stretching cone or a mitred
+    /// cylinder ([`Gap::mitred`]) and on one plane (this face's, or a neighbour's), the plane's
+    /// section of it; else straight.
+    #[allow(clippy::too_many_arguments)]
+    fn closing_edge(
+        &mut self,
+        asm: &mut Assembly,
+        x: Vec3,
+        y: Vec3,
+        plane: Option<(Vec3, f64)>,
+        planes: &HashMap<usize, (Vec3, f64)>,
+        cones: &BTreeMap<usize, Cone>,
+        mitred: &BTreeMap<usize, Wrap>,
+    ) -> Result<AUse> {
+        let tol = self.q * 10.0;
+        let on = |pl: &(Vec3, f64)| on_plane(x, *pl, tol) && on_plane(y, *pl, tol);
+        let mut candidates: Vec<(Vec3, f64)> = plane.filter(on).into_iter().collect();
+        let mut others: Vec<(usize, (Vec3, f64))> = planes.iter().map(|(f, p)| (*f, *p)).filter(|(_, p)| on(p)).collect();
+        others.sort_by_key(|(f, _)| *f);
+        candidates.extend(others.into_iter().map(|(_, p)| p));
+        for c in cones.values() {
+            if !(c.on_wall(x, tol) && c.on_wall(y, tol)) || c.ruling(x, y, tol) {
+                continue;
+            }
+            if let Some(curve) = candidates.iter().find_map(|(n, _)| c.section(*n, x, y, self.q)) {
+                return self.conic(asm, x, y, curve);
+            }
+            // Two cones meeting across the gap: the plane of their meeting's section.
+            let met = cones.values().filter(|o| o.on_wall(x, tol) && o.on_wall(y, tol)).filter_map(|o| c.meeting(o, tol)).find(on);
+            if let Some(curve) = met.and_then(|(n, _)| c.section(n, x, y, self.q)) {
+                return self.conic(asm, x, y, curve);
+            }
+        }
+        // A stretching cylinder cut by a plane at a slant (a round past the mitre whose partner
+        // went): the plane's ellipse on it.
+        for w in mitred.values() {
+            if !(w.on_wall(arr(x), tol) && w.on_wall(arr(y), tol)) || w.runs_along_axis(arr(x), arr(y), tol) {
+                continue;
+            }
+            if let Some(curve) = candidates.iter().find_map(|(n, _)| w.plane_section(arr(*n), arr(x), arr(y), self.q)) {
+                return self.conic(asm, x, y, curve);
+            }
+        }
+        self.line(asm, x, y)
     }
 
     /// The arc from `a` to `b` about `c` normal to `axis`, on `out`'s side of the chord (where the
@@ -333,7 +403,8 @@ fn close(pts: Vec<Vec3>, a: Vec3, q: f64) -> Vec<(Vec3, Vec3)> {
 }
 
 /// The edges closing a gap stretch through `pts` back to `a` on a plane neighbour: one arc on a
-/// wrapping cylinder's circle (its ends stay), else straight edges ([`close`]).
+/// wrapping cylinder's circle (its ends stay), else straight edges ([`close`]), each a plane's
+/// section of a stretching cone where it runs along one ([`Shared::closing_edge`]).
 #[allow(clippy::too_many_arguments)]
 fn closing(
     shared: &mut Shared,
@@ -343,6 +414,9 @@ fn closing(
     plane: Option<(Vec3, f64)>,
     out: Option<Vec3>,
     wraps: &BTreeMap<usize, Wrap>,
+    planes: &HashMap<usize, (Vec3, f64)>,
+    cones: &BTreeMap<usize, Cone>,
+    mitred: &BTreeMap<usize, Wrap>,
 ) -> Result<Vec<AUse>> {
     let q = shared.q;
     if let (Some((n, d)), Some(out), Some(&first)) = (plane, out, pts.first())
@@ -351,7 +425,7 @@ fn closing(
     {
         return Ok(vec![shared.arc(asm, first, a, c, ax, out)?]);
     }
-    close(pts, a, q).into_iter().map(|(x, y)| shared.line(asm, x, y)).collect()
+    close(pts, a, q).into_iter().map(|(x, y)| shared.closing_edge(asm, x, y, plane, planes, cones, mitred)).collect()
 }
 
 /// Whether the use's edge has a corner that moves.
@@ -959,7 +1033,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     if let Some(f) = gap.stuck {
         return Err(fail(format!("a corner of face {f} touches a face that cannot move")));
     }
-    let Gap { mut asm, efaces, neighbours, planes, kept_whole, wraps, movers, moved, dropped, merged_into, .. } = gap;
+    let Gap { mut asm, efaces, neighbours, planes, kept_whole, wraps, movers, cones, mitred, moved, slides, dropped, merged_into, .. } = gap;
     // A vertex loop has no edge use, so the corner solve cannot move it. Refuse a heal
     // that would leave one at the old point while moving or dropping its shared vertex.
     let detached = rec.faces.iter().enumerate().find(|(fi, face)| {
@@ -979,7 +1053,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     // Each wrap cylinder's kept seam (a point on it), so its faces share one form grid.
     let mut kept_seams: Vec<(Wrap, Vec3)> = Vec::new();
     let q = size * 1e-7;
-    let mut shared = Shared { q, vertices: HashMap::new(), lines: HashMap::new(), arcs: HashMap::new() };
+    let mut shared = Shared { q, vertices: HashMap::new(), lines: HashMap::new(), arcs: HashMap::new(), conics: HashMap::new() };
     // The deleted face each closing edge stands in for, to name it if the gap cannot close.
     let mut closed_by: HashMap<u32, usize> = HashMap::new();
     for (i, v) in asm.vertices.iter().enumerate() {
@@ -1116,14 +1190,34 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
                 let (va, vb) = asm.ends(u).ok_or_else(|| fail("edge"))?;
                 let (a, b) = (position(&asm, &moved, va)?, position(&asm, &moved, vb)?);
                 if gap_edge(u.edge) {
+                    // A corner that stays where a cone's corner slides away from it along the gap
+                    // (a countersink's foot) reaches up to that corner on this plane.
+                    let slid = |v: u32| -> Vec<Vec3> {
+                        let on_face = |c: &Vec3| match (planes.get(&fi), cones.get(&fi), movers.get(&fi)) {
+                            (Some(pl), _, _) => on_plane(*c, *pl, size * 1e-6),
+                            (_, Some(k), _) => k.on_wall(*c, size * 1e-6),
+                            (_, _, Some(w)) => mitred.contains_key(&fi) && w.on_wall(arr(*c), size * 1e-6),
+                            _ => false,
+                        };
+                        slides.get(&v).into_iter().flatten().copied().filter(on_face).collect()
+                    };
                     let stretch = pending.get_or_insert_with(Vec::new);
-                    stretch.extend([(va, a), (vb, b)].into_iter().filter(|(v, _)| !dropped.contains(v)).map(|(_, p)| p));
+                    if !dropped.contains(&va) {
+                        stretch.push(a);
+                    }
+                    stretch.extend(slid(va));
+                    stretch.extend(slid(vb).into_iter().rev());
+                    if !dropped.contains(&vb) {
+                        stretch.push(b);
+                    }
                     pending_by = pending_by.or_else(|| efaces.get(&u.edge).and_then(|fs| fs.iter().find(|x| del.contains(x)).copied()));
                     continue;
                 }
                 if let Some(p) = pending.take() {
                     let by = pending_by.take();
-                    for line in closing(&mut shared, &mut asm, p, a, planes.get(&fi).copied(), by.and_then(outward), &wraps)? {
+                    for line in
+                        closing(&mut shared, &mut asm, p, a, planes.get(&fi).copied(), by.and_then(outward), &wraps, &planes, &cones, &mitred)?
+                    {
                         if let Some(d) = by {
                             closed_by.entry(line.edge).or_insert(d);
                         }
@@ -1148,6 +1242,13 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
                     let stretched = shared.arc(&mut asm, a, b, c, Vec3::from(w.axis), out)?;
                     asm.piece(stretched.edge, u.edge);
                     edges.push(stretched);
+                } else if let Some(k) = efaces.get(&u.edge).and_then(|fs| fs.iter().find_map(|f| cones.get(f))).copied()
+                    && let Some((c, out)) = cone_stretch(&asm, &k, u.edge, a, b, size * 1e-6)
+                {
+                    // It stretches round the cone it lies on, as round a cylinder.
+                    let stretched = shared.arc(&mut asm, a, b, c, k.axis, out)?;
+                    asm.piece(stretched.edge, u.edge);
+                    edges.push(stretched);
                 } else {
                     return Err(fail(format!("face {fi} has a curved edge that would have to stretch")));
                 }
@@ -1156,7 +1257,9 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
             if let (Some(p), Some(first)) = (pending, edges.first()) {
                 let (v0, _) = asm.ends(first).ok_or_else(|| fail("edge"))?;
                 let a = asm.point(v0).ok_or_else(|| fail("vertex"))?;
-                for line in closing(&mut shared, &mut asm, p, a, planes.get(&fi).copied(), pending_by.and_then(outward), &wraps)? {
+                for line in
+                    closing(&mut shared, &mut asm, p, a, planes.get(&fi).copied(), pending_by.and_then(outward), &wraps, &planes, &cones, &mitred)?
+                {
                     if let Some(d) = pending_by {
                         closed_by.entry(line.edge).or_insert(d);
                     }
@@ -1185,16 +1288,28 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
                 }
             }
         }
+        if let Some(k) = cones.get(&fi) {
+            for u in loops.iter().flatten() {
+                let Some((va, vb)) = asm.ends(u) else { return Err(fail("edge")) };
+                let (Some(a), Some(b)) = (asm.point(va), asm.point(vb)) else { return Err(fail("vertex")) };
+                if matches!(asm.edges.get(u.edge as usize).map(|e| &e.curve), Some(Curve::Line { .. }))
+                    && a.dist(b) > q * 10.0
+                    && !k.ruling(a, b, size * 1e-6)
+                {
+                    return Err(fail(format!("face {fi} ({}): a straight edge on it would leave its surface", surface_kind(rec, fi))));
+                }
+            }
+        }
         // A curved neighbour only lost whole loops: its parameter box stands.
         let domain = if kept_whole.contains(&fi) { f.domain } else { None };
         let (nurbs, surface) = if wraps.contains_key(&fi) {
             let seam = seams.get(&fi).cloned().ok_or_else(|| fail(format!("face {fi}: its seam is not known")))?;
             (None, seam)
         } else {
-            (if movers.contains_key(&fi) { None } else { f.nurbs.clone() }, f.surface.clone())
+            (if movers.contains_key(&fi) || cones.contains_key(&fi) { None } else { f.nurbs.clone() }, f.surface.clone())
         };
         // Stretched edges leave the old form and pcurves wrong.
-        if movers.contains_key(&fi) {
+        if movers.contains_key(&fi) || cones.contains_key(&fi) {
             for u in loops.iter_mut().flatten() {
                 u.given = None;
             }
@@ -1241,6 +1356,78 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
             u.given = None;
         }
     }
+    // A stretched cone stays a cone, on its NURBS form over its new boundary. A circle new on it
+    // carries its own form, for the planes beside it; every use on the cone brings its pcurve on
+    // the cone's form, as its section edge has no closed form there.
+    for (fi, face) in rebuilt.iter_mut() {
+        // So does a stretched cylinder that gained a plane's section (its pcurve no line).
+        let sectioned = mitred.contains_key(fi)
+            && face
+                .loops
+                .iter()
+                .flatten()
+                .any(|u| asm.edges.get(u.edge as usize).is_some_and(|e| e.source.is_none() && matches!(e.curve, Curve::RationalSpline { .. })));
+        if !cones.contains_key(fi) && !sectioned {
+            continue;
+        }
+        let fi = *fi;
+        let no_form = || fail(format!("face {fi} ({}): no NURBS form over its new boundary", surface_kind(rec, fi)));
+        let frame = solidcraft_geom::brep::form::frame_of(&face.surface).ok_or_else(no_form)?;
+        for u in face.loops.iter().flatten() {
+            let edge = asm.edges.get_mut(u.edge as usize).ok_or_else(|| fail("edge"))?;
+            if edge.nurbs.is_none()
+                && edge.source.is_none()
+                && matches!(edge.curve, Curve::Circle { .. })
+                && let Some((label, _, Some((nurbs, interval)))) = solidcraft_geom::brep::form::edge(&edge.curve, edge.interval, [&frame], q * 10.0)
+            {
+                edge.curve = label;
+                edge.nurbs = Some(nurbs);
+                edge.interval = interval;
+            }
+        }
+        let boundary: Vec<Vec<(&Curve, [f64; 2], bool)>> = face
+            .loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|u| {
+                        let e = asm.edges.get(u.edge as usize)?;
+                        let iv = solidcore_ops::label::curve_interval(&e.curve, e.nurbs.as_ref(), e.interval).unwrap_or(e.interval);
+                        Some((&e.curve, iv, u.forward))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| fail("edge"))?;
+        let extent = solidcraft_geom::brep::form::extent(&face.surface, &boundary).ok_or_else(no_form)?;
+        let (nurbs, domain) = solidcraft_geom::brep::form::surface(&face.surface, extent).ok_or_else(no_form)?;
+        let on = solidcraft_geom::brep::eval::SurfaceEval::new(&nurbs).map_err(|_| no_form())?;
+        // The cone's old form may run the other way round: which side of the new one is out, by
+        // the old face's outward normal at a point of its boundary.
+        let outward = {
+            let old = asm.faces.get(fi).and_then(Option::as_ref).ok_or_else(no_form)?;
+            let old_on = solidcraft_geom::brep::eval::SurfaceEval::new(old.nurbs.as_ref().unwrap_or(&old.surface)).map_err(|_| no_form())?;
+            let e = face.loops.iter().flatten().filter_map(|u| asm.edges.get(u.edge as usize)).find(|e| e.source.is_some()).ok_or_else(no_form)?;
+            let ev = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).map_err(|_| no_form())?;
+            let p = ev.point(0.5 * (e.interval[0] + e.interval[1])).ok_or_else(no_form)?;
+            let partials = |s: &solidcraft_geom::brep::eval::SurfaceEval| {
+                let uv = s.project(p, None, size * 1e-6)?;
+                let (_, su, sv) = s.derivs(uv[0], uv[1])?;
+                Some((su, sv))
+            };
+            let ((su, sv), (tu, tv)) = (partials(&old_on).ok_or_else(no_form)?, partials(&on).ok_or_else(no_form)?);
+            cone::same_natural_side(su, sv, tu, tv) == old.natural_out
+        };
+        face.natural_out = outward;
+        for u in face.loops.iter_mut().flatten() {
+            let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
+            let pcurve = cone::fitted_pcurve(&on, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, size * 1e-6)
+                .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve", surface_kind(rec, fi))))?;
+            u.given = Some(pcurve);
+        }
+        face.nurbs = Some(nurbs);
+        face.domain = Some(domain);
+    }
     for &fi in del {
         if let Some(slot) = asm.faces.get_mut(fi) {
             *slot = None;
@@ -1269,12 +1456,14 @@ fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> b
 
 /// The straight edges [`heal`] closes mover loop `l`'s gap stretches with, between the moved
 /// corners. `None` where a loop that is all gap would be restored with a corner that stays.
+#[allow(clippy::too_many_arguments)]
 fn mover_closing(
     asm: &Assembly,
     efaces: &HashMap<u32, Vec<usize>>,
     del: &BTreeSet<usize>,
     moved: &HashMap<u32, Vec3>,
     dropped: &HashSet<u32>,
+    slid: &dyn Fn(u32) -> Vec<Vec3>,
     l: &[AUse],
     q: f64,
 ) -> Option<Vec<(Vec3, Vec3)>> {
@@ -1295,7 +1484,10 @@ fn mover_closing(
         let (va, vb) = asm.ends(l.get(k % m)?)?;
         let (a, b) = (position(asm, moved, va).ok()?, position(asm, moved, vb).ok()?);
         if is_gap(k) {
-            pending.extend([(va, a), (vb, b)].into_iter().filter(|(v, _)| !dropped.contains(v)).map(|(_, p)| p));
+            pending.extend((!dropped.contains(&va)).then_some(a));
+            pending.extend(slid(va));
+            pending.extend(slid(vb).into_iter().rev());
+            pending.extend((!dropped.contains(&vb)).then_some(b));
         } else if !pending.is_empty() {
             lines.extend(close(std::mem::take(&mut pending), a, q));
         }
@@ -1314,6 +1506,16 @@ fn round_stretch(asm: &Assembly, w: &Wrap, edge: u32, a: Vec3, b: Vec3, tol: f64
     Some((Vec3::from(c), Vec3::from(out)))
 }
 
+/// The centre and outward side of a curved edge `edge` of cone `k` that runs round it from `a` to
+/// `b`, from five samples of the edge, as [`round_stretch`] for a cylinder.
+fn cone_stretch(asm: &Assembly, k: &Cone, edge: u32, a: Vec3, b: Vec3, tol: f64) -> Option<(Vec3, Vec3)> {
+    let e = asm.edges.get(edge as usize)?;
+    let ev = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+    let [t0, t1] = e.interval;
+    let pts: Vec<Vec3> = (0..=4).map(|i| ev.point(t0 + (t1 - t0) * f64::from(i) / 4.0)).collect::<Option<_>>()?;
+    k.round_side(&pts, a, b, tol)
+}
+
 /// The neighbours of the chosen faces, classified before the healer runs; a boolean's split
 /// cylinder is merged back where it closes round ([`Gap::merged_into`]). Planes extend, a cylinder
 /// closes round (`wraps`), loses whole loops (`kept_whole`) or moves its corners (`movers`) when
@@ -1326,8 +1528,17 @@ struct Gap {
     kept_whole: HashSet<usize>,
     wraps: BTreeMap<usize, Wrap>,
     movers: BTreeMap<usize, Wrap>,
+    /// Cones that stretch across the gap as movers do ([`cone`]).
+    cones: BTreeMap<usize, Cone>,
+    /// Movers mitred to a deleted round: a curved gap edge of theirs is the round's. Where the
+    /// round goes they stretch past the mitre to the planes it ran along, which cut them at a
+    /// slant: their closing edges there are those planes' sections of them.
+    mitred: BTreeMap<usize, Wrap>,
     /// Where each gap vertex goes: the nearest corner on all of its remaining planes.
     moved: HashMap<u32, Vec3>,
+    /// For a gap corner that stays, where the corners at the other end of its gap edges along a
+    /// stretching cone go: a plane's closing edge from it reaches up to them.
+    slides: HashMap<u32, Vec<Vec3>>,
     /// Corners on a single neighbour with no corner to go to (a V notch's apex).
     dropped: HashSet<u32>,
     /// Faces merged away, each to the face it joined.
@@ -1442,6 +1653,7 @@ impl Gap {
         let mut kept_whole: HashSet<usize> = HashSet::new();
         let mut wraps: BTreeMap<usize, Wrap> = BTreeMap::new();
         let mut movers: BTreeMap<usize, Wrap> = BTreeMap::new();
+        let mut cones: BTreeMap<usize, Cone> = BTreeMap::new();
         for &f in &neighbours {
             match surf_of(rec, f) {
                 Some(Surf::Plane { n, d }) => {
@@ -1460,6 +1672,9 @@ impl Gap {
                 _ if loses_whole_loops(f) => {
                     kept_whole.insert(f);
                 }
+                Some(Surf::Cone { v, a, half, .. }) => {
+                    cones.insert(f, Cone { apex: v, axis: a, half });
+                }
                 _ => {}
             }
         }
@@ -1469,7 +1684,9 @@ impl Gap {
         let gap: Aabb3 = gap_vertices.iter().filter_map(|v| asm.point(*v)).collect();
         let near_gap = gap.inflated(gap.diagonal().max(size * 1e-3));
         let on = |p: Vec3, f: usize| {
-            planes.get(&f).is_some_and(|plane| on_plane(p, *plane, size * 1e-6)) || movers.get(&f).is_some_and(|w| w.on_wall(arr(p), size * 1e-6))
+            planes.get(&f).is_some_and(|plane| on_plane(p, *plane, size * 1e-6))
+                || movers.get(&f).is_some_and(|w| w.on_wall(arr(p), size * 1e-6))
+                || cones.get(&f).is_some_and(|k| k.on_wall(p, size * 1e-6))
         };
         let nb: Vec<(Vec3, f64)> = neighbours.iter().filter_map(|f| planes.get(f).copied()).collect();
         let mut corners: Vec<Vec3> = Vec::new();
@@ -1482,7 +1699,7 @@ impl Gap {
                         corners.push(x);
                     }
                 }
-                if movers.is_empty() {
+                if movers.is_empty() && cones.is_empty() {
                     continue;
                 }
                 // A sine, not a length: the same relative bound as the lengths' `size * 1e-6`.
@@ -1493,6 +1710,29 @@ impl Gap {
                 for w in movers.values() {
                     for x in w.line_hits(arr(p0), arr(u), size * 1e-6).into_iter().map(Vec3::from) {
                         if x.is_finite() && near_gap.contains(x) {
+                            corners.push(x);
+                        }
+                    }
+                }
+                for k in cones.values() {
+                    for x in k.line_hits(p0, u, size * 1e-6) {
+                        if near_gap.contains(x) {
+                            corners.push(x);
+                        }
+                    }
+                }
+            }
+            // Two cones stretching towards each other across a short gap (a short slot's
+            // countersink, its ends wider than the slot is long) meet before the planes beyond
+            // them: where each plane crosses the plane of their meeting.
+            for (i, (_, k)) in cones.iter().enumerate() {
+                for (_, o) in cones.iter().skip(i + 1) {
+                    let Some(mid) = k.meeting(o, size * 1e-6) else { continue };
+                    let Some((p0, u)) = solidcore_ops::cylinder_circle::plane_pair_line(arr(a.0), a.1, arr(mid.0), mid.1, 1e-6) else {
+                        continue;
+                    };
+                    for x in k.line_hits(Vec3::from(p0), Vec3::from(u), size * 1e-6) {
+                        if near_gap.contains(x) && o.on_wall(x, size * 1e-6) {
                             corners.push(x);
                         }
                     }
@@ -1546,23 +1786,89 @@ impl Gap {
                 continue;
             }
             // A face the healer did not classify at all cannot move: main's refusal.
-            if keep.iter().any(|x| !(planes.contains_key(x) || movers.contains_key(x) || wraps.contains_key(x) || kept_whole.contains(x))) {
+            if keep.iter().any(|x| {
+                !(planes.contains_key(x) || movers.contains_key(x) || cones.contains_key(x) || wraps.contains_key(x) || kept_whole.contains(x))
+            }) {
                 stuck = stuck.or_else(|| fs.iter().find(|y| del.contains(y)).copied());
                 continue;
             }
             // A corner the healer cannot move: its curved neighbours go to fillet removal.
-            if !keep.iter().all(|x| planes.contains_key(x) || movers.contains_key(x)) {
-                untaken.extend(keep.iter().copied().filter(|x| kept_whole.contains(x) || wraps.contains_key(x) || movers.contains_key(x)));
+            let stretches = |x: &usize| movers.contains_key(x) || cones.contains_key(x);
+            if !keep.iter().all(|x| planes.contains_key(x) || stretches(x)) {
+                untaken.extend(keep.iter().copied().filter(|x| kept_whole.contains(x) || wraps.contains_key(x) || stretches(x)));
                 continue;
             }
             let p = asm.point(*v).ok_or_else(|| fail("vertex"))?;
-            let best = corners.iter().filter(|c| keep.iter().all(|x| on(**c, *x))).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
+            let mut fits: Vec<Vec3> = corners.iter().copied().filter(|c| keep.iter().all(|x| on(*c, *x))).collect();
+            // A line can cross a cone twice as far either way from a corner on it (a countersink's
+            // corner between them): the corner goes the way the deleted face lay.
+            if keep.iter().any(|x| cones.contains_key(x)) {
+                let pts: Vec<Vec3> = fs
+                    .iter()
+                    .filter(|y| del.contains(y))
+                    .filter_map(|y| asm.faces.get(*y).and_then(Option::as_ref))
+                    .flat_map(|face| face.loops.iter().flatten())
+                    .filter_map(|u| asm.ends(u).and_then(|(a, _)| asm.point(a)))
+                    .collect();
+                if !pts.is_empty() {
+                    let toward = pts.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, x| s + *x) * (1.0 / pts.len() as f64);
+                    let ahead: Vec<Vec3> = fits.iter().copied().filter(|c| cone::lies_ahead(p, *c, toward)).collect();
+                    if !ahead.is_empty() {
+                        fits = ahead;
+                    }
+                }
+            }
+            let best = fits.iter().min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
             if let Some(c) = best {
                 moved.insert(*v, *c);
-            } else if keep.iter().any(|x| movers.contains_key(x)) {
-                untaken.extend(keep.iter().copied().filter(|x| movers.contains_key(x)));
+            } else if keep.iter().any(stretches) {
+                untaken.extend(keep.iter().copied().filter(stretches));
             } else if keep.len() == 1 {
                 dropped.insert(*v);
+            }
+        }
+        // Where a cone's gap corner slides away from a corner that stays, along the gap edge
+        // between them (a countersink's ruling, its foot staying on the wall below).
+        let mut slides: HashMap<u32, Vec<Vec3>> = HashMap::new();
+        // So does one at the end of a mitre between a stretching cylinder and a deleted round:
+        // the corner moves down to the plane the staying one is on.
+        let curved = |e: &u32| !matches!(asm.edges.get(*e as usize).map(|x| &x.curve), Some(Curve::Line { .. }));
+        let round = |f: &usize| del.contains(f) && matches!(surf_of(rec, *f), Some(Surf::Cylinder { .. }));
+        let mitres: Vec<u32> = efaces.iter().filter(|(e, fs)| curved(e) && fs.iter().any(round)).map(|(e, _)| *e).collect();
+        let mitred: BTreeMap<usize, Wrap> =
+            movers.iter().filter(|(m, _)| mitres.iter().any(|e| efaces.get(e).is_some_and(|fs| fs.contains(m)))).map(|(m, w)| (*m, *w)).collect();
+        let mut cone_gap_edges: Vec<u32> = efaces
+            .iter()
+            .filter(|(e, fs)| {
+                fs.iter().any(|f| del.contains(f)) && fs.iter().any(|f| cones.contains_key(f) || (mitred.contains_key(f) && mitres.contains(e)))
+            })
+            .map(|(e, _)| *e)
+            .collect();
+        cone_gap_edges.sort_unstable();
+        for e in cone_gap_edges {
+            let Some(edge) = asm.edges.get(e as usize) else { continue };
+            let [va, vb] = edge.vertices;
+            for (stay, go) in [(va, vb), (vb, va)] {
+                if moved.contains_key(&stay) || dropped.contains(&stay) {
+                    continue;
+                }
+                let Some(&c) = moved.get(&go) else { continue };
+                // Where the corner it slides to is where two cones meet, it gets there by the
+                // corner where they meet on a plane at the corner that stays (the wall below).
+                let tol = size * 1e-6;
+                let met: Vec<&Cone> = cones.values().filter(|k| k.on_wall(c, tol)).collect();
+                let stay_planes: Vec<(Vec3, f64)> = vfaces.get(&stay).into_iter().flatten().filter_map(|f| planes.get(f).copied()).collect();
+                let by = match met[..] {
+                    [k, o] => corners
+                        .iter()
+                        .copied()
+                        .filter(|x| {
+                            x.dist(c) > tol && k.on_wall(*x, tol) && o.on_wall(*x, tol) && stay_planes.iter().any(|pl| on_plane(*x, *pl, tol))
+                        })
+                        .min_by(|x, y| x.dist(c).total_cmp(&y.dist(c))),
+                    _ => None,
+                };
+                slides.entry(stay).or_default().extend(by.into_iter().chain(std::iter::once(c)));
             }
         }
         // A mover's stretched edges must stay on it: a straight one a ruling, a curved one an arc
@@ -1570,9 +1876,19 @@ impl Gap {
         let q = size * 1e-7;
         for (&m, w) in &movers {
             let Some(face) = asm.faces.get(m).and_then(Option::as_ref) else { continue };
+            let slid = |v: u32| slides.get(&v).into_iter().flatten().copied().filter(|c| w.on_wall(arr(*c), size * 1e-6)).collect::<Vec<_>>();
             let closes = face.loops.iter().all(|l| {
-                mover_closing(&asm, &efaces, del, &moved, &dropped, l, q)
-                    .is_some_and(|lines| lines.iter().all(|(a, b)| a.dist(*b) <= q * 10.0 || w.runs_along_axis(arr(*a), arr(*b), size * 1e-6)))
+                mover_closing(&asm, &efaces, del, &moved, &dropped, &slid, l, q).is_some_and(|lines| {
+                    lines.iter().all(|(a, b)| {
+                        let tol = size * 1e-6;
+                        a.dist(*b) <= q * 10.0
+                            || w.runs_along_axis(arr(*a), arr(*b), tol)
+                            || mitred.contains_key(&m)
+                                && planes.values().any(|pl| {
+                                    on_plane(*a, *pl, tol) && on_plane(*b, *pl, tol) && w.plane_section(arr(pl.0), arr(*a), arr(*b), q).is_some()
+                                })
+                    })
+                })
             });
             let fits = closes
                 && face.loops.iter().flatten().filter(|u| !gap_edge(u.edge) && corner_moves(&asm, &moved, u)).all(|u| {
@@ -1590,14 +1906,50 @@ impl Gap {
                 untaken.insert(m);
             }
         }
-        Ok(Gap { asm, efaces, neighbours, planes, kept_whole, wraps, movers, moved, dropped, merged_into, untaken, stuck })
+        // A stretching cone's closing edges must be rulings or a neighbour plane's section of it,
+        // and its stretched curved edges circles round its axis.
+        for (&m, k) in &cones {
+            let Some(face) = asm.faces.get(m).and_then(Option::as_ref) else { continue };
+            let tol = size * 1e-6;
+            let met = |a: Vec3, b: Vec3| {
+                cones
+                    .values()
+                    .filter_map(|o| k.meeting(o, tol))
+                    .any(|pl| on_plane(a, pl, tol) && on_plane(b, pl, tol) && k.section(pl.0, a, b, q).is_some())
+            };
+            let section = |a: Vec3, b: Vec3| {
+                met(a, b) || planes.values().any(|pl| on_plane(a, *pl, tol) && on_plane(b, *pl, tol) && k.section(pl.0, a, b, q).is_some())
+            };
+            let slid = |v: u32| slides.get(&v).into_iter().flatten().copied().filter(|c| k.on_wall(*c, tol)).collect::<Vec<_>>();
+            let closes = face.loops.iter().all(|l| {
+                mover_closing(&asm, &efaces, del, &moved, &dropped, &slid, l, q)
+                    .is_some_and(|lines| lines.iter().all(|(a, b)| a.dist(*b) <= q * 10.0 || k.ruling(*a, *b, tol) || section(*a, *b)))
+            });
+            let fits = closes
+                && face.loops.iter().flatten().filter(|u| !gap_edge(u.edge) && corner_moves(&asm, &moved, u)).all(|u| {
+                    let Some((va, vb)) = asm.ends(u) else { return false };
+                    let (Ok(a), Ok(b)) = (position(&asm, &moved, va), position(&asm, &moved, vb)) else { return false };
+                    if a.dist(b) <= q * 10.0 {
+                        return true;
+                    }
+                    match asm.edges.get(u.edge as usize).map(|e| &e.curve) {
+                        Some(Curve::Line { .. }) => k.ruling(a, b, tol),
+                        _ => cone_stretch(&asm, k, u.edge, a, b, tol).is_some(),
+                    }
+                });
+            if !fits {
+                untaken.insert(m);
+            }
+        }
+        Ok(Gap { asm, efaces, neighbours, planes, kept_whole, wraps, movers, cones, mitred, moved, slides, dropped, merged_into, untaken, stuck })
     }
 
     /// Whether the planar healer takes curved neighbour `f` (or the face it was merged into): a
     /// wrap, one that only loses whole loops, or a mover whose corners and edges all fit.
     fn takes(&self, f: usize) -> bool {
         let f = self.merged_into.get(&f).copied().unwrap_or(f);
-        (self.wraps.contains_key(&f) || self.kept_whole.contains(&f) || self.movers.contains_key(&f)) && !self.untaken.contains(&f)
+        (self.wraps.contains_key(&f) || self.kept_whole.contains(&f) || self.movers.contains_key(&f) || self.cones.contains_key(&f))
+            && !self.untaken.contains(&f)
     }
 }
 
@@ -3277,5 +3629,119 @@ mod tests {
         assert_eq!(rounds.len(), 2);
         let input = crate::Body::from_record(rounded.record().clone()).unwrap();
         same(&input, &[rounds[1], rounds[0], rounds[1]]);
+    }
+
+    /// A round along a bottom edge meets, in a mitre, the round on a chamfer's edge beside it.
+    /// Deleting the bottom round leaves the chamfer's round stretching down to the bottom, which
+    /// cuts it at a slant in an ellipse: the bottom face reaches round to that ellipse and every
+    /// face still meshes (the fillet removal it fell to before left a stub edge the mesher
+    /// could not close, so the bottom face went missing).
+    #[test]
+    fn deleting_a_round_mitred_to_a_chamfers_round_stretches_that_round_to_the_floor() {
+        use solidcraft_geom::Vec3Geom;
+
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+        let chamfered = chamfer(&block, &[Vec3::new(0.0, 10.0, 0.0)], 5.0).unwrap();
+        let input = fillet(&chamfered, &[Vec3::new(17.5, 0.0, 0.0), Vec3::new(2.5, 0.0, 2.5)], 1.5).unwrap();
+        let round = input.nearest_face(Vec3::new(17.5, 0.44, 0.44)).unwrap().1;
+        assert!(!input.contains(Vec3::new(8.0, 0.05, 0.05)), "the round is there before");
+
+        let healed = delete_faces(&input, &[round]).unwrap();
+        assert_eq!(healed.face_count(), input.face_count() - 1);
+        assert_eq!(healed.unmeshed_display_faces(), 0);
+        let m = healed.mesh(&crate::display_tolerance(healed.size())).unwrap();
+        for f in 0..healed.face_count() {
+            let meshed: f64 = m
+                .triangles
+                .iter()
+                .zip(&m.tri_face)
+                .filter(|(_, x)| **x as usize == f)
+                .map(|(t, _)| {
+                    let [a, b, c] = m.tri(t).unwrap();
+                    (b - a).cross(c - a).len() * 0.5
+                })
+                .sum();
+            let exact = healed.face_area(f).unwrap().unwrap();
+            assert!((meshed - exact).abs() <= 0.05 * exact.max(1.0), "face {f}: meshed {meshed} of {exact}");
+        }
+        assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
+        // The sharp corner fills along the bottom, up to where the chamfer's round, stretched down,
+        // meets the floor (x = 5 + 1.5 √2); past it the round still bounds the block.
+        assert!(healed.contains(Vec3::new(8.0, 0.05, 0.05)));
+        assert!(healed.contains(Vec3::new(20.0, 0.05, 0.05)));
+        assert!(!healed.contains(Vec3::new(6.0, 0.05, 0.05)));
+    }
+
+    /// A short slot (2.5 between its end centres, r2) countersunk 2 deep, saved and read back as a
+    /// design is: its end cones (r4 at the top) stretching round towards each other meet before
+    /// they reach the wall, on the plane halfway between them. The top and the wall never meet.
+    #[test]
+    fn deleting_a_short_countersunk_slots_strip_lets_its_end_cones_meet() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 5.0)).unwrap();
+        let mid = box_solid(Vec3::new(28.75, 18.0, -1.0), Vec3::new(31.25, 22.0, 6.0)).unwrap();
+        let ends: Vec<crate::Body> = [28.75, 31.25].iter().map(|x| cylinder(Vec3::new(*x, 20.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap()).collect();
+        let tool = ends.iter().fold(mid, |t, e| boolean(&t, e, BoolOp::Union).unwrap().unwrap());
+        let slotted = boolean(&plate, &tool, BoolOp::Cut).unwrap().unwrap();
+        let rim = crate::tangent_chain(&slotted, &[Vec3::new(30.0, 22.0, 5.0)]).unwrap();
+        let sunk = chamfer(&slotted, &rim, 2.0).unwrap();
+        let input = crate::native::decode_native_body(&crate::native::encode_native_body(&sunk).unwrap()).unwrap();
+        let strip = picked_faces(&input, &[Vec3::new(30.0, 23.0, 4.0)]);
+        let healed = delete_faces(&input, &strip).unwrap();
+        assert_eq!(healed.face_count() + 1, input.face_count());
+        assert_eq!(healed.unmeshed_faces(), 0);
+        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
+        // The strip's wedge fills, outside both cones; the countersink stays open within them.
+        assert!(healed.contains(Vec3::new(30.0, 23.9, 4.95)));
+        assert!(!healed.contains(Vec3::new(30.0, 23.5, 4.9)));
+    }
+
+    /// A plate with a slot through it, its rim countersunk 2 mm: the slot's two straight walls
+    /// (y 16 and 24) and round ends (radius 4 about x 25 and 35), and the countersink's flat
+    /// strips and end cones (45°) to the top at z 5.
+    fn countersunk_slot() -> crate::Body {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 5.0)).unwrap();
+        let mid = box_solid(Vec3::new(25.0, 16.0, -1.0), Vec3::new(35.0, 24.0, 6.0)).unwrap();
+        let ends: Vec<crate::Body> = [25.0, 35.0].iter().map(|x| cylinder(Vec3::new(*x, 20.0, -1.0), Vec3::Z, 4.0, 7.0).unwrap()).collect();
+        let tool = ends.iter().fold(mid, |t, e| boolean(&t, e, BoolOp::Union).unwrap().unwrap());
+        let slotted = boolean(&plate, &tool, BoolOp::Cut).unwrap().unwrap();
+        let rim = crate::tangent_chain(&slotted, &[Vec3::new(30.0, 24.0, 5.0)]).unwrap();
+        chamfer(&slotted, &rim, 2.0).unwrap()
+    }
+
+    /// Deleting one flat strip of a countersunk slot: its neighbours are the slot's end cones as
+    /// well as planes. The wall rises to the top, and each cone stretches round past its old end
+    /// until it meets the wall, in a hyperbola, and the top, in its circle.
+    #[test]
+    fn deleting_a_countersunk_slots_flat_strip_stretches_its_end_cones() {
+        let input = countersunk_slot();
+        let strip = picked_faces(&input, &[Vec3::new(30.0, 25.0, 4.0)]);
+        let healed = delete_faces(&input, &strip).unwrap();
+        assert_eq!(healed.face_count() + 1, input.face_count());
+        assert_eq!(healed.unmeshed_faces(), 0);
+        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        // The wedge gained: under the top, between the wall's plane (y 24) and the strip's, outside
+        // both cones. At cone radius R (height R - 1) its section is
+        // 10 (R - 4) - (π R² / 2 - 4 √(R² - 16) - R² asin(4 / R)), integrated over R from 4 to 6.
+        let section =
+            |r: f64| 10.0 * (r - 4.0) - (r * r * std::f64::consts::FRAC_PI_2 - 4.0 * (r * r - 16.0).max(0.0).sqrt() - r * r * (4.0 / r).asin());
+        let n = 20000;
+        let h = 2.0 / f64::from(n);
+        let weight = |i: u32| {
+            if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            }
+        };
+        let simpson: f64 = (0..=n).map(|i| section(4.0 + h * f64::from(i)) * weight(i)).sum();
+        let gained = simpson * h / 3.0;
+        let grew = healed.volume_at(1e-8).unwrap() - input.volume_at(1e-8).unwrap();
+        assert!((grew - gained).abs() < 1e-5, "{grew} vs {gained}");
+        // Where the strip was is material now, and the cone's hollow beyond its old end stays.
+        assert!(healed.contains(Vec3::new(30.0, 25.5, 4.9)));
+        assert!(!healed.contains(Vec3::new(26.0, 24.5, 4.9)));
     }
 }

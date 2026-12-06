@@ -48,6 +48,7 @@ pub mod bspline;
 pub mod cancel;
 pub mod cap;
 pub mod check;
+pub mod cone_gap;
 pub mod conic_projection;
 pub mod constraint;
 pub mod contact;
