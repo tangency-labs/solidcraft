@@ -68,7 +68,7 @@ struct Refresh {
 #[derive(Default)]
 pub struct EditInPlace {
     pub active: Option<PartContext>,
-    pending: Option<PartContext>,
+    pub(crate) pending: Option<PartContext>,
     /// Finish Edit is waiting for the save of the part at this file.
     finish_after_save: Option<String>,
     /// The part's own agent asked to finish the edit of the part at this file during its turn.
@@ -89,6 +89,11 @@ impl EditInPlace {
 
     pub(crate) fn refreshing_assembly_path(&self) -> Option<&str> {
         self.refresh.as_ref().map(|r| r.assembly.as_str())
+    }
+
+    /// Whether a pending `edit_in_place` open is waiting for `path` to open.
+    pub(crate) fn pending_matches(&self, path: &str) -> bool {
+        self.pending.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, path))
     }
 }
 
@@ -335,6 +340,33 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
     let Some(part) = link["file"].as_str().map(str::to_string) else {
         return Err(app.tr_label("ui.relink_not_linked").to_string());
     };
+    if crate::documents::same_path(&assembly, &part) {
+        return Err(format!("Cannot edit {} in place inside itself", file_name(&part)));
+    }
+    // Walk the active Edit in Place ancestor chain to prevent circular editing hierarchies
+    // (`A -> B -> A`) and prevent overwriting an existing tab's context from another assembly.
+    let mut visited = vec![assembly.clone()];
+    let mut cursor = app.edit_in_place.active.as_ref().map(|c| c.assembly.clone());
+    while let Some(ancestor) = cursor {
+        if crate::documents::same_path(&ancestor, &part) {
+            return Err(format!("Cannot edit {} in place while it is already an active Edit in Place ancestor", file_name(&part)));
+        }
+        if visited.iter().any(|p| crate::documents::same_path(p, &ancestor)) {
+            break;
+        }
+        visited.push(ancestor.clone());
+        cursor = crate::documents::slot_for_path(app, &ancestor).and_then(|slot| slot.edit_in_place_assembly().map(str::to_string));
+    }
+    if let Some(slot) = crate::documents::slot_for_path(app, &part) {
+        if let Some(existing_assembly) = slot.edit_in_place_assembly()
+            && !crate::documents::same_path(existing_assembly, &assembly)
+        {
+            return Err(format!("{} is already being edited in place from another assembly", file_name(&part)));
+        }
+        if slot.is_busy_for_edit_in_place() || app.file_load.holds_tab(slot.tab, Some(&part)) || app.agent_chat.is_busy_on_tab(slot.tab) {
+            return Err(format!("Finish the active edit or operation in {} before editing it in place", file_name(&part)));
+        }
+    }
     if !ask {
         // A network location not allowed yet, a missing file or one open in another SolidCraft
         // would ask or stop the open: as a command, that is its answer.
@@ -587,9 +619,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
 /// answer: a dialog or tool, a feature being computed or edited, a sketch, a prompt or Home.
 fn can_finish(app: &SolveApp) -> bool {
     !working(app)
-        && app.docs.closing.is_none()
-        && app.docs.quitting.is_none()
-        && app.docs.batch.is_none()
+        && !app.docs.save_prompt_busy()
         && app.network_prompt.is_none()
         && app.lock_prompts.is_empty()
         && !app.disk_prompt

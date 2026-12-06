@@ -1098,7 +1098,6 @@
     "document.save_row": "Gem",
     "document.save_selected": "Gem valgte",
     "document.tab_unsaved_changes": "Ikke-gemte ændringer",
-    "drawing.template_saved_as_scdwg": "Gemt som {name} (skabeloner med billeder gemmes som .scdwg)",
     "drawing_export.cancelled": "Arkeksport annulleret",
     "drawing_export.exporting": "Eksporterer ark",
     "drawing_export.progress.rows": "Tegner arkets rækker",

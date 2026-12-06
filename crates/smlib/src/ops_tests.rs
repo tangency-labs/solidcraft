@@ -564,3 +564,42 @@ fn a_setback_corner_left_open_returns_its_hole() {
     let refused = b.blend_setback(Blend::Round, &edges[..2], &[5.0; 2], &[[60.0, 40.0, 20.0]], &[8.0], 0.1);
     assert!(matches!(refused, Err(Error::CornerRefused { corner: 0 })), "{refused:?}");
 }
+
+#[test]
+fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
+    let c = cube(20.0);
+    let edge_mid = [10.0, 20.0, 20.0];
+    let (by_pt, d_pt) = c.blend_dropping(Blend::Round, Turn::Mitre, &[edge_mid], &[2.0], 0.1).unwrap();
+    let edge_idx = (0..12)
+        .find(|&i| {
+            let Ok((b, _)) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[i], &[2.0]) else { return false };
+            (volume(&b) - volume(&by_pt)).abs() < 1e-6 && b.classify_point([10.0, 19.5, 19.5]).ok() == Some(crate::PointClass::Outside)
+        })
+        .expect("an edge matching the top-front round");
+    let (by_idx, d_idx) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[edge_idx], &[2.0]).unwrap();
+    assert_eq!(d_pt, d_idx);
+    assert_close(volume(&by_idx), volume(&by_pt), 1e-9, "blend_dropping_edges");
+
+    // Repeated index takes first size and propagates dropped flags per input slot.
+    let (dup, d_dup) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[edge_idx, edge_idx], &[2.0, 3.0]).unwrap();
+    assert_eq!(d_dup.len(), 2);
+    assert_close(volume(&dup), volume(&by_pt), 1e-9, "duplicate index takes first size");
+
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let var_pt = c.fillet_variable(edge_mid, 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    let var_idx = c.fillet_variable_edge(edge_idx, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    assert_close(volume(&var_idx), volume(&var_pt), 1e-9, "fillet_variable_edge");
+    let chain_idx = c.fillet_variable_chain_edges(&[edge_idx], [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    assert_close(volume(&chain_idx), volume(&var_pt), 1e-9, "fillet_variable_chain_edges");
+
+    let sides_pt = c.chamfer_sides(&[edge_mid], 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    let sides_idx = c.chamfer_sides_edges(&[edge_idx], 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    assert_close(volume(&sides_idx), volume(&sides_pt), 1e-9, "chamfer_sides_edges");
+
+    assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[], &[]).err(), Some(Error::Argument));
+    assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[999], &[2.0]).err(), Some(Error::Argument));
+    assert_eq!(c.chamfer_sides_edges(&[], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.chamfer_sides_edges(&[999], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_variable_edge(999, [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
+}

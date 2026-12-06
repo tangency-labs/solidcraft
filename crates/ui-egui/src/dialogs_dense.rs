@@ -118,6 +118,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::CapturePosition(_) => Some("component.capture_position"),
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
+        Kind::Note(_) => Some(crate::model_notes::ADD),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -175,9 +176,9 @@ fn fillet_corner_tip() -> String {
 /// radius and narrow it only where the faces run out.
 const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
 
-/// How two rounds turn where they meet at a sharp corner edge (`turn`): swept round the edge
-/// where the rolling ball can pass it and mitred elsewhere (the default, `auto`, not sent), in a
-/// mitre, or swept round the edge.
+/// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
+/// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
+/// round the edge where the rolling ball can pass it and mitred elsewhere.
 const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.fillet_turn_mitre", "mitre"), ("ui.fillet_turn_swept", "swept")];
 
 /// Which fillet options apply together, exactly as `solid.fillet` takes them (`fillet` in
@@ -996,7 +997,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
             }
-            if crate::op_auto::op_row(host, "ex_op", operation, &mut d.op_auto) {
+            if crate::op_auto::extrude_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
             }
@@ -1006,6 +1007,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
+            enter |= crate::dialogs_new_component::name_row(d, host);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
             let Kind::Extrude {
@@ -1607,6 +1609,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     // Move/Copy of a component without Create Copy moves its placement (`dialogs_move::placements`).
     let placing = !crate::dialogs_move::placements(d).is_empty();
+    let move_constraint = if placing { crate::dialogs_move::constraint(app, d) } else { crate::dialogs_move::MoveConstraint::Free };
     let shared = placing && crate::dialogs_move::moves_shared(app, d);
     // A component just pasted is placed, not copied.
     let pasted = crate::dialogs_move::pasted(d);
@@ -1851,7 +1854,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k);
+            enter |= crate::dialogs_move::rows(host, k, &move_constraint);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
             if shared {
                 render(
@@ -2025,6 +2028,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
+        Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
@@ -3283,12 +3287,7 @@ mod tests {
     /// the design). Unavailable choices remain in the draft.
     #[test]
     fn no_reachable_fillet_option_state_is_refused_for_its_options() {
-        let refused_for_options = |e: &str| {
-            e.contains("take a constant radius")
-                || e.contains("is built for")
-                || e.contains("are built for")
-                || e.contains(solidcraft_engine::doc::SWEPT_TAKES)
-        };
+        let refused_for_options = |e: &str| e.contains("take a constant radius") || e.contains("is built for") || e.contains("are built for");
         // Each distinct command is run once.
         let ran = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let check = |h: &Harness, what: &str| {

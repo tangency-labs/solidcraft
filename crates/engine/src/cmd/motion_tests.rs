@@ -3431,6 +3431,189 @@ fn route_check_reports_the_turn_at_a_middle_anchor() {
     assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
 }
 
+/// `round` marks a corner the cable may round past at its radius. Two 10 mm legs at a right
+/// angle, rounded at R5: each span keeps 10 − 5 mm and the arc adds 5π/2, so the centreline
+/// is 10 + 5π/2 at both poses (the anchors sit on the grounded part, so the joint moves
+/// nothing). The polyline report stays as it was.
+#[test]
+fn route_check_rounds_a_marked_corner_into_the_length() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let rounded = &checked["rounded"];
+    assert_eq!(rounded["corners"], json!([1]));
+    let expected = 10.0 + 5.0 * std::f64::consts::PI / 2.0;
+    for sample in rounded["samples"].as_array().into_iter().flatten() {
+        assert_eq!(sample["result"], "fits", "{checked}");
+        assert!((sample["length_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+    assert!((rounded["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    assert!((rounded["length"]["swing_mm"].as_f64().unwrap_or(f64::NAN)).abs() < 1e-9, "{checked}");
+    assert_eq!(checked["lengths_mm"], json!([20.0, 20.0]));
+}
+
+/// Two bends share the span between them: at R4 each right-angle bend takes 4 mm of straight
+/// off each span it joins, so the shared span must hold 8 mm. At 7 mm the route is short by
+/// 1 mm and gets no length; at 8 the arcs would join tangentially with no straight between
+/// them, which the numbers cannot settle, so the pose reads unresolved; at 9 one straight mm
+/// remains. The two bends lie in different planes.
+#[test]
+fn route_check_needs_the_shared_span_to_hold_both_bends() {
+    for (shared, expected) in [(7.0, "short_span"), (8.0, "unresolved_span"), (9.0, "fits")] {
+        let mut s = arm();
+        let checked = run(
+            &mut s,
+            "route.check",
+            json!({
+                "anchors": [
+                    {"occurrence": "A", "point": [0, 0, 0]},
+                    {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                    {"occurrence": "A", "point": [10, shared, 0], "round": true},
+                    {"occurrence": "A", "point": [10, shared, 10]}
+                ],
+                "radius": 4,
+                "joint": "Turn", "from": 0, "to": 90, "samples": 2
+            }),
+        );
+        let rounded = &checked["rounded"];
+        assert_eq!(rounded["corners"], json!([1, 2]));
+        for sample in rounded["samples"].as_array().into_iter().flatten() {
+            assert_eq!(sample["result"], expected, "{checked}");
+            if expected != "fits" {
+                assert_eq!(sample["span"], 1, "{checked}");
+            }
+            if expected == "short_span" {
+                assert!((sample["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 1.0).abs() < 1e-9, "{checked}");
+            }
+        }
+        if expected == "fits" {
+            let length = 13.0 + 4.0 * std::f64::consts::PI;
+            assert!((rounded["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - length).abs() < 1e-9, "{checked}");
+        } else {
+            assert!(rounded.get("length").is_none(), "{checked}");
+        }
+    }
+}
+
+/// A corner without `round` stays on the path: only the marked corner's arc replaces its
+/// corner, and the unmarked one keeps its span whole on the end no arc takes from. The
+/// straights are 5 + 5 + 10 with the R5 arc: 20 + 5π/2.
+#[test]
+fn route_check_leaves_an_unmarked_corner_on_the_path() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]},
+                {"occurrence": "A", "point": [20, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let rounded = &checked["rounded"];
+    assert_eq!(rounded["corners"], json!([1]));
+    let expected = 20.0 + 5.0 * std::f64::consts::PI / 2.0;
+    for sample in rounded["samples"].as_array().into_iter().flatten() {
+        assert_eq!(sample["result"], "fits", "{checked}");
+        assert!((sample["length_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+}
+
+/// Every pose is judged on its own spans: over the same motion, the pose with the larger
+/// turn fits (its shorter leg is 10 mm) while the pose with the smaller turn does not (its
+/// outgoing leg is 1 mm, shorter than the 5/3 mm the arc takes off it).
+#[test]
+fn route_check_judges_each_pose_on_its_own_spans() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [-10.6, -10.8, 0]},
+                {"occurrence": "A", "point": [-10.6, -0.8, 0], "round": true},
+                {"occurrence": "B", "point": [0, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let samples = &checked["rounded"]["samples"];
+    assert_eq!(samples[0]["result"], "fits", "{checked}");
+    assert_eq!(samples[1]["result"], "short_span", "{checked}");
+    assert_eq!(samples[1]["span"], 1, "{checked}");
+    assert!((samples[1]["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6, "{checked}");
+    assert!(checked["rounded"].get("length").is_none(), "{checked}");
+}
+
+/// `round` on an end of the route, or on a corner with no radius to round at, is refused
+/// before the motion is walked.
+#[test]
+fn route_check_refuses_round_on_an_end_or_without_a_radius() {
+    let mut s = arm();
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"anchors": [
+                {"occurrence": "A", "point": [0, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 0, 0]}
+            ], "radius": 5, "joint": "Turn", "from": 0, "to": 90}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("anchor 0 is an end of the route"), "{e}");
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ], "joint": "Turn", "from": 0, "to": 90}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("anchor 1 is marked `round` with no bend radius"), "{e}");
+}
+
+/// Without a corner marked `round` the reply is the same as before, flag or no flag,
+/// including with the spare-length and clearance reports.
+#[test]
+fn route_check_without_round_replies_as_it_did() {
+    let mut s = arm();
+    let mut motion = json!({"radius": 10, "cut_length": 40, "od": 2, "against": ["A"], "joint": "Turn", "from": 0, "to": 360, "samples": 5});
+    motion["anchors"] = json!([
+        {"occurrence": "A", "point": [10, 0, 5]},
+        {"occurrence": "B", "point": [0, 15, 5]},
+        {"occurrence": "B", "point": [0, 30, 5]}
+    ]);
+    let plain = run(&mut s, "route.check", motion.clone());
+    motion["anchors"] = json!([
+        {"occurrence": "A", "point": [10, 0, 5], "round": false},
+        {"occurrence": "B", "point": [0, 15, 5], "round": false},
+        {"occurrence": "B", "point": [0, 30, 5], "round": false}
+    ]);
+    let flagged = run(&mut s, "route.check", motion);
+    assert_eq!(plain, flagged);
+    assert!(plain.get("rounded").is_none(), "{plain}");
+}
+
 #[test]
 fn route_check_refuses_what_is_no_route() {
     let mut s = arm();
@@ -3613,4 +3796,499 @@ fn route_check_clearance_stops_and_refuses_what_it_cannot_follow() {
     run(&mut s, "parameters.add", json!({"name": "reach", "expression": "30 mm"}));
     run(&mut s, "motion.study", json!({"name": "Grow", "steps": 4, "params": [{"step": 2, "name": "reach", "value": "40 mm"}]}));
     assert!(s.execute("route.check", &json!({"anchors": anchors, "od": 6, "against": ["Wall"], "study": "Grow", "samples": 3})).is_err());
+}
+
+/// A saved route keeps its anchors as the parts they sit on see them: create resolves each
+/// anchor to its part, list reads them back, edit replaces them without changing the id,
+/// delete removes the route, and each is one undo step. The route survives the document's
+/// own JSON round trip, which is what a design file saves.
+#[test]
+fn saved_routes_create_list_edit_delete_and_round_trip() {
+    let mut s = arm();
+    let made = run(
+        &mut s,
+        "route.create",
+        json!({"name": "Dress pack", "od": 6, "anchors": [
+            {"occurrence": "A", "point": [10, 0, 5]},
+            {"occurrence": "B", "point": [0, 15, 5], "round": true, "radius": 10},
+            {"occurrence": "B", "point": [0, 30, 5]}
+        ]}),
+    );
+    assert_eq!(made["name"], "Dress pack", "{made}");
+    assert_eq!(made["anchors"], 3, "{made}");
+    let id = made["route"].as_u64().unwrap();
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"].as_array().map(Vec::len), Some(1), "{listed}");
+    let route = &listed["routes"][0];
+    assert_eq!(route["od"].as_f64(), Some(6.0), "{listed}");
+    let anchors = route["anchors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(anchors.len(), 3, "{listed}");
+    for (i, anchor) in anchors.iter().enumerate() {
+        assert_eq!(anchor["state"], "at", "{listed}");
+        assert_eq!(anchor["anchor"].as_u64(), Some(i as u64), "{listed}");
+    }
+    assert_eq!(anchors[0]["occurrence"], "A:1", "{listed}");
+    assert_eq!(anchors[1]["occurrence"], "B:1", "{listed}");
+    // The design's own JSON, which a file saves, keeps the route.
+    let saved = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(saved.cable_routes.len(), 1);
+    assert_eq!(saved.cable_routes[0].id, id);
+    assert_eq!(saved.cable_routes[0].name, "Dress pack");
+    // Editing replaces the anchors and keeps the id; renaming keeps it too.
+    let edited = run(
+        &mut s,
+        "route.edit",
+        json!({"route": id, "name": "Dress pack 2", "anchors": [
+            {"occurrence": "A", "point": [10, 0, 5]},
+            {"occurrence": "B", "point": [0, 30, 5]}
+        ]}),
+    );
+    assert_eq!(edited["route"].as_u64(), Some(id), "{edited}");
+    assert_eq!(edited["name"], "Dress pack 2", "{edited}");
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"].as_array().map(Vec::len), Some(2), "{listed}");
+    // Repeating the edit does not consume the undo step for the actual change.
+    let undo = s.undo.len();
+    run(&mut s, "route.edit", json!({"route": id, "name": "Dress pack 2", "od": 6}));
+    assert_eq!(s.undo.len(), undo);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "route.list", json!({})), json!({"routes": [route]}));
+    run(&mut s, "edit.redo", json!({}));
+    // One undo step each way.
+    let undo = s.undo.len();
+    run(&mut s, "route.delete", json!({"route": "Dress pack 2"}));
+    assert!(run(&mut s, "route.list", json!({}))["routes"].as_array().is_some_and(|routes| routes.is_empty()));
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "route.list", json!({}))["routes"].as_array().map(Vec::len), Some(1));
+}
+
+/// A saved route checks as its own anchors do: the reply is the same as the same anchors
+/// given to `route.check` directly. The route's own outside diameter stands in when the call
+/// leaves `od` out.
+#[test]
+fn a_saved_route_checks_as_its_anchors_do() {
+    let mut s = arm();
+    let anchors = json!([
+        {"occurrence": "A", "point": [0, 0, 0]},
+        {"occurrence": "A", "point": [10, 0, 0], "round": true, "radius": 5},
+        {"occurrence": "A", "point": [10, 10, 0]}
+    ]);
+    run(&mut s, "route.create", json!({"anchors": anchors, "od": 2}));
+    let motion = json!({"od": 2, "against": ["A"], "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let mut ad_hoc_params = motion.clone();
+    ad_hoc_params["anchors"] = anchors;
+    let ad_hoc = run(&mut s, "route.check", ad_hoc_params);
+    let mut by_route = motion.clone();
+    by_route["route"] = json!("Route1");
+    let by_route = run(&mut s, "route.check", by_route);
+    assert_eq!(ad_hoc, by_route);
+    // The saved od stands in when the call leaves it out.
+    let mut without_od = json!({"route": "Route1", "against": ["A"], "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let checked = run(&mut s, "route.check", without_od.clone());
+    assert!(checked["clearance"].is_object(), "{checked}");
+    without_od["route"] = json!(999999);
+    assert!(s.execute("route.check", &without_od).is_err());
+    // Give both, or neither, is refused.
+    let both = json!({"route": "Route1", "anchors": [{"occurrence": "A", "point": [0, 0, 0]}, {"occurrence": "A", "point": [10, 0, 0]}], "joint": "Turn", "from": 0, "to": 90});
+    let e = s.execute("route.check", &both).unwrap_err().to_string();
+    assert!(e.contains("not both"), "{e}");
+    let neither = json!({"joint": "Turn", "from": 0, "to": 90});
+    let e = s.execute("route.check", &neither).unwrap_err().to_string();
+    assert!(e.contains("give `anchors`"), "{e}");
+}
+
+/// Saved OD is metadata for a clearance call, not an implicit request for clearance.
+#[test]
+fn saved_route_od_only_supplies_clearance_against_requested_parts() {
+    let mut s = arm();
+    let anchors = json!([{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}]);
+    let made = run(&mut s, "route.create", json!({"anchors": anchors, "od": 6}));
+    let mut check = json!({"route": made["route"], "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let length_only = run(&mut s, "route.check", check.clone());
+    assert!(length_only.get("clearance").is_none(), "{length_only}");
+    let err = |s: &mut Session, params: &Value| {
+        let e = s.execute("route.check", params).unwrap_err().to_string();
+        assert!(e.contains("give `od` and `against` together"), "{e}");
+    };
+    let mut explicit = check.clone();
+    explicit["od"] = json!(6);
+    err(&mut s, &explicit);
+    explicit.as_object_mut().unwrap().remove("route");
+    explicit["anchors"] = anchors;
+    err(&mut s, &explicit);
+    check["against"] = json!(["A"]);
+    assert!(run(&mut s, "route.check", check.clone())["clearance"].is_object());
+    run(&mut s, "route.edit", json!({"route": made["route"], "name": "Dress pack"}));
+    assert!(run(&mut s, "route.check", check.clone())["clearance"].is_object());
+    s.param_check = crate::schema::ParamCheck::Strict;
+    run(&mut s, "route.edit", json!({"route": made["route"], "od": null}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["od"].is_null(), "{listed}");
+    err(&mut s, &check);
+    check["od"] = json!(6);
+    assert!(run(&mut s, "route.check", check)["clearance"].is_object());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "route.list", json!({}))["routes"][0]["od"].as_f64(), Some(6.0));
+}
+
+/// A route must name the actual copy of a nested part. A list entry has the exact path and
+/// bend inputs needed to write its anchors back without losing that identity.
+#[test]
+fn saved_route_requires_exact_nested_paths_and_lists_round_trip_inputs() {
+    let mut s = arm();
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Guide", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = occ(&s, "Frame");
+    let guide = occ(&s, "Guide");
+    let copies = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Frame"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    let second = copies["occurrences"][0].as_u64().unwrap();
+    let mut anchors = json!([
+        {"occurrence": "root", "point": [40, 0, 0]},
+        {"occurrence": "Guide:1", "point": [50, 0, 0], "radius": 3, "round": true},
+        {"occurrence": [second, guide], "point": [50, 10, 0]}
+    ]);
+    for shorthand in [json!("Guide:1"), json!(guide)] {
+        anchors[1]["occurrence"] = shorthand;
+        let e = s.execute("route.create", &json!({"anchors": anchors})).unwrap_err().to_string();
+        assert!(e.contains("multiple placements") && e.contains("full occurrence path"), "{e}");
+    }
+    // The ad-hoc name still follows the first placement, as it did before saved routes.
+    let mut check = json!({"anchors": anchors, "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    check["anchors"][1]["occurrence"] = json!("Guide:1");
+    let legacy = run(&mut s, "route.check", check.clone());
+    check["anchors"][1]["occurrence"] = json!([frame, guide]);
+    assert_eq!(legacy, run(&mut s, "route.check", check));
+    anchors[1]["occurrence"] = json!([second, guide]);
+    let made = run(&mut s, "route.create", json!({"anchors": anchors}));
+    let listed = run(&mut s, "route.list", json!({}));
+    let rows = listed["routes"][0]["anchors"].as_array().unwrap();
+    assert_eq!(rows[0]["path"], json!([]));
+    assert_eq!(rows[1]["path"], json!([second, guide]));
+    assert_eq!(rows[1]["occurrence"], "Guide:1");
+    assert_eq!(rows[1]["radius"].as_f64(), Some(3.0));
+    assert_eq!(rows[1]["round"], true);
+    let mut round_trip: Vec<_> =
+        rows.iter().map(|row| json!({"occurrence": row["path"], "point": row["at"], "radius": row["radius"], "round": row["round"]})).collect();
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let before = s.doc.cable_routes[0].clone();
+    run(&mut s, "route.edit", json!({"route": made["route"], "anchors": round_trip}));
+    assert_eq!(s.doc.cable_routes[0], before);
+    round_trip[1]["occurrence"] = json!(guide);
+    let e = s.execute("route.edit", &json!({"route": made["route"], "anchors": round_trip})).unwrap_err().to_string();
+    assert!(e.contains("full occurrence path"), "{e}");
+    assert_eq!(s.doc.cable_routes[0], before);
+}
+
+/// A component name does not name one of its top-level copies. A saved route must not
+/// attach to the first copy and mask that choice by showing the supplied world point.
+#[test]
+fn saved_route_requires_one_placement_for_a_component_name() {
+    let mut s = arm();
+    let copies = run(&mut s, "solid.pattern.rectangular", json!({"components": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    let copy = copies["occurrences"][0].as_u64().unwrap();
+    let name = s.occurrence_placement(&[copy]).unwrap().name;
+    let mut anchors = json!([
+        {"occurrence": [], "point": [0, 0, 0]},
+        {"occurrence": "B", "point": [50, 30, 5]}
+    ]);
+    let e = s.execute("route.create", &json!({"anchors": anchors})).unwrap_err().to_string();
+    assert!(e.contains("full occurrence path"), "{e}");
+    assert!(s.doc.cable_routes.is_empty());
+    // The old ad-hoc shorthand still means the first placement.
+    let ad_hoc =
+        |s: &mut Session, anchors: &Value| run(s, "route.check", json!({"anchors": anchors, "joint": "Turn", "from": 0, "to": 90, "samples": 2}));
+    let legacy = ad_hoc(&mut s, &anchors);
+    let first = occ(&s, "B");
+    anchors[1]["occurrence"] = json!([first]);
+    assert_eq!(legacy, ad_hoc(&mut s, &anchors));
+
+    anchors[1]["occurrence"] = json!([copy]);
+    let made = run(&mut s, "route.create", json!({"anchors": anchors}));
+    let route = &made["route"];
+    let before = s.doc.cable_routes[0].clone();
+    let undo = s.undo.len();
+    for selector in [json!(copy), json!(copy.to_string()), json!(name)] {
+        anchors[1]["occurrence"] = selector;
+        run(&mut s, "route.edit", json!({"route": route, "anchors": anchors}));
+        assert_eq!(s.doc.cable_routes[0], before);
+    }
+    anchors[1]["occurrence"] = json!("B");
+    let e = s.execute("route.edit", &json!({"route": route, "anchors": anchors})).unwrap_err().to_string();
+    assert!(e.contains("full occurrence path"), "{e}");
+    assert_eq!(s.doc.cable_routes[0], before);
+    assert_eq!(s.undo.len(), undo);
+
+    run(&mut s, "timeline.suppress", json!({"feature": copies["feature"], "suppressed": true}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["reason"], "path");
+    anchors[1]["occurrence"] = json!(copy);
+    let e = s.execute("route.edit", &json!({"route": route, "anchors": anchors})).unwrap_err().to_string();
+    assert!(e.contains("no active occurrence"), "{e}");
+    anchors[1]["occurrence"] = json!("B");
+    anchors[1]["point"] = json!([0, 30, 5]);
+    run(&mut s, "route.edit", json!({"route": route, "anchors": anchors}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["path"], json!([first]));
+}
+
+/// The world point is on the shown part, so capturing a pending move does not add its offset
+/// to an anchor a second time.
+#[test]
+fn saved_route_anchor_authors_on_a_shown_move_before_capture() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Guide", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Guide:1", "translate": [50, 0, 0], "capture": false}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "Guide:1", "point": [52, 1, 2]}, {"occurrence": "root", "point": [60, 1, 2]}]}));
+    assert_eq!(s.doc.cable_routes[0].anchors[0].point, Vec3::new(2.0, 1.0, 2.0));
+    let before = run(&mut s, "route.list", json!({}));
+    assert_eq!(before["routes"][0]["anchors"][0]["at"], json!([52.0, 1.0, 2.0]));
+    run(&mut s, "component.capture_position", json!({}));
+    assert_eq!(before, run(&mut s, "route.list", json!({})));
+}
+
+/// A preview that only moves a placement poses no joint, but its result still has the
+/// cable routes: the lines it shows ride the moved part, instead of staying at the
+/// committed placement beside the body the preview moved.
+#[test]
+fn a_placement_only_preview_moves_its_route_lines() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Guide", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Guide:1", "translate": [50, 0, 0]}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "Guide:1", "point": [52, 1, 2]}, {"occurrence": "root", "point": [60, 1, 2]}]}));
+    let preview =
+        s.preview_visible_world(&[("occurrence.align".into(), json!({"occurrence": "Guide:1", "from": [52, 0, 0], "to": [102, 0, 0]}))]).unwrap();
+    let routes = preview.routes.expect("the preview resolves its routes");
+    let (name, points) = routes.first().map(|(name, points)| (name.as_str(), points[0])).unwrap();
+    assert_eq!((name, points), ("Route1", Vec3::new(102.0, 1.0, 2.0)), "the line follows the moved part");
+}
+
+/// A keyed study can suppress a placement that was readable in the base model. Saved checks
+/// must revalidate anchors on each keyed pose rather than report a partial route.
+#[test]
+fn saved_route_rejects_an_anchor_lost_in_a_keyed_study() {
+    let mut s = arm();
+    run(&mut s, "component.create", json!({"name": "Guide"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pattern =
+        run(&mut s, "solid.pattern.rectangular", json!({"name": "Guides", "components": ["Guide"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    let copy = pattern["occurrences"][0].as_u64().unwrap();
+    run(&mut s, "config.configure", json!({"features": ["Guides"]}));
+    run(&mut s, "config.row", json!({"name": "On", "values": {"suppress:Guides": false}}));
+    run(&mut s, "config.row", json!({"name": "Off", "values": {"suppress:Guides": true}}));
+    run(&mut s, "config.activate", json!({"row": "On"}));
+    run(&mut s, "motion.study", json!({"name": "Fold", "steps": 2, "configs": [{"step": 0, "config": "On"}, {"step": 2, "config": "Off"}]}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": [copy], "point": [50, 0, 0]}, {"occurrence": "root", "point": [60, 0, 0]}]}));
+    let before = s.doc.clone();
+    let e = s.execute("route.check", &json!({"route": "Route1", "study": "Fold", "samples": 3})).unwrap_err().to_string();
+    assert!(e.contains("route `Route1` anchor 0 is broken") && e.contains("occurrence path"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
+}
+
+/// A route-only edit between steps of a keyed study keeps the study's retained baseline:
+/// stepping back still returns the parameter the study set, instead of re-capturing the
+/// study-modified state as the new baseline. A model edit between steps still discards it.
+#[test]
+fn a_route_edit_between_keyed_study_steps_keeps_the_baseline() {
+    let reach = |s: &mut Session| {
+        let listed = s.execute("parameters.list", &json!({})).unwrap();
+        listed["parameters"].as_array().unwrap().iter().find(|p| p["name"] == "reach").and_then(|p| p["value"].as_f64()).unwrap_or(f64::NAN)
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "30 mm"}));
+    run(&mut s, "solid.box", json!({"length": "reach", "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "root", "point": [0, 0, 1]}, {"occurrence": "root", "point": [5, 0, 1]}]}));
+    run(&mut s, "motion.study", json!({"name": "Scan", "steps": 2, "params": [{"step": 2, "name": "reach", "value": "40 mm"}]}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+
+    // A rename, a creation and a deletion each keep the baseline: step 0 returns the
+    // parameter the study changed, and the edit itself survives the step back.
+    run(&mut s, "route.edit", json!({"route": "Route1", "name": "Dress pack"}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 30.0);
+    assert_eq!(s.doc.cable_routes[0].name, "Dress pack");
+
+    let second =
+        run(&mut s, "route.create", json!({"anchors": [{"occurrence": "root", "point": [0, 0, 1]}, {"occurrence": "root", "point": [5, 0, 1]}]}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+    run(&mut s, "route.delete", json!({"route": second["name"].as_str().unwrap()}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 30.0);
+    assert_eq!((s.doc.cable_routes.len(), s.doc.cable_routes[0].name.as_str()), (1, "Dress pack"), "the step back kept the deletion");
+
+    // A model edit is not a route-only change: the pre-study baseline is discarded, so the
+    // step back does not revert the edit, and the study-modified value stands.
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+    run(&mut s, "parameters.add", json!({"name": "spare", "expression": "1 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 40.0);
+    assert!(
+        run(&mut s, "parameters.list", json!({}))["parameters"].as_array().unwrap().iter().any(|p| p["name"] == "spare"),
+        "the step back kept the model edit"
+    );
+}
+
+/// Corrupt stored counts or bends are not valid polylines, even when a call supplies a radius.
+#[test]
+fn saved_route_rejects_malformed_bends_before_drawing_or_checking_them() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "root", "point": [0, 0, 0]},
+            {"occurrence": "root", "point": [10, 0, 0], "round": true, "radius": 5},
+            {"occurrence": "root", "point": [10, 10, 0]}
+        ]}),
+    );
+    let original = s.doc.cable_routes[0].anchors.clone();
+    let check = json!({"route": "Route1", "radius": 2, "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let checked = run(&mut s, "route.check", check.clone());
+    assert_eq!(checked["turns"][0]["radius_mm"].as_f64(), Some(5.0), "{checked}");
+    for (index, r, round, reason) in [
+        (1, None, true, "no bend radius"),
+        (1, Some(f64::NAN), true, "must be above 0"),
+        (1, Some(-1.0), false, "must be above 0"),
+        (0, Some(5.0), true, "end of the route"),
+    ] {
+        let a = &mut s.doc_mut().cable_routes[0].anchors;
+        a.clone_from(&original);
+        a[index].round = round;
+        a[index].radius = r;
+        let e = s.execute("route.check", &check).unwrap_err().to_string();
+        assert!(e.contains(reason), "{e}");
+        assert!(s.shown_routes().is_empty());
+    }
+    for count in [1, 65] {
+        s.doc_mut().cable_routes[0].anchors = vec![original[0].clone(); count];
+        let e = s.execute("route.check", &check).unwrap_err().to_string();
+        assert!(e.contains("2…64 anchors"), "{e}");
+        assert!(s.shown_routes().is_empty());
+    }
+}
+
+/// A route whose part is deleted keeps every anchor and names the broken one: `route.list`
+/// reports it broken with its reason, and `route.check` refuses to walk a truncated route.
+/// Undoing the deletion repairs the route.
+#[test]
+fn a_deleted_part_breaks_the_routes_anchor_until_undo() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A", "point": [10, 0, 5]},
+            {"occurrence": "B", "point": [0, 15, 5]},
+            {"occurrence": "B", "point": [0, 30, 5]}
+        ]}),
+    );
+    run(&mut s, "component.delete", json!({"component": "B"}));
+    let listed = run(&mut s, "route.list", json!({}));
+    let anchors = listed["routes"][0]["anchors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(anchors[0]["state"], "at", "{listed}");
+    for broken in &anchors[1..] {
+        assert_eq!(broken["state"], "broken", "{listed}");
+        assert_eq!(broken["reason"], "path", "{listed}");
+    }
+    let e = s.execute("route.check", &json!({"route": "Route1", "joint": "Turn", "from": 0, "to": 90})).unwrap_err().to_string();
+    assert!(e.contains("route `Route1` anchor 1 is broken"), "{e}");
+    run(&mut s, "edit.undo", json!({}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["anchors"].as_array().is_some_and(|anchors| anchors.iter().all(|anchor| anchor["state"] == "at")), "{listed}");
+}
+
+/// A relink that re-sources a linked design keeps every host id while the geometry under them
+/// changes; the anchor's pinned source fingerprint catches it. Two source files sharing
+/// their ids, as the relink's tree sync reuses them: the route's anchor on the nested part
+/// breaks with the source reason until it is re-attached.
+#[test]
+fn a_resourced_link_breaks_the_routes_anchor() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-route-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source.sc");
+    run(&mut s_from(&source, 10), "file.save", json!({"path": source}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": source, "structure": true}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "NestedPart:1", "point": [5, 5, 5]},
+            {"occurrence": "NestedPart:1", "point": [8, 5, 5]}
+        ]}),
+    );
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["state"], "at", "{listed}");
+    // A different source, its parts sharing the first one's ids, replaces the link under the
+    // same host component: every path and component id stays, the geometry changes.
+    let other = dir.join("other.sc");
+    run(&mut s_from(&other, 17), "file.save", json!({"path": other}));
+    run(&mut s, "component.relink", json!({"component": "source", "path": other, "structure": true}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["state"], "broken", "{listed}");
+    assert_eq!(listed["routes"][0]["anchors"][1]["reason"], "source", "{listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    /// A source design with one nested part, its box `size` mm long, named for the file it
+    /// becomes: two sources differ in their box and in their name, so in their fingerprint.
+    fn s_from(path: &std::path::Path, size: i64) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "file.new", json!({"name": path.file_stem().unwrap().to_string_lossy()}));
+        run(&mut s, "component.create", json!({"name": "NestedPart"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": size, "width": 4, "height": 6, "body_name": "ChildBox"}));
+        s
+    }
+}
+
+/// What the view draws of a saved route: the centreline at the pose the world shows — its
+/// marked corner's arc where the bend fits there, the anchors' own polyline where none is
+/// marked — while a route with a broken anchor is left out entirely, for a partial line
+/// would stand for a part of the route the design no longer has.
+#[test]
+fn shown_routes_draw_the_rounded_centreline_of_the_pose() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A", "point": [0, 0, 0]},
+            {"occurrence": "A", "point": [10, 0, 0], "round": true, "radius": 5},
+            {"occurrence": "A", "point": [10, 10, 0]}
+        ]}),
+    );
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Plain", "anchors": [{"occurrence": "A", "point": [0, 0, 0]}, {"occurrence": "B", "point": [0, 20, 0]}]}),
+    );
+    let shown = s.shown_routes();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    // The rounded route: the anchor, where the arc leaves the span, its 16 points, the far
+    // anchor — 19 in all, the arc's middle at the R5 quarter circle's halfway.
+    let (name, line) = &shown[0];
+    assert_eq!(name, "Route1", "{shown:?}");
+    assert_eq!(line.len(), 19, "{line:?}");
+    assert_eq!(line[1], Vec3::new(5.0, 0.0, 0.0), "{line:?}");
+    let middle = line[9];
+    assert!((middle.x - (5.0 + 5.0 / std::f64::consts::SQRT_2)).abs() < 1e-9, "{line:?}");
+    assert!((middle.y - (5.0 - 5.0 / std::f64::consts::SQRT_2)).abs() < 1e-9, "{line:?}");
+    // The plain route: just its two anchors.
+    assert_eq!(shown[1].0, "Plain", "{shown:?}");
+    assert_eq!(shown[1].1, vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 20.0, 0.0)], "{shown:?}");
+    // A broken anchor keeps the route out of the view until it is repaired.
+    run(&mut s, "component.delete", json!({"component": "B"}));
+    assert_eq!(s.shown_routes().len(), 1, "{:?}", s.shown_routes());
+    assert_eq!(s.shown_routes()[0].0, "Route1");
 }
