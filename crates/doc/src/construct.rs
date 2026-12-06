@@ -487,6 +487,13 @@ fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<
     }
 }
 
+/// The body and edge index a saved edge reference (`at`, `name`) finds, the way the feature
+/// itself finds it; `None` when it finds none. A dialog editing the feature shows this edge
+/// picked, so it lights up again (#26900).
+pub fn saved_edge(st: &ModelState, at: Vec3, name: &Option<String>) -> Option<(String, usize)> {
+    edge_pick(st, at, name).ok().map(|(b, i, _)| (b.name.clone(), i))
+}
+
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
     let mut named = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit)));
     let first = named.next()?;
@@ -1394,6 +1401,18 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
         ));
     }
     Ok(Some((order, closed)))
+}
+
+/// The edges of `b` that a Plane or Point Along Path with Tangent chain on runs along from its
+/// edge `edge`: the whole smooth chain through it, as the saved plane or point walks it, or
+/// `edge` alone where the path is that one edge (a lone edge, a chain through an intersection
+/// edge) or the chain cannot be walked (it branches, or the kernel cannot walk it), which the
+/// plane refuses. The dialog lights these up as the path (#26900).
+pub fn along_path_chain(b: &ModelBody, edge: usize) -> Vec<usize> {
+    match chain_order(b, edge) {
+        Ok(Some((order, _))) => order.into_iter().map(|(e, _)| e).collect(),
+        _ => vec![edge],
+    }
 }
 
 /// The point and unit tangent a fraction `t` (0…1) of the way along `path`: by exact arc length

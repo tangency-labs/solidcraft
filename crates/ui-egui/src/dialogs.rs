@@ -948,6 +948,8 @@ pub struct Dialog {
     pub(crate) list_hover: Option<(usize, Sel)>,
     /// Shell feedback is derived from the picks, never saved as additional face references.
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
+    /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
+    path_chain: std::cell::RefCell<Option<PathChain>>,
     pick_listing: std::cell::RefCell<Option<std::sync::Arc<pick_list::Listing>>>,
     /// An extrude Press Pull opened with nothing selected: its first pick may be a curved face or
     /// an edge, which reopens Press Pull on it (an offset or a fillet).
@@ -994,6 +996,14 @@ struct ShellChain {
     revision: u64,
     picks: Vec<Sel>,
     faces: std::sync::Arc<[Sel]>,
+}
+
+/// [`Dialog::path_chain`] for one pick of one model.
+#[derive(Clone, Debug)]
+struct PathChain {
+    revision: u64,
+    pick: Sel,
+    edges: std::sync::Arc<[Sel]>,
 }
 
 /// Pin the pre-edit model so Cancel never depends on the shared cache retaining it.
@@ -1336,6 +1346,7 @@ impl Dialog {
             listed: None,
             list_hover: None,
             shell_chain: Default::default(),
+            path_chain: Default::default(),
             pick_listing: Default::default(),
             press_pull: false,
             op_auto: Default::default(),
@@ -2438,8 +2449,46 @@ impl Dialog {
         Some(faces)
     }
 
+    /// The other edges a Plane or Point Along Path runs along when its Tangent chain is on: the
+    /// rest of the picked edge's chain, as the plane walks it
+    /// ([`solidcraft_engine::doc::construct::along_path_chain`]), so the whole path lights up, not
+    /// only the edge picked (#26900). They are never added to the input.
+    fn path_chain_edges(&self, s: &Session) -> Option<std::sync::Arc<[Sel]>> {
+        if !matches!(self.kind, Kind::PathPlane { chain: true, .. } | Kind::Construct { chain: Some(true), .. }) {
+            return None;
+        }
+        let pick = self.inputs.first()?.items.first()?;
+        let Sel::Edge { body, index, .. } = pick else { return None };
+        if let Ok(cache) = self.path_chain.try_borrow()
+            && let Some(kept) = cache.as_ref()
+            && kept.revision == s.revision
+            && kept.pick == *pick
+        {
+            return Some(kept.edges.clone());
+        }
+        let state = crate::open_meshing::session_world(s);
+        let b = state.body(body)?;
+        let m = b.mesh();
+        let edges: std::sync::Arc<[Sel]> = solidcraft_engine::doc::construct::along_path_chain(b, *index)
+            .into_iter()
+            .filter(|i| i != index)
+            .filter_map(|i| m.edges.get(i).map(|e| Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) }))
+            .collect();
+        if let Ok(mut cache) = self.path_chain.try_borrow_mut() {
+            *cache = Some(PathChain { revision: s.revision, pick: pick.clone(), edges: edges.clone() });
+        }
+        Some(edges)
+    }
+
     pub(crate) fn highlighted(&self, s: &Session) -> Vec<Sel> {
-        self.shell_faces(s).map_or_else(|| self.items(), |faces| faces.to_vec())
+        if let Some(faces) = self.shell_faces(s) {
+            return faces.to_vec();
+        }
+        let mut items = self.items();
+        if let Some(edges) = self.path_chain_edges(s) {
+            items.extend(edges.iter().cloned());
+        }
+        items
     }
 
     pub fn highlight_key(&self) -> u64 {
@@ -11819,6 +11868,20 @@ pub(crate) fn pt_expr(p: &solidcraft_engine::doc::PointExpr) -> Value {
 
 /// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
 /// before the feature, so its references show on the geometry they refer to.
+/// The edge a saved Plane or Point Along Path reopens with picked: the edge the feature finds by
+/// its saved reference, so it (and with Tangent chain on, its whole chain) lights up as when it
+/// was picked (#26900). The saved reference in `extra["path"]` is still what is sent until
+/// another edge is picked. A reference that finds no edge keeps an empty pick in its place.
+fn saved_path_pick(st: &solidcraft_engine::doc::ModelState, at: Vec3, name: &Option<String>) -> Sel {
+    match solidcraft_engine::doc::construct::saved_edge(st, at, name) {
+        Some((body, index)) => {
+            let point = st.body(&body).and_then(|b| b.mesh().edges.get(index).map(|e| polyline_mid(e))).unwrap_or(at);
+            Sel::Edge { body, index, point }
+        }
+        None => Sel::Edge { body: String::new(), index: 0, point: at },
+    }
+}
+
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
@@ -12957,7 +13020,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
                     d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
-                    (Sel::Edge { body: String::new(), index: 0, point: *at }, None)
+                    (saved_path_pick(&st, *at, name), None)
                 }
                 _ => return None,
             };
@@ -12977,7 +13040,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
                     d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
-                    Sel::Edge { body: String::new(), index: 0, point: *at }
+                    saved_path_pick(&st, *at, name)
                 }
                 _ => return None,
             };
