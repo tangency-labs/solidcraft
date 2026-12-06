@@ -2538,6 +2538,9 @@ impl Surface {
                     set_start_param(&mut solutions, ii, axis, other)?;
                 }
             }
+            // a start moved onto another start (both ends of a surface closed over part of
+            // the drop domain were solutions) would trace the same UV curve twice
+            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
             start.uv_pd[0] = start_uv(&solutions, 0)?;
         }
 
