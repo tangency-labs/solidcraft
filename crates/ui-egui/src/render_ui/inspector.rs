@@ -1,6 +1,5 @@
 //! Inspector content for the selected Render item.
 use super::{RenderSelection, environment, inspector, library, light, setups, shot, wear};
-use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use inspector::selection_appearance;
 
@@ -48,17 +47,6 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
             selection_appearance::footer(app, ui, stacked);
         });
         crate::scenario::publish_rect("render:appearance-footer", band.response.rect);
-    } else if *selection == RenderSelection::Output {
-        let labels =
-            [tr!(app, "cmd.render_start").to_owned(), tr!("render.batch_all_shots", count = &app.session.doc.render.setups.len().to_string())];
-        let stacked = ui_kit::icon_label_width(ui, &labels[0], Some("play"), true)
-            + ui.spacing().item_spacing.x
-            + ui_kit::icon_label_width(ui, &labels[1], Some("play"), false)
-            > ui.available_width();
-        ui_kit::Panel::pinned_footer(ui, "render_output_footer", if stacked { 2 } else { 1 }, |ui| {
-            output_actions(app, ui, labels, stacked);
-            crate::scenario::publish_rect("render:output-footer", ui.min_rect());
-        });
     }
     let footer = (available_height - ui.available_height()).max(0.0);
     let kind = kind(selection);
@@ -98,30 +86,6 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
             crate::scenario::publish_rect(&format!("render:editor:{kind}"), response.response.rect);
         });
     crate::panel_runtime::report_content_extent(ui, top, scroll.content_size.y + footer, false);
-}
-
-fn output_actions(app: &mut SolveApp, ui: &mut egui::Ui, labels: [String; 2], stacked: bool) {
-    let draw = |ui: &mut egui::Ui| {
-        for ((id, target), label) in [("render.start", "render:output:render"), ("render.batch", "render:output:all-shots")].into_iter().zip(labels) {
-            let ready = super::ribbon::action_ready(app, id);
-            let primary = id == "render.start";
-            let response = if ui_kit::icon_label_width(ui, &label, Some("play"), primary) > ui.available_width() {
-                ui_kit::icon_action(ui, &label, "play", ready.is_ok(), false)
-            } else {
-                ui_kit::icon_label_action(ui, &label, Some("play"), ready.is_ok(), primary)
-            };
-            let response = if let Err(reason) = ready { response.backing_on_disabled_hover_text(reason) } else { response };
-            crate::scenario::publish_target(target, response.rect);
-            if response.clicked() {
-                app.start(id);
-            }
-        }
-    };
-    if stacked {
-        ui.vertical(draw);
-    } else {
-        ui.horizontal_wrapped(draw);
-    }
 }
 
 fn kind(selection: &RenderSelection) -> &'static str {

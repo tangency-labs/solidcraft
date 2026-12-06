@@ -6,6 +6,130 @@ use serde_json::json;
 use solidcraft_engine::render::job::Phase;
 use solidcraft_engine::{CommandInfo, CommandSpec};
 
+fn selected_penumbra(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        super::penumbra::selected(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PausedSource {
+    job: solidcraft_engine::render::job::JobId,
+    document: std::sync::Weak<solidcraft_engine::doc::Document>,
+    model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    moves: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    shot: String,
+    camera: solidcraft_viewport::Camera,
+    visual: serde_json::Value,
+}
+
+impl PausedSource {
+    fn capture(app: &SolveApp, job: solidcraft_engine::render::job::JobId) -> Self {
+        Self {
+            job,
+            document: std::sync::Arc::downgrade(&app.session.doc),
+            model: std::sync::Arc::downgrade(&app.session.model.state()),
+            moves: app.session.pending_moves.clone(),
+            shot: app.render_workspace.view.name.clone(),
+            camera: app.cam,
+            visual: final_visual(app),
+        }
+    }
+
+    fn matches(&self, app: &SolveApp) -> bool {
+        std::sync::Weak::ptr_eq(&self.document, &std::sync::Arc::downgrade(&app.session.doc))
+            && std::sync::Weak::ptr_eq(&self.model, &std::sync::Arc::downgrade(&app.session.model.state()))
+            && self.moves == app.session.pending_moves
+            && self.shot == app.render_workspace.view.name
+            && self.camera == app.cam
+            && self.visual == final_visual(app)
+    }
+}
+
+fn pausable_handle(app: &SolveApp) -> Option<solidcraft_engine::render::job::JobHandle> {
+    // Batch owns its own serial progression. Do not make a per-image pause
+    // masquerade as pausing an entire batch or its following shots.
+    if app.session.render_queue_state().waiting > 0 {
+        return None;
+    }
+    let job = app.render_workspace.view.job?;
+    app.session.render_job_handle(job).ok().filter(|h| h.can_pause())
+}
+
+pub(super) fn pause_control(app: &SolveApp, ui: &mut egui::Ui) -> Option<bool> {
+    let status = pausable_handle(app).and_then(|h| h.status().ok())?;
+    if !matches!(status.progress.phase, Phase::Queued | Phase::Preparing | Phase::Running | Phase::Encoding) {
+        return None;
+    }
+    let pause = !status.pause_requested;
+    let label = if pause { tr!(app, "render.workflow_pause") } else { tr!(app, "render.workflow_resume") };
+    let response = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("render:shots:pause", response.rect.center());
+    response.clicked().then_some(pause)
+}
+
+pub(super) fn perform_pause(app: &mut SolveApp, paused: bool) -> Result<(), String> {
+    let handle = pausable_handle(app).ok_or_else(|| tr!(app, "render.ribbon_no_active_job").to_string())?;
+    if paused {
+        let job = app.render_workspace.view.job.expect("owned by the shot");
+        let captured = PausedSource::capture(app, job);
+        let status = handle.pause().map_err(|e| e.to_string())?;
+        if status.pause_requested {
+            let name = captured.shot.clone();
+            if app.session.doc.render.setups.contains_key(&name)
+                && let Ok(Some(preview)) = handle.preview()
+            {
+                app.render_workspace.thumbnails.remember_provisional(app.session.uid, name, &preview);
+            }
+            app.render_workspace.view.paused_render_source = Some(captured);
+        }
+    } else {
+        handle.resume().map_err(|e| e.to_string())?;
+        app.render_workspace.view.paused_render_source = None;
+    }
+    Ok(())
+}
+
+pub(super) fn discard_paused_on_source_change(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(source) = app.render_workspace.view.paused_render_source.as_ref() else { return };
+    let job = source.job;
+    let still_owned = app.render_workspace.view.job == Some(job);
+    if !still_owned {
+        app.render_workspace.view.paused_render_source = None;
+        return;
+    }
+    // A CAD orbit gesture in a paused canvas switches back before the
+    // result viewer can interpret it as a 2D image drag.
+    let orbit_gesture = app.render_workspace.view.result
+        && app.viewport.rect.is_some_and(|rect| {
+            let canvas = crate::render_ui::canvas(app, rect);
+            ctx.input(|i| {
+                i.pointer.interact_pos().is_some_and(|at| canvas.contains(at))
+                    && (i.pointer.button_pressed(egui::PointerButton::Middle)
+                        || (i.modifiers.alt && i.pointer.button_pressed(egui::PointerButton::Primary)))
+            })
+        });
+    if source.matches(app) && !orbit_gesture {
+        return;
+    }
+    app.render_workspace.view.paused_render_source = None;
+    if let Ok(handle) = app.session.render_job_handle(job) {
+        let _ = handle.cancel();
+        super::live::drain_final(app, handle);
+    }
+    app.render_workspace.view.result = false;
+    app.render_workspace.view.follow_job = false;
+    app.render_workspace.view.auto_result_job = None;
+    super::live::show_model_preview(app);
+    ctx.request_repaint();
+}
+
 fn is_job_action(id: &str) -> bool {
     matches!(
         id,
@@ -93,7 +217,7 @@ pub(super) fn action_ready(app: &SolveApp, id: &str) -> Result<(), String> {
             if busy(app) {
                 return Err(tr!(app, "render.ribbon_job_active").into());
             }
-            super::image_params(app).map(|_| ())
+            super::single_image_params(app).map(|_| ())
         }
         "render.compare" if app.render_workspace.view.retained.is_empty() => Err(tr!(app, "render.ribbon_no_result").into()),
         "render.preflight" | "render.start" => {
@@ -160,13 +284,13 @@ pub(super) fn command_info(app: &SolveApp, command: &CommandSpec) -> CommandInfo
 }
 
 /// Execute the same explicit request from either the ribbon or the sticky footer.
-/// Only an unedited new shot can make an automatic executor choice; saved
-/// shots, explicit choices, batch and retained results keep their own intent.
+/// Render applies the current explicit or automatic render settings. Batch
+/// keeps its established policy: the current render settings with each saved camera.
 pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
     action_ready(app, id)?;
     if matches!(id, "render.start" | "render.batch" | "render.result.regrade") {
         let params = match id {
-            "render.batch" => json!({"request":super::image_params(app)?}),
+            "render.batch" => json!({"request":super::single_image_params(app)?}),
             "render.result.regrade" => {
                 let source = app.render_workspace.view.completed.ok_or_else(|| tr!(app, "render.ribbon_no_result").to_string())?;
                 json!({"job":source,"presentation":presentation(app)})
@@ -266,6 +390,7 @@ pub(super) struct PendingFinal {
 pub(super) fn final_visual(app: &SolveApp) -> serde_json::Value {
     json!({"request":super::image_request(app).ok(),"presentation":presentation(app),
         "explicit_image_method":app.render_workspace.view.explicit_image_method,
+        "penumbra":selected_penumbra(app),
         "hidden_bodies":app.session.visibility.hidden_bodies,"hidden_occurrences":app.session.visibility.hidden_occurrences})
 }
 /// Submit the exact click-time request only after live capture/work has released its leases.
