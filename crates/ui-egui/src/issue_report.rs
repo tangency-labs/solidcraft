@@ -3061,7 +3061,9 @@ mod tests {
             app.preferences.report_include_design = saved;
             app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
             frames_until(&mut app, &ctx, |_| true);
-            let mut params = json!({"title": "Fillet refuses 2 mm"});
+            // No screenshot: another test may have installed a process-wide renderer, and its
+            // picture would add uploads unrelated to the design consent this test checks.
+            let mut params = json!({"title": "Fillet refuses 2 mm", "screenshot": false});
             if let Some(design) = design {
                 params["design"] = json!(design);
             }
