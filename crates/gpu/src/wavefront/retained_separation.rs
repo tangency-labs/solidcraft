@@ -536,7 +536,7 @@ mod tests {
             occurrence,
             vertices,
             capture_index: 0,
-            delta_receiver: false,
+            receiver: crate::wavefront::core::ReceiverTag::None,
             ggx_alpha: 0.,
             dielectric_f0: 0.,
             passive_stage: false,

@@ -328,7 +328,7 @@ fn fill(
             normals[0][0] = (i + 1) as f32; // trace-only receipt, ignored by the transport for this diagnostic
             Triangle {
                 capture_index: 0,
-                delta_receiver: false,
+                receiver: crate::wavefront::core::ReceiverTag::None,
                 occurrence,
                 ggx_alpha: 0.,
                 dielectric_f0: 0.,

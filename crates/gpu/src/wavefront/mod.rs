@@ -1325,7 +1325,7 @@ fn lower_scene_profile_finish(
             }
             triangles.push(Triangle {
                 capture_index: 0,
-                delta_receiver: false,
+                receiver: core::ReceiverTag::None,
                 occurrence,
                 ggx_alpha: finish.ggx_alpha,
                 dielectric_f0: finish.dielectric_f0,
@@ -2125,6 +2125,11 @@ impl ImageExecutor for Executor {
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), None, &cancel)?;
+        }
+        // Fixture certification is performed on source corners, where the
+        // front face is unambiguous. Bind before any BVH reordering.
+        if let Some(fixture) = &self.caustic {
+            fixture.validate(&scene, &request, o)?.bind(&mut geometry)?;
         }
         for brush in &self.brush { brush.lower(&mut geometry,request.camera.target)?; }
         if self.workload == Workload::FiniteSlabTransmission {

@@ -459,7 +459,7 @@ fn prepare_trace_inputs(
         for chunk in geometry.chunks_mut(1024) {
             cancel.check()?;
             for t in chunk {
-                t.delta_receiver = delta_receivers.binary_search(&t.occurrence).is_ok();
+                if delta_receivers.binary_search(&t.occurrence).is_ok() { t.receiver = core::ReceiverTag::Delta; }
             }
         }
     }

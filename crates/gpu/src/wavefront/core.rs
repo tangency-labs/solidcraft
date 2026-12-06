@@ -35,6 +35,25 @@ pub(super) const TRIANGLE_BYTES: u64 = 144;
 // Shared ABI with DELTA_RECEIVER_TAG in wavefront.wgsl. The bonded
 // diagnostic reserves -1 and positive indices, not this opt-in tag.
 const DELTA_RECEIVER_TAG: f32 = -2.0;
+const ATLAS_RECEIVER_TAG: f32 = -3.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiverTag {
+    None,
+    Delta,
+    Atlas,
+}
+
+impl ReceiverTag {
+    const fn packed(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Delta => DELTA_RECEIVER_TAG,
+            Self::Atlas => ATLAS_RECEIVER_TAG,
+        }
+    }
+}
+
 pub(super) const PATH_BYTES: u64 = 11 * 16;
 pub(super) const PATH_EXTRA_BYTES: u64 = PATH_BYTES - 144;
 pub(super) const NODE_BYTES: u64 = 32;
@@ -52,7 +71,7 @@ pub(super) struct Studio {
 #[derive(Clone, Copy)]
 pub(super) struct Triangle {
     pub(super) capture_index: u32, // CPU layout permutation; never serialized
-    pub(super) delta_receiver: bool, // opt-in receiver membership travels with the BVH permutation
+    pub(super) receiver: ReceiverTag, // certified membership travels with the BVH permutation
     pub(super) occurrence: u32,
     pub(super) ggx_alpha: f32,
     pub(super) dielectric_f0: f32,
@@ -158,7 +177,7 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
             vec4(&mut geom, n, match index {
                 0 => t.dielectric_f0,
                 1 => f32::from(u8::from(t.passive_stage)),
-                _ => if t.delta_receiver { DELTA_RECEIVER_TAG } else { 0.0 },
+                _ => t.receiver.packed(),
             });
         }
         words(&mut geom, t.optics_or_coat);
@@ -172,8 +191,8 @@ fn pack_bonded_layout(
     mut triangles: Vec<Triangle>,
     pairs: &[contact_layout::ContactPair],
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<[u32; 4]>)> {
-    if triangles.iter().any(|t| t.delta_receiver) {
-        return Err("bonded sidecar and delta receiver annotations cannot share the same packed lane".into());
+    if triangles.iter().any(|t| t.receiver != ReceiverTag::None) {
+        return Err("bonded sidecar and receiver annotations cannot share the same packed lane".into());
     }
     let n=triangles.len();
     u32::try_from(n)?;
@@ -326,7 +345,7 @@ mod layout_tests {
     fn tri(i: u32) -> Triangle {
         let x = (i / 3) as f32;
         Triangle {
-            delta_receiver: false,
+            receiver: ReceiverTag::None,
             capture_index: 0,
             occurrence: i + 1,
             ggx_alpha: 0.0,
@@ -366,7 +385,9 @@ mod layout_tests {
         let base: Vec<_> = (0..64).rev().map(tri).collect();
         let mut tagged = base.clone();
         let occurrence = tagged[25].occurrence as f32;
-        tagged[25].delta_receiver = true;
+        tagged[25].receiver = ReceiverTag::Delta;
+        let atlas_occurrence = tagged[7].occurrence as f32;
+        tagged[7].receiver = ReceiverTag::Atlas;
         let plain = cache.pack(base, true).unwrap();
         let reuses = cache.pack(tagged.clone(), true).unwrap();
         assert_eq!(reuses, pack(tagged).unwrap());
@@ -376,12 +397,16 @@ mod layout_tests {
             assert_eq!(read(tri, 124), 0.);
         }
         let mut tagged_count = 0;
+        let mut atlas_count = 0;
         for tri in reuses.0.chunks_exact(TRIANGLE_BYTES as usize) {
             let yes = read(tri, 12) == occurrence;
-            assert_eq!(read(tri, 124), if yes { DELTA_RECEIVER_TAG } else { 0. });
+            let atlas = read(tri, 12) == atlas_occurrence;
+            assert_eq!(read(tri, 124), if yes { DELTA_RECEIVER_TAG } else if atlas { ATLAS_RECEIVER_TAG } else { 0. });
+            atlas_count += usize::from(atlas);
             tagged_count += usize::from(yes);
         }
         assert_eq!(tagged_count, 1);
+        assert_eq!(atlas_count, 1);
     }
 
     #[test]

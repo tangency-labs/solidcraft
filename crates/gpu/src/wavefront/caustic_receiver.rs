@@ -22,6 +22,21 @@ pub(super) struct Fixture {
     adaptive: Option<(u32,std::sync::Arc<[u8]>)>,
 }
 
+/// Mesh-local identity of the two front facets of the first captured body.
+pub(super) struct CertifiedFront([usize; 2]);
+
+impl CertifiedFront {
+    pub(super) fn bind(self, triangles: &mut [core::Triangle]) -> Result<()> {
+        let front = triangles.get_mut(..12).filter(|body| body.iter().all(|t|
+            t.occurrence == 1 && t.receiver == core::ReceiverTag::None
+        )).ok_or_else(|| scene_error("certified atlas receiver missing from retained geometry"))?;
+        for i in self.0 {
+            front[i].receiver = core::ReceiverTag::Atlas;
+        }
+        Ok(())
+    }
+}
+
 impl Fixture {
     pub(super) fn new(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::LegacyX) }
     pub(super) fn opus_rotor(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::OpusRotorY) }
@@ -194,7 +209,7 @@ impl Fixture {
         Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None })
     }
 
-    pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
+    pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<CertifiedFront> {
         if let Some((step,_))=&self.adaptive {
             let frame=match step{0=>0.,6=>1.,18=>-1.,_=>unreachable!()};
             let c=&request.camera;
@@ -274,7 +289,8 @@ impl Fixture {
             corners.push(bits);
         }
         let mut faces: [Vec<u8>; 6] = Default::default();
-        for tri in &body.mesh.triangles {
+        let mut front = Vec::new();
+        for (i, tri) in body.mesh.triangles.iter().enumerate() {
             let mut m = [0u8; 3];
             for (dst, i) in m.iter_mut().zip(tri) {
                 *dst = *corners.get(*i as usize).ok_or_else(|| scene_error("invalid receiver triangle"))?;
@@ -295,6 +311,9 @@ impl Fixture {
             if (if high == 1 { n[axis] } else { -n[axis] }) <= 0.0 {
                 return Err(scene_error("receiver has an inward-oriented face"));
             }
+            if high == 0 && axis == usize::from(opus) {
+                front.push(i);
+            }
             faces[2 * axis + high].push(m.iter().fold(0u8, |bits, c| bits | (1 << c)));
         }
         for parts in &faces {
@@ -306,7 +325,8 @@ impl Fixture {
                 return Err(scene_error("receiver face triangles do not share a diagonal"));
             }
         }
-        Ok(())
+        let front = front.try_into().map_err(|_| scene_error("certified atlas receiver requires two front facets"))?;
+        Ok(CertifiedFront(front))
     }
 
     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {
