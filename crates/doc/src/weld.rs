@@ -69,6 +69,11 @@ pub struct WeldPick {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
+    /// The persistent name of the face or edge picked (`F2:+z`, `F1:+x|F1:+z`), which finds it
+    /// again after its part changes ([`crate::weld_follow`], T80). Older designs have none: their
+    /// picks are named the first time the weld follows its parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 impl WeldPick {
     pub fn validate(&self) -> Result<(), String> {
@@ -76,9 +81,12 @@ impl WeldPick {
         if points.iter().flatten().count() > 1 || points.iter().flatten().flatten().any(|v| !v.is_finite() || v.abs() >= 1e9) {
             return Err("a pick accepts at most one finite point, edge or face coordinate".into());
         }
+        if self.name.as_ref().is_some_and(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN) {
+            return Err("a pick's name must be 1 byte to 1 MiB long".into());
+        }
         if self.point.is_some() {
-            if self.body.is_some() || self.index.is_some() {
-                return Err("a fixed point has no body or index".into());
+            if self.body.is_some() || self.index.is_some() || self.name.is_some() {
+                return Err("a fixed point has no body, index or name".into());
             }
         } else if self.body.as_ref().is_none_or(|b| b.trim().is_empty() || b.len() > 1024) || self.index.is_none_or(|i| i > 1_000_000) {
             return Err("an edge or face pick needs body and index".into());
@@ -121,6 +129,10 @@ pub struct WeldSettings {
     pub different_halves: bool,
     pub field_weld: bool,
     pub all_around: bool,
+    /// The user keeps the all-around mark off: a weld that runs closed round its joint does not get
+    /// it by itself ([`crate::weld_build::build_record`], T326). Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_around_kept_off: bool,
     pub passes_shown: bool,
     /// The pass layout shown when `passes_shown` is on: passes per layer, root first (none: one
     /// pass). Fillet, butt, edge, plug and surfacing welds only ([`crate::weld_passes`]).
@@ -160,6 +172,21 @@ pub struct WeldSettings {
     /// ([`crate::weld_process::look_of`]). Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plain_texture: bool,
+    /// The stretch of its joint the weld runs along, where another part stands on the joint and
+    /// cuts it (T241): its start and end as fractions of the joint's run between the two parts
+    /// alone ([`crate::weld_joints::find_joints`]), `0 <= start < end <= 1`. None: the whole run.
+    /// Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<[f64; 2]>,
+    /// Which run of its two faces the weld lies along, where they meet in more than one (a wall's
+    /// edge crossing a hole in the face it stands on): `[place, runs]`, its place among those runs,
+    /// counted from 0 in the order [`crate::weld_joints::find_joints`] gives them, which each
+    /// part's own edges fix, so it holds as the parts move (T216), and how many runs there were.
+    /// The weld is refused when the faces no longer meet in that many runs, so a run that is gone
+    /// never moves it onto another (until it names its run with its faces, T306). None where the
+    /// faces meet once. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact: Option<[usize; 2]>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -187,6 +214,7 @@ impl Default for WeldSettings {
             different_halves: false,
             field_weld: false,
             all_around: false,
+            all_around_kept_off: false,
             passes_shown: false,
             passes: Vec::new(),
             penetration_shown: false,
@@ -205,6 +233,8 @@ impl Default for WeldSettings {
             tail_text: None,
             filler: None,
             plain_texture: false,
+            stretch: None,
+            contact: None,
         }
     }
 }
@@ -373,6 +403,9 @@ impl WeldSettings {
         }
         if let Some(spans) = &self.spans {
             spans.validate()?;
+        }
+        if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
+            return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());

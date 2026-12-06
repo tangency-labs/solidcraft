@@ -304,7 +304,7 @@ fn custom_opacity(percent: u8) -> Harness {
 fn checked_opacity(h: &Harness) -> Vec<String> {
     let body = crate::context_menu::Target::Body { name: "Block".into() };
     let opacity = crate::context_menu::items(&h.app, &body).into_iter().find(|i| i.label == "Opacity").unwrap();
-    opacity.children.into_iter().filter(|i| i.shortcut == "current").map(|i| i.label).collect()
+    opacity.children.into_iter().filter(|i| i.checked == Some(true)).map(|i| i.label).collect()
 }
 
 fn block_opacity(h: &Harness) -> u8 {
