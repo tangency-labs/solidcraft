@@ -3401,11 +3401,16 @@ pub fn crease_turns(
         ));
     }
     let open = det::sin(smooth);
+    if crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
+        return Ok(Vec::new());
+    }
     let mut since_poll = POLL_POINTS;
     // the crease's side at `t`, and whether the faces part by more than `smooth` there; `None`
     // where a normal or the derivative is not enclosed
     let mut side = |t: f64| -> Result<Option<(f64, bool)>> {
         poll(k, &mut since_poll)?;
+        #[cfg(test)]
+        tests::INTERVAL_SAMPLES.with(|n| n.set(n.get() + 1));
         let s = Ivl::from(t);
         let (fa, fc) = (pair.a.f(s)?, pair.c.f(s)?);
         let Some(h) = curve_h(&cn, s) else {
@@ -3462,9 +3467,201 @@ pub fn crease_turns(
     Ok(out)
 }
 
+/// How far past its rounding an f64 reading of a sample must lie before
+/// [`crease_keeps_its_side`] trusts it, relative to the vectors' lengths. The interval
+/// sampler's values are the middles of enclosures a few units in the last place wide, and the
+/// f64 reading differs from them by the same order; a millionth leaves a margin of about ten
+/// orders of magnitude.
+const SIDE_MARGIN: f64 = 1e-6;
+
+/// Whether the crease of `pair`'s edge keeps one side at every sample [`crease_turns`] takes,
+/// read cheaply in f64 first (#27245): the face use normals from [`evaluate_binormal`] and the
+/// curve's derivative, at the same parameters. `true` only where every sample is decided past
+/// [`SIDE_MARGIN`]: the faces part by less than `open` (the sine of the smooth angle) there,
+/// so the sampler does not count it, or the sign of `(F_a x F_c) . H` is clear and the same as
+/// at every other such sample. The interval sampler would then find no change of sign and give
+/// no turn, so it is not run. Anything else (a sample near the threshold or near a sign
+/// change, a reading that fails, a blend whose net only approximates its surface) gives
+/// `false`, and the interval sampler decides as before. The face use normals from the
+/// evaluator are the uses' `F` scaled by positive factors (`Use::read_sign` sets the sign from
+/// the same evaluator), and `H` is the derivative of edge `e`'s curve times `W^2`, so the
+/// signs agree.
+///
+/// This is a floating-point filter in front of an exact computation, as in S. Fortune and
+/// C. J. Van Wyk, "Static analysis yields efficient exact integer arithmetic for computational
+/// geometry" (ACM TOG 15(3), 1996), and H. Bronnimann, C. Burnikel and S. Pion, "Interval
+/// arithmetic yields efficient dynamic filters for computational geometry" (Discrete Appl.
+/// Math. 109, 2001): the cheap reading answers where it is clear, the costly one runs only
+/// where it is not.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] when the kernel's cancel token is cancelled.
+fn crease_keeps_its_side(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    pair: &Pair,
+    breaks: &[f64],
+    open: f64,
+) -> Result<bool> {
+    // a blend's net approximates its surface to a margin, which the evaluator does not share
+    if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        return Ok(false);
+    }
+    let options = BinormalOptions::default();
+    let mut since_poll = POLL_POINTS;
+    let mut seen: Option<bool> = None;
+    // a reading that fails falls back to the sampler; a cancel stops
+    macro_rules! read {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(_) => return Ok(false),
+            }
+        };
+    }
+    for (s0, s1) in pieces(breaks) {
+        for j in 0..=TURN_SAMPLES {
+            poll(k, &mut since_poll)?;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a sample's place on a piece: j <= TURN_SAMPLES = 16"
+            )]
+            let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
+            let fa = read!(evaluate_binormal(k, b, pair.a.eu, t, false, &options)).face_normal;
+            let fc = read!(evaluate_binormal(k, b, pair.c.eu, t, false, &options)).face_normal;
+            let p = fa.cross(fc);
+            let (la, lc) = (fa.length(), fc.length());
+            let lengths = la * lc;
+            let parted = p.length();
+            if !(lengths > 0.0 && lengths.is_finite() && parted.is_finite()) {
+                return Ok(false);
+            }
+            // clearly not parted: the sampler does not count it either
+            if parted < (open - SIDE_MARGIN) * lengths {
+                continue;
+            }
+            // at a piece's end the curve may have a knot: both one-sided derivatives must agree
+            let ends: &[bool] = if j == 0 || j == TURN_SAMPLES {
+                &[true, false]
+            } else {
+                &[true]
+            };
+            for &from_left in ends {
+                let d = match edge::curve(b, e) {
+                    Ok(Some(curve)) => read!(curve.evaluate(k, t, 1, from_left, false)),
+                    Ok(None) | Err(_) => return Ok(false),
+                };
+                let Some(h) = d.get(1).copied() else {
+                    return Ok(false);
+                };
+                let along = p.dot(h);
+                let scale = lengths * h.length();
+                if !(along.is_finite() && scale > 0.0 && along.abs() > SIDE_MARGIN * scale) {
+                    return Ok(false);
+                }
+                let side = along > 0.0;
+                if seen.is_some_and(|s| s != side) {
+                    return Ok(false);
+                }
+                seen = Some(side);
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many samples [`crease_turns`]'s interval sampler has read on this thread.
+        pub(super) static INTERVAL_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// #27245: the crease of a cylinder's rims (a cylinder against a plane, square all round)
+    /// keeps its side everywhere, so the f64 pre-scan settles each rim and the interval
+    /// sampler reads no sample; the seam (one surface on both sides, never parted) the same.
+    /// Before the pre-scan, every rim took 17 interval samples per piece. The answer, no turn,
+    /// is the one the sampler gives.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_crease_that_keeps_its_side_is_settled_without_the_interval_sampler() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 3.0, 7.0).unwrap();
+        let edges = get_edges(&b).unwrap();
+        assert_eq!(edges.len(), 3, "two rims and the seam");
+        for e in edges {
+            INTERVAL_SAMPLES.with(|n| n.set(0));
+            let turns = crease_turns(&k, &mut b, e, 0.01).unwrap();
+            let read = INTERVAL_SAMPLES.with(std::cell::Cell::get);
+            assert!(turns.is_empty(), "{e:?}: {turns:?}");
+            assert_eq!(read, 0, "{e:?}: {read} interval samples");
+        }
+    }
+
+    /// The pre-scan reads the same parameters as the interval sampler and says "keeps its
+    /// side" only where every reading clears [`SIDE_MARGIN`]; at each sample of the cylinder's
+    /// rims it agrees with the sampler's own reading (the same sign, past the margin), which is
+    /// what lets the sampler be skipped.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_pre_scan_agrees_with_the_interval_sampler_sample_by_sample() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let bodies = [
+            create_cylinder(&mut k, o, 3.0, 7.0).unwrap(),
+            create_cone(&mut k, o, 5.0, 2.0, 4.0).unwrap(),
+        ];
+        let mut compared = 0;
+        for mut b in bodies {
+            for e in get_edges(&b).unwrap() {
+                let Some(pair) = Pair::of(&k, &mut b, e).unwrap() else {
+                    continue;
+                };
+                let curve = edge::curve(&b, e).unwrap().unwrap().clone();
+                let cn = edge_nurbs(&b, e).unwrap().unwrap();
+                for (s0, s1) in pieces(&pair.breaks) {
+                    for j in 0..=TURN_SAMPLES {
+                        #[allow(clippy::cast_precision_loss)]
+                        let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
+                        let s = Ivl::from(t);
+                        let (fa, fc) = (pair.a.f(s).unwrap(), pair.c.f(s).unwrap());
+                        let Some(h) = curve_h(&cn, s) else { continue };
+                        let along = dot(cross(fa, fc), h).mid();
+                        let opts = BinormalOptions::default();
+                        let ga = evaluate_binormal(&k, &mut b, pair.a.eu, t, false, &opts)
+                            .unwrap()
+                            .face_normal;
+                        let gc = evaluate_binormal(&k, &mut b, pair.c.eu, t, false, &opts)
+                            .unwrap()
+                            .face_normal;
+                        let d = curve.evaluate(&k, t, 1, true, false).unwrap();
+                        let cheap = ga.cross(gc).dot(d[1]);
+                        let scale = ga.length() * gc.length() * d[1].length();
+                        if cheap.abs() > SIDE_MARGIN * scale {
+                            assert_eq!(
+                                cheap > 0.0,
+                                along > 0.0,
+                                "{e:?} at {t}: {cheap} vs {along}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 0);
+    }
 
     /// A straight line has zero curvature, so every visited span certifies at radius 1.
     /// Exactly the budget can certify the whole line; an extra initial span must remain
