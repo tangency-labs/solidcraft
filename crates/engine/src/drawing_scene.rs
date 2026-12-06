@@ -92,7 +92,7 @@ use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef,
 use solidcraft_feature_drawing::polyline_thin;
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
-use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
+use solidcraft_geom::drawing_sheet::{PaperSize, SheetLayout, SheetSize};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun, font_in};
@@ -735,7 +735,7 @@ const PAST_PAPER_MM: f64 = 1e5;
 /// drawing and where a view is held ([`crate::drawing_view::Room`]). On a sheet with no border the space
 /// is the paper. None when the sheet or its room can't be read.
 fn off_room(d: &Drawing, sheet: u64, centre: Vec2) -> Option<Vec<Aabb2>> {
-    let room = crate::drawing_view::Room::on(crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?, "drawing.scene").ok()?;
+    let room = crate::drawing_view::Room::on(d, crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?, "drawing.scene").ok()?;
     let (lo, hi, far) = (room.space.min - centre, room.space.max - centre, PAST_PAPER_MM);
     let mut out = vec![
         Aabb2 { min: Vec2::new(lo.x - far, lo.y - far), max: Vec2::new(lo.x, hi.y + far) },
@@ -877,15 +877,16 @@ fn built_sheet(
         drawn.push((*id, *centre, lines, shows));
     }
     let lettering = Lettering::of(s, drawing);
-    let (text, _) = block_text(record, &lettering, &cell_texts(s, drawing, sheet), true)?;
+    let layout = drawing.sheet_border_layout(record).map_err(|e| bad(CMD, e.to_string()))?;
+    let (text, _) = block_text(record, layout.as_ref(), &lettering, &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
     let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
     let (images, logos) = (crate::drawing_pictures::groups(drawing, sheet), crate::drawing_pictures::logo_items(drawing, sheet));
-    let mut assembly = assemble(
+    let mut assembly = assemble_on_border(
         record,
-        drawing.projection,
-        projection_symbol_line_group(record, drawing.line_group),
+        layout.as_ref(),
+        (drawing.projection, projection_symbol_line_group(record, drawing.line_group)),
         &text,
         &images,
         &logos,
@@ -1315,18 +1316,26 @@ impl Annotation {
 }
 
 /// What a drawing's dimensions read and are set in: its units (the design's, when it follows them),
-/// how it writes a length, its language and its font. A dimension drawn in other ones is read again.
+/// how it writes a length or decimal, its language and its font. A dimension drawn in other ones is read again.
 #[derive(Clone, Debug, PartialEq)]
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
+    number: solidcraft_doc::display_units::NumberFormat,
     language: String,
     font: String,
 }
 
 impl Lettering {
     fn of(s: &Session, d: &Drawing) -> Lettering {
-        Lettering { units: s.doc.drawing_units(d).to_string(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() }
+        let units = s.doc.drawing_units(d);
+        Lettering {
+            units: units.to_string(),
+            length_format: d.length_format,
+            number: d.dimension_number_format(units),
+            language: d.language.clone(),
+            font: d.font.clone(),
+        }
     }
 }
 
@@ -2255,7 +2264,7 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
 /// view's own annotations, drawn here through the view's frame, each on its session in `sessions`, as
 /// the sheet draws them.
 pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, id: u64, placed: &crate::drawing_view::OnSheet) -> Option<Aabb2> {
-    let lettering = Lettering { units: String::new(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() };
+    let lettering = Lettering::of(s, d);
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
     let centre = d.view_centre(id).ok()?;
@@ -2684,25 +2693,25 @@ fn projection_symbol_line_group(record: &Sheet, drawing_group: LineGroup) -> Opt
 
 /// The scene of sheet `record`: its border, then `images`, then each of `views` (its id, centre and
 /// lines, in id order) moved to its centre, with its title block (`logos` under its lines), its symbol
-/// in `projection` and its cells' text as [`block_text`] set it, which its band puts on top
+/// with its projection and optional line group, and its cells' text as [`block_text`] set it,
+/// which its band puts on top
 /// ([`Assembly::finish`]). A view that would take the scene past a paper scene's limits is left out
 /// and says why, and the views after it are still drawn when they fit. The views' labels join after
 /// their annotations ([`Assembly::add_labels`]), so each keeps clear of them.
-fn assemble<D: Borrow<Drawn>>(
+fn assemble_on_border<D: Borrow<Drawn>>(
     record: &Sheet,
-    projection: Projection,
-    symbol_line_group: Option<LineGroup>,
+    layout: Option<&SheetLayout>,
+    (projection, symbol_line_group): (Projection, Option<LineGroup>),
     text: &Set,
     images: &[Group],
     logos: &[Item],
     views: impl Iterator<Item = (u64, Vec2, D)>,
 ) -> Result<Assembly> {
     let size_mm = record.sheet.size_mm().map_err(|e| bad(CMD, e.to_string()))?;
-    let layout = record.border.as_ref().map(|border| border.layout(&record.sheet)).transpose().map_err(|e| bad(CMD, e.to_string()))?;
-    let mut border = layout.as_ref().map_or_else(Vec::new, |layout| layout.paper(record.id));
+    let mut border = layout.map_or_else(Vec::new, |layout| layout.paper(record.id));
     // The block sits on the border. It joins with the border (its text's fonts too), so no view takes
     // its records, and its band paints it over the views.
-    let block = match (&record.title_block, &layout) {
+    let block = match (&record.title_block, layout) {
         (Some(block), Some(layout)) => {
             let placed = block.layout(layout).map_err(|e| bad(CMD, e.to_string()))?;
             let mut group =
@@ -2799,6 +2808,20 @@ fn assemble<D: Borrow<Drawn>>(
         assembly.states.push(ViewState { view, status, stats: drawn.stats, why: drawn.why.clone(), label: None, hatches: drawn.hatches.clone() });
     }
     Ok(assembly)
+}
+
+#[cfg(test)]
+fn assemble<D: Borrow<Drawn>>(
+    record: &Sheet,
+    projection: Projection,
+    symbol_line_group: Option<LineGroup>,
+    text: &Set,
+    images: &[Group],
+    logos: &[Item],
+    views: impl Iterator<Item = (u64, Vec2, D)>,
+) -> Result<Assembly> {
+    let layout = record.border.as_ref().map(|border| border.layout(&record.sheet)).transpose().map_err(|e| bad(CMD, e.to_string()))?;
+    assemble_on_border(record, layout.as_ref(), (projection, symbol_line_group), text, images, logos, views)
 }
 
 // Existing private sketch admission cases use this adapter over the canonical Assembly.
@@ -2910,9 +2933,9 @@ fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
 /// Sheet `record`'s title block text, its cells as `cells` gives them, set on paper in `lettering`'s
 /// font and language: nothing without a block. Also whether a text waits for a font to fall back
 /// to, which only the window's sheet leaves to the search's thread (`wait` false).
-fn block_text(record: &Sheet, lettering: &Lettering, cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
+fn block_text(record: &Sheet, layout: Option<&SheetLayout>, lettering: &Lettering, cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
-    let (mut set, mut pending) = match (&record.title_block, record.title_block_layout().map_err(|e| bad(CMD, e.to_string()))?) {
+    let (mut set, mut pending) = match (&record.title_block, record.title_block_on(layout).map_err(|e| bad(CMD, e.to_string()))?) {
         (Some(block), Some(placed)) => {
             let laid = title_block_text::lay(block, &placed, &fonts, cells);
             (laid.set(), laid.pending)
@@ -2920,9 +2943,8 @@ fn block_text(record: &Sheet, lettering: &Lettering, cells: &[CellText], wait: b
         _ => (Set::default(), false),
     };
     // The frame's labels go with the border, which a sheet has with no title block.
-    if let Some(border) = &record.border {
-        let layout = border.layout(&record.sheet).map_err(|e| bad(CMD, e.to_string()))?;
-        let laid = title_block_text::lay_frame(&layout, &fonts);
+    if let Some(layout) = layout {
+        let laid = title_block_text::lay_frame(layout, &fonts);
         let frame = laid.set();
         (set.frame, pending) = (frame.runs, pending || laid.pending);
         set.fonts.extend(frame.fonts);
@@ -3366,6 +3388,7 @@ struct DimensionEntry {
 #[derive(PartialEq)]
 struct Inputs {
     sheet: Sheet,
+    asme_border: bool,
     projection: Projection,
     symbol_line_group: Option<LineGroup>,
     images: Vec<Group>,
@@ -3556,6 +3579,7 @@ impl Cache {
         let fills = fills_on(d, record.id).iter().map(|record| (record.id, self.fills.get(&record.id).map_or(0, |e| e.serial))).collect();
         Inputs {
             sheet: record.clone(),
+            asme_border: d.sheet_uses_asme_border(record),
             projection: d.projection,
             symbol_line_group: projection_symbol_line_group(record, d.line_group),
             images,
@@ -3788,7 +3812,8 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         None => {
             let cells = cell_texts(s, &d, sheet);
             let record = sheet_of(&d, sheet)?;
-            let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
+            let layout = d.sheet_border_layout(record).map_err(|e| bad(CMD, e.to_string()))?;
+            let (text, block_pending) = block_text(record, layout.as_ref(), &lettering, &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
             let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, false);
             let tables = sheet_tables(s, &d, record, &lettering, false);
@@ -3860,7 +3885,16 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 cache.views.retain(|id, _| kept.contains(id));
                 cache.dimensions.retain(|id, _| d.dimension(*id).is_some() || d.notes.by_id(*id).is_some() || d.balloons.by_id(*id).is_some());
                 let drawn = on.iter().filter_map(|(id, _, centre)| cache.views.get(id).map(|e| (*id, *centre, &e.drawn)));
-                let mut assembly = assemble(record, inputs.projection, inputs.symbol_line_group, &text, &inputs.images, &inputs.logos, drawn)?;
+                let layout = d.sheet_border_layout(record).map_err(|e| bad(CMD, e.to_string()))?;
+                let mut assembly = assemble_on_border(
+                    record,
+                    layout.as_ref(),
+                    (inputs.projection, inputs.symbol_line_group),
+                    &text,
+                    &inputs.images,
+                    &inputs.logos,
+                    drawn,
+                )?;
                 assembly.add_dimensions(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 // Resolve centre marks against the accepted view frames before sheet content joins.
                 let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states);

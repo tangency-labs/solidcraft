@@ -1334,7 +1334,7 @@ pub fn outside(s: &Session, drawing: &Drawing, views: &[u64], cmd: &str) -> Resu
     for &id in views {
         let view = drawing.view(id).ok_or_else(|| bad(cmd, format!("no view {}", ids::encode(id))))?;
         let placed = on_sheet_from(&mut sessions, drawing, id, cmd)?;
-        if leaves(sheet(drawing, view.sheet, cmd)?, &placed, cmd)? {
+        if leaves(drawing, sheet(drawing, view.sheet, cmd)?, &placed, cmd)? {
             out.push((id, placed));
         }
     }
@@ -1355,10 +1355,10 @@ pub struct Room {
 }
 
 impl Room {
-    /// `sheet`'s: its drawing space ([`Sheet::drawing_space`]) and its title block.
-    pub fn on(sheet: &Sheet, cmd: &str) -> Result<Room> {
-        let space = sheet.drawing_space().map_err(|e| bad(cmd, e.to_string()))?;
-        let block = sheet.title_block_outline().map_err(|e| bad(cmd, e.to_string()))?;
+    /// The drawing space and title block of `sheet` in `drawing`.
+    pub fn on(drawing: &Drawing, sheet: &Sheet, cmd: &str) -> Result<Room> {
+        let space = drawing.sheet_drawing_space(sheet).map_err(|e| bad(cmd, e.to_string()))?;
+        let block = drawing.sheet_title_block_layout(sheet).map_err(|e| bad(cmd, e.to_string()))?.map(|layout| layout.outline);
         Ok(Room { space, block })
     }
 
@@ -1382,8 +1382,8 @@ impl Room {
 }
 
 /// Whether a view `placed` on `sheet` isn't where its [`Room`] says: [`outside`]'s rule.
-pub fn leaves(sheet: &Sheet, placed: &OnSheet, cmd: &str) -> Result<bool> {
-    Ok(!Room::on(sheet, cmd)?.holds(&placed.boundary))
+pub fn leaves(drawing: &Drawing, sheet: &Sheet, placed: &OnSheet, cmd: &str) -> Result<bool> {
+    Ok(!Room::on(drawing, sheet, cmd)?.holds(&placed.boundary))
 }
 
 #[cfg(test)]

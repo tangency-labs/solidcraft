@@ -155,7 +155,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         warnings: Vec::new(),
     };
     // A command waits for a font search, as an export does, so the answer is final.
-    match place(s, &d, table, drawing_space(sheet), &PaperFonts::new(&d.font, &d.language, true)) {
+    match place(s, &d, table, drawing_space(&d, sheet), &PaperFonts::new(&d.font, &d.language, true)) {
         Err(Unplaced::Failed(why)) => (reply.status, reply.why) = ("failed", Some(why)),
         Err(Unplaced::Pending) => (reply.status, reply.why) = ("failed", Some("its font is still being looked for".into())),
         Ok(placed) => {
