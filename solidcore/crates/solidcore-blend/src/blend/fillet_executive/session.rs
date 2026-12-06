@@ -5340,6 +5340,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
                     }),
                     at: f.at,
+                    smooth_bound: f.smooth_bound,
                 }
             }),
         )
@@ -5368,6 +5369,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
                     }),
                     at: f.at,
+                    smooth_bound: f.smooth_bound,
                 }
             }),
         )

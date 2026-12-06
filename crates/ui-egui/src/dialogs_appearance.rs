@@ -713,7 +713,7 @@ fn target_names(targets: &[Sel]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Session;
 
     use super::*;

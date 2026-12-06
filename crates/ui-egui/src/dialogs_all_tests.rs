@@ -36,8 +36,8 @@ fn profile_refill_of_sided_twins_follows_a_change_of_the_regions() {
     h.app.run("sketch.line", json!({"points": [[0, 1.75], [0, 22.5]]})).unwrap();
     h.app.run("sketch.constraint.fix", json!({"entity": "l1", "fixed": true})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    let picks = [(-1.26, 19.7), (1.26, 19.7), (-0.5, 16.5), (0.5, 16.5)].map(|(x, y)| solidcore_record::Vec2::new(x, y));
-    let at = |h: &Harness, points: &[solidcore_record::Vec2]| {
+    let picks = [(-1.26, 19.7), (1.26, 19.7), (-0.5, 16.5), (0.5, 16.5)].map(|(x, y)| cad_values::Vec2::new(x, y));
+    let at = |h: &Harness, points: &[cad_values::Vec2]| {
         let state = h.app.session.world_state().unwrap();
         let ss = state.sketch(sketch).unwrap();
         let mut found: Vec<usize> = points.iter().map(|q| solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, *q).unwrap()).collect();
@@ -82,7 +82,7 @@ fn profile_refill_of_a_curve_pick_follows_its_sides_when_a_change_makes_a_twin()
     assert!(matches!(&profiles, ProfileSel::Curves { sides, .. } if !sides.is_empty()), "{profiles:?}");
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
-    let here = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, solidcore_record::Vec2::new(5.0, 0.0)).unwrap();
+    let here = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(5.0, 0.0)).unwrap();
     assert_eq!(profile_indices(ss, &profiles), vec![here]);
 }
 
@@ -95,7 +95,7 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         assert_eq!(ss.profiles.len(), 2);
         // Distinct saved places can name the same region after a divider disappears: two places
         // in the square at x 4..6, two in the square at x 0..2, alternating.
-        let points: Vec<_> = [(5.0, 1.0), (1.01, 1.0), (5.02, 1.0), (1.03, 1.0)].map(|(x, y)| solidcore_record::Vec2::new(x, y)).to_vec();
+        let points: Vec<_> = [(5.0, 1.0), (1.01, 1.0), (5.02, 1.0), (1.03, 1.0)].map(|(x, y)| cad_values::Vec2::new(x, y)).to_vec();
         let order: Vec<usize> = points.iter().map(|q| solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, *q).unwrap()).collect();
         let (right, left) = (order[0], order[1]);
         assert_ne!(right, left);
@@ -227,12 +227,12 @@ fn measure_input_fits_external_sketch_geometry() {
     assert_eq!(
         d.candidate(
             &h.app.session,
-            &Hit::SketchCurve { sketch: 17, id: "line1".into(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None }
+            &Hit::SketchCurve { sketch: 17, id: "line1".into(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None }
         ),
         Some(curve.clone())
     );
     assert_eq!(
-        d.candidate(&h.app.session, &Hit::SketchPoint { sketch: 17, id: "p1".into(), at: solidcore_record::Vec2::new(0.0, 0.0) }),
+        d.candidate(&h.app.session, &Hit::SketchPoint { sketch: 17, id: "p1".into(), at: cad_values::Vec2::new(0.0, 0.0) }),
         Some(point.clone())
     );
     d.take_box(&h.app.session, vec![curve.clone(), point.clone()], false);
@@ -4402,7 +4402,7 @@ fn extrude_builds_the_one_region_clicked_where_the_face_outline_cuts_a_profile()
         let state = h.app.session.world_state().unwrap();
         let ss = state.sketch(sketch).unwrap();
         assert_eq!(ss.profiles.len(), 3, "the lens, the crescent past the face and the rest of the face");
-        let index = ss.profiles.iter().position(|p| p.region.contains(solidcore_record::Vec2::new(x, 0.0))).unwrap();
+        let index = ss.profiles.iter().position(|p| p.region.contains(cad_values::Vec2::new(x, 0.0))).unwrap();
         let area = ss.profiles[index].area;
         let mut d = Dialog::for_command(&h.app, "solid.extrude").unwrap();
         if let Kind::Extrude { distance, .. } = &mut d.kind {
@@ -4870,6 +4870,30 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
     assert_eq!(h.app.session.model.state().bodies.len(), 2);
 }
 
+/// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
+/// it in its Bodies mode (Remove); Faces turns it into Delete Face, which heals the gap, its pick
+/// taking faces; Bodies turns it back. Repeat repeats the mode the dialog is in.
+#[test]
+fn delete_switches_between_bodies_and_faces() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("timeline.delete");
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Remove)), "Bodies first");
+    h.step(&json!({"click": {"handle": "dialog:ui.delete_mode:Faces"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().expect("still open");
+    assert!(matches!(d.kind, Kind::DeleteFaces { .. }), "Faces is Delete Face");
+    assert!(d.inputs.first().is_some_and(|i| i.accept & crate::selection::FACES != 0), "it picks faces");
+    let repeats = |h: &Harness| h.app.last_command.as_ref().map(|(id, _)| id.clone());
+    assert_eq!(repeats(&h).as_deref(), Some("face.delete"), "Repeat repeats Delete Face");
+    h.step(&json!({"click": {"handle": "dialog:ui.delete_mode:Bodies"}})).unwrap();
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Remove)), "and back to Bodies");
+    assert_eq!(repeats(&h).as_deref(), Some("solid.remove"), "and Repeat repeats Remove");
+}
+
 /// Editing a pattern of components keeps it a pattern of components: the window lists the
 /// placements, and OK sends `components` so the timeline feature stays. Without this it sent
 /// `occurrences`, and the engine refused the edit: a pattern of picked placements is not kept
@@ -5172,8 +5196,7 @@ fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
         let state = crate::open_meshing::session_world(&h.app.session);
         // The thread service's drill for M6 (ISO 2306).
         let drill = solidcraft_engine::doc::read_thread("M6").unwrap().tap_drill().unwrap();
-        let wall =
-            solidcraft_engine::kernel::cylinder_face_at(&state.bodies[0].body, solidcore_record::Vec3::new(10.0 + drill / 2.0, 10.0, 6.0)).unwrap();
+        let wall = solidcraft_engine::kernel::cylinder_face_at(&state.bodies[0].body, cad_values::Vec3::new(10.0 + drill / 2.0, 10.0, 6.0)).unwrap();
         assert!(wall.internal && (2.0 * wall.radius - drill).abs() < 1e-8);
         // The diagram derives the same drill, while the command retains the expression.
         let d = for_feature(&h.app, id, None).unwrap();
