@@ -1537,6 +1537,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "reader",
             "split_folder",
             "split_to_files",
+            "structure",
             "tolerance",
             "translate",
             "up",
