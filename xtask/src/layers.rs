@@ -369,6 +369,7 @@ fn toolkit_free_check(root: &std::path::Path) -> Result<std::collections::BTreeS
         "--edges",
         "normal,build",
         "--all-features",
+        "--no-dedupe",
         "--target",
         "all",
         "--prefix",
