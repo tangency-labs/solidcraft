@@ -181,6 +181,25 @@ fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() 
     assert!(close(&h["depth"], 10.0), "{h}");
 }
 
+/// A hole a keyway interrupts is a hole, and so is one that breaks out of the plate's edge but
+/// keeps more than half a turn of wall and 0.1 rad more (at x = 1.5 the edge cuts the Ø6 wall where
+/// cos = -1/2, leaving 240 degrees). A half hole on the far edge is a notch, not a hole.
+#[test]
+fn a_keyway_hole_and_an_edge_breakout_are_holes_but_a_notch_is_not() {
+    let mut s = Session::default();
+    plate(&mut s);
+    for x in [30.0, 1.5, 60.0] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 20, -1], "radius": 3, "height": 12, "axis": "Z", "operation": "cut", "targets": ["Plate"]}));
+    }
+    run(&mut s, "solid.box", json!({"corner": [29, 20, -1], "length": 2, "width": 5, "height": 12, "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    for x in [30.0, 1.5] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["diameter"], 6.0), "{h}");
+    }
+}
+
 #[test]
 fn a_blind_hole_with_a_drill_point_is_not_through() {
     let mut s = Session::default();
@@ -208,4 +227,201 @@ fn a_hole_through_two_close_fins_is_two_through_holes() {
     let r = run(&mut s, "inspect.holes", json!({}));
     assert_eq!(holes(&r).len(), 2, "{r}");
     assert!(holes(&r).iter().all(|h| h["through"] == true && close(&h["depth"], 10.0)), "{r}");
+}
+
+/// #9088: drill tip angles are accepted on `(0.115°, 180°]` with `180°` producing a flat bottom,
+/// and out-of-range tip angles are refused on both `solid.hole` and hole edits.
+#[test]
+fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
+    let mut s = Session::default();
+    plate(&mut s);
+    let plate_vol = 60.0 * 40.0 * 10.0;
+    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.powi(2) * 5.0;
+
+    // 180° is accepted on `solid.hole` and cuts a flat-bottomed cylinder (no extra drill cone).
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 20, 10], "diameter": 5, "depth": 5, "type": "drilled", "tip_angle": "180 deg", "name": "Flat"}),
+    );
+    let vol_180 = s.model.state().body("Plate").unwrap().volume().unwrap();
+    assert!(
+        (vol_180 - (plate_vol - flat_hole_vol)).abs() < 1e-2,
+        "180° tip angle must cut a flat bottom: got {vol_180}, expected {}",
+        plate_vol - flat_hole_vol
+    );
+
+    // Editing a pointed hole to 180° turns it into a flat bottom too.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [35, 20, 10], "diameter": 5, "depth": 5, "type": "drilled", "tip_angle": "118 deg", "name": "Pointed"}),
+    );
+    let vol_with_cone = s.model.state().body("Plate").unwrap().volume().unwrap();
+    assert!(vol_with_cone < plate_vol - 2.0 * flat_hole_vol - 1.0, "118° tip must remove extra cone material: {vol_with_cone}");
+    run(&mut s, "timeline.edit", json!({"feature": "Pointed", "set": {"hole.tip_angle": "180 deg"}}));
+    let vol_two_flat = s.model.state().body("Plate").unwrap().volume().unwrap();
+    assert!(
+        (vol_two_flat - (plate_vol - 2.0 * flat_hole_vol)).abs() < 1e-2,
+        "editing tip_angle to 180° must cut a flat bottom: got {vol_two_flat}, expected {}",
+        plate_vol - 2.0 * flat_hole_vol
+    );
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Pointed", "command": "solid.hole", "params": {"position": [35, 20, 10], "diameter": 5, "depth": 5, "type": "drilled", "tip_angle": "180 deg"}}),
+    );
+    let vol_redef = s.model.state().body("Plate").unwrap().volume().unwrap();
+    assert!((vol_redef - (plate_vol - 2.0 * flat_hole_vol)).abs() < 1e-2, "redefining tip_angle to 180° must stay flat: {vol_redef}");
+
+    // Out-of-range tip angles are refused on `solid.hole`, `timeline.edit`, and `timeline.redefine`.
+    for angle in ["0 deg", "-30 deg", "0.1 deg", "0.115 deg", "181 deg", "720 deg"] {
+        let blind = s.execute("solid.hole", &json!({"position": [50, 20, 10], "diameter": 5, "depth": 5, "type": "drilled", "tip_angle": angle}));
+        assert!(blind.is_err(), "blind tip_angle {angle} should fail: {blind:?}");
+        let through = s.execute("solid.hole", &json!({"position": [50, 20, 10], "diameter": 5, "tip_angle": angle}));
+        assert!(through.is_err(), "through tip_angle {angle} should fail: {through:?}");
+        let cbore = s.execute(
+            "solid.hole",
+            &json!({"position": [50, 20, 10], "diameter": 5, "depth": 6, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2, "tip_angle": angle}),
+        );
+        assert!(cbore.is_err(), "counterbore tip_angle {angle} should fail: {cbore:?}");
+        let csink = s.execute(
+            "solid.hole",
+            &json!({"position": [50, 20, 10], "diameter": 5, "depth": 6, "type": "countersink", "cs_diameter": 9, "tip_angle": angle}),
+        );
+        assert!(csink.is_err(), "countersink tip_angle {angle} should fail: {csink:?}");
+        let edit = s.execute("timeline.edit", &json!({"feature": "Pointed", "set": {"hole.tip_angle": angle}}));
+        assert!(edit.is_err(), "timeline.edit tip_angle {angle} should fail: {edit:?}");
+        let redef = s.execute(
+            "timeline.redefine",
+            &json!({"feature": "Pointed", "command": "solid.hole", "params": {"position": [35, 20, 10], "diameter": 5, "depth": 5, "type": "drilled", "tip_angle": angle}}),
+        );
+        assert!(redef.is_err(), "timeline.redefine tip_angle {angle} should fail: {redef:?}");
+    }
+}
+
+/// #9088: through-all counterbore `cb_depth` and countersink `head_clearance` at or past the far
+/// exit face are refused on `solid.hole` and hole edits.
+#[test]
+fn through_all_counterbore_and_countersink_head_clearance_past_exit_are_refused() {
+    let mut s = Session::default();
+    plate(&mut s);
+
+    for bad_cb in [10, 20] {
+        let err = s
+            .execute("solid.hole", &json!({"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": bad_cb}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shallower than it"), "cb_depth {bad_cb}: {err}");
+    }
+    for bad_hc in [10, 20] {
+        let err = s
+            .execute(
+                "solid.hole",
+                &json!({"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": bad_hc}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shallower than the hole"), "head_clearance {bad_hc}: {err}");
+    }
+    assert!(holes(&run(&mut s, "inspect.holes", json!({}))).is_empty());
+
+    // Valid through-all counterbore and countersink succeed, and edits pushing them to/past the
+    // exit face are refused via both `timeline.edit` and `timeline.redefine`.
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": 4, "name": "CB"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": 4, "name": "CS"}),
+    );
+    for bad in [10, 20] {
+        let e1 = s.execute("timeline.edit", &json!({"feature": "CB", "set": {"hole.cb_depth": bad}})).unwrap_err().to_string();
+        assert!(e1.contains("shallower than it"), "edit cb_depth {bad}: {e1}");
+        let e2 = s
+            .execute(
+                "timeline.redefine",
+                &json!({"feature": "CB", "command": "solid.hole", "params": {"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": bad}}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e2.contains("shallower than it"), "redefine cb_depth {bad}: {e2}");
+        let e3 = s.execute("timeline.edit", &json!({"feature": "CS", "set": {"hole.head_clearance": bad}})).unwrap_err().to_string();
+        assert!(e3.contains("shallower than the hole"), "edit head_clearance {bad}: {e3}");
+        let e4 = s
+            .execute(
+                "timeline.redefine",
+                &json!({"feature": "CS", "command": "solid.hole", "params": {"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": bad}}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e4.contains("shallower than the hole"), "redefine head_clearance {bad}: {e4}");
+    }
+
+    // Turning a blind counterbore or countersink with recess >= plate thickness into through-all
+    // via `timeline.edit` is also refused.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 10, 10], "diameter": 3, "depth": 12, "type": "counterbore", "cb_diameter": 6, "cb_depth": 10, "name": "BlindCB"}),
+    );
+    let err = s.execute("timeline.edit", &json!({"feature": "BlindCB", "set": {"depth": null}})).unwrap_err().to_string();
+    assert!(err.contains("shallower than it"), "clearing depth on BlindCB: {err}");
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 30, 10], "diameter": 3, "depth": 12, "type": "countersink", "cs_diameter": 7, "head_clearance": 10, "name": "BlindCS"}),
+    );
+    let err = s.execute("timeline.edit", &json!({"feature": "BlindCS", "set": {"depth": null}})).unwrap_err().to_string();
+    assert!(err.contains("shallower than the hole"), "clearing depth on BlindCS: {err}");
+}
+
+/// #9088: saved 0.55 documents holding out-of-range tip angles or full-depth through-all recesses
+/// still evaluate cleanly without error via `Model::evaluate`.
+#[test]
+fn saved_055_holes_still_evaluate_without_error() {
+    let mut s = Session::default();
+    plate(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 20, 10], "diameter": 4, "depth": 5, "type": "drilled", "tip_angle": "118 deg", "name": "ZeroTip"}),
+    );
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [25, 20, 10], "diameter": 4, "depth": 5, "type": "drilled", "tip_angle": "118 deg", "name": "LargeTip"}),
+    );
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [40, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": 4, "name": "DeepCB"}),
+    );
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [52, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": 4, "name": "DeepCS"}),
+    );
+
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        match (f.name.as_str(), &mut f.kind) {
+            ("ZeroTip", solidcraft_doc::FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Drilled { tip_angle }, .. }) => {
+                *tip_angle = "0 deg".into();
+            }
+            ("LargeTip", solidcraft_doc::FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Drilled { tip_angle }, .. }) => {
+                *tip_angle = "720 deg".into();
+            }
+            ("DeepCB", solidcraft_doc::FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Counterbore { cb_depth, .. }, .. }) => {
+                *cb_depth = "10".into();
+            }
+            ("DeepCS", solidcraft_doc::FeatureKind::Hole { hole: solidcraft_doc::HoleKind::Countersink { head_clearance, .. }, .. }) => {
+                *head_clearance = Some("10".into());
+            }
+            _ => {}
+        }
+    }
+    let mut model = solidcraft_doc::Model::default();
+    model.evaluate(&doc);
+    let errors: Vec<_> = model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (r.id, e.as_str()))).collect();
+    assert!(errors.is_empty(), "saved 0.55 holes must keep evaluating without error: {errors:?}");
 }

@@ -829,7 +829,6 @@
     "document.save_many": "Salvare le modifiche a {n} progetti?",
     "document.save_row": "Salva",
     "document.save_selected": "Salva selezionati",
-    "drawing.template_saved_as_scdwg": "Salvato come {name} (i modelli con immagini vengono salvati come .scdwg)",
     "drawing_export.cancelled": "Esportazione del foglio annullata",
     "drawing_export.exporting": "Esportazione del foglio",
     "drawing_export.progress.rows": "Disegno delle righe del foglio",
