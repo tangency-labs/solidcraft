@@ -369,7 +369,7 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
     let planes = [plane(faces[0])?, plane(faces[1])?];
     let one = |on: [bool; 2], why: &'static str| -> Result<usize> {
         match on {
-        [true, false] => Ok(0),
+            [true, false] => Ok(0),
             [false, true] => Ok(1),
             _ => Err(Picks(why)),
         }
