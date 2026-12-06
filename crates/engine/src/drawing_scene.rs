@@ -112,8 +112,8 @@ use crate::drawing_dimension_paper::ViewShape;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
-    CHORD_MM, Choice, DrawnView, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured,
-    ViewSessions, copy_for, drawn_view, paper_lines,
+    CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
+    Unmeasured, ViewSessions, copy_for, drawn_view, paper_lines,
 };
 use crate::occurrences::DesignHidden;
 use crate::params::bad;
@@ -1028,6 +1028,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
             }
             lent_sections.prune(d);
             s.drawing_scenes.section_prepared = lent_sections;
+            s.drawing_scenes.keep_within(SHEET_KEPT_BYTES);
         }
         let built = result?;
         record_built(s, d, built.recorded);
@@ -3001,6 +3002,18 @@ impl SectionCaches {
         self.recent.truncate(count);
     }
 
+    /// Each section's store, the one drawn longest ago first.
+    fn stores_oldest_first(&mut self) -> Vec<&mut PreparedBodies> {
+        self.recent.iter_mut().rev().map(|(_, section)| &mut *section.prepared).collect()
+    }
+
+    /// Counts again what each section keeps, after the sheet let go of some of it.
+    fn recount(&mut self) {
+        for (_, section) in &mut self.recent {
+            section.retained = section.prepared.retained_hlr();
+        }
+    }
+
     fn prune(&mut self, drawing: &Drawing) {
         self.recent.retain(|(id, _)| drawing.views.iter().any(|view| view.id == *id));
     }
@@ -3304,7 +3317,35 @@ impl Assembled {
     }
 }
 
+/// The heap a sheet keeps between drawings at most, all its stores together: the design's and each
+/// section's prepared bodies, meshes, the index over them and the scenes `hlr` drew
+/// ([`Cache::keep_within`]). Each store has its own caps too; this one bounds their sum.
+const SHEET_KEPT_BYTES: usize = 512 << 20;
+
 impl Cache {
+    /// Lets go of what the sheet keeps until its stores together hold at most `most` bytes: each
+    /// kind in turn, quickest to make again first ([`KeptKind::ALL`]), from the section drawn longest
+    /// ago to the design's own store last.
+    fn keep_within(&mut self, most: usize) {
+        let mut stores: Vec<&mut PreparedBodies> = self.section_prepared.stores_oldest_first();
+        if let Some(prepared) = self.prepared.as_deref_mut() {
+            stores.push(prepared);
+        }
+        let held = stores.iter().flat_map(|store| KeptKind::ALL.map(|kind| store.kept_bytes(kind))).fold(0usize, usize::saturating_add);
+        let mut over = held.saturating_sub(most);
+        for kind in KeptKind::ALL {
+            for store in &mut stores {
+                if over == 0 {
+                    break;
+                }
+                let before = store.kept_bytes(kind);
+                store.shrink(kind, before.saturating_sub(over));
+                over = over.saturating_sub(before.saturating_sub(store.kept_bytes(kind)));
+            }
+        }
+        self.section_prepared.recount();
+    }
+
     /// What [`as_shown`] reads of the drawing open, for a copy of the session that exports it
     /// ([`Session::scratch_as_shown`]): the world state its last [`update`] took, each view's and
     /// dimension's last drawing, and the serial they were numbered to, so the copy's numbers never
@@ -4019,11 +4060,13 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
-    // No view left to draw: the meshes go, and what a view drawn again can still use stays.
+    // No view left to draw: the meshes go, and what a view drawn again can still use stays, within
+    // what the sheet keeps.
     if let Some(prepared) = &mut s.drawing_scenes.prepared {
         prepared.rest();
     }
     s.drawing_scenes.section_prepared.prune(d);
+    s.drawing_scenes.keep_within(SHEET_KEPT_BYTES);
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
