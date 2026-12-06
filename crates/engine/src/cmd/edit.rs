@@ -3864,7 +3864,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
-    let ownership = if matches!((cid, &old.kind), ("solid.extrude", FeatureKind::Extrude { .. }) | ("solid.revolve", FeatureKind::Revolve { .. })) {
+    let ownership = if matches!(
+        (cid, &old.kind),
+        ("solid.extrude", FeatureKind::Extrude { .. })
+            | ("solid.revolve", FeatureKind::Revolve { .. })
+            | ("solid.sweep", FeatureKind::Sweep { .. })
+            | ("solid.loft", FeatureKind::Loft { .. })
+    ) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
         super::extrude_component::Change::Stay(None)
