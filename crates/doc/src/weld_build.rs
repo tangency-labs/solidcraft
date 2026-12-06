@@ -32,7 +32,7 @@ use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
 use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
-use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
@@ -91,6 +91,11 @@ pub enum WeldNotice {
     },
     /// The weld asks for its passes, which are shown on straight grooves only for now.
     PassesNotShown,
+    /// The weld saves intermittent lengths ([`crate::weld::WeldSpans`]), which only a fillet
+    /// builds for now (T345): it is built whole. A butt, edge or seam weld could take them once
+    /// its builder lays its bead along a span; a spot, plug, stud or surfacing weld has no length
+    /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
+    SpansNotShown,
 }
 
 /// Why a weld does not build: its picks, or its builder's refusal.
@@ -155,7 +160,13 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
     let level = level(s);
     let mut built = match s.weld_type.as_str() {
         "fillet" => fillet(s, parts, level)?,
-        "butt" => return butt(s, parts),
+        "butt" => {
+            let mut built = butt(s, parts)?;
+            if s.spans.is_some() {
+                built.notices.push(WeldNotice::SpansNotShown);
+            }
+            return Ok(built);
+        }
         "spot" => spot(s, parts)?,
         "seam" => seam(s, parts)?,
         "plug" => plug(s, parts)?,
@@ -167,6 +178,9 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
     };
     if wants_passes(s) {
         built.notices.push(WeldNotice::PassesNotShown);
+    }
+    if s.spans.is_some() && s.weld_type != "fillet" {
+        built.notices.push(WeldNotice::SpansNotShown);
     }
     Ok(built)
 }
@@ -336,9 +350,8 @@ fn contour(s: &WeldSettings) -> Contour {
 }
 
 fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
-    if s.spans.is_some() {
-        return Err(WeldBuildRefusal::NotBuiltYet("a fillet weld's spans from the saved weld"));
-    }
+    // intermittent lengths, from the joint's start (T345)
+    let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm });
     let line = picked(s, "line", parts)?;
     let mut picks = Vec::new();
     let mut first_face = None;
@@ -384,6 +397,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         face,
         other_side: s.side == "other",
         spans: Vec::new(),
+        row,
         ends: [end; 2],
         family: Family::of(&s.symbol_standard),
         level,
@@ -394,6 +408,9 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         // two parts apart, one joint picked: the fillet across the gap between them (flat faces
         // only for now); the gap builder takes one joint, so more picks keep the refusal
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 && one_pick => {
+            if row.is_some() {
+                return Err(WeldBuildRefusal::NotBuiltYet("intermittent lengths on a fillet across a gap between two parts"));
+            }
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {
                 FilletSize::Legs([z1, z2]) if z1 == z2 => z1,
