@@ -16,8 +16,8 @@ use solidcore_ops::boolean::{boolean, imprint, union_all, union_all_with, union_
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
 use solidcore_ops::{
-    blend, make_box, make_cone, make_sphere, make_torus, session, Blend, Body, BooleanOp,
-    CheckLevel, Contract, Corners, Error, PointClass,
+    blend, make_box, make_cone, make_sphere, session, Blend, Body, BooleanOp, CheckLevel, Contract,
+    Corners, Error, PointClass,
 };
 use solidcore_record::brep::{Brep as Record, Surface};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -107,7 +107,7 @@ fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
     all_fixes();
     let (big, small, off) = (300.0, 80.0, 1e-5);
     let reach = 1.15 * (big + small);
-    let torus = make_torus([0.0; 3], big, small).unwrap();
+    let torus = solidcore_ops::make_torus([0.0; 3], big, small).unwrap();
     let tool = make_box(
         [-reach, -off, -reach],
         [2.0 * reach, reach + off, 2.0 * reach],
