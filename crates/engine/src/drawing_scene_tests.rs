@@ -4290,6 +4290,44 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
     ids::decode(made["view"].as_str().unwrap()).unwrap()
 }
 
+/// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
+/// the section drawn longest ago first and of the design's own store last, of each kind in turn
+/// (the scenes `hlr` drew last), and a sheet read again after it let go of everything is the same.
+#[test]
+fn a_sheet_keeps_within_its_bytes_the_oldest_section_going_first() {
+    use crate::drawing_view::KeptKind;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    for x in [30.0, 40.0, 50.0] {
+        add_full_section(&mut s, front, x);
+    }
+    let read = |s: &mut Session| {
+        let d = s.drawing("test").unwrap().clone();
+        bytes(&as_shown(s, &d, sheet).unwrap().scene)
+    };
+    let first = read(&mut s);
+    let held = |s: &Session, kind: KeptKind| -> Vec<usize> {
+        let cache = &s.drawing_scenes;
+        let sections = cache.section_prepared.recent.iter().rev().map(|(_, sp)| sp.prepared.kept_bytes(kind));
+        sections.chain(cache.prepared.as_ref().map(|p| p.kept_bytes(kind))).collect()
+    };
+    let total = |s: &Session| KeptKind::ALL.iter().map(|kind| held(s, *kind).iter().sum::<usize>()).sum::<usize>();
+    let prepared = held(&s, KeptKind::Prepared);
+    assert!(prepared.len() == 4 && prepared.iter().all(|b| *b > 0), "{prepared:?}");
+    let found = held(&s, KeptKind::Found);
+    // One byte too many: the oldest section lets go of its prepared bodies, and nothing else goes.
+    let before = total(&s);
+    s.drawing_scenes.keep_within(before - 1);
+    let after = held(&s, KeptKind::Prepared);
+    // Its prepared bodies go; their edge flags, a few bytes, stay while they fit.
+    assert!(after[0] < 64 && after[0] < prepared[0], "{after:?}");
+    assert_eq!(after[1..], prepared[1..]);
+    assert_eq!(held(&s, KeptKind::Found), found, "the scenes go last");
+    assert!(total(&s) < before);
+    s.drawing_scenes.keep_within(0);
+    assert_eq!(total(&s), 0);
+    assert_eq!(read(&mut s), first, "a sheet read after it let go of everything is the same");
+}
+
 /// Reading a sheet directly (`drawing.scene` / `drawing.check`, without the window provider)
 /// reuses prepared bodies and scale-independent HLR drawings across scale changes for both regular
 /// views and section views, and stays byte-identical to a fresh build.
