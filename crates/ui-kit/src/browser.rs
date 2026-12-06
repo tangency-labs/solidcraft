@@ -300,6 +300,7 @@ pub struct RowOut {
     /// The eye's area, within the rows' clip (a host's own target for it).
     pub eye_rect: Option<Rect>,
     pub radio_at: Option<Pos2>,
+    pub icon_badge_clicked: bool,
     /// The row's widget response (tooltips, a host's own drags).
     pub response: Option<egui::Response>,
     /// The press under way began on the fold arrow, eye, radio or an action, not on the row.
@@ -942,6 +943,7 @@ impl Rows<'_> {
             eye_at: out.eye_at,
             eye_rect: out.eye_rect,
             radio_at: out.radio_at,
+            icon_badge_clicked: out.icon_badge_clicked,
             response: out.resp.clone(),
             on_control: out.on_control,
             events,
