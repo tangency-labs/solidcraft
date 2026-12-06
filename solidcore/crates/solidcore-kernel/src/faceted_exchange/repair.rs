@@ -2684,10 +2684,11 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// [`remove_slivers`] record them), so a facet split at T-junctions, on any of its sides, still counts, and copies given
 /// both ways cancel. A nested shell given looking in, with no given facet left to count, or with
 /// a tie, is turned by where it lies: the winding of the shells round it (each looking out
-/// counts one, each looking in minus one, found by following the shells right round it out)
-/// above 0 is material, where it looks in; 0 or less is space (a void included), where it
-/// looks out. Where only how many shells hold it can be told, they are taken to alternate (an
-/// odd number is material), and where its place cannot be told it keeps the way it was given.
+/// counts one, each looking in minus one; each placed before it, by the shell right round it
+/// or, where two round it have one size, by all of them) above 0 is material, where it looks
+/// in; 0 or less is space (a void included), where it looks out. Where its place cannot be
+/// told (a probe that decides nothing, or shells round each other on one surface), it keeps
+/// the way it was given.
 /// Whether one shell lies inside another
 /// is its [`winding`] number at a point of the first.
 ///
@@ -3112,6 +3113,9 @@ fn by_nesting(
     // (each looking out counts one, each looking in minus one; `None` where it could not be
     // told), and whether it looks out.
     let mut placed: HashMap<usize, (Option<i64>, bool)> = HashMap::new();
+    // What [`parent`] gave for each shell asked: the shell right round it, or the shells round
+    // it, each read.
+    let mut links: HashMap<usize, Result<usize, Option<Vec<usize>>>> = HashMap::new();
     // The way of shell `at` lying where the shells round it wind `wind`. Given looking out
     // (most of its facets): out wherever it lies, as a solid may lie inside another. Else, in
     // material (a winding above 0) it is a cavity, and in space (0 or less: outside all, or in
@@ -3130,55 +3134,66 @@ fn by_nesting(
         if given_votes.get(me).is_some_and(|v| *v > 0) {
             continue;
         }
-        // The shells it lies right inside are followed out (each a shell larger than the
-        // last) until one already placed, or one that lies inside no other. The winding there
-        // is then carried back in, each shell adding its own way for the next (a review case
-        // on #26759: a needle given looking in inside a box's void lies in space, and one
-        // inside two solids, one in the other, in material; the parity of the shells round it
-        // gets the second wrong). Where no single shell lies right round it (two of one size),
-        // the shells round it are each read, and their ways summed where each is known (given
-        // looking out, or already placed; a review case on #26759: a needle inside a cube and an
-        // octahedron of one size, both looking out, lies in material); where one is not, they
-        // are taken to alternate, solid and cavity, so an odd number is material.
-        let mut chain = Vec::new();
-        let mut at = me;
-        let (mut wind, mut out) = loop {
-            if let Some(known) = placed.get(&at) {
-                break *known;
+        // A shell is placed from the shells round it: the one it lies right inside, placed
+        // first (each a shell larger than the last), adds its own way to the winding there;
+        // where no single shell lies right round it (two of one size), every shell round it is
+        // placed first and their ways summed. So every shell round one is placed before it,
+        // whatever order the shells come in (reviews on #26759: a needle given looking in in
+        // a box's void lies in space, one inside two solids, one in the other, in material,
+        // and the ways of shells of one size were taken before they were placed, so the
+        // facets' order changed the answer). The shells still to place are kept on a stack, not
+        // by recursion. A shell met again while it waits (shells round each other: on one
+        // surface) cannot be placed: where it lies is not told, and it keeps the way it was
+        // given.
+        let mut pending = vec![me];
+        let mut waiting: BTreeSet<usize> = BTreeSet::from([me]);
+        while let Some(&at) = pending.last() {
+            if placed.contains_key(&at) {
+                pending.pop();
+                waiting.remove(&at);
+                continue;
             }
-            match parent(at, &mut grids, &mut work)? {
-                Ok(next) => {
-                    chain.push(at);
-                    at = next;
-                }
-                Err(holders) => {
-                    let wind = holders.map(|holders| {
-                        let ways: Option<Vec<i64>> = holders
-                            .iter()
-                            .map(|h| {
-                                if given_votes.get(*h).is_some_and(|v| *v > 0) {
-                                    Some(1)
-                                } else {
-                                    placed.get(h).map(|(_, out)| if *out { 1 } else { -1 })
-                                }
-                            })
-                            .collect();
-                        ways.map_or_else(
-                            || i64::from(holders.len() % 2 == 1),
-                            |ways| ways.iter().sum(),
-                        )
-                    });
-                    let known = (wind, looks_out(at, wind));
-                    placed.insert(at, known);
-                    break known;
-                }
+            if let std::collections::hash_map::Entry::Vacant(slot) = links.entry(at) {
+                slot.insert(parent(at, &mut grids, &mut work)?);
             }
-        };
-        for shell in chain.iter().rev() {
-            wind = wind.map(|w| w.saturating_add(if out { 1 } else { -1 }));
-            out = looks_out(*shell, wind);
-            placed.insert(*shell, (wind, out));
+            let mut next = None;
+            let wind = match links.get(&at) {
+                Some(Ok(p)) => match placed.get(p) {
+                    Some((wind, out)) => wind.map(|w| w.saturating_add(if *out { 1 } else { -1 })),
+                    None if waiting.contains(p) => None,
+                    None => {
+                        next = Some(*p);
+                        None
+                    }
+                },
+                Some(Err(Some(holders))) => {
+                    let mut sum = Some(0i64);
+                    for h in holders {
+                        match placed.get(h) {
+                            Some((_, out)) => {
+                                sum = sum.map(|w| w.saturating_add(if *out { 1 } else { -1 }));
+                            }
+                            None if waiting.contains(h) => sum = None,
+                            None => {
+                                next = Some(*h);
+                                break;
+                            }
+                        }
+                    }
+                    sum
+                }
+                Some(Err(None)) | None => None,
+            };
+            if let Some(h) = next {
+                pending.push(h);
+                waiting.insert(h);
+                continue;
+            }
+            placed.insert(at, (wind, looks_out(at, wind)));
+            pending.pop();
+            waiting.remove(&at);
         }
+        let out = placed.get(&me).is_none_or(|(_, out)| *out);
         let inward = !out;
         if inward {
             flip.insert(*k);

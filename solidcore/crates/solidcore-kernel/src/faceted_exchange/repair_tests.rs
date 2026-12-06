@@ -487,6 +487,61 @@ fn a_needle_given_looking_in_inside_a_cube_and_an_octahedron_of_one_size_stays_a
 }
 
 #[test]
+fn shells_round_a_shell_are_placed_before_it_in_any_order() {
+    // A review case on #26759: a cube (0 to 30 mm) given looking in, an octahedron with the
+    // same bounds given looking out, and a 2 mm cube inside both given looking in. The big cube
+    // lies inside no shell, so it is turned out; the octahedron lies inside it and stays out;
+    // the small cube lies inside both, of one size, so both are placed before it and their
+    // ways summed: 2, material, so it stays a cavity, whichever shell comes first. Read before
+    // the big cube was placed, its way was not known, and two shells taken to alternate made
+    // the small cube a solid when it came first.
+    let (mut points, big) = cuboid([0.0; 3], [30.0; 3]);
+    let base = points.len() as u32;
+    points.extend([
+        [30.0, 15.0, 15.0],
+        [0.0, 15.0, 15.0],
+        [15.0, 30.0, 15.0],
+        [15.0, 0.0, 15.0],
+        [15.0, 15.0, 30.0],
+        [15.0, 15.0, 0.0],
+    ]);
+    let mut octahedron: Vec<Tri> = Vec::new();
+    for (x, y) in [(0, 2), (2, 1), (1, 3), (3, 0)] {
+        octahedron.push([x + base, y + base, 4 + base]);
+        octahedron.push([y + base, x + base, 5 + base]);
+    }
+    if volume(&points, &octahedron) < 0.0 {
+        for t in &mut octahedron {
+            t.swap(1, 2);
+        }
+    }
+    let (small_points, small) = cuboid([14.0; 3], [16.0; 3]);
+    let base = points.len() as u32;
+    points.extend(small_points);
+    let small: Vec<Tri> = small.iter().map(|t| t.map(|c| c + base)).collect();
+    let flip = |t: &Tri| [t[0], t[2], t[1]];
+    let expected = 27000.0 + 4500.0 - 8.0;
+    for small_first in [true, false] {
+        let mut given: Vec<Tri> = Vec::new();
+        if small_first {
+            given.extend(small.iter().map(flip));
+        }
+        given.extend(big.iter().map(flip));
+        given.extend(&octahedron);
+        if !small_first {
+            given.extend(small.iter().map(flip));
+        }
+        let mut tris = given.clone();
+        by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+        let v = volume(&points, &tris);
+        assert!(
+            (v - expected).abs() < 1e-9,
+            "small cube first {small_first}: {v} vs {expected}"
+        );
+    }
+}
+
+#[test]
 fn a_closed_cavity_stays_a_cavity() {
     // Every edge has two facets, so the cavity is a closed shell of its own, looking into it.
     let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);

@@ -2464,6 +2464,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
             history: r.history,
+            features_added: r.features_added,
             board_path: r.board_path,
             board_solid: r.board_solid,
             param_warnings: Vec::new(),
@@ -2780,9 +2781,12 @@ struct ImportedFile {
     content_sha256: Option<String>,
     #[serde(default)]
     import_reused: Option<bool>,
-    /// FreeCAD and `history: features` only: the rebuilt history came in.
+    /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
     #[serde(default)]
     history: Option<String>,
+    /// With `history`: the ids of the features it added.
+    #[serde(default)]
+    features_added: Option<Vec<u64>>,
     #[serde(default)]
     board_path: Option<String>,
     #[serde(default)]
