@@ -10665,6 +10665,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.viewport.boxsel.is_none()
             && !sketch_dragging(app)
             && !crate::joint_drag::active(app)
+            && !crate::dialogs_motion::playing(app)
             && !joint_handle_pointer
             && !navigating
             && !dragging_layer

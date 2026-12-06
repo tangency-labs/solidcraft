@@ -214,6 +214,41 @@ pub struct StudyPreview {
     base_token: Option<u64>,
     states: BTreeMap<ModelStateKey, (Arc<Document>, Model)>,
     shown: Option<StudyFrame>,
+    /// Steps shown as frames of a drag ([`began_on`]): the design and world the first was shown
+    /// over, with the moves not captured then.
+    frames: Option<StudyFrames>,
+    /// The scratch copy steps are played on, the study made on it ([`study_pose`]).
+    copy: Option<StudyCopy>,
+}
+
+/// A scratch copy of the design with the study made on it, for the study's parameters of one
+/// generation ([`study_params_now`]): making the study on a copy pins names, checks patterns
+/// and refreshes the design, a sixth of each frame while a large assembly's study played, so
+/// each step plays on a copy of this one instead.
+#[derive(Clone)]
+struct StudyCopy {
+    design: Arc<Document>,
+    model: Arc<ModelState>,
+    pending: BTreeMap<u64, Mat>,
+    generation: u64,
+    session: Arc<Session>,
+    study: Value,
+}
+
+impl std::fmt::Debug for StudyCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudyCopy").field("generation", &self.generation).field("study", &self.study).finish_non_exhaustive()
+    }
+}
+
+/// The design and world a study's steps are shown over as frames of a drag (`Session::drag_preview`):
+/// the viewport keeps drawing that world and moves the parts a step moves on the GPU
+/// (`viewport_joint_motions.rs`), so a step places, builds and uploads no body.
+#[derive(Clone, Debug)]
+struct StudyFrames {
+    design: Arc<Document>,
+    world: Arc<ModelState>,
+    pending: BTreeMap<u64, Mat>,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +273,7 @@ impl StudyPreview {
         self.base_model = None;
         self.base_token = None;
         self.states.clear();
+        self.copy = None;
         self.clear_shown()
     }
 }
@@ -246,6 +282,55 @@ impl StudyPreview {
 /// parameter keyframes, `None` when the viewport should draw the live session.
 pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
     shown_study_frame(app).map(|frame| frame.world.clone())
+}
+
+/// The design, world and uncaptured moves the open study's steps are shown over as frames of a
+/// drag, while they are (see [`StudyFrames`]).
+pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
+    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
+        return None;
+    };
+    preview.frames.as_ref().map(|f| (&f.design, &f.world, &f.pending))
+}
+
+/// Stop showing steps as frames of a drag: the frame shown goes with them.
+fn end_frames(app: &mut SolveApp, preview: &mut StudyPreview) {
+    if let Some(f) = preview.frames.take() {
+        if app.session.drag_preview.as_ref().is_some_and(|p| Arc::ptr_eq(&p.design, &f.design)) {
+            app.session.drag_preview = None;
+        }
+        app.session.revision += 1;
+    }
+}
+
+/// Show a step's occurrence moves `m` (over the moves shown before the dialog) as a frame of a
+/// drag over the world shown before it, when that world can be placed. False: show them as
+/// uncaptured moves instead.
+fn show_as_frame(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, preview: &mut StudyPreview, m: &BTreeMap<u64, Mat>) -> bool {
+    if app.viewport.gpu.is_none() {
+        return false;
+    }
+    // Back to the moves from before the dialog showed anything: the frames are over them.
+    restore(app, saved);
+    let current = preview.frames.as_ref().is_some_and(|f| Arc::ptr_eq(&f.design, &app.session.doc) && f.pending == app.session.pending_moves);
+    if !current {
+        end_frames(app, preview);
+        if app.session.drag_preview.is_some() {
+            return false;
+        }
+        let Ok(world) = app.session.world_state() else { return false };
+        preview.frames = Some(StudyFrames { design: app.session.doc.clone(), world, pending: app.session.pending_moves.clone() });
+    }
+    let base = &app.session.pending_moves;
+    let moves = m.iter().filter(|(o, t)| base.get(o) != Some(t)).map(|(o, t)| (*o, *t)).collect();
+    app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: app.session.doc.clone(), moves });
+    true
+}
+
+/// The open Motion Study dialog is playing its study: nothing under the pointer lights up then,
+/// as during a joint drag, so each step picks nothing from the moved parts.
+pub(crate) fn playing(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Motion(Mo::MotionStudy { playing: true, .. })))
 }
 
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
@@ -624,6 +709,7 @@ pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
     let Kind::Motion(k) = &mut d.kind else { return };
     match k {
         Mo::MotionStudy { saved, preview, .. } => {
+            end_frames(app, preview);
             if preview.clear() {
                 app.session.revision += 1;
             }
@@ -657,10 +743,30 @@ type StudyPose = (BTreeMap<u64, Mat>, Option<Vec<PlacedPose>>);
 /// ([`moved`]), and the poses the copy ends with for the parts of flexible occurrences of linked
 /// subassemblies. Such a part is no occurrence of its own, so no move can show it; its pose can.
 /// No poses when they are the design's own, as in every design without a flexible occurrence.
-fn study_pose(app: &SolveApp, params: &Value, step: u32, base: &BTreeMap<u64, Mat>) -> Result<StudyPose, String> {
-    let mut sc = app.session.scratch();
-    let id = scratch_study(&mut sc, params)?;
-    sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
+fn study_pose(
+    app: &SolveApp,
+    params: &Value,
+    generation: u64,
+    step: u32,
+    base: &BTreeMap<u64, Mat>,
+    copy: &mut Option<StudyCopy>,
+) -> Result<StudyPose, String> {
+    let s = &app.session;
+    let model = s.model.state();
+    let kept = copy
+        .as_ref()
+        .filter(|c| c.generation == generation && Arc::ptr_eq(&c.design, &s.doc) && Arc::ptr_eq(&c.model, &model) && c.pending == s.pending_moves);
+    let made = match kept {
+        Some(c) => c,
+        None => {
+            *copy = None;
+            let mut sc = s.scratch();
+            let study = scratch_study(&mut sc, params)?;
+            copy.insert(StudyCopy { design: s.doc.clone(), model, pending: s.pending_moves.clone(), generation, session: Arc::new(sc), study })
+        }
+    };
+    let mut sc = made.session.scratch();
+    sc.execute("motion.play", &json!({"study": made.study, "step": step})).map_err(|e| e.to_string())?;
     let shown = &sc.doc.assembly.poses;
     let poses = (shown != &app.session.doc.assembly.poses).then(|| shown.clone());
     Ok((moved(base, &app.session, &sc), poses))
@@ -1172,6 +1278,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     };
     if *shown != Some((u64::from(now), key)) {
         if !configs.is_empty() || !model_params.is_empty() {
+            end_frames(app, preview);
             match params.and_then(|p| study_model_preview(app, &p, configs, model_params, now, preview)) {
                 Ok(frame) => {
                     restore(app, saved);
@@ -1188,8 +1295,13 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             }
             // The moves from before the dialog showed anything (it keeps them in `saved`).
             let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
-            match params.and_then(|p| study_pose(app, &p, now, base)) {
+            match params.and_then(|p| study_pose(app, &p, generation, now, base, &mut preview.copy)) {
+                // Without poses of their own (no flexible subassembly): a frame of a drag.
+                Ok((m, None)) if app.session.pending_poses.is_none() && show_as_frame(app, saved, preview, &m) => {
+                    *error = None;
+                }
                 Ok((m, poses)) => {
+                    end_frames(app, preview);
                     display(app, saved, m);
                     // With the moves, under the one view revision `display` counts.
                     app.session.pending_poses = poses;
