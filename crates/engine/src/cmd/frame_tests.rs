@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_doc::frame::Anchor;
 use solidcraft_geom::prelude::*;
@@ -6131,8 +6131,8 @@ fn capped_post(profile: Value) -> Session {
 fn face_pick(s: &Session, body: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
     let st = s.model.state();
     let b = st.body(body).unwrap();
-    let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
-    let n = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+    let at = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let n = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
     let i = (0..b.body.face_count())
         .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().dot(n) > 0.999 && (pl.origin - at).dot(n).abs() < 1e-6))
         .unwrap();
@@ -9259,7 +9259,7 @@ fn frame_member_refusals_keep_their_geometry_data_and_session_failure_code() {
     use solidcraft_kernel::runtime::{ErrorClass, FailureCode, take_failure_code};
 
     let expected_code = FailureCode { call: "frame_member", kind: FailureCode::OPS, operation: "FrameMember", class: ErrorClass::Unclassed };
-    let origin = solidcore_record::Vec3::ZERO;
+    let origin = cad_values::Vec3::ZERO;
     let error = stock_line(origin, origin).unwrap_err();
     assert!(matches!(&error, PathFailure::Refused { why: PathRefusal::Line, .. }), "{error:?}");
     assert_eq!(error.to_string(), "the line has no length or has invalid coordinates");
@@ -9338,8 +9338,8 @@ fn gusset_joint() -> Session {
 fn gusset_pick(s: &Session, body: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
     let st = s.model.state();
     let b = st.body(body).unwrap();
-    let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
-    let n = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+    let at = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let n = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
     let i = (0..b.body.face_count())
         .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().dot(n) > 0.999 && (pl.origin - at).dot(n).abs() < 1e-6))
         .unwrap();
@@ -9979,7 +9979,7 @@ fn check_cope(s: &Session, member: &str, out: &Value, stock: (f64, f64, f64), ma
             (0.1, solidcraft_kernel::PointClass::Inside),
         ] {
             let p = combine(&[(1.0, origin), (t + dt, axis), (1.0, at)]);
-            let got = body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap();
+            let got = body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap();
             assert_eq!(got, want, "{member} at {p:?}, {dt:+} mm from the cut");
         }
     }
