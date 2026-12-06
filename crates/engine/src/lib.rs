@@ -779,6 +779,8 @@ pub struct Preview {
     /// are as the solver placed them, after motion links and limits, as `joint.inspect` and
     /// `joint.drive` give them. Empty when the commands posed no joint.
     pub joints: Vec<crate::schema::joints::ReachedJoint>,
+    /// Routes resolved in the same solved pose as the parts, for a preview that posed joints.
+    pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The document after the commands: for what a front end works out of a previewed feature
     /// (Frame Member's centrelines).
     pub doc: Arc<Document>,
@@ -791,7 +793,8 @@ impl Preview {
         let shown_sketches = after.sketches.iter().filter(|sketch| view::sketch_shown(result, sketch.feature)).map(|sketch| sketch.feature).collect();
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
-        Self { before, after, shown_sketches, replies, joints, doc: result.doc.clone(), model: result.model.clone() }
+        let routes = (!joints.is_empty() && !result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
+        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
     }
 
     fn visible_world(before: &Session, after: &Session, replies: Vec<Value>) -> Result<Self> {
@@ -3701,7 +3704,7 @@ impl Session {
     }
 
     /// Only persistent render intent, part properties, appearances, the browser's groups, drawings
-    /// or sketches' own colours changed. Never evaluate or clear a stale model here.
+    /// sketches' own colours or cable routes changed. Never evaluate or clear a stale model here.
     fn render_only_change(&self, before: &Snapshot) -> bool {
         self.active_sketch == before.active_sketch
             && self.sketching_view == before.sketching_view
@@ -3713,7 +3716,20 @@ impl Session {
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
-                || self.doc.differs_only_in_sketch_colors(&before.doc))
+                || self.doc.differs_only_in_sketch_colors(&before.doc)
+                || self.cable_routes_only_change(&before.doc))
+    }
+
+    fn cable_routes_only_change(&self, previous: &Document) -> bool {
+        if self.doc.cable_routes == previous.cable_routes {
+            return false;
+        }
+        // Routes read placements but don't change them. The only other field a route edit
+        // may change is the shared ID counter when a route is created (or creation is undone).
+        let mut normalized = previous.clone();
+        normalized.cable_routes.clone_from(&self.doc.cable_routes);
+        normalized.next_id = self.doc.next_id;
+        normalized == *self.doc
     }
 
     /// Only what is hidden or shown changed (`browser.visibility`): the document and the model
@@ -6217,6 +6233,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         components,
         occurrences,
         assembly,
+        cable_routes,
         sheet,
         plastic,
         parts,
@@ -6272,6 +6289,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *components == b.components
         && *occurrences == b.occurrences
         && *assembly == b.assembly
+        && *cable_routes == b.cable_routes
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts
