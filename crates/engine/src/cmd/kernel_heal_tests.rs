@@ -89,6 +89,7 @@ fn a_split_sphere_notched_across_its_seam_shells_closed() {
     run(&mut s, "solid.split_body", json!({"body": "Part", "plane": {"origin": [0.0, 0.0, -240.0], "normal": [0.0, 0.0, 1.0]}}));
     run(&mut s, "solid.shell", json!({"faces": [], "thickness": 120.0, "body": "Part"}));
     let got = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap().volume;
-    let want = 1_571_977_505.580_737_1;
+    // the hand value 1571977505.58073713, as the nearest f64
+    let want = 1_571_977_505.580_737;
     assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
 }
