@@ -1224,7 +1224,9 @@ pub fn kernel_route() -> KernelRoute {
             format!("{} first, {backend} the rest", name.0)
         }
         None if backend == "solidcore" => "all solidcore".to_owned(),
-        None => backend.to_owned(),
+        // The loopback holds every body; Open CASCADE takes only the operations it supports.
+        None if backend == "loopback" => backend.to_owned(),
+        None => format!("{backend} first, solidcore the rest"),
     };
     KernelRoute { route, versions }
 }
