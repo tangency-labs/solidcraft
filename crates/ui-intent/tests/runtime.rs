@@ -63,8 +63,10 @@ impl Module<Context> for Counter {
             reorder: None,
             drag: None,
         });
-        let children =
+        let mut children =
             vec![node(root.child("value").unwrap(), count), node(root.child("more").unwrap(), lazy), node(root.child("items").unwrap(), list)];
+        let subject = if self.session == 1 && cx.count == 0 { "old" } else { "new" };
+        children.push(node(root.child(subject).unwrap(), NodeKind::Separator));
         node(root.clone(), NodeKind::FocusScope { children })
     }
 
@@ -217,6 +219,23 @@ fn a_stale_live_set_cannot_replace_a_current_preview() {
 }
 
 #[test]
+fn routing_uses_current_nodes_after_context_or_epoch_changes() {
+    for (change, epoch) in [(set(1, Phase::Commit), 1), (intent(Act::Dismiss, Phase::Commit), 2)] {
+        let (mut runtime, mut cx, mut host) = fixture();
+        host.queue(change);
+        let target = |path| Intent { node: id(path), instance: InstanceEpoch { module: "counter".into(), instance: epoch }, ..set(1, Phase::Commit) };
+        let removed = target("counter/old");
+        let added = target("counter/new");
+        host.queue(removed.clone());
+        host.queue(added.clone());
+        let report = runtime.frame(&mut cx, &mut host);
+        assert_eq!(report.unroutable, [removed]);
+        assert_eq!(report.handled, 2);
+        assert_eq!(cx.seen.last(), Some(&added));
+    }
+}
+
+#[test]
 fn unknown_module_is_reported_by_first_segment() {
     let (mut runtime, mut cx, mut host) = fixture();
     let unknown = Intent { node: id("counterfeit/value"), ..set(5, Phase::Live) };
@@ -238,10 +257,11 @@ fn exactly_one_settle_pass_follows_a_nonempty_handled_batch() {
     host.queue(set(4, Phase::Commit));
     host.queue(set(8, Phase::Commit));
     assert_eq!(runtime.frame(&mut cx, &mut host).handled, 2);
-    assert_eq!((cx.describes.get(), host.frames.len()), (3, 3));
+    // One routing refresh between handlers, with only the final settle presented.
+    assert_eq!((cx.describes.get(), host.frames.len()), (4, 3));
     assert!(matches!(&host.find(&id("counter/value")).unwrap().kind, NodeKind::Value(ValueNode { value: ValueData::Integer(8), .. })));
     assert_eq!(runtime.frame(&mut cx, &mut host).handled, 0);
-    assert_eq!((cx.describes.get(), host.frames.len()), (4, 4));
+    assert_eq!((cx.describes.get(), host.frames.len()), (5, 4));
 }
 
 #[test]

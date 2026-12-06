@@ -22,7 +22,7 @@ thiserror and build for native and WebAssembly hosts.
 | `Outcome::effects`, `Effect` | Request focus, a wake-up, closing or a menu with captured context. |
 | `validate`, `ValidationError` | Check tree-wide identities, references, value types, selection counts, window bounds and canvas fallbacks. |
 | Numeric validation | All floating-point values, including message arguments and numeric constraints, must be finite. Progress fractions must be in `0..=1`. |
-| `MAX_DEPTH` | Validation allows up to 64 node-to-node edges below the root, including canvas fallbacks. JSON decoding also enforces serde_json's recursion limit. |
+| `MAX_DEPTH` | Validation allows up to 64 node-to-node edges below the root, including canvas fallbacks. A row window that `Runtime::rows` fetches later is checked on its own: its row content may go 64 edges below its collection, not below the root. JSON decoding also enforces serde_json's recursion limit. |
 | `node_schema`, `intent_schema`, `effect_schema` | Generate JSON Schema for each wire form. |
 | `Module<Cx>`, `ModuleId`, `Role` | A module describes content, handles intents and supplies deferred nodes and row windows. Its root ID is its single-segment module ID. Every descendant and row shares that first segment. |
 | `IntentQueue`, `IntentSink`, `HostInstance` | Post from any producer. Each queue stamps posts with their host instance and a shared sequence number. Posting after the queue closes returns an error. |
