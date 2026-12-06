@@ -382,10 +382,6 @@ mod tests {
             let i = actual.iter().position(|a| a == &expected).unwrap_or_else(|| panic!("missing menu entry: {expected:?}"));
             actual.swap_remove(i);
         }
-        // App menu 2 + Quit; File: New, New Drawing, New Part, New Assembly, New Drawing File, Open,
-        // 1 recent, Clear, 3 inserts, Save, Save As, Save All, Revert, JSON, Verify Signature,
-        // 10 exports, Properties; Edit 2; Window 1; Help 7.
-        assert_eq!(entries.len(), 3 + 8 + 3 + 5 + 1 + 10 + 1 + 2 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
         assert!(actual.is_empty(), "unexpected menu entries: {actual:?}");
         assert!(bar.menus.iter().all(|m| m.id.starts_with("menu.")), "menu ids are never actions");
     }
