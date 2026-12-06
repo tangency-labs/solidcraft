@@ -3464,6 +3464,7 @@ struct MeshDigest {
     positions: Arc<[f64]>,
     triangles: Arc<[u32]>,
     corner_normals: Arc<[f64]>,
+    fan_diagonals: Arc<[u32]>,
     digest: u64,
 }
 
@@ -3472,6 +3473,7 @@ impl MeshDigest {
         Arc::ptr_eq(&self.positions, &mesh.positions)
             && Arc::ptr_eq(&self.triangles, &mesh.triangles)
             && Arc::ptr_eq(&self.corner_normals, &mesh.corner_normals)
+            && Arc::ptr_eq(&self.fan_diagonals, &mesh.fan_diagonals)
     }
 }
 
@@ -3506,6 +3508,7 @@ impl ImportDigests {
                                 positions: mesh.positions.clone(),
                                 triangles: mesh.triangles.clone(),
                                 corner_normals: mesh.corner_normals.clone(),
+                                fan_diagonals: mesh.fan_diagonals.clone(),
                                 digest,
                             }
                         })
@@ -3557,6 +3560,9 @@ fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
     mesh.triangles.hash(&mut h);
     for n in mesh.corner_normals.iter() {
         n.to_bits().hash(&mut h);
+    }
+    for d in mesh.fan_diagonals.iter() {
+        d.hash(&mut h);
     }
     h.finish()
 }
@@ -28700,7 +28706,9 @@ impl PreparedMeshImport {
     /// Keep an indexed source for the flat mesh that the STL reader has just validated.
     /// The feature and its prepared body share the same source identity.
     pub fn build_indexed_flat(mesh: &mut crate::MeshData) -> Result<Self> {
-        if !mesh.corner_normals.is_empty() {
+        // Only a triangle source with no marked sides takes this path; a marked side is
+        // rebuilt through the shared builder so the body keeps what the source says.
+        if !mesh.corner_normals.is_empty() || !mesh.fan_diagonals.is_empty() {
             return Self::build(std::slice::from_ref(mesh));
         }
         let crate::MeshData { name, positions, triangles, .. } = mesh;
@@ -28717,7 +28725,8 @@ impl PreparedMeshImport {
         // Keep the input arrays to prove that the body was built from these exact values.
         (Arc::ptr_eq(&input.positions, &mesh.positions)
             && Arc::ptr_eq(&input.triangles, &mesh.triangles)
-            && Arc::ptr_eq(&input.corner_normals, &mesh.corner_normals))
+            && Arc::ptr_eq(&input.corner_normals, &mesh.corner_normals)
+            && Arc::ptr_eq(&input.fan_diagonals, &mesh.fan_diagonals))
         .then_some(body)
     }
 }
@@ -28726,8 +28735,13 @@ fn build_import_mesh(mesh: &crate::MeshData) -> Result<Body> {
     if !mesh.corner_normals.is_empty() && mesh.corner_normals.len() != mesh.triangles.len().saturating_mul(3) {
         return Err(DocError::Invalid(format!("mesh `{}`: invalid shading normal count", mesh.name)));
     }
-    Body::from_packed_mesh(mesh.positions.as_chunks::<3>().0, mesh.triangles.as_chunks::<3>().0, mesh.corner_normals.as_chunks::<9>().0)
-        .map_err(|e| DocError::Invalid(format!("mesh `{}`: {e}", mesh.name)))
+    Body::from_packed_mesh_with_fan_diagonals(
+        mesh.positions.as_chunks::<3>().0,
+        mesh.triangles.as_chunks::<3>().0,
+        mesh.corner_normals.as_chunks::<9>().0,
+        &mesh.fan_diagonals,
+    )
+    .map_err(|e| DocError::Invalid(format!("mesh `{}`: {e}", mesh.name)))
 }
 
 /// Mesh bodies of a MeshImport feature.

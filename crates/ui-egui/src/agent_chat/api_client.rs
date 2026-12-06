@@ -1797,7 +1797,9 @@ impl Worker {
         let (tx, rx) = channel();
         let http = self.cfg.http.clone();
         let started = std::time::Instant::now();
-        std::thread::spawn(move || {
+        // No thread for the request: the sender is dropped, and the loop below reports the
+        // closed channel as a request that ended without an answer.
+        let _ = std::thread::Builder::new().name("agent request".into()).spawn(move || {
             let _ = tx.send(http(&req));
         });
         // The host ends the request at the limit; a few seconds more is the backstop for one
@@ -1828,7 +1830,8 @@ impl Worker {
         let req_cancel = Arc::new(AtomicBool::new(false));
         let stop = req_cancel.clone();
         let started = std::time::Instant::now();
-        std::thread::spawn(move || {
+        // No thread for the stream: as in `send`, the closed channel ends the request with an error.
+        let _ = std::thread::Builder::new().name("agent stream".into()).spawn(move || {
             let cancelled = || stop.load(Ordering::Relaxed) || turn_cancel.load(Ordering::Relaxed);
             let mut framer = SseFramer::default();
             let mut parser = SseParser::new(kind);

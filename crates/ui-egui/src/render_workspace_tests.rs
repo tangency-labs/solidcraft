@@ -9294,6 +9294,7 @@ fn live_image_imported_mesh_keeps_selected_and_hovered_face_and_body_feedback() 
                 positions: vec![-2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.].into(),
                 triangles: vec![0, 1, 2, 0, 2, 3].into(),
                 color: None,
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Reference"),

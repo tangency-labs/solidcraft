@@ -1138,7 +1138,7 @@ impl StretchFields {
             ),
             Field::expr(angle, "Angle", &mut row.angle, "").with_quantity(Quantity::Angle).target(angle_name),
             Field::expr(height, "Height", &mut row.height, "").with_quantity(Quantity::Length).target(height_name),
-            Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
+            Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
         ]
     }
 }
@@ -1279,7 +1279,7 @@ impl BendRow {
             ),
             Field::expr(a, "Angle", angle, "").with_quantity(Quantity::Angle).target(at),
             Field::expr(h, "Height", height, "").with_quantity(Quantity::Length).target(ht),
-            Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
+            Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
         ]
     }
 }
