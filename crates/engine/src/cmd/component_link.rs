@@ -47,7 +47,7 @@ mod tree;
 #[path = "component_warm_caches.rs"]
 mod warm_caches;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
-pub use warm_caches::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links};
+pub use warm_caches::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links, warm_linked_caches_silently};
 
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;

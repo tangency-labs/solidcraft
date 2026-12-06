@@ -463,3 +463,269 @@ fn warms_linked_design_with_embedded_step_import_after_settling_import_checks() 
     assert_eq!(after.already_current, 1);
     assert_eq!(cache_standing_of(&child), Some(CacheStanding::Current));
 }
+
+#[test]
+fn skips_network_missing_excluded_and_honors_silent_cancellation() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ok_leaf = dir.path().join("ok_leaf.sc");
+    let excluded_leaf = dir.path().join("excluded_leaf.sc");
+    let gone_leaf = dir.path().join("gone_leaf.sc");
+    let top = dir.path().join("top_mixed.sc");
+
+    save_box_part(&ok_leaf, 12, false);
+    save_box_part(&excluded_leaf, 18, false);
+    save_box_part(&gone_leaf, 24, false);
+
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &ok_leaf, "name": "OkLeaf"}));
+    run(&mut top_s, "component.insert_design", json!({"path": &excluded_leaf, "name": "ExcludedLeaf", "translate": [20, 0, 0]}));
+    run(&mut top_s, "component.insert_design", json!({"path": &gone_leaf, "name": "GoneLeaf", "translate": [40, 0, 0]}));
+    // Inject a UNC network link path directly into the saved document link table without touching any network host.
+    let net_comp = top_s.doc.links.keys().copied().max().unwrap_or(0) + 100;
+    let mut net_link = top_s.doc.links.values().next().unwrap().clone();
+    net_link.path = r"\\fileserver\cad_share\remote_part.sc".to_string();
+    top_s.doc_mut().links.insert(net_comp, net_link);
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    // Delete `gone_leaf` so discovery encounters a missing linked file alongside valid and network links.
+    std::fs::remove_file(&gone_leaf).unwrap();
+
+    // Pre-cancelled silent warm must exit immediately without writing any caches.
+    let mut cancelled_s = Session::default();
+    run(&mut cancelled_s, "doc.open", json!({"path": &top}));
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let include_active = AtomicBool::new(true);
+    let empty_exclude = HashSet::new();
+    let cancelled_written =
+        solidcraft_doc::progress::watch(progress, || crate::warm_linked_caches_silently(&mut cancelled_s, &include_active, &empty_exclude));
+    assert!(cancelled_written.is_empty(), "pre-cancelled warm must write nothing: {cancelled_written:?}");
+    assert_eq!(cache_standing_of(&ok_leaf), None);
+    assert_eq!(cache_standing_of(&excluded_leaf), None);
+    assert_eq!(cache_standing_of(&top), None);
+
+    // Silent warm with `excluded_leaf` excluded and `include_active = false` warms only `ok_leaf`
+    // while skipping network, missing, excluded, and active files cleanly.
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &top}));
+    let mut exclude = HashSet::new();
+    exclude.insert(std::fs::canonicalize(&excluded_leaf).unwrap());
+    let skip_active = AtomicBool::new(false);
+    let written = crate::warm_linked_caches_silently(&mut opened, &skip_active, &exclude);
+    assert_eq!(written.len(), 1, "expected only ok_leaf warmed: {written:?}");
+    assert_eq!(cache_standing_of(&ok_leaf), Some(CacheStanding::Current));
+    assert_eq!(cache_standing_of(&excluded_leaf), None, "excluded dirty tab file must not be touched");
+    assert_eq!(cache_standing_of(&top), None, "active file must not be touched when include_active is false");
+
+    // Explicit command reports the network link as skipped (not an error) and still finishes cleanly.
+    let res = run(&mut opened, "component.warm_caches", json!({"include_active": true}));
+    let skipped = res["skipped"].as_array().unwrap();
+    assert!(skipped.iter().any(|s| s["reason"].as_str() == Some("network path")), "{skipped:?}");
+    assert_eq!(cache_standing_of(&excluded_leaf), Some(CacheStanding::Current));
+    assert_eq!(cache_standing_of(&top), Some(CacheStanding::Current));
+}
+
+/// Synthetic 3-level nested assembly A+B benchmark measuring reopen and link-update times BEFORE
+/// vs AFTER silent `warm_caches`, with SolidCraft's existing reused-imports cache (`ImportCache`)
+/// and STEP import store already warm.
+///
+/// Run in release mode:
+/// `cargo test -p solidcraft-engine --release --offline bench_warm_caches_three_level_assembly_reopen -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_warm_caches_three_level_assembly_reopen() {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    crate::use_step_import_store();
+
+    let dir = tempfile::tempdir().unwrap();
+    let step_path = dir.path().join("synthetic_washer.step");
+    std::fs::write(&step_path, solidcraft_kernel::STEP_WASHER).unwrap();
+
+    // Level 0: 6 synthetic machined leaf parts (box + 4 drilled holes + pocket + 4 fillets + embedded STEP washer).
+    let mut leaf_paths = Vec::new();
+    for i in 0..6usize {
+        let path = dir.path().join(format!("plate_{i}.sc"));
+        let h = 12.0 + (i as f64) * 2.0;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60.0, "width": 40.0, "height": h, "corner": [0.0, 0.0, 0.0], "body_name": "Plate"}));
+        for (hx, hy) in [(10.0, 8.0), (50.0, 8.0), (10.0, 32.0), (50.0, 32.0)] {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3.0, "height": h + 4.0, "base": [hx, hy, -2.0], "operation": "cut", "targets": ["Plate"]}),
+            );
+        }
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 20.0, "width": 16.0, "height": h - 4.0, "corner": [20.0, 12.0, 4.0], "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0.0, 20.0, h], [60.0, 20.0, h], [30.0, 0.0, h], [30.0, 40.0, h]], "radius": 1.5, "body": "Plate"}),
+        );
+        run(&mut s, "file.insert_step", json!({"path": &step_path, "link": false}));
+        run(&mut s, "file.save", json!({"path": &path, "cache": false}));
+        strip_all_caches(&path);
+        leaf_paths.push(path);
+    }
+
+    // Level 1: 3 synthetic subassemblies, each linking 2 leaf parts + adding a machined housing bracket.
+    let mut sub_paths = Vec::new();
+    for i in 0..3usize {
+        let path = dir.path().join(format!("sub_asm_{i}.sc"));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": &leaf_paths[i * 2], "name": format!("PlateA_{i}")}));
+        run(&mut s, "component.insert_design", json!({"path": &leaf_paths[i * 2 + 1], "name": format!("PlateB_{i}"), "translate": [70.0, 0.0, 0.0]}));
+        let h = 14.0 + (i as f64) * 2.0;
+        run(&mut s, "solid.box", json!({"length": 130.0, "width": 50.0, "height": h, "corner": [0.0, 50.0, 0.0], "body_name": "Housing"}));
+        for hx in [20.0, 65.0, 110.0] {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 4.0, "height": h + 4.0, "base": [hx, 75.0, -2.0], "operation": "cut", "targets": ["Housing"]}),
+            );
+        }
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0.0, 75.0, h], [130.0, 75.0, h], [65.0, 50.0, h], [65.0, 100.0, h]], "radius": 2.0, "body": "Housing"}),
+        );
+        run(&mut s, "file.save", json!({"path": &path, "cache": false}));
+        strip_all_caches(&path);
+        sub_paths.push(path);
+    }
+
+    // Level 2: Two top assemblies referencing all 3 subassemblies:
+    //  1) `top_standard.sc`: saved with default `linked_bodies: true` (typical .sc with missing/stale cache).
+    //  2) `top_lightweight.sc`: saved with `linked_bodies: false` (reads linked subassemblies on every open).
+    let top_standard = dir.path().join("top_standard.sc");
+    let top_lightweight = dir.path().join("top_lightweight.sc");
+    {
+        let mut s = Session::default();
+        for (i, sub) in sub_paths.iter().enumerate() {
+            run(
+                &mut s,
+                "component.insert_design",
+                json!({"path": sub, "name": format!("SubAsm_{i}"), "structure": true, "translate": [0.0, (i as f64) * 120.0, 0.0]}),
+            );
+        }
+        run(&mut s, "solid.box", json!({"length": 140.0, "width": 360.0, "height": 10.0, "corner": [-5.0, -5.0, -10.0], "body_name": "BaseFrame"}));
+        for (hx, hy) in [(15.0, 15.0), (115.0, 15.0), (15.0, 335.0), (115.0, 335.0)] {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 5.0, "height": 14.0, "base": [hx, hy, -12.0], "operation": "cut", "targets": ["BaseFrame"]}),
+            );
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[-5.0, 175.0, 0.0], [135.0, 175.0, 0.0]], "radius": 2.0, "body": "BaseFrame"}));
+        run(&mut s, "file.save", json!({"path": &top_standard, "cache": false}));
+        strip_all_caches(&top_standard);
+    }
+    {
+        let mut s = Session::default();
+        for (i, sub) in sub_paths.iter().enumerate() {
+            run(
+                &mut s,
+                "component.insert_design",
+                json!({"path": sub, "name": format!("SubAsm_{i}"), "structure": true, "translate": [0.0, (i as f64) * 120.0, 0.0]}),
+            );
+        }
+        run(&mut s, "file.save", json!({"path": &top_lightweight, "cache": false, "linked_bodies": false}));
+        strip_all_caches(&top_lightweight);
+    }
+
+    // Clear and then PRIME the existing reused-imports cache + STEP import store so BEFORE timings
+    // reflect SolidCraft's baseline WITH reused-imports already populated.
+    {
+        let mut prime = Session::default();
+        run(&mut prime, "file.import_cache_clear", json!({}));
+        run(&mut prime, "doc.open", json!({"path": &top_lightweight}));
+        let mut prime_std = Session::default();
+        run(&mut prime_std, "doc.open", json!({"path": &top_standard}));
+        let mut prime_sub = Session::default();
+        run(&mut prime_sub, "doc.open", json!({"path": &sub_paths[0]}));
+    }
+
+    let time_open = |path: &Path, runs: usize| -> (f64, usize) {
+        let mut samples = Vec::with_capacity(runs);
+        let mut last_recomputed = 0;
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_recomputed = s.model.last_recomputed;
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        (samples[samples.len() / 2], last_recomputed)
+    };
+
+    let time_update_links = |path: &Path, runs: usize| -> f64 {
+        let mut samples = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            // Clear in-process READS to simulate a fresh SolidCraft process running Update Links.
+            super::READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let t0 = Instant::now();
+            run(&mut s, "component.update_links", json!({}));
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    };
+
+    const RUNS: usize = 3;
+    let (std_before_ms, std_recomp_before) = time_open(&top_standard, RUNS);
+    let (lite_before_ms, _) = time_open(&top_lightweight, RUNS);
+    let (sub_before_ms, sub_recomp_before) = time_open(&sub_paths[0], RUNS);
+    let update_before_ms = time_update_links(&top_standard, RUNS);
+
+    // Run silent background cache warming once on `top_standard.sc` (populates all 6 leaves, 3 subs, and top).
+    let warm_t0 = Instant::now();
+    let mut opener = Session::default();
+    run(&mut opener, "doc.open", json!({"path": &top_standard}));
+    let include_active = AtomicBool::new(true);
+    let written = crate::warm_linked_caches_silently(&mut opener, &include_active, &HashSet::new());
+    let warm_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(written.len(), 10, "expected 6 leaves + 3 subs + top warmed: {written:?}");
+
+    let (std_after_ms, std_recomp_after) = time_open(&top_standard, RUNS);
+    let (lite_after_ms, _) = time_open(&top_lightweight, RUNS);
+    let (sub_after_ms, sub_recomp_after) = time_open(&sub_paths[0], RUNS);
+    let update_after_ms = time_update_links(&top_standard, RUNS);
+
+    println!("\n=== Warm Link Caches A+B Benchmark (3-level synthetic assembly: 6 leaves -> 3 subs -> top, reused-imports primed) ===");
+    println!("Silent warm_caches wall time (10 files, 3 waves): {warm_ms:.1} ms");
+    println!(
+        "1) Standard top assembly doc.open:     before={std_before_ms:.1} ms (recomputed={std_recomp_before}) -> after={std_after_ms:.1} ms (recomputed={std_recomp_after}) | speedup={:.2}x",
+        std_before_ms / std_after_ms.max(0.001)
+    );
+    println!(
+        "2) Lightweight top (linked_bodies=false) doc.open (with ImportCache warm): before={lite_before_ms:.1} ms -> after={lite_after_ms:.1} ms | speedup={:.2}x",
+        lite_before_ms / lite_after_ms.max(0.001)
+    );
+    println!(
+        "3) Direct subassembly doc.open:        before={sub_before_ms:.1} ms (recomputed={sub_recomp_before}) -> after={sub_after_ms:.1} ms (recomputed={sub_recomp_after}) | speedup={:.2}x",
+        sub_before_ms / sub_after_ms.max(0.001)
+    );
+    println!(
+        "4) Fresh-process component.update_links: before={update_before_ms:.1} ms -> after={update_after_ms:.1} ms | speedup={:.2}x",
+        update_before_ms / update_after_ms.max(0.001)
+    );
+
+    assert_eq!(std_recomp_after, 0, "top_standard.sc should adopt warmed model cache on reopen");
+    assert_eq!(sub_recomp_after, 0, "sub_asm_0.sc should adopt warmed model cache on reopen");
+    assert!(std_after_ms < std_before_ms, "expected top_standard reopen speedup: before={std_before_ms:.1}ms after={std_after_ms:.1}ms");
+    assert!(lite_after_ms < lite_before_ms, "expected top_lightweight reopen speedup: before={lite_before_ms:.1}ms after={lite_after_ms:.1}ms");
+}

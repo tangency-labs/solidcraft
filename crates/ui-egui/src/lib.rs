@@ -504,7 +504,7 @@ mod viewport_details;
 mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
-pub mod warm_caches_prompt;
+mod warm_caches;
 mod weld_figures;
 #[doc(hidden)]
 pub mod weld_panel;
@@ -1132,12 +1132,8 @@ pub struct SolveApp {
     /// Links held back by Not now, by design ([`solidcraft_engine::Session::uid`]) and component:
     /// not read by themselves, nor asked about again, until their folder is allowed.
     pub link_folders_held: Vec<(u64, u64)>,
-    /// Assemblies just opened whose linked `.sc` dependencies need cache warming, asking whether to
-    /// warm them in the background: one prompt per design, shown while its tab is active.
-    pub warm_caches_prompt: Vec<warm_caches_prompt::WarmCachesPrompt>,
-    /// Designs ([`solidcraft_engine::Session::uid`]) for which cache warming was already answered or dismissed.
-    pub warm_caches_dismissed: Vec<u64>,
-    warm_caches_inspect: Vec<warm_caches_prompt::PendingInspection>,
+    /// Silent background linked-cache warming jobs for open assemblies (never shows a popup).
+    pub(crate) warm_caches: warm_caches::BackgroundWarm,
     /// Designs left by crashed apps, offered for recovery.
     pub recoverable: Vec<solidcraft_engine::recovery::Entry>,
     /// The recovery folder holding this launch's reopen-guard marker (#5064); `None` when
@@ -1364,6 +1360,7 @@ impl Drop for SolveApp {
     /// The Home pictures it started are drawn before it goes: one still on the GPU as the
     /// process exits can crash the graphics driver.
     fn drop(&mut self) {
+        self.warm_caches.cancel_all();
         #[cfg(not(target_arch = "wasm32"))]
         home::finish_pictures(&mut self.home, std::time::Duration::from_secs(10));
     }
@@ -1553,9 +1550,7 @@ impl SolveApp {
             network_prompt: None,
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
-            warm_caches_prompt: Vec::new(),
-            warm_caches_dismissed: Vec::new(),
-            warm_caches_inspect: Vec::new(),
+            warm_caches: warm_caches::BackgroundWarm::default(),
             recoverable: Vec::new(),
             reopen_guard_dir: None,
             recovery_discard_all: false,
@@ -3653,7 +3648,7 @@ impl SolveApp {
             return;
         }
         if id == "component.warm_caches" {
-            warm_caches_prompt::run_async(self);
+            warm_caches::run_async(self);
             return;
         }
         if id == "component.insert_design" {
@@ -5492,6 +5487,7 @@ impl SolveApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         open_meshing::tick(self, ctx);
+        warm_caches::tick(self, ctx);
         stand_up::tick(self, ctx);
         open_meshing::refresh(self, ctx.input(|i| i.time));
         // Routing survives a layout re-pass, but never the next input frame. The legacy
@@ -5946,7 +5942,6 @@ impl SolveApp {
         network_prompt::show(self, ui.ctx());
         forms_prototype::repair_prompt(self, ui.ctx());
         link_folders_prompt::show(self, ui.ctx());
-        warm_caches_prompt::show(self, ui.ctx());
         update::show(self, ui.ctx());
         install::show(self, ui.ctx());
         // Settings › AI's Add agent dialog: Settings opens over Home too (#3483).

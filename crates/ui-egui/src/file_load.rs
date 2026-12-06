@@ -2326,8 +2326,17 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     let request = &running.request;
     let key = format!("file:{}", request.serial);
     let uid = made.session.uid;
-    let opened_links = made.session.doc.links.clone();
-    let opened_path = made.session.path.clone();
+    let should_warm = request.kind == Kind::Open
+        && !app.docs.quiet_open
+        && request.reply.is_none()
+        && request.chat_turn.is_none()
+        && solidcraft_engine::io::is_design_path(&request.path)
+        && !made.session.doc.links.is_empty();
+    let warm_scratch = should_warm.then(|| {
+        let mut scratch = made.session.scratch();
+        scratch.path.clone_from(&made.session.path);
+        scratch
+    });
     // The design keeps the folders its caller may use, as one shown at once does (`land_now`).
     app.docs.opening_scope = request.link_scope();
     let opened = match request.new_tab_at {
@@ -2346,19 +2355,8 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             if request.kind == Kind::Open {
                 app.home.add_recent(&request.path);
                 crate::documents::design_opened(app, &request.path);
-                if !app.docs.quiet_open
-                    && request.reply.is_none()
-                    && request.chat_turn.is_none()
-                    && solidcraft_engine::io::is_design_path(&request.path)
-                    && !opened_links.is_empty()
-                {
-                    crate::warm_caches_prompt::start_inspection_for(
-                        app,
-                        uid,
-                        opened_path,
-                        opened_links,
-                        request.link_scope().or_else(|| request.scope.clone()),
-                    );
+                if let Some(scratch) = warm_scratch {
+                    crate::warm_caches::start_for(app, uid, scratch, request.link_scope().or_else(|| request.scope.clone()));
                 }
             }
             if rebind_agent_tab
@@ -2476,7 +2474,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 let r = Ok(made.result);
                 app.finish_command(id, &r);
                 let has_errors = r.as_ref().ok().and_then(|v| v["error_count"].as_u64()).unwrap_or(0) > 0;
-                let status = crate::warm_caches_prompt::completion_status(&app.preferences.language, &r);
+                let status = crate::warm_caches::completion_status(&app.preferences.language, &r);
                 app.set_localized_status(status, has_errors);
                 request.answer(r);
             }
@@ -2567,7 +2565,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             None => crate::documents::adopt(app, made.session),
                         })
                     };
-                    let prompt_caches = request.kind == Kind::Open && !app.docs.quiet_open;
+                    let warm_caches_silently = request.kind == Kind::Open && !app.docs.quiet_open;
                     app.docs.quiet_open = was_quiet;
                     app.docs.keep_saved_links_on_open = false;
                     app.docs.opening_scope = None;
@@ -2592,8 +2590,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     }
                     if request.kind == Kind::Open {
                         app.home.add_recent(&request.path);
-                        if prompt_caches && solidcraft_engine::io::is_design_path(&request.path) && !app.session.doc.links.is_empty() {
-                            crate::warm_caches_prompt::start_inspection(app, request.link_scope().or_else(|| request.scope.clone()));
+                        if warm_caches_silently && solidcraft_engine::io::is_design_path(&request.path) && !app.session.doc.links.is_empty() {
+                            crate::warm_caches::start(app, request.link_scope().or_else(|| request.scope.clone()));
                         }
                     }
                 }

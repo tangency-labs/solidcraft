@@ -117,7 +117,7 @@ pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
 pub use cmd::use_step_import_store;
-pub use cmd::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links};
+pub use cmd::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links, warm_linked_caches_silently};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;

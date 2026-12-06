@@ -111,6 +111,12 @@ fn record_refused_link(raw: &str, err: &EngineError, state: &mut WarmState, grap
     }
 }
 
+fn record_network_skip(path: String, state: &mut WarmState, graph: &mut DiscoveryGraph<'_>) {
+    if graph.refused_paths.insert(path.clone()) {
+        state.skipped.push(WarmCacheSkipped { path, reason: "network path".into() });
+    }
+}
+
 fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut WarmState, graph: &mut DiscoveryGraph<'_>) -> Option<usize> {
     if is_cancelled() {
         return None;
@@ -154,11 +160,21 @@ fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut 
         if raw.is_empty() {
             continue;
         }
+        if solidcraft_io::vfs::remote(&raw).is_some() {
+            record_network_skip(raw, state, graph);
+            continue;
+        }
+        let resolved = resolve(Some(&shown), &raw);
+        let resolved_str = resolved.to_string_lossy();
+        if solidcraft_io::vfs::remote(&resolved_str).is_some() {
+            record_network_skip(resolved_str.into_owned(), state, graph);
+            continue;
+        }
         if let Err(err) = link_refused(Some(&shown), &raw) {
             record_refused_link(&raw, &err, state, graph);
             continue;
         }
-        let child_abs = absolute(&resolve(Some(&shown), &raw));
+        let child_abs = absolute(&resolved);
         let child_shown = child_abs.to_string_lossy().into_owned();
         if !solidcraft_io::is_design_path(&child_shown) {
             continue;
@@ -330,6 +346,9 @@ fn warm_dependency_one(entry: &DiscoveredDesign, validation: solidcraft_kernel::
         Ok(saved) => saved,
         Err((skip, msg)) => return outcome_for(shown, skip, msg),
     };
+    if is_cancelled() {
+        return WarmOutcome::Cancelled;
+    }
     if let Err((skip, msg)) = write_updated_caches(&shown, &entry.abs, &bytes, None, &saved, generate_preview) {
         return outcome_for(shown, skip, msg);
     }
@@ -340,6 +359,10 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
     let Some(active_raw) = s.path.clone() else {
         return;
     };
+    if solidcraft_io::vfs::remote(&active_raw).is_some() {
+        state.skipped.push(WarmCacheSkipped { path: active_raw, reason: "network path".into() });
+        return;
+    }
     let abs = absolute(Path::new(&active_raw));
     let shown = abs.to_string_lossy().into_owned();
     if !solidcraft_io::is_design_path(&shown) {
@@ -441,6 +464,9 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
         (saved, None)
     };
 
+    if is_cancelled() {
+        return;
+    }
     if let Err((skip, msg)) = write_updated_caches(&shown, &abs, &bytes, preview.as_ref(), &saved, generate_preview) {
         push_outcome(shown, skip, msg, state);
         return;
@@ -462,18 +488,28 @@ pub struct LinkedCacheSummary {
 }
 
 fn collect_discovered_designs(design_path: Option<&str>, links: &BTreeMap<u64, DesignLink>, state: &mut WarmState) -> Vec<DiscoveredDesign> {
-    let active_key = design_path.map(|p| canonical_key(&absolute(Path::new(p))));
+    let active_key = design_path.filter(|p| solidcraft_io::vfs::remote(p).is_none()).map(|p| canonical_key(&absolute(Path::new(p))));
     let mut graph = DiscoveryGraph::new(active_key.as_ref());
 
     for link in links.values() {
         if link.path.is_empty() || link.importer.is_some() || link.step_names.is_some() {
             continue;
         }
+        if solidcraft_io::vfs::remote(&link.path).is_some() {
+            record_network_skip(link.path.clone(), state, &mut graph);
+            continue;
+        }
+        let resolved = resolve(design_path, &link.path);
+        let resolved_str = resolved.to_string_lossy();
+        if solidcraft_io::vfs::remote(&resolved_str).is_some() {
+            record_network_skip(resolved_str.into_owned(), state, &mut graph);
+            continue;
+        }
         if let Err(err) = link_refused(design_path, &link.path) {
             record_refused_link(&link.path, &err, state, &mut graph);
             continue;
         }
-        let abs = absolute(&resolve(design_path, &link.path));
+        let abs = absolute(&resolved);
         let shown = abs.to_string_lossy().into_owned();
         if !solidcraft_io::is_design_path(&shown) {
             continue;
@@ -529,20 +565,26 @@ fn wave_workers(depth: usize, wave_len: usize) -> usize {
     }
 }
 
-/// Recursively discover linked `.sc` dependencies bottom-up and populate missing or stale
-/// model/preview caches without altering authoritative document content or session dirty state.
-pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: WarmCachesParams = crate::schema::read(CMD, p)?;
-    let include_active = params.include_active.unwrap_or(true);
-    let generate_preview = params.preview.unwrap_or(true);
-    let validation = s.validation();
-
-    let mut state = WarmState::default();
-    let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
-    let total_deps = discovered.len();
-    let max_depth = discovered.iter().map(|entry| entry.depth).max().unwrap_or(0);
-    let mut waves: Vec<Vec<DiscoveredDesign>> = (0..=max_depth).map(|_| Vec::new()).collect();
+fn warm_waves(
+    discovered: Vec<DiscoveredDesign>,
+    validation: solidcraft_kernel::Validation,
+    generate_preview: bool,
+    exclude: &HashSet<PathBuf>,
+    state: &mut WarmState,
+) -> bool {
+    let mut eligible = Vec::with_capacity(discovered.len());
     for entry in discovered {
+        if !exclude.is_empty() && exclude.contains(&canonical_key(&entry.abs)) {
+            state.skipped.push(WarmCacheSkipped { path: entry.shown, reason: "open with unsaved changes".into() });
+            continue;
+        }
+        eligible.push(entry);
+    }
+
+    let total_deps = eligible.len();
+    let max_depth = eligible.iter().map(|entry| entry.depth).max().unwrap_or(0);
+    let mut waves: Vec<Vec<DiscoveredDesign>> = (0..=max_depth).map(|_| Vec::new()).collect();
+    for entry in eligible {
         waves[entry.depth].push(entry);
     }
 
@@ -607,11 +649,81 @@ pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     solidcraft_doc::progress::item(None);
-    if cancelled_any.load(Ordering::Relaxed) {
+    cancelled_any.load(Ordering::Relaxed)
+}
+
+/// Silently warm missing or stale container caches for `s`'s reachable linked `.sc` dependencies
+/// (bottom-up by topological wave) and optionally `s` itself when `include_active` remains true.
+///
+/// Runs a fast metadata-only check first so already-warm assemblies return immediately without
+/// evaluating geometry. Paths in `exclude` (canonicalized) are skipped, as are read-only, signed,
+/// network, missing, or out-of-scope files. Returns the list of file paths written on disk.
+pub fn warm_linked_caches_silently(s: &mut Session, include_active: &AtomicBool, exclude: &HashSet<PathBuf>) -> Vec<String> {
+    if is_cancelled() {
+        return Vec::new();
+    }
+    let mut state = WarmState::default();
+    let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
+    if is_cancelled() {
+        return Vec::new();
+    }
+
+    let mut any_dep_needs = false;
+    for entry in &discovered {
+        if is_cancelled() {
+            return Vec::new();
+        }
+        if !exclude.is_empty() && exclude.contains(&canonical_key(&entry.abs)) {
+            continue;
+        }
+        if solidcraft_io::inspect_design_cache_status(&entry.shown) == Ok(DesignCacheStatus::NeedsWarm)
+            && check_writable_target(&entry.shown, &entry.abs).is_ok()
+        {
+            any_dep_needs = true;
+            break;
+        }
+    }
+
+    let active_needs = include_active.load(Ordering::Relaxed)
+        && !s.is_dirty()
+        && !s.read_only
+        && s.path.as_deref().is_some_and(|raw| {
+            solidcraft_io::is_design_path(raw) && solidcraft_io::vfs::remote(raw).is_none() && {
+                let abs = absolute(Path::new(raw));
+                let shown = abs.to_string_lossy();
+                solidcraft_io::inspect_design_cache_status(&shown) == Ok(DesignCacheStatus::NeedsWarm) && check_writable_target(&shown, &abs).is_ok()
+            }
+        });
+
+    if !any_dep_needs && !active_needs {
+        return Vec::new();
+    }
+
+    let validation = s.validation();
+    let cancelled = any_dep_needs && warm_waves(discovered, validation, true, exclude, &mut state);
+    if !cancelled && !is_cancelled() && include_active.load(Ordering::Relaxed) && active_needs {
+        warm_active_design(s, validation, true, &mut state);
+    }
+    state.cached
+}
+
+/// Recursively discover linked `.sc` dependencies bottom-up and populate missing or stale
+/// model/preview caches without altering authoritative document content or session dirty state.
+pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: WarmCachesParams = crate::schema::read(CMD, p)?;
+    let include_active = params.include_active.unwrap_or(true);
+    let generate_preview = params.preview.unwrap_or(true);
+    let validation = s.validation();
+
+    let mut state = WarmState::default();
+    let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
+    let empty_exclude = HashSet::new();
+    let cancelled = warm_waves(discovered, validation, generate_preview, &empty_exclude, &mut state);
+    if cancelled {
         state.warnings.push("cache warming cancelled".into());
     }
 
-    if include_active && !cancelled_any.load(Ordering::Relaxed) && !is_cancelled() {
+    if include_active && !cancelled && !is_cancelled() {
         warm_active_design(s, validation, generate_preview, &mut state);
     }
 
