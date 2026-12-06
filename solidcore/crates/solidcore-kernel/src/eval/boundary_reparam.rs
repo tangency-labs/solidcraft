@@ -210,6 +210,8 @@ fn compute(
             !reversed,
             &mut params,
             &mut values,
+            #[cfg(test)]
+            &mut 0,
         )?;
         let (mut ps, mut vs) = (params.clone(), values.clone());
         let found = cross_knots(iso, reversed, &mut ps, &mut vs)
@@ -256,15 +258,28 @@ fn refine(
     increasing: bool,
     params: &mut Vec<f64>,
     values: &mut Vec<f64>,
+    #[cfg(test)] assessed: &mut usize,
 ) -> Option<()> {
+    // A split leaves its neighbours' endpoint pairs unchanged. Reuse their
+    // assessments until the caller starts a new pass with a different target.
+    let mut settled = vec![false; params.len()];
     loop {
         let mut split: Vec<(usize, f64, f64)> = Vec::new();
-        for i in 0..params.len().checked_sub(1)? {
+        let intervals = params.len().checked_sub(1)?;
+        for (i, done) in settled.iter_mut().take(intervals).enumerate() {
+            if *done {
+                continue;
+            }
             let (ta, tb) = (*params.get(i)?, *params.get(i + 1)?);
             let (ga, gb) = (*values.get(i)?, *values.get(i + 1)?);
             let tm = 0.5 * (ta + tb);
             if !(tm > ta && tm < tb) {
+                *done = true;
                 continue;
+            }
+            #[cfg(test)]
+            {
+                *assessed += 1;
             }
             // The straight piece is tested at several points, none of them a dyadic fraction of
             // the edge's parameter: an edge whose pace repeats on such a grid has its
@@ -301,23 +316,29 @@ fn refine(
                 // Inside the piece's range, so it stays monotone.
                 let s = mid_s?.max(ga.min(gb)).min(ga.max(gb));
                 split.push((i, tm, s));
+            } else {
+                *done = true;
             }
         }
         if split.is_empty() || params.len() + split.len() > MOST_PIECES {
             return Some(());
         }
         let (mut new_params, mut new_values) = (Vec::new(), Vec::new());
+        let mut new_settled = Vec::with_capacity(params.len() + split.len());
         let mut pending = split.into_iter().peekable();
-        for (i, (t, g)) in params.iter().zip(values.iter()).enumerate() {
+        for (i, ((t, g), done)) in params.iter().zip(values.iter()).zip(settled).enumerate() {
             new_params.push(*t);
             new_values.push(*g);
+            new_settled.push(done);
             if let Some((_, tm, s)) = pending.next_if(|(at, _, _)| *at == i) {
                 new_params.push(tm);
                 new_values.push(s);
+                new_settled.push(false);
             }
         }
         *params = new_params;
         *values = new_values;
+        settled = new_settled;
     }
 }
 
@@ -610,6 +631,53 @@ fn sub_range(bez: &[Vec3], la: f64, lb: f64) -> Option<Vec<Vec3>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refinement_checks_each_unchanged_interval_once() {
+        // The edge starts 0.0002 mm inside the boundary. The map must still start
+        // at the boundary's end, so it keeps splitting the first interval while
+        // the other intervals are already linear at this target.
+        let inset = 0.0002;
+        let line = |start| {
+            NlCurve::new(
+                vec![
+                    CPoint::new(start, 0.0, 0.0, NOW),
+                    CPoint::new(1.0, 0.0, 0.0, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let (edge, iso) = (line(inset), line(0.0));
+        let samples = Spans::of(&iso).unwrap().samples(&iso, false).unwrap();
+        let mut params: Vec<f64> = (0..=8).map(|i| f64::from(i) / 8.0).collect();
+        let mut values: Vec<_> = params.iter().map(|t| inset + (1.0 - inset) * t).collect();
+        values[0] = 0.0;
+        let mut assessed = 0;
+        refine(
+            &edge,
+            &iso,
+            &samples,
+            [0.0, 1.0],
+            [1e-4, 4e-3],
+            true,
+            &mut params,
+            &mut values,
+            &mut assessed,
+        )
+        .unwrap();
+
+        assert!(params.len() > 9, "the first interval must be split");
+        assert_eq!(values.first(), Some(&0.0));
+        assert_eq!(values.last(), Some(&1.0));
+        assert!(values.windows(2).all(|w| w[0] <= w[1]));
+        assert!(
+            assessed <= 2 * (params.len() - 1),
+            "{assessed} checks for {} intervals",
+            params.len() - 1,
+        );
+    }
 
     #[test]
     fn a_boundary_knot_replaces_only_a_sample_within_knot_resolution() {
