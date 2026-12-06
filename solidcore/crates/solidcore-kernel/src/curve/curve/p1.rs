@@ -1175,7 +1175,9 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
             // quit when point/pseudoBox distance is greater than tolerance to current
             // best answer
             let mut dist = bez_span.pseudo_box().distance_to_point(test_pnt);
-            dist -= tol_3d;
+            // (not upstream) a single best minimum culls with at most the margin within which a
+            // solution merges into the best ([`GlobalSolver::cull_tolerance`])
+            dist -= self.base.cull_tolerance();
             if dist < 0.0 {
                 dist = 0.0;
             }
