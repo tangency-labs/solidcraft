@@ -1568,6 +1568,24 @@ pub struct Narrow {
     pub length: f64,
 }
 
+impl Narrow {
+    /// Whether `other` is this stretch seen again, from the far side of the same material (or
+    /// gap) or as another piece of it: the kernel's
+    /// [`solidcore::prism::slices::Narrow::same_place`].
+    pub fn same_place(&self, other: &Narrow, slack: f64) -> bool {
+        let kernel = |n: &Narrow| solidcore::prism::slices::Narrow {
+            region: n.region,
+            loop_index: n.loop_index,
+            min_width: n.min_width,
+            max_width: n.max_width,
+            at: convert::vec2(n.at),
+            foot: convert::vec2(n.foot),
+            length: n.length,
+        };
+        kernel(self).same_place(&kernel(other), slack)
+    }
+}
+
 /// A corner of a section sharper than a limit ([`sharp_corners`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Corner {

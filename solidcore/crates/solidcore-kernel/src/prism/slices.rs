@@ -528,6 +528,26 @@ pub struct Narrow {
     pub length: f64,
 }
 
+impl Narrow {
+    /// Whether `other` is this stretch seen again: from the far side of the same material (or
+    /// gap), or as another piece of the same stretch. Its narrowest ball's centre lies on this
+    /// one's middle line (within `slack` of the line through [`Narrow::at`] square to the foot's
+    /// normal), and along that line the two stretches meet within `slack`. Two walls side by side
+    /// have their middle lines apart, so they stay two.
+    pub fn same_place(&self, other: &Narrow, slack: f64) -> bool {
+        let n = self.at - self.foot;
+        let r = n.length_squared().sqrt();
+        let d = other.at - self.at;
+        if !(r > 0.0 && r.is_finite()) {
+            return d.length_squared().sqrt() <= slack;
+        }
+        let n = n * (1.0 / r);
+        let across = d.dot(n).abs();
+        let along = (d.x * n.y - d.y * n.x).abs();
+        across <= slack && along <= 0.5 * (self.length + other.length) + slack
+    }
+}
+
 /// A corner of a section where the material's angle is under a limit ([`sharp_corners`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Corner {
@@ -1181,6 +1201,15 @@ mod tests {
             );
             assert!((s.length - 5.0).abs() < 0.11, "{s:?}");
         }
+        assert!(g[0].same_place(&g[1], 0.4) && g[1].same_place(&g[0], 0.4));
+        for a in &n {
+            assert!(n.iter().all(|b| a.same_place(b, 0.4)), "{n:?}");
+        }
+        let comb = [rect(0.0, 0.0, 0.4, 5.0), rect(2.0, 0.0, 2.4, 5.0)];
+        let c = narrow_stretches(&comb, Side::Material, 0.8, 0.05, 1e-9).unwrap();
+        let (left, right): (Vec<&Narrow>, Vec<&Narrow>) = c.iter().partition(|s| s.at.x < 1.0);
+        assert!(!left.is_empty() && !right.is_empty(), "{c:?}");
+        assert!(left.iter().all(|a| right.iter().all(|b| !a.same_place(b, 0.4))));
     }
 
     /// A triangle with a 10° tip has one sharp corner under 20°; a rectangle has none.
