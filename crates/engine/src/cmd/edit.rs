@@ -4511,6 +4511,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
     super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
+    // What the blend's own build alone computed, reported with the rest (#5694).
+    let mut built_alone = 0;
     if blend {
         // The blend first, alone, as its constructor's build was: a refused edit returns before
         // the features after it are built for nothing.
@@ -4519,6 +4521,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(place) = place.filter(|&place| marker.is_none_or(|marker| marker > place)) {
             trial.doc_mut().marker = Some(place);
             trial.refresh();
+            built_alone = trial.model.last_recomputed;
             trial.doc_mut().marker = marker;
             if let Some(res) = trial.model.result(id)
                 && let Some(e) = res.error.clone()
@@ -4537,7 +4540,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).
-    let rebuilt = trial.model.last_recomputed;
+    let rebuilt = built_alone + trial.model.last_recomputed;
     let reused = trial.model.last_restored;
     let original_ids: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|feature| feature.id).collect();
     let added_ids: std::collections::BTreeSet<u64> =
