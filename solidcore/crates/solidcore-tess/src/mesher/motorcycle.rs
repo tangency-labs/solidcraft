@@ -13,6 +13,10 @@
 
 use super::comp;
 
+#[cfg(test)]
+#[path = "motorcycle_ref.rs"]
+mod reference;
+
 /// A trace: the iso-line `axis` = `at` (0: u = at, running along v; 1: v = at, running along u)
 /// from `from` to `to` in the other parameter (`from < to`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,8 +67,14 @@ struct Moto {
 /// true extreme, so the two extremes facing each other across a gap (one hole above another)
 /// are rarely on exactly one line. Empty when there is no concave peak.
 pub(crate) fn traces(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], scale: [f64; 2], snap: f64) -> Vec<Trace> {
+    traces_counted(boundary, loops, scale, snap).0
+}
+
+/// [`traces`] and the work it did.
+fn traces_counted(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], scale: [f64; 2], snap: f64) -> (Vec<Trace>, Counts) {
+    let mut counts = Counts::default();
     if !scale.iter().all(|s| s.is_finite() && *s > 0.0) {
-        return Vec::new();
+        return (Vec::new(), counts);
     }
     let p: Vec<[f64; 2]> = boundary.iter().map(|q| [q[0] * scale[0], q[1] * scale[1]]).collect();
     let mut lo = [f64::MAX; 2];
@@ -77,7 +87,7 @@ pub(crate) fn traces(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], sc
     }
     let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]);
     if !(extent.is_finite() && extent > 0.0) {
-        return Vec::new();
+        return (Vec::new(), counts);
     }
     // Values this close are one (a node on an iso-line edge carries projection rounding).
     let eps = extent * 1e-9;
@@ -129,23 +139,35 @@ pub(crate) fn traces(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], sc
                     continue;
                 }
                 if motos.len() >= MAX_MOTORCYCLES {
-                    return Vec::new();
+                    return (Vec::new(), counts);
                 }
                 motos.push(Moto { o: b, d, sign, node: r.start + k, reach: f64::INFINITY, hit: (0, 0) });
             }
         }
     }
     if motos.is_empty() {
-        return Vec::new();
+        return (Vec::new(), counts);
     }
-    // Where each would reach the boundary.
+    // Where each would reach the boundary. The index only narrows the segments to those whose
+    // span along the other axis can contain the line; the exact test below decides, in segment
+    // order, so the nearest hit and its tie-break are those of a full scan.
+    let big = p.iter().flatten().fold(0.0_f64, |m, x| if x.abs() > m { x.abs() } else { m });
+    let indexed = snap.is_finite() && p.iter().flatten().all(|x| x.is_finite()) && big <= INDEX_LIMIT;
+    let seg_index = [SegIndex::build(&p, &segs, 0, indexed), SegIndex::build(&p, &segs, 1, indexed)];
+    let all_segs: Vec<usize> = (0..segs.len()).collect();
     for m in &mut motos {
         let e = 1 - m.d;
-        for &(ia, ib) in &segs {
+        let list: &[usize] = match seg_index.get(e).and_then(|x| x.as_ref()) {
+            Some(ix) => ix.buckets.get(ix.bucket(comp(&m.o, e))).map_or(&[], |v| v.as_slice()),
+            None => &all_segs,
+        };
+        for &si in list {
+            let Some(&(ia, ib)) = segs.get(si) else { continue };
             if ia == m.node || ib == m.node {
                 continue;
             }
             let (Some(a), Some(b)) = (p.get(ia), p.get(ib)) else { continue };
+            counts.seg_tests += 1;
             // The segment crosses the line other = o[e] at parameter s along d.
             let (ae, be, oe) = (comp(a, e), comp(b, e), comp(&m.o, e));
             let (ad, bd, od) = (comp(a, m.d), comp(b, m.d), comp(&m.o, m.d));
@@ -176,11 +198,16 @@ pub(crate) fn traces(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], sc
         partner: Option<usize>,
     }
     let mut events: Vec<Event> = Vec::new();
+    // The partners each motorcycle can have, in ascending order: the pairs whose lines could
+    // cross or meet head-on. The tests below decide; a pair left out cannot pass them.
+    let partners = pair_candidates(&motos, eps, snap, big, indexed, &mut counts.pairs_scanned);
     for (i, m) in motos.iter().enumerate() {
         if m.reach.is_finite() {
             events.push(Event { t: m.reach, who: i, at: m.reach, cause: None, partner: None });
         }
-        for (j, n) in motos.iter().enumerate().skip(i + 1) {
+        for &j in partners.get(i).map_or(&[][..], |v| v.as_slice()) {
+            let Some(n) = motos.get(j) else { continue };
+            counts.pair_tests += 1;
             if m.d != n.d {
                 // Crossing: m's line is other = m.o[1 - m.d]; n travels along n.d = 1 - m.d.
                 let x_on_m = (comp(&n.o, m.d) - comp(&m.o, m.d)) * m.sign;
@@ -245,7 +272,7 @@ pub(crate) fn traces(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], sc
         }
     }
     let uv = |q: [f64; 2]| [q[0] / scale[0], q[1] / scale[1]];
-    motos
+    let out: Vec<Trace> = motos
         .iter()
         .zip(&stop)
         .filter_map(|(m, s)| {
@@ -265,7 +292,146 @@ pub(crate) fn traces(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], sc
             };
             Some(Trace { axis, at: comp(&m.o, axis) / comp(&scale, axis), from, to, start: m.node, a: uv(m.o), b: uv(endp), end })
         })
-        .collect()
+        .collect();
+    (out, counts)
+}
+
+/// Past this magnitude (or with a non-finite coordinate or snap) the prefilters step aside and
+/// every segment and pair is tested, as before.
+const INDEX_LIMIT: f64 = 1e150;
+
+/// The work `traces` did: tests of a motorcycle against a segment or against another motorcycle,
+/// and motorcycles looked at while narrowing the pairs.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct Counts {
+    seg_tests: usize,
+    pair_tests: usize,
+    pairs_scanned: usize,
+}
+
+/// The boundary segments bucketed by the span they cover along one axis: a segment is in every
+/// bucket from that of its low end to that of its high end, in segment order. The bucket of a
+/// value is monotone in it, so a segment whose span holds the value is in the value's bucket.
+struct SegIndex {
+    lo: f64,
+    width: f64,
+    buckets: Vec<Vec<usize>>,
+}
+
+impl SegIndex {
+    /// Most buckets, and most bucket entries per segment before the index is not worth it.
+    const BUCKETS: usize = 1024;
+    const FILL: usize = 16;
+
+    fn build(p: &[[f64; 2]], segs: &[(usize, usize)], axis: usize, indexed: bool) -> Option<Self> {
+        if !indexed {
+            return None;
+        }
+        let spans: Vec<(usize, f64, f64)> = segs
+            .iter()
+            .enumerate()
+            .filter_map(|(si, &(ia, ib))| {
+                let (a, b) = (comp(p.get(ia)?, axis), comp(p.get(ib)?, axis));
+                Some((si, a.min(b), a.max(b)))
+            })
+            .collect();
+        let lo = spans.iter().fold(f64::INFINITY, |m, s| m.min(s.1));
+        let hi = spans.iter().fold(f64::NEG_INFINITY, |m, s| m.max(s.2));
+        let n = spans.len().min(Self::BUCKETS).max(1);
+        let width = (hi - lo) / n as f64;
+        let mut ix = SegIndex { lo, width, buckets: vec![Vec::new(); n] };
+        let mut entries = 0usize;
+        for &(si, a, b) in &spans {
+            let (first, last) = (ix.bucket(a), ix.bucket(b));
+            entries += last.saturating_sub(first) + 1;
+            if entries > Self::FILL * spans.len() + Self::BUCKETS {
+                return None;
+            }
+            for bucket in ix.buckets.get_mut(first..=last)? {
+                bucket.push(si);
+            }
+        }
+        Some(ix)
+    }
+
+    fn bucket(&self, x: f64) -> usize {
+        if self.width > 0.0 { (((x - self.lo) / self.width) as usize).min(self.buckets.len().saturating_sub(1)) } else { 0 }
+    }
+}
+
+/// The positions in `keys` (sorted ascending) of the values in `[lo, hi]`.
+fn keys_between(keys: &[f64], lo: f64, hi: f64) -> std::ops::Range<usize> {
+    keys.partition_point(|&k| k < lo)..keys.partition_point(|&k| k <= hi)
+}
+
+/// Sorts motorcycle indices by `key`, ascending, and returns the keys in that order.
+fn sort_by_key(motos: &[Moto], ids: &mut [usize], key: impl Fn(&Moto) -> f64) -> Vec<f64> {
+    let at = |i: usize| motos.get(i).map_or(0.0, &key);
+    ids.sort_by(|&a, &b| at(a).total_cmp(&at(b)));
+    ids.iter().map(|&i| at(i)).collect()
+}
+
+/// For each motorcycle, in ascending order, the later ones it could cross or meet head-on:
+/// those whose line lies, along its way, within its reach (and the other way round), or on
+/// its own line within the head-on tolerance, each widened past the rounding of the tests.
+/// Every pair is a candidate when `indexed` is false.
+fn pair_candidates(motos: &[Moto], eps: f64, snap: f64, big: f64, indexed: bool, scanned: &mut usize) -> Vec<Vec<usize>> {
+    let n = motos.len();
+    if !indexed {
+        *scanned += n * n.saturating_sub(1) / 2;
+        return (0..n).map(|i| (i + 1..n).collect()).collect();
+    }
+    let slack = 1e-12 * big;
+    let (cross, head) = (4.0 * eps + slack, 2.0 * eps.max(snap) + slack);
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut add = |a: usize, b: usize| {
+        if let Some(v) = out.get_mut(a.min(b)) {
+            v.push(a.max(b));
+        }
+    };
+    // The span a motorcycle's trace can cover along its way, widened.
+    let span = |m: &Moto, w: f64| {
+        let o = comp(&m.o, m.d);
+        let far = o + m.sign * m.reach;
+        (o.min(far) - w, o.max(far) + w)
+    };
+    // Crossings: a travelling along u meets b travelling along v where b's u lies in a's span
+    // and a's v in b's span.
+    let mut vs: Vec<usize> = (0..n).filter(|&i| motos.get(i).is_some_and(|m| m.d == 1)).collect();
+    let v_keys = sort_by_key(motos, &mut vs, |m| comp(&m.o, 0));
+    for (i, a) in motos.iter().enumerate().filter(|(_, m)| m.d == 0) {
+        let (lo, hi) = span(a, cross);
+        let range = keys_between(&v_keys, lo, hi);
+        *scanned += range.len();
+        for &j in vs.get(range).unwrap_or(&[]) {
+            let Some(b) = motos.get(j) else { continue };
+            let (blo, bhi) = span(b, cross);
+            if comp(&a.o, 1) >= blo && comp(&a.o, 1) <= bhi {
+                add(i, j);
+            }
+        }
+    }
+    // Head-on: the same direction, lines within the tolerance of each other.
+    for d in 0..2 {
+        let mut ids: Vec<usize> = (0..n).filter(|&i| motos.get(i).is_some_and(|m| m.d == d)).collect();
+        let keys = sort_by_key(motos, &mut ids, |m| comp(&m.o, 1 - m.d));
+        for (i, m) in motos.iter().enumerate().filter(|(_, m)| m.d == d) {
+            let at = comp(&m.o, 1 - d);
+            let range = keys_between(&keys, at - head, at + head);
+            *scanned += range.len();
+            for &j in ids.get(range).unwrap_or(&[]) {
+                if j > i {
+                    add(i, j);
+                }
+            }
+        }
+    }
+    for v in &mut out {
+        v.sort_unstable();
+        v.dedup();
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -359,5 +525,177 @@ mod tests {
         let j = t.iter().position(|x| x.axis == 1 && (x.from - 4.0).abs() < 1e-9).unwrap_or(usize::MAX);
         assert_eq!(t.get(i).map(|x| x.end), Some(End::HeadOn(j)), "{t:?}");
         assert_eq!(t.get(j).map(|x| x.end), Some(End::HeadOn(i)), "{t:?}");
+    }
+
+    // ---- Parity with the reference (pre-index) implementation, and the work saved ----
+
+    /// A small deterministic generator (fixed seeds, no clock).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+        fn unit(&mut self) -> f64 {
+            self.next() as f64 / (1u64 << 31) as f64
+        }
+    }
+
+    /// A scene: boundary points and loop ranges.
+    type Scene = (Vec<[f64; 2]>, Vec<std::ops::Range<usize>>);
+
+    /// An outer rectangle and holes added by `holes` (centre, radius index, kind).
+    fn scene(w: f64, h: f64, holes: &[([f64; 2], f64, usize)]) -> Scene {
+        let mut b = vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+        let mut loops = vec![0..4];
+        for &(c, r, kind) in holes {
+            let start = b.len();
+            let pts: Vec<[f64; 2]> = match kind {
+                0 => circle(c, r, 16, false),
+                1 => vec![[c[0], c[1] - r], [c[0] - r, c[1]], [c[0], c[1] + r], [c[0] + r, c[1]]],
+                2 => vec![[c[0] - r, c[1] - r], [c[0] - r, c[1] + r], [c[0] + r, c[1] + r], [c[0] + r, c[1] - r]],
+                _ => circle(c, r, 7, true),
+            };
+            b.extend(pts);
+            loops.push(start..b.len());
+        }
+        (b, loops)
+    }
+
+    /// Both implementations on one input: the traces must be equal to the last bit, and the
+    /// reference's work is returned with the new one's.
+    fn same(sc: &Scene, scale: [f64; 2], snap: f64) -> (reference::Counts, Counts) {
+        let (old, c_old) = reference::traces_ref(&sc.0, &sc.1, scale, snap);
+        let (new, c_new) = traces_counted(&sc.0, &sc.1, scale, snap);
+        assert_eq!(format!("{old:?}"), format!("{new:?}"), "scale {scale:?} snap {snap}");
+        (c_old, c_new)
+    }
+
+    #[test]
+    fn random_scenes_match_the_reference() {
+        let mut g = Lcg(0x5eed_27319);
+        let mut with_traces = 0;
+        for _ in 0..400 {
+            let (w, h) = (6.0 + g.below(12) as f64, 6.0 + g.below(12) as f64);
+            let count = 1 + g.below(14) as usize;
+            let snapped = g.below(2) == 0;
+            let holes: Vec<_> = (0..count)
+                .map(|_| {
+                    // Centres on a coarse lattice (exact ties) or anywhere.
+                    let c = if snapped {
+                        [1.0 + g.below(w as u64 - 2) as f64, 1.0 + g.below(h as u64 - 2) as f64]
+                    } else {
+                        [1.0 + g.unit() * (w - 2.0), 1.0 + g.unit() * (h - 2.0)]
+                    };
+                    (c, 0.25 + 0.25 * g.below(3) as f64, g.below(4) as usize)
+                })
+                .collect();
+            let sc = scene(w, h, &holes);
+            for scale in [[1.0, 1.0], [2.0, 0.5], [1.0, 3.0]] {
+                for snap in [0.0, 0.01, 0.25, 1.0, 100.0] {
+                    let (_, n) = same(&sc, scale, snap);
+                    with_traces += usize::from(n.pair_tests > 0);
+                }
+            }
+        }
+        assert!(with_traces > 500, "{with_traces}");
+    }
+
+    #[test]
+    fn the_head_on_tolerance_is_inclusive_and_matches() {
+        // Two diamonds facing each other, their extremes `dy` apart; the tolerance is exactly dy,
+        // a hair under it, and a hair over it (binary fractions: the differences are exact).
+        for dy in [0.0, 0.25, 0.5] {
+            let sc = scene(10.0, 6.0, &[([2.5, 3.0], 1.0, 1), ([7.5, 3.0 + dy], 1.0, 1)]);
+            for snap in [dy, dy - 1e-12, dy + 1e-12, dy * 0.5, 0.0] {
+                same(&sc, [1.0, 1.0], snap);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicates_degenerates_and_non_finite_input_match() {
+        let dup = scene(8.0, 8.0, &[([4.0, 4.0], 1.0, 0), ([4.0, 4.0], 1.0, 0), ([4.0, 4.0], 1.0, 1)]);
+        same(&dup, [1.0, 1.0], 0.0);
+        same(&dup, [1.0, 1.0], 0.5);
+        // A loop of two points, one of a single point, a repeated vertex.
+        let mut sc = scene(8.0, 8.0, &[([4.0, 4.0], 1.0, 1)]);
+        sc.0.extend([[1.0, 1.0], [2.0, 1.0]]);
+        sc.1.push(8..10);
+        sc.0.push([1.0, 1.0]);
+        sc.1.push(10..11);
+        same(&sc, [1.0, 1.0], 0.1);
+        let mut rep = scene(8.0, 8.0, &[([4.0, 4.0], 1.0, 1)]);
+        rep.0.insert(5, [3.0, 4.0]);
+        rep.1 = vec![0..4, 4..9];
+        same(&rep, [1.0, 1.0], 0.1);
+        // Non-finite and huge coordinates, scale and snap.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300] {
+            let mut sc = scene(8.0, 8.0, &[([2.0, 2.0], 1.0, 1), ([6.0, 2.0], 1.0, 1), ([4.0, 6.0], 1.0, 0)]);
+            sc.0[5] = [bad, 2.0];
+            same(&sc, [1.0, 1.0], 0.1);
+            let mut sc = scene(8.0, 8.0, &[([2.0, 2.0], 1.0, 1), ([6.0, 2.0], 1.0, 1)]);
+            sc.0[6][1] = bad;
+            same(&sc, [1.0, 1.0], 0.1);
+            let sc = scene(8.0, 8.0, &[([2.0, 2.0], 1.0, 1), ([6.0, 2.0], 1.0, 1)]);
+            same(&sc, [1.0, 1.0], bad);
+            same(&sc, [bad, 1.0], 0.1);
+        }
+        let big = scene(8e300, 8e300, &[([2e300, 2e300], 1e300, 1), ([6e300, 2e300], 1e300, 1)]);
+        same(&big, [1.0, 1.0], 1e299);
+        // A huge offset with a small extent (rounding larger than the equality threshold).
+        let off: Scene = {
+            let sc = scene(8.0, 8.0, &[([2.0, 2.0], 1.0, 1), ([6.0, 2.0], 1.0, 1), ([4.0, 5.0], 1.0, 0)]);
+            (sc.0.iter().map(|q| [q[0] + 1e9, q[1] + 1e9]).collect(), sc.1)
+        };
+        same(&off, [1.0, 1.0], 0.1);
+    }
+
+    #[test]
+    fn the_motorcycle_ceiling_is_kept() {
+        let holes = |n: usize| -> Vec<_> { (0..n).map(|k| ([2.0 + 3.0 * (k % 12) as f64, 2.0 + 3.0 * (k / 12) as f64], 1.0, 1)).collect() };
+        // 128 diamonds make 512 motorcycles (kept), 129 make 516 (nothing).
+        let at = scene(40.0, 40.0, &holes(128));
+        let over = scene(40.0, 40.0, &holes(129));
+        same(&at, [1.0, 1.0], 0.0);
+        same(&over, [1.0, 1.0], 0.0);
+        assert!(!traces(&at.0, &at.1, [1.0, 1.0], 0.0).is_empty());
+        assert!(traces(&over.0, &over.1, [1.0, 1.0], 0.0).is_empty());
+    }
+
+    /// A jittered grid of round holes, as a perforated face has.
+    fn perforated(cols: usize, rows: usize) -> Scene {
+        let mut g = Lcg(27319);
+        let holes: Vec<_> = (0..cols * rows)
+            .map(|k| ([2.0 + 3.0 * (k % cols) as f64 + 0.4 * g.unit(), 2.0 + 3.0 * (k / cols) as f64 + 0.4 * g.unit()], 0.6 + 0.2 * g.unit(), 0))
+            .collect();
+        scene(3.0 * cols as f64 + 1.0, 3.0 * rows as f64 + 1.0, &holes)
+    }
+
+    #[test]
+    fn a_perforated_face_does_far_less_work_for_the_same_traces() {
+        let sc = perforated(10, 10);
+        let (old, new) = same(&sc, [1.0, 1.0], 0.1);
+        assert!(old.seg_tests > 100_000 && old.pair_tests > 70_000, "{} {}", old.seg_tests, old.pair_tests);
+        assert!(new.seg_tests * 20 < old.seg_tests, "segments {} vs {}", new.seg_tests, old.seg_tests);
+        assert!(new.pair_tests * 10 < old.pair_tests, "pairs {} vs {}", new.pair_tests, old.pair_tests);
+    }
+
+    /// `cargo test --profile goldens -p solidcore-tess --lib motorcycle -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints the work counts before and after"]
+    fn bench_motorcycle_work_counts() {
+        for (cols, rows) in [(6, 6), (10, 10), (11, 11)] {
+            let sc = perforated(cols, rows);
+            let (old, new) = same(&sc, [1.0, 1.0], 0.1);
+            println!(
+                "{cols}x{rows} holes: segment tests {} -> {}, pair tests {} -> {} (pairs looked at while narrowing: {})",
+                old.seg_tests, new.seg_tests, old.pair_tests, new.pair_tests, new.pairs_scanned
+            );
+        }
     }
 }
