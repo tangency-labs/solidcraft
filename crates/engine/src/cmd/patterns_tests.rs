@@ -47,7 +47,7 @@ fn mirrored_bodies_keep_face_appearances_after_rebuild_and_reopen() {
     fn check(s: &Session, body: &str, point: [f64; 3], color: [u8; 3], opacity: f64) {
         let state = s.model.state();
         let body = state.body(body).unwrap();
-        let face = solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::from(point)).unwrap();
+        let face = solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::from(point)).unwrap();
         let colors = s.doc.authored_face_colors(body);
         let look = colors.iter().find(|(index, _)| *index == face).map(|(_, look)| look);
         assert_eq!(look.map(|l| (l.color, l.opacity)), Some((color, opacity)), "{} at {point:?}", body.name);
@@ -97,7 +97,7 @@ fn a_mirrored_curved_face_keeps_its_appearance() {
     let copy = reply["created_bodies"][0].as_str().unwrap();
     let state = s.model.state();
     let body = state.body(copy).unwrap();
-    let face = solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::new(3., -10., 5.)).unwrap();
+    let face = solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::new(3., -10., 5.)).unwrap();
     let colors = s.doc.authored_face_colors(body);
     assert_eq!(colors.len(), 1);
     assert_eq!(colors[0].0, face);
@@ -293,9 +293,9 @@ fn rectangular_cut_pattern_counts_only_target_contacts_and_keeps_landing_copies(
     assert_eq!(reply["warning"], "2 of 3 cut copies remove no material");
     let state = s.world_state().unwrap();
     let plate = &state.body("Plate").unwrap().body;
-    assert_eq!(plate.classify_point(solidcore_record::Vec3::new(30., 15., 5.)).unwrap(), solidcraft_kernel::PointClass::Outside);
+    assert_eq!(plate.classify_point(cad_values::Vec3::new(30., 15., 5.)).unwrap(), solidcraft_kernel::PointClass::Outside);
     assert_eq!(
-        state.body("Neighbor").unwrap().body.classify_point(solidcore_record::Vec3::new(50., 15., 5.)).unwrap(),
+        state.body("Neighbor").unwrap().body.classify_point(cad_values::Vec3::new(50., 15., 5.)).unwrap(),
         solidcraft_kernel::PointClass::Inside
     );
     assert!(rel(volume(&mut s), 24000.0 - 2.0 * PI * 4.0 * 10.0) < 1e-3);
@@ -303,7 +303,7 @@ fn rectangular_cut_pattern_counts_only_target_contacts_and_keeps_landing_copies(
 
 #[test]
 fn feature_rectangular_center_flip_and_oblique_direction_keep_source_and_recompute() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for flipped in [false, true] {
         let mut s = feature_pattern_plate();
         let before = s.doc.to_json();
@@ -343,7 +343,7 @@ fn feature_rectangular_center_flip_and_oblique_direction_keep_source_and_recompu
 
 #[test]
 fn feature_circular_center_flip_uses_partial_arc_endpoints_and_full_circle_spacing() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for total in [90.0_f64, 360.0] {
         for flipped in [false, true] {
             let mut s = feature_pattern_plate();
@@ -1293,8 +1293,8 @@ fn an_inactive_pattern_does_not_drive_an_active_joints_reported_value() {
     check(&mut s, 0.0);
     let target = solidcraft_doc::joints::Reach {
         occurrence: seed,
-        point: solidcore_record::Vec3::ZERO,
-        to: solidcore_record::Vec3::new(0.0, 0.0, 3.0),
+        point: cad_values::Vec3::ZERO,
+        to: cad_values::Vec3::new(0.0, 0.0, 3.0),
         axis: None,
         joints: None,
         path: Vec::new(),
@@ -2472,7 +2472,7 @@ fn copies_of_a_join_that_merged_its_targets_join_the_merged_body() {
 /// middle; the rib's triangle (8, 5)-(8, 25)-(30, 5) in the XZ plane, 4 thick, is 880 mm³.
 #[test]
 fn patterns_and_mirrors_of_a_rib() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let rib = 0.5 * 22.0 * 20.0 * 4.0;
     let ribbed = || {
         let mut s = Session::default();
@@ -2516,7 +2516,7 @@ fn patterns_and_mirrors_of_a_rib() {
 /// box with a hole `H` at (−15, −10) and `Pat`, two more holes along x at 10 mm steps.
 #[test]
 fn patterns_and_mirrors_of_patterns_and_mirrors() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let hole = PI * 1.5 * 1.5 * 20.0;
     let design = || {
         let mut s = Session::default();
@@ -5053,7 +5053,7 @@ fn a_pattern_of_a_placement_places_that_placement_again() {
 }
 
 /// The box of `body` as the world shows it.
-fn world_bounds(s: &Session, body: &str) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+fn world_bounds(s: &Session, body: &str) -> (cad_values::Vec3, cad_values::Vec3) {
     let b = s.world_state().unwrap().body(body).unwrap_or_else(|| panic!("no body `{body}`")).mesh().bounds();
     (b.min, b.max)
 }
@@ -5081,13 +5081,11 @@ fn a_pattern_copies_each_placement_of_a_part_where_it_is_shown() {
     let pattern = s.doc.features.last().unwrap().id;
     let copies: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == pattern).map(|b| b.name.clone()).collect();
     assert_eq!(copies.len(), 2, "{r}");
-    let shifted = |(lo, hi): (solidcore_record::Vec3, solidcore_record::Vec3)| {
-        let d = solidcore_record::Vec3::new(100.0, 0.0, 0.0);
+    let shifted = |(lo, hi): (cad_values::Vec3, cad_values::Vec3)| {
+        let d = cad_values::Vec3::new(100.0, 0.0, 0.0);
         (lo + d, hi + d)
     };
-    let close = |a: (solidcore_record::Vec3, solidcore_record::Vec3), b: (solidcore_record::Vec3, solidcore_record::Vec3)| {
-        a.0.dist(b.0) < 1e-6 && a.1.dist(b.1) < 1e-6
-    };
+    let close = |a: (cad_values::Vec3, cad_values::Vec3), b: (cad_values::Vec3, cad_values::Vec3)| a.0.dist(b.0) < 1e-6 && a.1.dist(b.1) < 1e-6;
     let wanted = [shifted(world_bounds(&s, "ArmBody")), shifted(world_bounds(&s, &instance))];
     for (copy, want) in copies.iter().zip(wanted) {
         assert!(close(world_bounds(&s, copy), want), "{copy}: {:?}, want {want:?}", world_bounds(&s, copy));
@@ -6589,7 +6587,7 @@ fn body_patterns_without_templates_keep_legacy_names() {
 
 /// The pattern repeats the full cut, including the tapered bore, helical groove, and any lead-in.
 fn check_modelled_tapered_hole_patterns(circular: bool, lead_in: bool) {
-    use solidcore_record::Vec3;
+    use crate::Vec3;
     for designation in ["Rc 1/2", "1/2-14 NPT"] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 100, "width": 120, "height": 16, "body_name": "Plate"}));
@@ -6836,7 +6834,8 @@ fn pattern_coordinate_ceiling_covers_the_rectangular_and_circular_cap_origins() 
         .faces
         .iter()
         .filter_map(|face| match face.surface {
-            solidcore_record::brep::Surface::Plane { origin, .. } | solidcore_record::brep::Surface::PlaneThrough { origin, .. } => Some(origin[0]),
+            solidcraft_kernel::api::record::brep::Surface::Plane { origin, .. }
+            | solidcraft_kernel::api::record::brep::Surface::PlaneThrough { origin, .. } => Some(origin[0]),
             _ => None,
         })
         .max_by(f64::total_cmp)
@@ -7071,7 +7070,7 @@ fn planar_pipe_scene(nested: bool) -> (Session, u64) {
     (s, mover)
 }
 
-fn tube_box(m: &solidcraft_doc::Model) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+fn tube_box(m: &solidcraft_doc::Model) -> (crate::Vec3, crate::Vec3) {
     let b = solidcraft_kernel::measure(&m.state().body("Tube").unwrap().body).unwrap().bbox;
     (b.min, b.max)
 }
