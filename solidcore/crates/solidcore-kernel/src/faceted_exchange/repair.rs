@@ -2757,22 +2757,6 @@ fn by_nesting(
         .map(|(k, m)| (*k, m.iter().filter_map(|i| tris.get(*i).copied()).collect()))
         .collect();
     let mut work = 0u64;
-    // Each shell's facets in the order its probes take them (#26939): by their corners' places,
-    // each facet's corners sorted, so neither the order the facets come in nor where each
-    // facet starts changes which probe decides. For shells that do not cross, any probe that
-    // decides gives the same answer, so this changes no result; for crossing shells (a
-    // self-intersecting mesh) it makes the answer the same whatever the facet order.
-    let probe_tris: Vec<Vec<Tri>> = shell_tris
-        .iter()
-        .map(|(_, mine)| {
-            let mut keyed: Vec<([V3; 3], Tri)> = mine
-                .iter()
-                .map(|t| (corners_in_order(points, *t), *t))
-                .collect();
-            keyed.sort_by(|(a, _), (b, _)| cmp_corners(a, b));
-            keyed.into_iter().map(|(_, t)| t).collect()
-        })
-        .collect();
     // Each shell's bounds; every facet read is charged to the work, and so polled.
     let mut bounds: Vec<(V3, V3)> = Vec::new();
     for (_, mine) in &shell_tris {
@@ -2885,6 +2869,23 @@ fn by_nesting(
         }
         return Ok(work);
     }
+    // Each shell's facets in the order its probes take them (#26939), made only now that some
+    // shell is to be placed: by their corners' places,
+    // each facet's corners sorted, so neither the order the facets come in nor where each
+    // facet starts changes which probe decides. For shells that do not cross, any probe that
+    // decides gives the same answer, so this changes no result; for crossing shells (a
+    // self-intersecting mesh) it makes the answer the same whatever the facet order.
+    let probe_tris: Vec<Vec<Tri>> = shell_tris
+        .iter()
+        .map(|(_, mine)| {
+            let mut keyed: Vec<([V3; 3], Tri)> = mine
+                .iter()
+                .map(|t| (corners_in_order(points, *t), *t))
+                .collect();
+            keyed.sort_by(|(a, _), (b, _)| cmp_corners(a, b));
+            keyed.into_iter().map(|(_, t)| t).collect()
+        })
+        .collect();
     let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
     // Grids of each shell's facets seen along the axes, made the first time a point is read
