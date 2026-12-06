@@ -1,7 +1,7 @@
 //! The router: which kernel runs each operation (`docs/design/kernel-layer.md`), one module per
-//! family of the interface ([`modelling`], [`exchange`], [`projection`], [`affine`], [`curves`], [`points`], [`query`], [`threads`], [`dxf`], [`profiles`]). The families
+//! family of the interface ([`modelling`], [`exchange`], [`projection`], [`affine`], [`curves`], [`points`], [`query`], [`dxf`], [`profiles`]). The families
 //! whose dispatch moved up live in the router (`crates/kernel`): developables, probe, nets, hatch,
-//! sections, runtime, planar, tessellate.
+//! sections, runtime, planar, tessellate, threads.
 //!
 //! These are the application's entry points for the operations of the kernel interface
 //! ([`OpKind`]). Each asks [`which`] kernel runs it and calls that kernel's adapter. Which kernels
@@ -18,7 +18,6 @@ pub mod points;
 pub mod profiles;
 pub mod projection;
 pub mod query;
-pub mod threads;
 
 mod exchange;
 #[cfg(feature = "backend-occt")]

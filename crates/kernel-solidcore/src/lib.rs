@@ -573,7 +573,6 @@ pub use route::sweep_point_path_with;
 pub use route::sweep_with;
 pub use route::swept_volume;
 pub use route::thicken;
-pub use route::threads;
 pub use route::torus;
 pub use route::transform_face;
 pub use route::wedge;
