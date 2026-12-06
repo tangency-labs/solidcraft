@@ -327,3 +327,35 @@ fn leaving_a_component_that_a_history_step_turned_and_turned_back_is_refused() {
     assert!(error.contains("history"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+#[test]
+fn a_moved_part_inside_the_component_does_not_keep_the_extrude_in_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let outer = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    let outer_occurrence = s.doc.occurrence_of(outer).unwrap().id;
+    let inner = run(&mut s, "component.create", json!({"name": "Inner", "parent": outer, "activate": false, "grounded": false}));
+    let inner_occurrence = inner["occurrence"].as_u64().unwrap();
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": inner_occurrence, "path": [outer_occurrence, inner_occurrence], "translate": [20, 0, 0], "capture": false}),
+    );
+    run(&mut s, "component.capture_position", json!({}));
+    let step = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => Some(moves.clone()),
+        _ => None,
+    });
+    let moves = step.unwrap();
+    assert!(moves.iter().all(|m| m.occurrence == inner_occurrence));
+    assert!(
+        moves.iter().any(|m| m.path.as_ref().is_some_and(|path| path.contains(&outer_occurrence))),
+        "the move names the outer placement in its path"
+    );
+    // Only the inner part moved, so the outer component is still where its parent has it.
+    redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(s.doc.find_feature("E").unwrap().component, 0);
+    assert!(s.doc.components.iter().any(|c| c.id == outer), "the outer component stays because it holds the inner one");
+}
