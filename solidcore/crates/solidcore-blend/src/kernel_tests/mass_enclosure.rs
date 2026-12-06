@@ -152,3 +152,64 @@ fn rational_rounded_box_volume_and_area_enclosures() {
     assert_eq!(ea.stop, EnclosureStop::Reached, "{ea:?}");
     assert!(ea.lo <= exact_area && exact_area <= ea.hi, "{ea:?}");
 }
+
+/// #13644: the enclosure is of the volume the faces' definitions bound, not of their
+/// nets'. `wr698`'s pipe root rounded r 2 (a traced round of one radius between NURBS
+/// faces, the definition `definition_enclosable` takes) is built twice; in the second the
+/// round's net has its middle control point moved `MOVE` along z, past the net's certified
+/// bound but inside the face, so its trims, its edges and its definition stay as they were.
+/// Both bodies bound the same volume, so each enclosure, asked `WIDTH` wide, holds it and
+/// the two meet. Read on the nets they are apart by the moved net's swept volume (about
+/// 1.3e-3 for a move of 1e-3, far past `WIDTH` at 1e-2).
+#[test]
+fn a_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() {
+    use crate::blend::fillet_section::definition_box::definition_enclosable;
+    use crate::math::Vec3;
+    use crate::nurbs::b_spline_curve::ControlPointForm;
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face;
+    const MOVE: f64 = 1e-2;
+    const WIDTH: f64 = 5e-4;
+    let round = |b: &Brep| {
+        b.faces()
+            .ids()
+            .find(|&f| {
+                face::p2::surface(b, f)
+                    .unwrap()
+                    .is_some_and(definition_enclosable)
+            })
+            .expect("the round, a definition the enclosure reads")
+    };
+    let (k0, mut built) = super::blend_fillet_section_definition_box::wr698_rooted_pipe();
+    let as_built = enclose_volume(&k0, &mut built, WIDTH).unwrap();
+    let (k1, mut moved) = super::blend_fillet_section_definition_box::wr698_rooted_pipe();
+    let f = round(&moved);
+    let surface = moved.face_mut(f).unwrap().surface.as_mut().unwrap();
+    let SurfaceKind::ProceduralBlend(d) = surface.kind_mut() else {
+        panic!("the round is not a procedural blend");
+    };
+    let net = d.net_mut();
+    let (i, j) = (
+        net.number_control_points(SurfParamType::U) / 2,
+        net.number_control_points(SurfParamType::V) / 2,
+    );
+    let (p, w) = net
+        .control_point(ControlPointForm::EuclideanRational, i, j)
+        .unwrap();
+    net.set_control_point(
+        ControlPointForm::EuclideanRational,
+        i,
+        j,
+        p + Vec3::new(0.0, 0.0, MOVE),
+        w,
+    )
+    .unwrap();
+    let after = enclose_volume(&k1, &mut moved, WIDTH).unwrap();
+    assert_eq!(as_built.stop, EnclosureStop::Reached, "{as_built:?}");
+    assert_eq!(after.stop, EnclosureStop::Reached, "{after:?}");
+    assert!(
+        as_built.lo <= after.hi && after.lo <= as_built.hi,
+        "the same definitions, enclosures apart: {as_built:?} and {after:?}"
+    );
+}
