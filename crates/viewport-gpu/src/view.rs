@@ -1592,12 +1592,22 @@ fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
 /// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
 const IMG_SIZE: usize = 24;
 
-/// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad, or the triangles
+/// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
+/// corners as given (a plugin screen's tile on a curved face need not be flat), or the triangles
 /// of its region, each corner `[s, t]` placed at `bl + s (br - bl) + t (tl - bl)` and showing
 /// the picture's pixel there.
 fn image_vertices(img: &GpuImage) -> Vec<u8> {
-    const QUAD: [[[f32; 2]; 3]; 2] = [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]];
-    let tris: &[[[f32; 2]; 3]] = img.region.as_deref().map_or(&QUAD[..], Vec::as_slice);
+    let Some(tris) = img.region.as_deref() else {
+        let c = img.corners;
+        let uv = [[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let mut bytes = Vec::with_capacity(6 * IMG_SIZE);
+        for k in [0, 1, 2, 0, 2, 3] {
+            for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        return bytes;
+    };
     let [bl, br, _, tl] = img.corners;
     let mut bytes = Vec::with_capacity(tris.len() * 3 * IMG_SIZE);
     for [s, t] in tris.iter().flatten() {
@@ -7752,6 +7762,11 @@ mod tests {
         let quad = floats(super::image_vertices(&img));
         assert_eq!(quad.len(), 6, "two triangles");
         assert!(quad.contains(&[20.0, 10.0, 5.0, 1.0, 0.0, 1.0]), "the top-right corner shows the picture's top-right pixel");
+        // A whole quad keeps its four corners as given, flat or not (a plugin screen's tile).
+        img.corners[2] = [21.0, 12.0, 6.0];
+        let bent = floats(super::image_vertices(&img));
+        assert!(bent.contains(&[21.0, 12.0, 6.0, 1.0, 0.0, 1.0]), "the top-right corner stays where it was given: {bent:?}");
+        img.corners[2] = [20.0, 10.0, 5.0];
 
         img.region = Some(std::sync::Arc::new(vec![[[0.5, 0.5], [1.0, 0.5], [0.5, 1.0]]]));
         img.opacity = 0.5;
