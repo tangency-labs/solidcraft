@@ -2,7 +2,7 @@
 //! export; B-rep features refuse them.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use solidcore_record::Vec3;
@@ -165,7 +165,7 @@ fn build_mesh(
     fan_diagonals: &[[u32; 2]],
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "mesh_body");
-    weld_mesh(positions, triangles, normals, fan_diagonals).map(finish_mesh)
+    weld_mesh(positions, triangles, normals, fan_diagonals).and_then(finish_mesh)
 }
 
 fn weld_mesh(
@@ -233,8 +233,13 @@ fn weld_mesh(
     Ok(out)
 }
 
-fn finish_mesh(mut out: TriMesh) -> Body {
-    out.closed = unify_winding(&mut out);
+fn finish_mesh(mut out: TriMesh) -> Result<Body> {
+    out.closed = solidcore_ops::faceted_exchange::winding::orient_like_source(&mut out.triangles, |i| {
+        if let Some(n) = out.corner_normals.get_mut(i) {
+            n.swap(1, 2);
+        }
+    })
+    .map_err(|e| KernelError::Invalid(e.to_string()))?;
     if out.closed && out.volume6() < 0.0 {
         for (i, t) in out.triangles.iter_mut().enumerate() {
             t.swap(1, 2);
@@ -243,94 +248,7 @@ fn finish_mesh(mut out: TriMesh) -> Body {
             }
         }
     }
-    Body::of_mesh(out)
-}
-
-/// Wind every connected piece one way: a triangle that runs a side in the same direction as
-/// its neighbour is turned over (files with stray inverted facets). Sides shared by more than
-/// two triangles are left alone. Returns whether every side has two opposite runs after repair.
-fn unify_winding(m: &mut TriMesh) -> bool {
-    const UNPAIRED: u32 = u32::MAX;
-    // A side fits in a u32 because construction caps the mesh at MAX_TRIANGLES.
-    const _: () = assert!(MAX_TRIANGLES < (u32::MAX / 3) as usize);
-    let mut links = vec![[UNPAIRED; 3]; m.triangles.len()];
-    let side_links = links.as_flattened_mut();
-    let mut first_sides = HashMap::new();
-    for (triangle, &[a, b, c]) in (0u32..).zip(&m.triangles) {
-        for (side, (a, b)) in (0u32..).zip([(a, b), (b, c), (c, a)]) {
-            let current = triangle * 3 + side;
-            let first = match first_sides.entry(MeshEdge::new(a, b)) {
-                Entry::Vacant(entry) => {
-                    entry.insert(current);
-                    continue;
-                }
-                Entry::Occupied(entry) => entry.into_mut(),
-            };
-            if *first == UNPAIRED {
-                continue;
-            }
-            let Some(previous) = side_links.get_mut(*first as usize) else { continue };
-            if *previous == UNPAIRED {
-                *previous = current;
-                if let Some(link) = side_links.get_mut(current as usize) {
-                    *link = *first;
-                }
-            } else {
-                // The third use disconnects the first two; further uses stay disconnected.
-                let second = std::mem::replace(previous, UNPAIRED);
-                if let Some(link) = side_links.get_mut(second as usize) {
-                    *link = UNPAIRED;
-                }
-                *first = UNPAIRED;
-            }
-        }
-    }
-    // The walk follows contiguous per-triangle links without visiting the edge table again.
-    drop(first_sides);
-    let runs = |&[u, v, w]: &[u32; 3], a, b| [(u, v), (v, w), (w, u)].contains(&(a, b));
-    let mut done = vec![false; m.triangles.len()];
-    let mut stack = Vec::new();
-    let mut closed = true;
-    for start in 0..m.triangles.len() {
-        if done[start] {
-            continue;
-        }
-        done[start] = true;
-        stack.push(start);
-        while let Some(i) = stack.pop() {
-            let Some(&[a, b, c]) = m.triangles.get(i) else { continue };
-            let Some(&sides) = links.get(i) else { continue };
-            for ((a, b), side) in [(a, b), (b, c), (c, a)].into_iter().zip(sides) {
-                if side == UNPAIRED {
-                    closed = false;
-                    continue;
-                }
-                let neighbor = (side / 3) as usize;
-                let Some(visited) = done.get_mut(neighbor) else { continue };
-                if *visited {
-                    // A visited triangle has its final winding. Two equal runs here mean
-                    // the component cannot be oriented consistently.
-                    closed = closed && m.triangles.get(neighbor).is_some_and(|triangle| !runs(triangle, a, b));
-                    continue;
-                }
-                *visited = true;
-                if let Some(triangle) = m.triangles.get_mut(neighbor)
-                    && runs(triangle, a, b)
-                {
-                    triangle.swap(1, 2);
-                    if let Some(links) = links.get_mut(neighbor) {
-                        // [a,b], [b,c], [c,a] become the reversed sides in reverse order.
-                        links.swap(0, 2);
-                    }
-                    if let Some(normals) = m.corner_normals.get_mut(neighbor) {
-                        normals.swap(1, 2);
-                    }
-                }
-                stack.push(neighbor);
-            }
-        }
-    }
-    closed
+    Ok(Body::of_mesh(out))
 }
 
 /// Where the ray from `o` along unit `d` first meets mesh body `m` (its triangles are its exact
@@ -375,7 +293,7 @@ impl Body {
         drop(triangles);
         let points = mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
         let facets = mesh.triangles.iter().flatten().copied().collect();
-        Ok((finish_mesh(mesh), points, facets))
+        Ok((finish_mesh(mesh)?, points, facets))
     }
 
     /// Shared-vertex triangles of a mesh body.

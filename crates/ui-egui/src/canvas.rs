@@ -1544,13 +1544,18 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             if clear == 0.0 && !dot_under {
                 measure_end(painter, bs);
             }
-            anchor = ts;
             handles.push(arrow_grab(bs, ts));
             if along_arrow {
+                anchor = ts;
                 past_tip = Some((bs, ts));
-            } else {
+            } else if proj.rect.contains(ts) {
+                // Tip on screen: hang the box just past it, up and to the right of the arrow.
+                anchor = ts;
                 box_at = ts + vec2(14.0, -12.0);
             }
+            // A tip that left the view (#27166) would drag the box off-screen with it, where the
+            // keep-in-view clamp parks the field at a viewport edge, under the floating controls and
+            // out of reach. Leave the box at its base instead, over the geometry being offset.
         }
     }
     if one_size {

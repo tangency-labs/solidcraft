@@ -8180,6 +8180,35 @@ pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) 
 /// How much wider a sketch curve's halo is than the curve (#4862): a 1 px rim each side.
 const SKETCH_HALO_WIDTH: f32 = 2.0;
 
+/// Light the faces of a preview mesh that `lit` takes, as hovered: the body's colour lifted and
+/// the hover edges around them.
+fn light_preview_faces(
+    sc: &mut GpuScene,
+    app: &SolveApp,
+    t: &Tokens,
+    body: &str,
+    mesh: &solidcraft_engine::geom::Mesh,
+    edge: EdgeColours,
+    lit: impl Fn(usize) -> bool,
+) {
+    let lift = t.hover_face_lift;
+    let (r, g, b) = body_rgb(app, body);
+    mesh_tris(sc, mesh, [r.saturating_add(lift), g.saturating_add(lift), b.saturating_add(lift), 255], true, |face| lit(face as usize));
+    let edges = || {
+        mesh.edges
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                mesh.edge_pickable(*index) && mesh.edge_faces.get(*index).is_some_and(|adjacent| adjacent.iter().any(|face| lit(*face as usize)))
+            })
+            .map(|(_, e)| e.as_slice())
+    };
+    let normals = edge_normal_lookup(mesh, edges());
+    for e in edges() {
+        edge_lines(sc, e, edge, 1.5, &normals(e));
+    }
+}
+
 /// A highlighted edge: a halo and a core, and where the model hides it, the core dimmed (so a
 /// pick on the far side still shows).
 /// The palette entries of a highlighted edge: its halo, its core, and its dimmed part where the
@@ -8650,6 +8679,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preview.key.hash(&mut h);
     app.preview.rolled_back.hash(&mut h);
     app.preview.corner_hover().map(|_| (app.preview.key, app.preview.hovered_corner)).hash(&mut h);
+    crate::dialogs_end_plate::hovered_plate(app).filter(|name| app.preview.plate(name).is_some()).hash(&mut h);
     app.viewport.refused_ring.hash(&mut h);
     crate::dialogs_end_plate::lit_ends(app).iter().map(|(body, face, _)| (body, face)).for_each(|end| end.hash(&mut h));
     // Where a Move dialog has moved its bodies; while its triad is dragged, only that it is.
@@ -9604,27 +9634,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         && app.body_visible(&corner.body)
     {
         let faces: std::collections::BTreeSet<usize> = corner.faces.iter().flatten().copied().collect();
-        let lift = t.hover_face_lift;
-        let (r, g, b) = body_rgb(app, &corner.body);
-        mesh_tris(&mut feedback, &corner.mesh, [r.saturating_add(lift), g.saturating_add(lift), b.saturating_add(lift), 255], true, |face| {
-            faces.contains(&(face as usize))
-        });
-        let edges = || {
-            corner
-                .mesh
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| {
-                    corner.mesh.edge_pickable(*index)
-                        && corner.mesh.edge_faces.get(*index).is_some_and(|adjacent| adjacent.iter().any(|face| faces.contains(&(*face as usize))))
-                })
-                .map(|(_, edge)| edge.as_slice())
-        };
-        let normals = edge_normal_lookup(&corner.mesh, edges());
-        for edge in edges() {
-            edge_lines(&mut feedback, edge, hover_edge, 1.5, &normals(edge));
-        }
+        light_preview_faces(&mut feedback, app, &t, &corner.body, &corner.mesh, hover_edge, |face| faces.contains(&face));
+    }
+    // The plate of the Endplate Connector's Member Ends row under the pointer, whole.
+    if let Some(name) = crate::dialogs_end_plate::hovered_plate(app)
+        && let Some(mesh) = app.preview.plate(name)
+    {
+        light_preview_faces(&mut feedback, app, &t, name, mesh, hover_edge, |_| true);
     }
     // Print faces (#8429): tinted towards the colour section views give cut faces, and outlined,
     // so the face a slicer export lays its body on shows at a glance. Drawn before the selection,

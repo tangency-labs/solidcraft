@@ -964,7 +964,6 @@ crates/kernel-solidcore/src/meshbody.rs:TriMesh::to_mesh cross,dot,normalized,tr
 crates/kernel-solidcore/src/meshbody.rs:TriMesh::volume6 cross,dot,triangles
 crates/kernel-solidcore/src/meshbody.rs:finish_mesh triangles
 crates/kernel-solidcore/src/meshbody.rs:mesh_ray cross,dot,normalized,raycast,triangles
-crates/kernel-solidcore/src/meshbody.rs:unify_winding triangles
 crates/kernel-solidcore/src/meshbody.rs:weld_mesh normalized,triangles
 crates/kernel-solidcore/src/native/preview.rs:native_preview_mesh triangles
 crates/kernel-solidcore/src/offset.rs:Surf::same dot
