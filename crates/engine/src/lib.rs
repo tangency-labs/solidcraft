@@ -3814,8 +3814,9 @@ impl Session {
         if self.doc.cable_routes == previous.cable_routes {
             return false;
         }
-        // Routes read placements but don't change them. The only other field a route edit
-        // may change is the shared ID counter when a route is created (or creation is undone).
+        // Routes read placements but don't change them. A route edit no longer moves the
+        // shared ID counter (route ids come from the routes alone); designs saved before
+        // that may still differ by it, so it is normalized away here too.
         let mut normalized = previous.clone();
         normalized.cable_routes.clone_from(&self.doc.cable_routes);
         normalized.next_id = self.doc.next_id;

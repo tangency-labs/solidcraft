@@ -132,16 +132,16 @@ impl Document {
         out
     }
 
-    /// Whether `self` and `other` differ only in the saved cable routes and the shared id
-    /// counter: a route-only edit. Motion playback keeps its pre-study baseline across such
-    /// an edit (with the edit carried in); any other difference still discards it.
+    /// Whether `self` and `other` differ only in the saved cable routes: a route-only edit
+    /// (route ids come from the routes alone, so the shared id counter does not move).
+    /// Motion playback keeps its pre-study baseline across such an edit (with the edit
+    /// carried in); any other difference still discards it.
     pub fn differs_only_in_routes(&self, other: &Document) -> bool {
-        if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
+        if self.cable_routes == other.cable_routes {
             return false; // Nothing differs: the pointer check in the caller covers this.
         }
         let mut normalized = other.clone();
         normalized.cable_routes.clone_from(&self.cable_routes);
-        normalized.next_id = self.next_id;
         normalized == *self
     }
 }
