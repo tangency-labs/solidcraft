@@ -6,6 +6,7 @@
 //! Linked points are fixed and linked circles keep their radius, so the solver treats them as
 //! constants; they still bound profiles and take constraints and dimensions like any curve.
 
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use serde::{Deserialize, Serialize};
@@ -515,91 +516,211 @@ enum LCurve {
     Spline(usize, usize, usize, usize, bool, u8, bool, Option<crate::Nurbs>),
 }
 
+/// Coordinate bound beyond which [`PointIndex`] falls back to a linear scan so
+/// `(coord * GRID_INV_CELL).floor() as i64` can never saturate. At `1e11`, adjacent `f64` values
+/// are `> 7.6e-6` apart (`>> MERGE_TOL`), so grid points and fallback points can never merge.
+const GRID_MAX_COORD: f64 = 1e11;
+
+/// `2^23`: multiplying by a power of two is bit-exact in IEEE-754 `f64`, and the cell width
+/// `2^-23 ≈ 1.192e-7` exceeds `MERGE_TOL` (`1e-7`), so any two points within `MERGE_TOL` with
+/// `|x|, |y| < GRID_MAX_COORD` fall within a 3x3 cell neighbourhood with zero rounding drift.
+const GRID_INV_CELL: f64 = 8_388_608.0;
+
+fn grid_cell(p: Vec2) -> Option<(i64, i64)> {
+    if !p.x.is_finite() || !p.y.is_finite() || p.x.abs() >= GRID_MAX_COORD || p.y.abs() >= GRID_MAX_COORD {
+        return None;
+    }
+    Some(((p.x * GRID_INV_CELL).floor() as i64, (p.y * GRID_INV_CELL).floor() as i64))
+}
+
+fn exact_point_key(p: Vec2) -> Option<(u64, u64)> {
+    if p.x.is_nan() || p.y.is_nan() {
+        return None;
+    }
+    // Canonicalize `-0.0` to `+0.0` so hash lookup matches `Vec2 ==` (`-0.0 == +0.0`).
+    Some(((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()))
+}
+
+/// Spatial hash grid + exact-point map for `O(1)` amortized point welding in [`layout`].
+/// Preserves the exact minimum-index semantics of `pts.iter().position(...)`.
+struct PointIndex {
+    pts: Vec<Vec2>,
+    /// Most recently inserted point index in each grid cell (head of intrusive list).
+    grid_head: HashMap<(i64, i64), usize>,
+    /// Previous point index in the same grid cell, or `usize::MAX` at end of chain.
+    grid_next: Vec<usize>,
+    /// Minimum point index per canonicalized `(x, y)` bit pattern, built lazily on first spline.
+    exact: Option<HashMap<(u64, u64), usize>>,
+}
+
+impl PointIndex {
+    fn with_capacity(cap: usize) -> Self {
+        Self { pts: Vec::with_capacity(cap), grid_head: HashMap::with_capacity(cap), grid_next: Vec::with_capacity(cap), exact: None }
+    }
+
+    fn len(&self) -> usize {
+        self.pts.len()
+    }
+
+    fn push(&mut self, p: Vec2) -> usize {
+        let idx = self.pts.len();
+        self.pts.push(p);
+        let prev = grid_cell(p).and_then(|cell| self.grid_head.insert(cell, idx)).unwrap_or(usize::MAX);
+        self.grid_next.push(prev);
+        if let Some(exact) = &mut self.exact
+            && let Some(key) = exact_point_key(p)
+        {
+            exact.entry(key).or_insert(idx);
+        }
+        idx
+    }
+
+    fn pt(&mut self, p: Vec2) -> usize {
+        if let Some((cx, cy)) = grid_cell(p) {
+            let mut best: Option<usize> = None;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let mut cur = self.grid_head.get(&(cx + dx, cy + dy)).copied().unwrap_or(usize::MAX);
+                    while cur != usize::MAX {
+                        if best.is_none_or(|b| cur < b) && self.pts.get(cur).is_some_and(|q| q.dist(p) <= MERGE_TOL) {
+                            best = Some(cur);
+                        }
+                        cur = self.grid_next.get(cur).copied().unwrap_or(usize::MAX);
+                    }
+                }
+            }
+            if let Some(i) = best {
+                return i;
+            }
+        } else if let Some(i) = self.pts.iter().position(|q| q.dist(p) <= MERGE_TOL) {
+            return i;
+        }
+        self.push(p)
+    }
+
+    fn spline_point(&mut self, p: Vec2) -> usize {
+        // A nearby endpoint is a different control and changes the curve. Native edge
+        // topology has already supplied shared vertices before the geometry reaches us.
+        if self.exact.is_none() {
+            let mut map = HashMap::with_capacity(self.pts.len());
+            for (i, q) in self.pts.iter().enumerate() {
+                if let Some(key) = exact_point_key(*q) {
+                    map.entry(key).or_insert(i);
+                }
+            }
+            self.exact = Some(map);
+        }
+        if let Some(key) = exact_point_key(p)
+            && let Some(&i) = self.exact.as_ref().and_then(|map| map.get(&key))
+        {
+            return i;
+        }
+        self.push(p)
+    }
+}
+
 fn layout(geom: &[LinkGeom], kind: LinkKind) -> Result<Layout> {
     if geom.len() > MAX_LINK_ENTITIES {
         return Err(SketchError::TooLarge);
     }
-    let mut l = Layout { pts: Vec::new(), lone: Vec::new(), curves: Vec::new() };
-    fn pt(pts: &mut Vec<Vec2>, p: Vec2) -> usize {
-        if let Some(i) = pts.iter().position(|q| q.dist(p) <= MERGE_TOL) {
-            return i;
-        }
-        pts.push(p);
-        pts.len() - 1
-    }
-    fn spline_point(pts: &mut Vec<Vec2>, p: Vec2) -> usize {
-        // A nearby endpoint is a different control and changes the curve. Native edge
-        // topology has already supplied shared vertices before the geometry reaches us.
-        if let Some(i) = pts.iter().position(|q| *q == p) {
-            return i;
-        }
-        pts.push(p);
-        pts.len() - 1
-    }
+    let mut points = PointIndex::with_capacity(geom.len());
+    let mut lone: Vec<usize> = Vec::new();
+    let mut seen_lone: HashSet<usize> = HashSet::new();
+    let mut curves: Vec<LCurve> = Vec::with_capacity(geom.len());
     // A face seen edge-on projects its edges onto one another; one line stands for them.
-    let same_line = |cs: &[LCurve], a: usize, b: usize| cs.iter().any(|k| matches!(*k, LCurve::Line(x, y) if (x, y) == (a, b) || (x, y) == (b, a)));
+    let mut seen_lines: HashSet<(usize, usize)> = HashSet::new();
     for g in geom.iter().filter(|g| g.finite()) {
-        match g.clone() {
+        match g {
             LinkGeom::Point(p) => {
-                let i = pt(&mut l.pts, p);
-                if !l.lone.contains(&i) {
-                    l.lone.push(i);
+                let i = points.pt(*p);
+                if seen_lone.insert(i) {
+                    lone.push(i);
                 }
             }
             LinkGeom::Line(a, b) => {
-                let (a, b) = (pt(&mut l.pts, a), pt(&mut l.pts, b));
-                if a != b && !same_line(&l.curves, a, b) {
-                    l.curves.push(LCurve::Line(a, b));
+                let (a, b) = (points.pt(*a), points.pt(*b));
+                if a != b && seen_lines.insert((a.min(b), a.max(b))) {
+                    curves.push(LCurve::Line(a, b));
                 }
             }
             LinkGeom::Circle(c, r) => {
-                let c = pt(&mut l.pts, c);
-                l.curves.push(LCurve::Circle(c, r));
+                let c = points.pt(*c);
+                curves.push(LCurve::Circle(c, *r));
             }
             LinkGeom::Arc { c, a, b } => {
-                let r = c.dist(a);
-                let b = c + (b - c).normalized().unwrap_or(Vec2::X) * r;
-                let (c, a, b) = (pt(&mut l.pts, c), pt(&mut l.pts, a), pt(&mut l.pts, b));
+                let r = c.dist(*a);
+                let b = *c + (*b - *c).normalized().unwrap_or(Vec2::X) * r;
+                let (c, a, b) = (points.pt(*c), points.pt(*a), points.pt(b));
                 if a != b && c != a {
-                    l.curves.push(LCurve::Arc(c, a, b));
+                    curves.push(LCurve::Arc(c, a, b));
                 }
             }
             LinkGeom::Conic { a, apex, b, rho } => {
-                let (a, b, x) = (pt(&mut l.pts, a), pt(&mut l.pts, b), pt(&mut l.pts, apex));
+                let (a, b, x) = (points.pt(*a), points.pt(*b), points.pt(*apex));
                 if a != b && x != a && x != b {
-                    l.curves.push(LCurve::Conic(a, b, x, rho));
+                    curves.push(LCurve::Conic(a, b, x, *rho));
                 }
             }
             LinkGeom::Ellipse { c, major, minor } => {
-                let (c, m) = (pt(&mut l.pts, c), pt(&mut l.pts, major));
+                let (c, m) = (points.pt(*c), points.pt(*major));
                 if c != m {
-                    l.curves.push(LCurve::Ellipse(c, m, minor));
+                    curves.push(LCurve::Ellipse(c, m, *minor));
                 }
             }
             LinkGeom::Spline { pts, control, degree, periodic, nurbs } => {
                 let (Some(first), Some(last)) = (pts.first(), pts.last()) else { continue };
-                let s0 = spline_point(&mut l.pts, *first);
-                let first_in = l.pts.len();
+                let s0 = points.spline_point(*first);
+                let first_in = points.len();
                 let inner = pts.get(1..pts.len() - 1).unwrap_or_default();
-                l.pts.extend(inner.iter().copied());
-                let s1 = spline_point(&mut l.pts, *last);
-                l.curves.push(LCurve::Spline(s0, s1, first_in, inner.len(), control, degree, periodic, nurbs));
+                for p in inner {
+                    points.push(*p);
+                }
+                let s1 = points.spline_point(*last);
+                curves.push(LCurve::Spline(s0, s1, first_in, inner.len(), *control, *degree, *periodic, nurbs.clone()));
             }
         }
     }
     // Lone points that a curve also uses are not lone.
-    let used = |i: usize, cs: &[LCurve]| {
-        cs.iter().any(|c| match *c {
-            LCurve::Line(a, b) => a == i || b == i,
-            LCurve::Circle(c, _) => c == i,
-            LCurve::Arc(c, a, b) => c == i || a == i || b == i,
-            LCurve::Conic(a, b, x, _) => a == i || b == i || x == i,
-            LCurve::Ellipse(c, m, _) => c == i || m == i,
-            LCurve::Spline(a, b, f, n, ..) => a == i || b == i || (i >= f && i < f + n),
-        })
-    };
-    let curves = l.curves.clone();
-    l.lone.retain(|i| !used(*i, &curves));
+    if !lone.is_empty() {
+        let mut used = vec![false; points.pts.len()];
+        let mut mark = |idx: usize| {
+            if let Some(slot) = used.get_mut(idx) {
+                *slot = true;
+            }
+        };
+        for c in &curves {
+            match *c {
+                LCurve::Line(a, b) => {
+                    mark(a);
+                    mark(b);
+                }
+                LCurve::Circle(c, _) => mark(c),
+                LCurve::Arc(c, a, b) => {
+                    mark(c);
+                    mark(a);
+                    mark(b);
+                }
+                LCurve::Conic(a, b, x, _) => {
+                    mark(a);
+                    mark(b);
+                    mark(x);
+                }
+                LCurve::Ellipse(c, m, _) => {
+                    mark(c);
+                    mark(m);
+                }
+                LCurve::Spline(a, b, f, n, ..) => {
+                    mark(a);
+                    mark(b);
+                    for i in f..f + n {
+                        mark(i);
+                    }
+                }
+            }
+        }
+        lone.retain(|i| !used.get(*i).copied().unwrap_or(false));
+    }
+    let mut l = Layout { pts: points.pts, lone, curves };
     // A face seen edge-on: every edge falls on one line, and one line end to end stands for
     // them all (its vertices can be projected one by one). A section is not a projection: pieces
     // on one line with a gap between them (a ring cut through its hole) stay apart (#14282).
@@ -2330,3 +2451,367 @@ mod identity_tests;
 #[cfg(test)]
 #[path = "link_side_tests.rs"]
 mod side_tests;
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn layout_reference(geom: &[LinkGeom], kind: LinkKind) -> Result<Layout> {
+        if geom.len() > MAX_LINK_ENTITIES {
+            return Err(SketchError::TooLarge);
+        }
+        let mut l = Layout { pts: Vec::new(), lone: Vec::new(), curves: Vec::new() };
+        fn pt(pts: &mut Vec<Vec2>, p: Vec2) -> usize {
+            if let Some(i) = pts.iter().position(|q| q.dist(p) <= MERGE_TOL) {
+                return i;
+            }
+            pts.push(p);
+            pts.len() - 1
+        }
+        fn spline_point(pts: &mut Vec<Vec2>, p: Vec2) -> usize {
+            if let Some(i) = pts.iter().position(|q| *q == p) {
+                return i;
+            }
+            pts.push(p);
+            pts.len() - 1
+        }
+        let same_line =
+            |cs: &[LCurve], a: usize, b: usize| cs.iter().any(|k| matches!(*k, LCurve::Line(x, y) if (x, y) == (a, b) || (x, y) == (b, a)));
+        for g in geom.iter().filter(|g| g.finite()) {
+            match g.clone() {
+                LinkGeom::Point(p) => {
+                    let i = pt(&mut l.pts, p);
+                    if !l.lone.contains(&i) {
+                        l.lone.push(i);
+                    }
+                }
+                LinkGeom::Line(a, b) => {
+                    let (a, b) = (pt(&mut l.pts, a), pt(&mut l.pts, b));
+                    if a != b && !same_line(&l.curves, a, b) {
+                        l.curves.push(LCurve::Line(a, b));
+                    }
+                }
+                LinkGeom::Circle(c, r) => {
+                    let c = pt(&mut l.pts, c);
+                    l.curves.push(LCurve::Circle(c, r));
+                }
+                LinkGeom::Arc { c, a, b } => {
+                    let r = c.dist(a);
+                    let b = c + (b - c).normalized().unwrap_or(Vec2::X) * r;
+                    let (c, a, b) = (pt(&mut l.pts, c), pt(&mut l.pts, a), pt(&mut l.pts, b));
+                    if a != b && c != a {
+                        l.curves.push(LCurve::Arc(c, a, b));
+                    }
+                }
+                LinkGeom::Conic { a, apex, b, rho } => {
+                    let (a, b, x) = (pt(&mut l.pts, a), pt(&mut l.pts, b), pt(&mut l.pts, apex));
+                    if a != b && x != a && x != b {
+                        l.curves.push(LCurve::Conic(a, b, x, rho));
+                    }
+                }
+                LinkGeom::Ellipse { c, major, minor } => {
+                    let (c, m) = (pt(&mut l.pts, c), pt(&mut l.pts, major));
+                    if c != m {
+                        l.curves.push(LCurve::Ellipse(c, m, minor));
+                    }
+                }
+                LinkGeom::Spline { pts, control, degree, periodic, nurbs } => {
+                    let (Some(first), Some(last)) = (pts.first(), pts.last()) else { continue };
+                    let s0 = spline_point(&mut l.pts, *first);
+                    let first_in = l.pts.len();
+                    let inner = pts.get(1..pts.len() - 1).unwrap_or_default();
+                    l.pts.extend(inner.iter().copied());
+                    let s1 = spline_point(&mut l.pts, *last);
+                    l.curves.push(LCurve::Spline(s0, s1, first_in, inner.len(), control, degree, periodic, nurbs));
+                }
+            }
+        }
+        let used = |i: usize, cs: &[LCurve]| {
+            cs.iter().any(|c| match *c {
+                LCurve::Line(a, b) => a == i || b == i,
+                LCurve::Circle(c, _) => c == i,
+                LCurve::Arc(c, a, b) => c == i || a == i || b == i,
+                LCurve::Conic(a, b, x, _) => a == i || b == i || x == i,
+                LCurve::Ellipse(c, m, _) => c == i || m == i,
+                LCurve::Spline(a, b, f, n, ..) => a == i || b == i || (i >= f && i < f + n),
+            })
+        };
+        let curves = l.curves.clone();
+        l.lone.retain(|i| !used(*i, &curves));
+        if kind != LinkKind::Intersect && l.lone.is_empty() && l.curves.len() > 1 && flat(&l.curves, &l.pts) {
+            let (a, b) = extent(&l.pts);
+            l = Layout { pts: vec![a, b], lone: Vec::new(), curves: vec![LCurve::Line(0, 1)] };
+        }
+        Ok(l)
+    }
+
+    fn assert_layout_bit_identical(actual: &Layout, expected: &Layout) {
+        assert_eq!(actual.pts.len(), expected.pts.len(), "point count differs");
+        for (i, (&a, &b)) in actual.pts.iter().zip(&expected.pts).enumerate() {
+            assert_eq!(a.x.to_bits(), b.x.to_bits(), "pts[{i}].x bits differ: {a:?} vs {b:?}");
+            assert_eq!(a.y.to_bits(), b.y.to_bits(), "pts[{i}].y bits differ: {a:?} vs {b:?}");
+        }
+        assert_eq!(actual.lone, expected.lone, "lone points differ");
+        assert_eq!(actual.curves, expected.curves, "curves differ");
+    }
+
+    #[test]
+    fn layout_spatial_grid_matches_reference_on_edge_cases() {
+        let cell_w = 1.0 / GRID_INV_CELL;
+        let big_edge = (1e8 * GRID_INV_CELL).floor() * cell_w;
+
+        // 1. Points within MERGE_TOL across positive, negative, diagonal, and large in-range cell boundaries,
+        //    plus points just outside MERGE_TOL across a boundary.
+        let boundary_geom = vec![
+            LinkGeom::Point(Vec2::new(cell_w - 0.3 * MERGE_TOL, cell_w - 0.3 * MERGE_TOL)),
+            LinkGeom::Point(Vec2::new(cell_w + 0.3 * MERGE_TOL, cell_w + 0.3 * MERGE_TOL)),
+            LinkGeom::Point(Vec2::new(-cell_w - 0.3 * MERGE_TOL, -cell_w + 0.3 * MERGE_TOL)),
+            LinkGeom::Point(Vec2::new(-cell_w + 0.3 * MERGE_TOL, -cell_w - 0.3 * MERGE_TOL)),
+            LinkGeom::Point(Vec2::new(3.0 * cell_w - 0.6 * MERGE_TOL, 0.0)),
+            LinkGeom::Point(Vec2::new(3.0 * cell_w + 0.6 * MERGE_TOL, 0.0)),
+            LinkGeom::Point(Vec2::new(big_edge - 0.3 * MERGE_TOL, -big_edge + 0.3 * MERGE_TOL)),
+            LinkGeom::Point(Vec2::new(big_edge + 0.3 * MERGE_TOL, -big_edge - 0.3 * MERGE_TOL)),
+            // Out-of-range coordinate (>= 1e11) filtered identically by finite().
+            LinkGeom::Point(Vec2::new(GRID_MAX_COORD, 0.0)),
+        ];
+        let actual = layout(&boundary_geom, LinkKind::Project).unwrap();
+        let expected = layout_reference(&boundary_geom, LinkKind::Project).unwrap();
+        assert_layout_bit_identical(&actual, &expected);
+        assert_eq!(actual.pts.len(), 5);
+        assert_eq!(actual.lone, vec![0, 1, 2, 3, 4]);
+
+        // 2. Minimum-index selection when multiple points are within MERGE_TOL across adjacent cells
+        //    (both forward and reverse spatial ordering relative to (-1..=1) cell scan).
+        let edge_a = 1000.0 * cell_w;
+        let edge_b = 2000.0 * cell_w;
+        let anchor = Vec2::new(50.0, 50.0);
+        let min_index_geom = vec![
+            // Forward spatial order: p_low (idx 0, cell 999) < p_high (idx 1, cell 1000);
+            // p_mid lands in cell 1000 (same cell as p_high) within MERGE_TOL of both -> must pick 0.
+            LinkGeom::Point(Vec2::new(edge_a - 0.2 * MERGE_TOL, 0.0)),
+            LinkGeom::Point(Vec2::new(edge_a + 1.0 * MERGE_TOL, 0.0)),
+            LinkGeom::Line(Vec2::new(edge_a + 0.4 * MERGE_TOL, 0.0), anchor),
+            // Reverse spatial order: q_first (idx 3, cell 2000) < q_second (idx 4, cell 1999);
+            // q_mid lands in cell 1999 (visited before cell 2000) within MERGE_TOL of both -> must pick 3.
+            LinkGeom::Point(Vec2::new(edge_b + 0.2 * MERGE_TOL, 0.0)),
+            LinkGeom::Point(Vec2::new(edge_b - 1.0 * MERGE_TOL, 0.0)),
+            LinkGeom::Line(Vec2::new(edge_b - 0.4 * MERGE_TOL, 0.0), anchor),
+        ];
+        let actual = layout(&min_index_geom, LinkKind::Project).unwrap();
+        let expected = layout_reference(&min_index_geom, LinkKind::Project).unwrap();
+        assert_layout_bit_identical(&actual, &expected);
+        assert_eq!(actual.curves, vec![LCurve::Line(0, 2), LCurve::Line(3, 2)]);
+        assert_eq!(actual.lone, vec![1, 4]);
+
+        // 3. `-0.0` vs `+0.0` in `spline_point` (before first spline, on interior points, and after splines),
+        //    duplicate/reversed lines, and `lone` point filtering across ALL curve kinds.
+        let line_a = Vec2::new(-0.0, 5.0);
+        let line_b = Vec2::new(10.0, 5.0);
+        let circle_c = Vec2::new(20.0, 0.0);
+        let arc_c = Vec2::new(30.0, 0.0);
+        let arc_a = Vec2::new(35.0, 0.0);
+        let arc_b = Vec2::new(30.0, 5.0);
+        let conic_a = Vec2::new(40.0, 0.0);
+        let conic_apex = Vec2::new(42.0, 4.0);
+        let conic_b = Vec2::new(45.0, 0.0);
+        let ell_c = Vec2::new(60.0, 0.0);
+        let ell_m = Vec2::new(66.0, 0.0);
+        let sp_start = Vec2::new(-0.0, 2.0);
+        let sp_inner = Vec2::new(1.0, -0.0);
+        let sp_end = Vec2::new(2.0, 0.0);
+        let kept_lone_1 = Vec2::new(-50.0, -50.0);
+        let kept_lone_2 = Vec2::new(-60.0, -60.0);
+        let mixed_geom = vec![
+            // Line before any spline (exercises lazy `exact` map initialization with `-0.0`).
+            LinkGeom::Line(line_a, line_b),
+            // Duplicate reversed and perturbed-within-MERGE_TOL lines (must all collapse to one).
+            LinkGeom::Line(line_b, line_a),
+            LinkGeom::Line(line_a + Vec2::new(0.2 * MERGE_TOL, 0.0), line_b - Vec2::new(0.2 * MERGE_TOL, 0.0)),
+            LinkGeom::Line(line_b + Vec2::new(0.0, 0.2 * MERGE_TOL), line_a - Vec2::new(0.0, 0.2 * MERGE_TOL)),
+            // Lone points kept + duplicate lone point.
+            LinkGeom::Point(kept_lone_1),
+            LinkGeom::Point(kept_lone_1 + Vec2::new(0.2 * MERGE_TOL, -0.2 * MERGE_TOL)),
+            // Spline 1: starts at `(+0.0, 5.0)` (must match `line_a` with `-0.0`), has `-0.0` interior.
+            LinkGeom::Spline { pts: vec![Vec2::new(0.0, 5.0), sp_inner, sp_end], control: false, degree: 3, periodic: false, nurbs: None },
+            // Spline 2: starts at `sp_start` (`-0.0`), ends at `(1.0, +0.0)` (must match `sp_inner`).
+            LinkGeom::Spline {
+                pts: vec![sp_start, Vec2::new(0.5, 3.0), Vec2::new(1.0, 0.0)],
+                control: true,
+                degree: 2,
+                periodic: false,
+                nurbs: None,
+            },
+            // Spline 3: starts at `(+0.0, 2.0)` (must match `sp_start`), ends `0.5 * MERGE_TOL` away (must NOT merge in `spline_point`).
+            LinkGeom::Spline {
+                pts: vec![Vec2::new(0.0, 2.0), Vec2::new(0.5, 1.0), Vec2::new(2.0 + 0.5 * MERGE_TOL, 0.0)],
+                control: true,
+                degree: 2,
+                periodic: false,
+                nurbs: None,
+            },
+            // Line AFTER splines (exercises eager `exact` map update) followed by spline matching its `-0.0` endpoint.
+            LinkGeom::Line(Vec2::new(3.0, -0.0), Vec2::new(4.0, 1.0)),
+            LinkGeom::Spline {
+                pts: vec![Vec2::new(3.0, 0.0), Vec2::new(3.5, 2.0), Vec2::new(4.0, 1.0)],
+                control: true,
+                degree: 2,
+                periodic: false,
+                nurbs: None,
+            },
+            // Remaining curve kinds.
+            LinkGeom::Circle(circle_c, 3.0),
+            LinkGeom::Arc { c: arc_c, a: arc_a, b: arc_b },
+            LinkGeom::Conic { a: conic_a, apex: conic_apex, b: conic_b, rho: 0.5 },
+            LinkGeom::Ellipse { c: ell_c, major: ell_m, minor: 2.0 },
+            // Lone points coinciding with every curve kind's points (must all be filtered out of `lone`).
+            LinkGeom::Point(line_a),
+            LinkGeom::Point(line_b),
+            LinkGeom::Point(circle_c),
+            LinkGeom::Point(arc_c),
+            LinkGeom::Point(arc_a),
+            LinkGeom::Point(arc_b),
+            LinkGeom::Point(conic_a),
+            LinkGeom::Point(conic_apex),
+            LinkGeom::Point(conic_b),
+            LinkGeom::Point(ell_c),
+            LinkGeom::Point(ell_m),
+            LinkGeom::Point(sp_start),
+            LinkGeom::Point(sp_inner),
+            LinkGeom::Point(sp_end),
+            // Second truly lone point after curves.
+            LinkGeom::Point(kept_lone_2),
+        ];
+        let actual = layout(&mixed_geom, LinkKind::Project).unwrap();
+        let expected = layout_reference(&mixed_geom, LinkKind::Project).unwrap();
+        assert_layout_bit_identical(&actual, &expected);
+        assert_eq!(actual.lone.len(), 2);
+        assert_eq!(actual.pts[actual.lone[0]], kept_lone_1);
+        assert_eq!(actual.pts[actual.lone[1]], kept_lone_2);
+        // Only two unique lines (the first one + the post-spline line).
+        assert_eq!(actual.curves.iter().filter(|c| matches!(c, LCurve::Line(..))).count(), 2);
+
+        // 4. Flat-face collapse behaves identically for Project vs Intersect.
+        let collinear = vec![
+            LinkGeom::Line(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0)),
+            LinkGeom::Line(Vec2::new(5.0 + 0.2 * MERGE_TOL, 0.0), Vec2::new(10.0, 0.0)),
+        ];
+        for kind in [LinkKind::Project, LinkKind::Intersect] {
+            let actual = layout(&collinear, kind).unwrap();
+            let expected = layout_reference(&collinear, kind).unwrap();
+            assert_layout_bit_identical(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn point_index_handles_large_coords_nan_and_signed_zero() {
+        let mut idx = PointIndex::with_capacity(8);
+        let mut ref_pts: Vec<Vec2> = Vec::new();
+        let ref_pt = |pts: &mut Vec<Vec2>, p: Vec2| -> usize {
+            if let Some(i) = pts.iter().position(|q| q.dist(p) <= MERGE_TOL) {
+                return i;
+            }
+            pts.push(p);
+            pts.len() - 1
+        };
+        let ref_spline = |pts: &mut Vec<Vec2>, p: Vec2| -> usize {
+            if let Some(i) = pts.iter().position(|q| *q == p) {
+                return i;
+            }
+            pts.push(p);
+            pts.len() - 1
+        };
+
+        // Large coordinates >= GRID_MAX_COORD (1e11) exercise the linear fallback without i64 saturation.
+        let large_a = Vec2::new(GRID_MAX_COORD, -GRID_MAX_COORD);
+        let large_b = Vec2::new(1e15, 2e15);
+        let large_neg_zero = Vec2::new(GRID_MAX_COORD, -0.0);
+        let large_pos_zero = Vec2::new(GRID_MAX_COORD, 0.0);
+        for p in [large_a, large_b, large_a, large_neg_zero, large_pos_zero] {
+            assert_eq!(idx.pt(p), ref_pt(&mut ref_pts, p));
+        }
+
+        // Spline exact match on large coordinate with -0.0 vs +0.0, plus infinity and NaN.
+        let inf_neg_zero = Vec2::new(f64::INFINITY, -0.0);
+        let inf_pos_zero = Vec2::new(f64::INFINITY, 0.0);
+        let nan_pt = Vec2::new(f64::NAN, 1.0);
+        for p in [large_pos_zero, inf_neg_zero, inf_pos_zero, nan_pt, nan_pt] {
+            assert_eq!(idx.spline_point(p), ref_spline(&mut ref_pts, p));
+        }
+
+        // Non-finite points in `pt` never merge with NaN or finite points.
+        assert_eq!(idx.pt(nan_pt), ref_pt(&mut ref_pts, nan_pt));
+        assert_eq!(idx.pt(Vec2::new(f64::INFINITY, 0.0)), ref_pt(&mut ref_pts, Vec2::new(f64::INFINITY, 0.0)));
+
+        assert_eq!(idx.pts.len(), ref_pts.len());
+        for (&a, &b) in idx.pts.iter().zip(&ref_pts) {
+            if a.x.is_nan() {
+                assert!(b.x.is_nan());
+            } else {
+                assert_eq!(a.x.to_bits(), b.x.to_bits());
+            }
+            if a.y.is_nan() {
+                assert!(b.y.is_nan());
+            } else {
+                assert_eq!(a.y.to_bits(), b.y.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+    fn bench_sketch_link_layout_scaling() {
+        let vertex = |k: usize| {
+            let row = k / 100;
+            let col = if row.is_multiple_of(2) { k % 100 } else { 99 - (k % 100) };
+            Vec2::new(col as f64 * 10.0, row as f64 * 10.0)
+        };
+        let mut geom = Vec::with_capacity(11_000);
+        // 8,000 connected segments with coincident endpoints perturbed within MERGE_TOL.
+        for k in 0..8_000 {
+            let a = if k == 0 { vertex(k) } else { vertex(k) + Vec2::new(0.2 * MERGE_TOL, -0.2 * MERGE_TOL) };
+            let b = vertex(k + 1);
+            geom.push(LinkGeom::Line(a, b));
+        }
+        // 2,000 duplicate reversed lines within MERGE_TOL (10,000 lines total).
+        for k in 0..2_000 {
+            let idx = k * 4;
+            let a = vertex(idx + 1) + Vec2::new(-0.15 * MERGE_TOL, 0.15 * MERGE_TOL);
+            let b = vertex(idx) + Vec2::new(0.15 * MERGE_TOL, 0.15 * MERGE_TOL);
+            geom.push(LinkGeom::Line(a, b));
+        }
+        // 400 points coinciding with line vertices (filtered out of `lone`).
+        for k in 0..400 {
+            geom.push(LinkGeom::Point(vertex(k * 20) + Vec2::new(0.1 * MERGE_TOL, -0.1 * MERGE_TOL)));
+        }
+        // 300 unique lone points + 300 duplicate lone points within MERGE_TOL (1,000 points total).
+        for k in 0..300 {
+            let p = Vec2::new(-100.0 - k as f64, -100.0 - k as f64);
+            geom.push(LinkGeom::Point(p));
+        }
+        for k in 0..300 {
+            let p = Vec2::new(-100.0 - k as f64 + 0.2 * MERGE_TOL, -100.0 - k as f64 - 0.2 * MERGE_TOL);
+            geom.push(LinkGeom::Point(p));
+        }
+
+        // Warmup run.
+        let warmup = layout(std::hint::black_box(&geom), LinkKind::Project).unwrap();
+        assert_eq!(warmup.pts.len(), 8_301);
+        assert_eq!(warmup.curves.len(), 8_000);
+        assert_eq!(warmup.lone.len(), 300);
+
+        let runs = 5usize;
+        let started = std::time::Instant::now();
+        let mut last = warmup;
+        for _ in 0..runs {
+            last = std::hint::black_box(layout(std::hint::black_box(&geom), LinkKind::Project).unwrap());
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let avg_ms = elapsed_ms / runs as f64;
+        println!(
+            "bench_sketch_link_layout_scaling: runs={runs} total_ms={elapsed_ms:.3} avg_ms={avg_ms:.3} pts={} curves={} lone={}",
+            last.pts.len(),
+            last.curves.len(),
+            last.lone.len(),
+        );
+    }
+}

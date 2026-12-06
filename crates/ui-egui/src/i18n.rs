@@ -2419,6 +2419,7 @@ mod tests {
         KitCall { name: "toggle_icon", args: &[2], id: false, trim: &[] },
         // table.rs
         KitCall { name: "Column::new", args: &[0], id: false, trim: &[] },
+        KitCall { name: "plus_button", args: &[1], id: false, trim: &[] },
         KitCall { name: ".add_prompt", args: &[1, 2], id: false, trim: &[] },
         // every `Window`, `Confirm` and `Panel` action row ends in the kit footer
         KitCall { name: ".actions", args: &[0, 1, 2], id: false, trim: &[] },

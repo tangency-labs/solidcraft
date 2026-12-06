@@ -1,0 +1,29 @@
+{
+  "en": {
+    "prefs.hover_edge_width": "Hover edge width"
+  },
+  "en-GB": {
+    "prefs.hover_edge_width": "Hover edge width"
+  },
+  "de": {
+    "prefs.hover_edge_width": "Breite der Kante unter dem Zeiger"
+  },
+  "ja": {
+    "prefs.hover_edge_width": "ポインター下のエッジの太さ"
+  },
+  "zh": {
+    "prefs.hover_edge_width": "指针下边线的宽度"
+  },
+  "ko": {
+    "prefs.hover_edge_width": "포인터 아래 모서리 두께"
+  },
+  "ar": {
+    "prefs.hover_edge_width": "عرض الحافة تحت المؤشر"
+  },
+  "he": {
+    "prefs.hover_edge_width": "עובי הקצה שמתחת לסמן"
+  },
+  "vi": {
+    "prefs.hover_edge_width": "Độ dày cạnh dưới con trỏ"
+  }
+}
