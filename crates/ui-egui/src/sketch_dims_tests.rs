@@ -1708,3 +1708,69 @@ fn a_typed_line_length_keeps_its_value_when_the_pointer_lands_on_its_field() {
     let length = &h.app.tool.as_ref().unwrap().dims[0];
     assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "25", true));
 }
+
+/// #26206: placing a line in a chain, finishing a chain and starting another line, or undoing a
+/// line must leave the next segment's Length box ready for typed input before its second click.
+#[test]
+fn consecutive_lines_accept_typed_length_before_second_click() {
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [20, 15, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "15"})).unwrap();
+    let length = &h.app.tool.as_ref().unwrap().dims[0];
+    assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "15", true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+
+    // End the chain, start a separate line, and type before its second click.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"click": {"world": [10, -10, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [10, 5, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "12"})).unwrap();
+    let length = &h.app.tool.as_ref().unwrap().dims[0];
+    assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "12", true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 3);
+}
+
+#[test]
+fn undo_during_line_keeps_typed_length_input_working() {
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
+    assert_focus(&h, 0);
+
+    // Ctrl+Z while the unlocked Length box is focused must undo the placed line, not be swallowed.
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.step(&json!({"move": {"world": [10, 10, 0]}})).unwrap();
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 0);
+    }
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "18"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 1);
+        assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 18.0).abs() < 1e-6));
+    }
+
+    // Undo triggered outside the viewport (such as the Undo button) still restores focus cleanly.
+    h.ctx.memory_mut(|m| m.surrender_focus(super::box_id(0)));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(1);
+    h.step(&json!({"move": {"world": [0, 12, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "22"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 1);
+    assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 22.0).abs() < 1e-6));
+}
