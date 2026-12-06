@@ -797,6 +797,7 @@ fn mesh_and_solid_body_rows_have_different_icons_and_tooltips() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),

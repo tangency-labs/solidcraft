@@ -68,6 +68,11 @@ pub struct MeshObject {
     pub tri_faces: Vec<u32>,
     /// Number of B-rep faces (written as `ft:faces` when the object is tagged).
     pub faces: u32,
+    /// Vertex index pairs the reader marked as fan diagonals: sides its polygon fan split
+    /// added inside a face (an OBJ's `f` with more than three corners). The viewport keeps
+    /// them out of the drawn edges; the 3MF writer leaves them out (a triangle file has
+    /// nothing to mark).
+    pub fan_diagonals: Vec<[u32; 2]>,
 }
 
 impl MeshObject {

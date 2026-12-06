@@ -3919,6 +3919,7 @@ pub(super) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: 
         triangles: mesh.triangles.iter().flatten().copied().collect(),
         color: doc.body_color(body),
         corner_normals: mesh.triangles.iter().flatten().filter_map(|&i| mesh.normals.get(i as usize)).flat_map(|n| [n.x, n.y, n.z]).collect(),
+        fan_diagonals: Default::default(),
     }
 }
 
