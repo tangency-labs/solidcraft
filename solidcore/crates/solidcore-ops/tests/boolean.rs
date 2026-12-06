@@ -922,13 +922,14 @@ fn two_large_cylinders_touching_along_a_line_union() {
 /// turned by `t` about its base's y line, far from the origin and at it. At (1e5, 0, 0) with
 /// t = 1e-10 and at (3e4, 0, 3e4) with t = 1.5e-12 the walls' two crossing lines were dropped:
 /// the parallel-wall branch checked each line's point, turned onto the other cylinder's
-/// generator, against EFF_ZERO·(1 + 10), and the coordinates' rounding out there put it
+/// generator, against `EFF_ZERO * (1 + 10)`, and the coordinates' rounding out there put it
 /// 1.9e-11 and 1.5e-11 off. With no lines the bodies were never cut: the union and the
 /// intersection both came out as one cylinder (π·25·20) and the difference as nothing. The
 /// lines are on both cylinders by construction, so only their parameters are inverted now.
 /// Each answer is the lens's closed form (the tilt moves the volumes by under 1e-7 of them),
 /// and each body passes the check.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn two_far_nearly_parallel_cylinders_cut_each_other() {
     all_fixes();
     let (r, d, len) = (5.0, 7.0, 20.0);
