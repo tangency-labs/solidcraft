@@ -3680,6 +3680,48 @@ fn remove_history_saves_and_reopens_the_same_body() {
     assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
+/// A cut splits a block in two; Remove History on the split-off piece keeps the cut (it also
+/// builds the block) and adds a Remove feature for the piece the cut made. Remove History on the
+/// block then takes the cut away: the piece it made is never built, so that Remove feature goes
+/// with it instead of failing from then on (`unknown body`), and both bodies stay as they were,
+/// also when the design is opened again.
+#[test]
+fn remove_history_folds_a_remove_whose_body_only_the_removed_features_made() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 60, "width": 20, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 10, 10]], "radius": 2}));
+    run(&mut s, "solid.box", json!({"corner": [28, -5, -5], "length": 4, "width": 30, "height": 20, "operation": "cut", "name": "Split"}));
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Block").expect("the cut splits off a piece");
+    run(&mut s, "solid.fillet", json!({"edges": [[14, 0, 10]], "radius": 1, "body": piece}));
+    let out = run(&mut s, "body.remove_history", json!({"body": piece}));
+    assert_eq!(out["kept"], json!(["Split"]), "{out}");
+    let remove = out["remove"].as_str().expect("a Remove feature for the piece the cut made").to_string();
+    run(&mut s, "solid.fillet", json!({"edges": [[45, 0, 10]], "radius": 1, "body": "Block"}));
+    let (block, kept_piece) = (body_shape(&s, "Block"), body_shape(&s, &piece));
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "nothing is left failing: {out}");
+    let removed: Vec<&str> = out["removed"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(removed.contains(&"Split") && removed.contains(&remove.as_str()), "{out}");
+    assert!(s.doc.find_feature(&remove).is_none());
+    let failing: Vec<_> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    same_body_shape(block, body_shape(&s, "Block"));
+    same_body_shape(kept_piece, body_shape(&s, &piece));
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    same_body_shape(block, body_shape(&reopened, "Block"));
+    same_body_shape(kept_piece, body_shape(&reopened, &piece));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+
+    // Undo brings the cut and the Remove feature back as they were.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.find_feature(&remove).is_some() && s.doc.find_feature("Split").is_some());
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+}
+
 /// Direct modeling by removing the history again and again: each time the design is saved and
 /// opened again with nothing kept but its file (no model cache), every body comes back as the
 /// session had it, exactly (vertices and faces within tolerance), and no feature fails. A
