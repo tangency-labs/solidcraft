@@ -2856,7 +2856,10 @@ pub fn curve_face_gap_bound_within_counted(
 /// against a surface held by no face, `surface` with its nearest points dropped in `domain`
 /// (a face's surface as extended past its boundary, which no B-rep face carries yet): the
 /// same plane bound first, then the same bisection, with the same meaning of `floor`,
-/// `enough` and `over`. `None` where the gap is not enclosed, as there.
+/// `enough` and `over`. `None` where the gap is not enclosed, as there. Unlike there, the
+/// bisection also takes an offset surface of a B-spline through its base's net (#13618:
+/// a thickened sheet's offset faces as extended, where the gaps between their loops are
+/// bridged).
 ///
 /// # Errors
 ///
@@ -2902,6 +2905,7 @@ pub fn curve_surface_gap_bound_within(
         floor,
         [enough, over],
         &pieces,
+        true,
     )
 }
 
@@ -5076,11 +5080,18 @@ fn bisected_face_gap_bound(
         floor,
         [enough, over],
         pieces,
+        false,
     )
 }
 
 /// The bisection of [`bisected_face_gap_bound`] against `surface` (a copy for evaluation)
 /// with its nearest points dropped in `domain`.
+///
+/// With `offsets` (not upstream, #13618), an offset surface of a B-spline (or of an analytic
+/// surface with an exact net) is bounded too, through its base's net and the offset formula
+/// ([`NetSurface::of_exact`], whose partials and residual
+/// ([`bisection_residual`]) already count the offset); without it, as before, only surfaces
+/// that are their own net ([`NetSurface::of`]).
 ///
 /// # Errors
 ///
@@ -5095,6 +5106,7 @@ fn bisected_surface_gap_bound(
     floor: f64,
     [enough, over]: [f64; 2],
     pieces: &Cell<usize>,
+    offsets: bool,
 ) -> Result<Option<f64>> {
     use crate::error::ignored;
     use crate::surface::surface::p4::NoObject;
@@ -5176,7 +5188,13 @@ fn bisected_surface_gap_bound(
         }
     }
     let feet: Vec<Point2> = feet.into_iter().flatten().collect();
-    let Some(net) = NetSurface::of(k, surface, &feet)? else {
+    let own = NetSurface::of(k, surface, &feet)?;
+    let net = match own {
+        Some(net) => Some(net),
+        None if offsets => NetSurface::of_exact(k, surface, &feet)?,
+        None => None,
+    };
+    let Some(net) = net else {
         return Ok(None);
     };
     // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
@@ -12058,6 +12076,70 @@ mod tests {
     /// its base's net, takes the part of a box past the join as an overshoot (the join is
     /// crossed at every depth), and closes: at least `lift` and within twice the bisection's
     /// closing fraction of it. Before #18219 an offset face had no bound at all.
+    /// #13618: a thickened sheet's gap between two offset faces is bridged where the bridge is
+    /// proved on the extended offset face, which `curve_surface_gap_bound_within` now bounds
+    /// through its base's net. The base is an extrusion along x of a cubic in y and z (degree
+    /// 1 by 3), offset by 1: its normal is the same along each ruling, so the offset's rulings
+    /// are straight lines, and the line along the one at `v = 0.5` lies on the offset. The
+    /// bound proves it within `1e-6`; the same line moved `1e-3` along the normal is not
+    /// bounded under that. Before, an offset surface had no net here and the bound was
+    /// `None` (not proved), so the bridge was refused as uncertified.
+    #[test]
+    fn a_line_on_an_offset_extrusion_is_bounded_on_it() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let section = [[0.0, 0.0], [10.0, 3.0], [20.0, -2.0], [30.0, 1.0]];
+        let net: Vec<Vec<CPoint>> = [0.0, 100.0]
+            .iter()
+            .map(|&x| {
+                section
+                    .iter()
+                    .map(|&[y, z]| CPoint::new(x, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            1,
+            3,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(base, false));
+        let middle = Point2::new(0.5, 0.5);
+        let foot = base.evaluate_point(&k, middle).unwrap();
+        let surface = Surface::from(OffsetSurface::new(&k, 1.0, base, true, 0).unwrap());
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let on = |u: f64| surface.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+        // (the unit normal: the offset by 1 moves the base's point along it)
+        let normal = surface.evaluate_point(&k, middle).unwrap() - foot;
+        let bound = |lift: f64| {
+            let line = BSplineCurve::create_line_segment(
+                3,
+                on(0.0) + normal * lift,
+                on(1.0) + normal * lift,
+            )
+            .unwrap();
+            let ivl = line.natural_interval();
+            curve_surface_gap_bound_within(
+                &k,
+                &surface,
+                &domain,
+                &line,
+                [ivl.min(), ivl.max()],
+                1e-9,
+                [1e-6, 1e-6],
+            )
+            .unwrap()
+        };
+        let on_it = bound(0.0).expect("the line on the offset is bounded");
+        assert!(on_it <= 1e-6, "{on_it:e}");
+        assert!(!matches!(bound(1e-3), Some(g) if g < 0.5e-3));
+    }
+
     #[test]
     fn an_offset_trim_along_its_nets_join_is_bounded_by_its_distance() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -13211,6 +13293,7 @@ mod tests {
                 1e-9,
                 [1e-5, f64::INFINITY],
                 &pieces,
+                false,
             )
             .unwrap()
             .unwrap();
