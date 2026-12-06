@@ -15152,22 +15152,20 @@ fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
 /// ([`entry_face_rise`]), and it clears the material in a column about an axis as wide as its
 /// widest tool, at the entry and at a far seat ([`hole_run_on_clearing`]), which looks at a body
 /// whose exact box meets the column's. Every body whose exact box, grown by more than any of these
-/// grows it, comes within the widest diameter of an axis (more than a column's box reaches past
-/// its radius, however a circle is bounded) across each world axis the hole's axes run square to,
-/// and every body whose box is not known, is read. A column's box about a tilted axis also
-/// reaches across the world axes it tilts toward, which bound nothing. `None` when the axes run
-/// square to no world axis, when one meets no body (the tools are then sized by the largest body
-/// of the model), or when a diameter does not evaluate. The bodies it cuts decide where along an
-/// axis each spot starts, so only where along it a column stands is theirs.
+/// grows it (by the widest diameter in each world direction: more than a column's box reaches past
+/// its radius, however a circle is bounded or its axis tilts), an axis line passes through, and
+/// every body whose box is not known, is read. `None` when an axis meets no body (the tools are
+/// then sized by the largest body of the model), or when a diameter does not evaluate. The bodies
+/// it cuts decide where along an axis each spot starts, so only where along it a column stands is
+/// theirs.
 fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Vec<usize>> {
     let FeatureKind::Hole { diameter, hole, far, points: Some(sp), .. } = &f.kind else { return None };
     let ss = st.sketch(sp.sketch.0)?;
     let spots: Vec<Vec3> = sketch_hole_spots(sp, ss, 10_001).into_iter().map(|spot| spot.at).collect();
     let n = ss.plane.normal();
-    let across: Vec<usize> = [n.x, n.y, n.z].iter().enumerate().filter(|(_, c)| c.abs() < 1e-12).map(|(i, _)| i).collect();
     // A start moved along an axis lies on it to rounding: an axis met by a body only at the very
     // edge of its grown box may miss it from there.
-    if spots.is_empty() || across.is_empty() || spots.iter().any(|p| hole_axis_met_size(st, p, n, 1e-6) <= 0.0) {
+    if spots.is_empty() || spots.iter().any(|p| hole_axis_met_size(st, p, n, 1e-6) <= 0.0) {
         return None;
     }
     let width = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|w| w.is_finite() && *w > 0.0);
@@ -15179,7 +15177,6 @@ fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState)
     if let Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }) = far {
         wide = wide.max(width(w)?);
     }
-    let at = |v: Vec3, i: usize| [v.x, v.y, v.z][i];
     Some(
         st.bodies
             .iter()
@@ -15190,7 +15187,7 @@ fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState)
                     return true;
                 }
                 let pad = wide + 2.0 * b.display_tol() + 4.0 * b.body.tolerance() + 1e-3;
-                spots.iter().any(|p| across.iter().all(|&i| at(bb.min, i) - pad <= at(*p, i) && at(*p, i) <= at(bb.max, i) + pad))
+                spots.iter().any(|p| line_meets_box(*p, n, &bb.inflated(pad)))
             })
             .map(|(i, _)| i)
             .collect(),
