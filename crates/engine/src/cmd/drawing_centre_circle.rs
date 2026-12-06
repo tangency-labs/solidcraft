@@ -128,7 +128,7 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
         .iter()
         .map(|hole| s.doc.edge_reference(&s.model, &hole.pick, &hole.path).map_err(|e| bad(cmd, e.to_string())))
         .collect::<Result<Vec<_>>>()?;
-    check_drawn(&record, view, holes.iter().map(Reference::Edge), cmd)?;
+    check_drawn(s, &record, view, holes.iter().map(Reference::Edge), cmd)?;
     if names_a_hole_twice(&holes) {
         return Err(bad(cmd, "it names a hole twice"));
     }
@@ -245,7 +245,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         }),
         exact: r.exact,
         candidates,
-        warnings: centre_warning(d, circle.view, circle.holes.iter().map(Reference::Edge)),
+        warnings: centre_warning(s, d, circle.view, circle.holes.iter().map(Reference::Edge)),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(EngineError::from)

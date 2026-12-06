@@ -512,6 +512,7 @@ fn plate(holes: &[[f64; 2]]) -> (Session, u64, Vec<usize>) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -619,6 +620,7 @@ fn a_pitch_circle_needs_its_holes_face_on_and_sound_input() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
