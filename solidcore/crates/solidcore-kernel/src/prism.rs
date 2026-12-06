@@ -2,6 +2,7 @@
 //! plane, a sheet read as planar regions, a prism body's measures and its placement. The prism
 //! itself is `solidcore-sweep`'s.
 
+pub mod band;
 pub mod measure;
 pub mod placement;
 pub mod profile;

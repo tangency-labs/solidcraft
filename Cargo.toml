@@ -32,6 +32,7 @@ solidcraft-feature-route = { path = "crates/feature-route" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
 solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
+solidcraft-feature-stretch = { path = "crates/feature-stretch" }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
 solidcraft-feature-weld = { path = "crates/feature-weld" }
 solidcraft-feature-plastic = { path = "crates/feature-plastic" }
@@ -319,6 +320,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-drawing]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-fabrication]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-stretch]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-frames]
 opt-level = 3

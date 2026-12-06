@@ -77,6 +77,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "construct.plane.at_angle", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.split_body", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.scale", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.stretch", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.offset_face", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.transform_face", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.thread", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -201,6 +202,72 @@ const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
 const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
 const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
+/// Stretch's two ways along each axis, as its window lists them: `STRETCH_SIGNS[axis][sign]`.
+pub(crate) const STRETCH_SIGNS: [[&str; 2]; 3] = [["+X", "-X"], ["+Y", "-Y"], ["+Z", "-Z"]];
+
+/// The direction of Stretch's row `axis` (0 X, 1 Y, 2 Z) with sign `sign` (0 plus, 1 minus).
+pub(crate) fn stretch_direction(axis: usize, sign: usize) -> solidcraft_engine::doc::StretchDirection {
+    use solidcraft_engine::doc::StretchDirection as D;
+    D::ALL.get(axis.min(2) * 2 + sign.min(1)).copied().unwrap_or(D::PlusX)
+}
+
+/// The saved stretch along `axis`, if the step has one.
+fn stretch_along(stretches: &[solidcraft_engine::doc::AxisStretch], axis: usize) -> Option<&solidcraft_engine::doc::AxisStretch> {
+    stretches.iter().find(|s| s.direction.axis() == axis)
+}
+
+/// The window's row values for `axis` of a saved step: its sign, distance and cut.
+fn stretch_row(stretches: &[solidcraft_engine::doc::AxisStretch], axis: usize) -> (usize, String, String) {
+    match stretch_along(stretches, axis) {
+        Some(s) => (s.direction.key().starts_with('-').into(), shown_expr(&s.distance, ValueKind::Length), shown_expr(&s.at, ValueKind::Length)),
+        None => (0, String::new(), String::new()),
+    }
+}
+
+impl Kind {
+    /// Stretch's rows: per axis (0 X, 1 Y, 2 Z) its sign, distance and cut. Empty for any other
+    /// kind.
+    pub(crate) fn stretch_rows(&self) -> Vec<(usize, usize, &String, &String)> {
+        match self {
+            Kind::Stretch { sign_x, distance_x, at_x, sign_y, distance_y, at_y, sign_z, distance_z, at_z } => {
+                vec![(0, *sign_x, distance_x, at_x), (1, *sign_y, distance_y, at_y), (2, *sign_z, distance_z, at_z)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Stretch's row `axis`, to change: its sign, distance and cut.
+    pub(crate) fn stretch_row_mut(&mut self, axis: usize) -> Option<(&mut usize, &mut String, &mut String)> {
+        match (self, axis) {
+            (Kind::Stretch { sign_x, distance_x, at_x, .. }, 0) => Some((sign_x, distance_x, at_x)),
+            (Kind::Stretch { sign_y, distance_y, at_y, .. }, 1) => Some((sign_y, distance_y, at_y)),
+            (Kind::Stretch { sign_z, distance_z, at_z, .. }, 2) => Some((sign_z, distance_z, at_z)),
+            _ => None,
+        }
+    }
+}
+
+/// The axis (0 X, 1 Y, 2 Z) and sign a picked flat face looks along, from its outward normal,
+/// and a point on it: a face picked for Stretch sets that row's direction (#20512).
+pub(crate) fn stretch_face(app: &SolveApp, pick: &Sel) -> Option<(usize, usize, Vec3)> {
+    let Sel::Face { body, index, point } = pick else { return None };
+    let (_, n) = planar_face(&app.session, body, *index)?;
+    let c = [n.x, n.y, n.z];
+    let axis = (0..3).max_by(|a, b| c[*a].abs().total_cmp(&c[*b].abs()))?;
+    Some((axis, usize::from(c[axis] < 0.0), *point))
+}
+
+/// Whether a Stretch row's distance is still the window's default for a new Stretch (10 mm, as
+/// written by default or in the design's unit), not one the user typed.
+pub(crate) fn is_default_stretch_distance(doc: &solidcraft_engine::doc::Document, distance: &str) -> bool {
+    let d = distance.trim();
+    d == "10 mm" || d == crate::length_input::model(doc, 10.0)
+}
+
+/// What a face picked for a Stretch's cut is remembered by, once it has set its axis.
+pub(crate) fn stretch_face_key((axis, sign, p): &(usize, usize, Vec3)) -> String {
+    format!("{axis}:{sign}:{:.6}:{:.6}:{:.6}", p.x, p.y, p.z)
+}
 
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
@@ -249,6 +316,21 @@ crate::dialog_descriptor::dialog_descriptors! {
             factor_y: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[1].to_string()),
             factor_z: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[2].to_string()),
         } => if *per_axis { json!({"factors": [factor_x, factor_y, factor_z]}) } else { json!({"factor": factor}) };
+        // Stretch (#20512): the body, faces the cuts are measured from (each sets its axis's
+        // direction), and per axis X, Y, Z its sign, distance (empty: no stretch along it) and
+        // cut (empty: the middle of the body's longest plain stretch, `canvas::stretch_proposal`).
+        Stretch("solid.stretch", "STRETCH", [("Body", BODIES, false), ("Cut from faces", PLANAR_FACES, true)],
+            FeatureKind::Stretch { stretches, .. }) {
+            sign_x: usize = 0 => stretch_row(stretches, 0).0,
+            distance_x: String = "10 mm".into() => stretch_row(stretches, 0).1,
+            at_x: String = String::new() => stretch_row(stretches, 0).2,
+            sign_y: usize = 0 => stretch_row(stretches, 1).0,
+            distance_y: String = String::new() => stretch_row(stretches, 1).1,
+            at_y: String = String::new() => stretch_row(stretches, 1).2,
+            sign_z: usize = 0 => stretch_row(stretches, 2).0,
+            distance_z: String = String::new() => stretch_row(stretches, 2).1,
+            at_z: String = String::new() => stretch_row(stretches, 2).2,
+        } => json!({});
         // `distance2` and `distance3` empty: the same as `distance` (#25827).
         VertexChamfer("solid.vertex_chamfer", "VERTEX CHAMFER", [("Vertices", selection::VERTICES, true)],
             FeatureKind::VertexChamfer { distance, distance2, distance3, .. }) {
@@ -1056,13 +1138,36 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     let made = crate::hole_place::holes_made(&replies);
     for (id, reply) in replies {
         let stop = (id == "joint.drive").then(|| crate::dialogs_assembly::drive_stop(&reply)).flatten();
+        // Stretch says whether it changed the sketch, and why not when Edit sketch asked for it
+        // (#20512): otherwise a Stretch step in the timeline is all there is to see.
+        let stretched = (id == "solid.stretch").then(|| stretch_status(&reply)).flatten();
         app.command_completed(&id, Ok(reply))?;
+        if let Some(message) = stretched {
+            app.set_status(message, false);
+        }
         if let Some(why) = stop {
             app.set_status(why, false);
         }
     }
     crate::hole_place::group_made(app, d, made);
     Ok(())
+}
+
+/// What a finished Stretch tells the user about Edit sketch: the parameters it changed, or why it
+/// added a Stretch step instead. `None` when the sketch was not asked to change.
+fn stretch_status(reply: &Value) -> Option<String> {
+    if reply.get("made_by").and_then(Value::as_str) == Some("sketch") {
+        let changed: Vec<String> = reply
+            .get("changed")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| Some(format!("{} = {}", c.get("parameter")?.as_str()?, c.get("expression")?.as_str()?)))
+            .collect();
+        return Some(solidcraft_ui_text::format("ui.stretch_sketch_changed", &[("changes", &changed.join(", "))]));
+    }
+    let why = reply.get("sketch_not_edited").and_then(Value::as_str)?;
+    Some(solidcraft_ui_text::format("ui.stretch_sketch_not_changed", &[("why", why)]))
 }
 
 /// A complete feature transaction, evaluated without changing the displayed session.
@@ -1459,6 +1564,13 @@ impl Dialog {
             ),
             "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
             "solid.chamfer" => Dialog::new(fillet_kind(&length_default(s, "1"), true), vec![SelInput::new("Edges", EDGES | FACES, true)]),
+            // Stretch changes the sketch that made the body when it can (#20512).
+            "solid.stretch" => {
+                let (kind, inputs) = Kind::simple_start(id)?;
+                let mut d = Dialog::new(crate::length_input::defaults(&s.doc, kind), inputs);
+                d.extra.insert("edit_sketch".into(), json!(true));
+                d
+            }
             "solid.vertex_chamfer" => {
                 let (kind, inputs) = Kind::simple_start(id)?;
                 Dialog::new(crate::length_input::defaults(&s.doc, kind), inputs)
@@ -1864,6 +1976,17 @@ impl Dialog {
                 }
                 continue;
             }
+            // Stretch opened on a selected flat face: the face is the one the cut is measured from
+            // as well as the body's pick, so its axis is the one stretched, with the cut plane
+            // parallel to it, from the start (#20512).
+            if matches!(d.kind, Kind::Stretch { .. })
+                && let Sel::Face { body, index, .. } = sel
+                && planar_face(s, body, *index).is_some()
+                && let Some(faces) = d.inputs.get_mut(1)
+                && !faces.items.contains(sel)
+            {
+                faces.items.push(sel.clone());
+            }
             let as_body = match sel {
                 Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(Sel::Body { name: body.to_string() }),
                 _ => None,
@@ -2196,6 +2319,7 @@ impl Dialog {
                 | Kind::Pipe { .. }
                 | Kind::Stock { .. }
                 | Kind::Scale { .. }
+                | Kind::Stretch { .. }
                 | Kind::OffsetFaces { .. }
                 | Kind::TransformFace { .. }
                 | Kind::PatternRect { .. }
@@ -7096,6 +7220,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::OffsetPlane { .. }
             | Kind::AnglePlane { .. }
             | Kind::Scale { .. }
+            | Kind::Stretch { .. }
             | Kind::OffsetFaces { .. }
             | Kind::TransformFace { .. }
             | Kind::Stock { .. }
@@ -8752,6 +8877,10 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     if crate::hole_folder::active(d) {
         return crate::hole_folder::commands(app, d, cmds);
     }
+    let mut before = Vec::new();
+    if matches!(d.kind, Kind::Stretch { .. }) {
+        before = stretch_parameter(app, d, &mut cmds);
+    }
     if let Some((id, _)) = d.editing {
         // An edit rebuilds one feature: a selection that makes several commands (places on a face
         // added to a hole at sketch points) is refused, not applied by its first command alone.
@@ -8807,13 +8936,14 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 }
             }
         }
-        let mut cmds = vec![("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params}))];
+        before.push(("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params})));
         if let Some(name) = rename {
-            cmds.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
+            before.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
         }
-        return Ok(cmds);
+        return Ok(before);
     }
-    Ok(cmds)
+    before.extend(cmds);
+    Ok(before)
 }
 
 /// A feature dialog's Name row: blank keeps the name when editing. Extrude also suggests a
@@ -8874,6 +9004,62 @@ fn exact_regions(d: &Dialog, cmds: &mut [(String, Value)]) {
 
 /// The commands the live preview runs: OK's, with a joint's motion while it animates, and a
 /// component Move/Copy moves by its placement drawn as its bodies moved.
+/// Stretch keeps its distances in parameters (#20512): a plain length typed or dragged becomes a
+/// new parameter (`stretch1`, `stretch2`, …) that the step uses, and an axis of a step that
+/// already uses a parameter has that parameter changed instead. A formula is sent as it is.
+/// Returns the commands to run before the stretch; `cmds`' distances then name the parameters.
+fn stretch_parameter(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -> Vec<(String, Value)> {
+    let doc = &app.session.doc;
+    let Some((_, params)) = cmds.iter_mut().find(|(cmd, _)| cmd == "solid.stretch") else { return Vec::new() };
+    // Changing the sketch keeps the sizes in the sketch's own dimensions.
+    if params.get("edit_sketch").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    let saved: Vec<solidcraft_engine::doc::AxisStretch> = d
+        .editing
+        .and_then(|(id, _)| match &doc.feature(id)?.kind {
+            FeatureKind::Stretch { stretches, .. } => Some(stretches.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut taken: Vec<String> = Vec::new();
+    let mut before = Vec::new();
+    for one in params.get_mut("stretches").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(distance) = one.get("distance").and_then(Value::as_str).map(str::trim).map(str::to_owned) else { continue };
+        if doc.param(&distance).is_some() || !plain_length(&distance) {
+            continue;
+        }
+        let axis = one.get("direction").and_then(Value::as_str).and_then(solidcraft_engine::doc::StretchDirection::parse).map(|d| d.axis());
+        // The axis's own parameter is changed only when no other axis of the step uses it too:
+        // a shared one would change the other axis's distance with it, so this axis gets its own.
+        let shared = |name: &str| taken.iter().any(|t| t == name) || saved.iter().filter(|s| s.distance.as_str().trim() == name).count() > 1;
+        let kept = axis
+            .and_then(|a| stretch_along(&saved, a))
+            .and_then(|s| doc.param(s.distance.as_str().trim()))
+            .map(|p| p.name.clone())
+            .filter(|name| !shared(name));
+        let (command, name) = match kept {
+            Some(name) => ("parameters.change", name),
+            None => {
+                let name =
+                    (1..).map(|i| format!("stretch{i}")).find(|n| doc.param(n).is_none() && !taken.contains(n)).unwrap_or_else(|| "stretch".into());
+                ("parameters.add", name)
+            }
+        };
+        taken.push(name.clone());
+        one["distance"] = json!(name);
+        before.push((command.into(), json!({"name": name, "expression": distance})));
+    }
+    before
+}
+
+/// A number, alone or with a length unit after it (`12`, `-3.5 mm`, `2in`): no names, no sums.
+fn plain_length(e: &str) -> bool {
+    let number = e.trim_end_matches(|c: char| c.is_ascii_alphabetic()).trim();
+    let unit = e[number.len()..].trim();
+    !number.is_empty() && number.parse::<f64>().is_ok_and(f64::is_finite) && matches!(unit, "" | "mm" | "cm" | "m" | "in" | "ft")
+}
+
 pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some()) {
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
@@ -10009,6 +10195,39 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             ("solid.scale", p)
         }
+        Kind::Stretch { .. } => {
+            need(0, "the body to stretch")?;
+            let name = match sels(d, 0).body_names().as_slice() {
+                [name] => name.clone(),
+                _ => return Err("pick one body to stretch".into()),
+            };
+            let faces: Vec<(usize, usize, Vec3)> = sels(d, 1).iter().filter_map(|pick| stretch_face(app, pick)).collect();
+            let mut stretches = Vec::new();
+            for (axis, sign, distance, at) in d.kind.stretch_rows() {
+                if distance.trim().is_empty() {
+                    continue;
+                }
+                let direction = stretch_direction(axis, sign);
+                let mut one = json!({"direction": direction.key(), "distance": distance});
+                // The face picked last on this axis: it set the axis's direction, so the cut is measured from it.
+                let face = faces.iter().rev().find(|(a, ..)| *a == axis).map(|(.., p)| *p);
+                if let Some(p) = face {
+                    one["from"] = pt3(p);
+                }
+                if !at.trim().is_empty() {
+                    one["at"] = json!(at);
+                } else if let Some(at) = crate::canvas::stretch_proposal(app, &name, direction, face) {
+                    // No Cut At: the middle of the longest plain stretch, kept as a number, from the
+                    // face when one is picked, else from the side that stays put.
+                    one["at"] = json!(crate::canvas::format_len(&app.session.doc, at));
+                }
+                stretches.push(one);
+            }
+            if stretches.is_empty() {
+                return Err("give a distance along at least one axis".into());
+            }
+            ("solid.stretch", json!({"body": name, "stretches": stretches}))
+        }
         Kind::OffsetFaces { .. } => {
             need(0, "faces")?;
             // A curved face's viewport hit lies on a display triangle. Keep the selected
@@ -10582,6 +10801,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // Saved selection mode is editor state, not a command parameter.
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode" {
+                continue;
+            }
+            if matches!(d.kind, Kind::Stretch { .. }) && k == crate::canvas::STRETCH_FACES_SEEN {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -13142,6 +13364,23 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     d.inputs.push(more);
                 }
             }
+            d
+        }
+        FeatureKind::Stretch { body, stretches } => {
+            let mut d = start("solid.stretch")?;
+            d.kind = Kind::simple_restore(&f.kind)?;
+            if let Some(inp) = d.inputs.first_mut() {
+                inp.items = vec![Sel::Body { name: body.to_string() }];
+            }
+            // A Stretch step reopens as a step: there is no sketch change to make of it.
+            d.extra.insert("edit_sketch".into(), json!(false));
+            let faces: Vec<_> = stretches.iter().filter_map(|s| s.from).collect();
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = body_face_sels(s, Some(body.0.as_str()), &faces);
+            }
+            // The step's faces have set their axes already: its stored directions stand.
+            let seen: Vec<String> = sels(&d, 1).iter().filter_map(|pick| stretch_face(app, pick)).map(|f| stretch_face_key(&f)).collect();
+            d.extra.insert(crate::canvas::STRETCH_FACES_SEEN.into(), json!(seen));
             d
         }
         FeatureKind::Scale { bodies, origin, about, .. } => {

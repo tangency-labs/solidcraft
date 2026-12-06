@@ -126,6 +126,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::AnglePlane { .. }
         | Kind::Sketch
         | Kind::ScaleInk { .. }
+        | Kind::Stretch { .. }
         | Kind::EditInk { .. }
         | Kind::Extrude { .. }
         | Kind::Revolve { .. }
