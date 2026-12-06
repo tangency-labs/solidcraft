@@ -534,10 +534,10 @@ fn boundary_intersections(
 /// of `t^4`. The coefficient stays positive when the contact has matching curvatures,
 /// so no interval of a ruling lies on the torus.
 fn cone_and_torus_are_distinct(a: &Surface, b: &Surface) -> bool {
-    let (cone, torus) = match (a.kind(), b.kind()) {
-        (SurfaceKind::Cone(c), SurfaceKind::Torus(t))
-        | (SurfaceKind::Torus(t), SurfaceKind::Cone(c)) => (c, t),
-        _ => return false,
+    let ((SurfaceKind::Cone(cone), SurfaceKind::Torus(torus))
+    | (SurfaceKind::Torus(torus), SurfaceKind::Cone(cone))) = (a.kind(), b.kind())
+    else {
+        return false;
     };
     if !(cone.rev.planar_generator && torus.base.planar_generator) {
         return false;
