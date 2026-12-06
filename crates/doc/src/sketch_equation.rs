@@ -12,7 +12,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::catmull_rom;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::{
