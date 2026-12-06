@@ -648,7 +648,7 @@ fn the_move_window_moves_from_one_picked_point_to_another() {
     let corner = {
         let st = h.app.session.model.state();
         let sk = &st.sketch(sid).unwrap().sketch;
-        let p = sk.points.iter().position(|p| (p.pos - solidcore_record::Vec2::new(10.0, 10.0)).len2() < 1e-18).unwrap();
+        let p = sk.points.iter().position(|p| (p.pos - cad_values::Vec2::new(10.0, 10.0)).len2() < 1e-18).unwrap();
         sk.points[p].id.clone()
     };
     h.step(&json!({"start": "sketch.move"})).unwrap();
@@ -671,12 +671,9 @@ fn the_move_window_moves_from_one_picked_point_to_another() {
     assert!(h.app.dialog.is_none(), "Enter applies and closes the window: {:?}", h.app.status);
     let st = h.app.session.model.state();
     let sk = &st.sketch(sid).unwrap().sketch;
-    let at: Vec<solidcore_record::Vec2> = sk.points.iter().map(|p| p.pos).collect();
-    assert!(
-        at.iter().filter(|p| (**p - solidcore_record::Vec2::new(50.0, 40.0)).len2() < 1e-12).count() >= 2,
-        "the corner lands on the To point: {at:?}"
-    );
-    assert!(at.iter().any(|p| (*p - solidcore_record::Vec2::new(70.0, 50.0)).len2() < 1e-12), "the far corner moved with it: {at:?}");
+    let at: Vec<cad_values::Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    assert!(at.iter().filter(|p| (**p - cad_values::Vec2::new(50.0, 40.0)).len2() < 1e-12).count() >= 2, "the corner lands on the To point: {at:?}");
+    assert!(at.iter().any(|p| (*p - cad_values::Vec2::new(70.0, 50.0)).len2() < 1e-12), "the far corner moved with it: {at:?}");
 }
 
 /// #19523: the Move/Copy window showed nothing until OK, so a user could not see where the
@@ -897,7 +894,7 @@ fn offset_takes_no_curve_on_a_corner_of_a_closed_shape_until_a_pick_opens_it() {
         .to_owned();
     h.settle();
     let sketch = h.app.session.active_sketch.unwrap();
-    let line = |h: &Harness, at: fn(solidcore_record::Vec2) -> bool| {
+    let line = |h: &Harness, at: fn(cad_values::Vec2) -> bool| {
         let st = h.app.session.model.state();
         let sk = &st.sketch(sketch).unwrap().sketch;
         let found = sk
@@ -911,7 +908,7 @@ fn offset_takes_no_curve_on_a_corner_of_a_closed_shape_until_a_pick_opens_it() {
     let right = line(&h, |p| (p.x - 10.0).abs() < 1e-6);
     h.step(&json!({"start": "sketch.offset"})).unwrap();
     let offered = |h: &Harness, id: &str| {
-        let hit = Hit::SketchCurve { sketch, id: id.to_owned(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None };
+        let hit = Hit::SketchCurve { sketch, id: id.to_owned(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None };
         candidate(h.app.dialog.as_ref().unwrap(), &h.app.session, &hit).is_some()
     };
     let click =
@@ -1026,7 +1023,7 @@ fn offset_takes_other_curves_after_a_circle_or_with_chain_off() {
     h.step(&json!({"start": "sketch.offset"})).unwrap();
     let refused = |h: &Harness| -> Vec<String> {
         let d = h.app.dialog.as_ref().unwrap();
-        let hit = |id: &String| Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None };
+        let hit = |id: &String| Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None };
         all.iter().filter(|id| candidate(d, &h.app.session, &hit(id)).is_none()).cloned().collect()
     };
     let pick = |h: &mut Harness, ids: &[String]| {
@@ -1215,11 +1212,11 @@ fn the_spacing_gets_a_canvas_arrow_along_the_pattern_direction() {
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
     let d = h.app.dialog.clone().unwrap();
     let (_, dir) = crate::canvas::anchor(&h.app, &d).expect("an anchor on the picked curve");
-    assert_eq!(dir, Some(solidcore_record::Vec3::X));
+    assert_eq!(dir, Some(cad_values::Vec3::X));
     h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
     let d = h.app.dialog.clone().unwrap();
     let (_, dir) = crate::canvas::anchor(&h.app, &d).expect("an anchor on the picked curve");
-    assert_eq!(dir, Some(solidcore_record::Vec3::Y));
+    assert_eq!(dir, Some(cad_values::Vec3::Y));
 }
 
 /// #23878: the sketch Rectangular Pattern window has the solid pattern's Distance Type for each
