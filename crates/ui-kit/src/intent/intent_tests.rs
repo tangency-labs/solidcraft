@@ -159,6 +159,263 @@ fn status_line_only_activates_enabled_actions() {
     assert_eq!(intents[0].intent.act, Act::Activate);
 }
 
+fn touch_status_action(id: &str, label: &str) -> Value {
+    json!({"id":id,"kind":{"action":{"label":{"user":label},"action":{"ui":{"open_menu":{"target":id}}},
+        "availability":"enabled","pressed":false,"help":{"user":"Choose the document units"}}}})
+}
+
+fn touch_status_readout(id: &str, value: &str) -> Value {
+    json!({"id":id,"kind":{"status_item":{"label":{"user":"Current state"},"value":{"user":value},"severity":"info"}}})
+}
+
+fn touch_status_test(children: Vec<Value>) -> Test {
+    let mut test = Test::new(json!({"group":{"purpose":"toolbar","children":[]}}));
+    test.d = serde_json::from_value(json!({
+        "module":"status", "instance":{"module":"status","instance":37}, "role":"status_line",
+        "root":{"id":"status","kind":{"group":{"purpose":"toolbar","children":children}}}
+    }))
+    .unwrap();
+    test
+}
+
+impl Test {
+    fn touch_status_frame(&mut self, screen: egui::Rect, events: Vec<egui::Event>) -> egui::FullOutput {
+        solidcraft_ui_registry::clear_handles();
+        let input = egui::RawInput {
+            events,
+            focused: true,
+            time: Some(self.ctx.cumulative_frame_nr() as f64 / 60.0),
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let sink = self.queue.sink(HostInstance(3));
+        raw_frame(&self.ctx, input, |ui| {
+            roles::touch_status_line::show(ui, &self.d, &sink, &|id, shown| (id == "status/units").then(|| format!("Units: {shown}")));
+        })
+    }
+}
+
+fn status_finger(pos: egui::Pos2, phase: egui::TouchPhase) -> Vec<egui::Event> {
+    let mut events = match phase {
+        egui::TouchPhase::Start => pointer(pos, true),
+        egui::TouchPhase::End => pointer(pos, false),
+        _ => vec![egui::Event::PointerMoved(pos)],
+    };
+    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None });
+    if phase == egui::TouchPhase::End {
+        events.push(egui::Event::PointerGone);
+    }
+    events
+}
+
+#[test]
+fn touch_status_finger_lift_posts_one_commit_with_the_described_identity() {
+    let mut test = touch_status_test(vec![touch_status_action("status/units", "mm"), touch_status_action("status/navigation", "Touch")]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 480.0));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    for (node, alias) in [("status/units", "status:units"), ("status/navigation", "status:navigation")] {
+        let button = solidcraft_ui_registry::rect_of(alias).unwrap();
+        assert_eq!(Some(button), solidcraft_ui_registry::rect_of(&format!("intent:{node}")));
+        test.touch_status_frame(screen, status_finger(button.center(), egui::TouchPhase::Start));
+        assert!(test.intents().is_empty(), "a contact landing must not activate {node}");
+        test.touch_status_frame(screen, status_finger(button.center(), egui::TouchPhase::End));
+        assert_eq!(
+            test.intents(),
+            vec![Intent { node: NodeId::new(node).unwrap(), instance: test.d.instance.clone(), act: Act::Activate, phase: Phase::Commit }]
+        );
+        test.touch_status_frame(screen, vec![]);
+        test.touch_status_frame(screen, vec![]);
+        assert!(test.intents().is_empty(), "PointerGone and subsequent paint must not repeat {node}");
+    }
+}
+
+#[test]
+fn touch_status_disabled_and_hidden_actions_never_activate() {
+    let mut disabled = touch_status_action("status/navigation", "Navigation");
+    disabled["kind"]["action"]["availability"] = json!({"disabled":{"user":"Navigation is locked"}});
+    let mut hidden = touch_status_action("status/hidden", "Hidden action");
+    hidden["kind"]["action"]["availability"] = json!("hidden");
+    let mut test = touch_status_test(vec![touch_status_action("status/units", "mm"), disabled, hidden]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 360.0));
+    test.touch_status_frame(screen, vec![]);
+    let output = test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("intent:status/hidden").is_none());
+    assert!(!text_shapes(&output).any(|s| s.galley.text() == "Hidden action"));
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("Hidden action")));
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Navigation")).unwrap();
+    assert!(node.is_disabled());
+    assert_eq!(node.description(), Some("Navigation is locked"));
+    let at = solidcraft_ui_registry::rect_of("status:navigation").unwrap().center();
+    test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::Start));
+    test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::End));
+    assert!(test.intents().is_empty());
+
+    let NodeKind::Group { children, .. } = &mut test.d.root.kind else { panic!("status group") };
+    let NodeKind::Action(action) = &mut children[0].kind else { panic!("units action") };
+    action.availability = Availability::Hidden;
+    let formerly_visible = solidcraft_ui_registry::rect_of("status:units").unwrap().center();
+    test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("status:units").is_none(), "hidden aliases must not retain stale hit geometry");
+    test.touch_status_frame(screen, status_finger(formerly_visible, egui::TouchPhase::Start));
+    test.touch_status_frame(screen, status_finger(formerly_visible, egui::TouchPhase::End));
+    assert!(test.intents().is_empty());
+}
+
+#[test]
+fn touch_status_targets_stay_large_and_inside_resized_content_bounds() {
+    let mut test = touch_status_test(vec![
+        touch_status_action("status/units", "Millimeter"),
+        touch_status_action("status/navigation", "Touch-Navigation"),
+        touch_status_readout("status/sketch", "Nicht vollständig bestimmt (vier Freiheitsgrade)"),
+        touch_status_readout("status/feature", "Bearbeitung: Befestigungslasche mit Langloch und Verstärkung"),
+    ]);
+    for width in [1024.0, 320.0, 768.0, 480.0, 1024.0] {
+        // A nonzero origin and a keyboard-reduced height must not move controls outside the content.
+        let screen = egui::Rect::from_min_size(egui::pos2(13.0, 24.0), egui::vec2(width, 301.0));
+        test.touch_status_frame(screen, vec![]);
+        test.touch_status_frame(screen, vec![]);
+        let bar = solidcraft_ui_registry::rect_of("status:bar").unwrap();
+        assert!(screen.contains_rect(bar), "{width}: {bar:?} outside {screen:?}");
+        assert_eq!((bar.left(), bar.right(), bar.bottom()), (screen.left(), screen.right(), screen.bottom()));
+        assert_eq!(bar.height(), roles::touch_status_line::height());
+        let buttons = ["status:units", "status:navigation"].map(|id| solidcraft_ui_registry::rect_of(id).unwrap());
+        for button in buttons {
+            assert!(button.width() >= 48.0 && button.height() >= 48.0, "{width}: touch target {button:?}");
+            assert!(bar.contains_rect(button), "{width}: {button:?} outside {bar:?}");
+        }
+        assert!(!buttons[0].intersects(buttons[1]), "{width}: targets overlap: {buttons:?}");
+    }
+    assert!(test.intents().is_empty(), "resizing never activates status actions");
+}
+
+#[test]
+fn touch_status_accessibility_keeps_node_identity_help_and_checked_state() {
+    let mut units = touch_status_action("status/units", "mm");
+    units["kind"]["action"]["checked"] = json!(true);
+    let mut test = touch_status_test(vec![units]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 360.0));
+    let mut identity = None;
+    for (label, checked) in [("mm", true), ("Millimeter", false)] {
+        let NodeKind::Group { children, .. } = &mut test.d.root.kind else { panic!("status group") };
+        let NodeKind::Action(action) = &mut children[0].kind else { panic!("units action") };
+        action.label = Text::User(label.into());
+        action.checked = Some(checked);
+        let output = test.touch_status_frame(screen, vec![]);
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let spoken = format!("Units: {label}");
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(spoken.as_str())).unwrap();
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        assert!(!node.is_disabled());
+        assert_eq!(node.description(), Some("Choose the document units"), "help remains available without pointer hover");
+        assert_eq!(node.toggled(), Some(if checked { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False }));
+        if let Some(first) = identity {
+            assert_eq!(*id, first, "a label/state change must not replace the accessible node");
+        }
+        identity = Some(*id);
+        let at = solidcraft_ui_registry::rect_of("intent:status/units").unwrap().center();
+        test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::Start));
+        test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::End));
+        let intents = test.intents();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].node.as_str(), "status/units");
+        assert_eq!(intents[0].instance, test.d.instance);
+    }
+}
+
+#[test]
+fn touch_status_tab_reveals_an_offscreen_action_and_enter_commits_it_once() {
+    let mut test = touch_status_test(vec![
+        touch_status_action("status/units", "Millimeter"),
+        touch_status_readout("status/sketch", "Nicht vollständig bestimmt: Befestigungslasche mit Langloch und Verstärkung"),
+        touch_status_action("status/navigation", "Touch-Navigation"),
+    ]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 480.0));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("status:navigation").is_none(), "the second action must begin offscreen");
+    let release = |key| vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() }];
+    for node in ["status/units", "status/navigation"] {
+        let id = widget_id(&NodeId::new(node).unwrap());
+        test.touch_status_frame(screen, key(egui::Key::Tab));
+        test.touch_status_frame(screen, release(egui::Key::Tab));
+        assert!(test.ctx.memory(|m| m.has_focus(id)), "Tab must focus {node} even when initially clipped");
+        let mut revealed = false;
+        // Advance the actual scroll animation with frame time, never a wall-clock sleep.
+        for _ in 0..30 {
+            let output = test.touch_status_frame(screen, vec![]);
+            let response = test.ctx.read_response(id).unwrap();
+            let published = solidcraft_ui_registry::rect_of(&format!("intent:{node}"));
+            revealed = published == Some(response.rect)
+                && output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(r)
+                        if r.rect == response.rect && r.stroke.width > 0.0 && shape.clip_rect.contains_rect(r.rect))
+                });
+            if revealed {
+                assert!(response.rect.width() >= 48.0 && response.rect.height() >= 48.0);
+                break;
+            }
+        }
+        assert!(revealed, "{node}: the entire target and its keyboard focus ring must scroll into the clip");
+        assert!(test.intents().is_empty(), "Tab and automatic scrolling must not activate {node}");
+    }
+    test.touch_status_frame(screen, key(egui::Key::Enter));
+    test.touch_status_frame(screen, release(egui::Key::Enter));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    assert_eq!(
+        test.intents(),
+        vec![Intent { node: NodeId::new("status/navigation").unwrap(), instance: test.d.instance.clone(), act: Act::Activate, phase: Phase::Commit }]
+    );
+}
+
+#[test]
+fn touch_status_horizontal_finger_drag_reveals_full_readouts_without_activation() {
+    let readout = "Bearbeitung: Befestigungslasche mit Langloch, Verstärkung und vollständig beschriebenem Abschluss";
+    let mut test = touch_status_test(vec![
+        touch_status_action("status/units", "Millimeter"),
+        touch_status_action("status/navigation", "Touch-Navigation"),
+        touch_status_readout("status/sketch", "Nicht vollständig bestimmt (vier Freiheitsgrade)"),
+        touch_status_readout("status/feature", readout),
+    ]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 480.0));
+    test.touch_status_frame(screen, vec![]);
+    test.touch_status_frame(screen, vec![]);
+    assert!(solidcraft_ui_registry::rect_of("status:editing").is_none(), "the long readout must actually begin outside the viewport");
+    let bar = solidcraft_ui_registry::rect_of("status:bar").unwrap();
+    let start = solidcraft_ui_registry::rect_of("status:navigation").unwrap().center();
+    let y = start.y;
+    let mut reached_end = false;
+    for swipe in 0..12 {
+        let from = if swipe == 0 { start } else { egui::pos2(bar.right() - 24.0, y) };
+        let to = egui::pos2(bar.left() + 24.0, y);
+        test.touch_status_frame(screen, status_finger(from, egui::TouchPhase::Start));
+        let mut output = test.touch_status_frame(screen, status_finger(from.lerp(to, 1.0 / 6.0), egui::TouchPhase::Move));
+        for step in 2..=6 {
+            let at = from.lerp(to, step as f32 / 6.0);
+            output = test.touch_status_frame(screen, status_finger(at, egui::TouchPhase::Move));
+        }
+        test.touch_status_frame(screen, status_finger(to, egui::TouchPhase::End));
+        assert!(test.intents().is_empty(), "swiping from an action must scroll, never activate it");
+        reached_end = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == readout => {
+                assert!(!text.galley.elided, "the complete readout must survive overflow");
+                let painted = text.visual_bounding_rect();
+                shape.clip_rect.contains(egui::pos2(painted.right() - 1.0, painted.center().y))
+            }
+            _ => false,
+        });
+        if reached_end {
+            break;
+        }
+    }
+    assert!(reached_end, "horizontal finger dragging must expose the end of the full readout");
+    let visible = solidcraft_ui_registry::rect_of("status:editing").unwrap();
+    assert_eq!(Some(visible), solidcraft_ui_registry::rect_of("intent:status/feature"));
+    assert!(bar.contains_rect(visible));
+}
+
 #[test]
 fn action_click_and_accessible_name() {
     let mut test = Test::new(action());

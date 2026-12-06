@@ -5,14 +5,57 @@ use crate::SolveApp;
 use crate::ui_intent::{
     ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
 };
-use crate::ui_kit::{PresentationState, present::status_line};
+use crate::ui_kit::{
+    PresentationState,
+    present::{status_line, touch_status_line},
+};
 pub(crate) use agent::Describe;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 
+/// The platform chooses a form factor independently of the user's workspace layout.
+/// Only modules already migrated to the shared description use this host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiHost {
+    #[default]
+    Desktop,
+    Touch,
+}
+
+impl UiHost {
+    fn caps(self) -> HostCaps {
+        use ActKind::*;
+        let touch = self == Self::Touch;
+        HostCaps {
+            inputs: if touch {
+                BTreeSet::from([InputSource::Finger, InputSource::Pen, InputSource::Mouse, InputSource::Keyboard])
+            } else {
+                BTreeSet::from([InputSource::Mouse, InputSource::Keyboard])
+            },
+            hover: !touch,
+            pointer_precision: if touch { PointerPrecision::Coarse } else { PointerPrecision::Fine },
+            text_entry: if touch { TextEntry::Costly } else { TextEntry::Cheap },
+            producible: [Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]
+                .into_iter()
+                .filter(|act| !touch || *act != Hover)
+                .collect(),
+            dimensions: Dimensions::Flat,
+            screen: if touch { Screen::Tablet } else { Screen::Desktop },
+        }
+    }
+
+    pub(crate) fn status_height(self) -> f32 {
+        match self {
+            Self::Desktop => status_line::HEIGHT,
+            Self::Touch => touch_status_line::height(),
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct DesktopState {
+pub(super) struct HostState {
+    host: UiHost,
     presentation: PresentationState,
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
@@ -21,30 +64,17 @@ pub(super) struct DesktopState {
     waiting: Option<(egui::Context, bool)>,
 }
 
-struct DesktopHost<'a> {
+struct ModuleHost<'a> {
     ui: Option<&'a mut egui::Ui>,
     ctx: &'a egui::Context,
-    state: DesktopState,
+    state: HostState,
     presented: bool,
     status_rect: Option<egui::Rect>,
 }
 
-fn desktop_caps() -> HostCaps {
-    use ActKind::*;
-    HostCaps {
-        inputs: BTreeSet::from([InputSource::Mouse, InputSource::Keyboard]),
-        hover: true,
-        pointer_precision: PointerPrecision::Fine,
-        text_entry: TextEntry::Cheap,
-        producible: BTreeSet::from([Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]),
-        dimensions: Dimensions::Flat,
-        screen: Screen::Desktop,
-    }
-}
-
-impl Host for DesktopHost<'_> {
+impl Host for ModuleHost<'_> {
     fn caps(&self) -> HostCaps {
-        desktop_caps()
+        self.state.host.caps()
     }
 
     fn present(&mut self, frame: &Frame, sink: &IntentSink) {
@@ -59,7 +89,12 @@ impl Host for DesktopHost<'_> {
         for module in &frame.modules {
             // Classic placement until the layout catalogue supplies bands (D4, PR-28).
             match module.role {
-                Role::StatusLine => self.status_rect = Some(status_line::show(ui, module, sink, &status_spoken)),
+                Role::StatusLine => {
+                    self.status_rect = Some(match self.state.host {
+                        UiHost::Desktop => status_line::show(ui, module, sink, &status_spoken),
+                        UiHost::Touch => touch_status_line::show(ui, module, sink, &status_spoken),
+                    })
+                }
                 role if self.state.unplaced.insert(role) => log::warn!("UI role {role:?}: no placement yet"),
                 _ => {}
             }
@@ -72,6 +107,16 @@ impl Host for DesktopHost<'_> {
 }
 
 impl SolveApp {
+    /// Select the presentation host at platform startup. This is not a saved layout preference
+    /// and does not change when a finger lifts or a keyboard is connected.
+    pub fn set_ui_host(&mut self, host: UiHost) {
+        self.module_presentation.host = host;
+    }
+
+    pub(crate) fn module_status_height(&self) -> f32 {
+        self.module_presentation.host.status_height()
+    }
+
     pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         let state = &self.module_presentation;
@@ -86,7 +131,7 @@ impl SolveApp {
         let hidden = if query.all { self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id)) } else { Frame::default() };
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
         let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
-        agent::AgentView::describe(state.frame, modules)
+        agent::AgentView::describe(state.frame, state.host.caps(), modules)
     }
 
     /// Whether the app wants a module on screen now (Classic placement, D4).
@@ -134,7 +179,7 @@ impl SolveApp {
         }
         let mut state = std::mem::take(&mut self.module_presentation);
         state.painted = ui.is_some().then(|| ctx.cumulative_frame_nr());
-        let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
+        let mut host = ModuleHost { ui, ctx, state, presented: false, status_rect: None };
         let mut report = rt.frame(self, &mut host);
         self.ui_runtime = rt;
         self.shell.status_bar = host.status_rect;
