@@ -709,23 +709,7 @@
                 "purpose": "section",
                 "label": {"msg": {"id": "gallery.described.surfaces", "args": {}}},
                 "children": [
-                  {
-                    "id": "demo/modal",
-                    "kind": {
-                      "modal": {
-                        "title": {"msg": {"id": "render.size_preview", "args": {}}},
-                        "children": [
-                          {
-                            "id": "demo/modal/summary",
-                            "kind": {"group": {"purpose": "inline", "children": [
-                              {"id": "demo/modal/part", "kind": {"text": {"role": "body", "text": {"user": "Bracket A"}}}},
-                              {"id": "demo/modal/size", "kind": {"text": {"role": "body", "text": {"user": "24 mm"}}}}
-                            ]}}
-                          }
-                        ]
-                      }
-                    }
-                  },
+                  {"id": "demo/open-preview", "kind": {"action": {"label": {"msg": {"id": "render.size_preview", "args": {}}}, "action": {"ui": {"open_panel": {"panel": "demo/modal"}}}, "availability": "enabled", "pressed": false}}},
                   {
                     "id": "demo/details",
                     "kind": {
@@ -752,6 +736,23 @@
                         }
                       }
                     }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "demo/modal",
+            "kind": {
+              "modal": {
+                "title": {"msg": {"id": "render.size_preview", "args": {}}},
+                "children": [
+                  {
+                    "id": "demo/modal/summary",
+                    "kind": {"group": {"purpose": "inline", "children": [
+                      {"id": "demo/modal/part", "kind": {"text": {"role": "body", "text": {"user": "Bracket A"}}}},
+                      {"id": "demo/modal/size", "kind": {"text": {"role": "body", "text": {"user": "24 mm"}}}}
+                    ]}}
                   }
                 ]
               }

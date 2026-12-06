@@ -321,18 +321,32 @@ fn deferred_fill_and_row_window_use_the_addressed_module() {
     let module = &host.last_frame().unwrap().modules[0].module;
     assert_eq!(runtime.fill(&cx, module, key).unwrap().id, id("counter/details"));
     assert_eq!(runtime.fill(&cx, module, "unknown"), None);
-    let collection = &host.find(&id("counter/items")).unwrap().id;
+    let collection = host.find(&id("counter/items")).unwrap();
     let window = runtime.rows(&cx, collection, 6, 2).unwrap();
     assert_eq!(window.start, 6);
     assert_eq!(window.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["counter/items/6", "counter/items/7"]);
-    assert_eq!(runtime.rows(&cx, &id("unknown/items"), 6, 2), None);
+    let unknown = Node { id: id("unknown/items"), ..collection.clone() };
+    assert_eq!(runtime.rows(&cx, &unknown, 6, 2), None);
+}
+
+#[test]
+fn returned_window_must_fit_the_collection_snapshot() {
+    let (mut runtime, mut cx, mut host) = fixture();
+    runtime.frame(&mut cx, &mut host);
+    let mut node = host.find(&id("counter/items")).unwrap().clone();
+    assert_eq!(runtime.rows(&cx, &node, 10, 1), Some(RowWindow { start: 10, rows: vec![] }));
+    assert_eq!(runtime.rows(&cx, &node, 11, 1), None);
+    let NodeKind::Collection(collection) = &mut node.kind else { panic!("expected collection") };
+    collection.total_rows = 9;
+    assert_eq!(runtime.rows(&cx, &node, 8, 2), None);
 }
 
 #[test]
 fn a_window_cannot_introduce_a_node_owned_by_another_module() {
-    let (runtime, mut cx, _) = fixture();
+    let (mut runtime, mut cx, mut host) = fixture();
+    runtime.frame(&mut cx, &mut host);
     cx.row_badges.push(node(id("other/badge"), NodeKind::Separator));
-    assert_eq!(runtime.rows(&cx, &id("counter/items"), 0, 1), None);
+    assert_eq!(runtime.rows(&cx, host.find(&id("counter/items")).unwrap(), 0, 1), None);
 }
 
 #[test]

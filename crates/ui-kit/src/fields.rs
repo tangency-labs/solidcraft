@@ -1379,7 +1379,11 @@ fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: boo
 
 /// The form editor with a caller-owned draft and widget identity.
 pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expression: bool) -> Response {
-    editor_with(ui, value, "", expression, 0.0, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(id))).2
+    editor_with(ui, value, "", expression, 0.0, |ui, edit| {
+        let edit = if expression { edit } else { edit.font(egui::FontId::proportional(Tokens::get().font_label)) };
+        ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(id))
+    })
+    .2
 }
 
 fn editor_with(
@@ -1391,7 +1395,7 @@ fn editor_with(
     show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
 ) -> (bool, bool, Response) {
     let t = Tokens::get();
-    let font = if completion { egui::FontId::monospace(t.font_label) } else { egui::FontId::proportional(t.font_label) };
+    let font = egui::FontId::monospace(t.font_label);
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
         let inset = t.form_inset.round() as i8;

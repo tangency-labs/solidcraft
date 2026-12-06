@@ -21,17 +21,18 @@ pub(crate) struct Example {
     queue: IntentQueue,
     log: VecDeque<String>,
     collapsed_children: Vec<Row>,
+    preview: Option<Node>,
 }
 
 impl Default for Example {
     fn default() -> Self {
-        Self {
-            snapshot: serde_json::from_str(include_str!("described.json")),
-            state: Default::default(),
-            queue: Default::default(),
-            log: Default::default(),
-            collapsed_children: Vec::new(),
-        }
+        let mut snapshot = serde_json::from_str::<Described>(include_str!("described.json"));
+        let preview = snapshot.as_mut().ok().and_then(|d| {
+            let NodeKind::Group { children, .. } = &mut d.root.kind else { return None };
+            let index = children.iter().position(|node| node.id.as_str() == "demo/modal")?;
+            Some(children.remove(index))
+        });
+        Self { snapshot, preview, state: Default::default(), queue: Default::default(), log: Default::default(), collapsed_children: Vec::new() }
     }
 }
 
@@ -47,6 +48,17 @@ impl Example {
         kit::present(ui, snapshot, &mut self.state, &self.queue.sink(HostInstance::default()));
         for stamped in self.queue.drain() {
             if stamped.intent.phase == Phase::Commit {
+                if let NodeKind::Group { children, .. } = &mut snapshot.root.kind {
+                    match (&stamped.intent.act, stamped.intent.node.as_str()) {
+                        (Act::Activate, "demo/open-preview") => children.extend(self.preview.take()),
+                        (Act::Dismiss, "demo/modal") => {
+                            if let Some(index) = children.iter().position(|node| node.id == stamped.intent.node) {
+                                self.preview = Some(children.remove(index));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 apply(&mut snapshot.root, &stamped.intent, &mut self.collapsed_children);
             }
             if let Ok(json) = serde_json::to_string(&stamped.intent) {
@@ -64,7 +76,7 @@ impl Example {
 }
 
 // This example owns the data. The presenter sees only the snapshot at the start of the frame.
-fn apply(child: &mut Node, intent: &Intent, collapsed_children: &mut Vec<Row>) {
+pub(crate) fn apply(child: &mut Node, intent: &Intent, collapsed_children: &mut Vec<Row>) {
     match (&mut child.kind, &intent.act) {
         (NodeKind::Group { children, .. }, _) => {
             for n in children {
@@ -83,6 +95,11 @@ fn apply(child: &mut Node, intent: &Intent, collapsed_children: &mut Vec<Row>) {
             v.revision = v.revision.saturating_add(1);
         }
         (NodeKind::Collection(c), Act::Select { ids, mode }) if c.window.rows.iter().any(|r| r.id == intent.node) => {
+            if *mode == SelectMode::Replace {
+                for row in collapsed_children.iter_mut() {
+                    row.selected = ids.contains(&row.id);
+                }
+            }
             for row in &mut c.window.rows {
                 match mode {
                     SelectMode::Replace => row.selected = ids.contains(&row.id),
