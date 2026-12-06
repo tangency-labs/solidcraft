@@ -614,7 +614,7 @@ fn apply(app: &mut SolveApp, form: &Form) -> Result<(), String> {
             request.note = note.clone();
             let set: serde_json::Map<String, Value> = form.set().into_iter().filter(|(_, e)| !e.is_null()).collect();
             if !set.is_empty() {
-                request.options.insert("parameters".into(), Value::Object(set));
+                request.options.insert("parameter_expressions".into(), Value::Object(set));
             }
             if form.by_name {
                 request.options.insert("by_name".into(), json!(true));

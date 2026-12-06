@@ -80,6 +80,9 @@ enum Kind {
 const MESH_FORMATS: &[&str] = &["stl", "3mf", "3mf-tagged"];
 /// `MeshExportQuality`: how closely an exported mesh follows curved faces.
 const MESH_QUALITIES: &[&str] = &["standard", "fine", "finest"];
+/// `SavedModelCompression`: how hard a save compresses the saved model (the ids of
+/// [`crate::prefs::SavedModelCompression`]).
+const SAVED_MODEL_COMPRESSIONS: &[&str] = &["fastest", "balanced", "smallest"];
 /// `DxfOrigin`: the zero point of Export Current View as DXF.
 const DXF_ORIGINS: &[&str] = &["target", "origin"];
 /// `Layout`: the workspace layouts (Preferences › Interface › Panel style).
@@ -131,6 +134,7 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: "MeshExportQuality", pref: "save_mesh_quality", kind: Kind::Choice(MESH_QUALITIES) },
     Lock { policy: "ReopenDesigns", pref: "reopen_designs", kind: Kind::Switch },
     Lock { policy: "RibbonLabels", pref: "ribbon_labels", kind: Kind::Switch },
+    Lock { policy: "SavedModelCompression", pref: "saved_model_compression", kind: Kind::Choice(SAVED_MODEL_COMPRESSIONS) },
     Lock { policy: "ShowDiscordButton", pref: "show_discord_button", kind: Kind::Switch },
     Lock { policy: "ShowDonateButton", pref: "show_donate_button", kind: Kind::Switch },
     Lock { policy: "Slicer", pref: "send_slicer", kind: Kind::Choice(SLICERS) },
@@ -433,6 +437,7 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
         "ribbon_labels" => Setting::Switch(p.ribbon_labels),
         "save_mesh_format" => Setting::Text(p.save_mesh_format.clone()),
         "save_mesh_quality" => Setting::Text(p.save_mesh_quality.clone()),
+        "saved_model_compression" => Setting::Text(p.saved_model_compression.id().into()),
         "send_slicer" => Setting::Text(p.send_slicer.clone()),
         "show_discord_button" => Setting::Switch(p.show_discord_button),
         "show_donate_button" => Setting::Switch(p.show_donate_button),
@@ -470,6 +475,11 @@ fn set(p: &mut crate::prefs::Prefs, pref: &str, setting: &Setting) {
         ("ribbon_labels", Setting::Switch(on)) => p.ribbon_labels = *on,
         ("save_mesh_format", Setting::Text(text)) => p.save_mesh_format.clone_from(text),
         ("save_mesh_quality", Setting::Text(text)) => p.save_mesh_quality.clone_from(text),
+        ("saved_model_compression", Setting::Text(id)) => {
+            if let Some(choice) = crate::prefs::SavedModelCompression::ALL.into_iter().find(|c| c.id() == id) {
+                p.saved_model_compression = choice;
+            }
+        }
         ("send_slicer", Setting::Text(text)) => p.send_slicer.clone_from(text),
         ("show_discord_button", Setting::Switch(on)) => p.show_discord_button = *on,
         ("show_donate_button", Setting::Switch(on)) => p.show_donate_button = *on,
@@ -1543,6 +1553,32 @@ mod tests {
         assert!(policy.locked().is_empty() && !policy.managed(), "{:?}", policy.locked());
     }
 
+    /// #19988: `SavedModelCompression` sets "Saved model compression" and locks it: the row says
+    /// who set it, `ui.prefs` cannot change it, and the person's own choice stays saved.
+    #[test]
+    fn saved_model_compression_is_set_by_the_policy_and_keeps_the_persons_choice() {
+        use crate::prefs::SavedModelCompression as Compression;
+        use serde_json::json;
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.saved_model_compression = Compression::Fastest;
+        h.app.policy = Policy::from_json(r#"{"SavedModelCompression": " Smallest "}"#);
+        h.frame();
+        assert!(h.app.policy.locks("saved_model_compression"));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Smallest);
+        assert_eq!(saved(&h.app)["saved_model_compression"], json!("fastest"), "saved as the person chose it");
+        let refused = h.call("ui.prefs", json!({"saved_model_compression": "balanced"}));
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        h.call("ui.prefs", json!({"language":"en","open":"General"}));
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        assert!(h.widget("Set by your organization").is_some(), "the row says who set it");
+        // A word that is none of the three is no policy: nothing is locked.
+        let policy = Policy::from_json(r#"{"SavedModelCompression": "9"}"#);
+        assert!(policy.locked().is_empty() && !policy.managed(), "{:?}", policy.locked());
+    }
+
     #[test]
     fn the_dxf_tolerance_is_set_by_the_policy_and_a_value_out_of_range_is_no_policy() {
         use serde_json::json;
@@ -1639,7 +1675,9 @@ mod tests {
         let refused = h.call("ui.prefs", json!({"send_slicer": "cura"}));
         assert_eq!(refused["ok"], json!(false), "{refused}");
         // Send to Slicer and Open in EasyPrint both start on the organization's slicer, greyed out and
-        // noted; it stays when it is not installed, and sending keeps the person's own choice.
+        // noted; it stays when it is not installed, and sending keeps the person's own choice. On a
+        // machine with installs of it, the dialog starts on one of them (`orca#<install>`).
+        let installed: Vec<String> = solidcraft_engine::slicers::detect().into_iter().filter(|s| s.base_id() == "orca").map(|s| s.id).collect();
         let _language = solidcraft_ui_text::scope("en");
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         for id in ["file.send_to_slicer", "file.open_in_easyprint"] {
@@ -1647,7 +1685,11 @@ mod tests {
             h.app.start(id);
             h.frames(3);
             let Some(crate::dialogs::Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{id}: no dialog") };
-            assert_eq!(k.slicer, "orca", "{id}");
+            if installed.is_empty() {
+                assert_eq!(k.slicer, "orca", "{id}");
+            } else {
+                assert!(installed.contains(&k.slicer), "{id}: {} is not one of {installed:?}", k.slicer);
+            }
             assert!(h.widget("Set by your organization").is_some(), "{id}: the dialog says who set the slicer");
         }
         assert_eq!(saved(&h.app)["send_slicer"], json!("prusa"));

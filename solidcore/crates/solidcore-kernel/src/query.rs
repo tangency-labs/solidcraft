@@ -46,6 +46,7 @@ pub mod same_surface;
 pub mod seam_bound;
 pub mod section_corners;
 pub mod tangent_edge;
+pub mod tangent_side;
 pub mod tess;
 pub mod vertex_meet;
 

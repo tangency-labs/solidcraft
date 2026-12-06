@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "Menu kontekstowe · przytrzymaj, aby otworzyć menu promieniste",
   "prefs.cpu": "CPU (programowo)",
   "prefs.curved_surfaces": "Powierzchnie zakrzywione",
-  "prefs.cut_preview_tint_help": "Podgląd wypełnia materiał usuwany przez operację i zastępowany przez nią kształt czerwonym, półprzezroczystym widmem. Gdy wyłączone, wypełnienia są w pełni przezroczyste i rysowane są tylko ich obrysy.",
   "prefs.dark_parts_shading_help": "Cieniuje widok w świetle liniowym z miękkim wypełnieniem od nieba, tak że ciemne ściany zachowują gradient zamiast stać się czarne",
   "prefs.design_reopen_views": "Przy następnym otwarciu projektu przywracaj jego widoki",
   "prefs.design_reopen_views_note": "Projekt otwiera się z widokami, które miał przy zamknięciu. Wyłączone: otwiera się tylko z widokiem Model.",

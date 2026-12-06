@@ -2193,6 +2193,12 @@ pub struct Solution {
     pub pair_dof: BTreeMap<(u64, u64), usize>,
     /// Occurrences fixed in place (grounded, or the root's).
     pub fixed: Vec<u64>,
+    /// Occurrences the solve places only through a hold of a joined group nothing fixed reaches:
+    /// afloat, however their group's joints place them, so asking whether driving them moves
+    /// anything still answers as before (#26373). Solver ids; [`placed`'s fold] maps the copies
+    /// of linked subassemblies to their occurrence.
+    #[serde(skip)]
+    pub ungrounded: BTreeSet<u64>,
     /// New world transforms of the copies that flexible occurrences of linked subassemblies have
     /// of the occurrences inside them: the flexible occurrence, the inner occurrence, and where
     /// the joints place that copy ([`placed`]).
@@ -2209,6 +2215,24 @@ impl Solution {
             || self.world.contains_key(&occurrence)
             || self.fixed.binary_search(&occurrence).is_ok()
             || self.placed.iter().any(|copy| copy.occurrence == occurrence)
+    }
+
+    /// Whether the solve places `occurrence` from anything fixed — the root or a grounded part —
+    /// rather than through a hold of a joined group nothing fixed reaches ([#26373]): an afloat
+    /// part is placed, but driving it moves nothing but its own group.
+    pub fn reaches_ground(&self, occurrence: u64) -> bool {
+        occurrence == 0 || (self.reaches(occurrence) && !self.ungrounded.contains(&occurrence))
+    }
+
+    /// The same solve with the placements of the joined groups nothing fixed reaches left out: a
+    /// drive moves nothing there, though any other solve places the groups ([#26373]). What the
+    /// solve says of them stays (`ungrounded`, and their `dof`), so a reply reads the solve's
+    /// answer, not the drive's.
+    pub fn grounded_placements(&self) -> Solution {
+        let mut sol = self.clone();
+        sol.world.retain(|occ, _| !self.ungrounded.contains(occ));
+        sol.placed.retain(|copy| !self.ungrounded.contains(&copy.occurrence));
+        sol
     }
 }
 
@@ -3799,7 +3823,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     let mut vals = joint_values(asm);
     // The rigid groups' joints, after the design's own.
     let held_contents = doc.rigid_group_joints();
-    let Built { mut tree, mut placed, closing, mut dof, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
+    let Built { mut tree, mut placed, closing, mut dof, afloat, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
         (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
@@ -3923,6 +3947,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     }
     sol.world = placed;
     sol.dof = dof;
+    sol.ungrounded = afloat;
     sol
 }
 
@@ -3934,6 +3959,7 @@ struct Built<'a> {
     placed: BTreeMap<u64, Mat>,
     closing: Vec<u64>,
     dof: BTreeMap<u64, usize>,
+    afloat: BTreeSet<u64>,
     pattern_placed: Vec<(u64, u64)>,
 }
 
@@ -4095,16 +4121,62 @@ fn build<'a>(
         placed.insert(o.id, occurrence_world(doc, o.id));
         dof.insert(o.id, 0);
     }
-    let involved: BTreeSet<u64> = joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
-    // With nothing fixed among them, the first joint's A side is: the design's own occurrence
-    // there (`start`), not a copy a flexible subassembly has of an occurrence inside it, which
-    // would hold that copy still and swing its subassembly about it.
-    let first = start.anchor.or_else(|| joints.first().map(|j| j.a.occurrence));
-    if !involved.iter().any(|o| placed.contains_key(o))
-        && let Some(first) = first
-    {
-        placed.insert(first, occurrence_world(doc, first));
-        dof.insert(first, 0);
+    // The joints group the occurrences they join. A group no fixed occurrence (the root, a
+    // grounded or held part) reaches keeps one of its own where the design has it, as the whole
+    // design was kept when nothing joined was fixed: the first joint's A side, or, in a design
+    // of linked flexible subassemblies, the anchor, the design's own occurrence there (`start`)
+    // — never a copy, which would hold that copy still and swing its subassembly about it, and
+    // never a component-pattern copy, which its pattern places from its seed. The group the
+    // design kept this way before is kept the same way still; every other hold is `afloat`: its
+    // group's joints place its parts (they used to be left where they were, holding and saying
+    // nothing, #26373), but nothing fixed reaches it, so what asks whether driving it moves
+    // anything still answers as it did. A group left without a hold solves nothing: its joints
+    // say so instead.
+    let pattern_seeds = doc.pattern_occurrence_seeds();
+    let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
+    let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for j in &joints {
+        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        if j.a.occurrence != j.b.occurrence {
+            joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+        }
+    }
+    let mut afloat: BTreeSet<u64> = BTreeSet::new();
+    let mut grouped: BTreeSet<u64> = BTreeSet::new();
+    for (nth, from) in joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).enumerate() {
+        if grouped.contains(&from) {
+            continue;
+        }
+        let mut group: Vec<u64> = Vec::new();
+        let mut walk = std::collections::VecDeque::from([from]);
+        while let Some(occ) = walk.pop_front() {
+            if !grouped.insert(occ) {
+                continue;
+            }
+            group.push(occ);
+            walk.extend(joined.get(&occ).into_iter().flatten().copied());
+        }
+        if group.iter().any(|occ| placed.contains_key(occ)) {
+            continue;
+        }
+        // A group a component-pattern copy belongs to is placed from the copy, its pattern
+        // placing it from its seed; holding another of its own would cut it off from that.
+        if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
+            continue;
+        }
+        let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
+            joints
+                .iter()
+                .flat_map(|j| [j.a.occurrence, j.b.occurrence])
+                .find(|occ| group.contains(occ) && doc.occurrences.iter().any(|o| o.id == *occ))
+        });
+        if let Some(hold) = hold {
+            placed.insert(hold, occurrence_world(doc, hold));
+            dof.insert(hold, 0);
+            if !(keep_first && nth == 0) {
+                afloat.insert(hold);
+            }
+        }
     }
     sol.fixed = placed.keys().copied().collect();
     let mut tree =
@@ -4189,6 +4261,11 @@ fn build<'a>(
             depths.insert(other, depth);
             tree.parent.insert(other, (occ, j_id, from_a));
             tree.order.push(other);
+            // Afloat flows along the joint that places a part: what a hold afloat places is
+            // afloat with it, and so is everything the joints place from that (#26373).
+            if afloat.contains(&occ) {
+                afloat.insert(other);
+            }
             let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
             if let Some(j) = tree.joints.get(&j_id) {
                 for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4225,7 +4302,6 @@ fn build<'a>(
     // Active component-pattern copies inherit placement and DOF from their seed occurrence
     // when no explicit joint already places them. Any explicit joints attached downstream of
     // a placed copy then continue the spanning tree from it.
-    let pattern_seeds = doc.pattern_occurrence_seeds();
     let mut pattern_placed: Vec<(u64, u64)> = Vec::new();
     if !pattern_seeds.is_empty() {
         let occ_index = OccurrenceIndex::new(doc);
@@ -4246,6 +4322,10 @@ fn build<'a>(
                 depths.insert(copy, seed_depth);
                 if let Some(&seed_dof) = dof.get(&seed) {
                     dof.insert(copy, seed_dof);
+                }
+                // The seed carries its mark already: the traversal that placed it set it.
+                if afloat.contains(&seed) {
+                    afloat.insert(copy);
                 }
                 if let Some(seed_moved) = moved_by.get(&seed).cloned() {
                     moved_by.insert(copy, seed_moved);
@@ -4279,6 +4359,9 @@ fn build<'a>(
                 depths.insert(other, depth);
                 tree.parent.insert(other, (occ, j_id, from_a));
                 tree.order.push(other);
+                if afloat.contains(&occ) {
+                    afloat.insert(other);
+                }
                 let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
                 if let Some(j) = tree.joints.get(&j_id) {
                     for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4321,7 +4404,20 @@ fn build<'a>(
         .filter(|j| placed.contains_key(&j.a.occurrence) && placed.contains_key(&j.b.occurrence))
         .map(|j| j.id)
         .collect();
-    Built { tree, placed, closing, dof, pattern_placed }
+    // A joint with a frame that the tree places nothing of and no loop closes is not solved at
+    // all, though both its parts exist: say so, instead of leaving it to hold and report
+    // nothing (#26373).
+    for j in &joints {
+        if tree.frames.contains_key(&j.id)
+            && !used.contains(&j.id)
+            && !(placed.contains_key(&j.a.occurrence) && placed.contains_key(&j.b.occurrence))
+            && doc.occurrences.iter().any(|o| o.id == j.a.occurrence)
+            && doc.occurrences.iter().any(|o| o.id == j.b.occurrence)
+        {
+            sol.errors.push((j.id, j.name.clone(), "nothing fixed or held reaches its parts, so the joint places neither".into()));
+        }
+    }
+    Built { tree, placed, closing, dof, afloat, pattern_placed }
 }
 
 impl Document {
@@ -4470,6 +4566,298 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
 /// The frame matrix for an explicit origin / z / x (public for commands).
 pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
     frame(o, z, x)
+}
+
+/// How far two placements differ: (translation mm, rotation rad).
+pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
+    mismatch(a, b)
+}
+
+/// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
+/// occurrences in their current world poses.
+#[derive(Clone, Debug)]
+pub struct KeepInPlace {
+    pub flip: bool,
+    pub offset_xy: [f64; 2],
+    pub offset: f64,
+    pub angle: f64,
+    pub values: Vec<f64>,
+}
+
+fn mat3_transpose_mul(a: &Mat, b: &Mat) -> Mat {
+    let mut r = IDENTITY;
+    for (c, col) in r.iter_mut().enumerate().take(3) {
+        for (row, cell) in col.iter_mut().enumerate().take(3) {
+            *cell = (0..3).map(|k| a[row][k] * b[c][k]).sum();
+        }
+    }
+    r
+}
+
+fn mat3_mul_transpose(a: &Mat, b: &Mat) -> Mat {
+    let mut r = IDENTITY;
+    for (c, col) in r.iter_mut().enumerate().take(3) {
+        for (row, cell) in col.iter_mut().enumerate().take(3) {
+            *cell = (0..3).map(|k| a[k][row] * b[k][c]).sum();
+        }
+    }
+    r
+}
+
+/// Derive `flip`, `offset_xy`, `offset`, `angle` and `values` for candidate joint `j` (already
+/// carrying its target `kind`, `a`, `b`, `limits`, `constraint`, `exprs`, `flip`, `angle`) so that
+/// solving `j` preserves both occurrences' current world transforms in `doc` / `st`. Returns a
+/// clear error without mutating anything when the new origins and joint kind cannot geometrically
+/// hold the current poses.
+pub fn keep_in_place_params(
+    doc: &Document,
+    st: &ModelState,
+    j: &Joint,
+    q_cur: &[f64],
+    forbids_lateral: bool,
+) -> std::result::Result<KeepInPlace, String> {
+    const ANG_TOL: f64 = 1e-5;
+    const POS_TOL: f64 = CONFLICT_MM;
+    const MAX_JOINT_OFFSET: f64 = MAX_EXPR_VALUE;
+
+    let fa0 = resolve_origin(doc, st, &j.a).map_err(|e| format!("{}: its side a cannot be placed ({e})", j.name))?;
+    let fb = resolve_origin(doc, st, &j.b).map_err(|e| format!("{}: its side b cannot be placed ({e})", j.name))?;
+    let ta = if j.a.occurrence == 0 { IDENTITY } else { occurrence_world(doc, j.a.occurrence) };
+    let tb = if j.b.occurrence == 0 { IDENTITY } else { occurrence_world(doc, j.b.occurrence) };
+    let wa0 = mat_mul(&ta, &fa0);
+    let wb = mat_mul(&tb, &fb);
+    let inv_wa0 = mat_inverse(&wa0).ok_or_else(|| format!("{}: its side a frame is singular", j.name))?;
+    let rel = mat_mul(&inv_wa0, &wb);
+
+    let p = Vec3::new(rel[3][0], rel[3][1], rel[3][2]);
+    let bx = Vec3::new(rel[0][0], rel[0][1], rel[0][2]);
+    let bz = Vec3::new(rel[2][0], rel[2][1], rel[2][2]);
+    if !p.is_finite() || !bx.is_finite() || !bz.is_finite() {
+        return Err(format!("{}: non-finite joint frame", j.name));
+    }
+
+    let datums = matches!(j.a.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(j.b.snap, Snap::Plane { .. } | Snap::Axis { .. });
+    let snap_zero = |x: f64| if x.abs() < 1e-9 { 0.0 } else { x };
+    let wrap_pi = |a: f64| {
+        let r = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        if r.abs() < 1e-12 { 0.0 } else { r }
+    };
+    let parallel_err = f64::atan2(f64::hypot(bz.x, bz.y), bz.z.abs());
+    let require_parallel = |what: &str| -> std::result::Result<(), String> {
+        if parallel_err > ANG_TOL {
+            return Err(format!(
+                "{}: the new origins' {what} are not parallel (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                j.name,
+                parallel_err.to_degrees()
+            ));
+        }
+        Ok(())
+    };
+    let flip_mat = |flip: bool| -> Mat {
+        if datums == flip { [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] } else { IDENTITY }
+    };
+    let zyz_from_rot = |r: &Mat| -> [f64; 3] {
+        let pitch = r[2][2].clamp(-1.0, 1.0).acos();
+        if pitch.sin().abs() > 1e-9 {
+            let yaw = f64::atan2(r[2][1], r[2][0]);
+            let roll = f64::atan2(r[1][2], -r[0][2]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
+        } else if r[2][2] >= 0.0 {
+            let yaw = f64::atan2(r[0][1], r[0][0]);
+            [snap_zero(wrap_pi(yaw)), 0.0, 0.0]
+        } else {
+            let yaw = f64::atan2(-r[0][1], -r[0][0]);
+            [snap_zero(wrap_pi(yaw)), std::f64::consts::PI, 0.0]
+        }
+    };
+    let zyx_from_rot = |r: &Mat| -> [f64; 3] {
+        let pitch = (-r[0][2]).clamp(-1.0, 1.0).asin();
+        if pitch.cos().abs() > 1e-9 {
+            let yaw = f64::atan2(r[0][1], r[0][0]);
+            let roll = f64::atan2(r[1][2], r[2][2]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
+        } else {
+            let yaw = f64::atan2(-r[1][0], r[1][1]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), 0.0]
+        }
+    };
+
+    let aligned_flip = if bz.z >= 0.0 { !datums } else { datums };
+    let theta = f64::atan2(bx.y, bx.x);
+    let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
+
+    let (flip, offset_xy, offset, angle, values) = match j.kind {
+        JointKind::Rigid => {
+            require_parallel("axes")?;
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(theta), Vec::new())
+        }
+        JointKind::Revolute => {
+            require_parallel("axes")?;
+            let q0 = q(0);
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - q0)), vec![q0])
+        }
+        JointKind::Slider => {
+            require_parallel("axes")?;
+            let q0 = q(0);
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z - q0), snap_zero(theta), vec![q0])
+        }
+        JointKind::Cylindrical => {
+            require_parallel("axes")?;
+            let (q0, q1) = (q(0), q(1));
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z - q1), snap_zero(wrap_pi(theta - q0)), vec![q0, q1])
+        }
+        JointKind::PinSlot => {
+            require_parallel("axes")?;
+            let (q0, q1) = (q(0), q(1));
+            (aligned_flip, [snap_zero(p.x - q1), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - q0)), vec![q0, q1])
+        }
+        JointKind::Planar => {
+            require_parallel("planes")?;
+            if forbids_lateral {
+                let keep_q2 = j.exprs.value(2).is_some();
+                let (q2, angle) = if keep_q2 {
+                    let q2 = q(2);
+                    (q2, snap_zero(wrap_pi(theta - q2)))
+                } else {
+                    (snap_zero(wrap_pi(theta)), 0.0)
+                };
+                (aligned_flip, [0.0, 0.0], snap_zero(p.z), angle, vec![snap_zero(p.x), snap_zero(p.y), q2])
+            } else {
+                let (q0, q1, q2) = (q(0), q(1), q(2));
+                (aligned_flip, [snap_zero(p.x - q0), snap_zero(p.y - q1)], snap_zero(p.z), snap_zero(wrap_pi(theta - q2)), vec![q0, q1, q2])
+            }
+        }
+        JointKind::Ball => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let s = if datums == flip { -1.0 } else { 1.0 };
+            let (ox, oy, offset) = if p.z.abs() <= 1e-9 {
+                (snap_zero(p.x), snap_zero(p.y), 0.0)
+            } else if bz.z.abs() > ANG_TOL {
+                let s_offset = p.z / bz.z;
+                (snap_zero(p.x - s_offset * bz.x), snap_zero(p.y - s_offset * bz.y), snap_zero(s * s_offset))
+            } else {
+                return Err(format!("{}: the ball joint centers cannot match at these origins", j.name));
+            };
+            let tail_rot = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_ball = mat3_mul_transpose(&rel, &tail_rot);
+            let [yaw, pitch, roll] = zyz_from_rot(&r_ball);
+            (flip, [ox, oy], offset, angle, vec![yaw, pitch, roll])
+        }
+        JointKind::Parallel => {
+            require_parallel("axes")?;
+            let keep_q3 = j.exprs.value(3).is_some();
+            let (q3, angle) = if keep_q3 {
+                let q3 = q(3);
+                (q3, snap_zero(wrap_pi(theta - q3)))
+            } else {
+                (snap_zero(wrap_pi(theta)), 0.0)
+            };
+            (aligned_flip, [0.0, 0.0], 0.0, angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), q3])
+        }
+        JointKind::Perpendicular => {
+            let perp_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            if perp_err > ANG_TOL {
+                return Err(format!(
+                    "{}: the new origins' axes are not perpendicular (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                    j.name,
+                    perp_err.to_degrees()
+                ));
+            }
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let s_z = if datums == flip { -1.0 } else { 1.0 };
+            let turn = f64::atan2(s_z * bz.x, -s_z * bz.y);
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(std::f64::consts::FRAC_PI_2));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], 0.0, j.angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+        JointKind::Angle => {
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let s_z = if datums == flip { -1.0 } else { 1.0 };
+            let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).acos());
+            let turn = if tilt.sin().abs() > 1e-9 { f64::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(tilt));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], 0.0, tilt, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+        JointKind::PointOnPlane => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let base = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_tail = mat3_transpose_mul(&base, &rel);
+            let [yaw, pitch, roll] = zyx_from_rot(&r_tail);
+            (flip, [0.0, 0.0], snap_zero(p.z), angle, vec![snap_zero(p.x), snap_zero(p.y), yaw, pitch, roll])
+        }
+        JointKind::PointOnLine => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let offset_xy = if forbids_lateral {
+                let lat_err = f64::hypot(p.x, p.y);
+                if lat_err > POS_TOL {
+                    return Err(format!("{}: the point does not lie on the new axis (off by {:.4} mm)", j.name, lat_err));
+                }
+                [0.0, 0.0]
+            } else {
+                [snap_zero(p.x), snap_zero(p.y)]
+            };
+            let keep_slide = j.exprs.value(0).is_some();
+            let (slide, offset) = if keep_slide {
+                let s = q(0);
+                (s, snap_zero(p.z - s))
+            } else {
+                (snap_zero(p.z), 0.0)
+            };
+            let base = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_tail = mat3_transpose_mul(&base, &rel);
+            let [yaw, pitch, roll] = zyx_from_rot(&r_tail);
+            (flip, offset_xy, offset, angle, vec![slide, yaw, pitch, roll])
+        }
+        JointKind::LineOnPlane => {
+            let plane_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            if plane_err > ANG_TOL {
+                return Err(format!(
+                    "{}: the new axis is not parallel to the plane (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                    j.name,
+                    plane_err.to_degrees()
+                ));
+            }
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let turn = f64::atan2(bz.y, bz.x);
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_y(std::f64::consts::FRAC_PI_2));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+    };
+
+    if !offset_xy[0].is_finite()
+        || !offset_xy[1].is_finite()
+        || !offset.is_finite()
+        || !angle.is_finite()
+        || offset_xy[0].abs() >= MAX_JOINT_OFFSET
+        || offset_xy[1].abs() >= MAX_JOINT_OFFSET
+        || offset.abs() >= MAX_JOINT_OFFSET
+        || values.iter().any(|v| !v.is_finite() || v.abs() >= MAX_JOINT_OFFSET)
+    {
+        return Err(format!("{}: keep_in_place puts an offset or value beyond {MAX_JOINT_OFFSET}", j.name));
+    }
+
+    let mut check = Joint { flip, offset_xy, offset, angle, values, ..j.clone() };
+    let mut clamped = check.values.clone();
+    clamp(&check, &mut clamped);
+    check.values = clamped;
+    let fa = check.offset_frame_a(fa0);
+    let got_tb = through(&check, &(fa, fb), &check.values, true, &ta).ok_or_else(|| format!("{}: its frames are singular", j.name))?;
+    let (dt, da) = mismatch(&got_tb, &tb);
+    if dt > CONFLICT_MM || da > CONFLICT_RAD {
+        return Err(format!("{}: the new origins and limits cannot hold the parts in place (off by {dt:.4} mm and {:.3}°)", j.name, da.to_degrees()));
+    }
+    Ok(KeepInPlace { flip, offset_xy, offset, angle, values: check.values })
 }
 
 #[cfg(test)]
@@ -4870,6 +5258,10 @@ mod tests {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,

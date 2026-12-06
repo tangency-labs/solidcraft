@@ -184,7 +184,7 @@ fn a_value_edit_that_a_link_cannot_pass_is_said_in_the_parameters_window() {
     save_block(&part);
     let mut app = SolveApp::new(Session::default(), Default::default());
     app.run("parameters.add", json!({"name": "lift", "expression": "12 mm"})).unwrap();
-    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameters": {"h": "lift"}})).unwrap();
+    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": "lift"}})).unwrap();
     // The file goes: the next value edit keeps the link's bodies and says why.
     std::fs::remove_file(&part).unwrap();
     app.run("parameters.change", json!({"name": "lift", "expression": "7 mm"})).unwrap();
@@ -336,7 +336,7 @@ fn link_warnings_stay_with_their_design_and_go_with_the_next_change() {
     save_block(&part);
     let mut app = SolveApp::new(Session::default(), Default::default());
     app.run("parameters.add", json!({"name": "lift", "expression": "12 mm"})).unwrap();
-    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameters": {"h": "lift"}})).unwrap();
+    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": "lift"}})).unwrap();
     std::fs::remove_file(&part).unwrap();
     app.run("parameters.change", json!({"name": "lift", "expression": "7 mm"})).unwrap();
     assert!(!app.link_warnings.is_empty());
@@ -605,7 +605,7 @@ fn a_changed_file_is_taken_in_only_when_the_dialog_is_asked_to() {
     save_block(&part);
     let mut app = SolveApp::new(Session::default(), Default::default());
     app.run("parameters.add", json!({"name": "lift", "expression": "8 mm"})).unwrap();
-    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameters": {"h": "lift"}})).unwrap();
+    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": "lift"}})).unwrap();
     let component = *app.session.doc.links.keys().next().unwrap();
     // The block's `h` becomes `height` on disk.
     let mut edited = Session::default();
@@ -692,7 +692,7 @@ fn a_feature_edit_a_link_cannot_follow_is_said_in_the_parameters_window() {
     app.run("solid.box", json!({"length": 10, "width": 10, "height": 12, "corner": [50, 0, 0], "body_name": "Post"})).unwrap();
     let post = app.session.doc.features[0].id;
     let height = app.session.doc.features[0].param_names[2].clone();
-    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameters": {"h": height}})).unwrap();
+    app.run("component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": height}})).unwrap();
     std::fs::remove_file(&part).unwrap();
     app.run("timeline.edit", json!({"feature": post, "set": {"height": 7}})).unwrap();
     assert!(app.link_warnings.iter().any(|w| w.contains("Block keeps its bodies")), "{:?}", app.link_warnings);

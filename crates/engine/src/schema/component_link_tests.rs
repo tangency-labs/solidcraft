@@ -7,7 +7,7 @@ use solidcraft_doc::DesignLink;
 use super::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignParametersParams, ExtractParams, ExtractResult, InsertDesignParams,
     InsertDesignResult, LinkModeParams, LinkParametersParams, LinksParams, LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams,
-    ReplaceWithLinkResult, UpdateLinksParams, UpdateLinksResult,
+    ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -30,6 +30,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "options",
             "origin",
+            "parameter_expressions",
             "parameters",
             "parent",
             "path",
@@ -41,8 +42,12 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
-    assert_keys(input_schema_for::<RelinkParams>(), &["component", "configuration", "flexible", "names", "occurrence", "path", "structure"]);
+    assert_keys(
+        input_schema_for::<RelinkParams>(),
+        &["component", "configuration", "flexible", "names", "occurrence", "parameters", "path", "structure"],
+    );
     assert_keys(input_schema_for::<LinkModeParams>(), &["component", "flexible", "occurrence", "structure"]);
+    assert_keys(input_schema_for::<SetLinkParametersParams>(), &["component", "merge", "parameters"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &[]);
     assert_keys(input_schema_for::<LinkParametersParams>(), &["by_name", "component", "keep", "set", "update"]);
@@ -307,6 +312,9 @@ fn link_replies_match_the_output_schema() {
     matches(output_schema_for::<InsertDesignResult>(), "component.insert_design", &second);
     let third = run("component.insert_design", json!({"path": c, "name": "C"}));
     matches(output_schema_for::<InsertDesignResult>(), "component.insert_design", &third);
+
+    let parameters = run("component.set_link_parameters", json!({"component": first["component"], "parameters": null}));
+    matches(output_schema_for::<SetLinkParametersResult>(), "component.set_link_parameters", &parameters);
 
     let listed = run("component.links", json!({}));
     assert_eq!(listed["links"].as_array().map(Vec::len), Some(3), "{listed}");

@@ -1019,6 +1019,33 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
 }
 
 #[test]
+fn hide_all_sketches_from_the_design_menu_is_one_undo_step() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let sketch = |app: &mut SolveApp, name, x| {
+        let id = app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap()["sketch"].as_u64().unwrap();
+        app.run("sketch.circle.center", json!({"center": [x, 0], "radius": 5})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        id
+    };
+    let root_sketch = sketch(&mut app, "RootSketch", 0);
+    let component = app.run("component.create", json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
+    let nested_sketch = sketch(&mut app, "PartSketch", 20);
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    assert_eq!(app.session.doc.feature(root_sketch).unwrap().component, 0);
+    assert_eq!(app.session.doc.feature(nested_sketch).unwrap().component, component);
+
+    let shown = |app: &SolveApp| [root_sketch, nested_sketch].map(|id| solidcraft_engine::view::sketch_shown(&app.session, id));
+    assert_eq!(shown(&app), [true, true]);
+    let undo = app.session.undo.len();
+    act(&mut app, &Target::Component { id: 0 }, "Hide All Sketches");
+    assert_eq!(shown(&app), [false, false]);
+    assert_eq!(app.session.undo.len(), undo + 1);
+
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown(&app), [true, true]);
+}
+
+#[test]
 fn delete_key_handles_every_kind_and_asks_about_dependents() {
     use solidcraft_engine::Sel;
     let mut app = sample_app();
@@ -1948,12 +1975,12 @@ fn rename_shows_f2_and_f2_with_a_menu_open_renames_what_the_menu_is_for() {
     ] {
         assert_eq!(rename_key(&h.app, &target), "F2", "Rename shows F2: {target:?}");
     }
-    assert_eq!(rename_key(&h.app, &Target::NamedView { name: "Top".into() }), "", "F2 does not rename a saved view");
+    assert_eq!(rename_key(&h.app, &Target::NamedView { name: "Top".into() }), "F2", "F2 renames a saved view (#15331)");
     let sample = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Hinge Assembly").unwrap();
     let mut assembly = SolveApp::new(Session::default(), Services::default());
     assembly.session.run_script(&(sample.script)()).unwrap();
     let joint = assembly.session.doc.assembly.joints[0].id;
-    assert_eq!(rename_key(&assembly, &Target::Joint { id: joint }), "", "F2 does not rename a joint");
+    assert_eq!(rename_key(&assembly, &Target::Joint { id: joint }), "F2", "F2 renames a joint (#15331)");
 
     let press_f2 = |h: &mut crate::scenario::Harness| {
         for pressed in [true, false] {
@@ -2502,6 +2529,62 @@ fn faces_of_a_body_moved_into_a_component_still_open_their_features() {
     }
 }
 
+/// A body transfer says which bodies it moves and the components it moves them from and to, by
+/// name, and its menu leads to the component they came from and to the features that built them,
+/// which sit in that component's history (#26732).
+#[test]
+fn a_body_transfer_names_what_it_moves_and_leads_back_to_where_it_was_built() {
+    use solidcraft_engine::Sel;
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let housing = app.run("component.create", json!({"name": "Housing"})).unwrap()["component"].as_u64().unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Cap Sketch"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 20})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch": "Cap Sketch", "distance": 3, "name": "Cap Disc"})).unwrap();
+    let cap = body(&app);
+    app.run("solid.fillet", json!({"edges": [[10, 0, 3]], "radius": 0.5, "name": "Cap Round"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let to = app.run("component.create", json!({"name": "Cap"})).unwrap()["component"].as_u64().unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    app.run("component.move_bodies", json!({"bodies": [&cap], "component": to})).unwrap();
+    let id = |name: &str| app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id);
+    let (sketch, disc, round) = (id("Cap Sketch").unwrap(), id("Cap Disc").unwrap(), id("Cap Round").unwrap());
+    let transfer = app.session.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::BodyTransfer { .. })).unwrap();
+    let (transfer, kind) = (transfer.id, transfer.kind.clone());
+
+    // The tooltip line both Histories and the Browser row show.
+    let tip = crate::timeline::transfer_tip(&app.session.doc, &kind).unwrap();
+    assert_eq!(tip, format!("Moves {cap} from Housing to Cap"));
+    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "BodyTransferFeature", None, false, None, Some(tip.clone()));
+    assert!(shown.tail.lines().any(|line| line == tip), "{:?}", shown.tail);
+    // Any other feature has none.
+    assert_eq!(crate::timeline::transfer_tip(&app.session.doc, &app.session.doc.feature(disc).unwrap().kind), None);
+
+    // The History's menu has both items too.
+    let history = crate::timeline::feature_items(&app, transfer);
+    assert_eq!(find(&history, "Find Source Component in Browser").params, Some(json!({"component": housing})));
+    assert_eq!(find(&history, "Find Body Features in Timeline").params, Some(json!({"transfer": transfer})));
+    // Find Source Component in Browser opens the rows down to Housing's placement.
+    let items = context_menu::items(&app, &Target::Feature { id: transfer });
+    assert_eq!(find(&items, "Find Source Component in Browser").params, Some(json!({"component": housing})));
+    act(&mut app, &Target::Feature { id: transfer }, "Find Source Component in Browser");
+    let path = app.session.doc.first_path(housing);
+    assert_eq!(app.tree.reveal_occurrence, Some(path.clone()));
+    assert_eq!(app.session.selection, vec![Sel::Occurrence { path }], "Housing's placement is selected");
+
+    // Find Body Features in Timeline selects the features that built the cap, not the transfer.
+    act(&mut app, &Target::Feature { id: transfer }, "Find Body Features in Timeline");
+    let mut selected = app.session.selection.clone();
+    selected.sort_by_key(|s| format!("{s:?}"));
+    let mut built = vec![Sel::Feature { id: disc }, Sel::Feature { id: round }];
+    built.sort_by_key(|s| format!("{s:?}"));
+    assert_eq!(selected, built, "the sketch {sketch} builds no body itself");
+
+    // A feature that is not a transfer has neither item.
+    let labels: Vec<String> = context_menu::items(&app, &Target::Feature { id: disc }).iter().map(|i| i.label.clone()).collect();
+    assert!(!labels.iter().any(|l| l == "Find Source Component in Browser" || l == "Find Body Features in Timeline"), "{labels:?}");
+}
+
 /// A face of an inserted design keeps its menu: Edit Feature and Find in Timeline act on the
 /// feature that placed the design, not on a feature of this design with the same number (#23190).
 #[test]
@@ -2686,6 +2769,46 @@ fn appearance_browser_selection_reaches_the_editor_without_other_bodies() {
             assert_eq!(app.session.doc.appearances.bodies[name].color, color, "clicked {clicked}, body {name}");
         }
     }
+}
+
+/// #26303 and #12746: a selected Browser row acts on all selected bodies, and a row
+/// outside the selection acts only on itself.
+#[test]
+fn a_browser_body_menu_keeps_every_selected_body() {
+    let names = ["One", "Two", "Other"];
+    for (selection, clicked, expected) in [(&names[..], "Two", &names[..]), (&names[..2], "Other", &names[2..])] {
+        let mut app = appearance_selection_app();
+        let selected: Vec<_> = selection.iter().map(|name| json!({"type": "body", "name": name})).collect();
+        app.run("select.set", json!({"items": selected})).unwrap();
+        let row = Target::Body { name: clicked.into() };
+
+        act(&mut app, &row, "Move/Copy");
+        let dialog = app.dialog.take().expect("Move/Copy opens");
+        let moved = crate::dialogs_move::params(&app, &dialog).unwrap();
+        assert_eq!(moved["bodies"], json!(expected), "Move/Copy on {clicked}");
+
+        app.run("select.set", json!({"items": selected})).unwrap();
+        act(&mut app, &row, "Create Components from Bodies");
+        let listed = app.run("component.list", json!({})).unwrap();
+        let components = listed["components"].as_array().unwrap();
+        assert_eq!(components.len(), expected.len() + 1, "one component per target plus the root");
+        for name in expected {
+            assert!(components.iter().any(|c| c["id"] != 0 && c["bodies"] == json!([name])), "missing component for {name}");
+        }
+        let root = components.iter().find(|c| c["id"] == 0).unwrap();
+        let remaining: Vec<_> = names.iter().filter(|name| !expected.contains(name)).collect();
+        assert_eq!(root["bodies"], json!(remaining));
+    }
+}
+
+#[test]
+fn a_browser_move_cannot_include_a_locked_sibling() {
+    let mut app = appearance_selection_app(); // One and Two are selected.
+    app.session.visibility.locked_bodies.push("One".into());
+    let can_move = |name: &str| find(&context_menu::items(&app, &Target::Body { name: name.into() }), "Move/Copy").enabled;
+    assert!(!can_move("One"));
+    assert!(!can_move("Two"));
+    assert!(can_move("Other"));
 }
 
 /// #12334: Save As Mesh and Send to Slicer on a selected browser row open their dialog with every

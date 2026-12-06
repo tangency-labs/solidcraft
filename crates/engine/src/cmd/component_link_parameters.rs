@@ -336,16 +336,17 @@ fn open_source(file: &Path, bytes: &[u8], configuration: Option<SelectedConfigur
     let shown = file.display().to_string();
     let (doc, saved) = read_document(file, bytes, true)?;
     if let Some(selected) = configuration
-        && doc.configs.row_identity(selected.row) != selected.identity
+        && let Some(row) = selected.row
+        && doc.configs.row_identity(row) != selected.identity
     {
-        return Err(EngineError::Other(format!("{shown}: configuration `{}` was replaced; select a configuration again", selected.row)));
+        return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
     }
     let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), validation);
     // The design as its file holds it, before a configuration is activated: activating one
     // drives the links inside, with their files as they are now ([`reset_source`]).
     let saved = (switches_suppression(&session.doc) || session.doc.links.values().any(drives)).then(|| session.doc.clone());
-    if let Some(selected) = configuration {
-        session.execute("config.activate", &json!({"row": selected.row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    if let Some(row) = configuration.and_then(|selected| selected.row) {
+        session.execute("config.activate", &json!({"row": row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     }
     Ok(Source { file: file.to_path_buf(), bytes: digest(bytes), configuration, validation, session, original: BTreeMap::new(), saved, driven: false })
 }
@@ -362,6 +363,9 @@ fn driven_bodies(
     host: &Host,
     validation: solidcraft_kernel::Validation,
 ) -> Result<Drove> {
+    // The row alone: the values a link works out are set below, from its expressions, and the
+    // values it last gave (the selection's `parameters`) are not what the design is opened with.
+    let configuration = configuration.filter(|c| c.row.is_some()).map(|c| SelectedConfiguration { parameters: None, ..c });
     let images = WANT_IMAGES.with(|w| w.replace(false));
     let _nested = Nested::enter()?;
     let file = super::absolute(file);
@@ -406,10 +410,10 @@ fn reset_source(source: &mut Source, shown: &str) -> Result<bool> {
         return Ok(false);
     }
     source.session.share_doc(saved.clone());
-    let Some(selected) = source.configuration else { return Ok(true) };
+    let Some(row) = source.configuration.and_then(|selected| selected.row) else { return Ok(true) };
     // Its configuration again, as a new read activates it. What its links inside keep is found
     // by the drive ([`stale_links`]), as after a new read.
-    let (activated, _kept) = collect_kept(|| with_own_report(|| source.session.execute("config.activate", &json!({"row": selected.row}))));
+    let (activated, _kept) = collect_kept(|| with_own_report(|| source.session.execute("config.activate", &json!({"row": row}))));
     activated.map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     Ok(false)
 }
@@ -876,7 +880,9 @@ fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
         held.reads.push(take_bodies(s, comp, &cname, &file, &link, linked)?.1);
         held.properties.push((comp, properties));
         if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-            kept.parameters = applied;
+            if drives(&link) || drives(kept) {
+                kept.parameters = applied;
+            }
             kept.parameter_units = units;
         }
         note_driven(cname);
@@ -983,23 +989,23 @@ fn check_kept(cmd: &str, parameters: &BTreeMap<String, String>, kept: &std::coll
     }
 }
 
-/// What `component.insert_design` asks the new link to pass (`parameters`, `by_name`, `keep`):
+/// What `component.insert_design` asks the new link to pass (`parameter_expressions`, `by_name`, `keep`):
 /// a link with them and nothing else.
 pub(super) fn requested(cmd: &str, p: &Value) -> Result<DesignLink> {
     let mut parameters = BTreeMap::new();
-    match p.get("parameters") {
+    match p.get("parameter_expressions") {
         None | Some(Value::Null) => {}
         Some(Value::Object(given)) => {
             for (name, e) in given {
                 let name = name.trim();
                 if name.is_empty() {
-                    return Err(bad(cmd, "a parameter name in `parameters` is blank"));
+                    return Err(bad(cmd, "a parameter name in `parameter_expressions` is blank"));
                 }
-                let e = expression_of(cmd, "parameters", name, e)?.ok_or_else(|| bad(cmd, format!("`parameters.{name}` must be an expression")))?;
+                let e = expression_of(cmd, "parameter_expressions", name, e)?.ok_or_else(|| bad(cmd, format!("`parameter_expressions.{name}` must be an expression")))?;
                 parameters.insert(name.to_string(), e);
             }
         }
-        Some(_) => return Err(bad(cmd, "`parameters` must be an object of parameter name: expression")),
+        Some(_) => return Err(bad(cmd, "`parameter_expressions` must be an object of parameter name: expression")),
     }
     let parameters_kept = kept_of(cmd, p)?.unwrap_or_default();
     check_kept(cmd, &parameters, &parameters_kept)?;
@@ -1108,7 +1114,9 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
             kept.parameter_expressions = next.parameter_expressions;
             kept.parameters_by_name = next.parameters_by_name;
             kept.parameters_kept = next.parameters_kept;
-            kept.parameters = applied;
+            if drives(&link) || drives(kept) {
+                kept.parameters = applied;
+            }
             kept.parameter_units = units;
         }
         let updated = super::update_links(s, &json!({"component": comp})).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
@@ -1137,7 +1145,9 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         kept.parameter_expressions = next.parameter_expressions;
         kept.parameters_by_name = next.parameters_by_name;
         kept.parameters_kept = next.parameters_kept;
-        kept.parameters = applied;
+        if drives(&link) || drives(kept) {
+            kept.parameters = applied;
+        }
         kept.parameter_units = units;
         // The bytes these bodies came from: a link made before links kept them (none recorded)
         // knows from now on when its file changes, so no later edit takes in a change unasked.
@@ -1191,11 +1201,12 @@ pub(super) fn design_parameters(s: &mut Session, p: &Value) -> Result<Value> {
     // The parameters only: the geometry saved with the design stays unread.
     let (mut doc, _) = read_document(&file, &bytes, false)?;
     // A link to a configuration shows that configuration's values, which the link starts from.
-    if let Some(selected) = link.as_ref().and_then(selected_configuration) {
-        if doc.configs.row_identity(selected.row) != selected.identity {
-            return Err(bad(cmd, format!("{}: configuration `{}` was replaced; select a configuration again", file.display(), selected.row)));
+    if let Some(row) = link.as_ref().and_then(selected_configuration).and_then(|selected| selected.row.map(|row| (row, selected.identity))) {
+        let (row, identity) = row;
+        if doc.configs.row_identity(row) != identity {
+            return Err(bad(cmd, format!("{}: configuration `{row}` was replaced; select a configuration again", file.display())));
         }
-        doc.apply_configuration(selected.row).map_err(|e| bad(cmd, format!("{}: {e}", file.display())))?;
+        doc.apply_configuration(row).map_err(|e| bad(cmd, format!("{}: {e}", file.display())))?;
     }
     let host = Host::of(s);
     let parameters = doc
