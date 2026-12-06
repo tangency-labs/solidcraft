@@ -15,7 +15,7 @@ use solidcraft_viewport::Camera;
 use std::{
     error::Error,
     fs::{self, File},
-    io::BufWriter,
+    io::{self, BufWriter},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -68,6 +68,58 @@ fn request(width: u32, height: u32) -> ImageRequest {
     }
 }
 
+// Before the exclusive link the stage is the only name this run owns. If
+// cleanup itself fails, report it without hiding the original write/link error.
+fn discard_owned_stage(temporary: &Path, cause: io::Error) -> io::Error {
+    match fs::remove_file(temporary) {
+        Ok(()) => cause,
+        Err(cleanup) => io::Error::other(format!(
+            "{cause}; could not remove stage {}: {cleanup}",
+            temporary.display()
+        )),
+    }
+}
+
+fn publish_synced_stage(temporary: &Path, out: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let directory = {
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent).map_err(|err| discard_owned_stage(temporary, err))?
+    };
+    fs::hard_link(temporary, out).map_err(|err| discard_owned_stage(temporary, err))?;
+
+    #[cfg(unix)]
+    let sync_directory = || directory.sync_all();
+    // Other platforms preserve the synced file and exclusive link, with
+    // no directory-durability claim.
+    #[cfg(not(unix))]
+    let sync_directory = || Ok(());
+    finish_linked_publication(temporary, out, sync_directory)
+}
+
+fn finish_linked_publication(
+    temporary: &Path,
+    out: &Path,
+    sync_directory: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    // The destination now exists and is complete. A subsequent error does
+    // not undo it; tell callers to inspect it instead of blindly retrying.
+    let published_error = |operation, err| {
+        io::Error::other(format!(
+            "{} was published as a complete EXR, but {operation} failed: {err}",
+            out.display()
+        ))
+    };
+    // Persist the final name before unlinking the staging name.
+    sync_directory().map_err(|err| published_error("directory sync (stage retained)", err))?;
+    fs::remove_file(temporary).map_err(|err| published_error("stage removal", err))?;
+    sync_directory().map_err(|err| published_error("directory sync after stage removal", err))?;
+    Ok(())
+}
+
 fn master(
     out: &Path,
     scene: &ProductScene,
@@ -95,11 +147,19 @@ fn master(
             render_linear_scanlines(scene, req, opt, plan, &cancel, row)?;
         }
         writer.finish()?.get_ref().sync_all()?;
-        fs::hard_link(&temporary, out)?;
         Ok::<(), Box<dyn Error>>(())
     })();
-    let _ = fs::remove_file(temporary);
-    result?;
+    if let Err(cause) = result {
+        return match fs::remove_file(&temporary) {
+            Ok(()) => Err(cause),
+            Err(cleanup) => Err(format!(
+                "{cause}; could not remove stage {}: {cleanup}",
+                temporary.display()
+            )
+            .into()),
+        };
+    }
+    publish_synced_stage(&temporary, out)?;
     println!(
         "{}: {:?} output, {:?} traced, {} tiles, {:.3}s",
         out.display(),
@@ -376,4 +436,100 @@ fn main() -> Result<(), Box<dyn Error>> {
         "tiled Host validated: irregular tile edges, 1x output identity and supersampled backing"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct OutputDir(PathBuf);
+
+    impl OutputDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "penumbra-exr-publish-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn stage(&self, data: &[u8]) -> PathBuf {
+            let path = self.0.join("frame.incomplete");
+            let mut file = File::options()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(data).unwrap();
+            file.sync_all().unwrap();
+            path
+        }
+    }
+
+    impl Drop for OutputDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn synced_publication_preserves_the_complete_file_and_removes_stage() {
+        let dir = OutputDir::new();
+        let data = b"complete example";
+        let stage = dir.stage(data);
+        let out = dir.0.join("frame.exr");
+        publish_synced_stage(&stage, &out).unwrap();
+        assert_eq!(fs::read(out).unwrap(), data);
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn publication_refuses_existing_destination_without_overwriting() {
+        let dir = OutputDir::new();
+        let stage = dir.stage(b"new");
+        let out = dir.0.join("frame.exr");
+        fs::write(&out, b"existing").unwrap();
+        let error = publish_synced_stage(&stage, &out).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(out).unwrap(), b"existing");
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn directory_sync_failure_is_reported_without_discarding_the_published_file() {
+        for failure_call in [1, 2] {
+            let dir = OutputDir::new();
+            let stage = dir.stage(b"complete");
+            let out = dir.0.join("frame.exr");
+            fs::hard_link(&stage, &out).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let error = finish_linked_publication(&stage, &out, || {
+                calls.set(calls.get() + 1);
+                if calls.get() == failure_call {
+                    Err(io::Error::other("injected directory error"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("was published as a complete EXR")
+            );
+            assert_eq!(calls.get(), failure_call);
+            assert_eq!(stage.exists(), failure_call == 1);
+            assert_eq!(fs::read(out).unwrap(), b"complete");
+        }
+    }
 }

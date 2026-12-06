@@ -66,6 +66,35 @@ fn request(width: u32, height: u32) -> ImageRequest {
     }
 }
 
+fn stage_and_publish(
+    out: &Path,
+    encode: impl FnOnce(File) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let temporary = out.with_extension("incomplete");
+    // Reserve ownership before entering the cleanup path. An earlier
+    // invocation's staging file must survive a create_new collision.
+    let file = File::options()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    let result = encode(file).and_then(|()| fs::hard_link(&temporary, out).map_err(Into::into));
+    match (result, fs::remove_file(&temporary)) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(cause), Ok(())) => Err(cause),
+        (Err(cause), Err(cleanup)) => Err(format!(
+            "{cause}; could not remove stage {}: {cleanup}",
+            temporary.display()
+        )
+        .into()),
+        (Ok(()), Err(cleanup)) => Err(format!(
+            "{} was published, but could not remove stage {}: {cleanup}",
+            out.display(),
+            temporary.display()
+        )
+        .into()),
+    }
+}
+
 fn master(
     out: &Path,
     scene: &ProductScene,
@@ -73,13 +102,8 @@ fn master(
     opt: JobOptions,
     plan: FilmPlan,
 ) -> Result<(), Box<dyn Error>> {
-    let temporary = out.with_extension("incomplete");
     let started = Instant::now();
-    let result = (|| {
-        let file = File::options()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
+    stage_and_publish(out, |file| {
         let cancel = CancelToken::default();
         let mut writer =
             ExrScanlineWriter::new(BufWriter::new(file), req.width, req.height, cancel.clone())?;
@@ -87,11 +111,8 @@ fn master(
             writer.write_row(i, p)
         })?;
         writer.finish()?.get_ref().sync_all()?;
-        fs::hard_link(&temporary, out)?;
-        Ok::<(), Box<dyn Error>>(())
-    })();
-    let _ = fs::remove_file(temporary);
-    result?;
+        Ok(())
+    })?;
     println!(
         "{}: {:?} output, {:?} traced, {} tiles, {:.3}s",
         out.display(),
@@ -213,4 +234,72 @@ fn main() -> Result<(), Box<dyn Error>> {
         solidcraft_render::job::ErrorCode::Cancelled
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{self, Write},
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct OutputDir(PathBuf);
+
+    impl OutputDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "penumbra-high-res-stage-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for OutputDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn preexisting_stage_is_never_opened_or_removed() {
+        let dir = OutputDir::new();
+        let out = dir.0.join("frame.exr");
+        let stage = out.with_extension("incomplete");
+        fs::write(&stage, b"another run").unwrap();
+        let error =
+            stage_and_publish(&out, |_| panic!("preexisting stage was opened")).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(stage).unwrap(), b"another run");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn output_collision_cleans_only_our_stage_and_preserves_existing_exr() {
+        let dir = OutputDir::new();
+        let out = dir.0.join("frame.exr");
+        fs::write(&out, b"existing").unwrap();
+        let err = stage_and_publish(&out, |mut file| {
+            file.write_all(b"new")?;
+            file.sync_all()?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!out.with_extension("incomplete").exists());
+        assert_eq!(fs::read(out).unwrap(), b"existing");
+    }
 }
