@@ -2918,10 +2918,8 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     // straight out of the sheet (along the end face's normal) and turns through its bend angle
     // toward its side of the sheet: a quarter turn stands it square, as the arrow was before.
     // An angle that doesn't read yet keeps that square arrow.
-    let turn = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle)
-        .ok()
-        .filter(|a| a.is_finite())
-        .unwrap_or(std::f64::consts::FRAC_PI_2);
+    let turn =
+        crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite()).unwrap_or(std::f64::consts::FRAC_PI_2);
     let side = if flip { -n } else { n };
     Some(side * turn.sin() + end * turn.cos())
 }
