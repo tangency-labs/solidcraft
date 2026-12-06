@@ -118,6 +118,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::CapturePosition(_) => Some("component.capture_position"),
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
+        Kind::Note(_) => Some(crate::model_notes::ADD),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -2026,6 +2027,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
+        Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
