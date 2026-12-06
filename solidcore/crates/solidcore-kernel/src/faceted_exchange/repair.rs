@@ -2980,9 +2980,9 @@ fn by_nesting(
     };
     // The shells a ray from a corner of shell `me` meets, whose bounds hold its, after
     // `last`, smallest first; `None` where more than [`Views::FEW`] facets lie by the ray
-    // along every axis. A
-    // shell `me` lies inside holds that corner, so the ray leaves it through a facet over the
-    // corner: one whose shadow's bounds hold the corner's, with a corner no lower. So a shell
+    // along every axis. A shell `me` lies inside holds that corner, so the ray leaves it
+    // through a facet over the corner: one whose shadow's bounds hold the corner's, with a
+    // corner no lower. So a shell
     // with no such facet holds no corner of `me`, and is passed over, however its bounds lie
     // (a ring round `me`, its hole holding `me`, holds `me`'s bounds and not `me`).
     let crossed = |me: usize,
@@ -3020,18 +3020,8 @@ fn by_nesting(
         // on, so a shell round the corner has a facet over it along every axis.
         let mut chosen: Option<(Vec<usize>, usize)> = None;
         for axis in 0..3usize {
-            if let Some(turned) = axis.checked_sub(1).and_then(|k| grids.turned.get_mut(k)) {
-                if turned.is_empty() {
-                    for p in points {
-                        charge(work, 1, cancelled)?;
-                        turned.push(Views::turn(*p, axis));
-                    }
-                }
-            }
-            let corners = match axis.checked_sub(1) {
-                Some(k) => grids.turned.get(k).map_or(points, Vec::as_slice),
-                None => points,
-            };
+            grids.turn_for(points, axis, work, cancelled)?;
+            let corners = Views::along(&grids.turned, points, axis);
             let Some(slot) = grids.all_grids.get_mut(axis) else {
                 continue;
             };
@@ -3053,10 +3043,7 @@ fn by_nesting(
         let Some((near, axis)) = chosen else {
             return Ok(None);
         };
-        let corners = match axis.checked_sub(1) {
-            Some(k) => grids.turned.get(k).map_or(points, Vec::as_slice),
-            None => points,
-        };
+        let corners = Views::along(&grids.turned, points, axis);
         let up = Views::turn(corner, axis)[2];
         let Some((facets, owners)) = grids.all.as_ref() else {
             return Ok(None);
@@ -3630,6 +3617,35 @@ impl Views {
             _ => p,
         }
     }
+
+    /// Makes the corners turned round for `axis` the first time they are needed, each
+    /// charged.
+    fn turn_for(
+        &mut self,
+        points: &[V3],
+        axis: usize,
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), RepairError> {
+        if let Some(turned) = axis.checked_sub(1).and_then(|k| self.turned.get_mut(k)) {
+            if turned.is_empty() {
+                for p in points {
+                    charge(work, 1, cancelled)?;
+                    turned.push(Views::turn(*p, axis));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The corners as a ray along `axis` sees them: `points` along z, else as turned round
+    /// ([`Views::turn_for`] made them).
+    fn along<'a>(turned: &'a [Vec<V3>; 2], points: &'a [V3], axis: usize) -> &'a [V3] {
+        match axis.checked_sub(1) {
+            Some(k) => turned.get(k).map_or(points, Vec::as_slice),
+            None => points,
+        }
+    }
 }
 
 /// Where `at` lies against the closed, outward `facets` of shell `shell`: by a ray from it over
@@ -3652,18 +3668,8 @@ fn reading_over(
     let mut best: Option<(Vec<usize>, usize)> = None;
     for most in [Views::FEW, usize::MAX] {
         for axis in 0..3usize {
-            if let Some(turned) = axis.checked_sub(1).and_then(|k| views.turned.get_mut(k)) {
-                if turned.is_empty() {
-                    for p in points {
-                        charge(work, 1, cancelled)?;
-                        turned.push(Views::turn(*p, axis));
-                    }
-                }
-            }
-            let corners = match axis.checked_sub(1) {
-                Some(k) => views.turned.get(k).map_or(points, Vec::as_slice),
-                None => points,
-            };
+            views.turn_for(points, axis, work, cancelled)?;
+            let corners = Views::along(&views.turned, points, axis);
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 views.grids.entry((shell, axis))
             {
@@ -3692,10 +3698,7 @@ fn reading_over(
     }
     let reading = match best {
         Some((listed, axis)) => {
-            let corners = match axis.checked_sub(1) {
-                Some(k) => views.turned.get(k).map_or(points, Vec::as_slice),
-                None => points,
-            };
+            let corners = Views::along(&views.turned, points, axis);
             let at = Views::turn(at, axis);
             ray_reading_over(corners, facets, &listed, at, work, cancelled)?
         }
