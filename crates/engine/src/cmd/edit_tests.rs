@@ -405,6 +405,31 @@ fn redefining_a_blend_replaces_persistent_edge_selection_and_survives_resize() {
     assert!(s.model.result(old.id).unwrap().warning.is_none());
 }
 
+/// A redefined fillet is built only at its place: its constructor makes the feature without
+/// building a temporary copy (`Session::construct_only`). A radius that is too large is still
+/// refused, by that build, with the kernel's code and the largest radius that fits, as the
+/// constructor's own build gave it before, and the design is left as it was; one that fits
+/// builds the round it should.
+#[test]
+fn a_redefined_fillet_keeps_its_refusal_and_its_result() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Base"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2, "name": "Round"}));
+    let before = (*s.doc).clone();
+    let err = s
+        .execute("timeline.redefine", &json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 35}}))
+        .unwrap_err();
+    assert!(err.error_code().is_some(), "the refusal keeps the kernel call's code: {err:?}");
+    assert!(err.largest_fit().is_some(), "the refusal names the largest radius that fits: {err}");
+    assert_eq!(*s.doc, before, "a refused edit changes nothing");
+    let reply = run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 5}}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(s.doc.next_id, before.next_id, "temporary definitions must not consume feature ids");
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = 40.0 * 30.0 * 20.0 - (25.0 - 25.0 * std::f64::consts::PI / 4.0) * 40.0;
+    assert!((volume - expected).abs() < expected * 1e-6, "{volume} != {expected}");
+}
+
 /// A redefine computes the features after the edited one once: its trial's results are kept
 /// for the session's own evaluation, though the cache holds only the last state (a large
 /// design's). The reply reports that one rebuild (#5694): a session that had to compute the
