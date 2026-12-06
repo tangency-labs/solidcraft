@@ -540,7 +540,8 @@ pub use route::fillet_each;
 pub use route::fillet_removing;
 pub use route::fillet_setback;
 pub use route::hatch;
-pub use route::held_kernel;
+#[cfg(any(test, feature = "backend-loopback"))]
+pub(crate) use route::held_kernel;
 pub use route::loft;
 pub use route::loft_end_frames;
 pub use route::loft_regions;
