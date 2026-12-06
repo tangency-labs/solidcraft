@@ -3540,6 +3540,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                     continue;
                 }
+                // A Thickness analysis measuring beside the window stops (T-4815); the bodies it
+                // measured stay coloured.
+                if crate::thickness_job::cancel(app) {
+                    app.last_escape = None;
+                    continue;
+                }
                 // Two quick presses in a sketch finish it (keeping it, like Finish Sketch);
                 // the first one has already cancelled whatever was active. A preference turns
                 // this off, so Esc never leaves the sketch (#12069).

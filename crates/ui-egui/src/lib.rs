@@ -443,6 +443,7 @@ pub mod space_mouse_calibration;
 pub mod space_mouse_model;
 pub mod space_mouse_offer;
 pub mod stand_up;
+pub(crate) mod thickness_job;
 pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
@@ -941,6 +942,8 @@ pub struct SolveApp {
     host_save_left_dirty: std::collections::HashSet<u64>,
     /// A signature check running on a worker (see [`verify_job`]).
     verifying: Option<verify_job::Verifying>,
+    /// A Thickness analysis measuring beside the window ([`thickness_job`]).
+    pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
@@ -1375,6 +1378,8 @@ impl SolveApp {
 
     pub fn new(mut session: Session, services: Services) -> Self {
         session.model_focus = true;
+        // Long work asked for on this thread is left to workers ([`thickness_job`]).
+        solidcraft_engine::mark_window_thread();
         // The app's catalogs, once per process; later calls find them installed.
         i18n::install();
         // The app's look (icons, glyphs and built-in theme files), likewise, before the first frame.
@@ -1443,6 +1448,7 @@ impl SolveApp {
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
             verifying: None,
+            thickness_measuring: None,
             drawing_job: None,
             insert_read: None,
             insert_remeasure: None,
@@ -5410,6 +5416,7 @@ impl SolveApp {
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
         verify_job::tick(self);
+        thickness_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
