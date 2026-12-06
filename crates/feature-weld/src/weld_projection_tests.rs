@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{SmlibCheck, validity};
 
 use super::*;

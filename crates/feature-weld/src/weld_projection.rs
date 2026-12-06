@@ -41,8 +41,8 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::Curve as RecordCurve;
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_matrix};
