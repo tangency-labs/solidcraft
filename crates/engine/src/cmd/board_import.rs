@@ -40,7 +40,9 @@ use super::board_layers::{self, Finish, Layer};
 use super::sketch::{edit, ids_of};
 use super::sketch_import::{add_geometry, bounds_of};
 use crate::params::{bad, string_list};
-use crate::schema::board_import::{BoardImportResult, GerberFilesParams, GerberFilesResult, InsertGerberParams, KicadInserted, PcbInserted, SetFileInfo};
+use crate::schema::board_import::{
+    BoardImportResult, GerberFilesParams, GerberFilesResult, InsertGerberParams, KicadInserted, PcbInserted, SetFileInfo,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
