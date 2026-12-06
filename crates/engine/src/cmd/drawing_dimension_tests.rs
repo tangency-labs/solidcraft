@@ -1675,6 +1675,34 @@ fn an_outline_on_the_sheet_reads_its_cylinder_and_side() {
     assert_eq!(outline(&s, view + 1, "Plate", left_face, &[], at), None, "no such view");
 }
 
+/// The side a picked outline is on is told however close a cylinder's two outlines are on paper:
+/// two pins of 1 mm radius, 1 m apart, at 1:100, each drawn as two lines 0.02 mm apart.
+#[test]
+fn an_outline_of_a_tiny_cylinder_is_the_side_picked() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0), ("Right", 1000)] {
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 500, "base": [x, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:100", "position_mm": [200, 150]}));
+    let view = ids::decode(view["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    // The box's middle (500, 250) is at (200, 150), so the pins' axes are at x = 195 and 205.
+    let mut face_at = |x: f64| {
+        let hit = crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(x, 150.0), 0.5).unwrap().unwrap();
+        let solidcraft_kernel::hlr::Source::Silhouette { face } = hit.source else { panic!("not an outline: {:?}", hit.source) };
+        (hit.body.body, face)
+    };
+    let pins = [face_at(195.0), face_at(205.0)];
+    let at = |pin: usize, x: f64| outline(&s, view, &pins[pin].0, pins[pin].1, &[], Vec2::new(x, 150.0)).unwrap();
+    use SilhouetteSide::{Far, Near};
+    for (a, side_a) in [(194.99, Far), (195.01, Near)] {
+        for (b, side_b) in [(204.99, Near), (205.01, Far)] {
+            assert_eq!(at(0, a).sides(&at(1, b)), Some([side_a, side_b]), "{a} {b}");
+        }
+    }
+}
+
 #[test]
 fn a_cones_angle_is_read_between_its_silhouettes() {
     let (mut s, view) = front_view();

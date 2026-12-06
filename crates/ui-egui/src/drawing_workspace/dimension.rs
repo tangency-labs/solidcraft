@@ -384,7 +384,9 @@ fn outline_kind(picks: &[Picked]) -> Option<Value> {
             }
             let [side_a, side_b] = a.outline?.sides(&b.outline?)?;
             let silhouette = |p: &Picked, side| json!({"face": p.edge(), "side": side});
-            Some(json!({"silhouettes": {"a": silhouette(a, side_a), "b": silhouette(b, side_b), "direction": across(on_a[1] - on_a[0])}}))
+            // No direction: the engine measures square to the silhouettes. One read off the strokes would
+            // be wrong in a turned view, whose strokes are turned and whose measuring isn't.
+            Some(json!({"silhouettes": {"a": silhouette(a, side_a), "b": silhouette(b, side_b)}}))
         }
         _ => None,
     }
@@ -922,6 +924,40 @@ mod tests {
             let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
             assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
+        }
+    }
+
+    /// The distance between two outlines is read square to them in a turned view too: the sheet
+    /// shows the lines turned, while the engine measures on the view as it is before its turn.
+    #[test]
+    fn outlines_in_a_turned_view_read_the_same_distance() {
+        let mut s = solidcraft_engine::Session::default();
+        s.run_script(&solidcraft_engine::sample::script()).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let sheet = app.session.doc.drawings[0].sheets[0].id;
+        for turn in [30.0_f64, 90.0, 180.0, 270.0] {
+            app.session.execute("drawing.view.edit", &json!({"view": view, "set": {"rotation": turn}})).unwrap();
+            // Where the turned view draws the part's point (x, z) on the sheet.
+            let d = &app.session.doc.drawings[0];
+            let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
+            let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
+            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+            let mut picked = |x: f64, z: f64| {
+                let at = frame.to_paper(Vec3::new(x, 25.0, z));
+                let (picked_view, picked) = pick(&mut app, sheet, at, 1.0, true).unwrap().unwrap_or_else(|| panic!("{turn}: nothing at {at:?}"));
+                with_outline(&app, picked_view, picked)
+            };
+            let (left, right, boss) = (picked(0.0, 4.0), picked(80.0, 4.0), picked(28.0, 16.0));
+            for (picks, want) in [([left.clone(), right], 80.0), ([left, boss], 28.0)] {
+                let kind = kind_for(&app, &picks, Vec2::new(200.0, 120.0)).unwrap_or_else(|| panic!("{turn}: no kind for {picks:?}"));
+                let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{turn}: {kind}: {e}"));
+                let value = added["value"].as_f64().unwrap_or_else(|| panic!("{turn}: no value in {added}"));
+                assert!((value - want).abs() < 1e-6, "{turn}: got {value}, expected {want}: {kind}");
+            }
         }
     }
 

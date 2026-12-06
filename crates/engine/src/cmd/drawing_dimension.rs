@@ -1056,10 +1056,6 @@ pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
     alone_on_sheet(&copy, &d, dimension, &r).map(|(.., scene)| scene).map_err(|why| bad(ADD, why.unwrap_or_else(|| NO_PLACE.to_string())))
 }
 
-/// How near a point of a picked stroke lies to the silhouette it is, on paper: the view draws its
-/// outlines to well within this, and a cylinder's two silhouettes are its diameter apart.
-const ON_OUTLINE_MM: f64 = 0.1;
-
 /// A line a view draws as the outline (silhouette) of a curved face, read for a Dimension tool: the
 /// cylinder the face lies on as the view shows it, and which of its two silhouettes the line is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1101,8 +1097,8 @@ impl Outline {
 
 /// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
 /// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner: of the
-/// silhouettes of the cylinder the face lies on that lie on the body's faces, the one there, or
-/// the only one. None for a face on no cylinder (a cone's), or a view that can't place it.
+/// silhouettes of the cylinder the face lies on that lie on the body's faces, the one on that side
+/// of the axis, or the only one. None for a face on no cylinder (a cone's), or a view that can't place it.
 pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
     let d = s.drawing(ADD).ok()?;
     let basis = d.resolve_view(view).ok()?.basis;
@@ -1113,16 +1109,17 @@ pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at
     let from = sessions.of_view(d, view);
     let seen = from.doc.seen_cylinder(&from.model, &face, &basis).ok()?;
     let c = seen.cylinder;
-    // Whether `at_mm` lies on the silhouette `way` from the axis, as the sheet draws it.
-    let through = |way: Vec3| {
-        let p = c.origin + way * c.radius;
-        let (a, b) = (on.centre + on.frame.to_paper(p), on.centre + on.frame.to_paper(p + c.axis));
-        solidcraft_kernel::planar::on_line(at_mm.into(), a.into(), (b - a).into(), ON_OUTLINE_MM)
-    };
-    let shown: Vec<Vec3> = [(seen.way, seen.on[0]), (-seen.way, seen.on[1])].into_iter().filter(|(_, on)| *on).map(|(way, _)| way).collect();
-    let way = match shown.as_slice() {
-        [only] => *only,
-        ways => ways.iter().copied().find(|way| through(*way))?,
+    let way = match seen.on {
+        [true, false] => seen.way,
+        [false, true] => -seen.way,
+        [false, false] => return None,
+        // Both are drawn: the one on the side of the axis, as the sheet draws it, that `at_mm` is on.
+        // However close the two lines are on paper, the axis lies between them.
+        [true, true] => {
+            let axis = on.frame.to_paper(c.origin);
+            let (out, at) = (on.frame.to_paper(c.origin + seen.way * c.radius) - axis, at_mm - (on.centre + axis));
+            if solidcraft_kernel::direction_cosine([out.x, out.y, 0.0], [at.x, at.y, 0.0])? > 0.0 { seen.way } else { -seen.way }
+        }
     };
     Some(Outline { seen, way })
 }
