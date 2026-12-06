@@ -1471,7 +1471,7 @@ mod byte_regressions {
 
     type ExpectedOutput = (&'static str, usize, &'static str);
 
-    const EXPECTED_OUTPUTS: [ExpectedOutput; 53] = [
+    const EXPECTED_OUTPUTS: [ExpectedOutput; 54] = [
         ("circle-cutout-shapes.json", 48, "c634654c54b427c376b74eb30facd6c6d4cfa41ad4ae5dd51d3b31afc76ed458"),
         ("circle-two-halves-exact.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
         ("circle-two-halves-arcs.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
@@ -1480,7 +1480,8 @@ mod byte_regressions {
         ("ellipse-exact.dxf", 6052, "067f2525d46c82b8780ea2adcaa5aaea81ea8b818c71bc59e1653e943161715d"),
         ("ellipse-arcs.dxf", 16674, "840afe486860bf12e3fe922e77e61886433b18064ccb53fffbab9bba48e9d7f7"),
         ("cubic-spline-exact.dxf", 6929, "23cb6844af9f0e3f3291ed81b73ef723f81655bfdbaf414ea1046156f583bd9e"),
-        ("cubic-spline-arcs.dxf", 13891, "6f204fc3deea955015b8560fad4aef38e8c4d6273c89893f056051d3caebf7f8"),
+        ("cubic-spline-arcs.dxf", 13552, "5811b66a77a1bfd421ed71db738baed456d13839838a084d6450a52b966d4ecf"),
+        ("cubic-spline-certified-arcs.dxf", 13552, "5811b66a77a1bfd421ed71db738baed456d13839838a084d6450a52b966d4ecf"),
         ("degree-nine-exact.dxf", 6803, "70a55a086e2a7d4feb198174155cbd889cb6aad693a1a0b4af7cd2fba28c5f7a"),
         ("degree-nine-arcs.dxf", 14320, "f2c93d198e789b6c21120dc02ff332510ff1e03884cedd44352a7489b4871296"),
         ("text-outlines-exact.dxf", 13638, "41723dc58a73570726bdbcb260f45f9937d47cc6b1ab6023421755b8d298952a"),
@@ -1531,8 +1532,9 @@ mod byte_regressions {
     // library of CI's Native Linux tests: captured there in the ci profile (tangency-labs/solidcraft Actions run
     // 44139450763, after #5321's nine-decimal numbers). The other 40 are the same
     // on both. Keep exact (length, SHA-256) pairs: no numeric normalization or loose tolerance.
-    const UBUNTU_MATH_OUTPUTS: [ExpectedOutput; 13] = [
-        ("cubic-spline-arcs.dxf", 13889, "8aac166561497530b6bbacfb4130f2640dc1faa4a5780323e2c21b77da85aded"),
+    const UBUNTU_MATH_OUTPUTS: [ExpectedOutput; 14] = [
+        ("cubic-spline-arcs.dxf", 13550, "a8a828d9825d454b05b07a31f2aacbd83a93174acde634ff694131b8595c6398"),
+        ("cubic-spline-certified-arcs.dxf", 13550, "a8a828d9825d454b05b07a31f2aacbd83a93174acde634ff694131b8595c6398"),
         ("degree-nine-arcs.dxf", 14320, "d084dab80a8da5d22f3b61dbe6e5fab94677e14da5eec4bde927a1fd27d31625"),
         ("ellipse-arcs.dxf", 16674, "2042450483bee76a36d2e5b37e3a54511b97efab479a1fce8a0e8b9c220d0331"),
         ("pocket-and-engraved-text-arcs.dxf", 39080, "0732cbc0dc9533c5eb27833ed78ed5db18cf0299d599a8c7cba062017913e41d"),
@@ -1548,14 +1550,14 @@ mod byte_regressions {
     ];
 
     struct BytePins {
-        expected: &'static [ExpectedOutput; 53],
+        expected: &'static [ExpectedOutput; 54],
         next: usize,
         // Every changed case, so one run on a new platform reports its whole set.
         changed: Vec<String>,
     }
 
     impl BytePins {
-        fn new(expected: &'static [ExpectedOutput; 53]) -> Self {
+        fn new(expected: &'static [ExpectedOutput; 54]) -> Self {
             Self { expected, next: 0, changed: Vec::new() }
         }
 
@@ -1631,7 +1633,6 @@ mod byte_regressions {
     #[test]
     #[ignore = "bench for #25225: arc-fitted DXF export and the flat pattern, sampled against proved fits"]
     fn bench_arc_fit_sampled_against_proved() {
-        use solidcraft_kernel::rigor::Rigor;
         let median = |mut ms: Vec<f64>| {
             ms.sort_by(f64::total_cmp);
             ms[ms.len() / 2]
@@ -1643,24 +1644,31 @@ mod byte_regressions {
         let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
         let mut nine = g4_plate();
         for (what, s) in [("cubic spline", &mut spline), ("degree nine", &mut nine), ("text AB", &mut text)] {
-            for (op, flat) in [("DXF export (arcs)", false), ("flat pattern", true)] {
+            for (op, flat) in [("DXF export (arcs)", false), ("flat pattern summary", true)] {
                 let mut line = format!("BENCH {what}, {op}:");
-                for (name, rigor) in [("sampled", Rigor::Fast), ("proved", Rigor::Certified)] {
-                    let mut once = || {
-                        let t = std::time::Instant::now();
-                        solidcraft_kernel::with_rigor(rigor, || {
-                            if flat {
-                                run(s, "sheet.flat_pattern", json!({}));
-                            } else {
-                                export(s, json!({"curves": "arcs"}));
-                            }
-                        });
-                        t.elapsed().as_secs_f64() * 1e3
-                    };
-                    once();
-                    let ms = median((0..11).map(|_| once()).collect());
-                    line.push_str(&format!(" {name} {ms:.3} ms"));
+                // The design's own "Certify geometry", as the application follows it; the two
+                // alternate in every round so the machine's load falls on both alike.
+                let mut once = |on: bool| {
+                    run(s, "document.certify_geometry", json!({"on": on}));
+                    let t = std::time::Instant::now();
+                    solidcraft_kernel::rigor::following_designs(|| {
+                        if flat {
+                            run(s, "sheet.flat_pattern", json!({"summary": true}));
+                        } else {
+                            export(s, json!({"curves": "arcs"}));
+                        }
+                    });
+                    t.elapsed().as_secs_f64() * 1e3
+                };
+                once(false);
+                once(true);
+                let (mut off, mut on) = (Vec::new(), Vec::new());
+                for _ in 0..31 {
+                    off.push(once(false));
+                    on.push(once(true));
                 }
+                let (off, on) = (median(off), median(on));
+                line.push_str(&format!(" sampled {off:.3} ms proved {on:.3} ms ({:+.1} %)", (on / off - 1.0) * 100.0));
                 println!("{line}");
             }
         }
@@ -1694,7 +1702,11 @@ mod byte_regressions {
             ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
         ]);
         assert!(count(&entities(&export(&mut spline, json!({}))), "SPLINE") > 0);
-        modes(&mut capture, "cubic-spline", &mut spline);
+        // As the application exports it with "Certify geometry" off (a new design): the sampled
+        // fit, main's bytes. Certified (the test thread's rigor), the proved fit: the same pieces,
+        // so the same bytes.
+        solidcraft_kernel::rigor::following_designs(|| modes(&mut capture, "cubic-spline", &mut spline));
+        capture.dxf("cubic-spline-certified-arcs", &export(&mut spline, json!({"curves": "arcs"})));
         modes(&mut capture, "degree-nine", &mut g4_plate());
 
         let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
