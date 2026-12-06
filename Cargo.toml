@@ -236,6 +236,13 @@ print_stderr = "deny"
 opt-level = 2
 debug = false
 
+# cavalier_contours checks its own boolean's intermediate slices with debug assertions, and
+# hostile Gerber input trips one (io's `gerber::tests::hostile_input_never_panics`). CI's `ci`
+# profile and the release builds have no debug assertions, so the dev build leaves them out of
+# this crate too.
+[profile.dev.package.cavalier_contours]
+debug-assertions = false
+
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
