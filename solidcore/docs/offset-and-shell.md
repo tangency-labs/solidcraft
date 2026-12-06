@@ -510,10 +510,16 @@ distance there is half that radius, unused by the faces, which take their given 
 (`face::build_local`, `offset_executive/face.rs`); the fold and collapse checks are skipped for it
 (`offset_face_prefix`, `p2.rs`).
 
-Every face is rebuilt and every edge is made again by the mitre, including an edge between two
-faces that did not move, which is the intersection of the same two surfaces again. No path in
-`local_operation.rs` or the executive keeps such an edge as it was; keeping the edges between
-unmoved faces, so the operation changes nothing it does not move, is open.
+Every face is rebuilt, and every edge of a moved face is made again by the mitre. An edge whose
+faces, and every face at its vertices, keep their surfaces is kept as it was: its offset edges keep
+their face's own curves and are not mated again (`keep_unmoved_edges`, `offset_executive/p1.rs`).
+A face whose edges and vertices are all kept and that is not inverted (`is_kept_offset_face`) lies
+on its own surface within its own trims: it is not extended (`extend_result_faces_prefix`, `p2.rs`)
+and not searched for loop gaps or crossing loops (`close_gaps_of_faces` in `step_gaps.rs`,
+`resolve_crossing_loops` in `crossing_loops.rs`), and `restore_kept_edges` puts its edges and trims
+back before the merge. The per-face work of those steps therefore does not grow with the unmoved
+rest of the body, such as the walls of earlier threads in a plate. Copying the faces, the merge and
+the checks before and after the operation still visit every face.
 
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
@@ -814,7 +820,8 @@ local operation.
 - The named `largest` and collapse radius enclosed, not sampled (§4.2).
 - `SheetClass` used: an inverted analytic sheet refused by name (§4.2).
 - `Collapses` mapped through ops with its radius (§4.2).
-- Edges between unmoved faces kept by the local operation (§6).
+- A local operation whose face copy, merge and checks visit only the faces it moves and their
+  neighbours (§6).
 
 ## 10. If you're stuck
 
