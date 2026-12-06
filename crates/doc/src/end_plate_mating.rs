@@ -489,9 +489,23 @@ impl MatingReport {
             }
         }
         let flip = |q: [f64; 2]| [q[0] * src.hand, q[1]];
-        let q = WallQuery { points: Vec::new(), lines: lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(), ..src.query.clone() };
-        let (_, scan) = scan_wall(&src.body, &q, false)?;
-        let lines: Vec<(([f64; 2], [f64; 2]), Vec<WallRun>)> = lines.into_iter().zip(scan.lines).collect();
+        let flipped: Vec<([f64; 2], [f64; 2])> = lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect();
+        // The lines in a share per thread, each share scanned on its own copy of the body (each
+        // line's runs are its own), then in order again.
+        let threads = scan_threads();
+        let shares: Vec<&[([f64; 2], [f64; 2])]> = flipped.chunks(flipped.len().div_ceil(threads).max(1)).collect();
+        let scan_share = |share: &&[([f64; 2], [f64; 2])]| {
+            let q = WallQuery { points: Vec::new(), lines: share.to_vec(), ..src.query.clone() };
+            scan_wall(&src.body, &q, shares.len() > 1).map(|(_, scan)| scan.lines)
+        };
+        let mut runs: Vec<Vec<WallRun>> = Vec::with_capacity(flipped.len());
+        for share in kernel::map_on_threads(&shares, threads, scan_share) {
+            runs.extend(share.flatten()?);
+        }
+        if runs.len() != lines.len() {
+            return None;
+        }
+        let lines: Vec<(([f64; 2], [f64; 2]), Vec<WallRun>)> = lines.into_iter().zip(runs).collect();
         let rough = non_flat(&lines);
         let holes = kind
             .holes

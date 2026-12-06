@@ -92,6 +92,11 @@ fn a_beam_onto_a_column_flange_finds_the_flange_and_its_web_behind() {
     assert!(k.lines.is_empty() && k.holes[1].clearance.is_none());
     let scanned = report.scanned(0).unwrap();
     assert!(!scanned.lines.is_empty() && scanned.lines.len() <= 64);
+    // Scanned in shares side by side, the lines are those of one scan of them all.
+    SERIAL_SCANS.set(true);
+    let one_scan = report.scanned(0).unwrap();
+    SERIAL_SCANS.set(false);
+    assert_eq!(one_scan, scanned);
     assert_eq!(scanned.holes[0].clearance, None);
     // The web (8) and its root radii (8) reach 12 from the middle: the rim at 41 clears it by 29,
     // read along the nearest line, which runs up to half the lines' 5.6 apart off the hole's row.
@@ -907,9 +912,12 @@ fn a_wall_scan_is_given_again_for_the_same_body_and_query_and_asked_again_when_e
     let (moved, _) = report(&mut model, &doc);
     assert_eq!(WALL_SCANS.get(), 3);
     assert_eq!(moved.kinds.len(), 1);
-    // The editor's scan lines: asked once, then given again.
+    // The editor's scan lines: asked once, then given again (one after another here, so they
+    // are counted on this thread).
+    SERIAL_SCANS.set(true);
     let lines = moved.scanned(0).unwrap();
     assert_eq!(WALL_SCANS.get(), 4);
     assert_eq!(moved.scanned(0).unwrap(), lines);
     assert_eq!(WALL_SCANS.get(), 4);
+    SERIAL_SCANS.set(false);
 }
