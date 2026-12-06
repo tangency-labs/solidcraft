@@ -3,7 +3,7 @@
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::tess::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
@@ -342,7 +342,7 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use solidcore_record::{Plane, Vec2};
+    use cad_values::{Plane, Vec2};
 
     use super::*;
     use solidcraft_geom::tess::EvaluateMesh as _;
@@ -417,7 +417,7 @@ mod tests {
     /// when it was set up, its record (a solidcore box's) only if asked.
     #[derive(Debug)]
     struct HeldBox {
-        record: solidcore_record::brep::Brep,
+        record: solidcraft_kernel::api::record::brep::Brep,
         mesh: kernel::api::HeldMesh,
         bounds: [[f64; 3]; 2],
         counts: (usize, usize),
