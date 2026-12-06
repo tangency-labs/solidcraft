@@ -46,7 +46,26 @@ use std::collections::HashMap;
 /// that the window opens on the device the runtime made: the same features and limits the window
 /// would have asked of its own device, on Vulkan. On an error `options` is as it was.
 pub fn open(options: &mut egui_wgpu::WgpuConfiguration) -> Result<Vr, solidcraft_xr::Error> {
-    let egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_setup else {
+    let Connected { session, runtime, headset, setup, .. } = connect(options)?;
+    let window_setup = std::mem::replace(options, setup);
+    Ok(Vr { session: Some(session), runtime, headset, window_setup: Some(window_setup), ..Vr::blank(Status::Waiting) })
+}
+
+/// A session on a new device of the VR runtime's ([`connect`]).
+struct Connected {
+    session: solidcraft_xr::Session,
+    runtime: String,
+    headset: String,
+    /// The window's setup, changed to draw on the session's device.
+    setup: egui_wgpu::WgpuConfiguration,
+    /// The session's device.
+    device: wgpu::Device,
+}
+
+/// Connect to the VR runtime and open a session with the controllers on a device the runtime
+/// makes with the features and limits `window` (a setup that makes its own device) asks for.
+fn connect(window: &egui_wgpu::WgpuConfiguration) -> Result<Connected, solidcraft_xr::Error> {
+    let egui_wgpu::WgpuSetup::CreateNew(setup) = &window.wgpu_setup else {
         return Err(solidcraft_xr::Error::Unsupported("the window already has a graphics device".into()));
     };
     let describe = setup.device_descriptor.clone();
@@ -58,6 +77,8 @@ pub fn open(options: &mut egui_wgpu::WgpuConfiguration) -> Result<Vr, solidcraft
         log::warn!("VR: no controllers: {e}");
         solidcraft_engine::note!("SolidCraft VR: no controllers: {e}");
     }
+    let device = gpu.device.clone();
+    let mut options = window.clone();
     options.wgpu_setup = egui_wgpu::WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting {
         instance: gpu.instance,
         adapter: gpu.adapter,
@@ -69,13 +90,20 @@ pub fn open(options: &mut egui_wgpu::WgpuConfiguration) -> Result<Vr, solidcraft
     solidcraft_engine::note!("SolidCraft VR: the real room (passthrough) is {}offered by the VR software", if passthrough { "" } else { "not " });
     // The headset's frames set the pace; waiting for the monitor's too would halve it.
     options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
-    Ok(Vr { session: Some(session), runtime: name, headset, ..Vr::blank(Status::Waiting) })
+    Ok(Connected { session, runtime: name, headset, setup: options, device })
 }
 
 /// VR for one run.
 pub struct Vr {
     /// The session, until it ends. Dropped before the window's device (`App` goes first).
     session: Option<solidcraft_xr::Session>,
+    /// The window's setup as it was before VR made the window's device ([`open`]): a new device
+    /// after a loss is made with it when VR gives none ([`Vr::device_lost`]). `None`: VR never
+    /// made the window's device.
+    window_setup: Option<egui_wgpu::WgpuConfiguration>,
+    /// The device of a session opened after the window's device was lost ([`Vr::device_lost`]),
+    /// until the window has its new one ([`Vr::device_recreated`]): nothing is drawn till then.
+    awaiting: Option<wgpu::Device>,
     /// What draws the session's pictures, made once the viewport's pipelines are in use.
     gpu: Option<Gpu>,
     runtime: String,
@@ -312,6 +340,8 @@ impl Vr {
     fn blank(status: Status) -> Vr {
         Vr {
             session: None,
+            window_setup: None,
+            awaiting: None,
             gpu: None,
             runtime: String::new(),
             headset: String::new(),
@@ -390,7 +420,11 @@ impl Vr {
             session.request_exit();
         }
         app.services.vr_connected = self.session.is_some();
-        if self.session.is_some() {
+        if self.awaiting.is_some() {
+            // The window still draws on the lost device: nothing for the new session till it has
+            // the new one.
+            app.viewport.stereo.on = false;
+        } else if self.session.is_some() {
             if let Err(error) = self.step(app, ctx, rs, ui_ran) {
                 log::warn!("VR: {error}");
                 solidcraft_engine::note!("SolidCraft VR: stopped: {error}");
@@ -424,6 +458,76 @@ impl Vr {
         self.source = None;
         if self.status == Status::Running || self.status == Status::Waiting {
             self.status = Status::Ended;
+        }
+    }
+
+    /// The window's device was lost (`device_recovery`). The session is on it and can't move to
+    /// another, so it goes, with everything made for it. Unless the window goes on with the
+    /// software renderer (`software`), a new session is opened on a new device of the VR
+    /// runtime's, which the window then draws with too, and the model is placed in front again.
+    /// What the window's new device is made with: the new session's setup, else the window's own;
+    /// the window's own alone when VR is not open again; `None` when VR never made the window's
+    /// device (it is made as the lost one was).
+    pub fn device_lost(&mut self, app: &mut SolveApp, software: bool) -> Option<crate::device_recovery::Instead> {
+        self.device_lost_with(app, software, connect)
+    }
+
+    /// [`Vr::device_lost`], with `connect` opening the new session.
+    fn device_lost_with(
+        &mut self,
+        app: &mut SolveApp,
+        software: bool,
+        connect: impl FnOnce(&egui_wgpu::WgpuConfiguration) -> Result<Connected, solidcraft_xr::Error>,
+    ) -> Option<crate::device_recovery::Instead> {
+        use crate::device_recovery::Instead;
+        let window = self.window_setup.clone()?;
+        // A session was open (it may wait for the headset): `close` ends it as `Ended`.
+        let was_open = matches!(self.status, Status::Running | Status::Waiting);
+        self.close(app);
+        self.awaiting = None;
+        // What the old session handed out and where it placed the model: a new session has a
+        // room and controller models of its own.
+        self.models.clear();
+        self.model_reader = controllers::Reader::default();
+        self.transform = None;
+        if !was_open {
+            return Some(Instead { first: window, then: None });
+        }
+        if software {
+            log::warn!("VR: the graphics device was lost; VR ends, the window goes on with the software renderer");
+            solidcraft_engine::note!("SolidCraft VR: stopped: the graphics device was lost and the software renderer takes over");
+            self.status = Status::Failed(Reason::Software);
+            return Some(Instead { first: window, then: None });
+        }
+        match connect(&window) {
+            Ok(Connected { session, runtime, headset, setup, device }) => {
+                solidcraft_engine::note!("SolidCraft VR: the graphics device was lost; a new session on a new device");
+                self.session = Some(session);
+                self.runtime = runtime;
+                self.headset = headset;
+                self.awaiting = Some(device);
+                self.status = Status::Waiting;
+                Some(Instead { first: setup, then: Some(window) })
+            }
+            Err(error) => {
+                log::warn!("VR: the graphics device was lost and VR could not open again: {error}");
+                solidcraft_engine::note!("SolidCraft VR: stopped: the graphics device was lost and VR could not open again: {error}");
+                self.status = Status::Failed(Reason::of(&error));
+                Some(Instead { first: window, then: None })
+            }
+        }
+    }
+
+    /// The window has a new device after a loss (`device_recovery`): the session opened for it
+    /// is drawn from now on, unless the window got another one (its own setup or the software
+    /// renderer's, when the session's device gave it none); then the session ends.
+    pub fn device_recreated(&mut self, app: &mut SolveApp, device: &wgpu::Device) {
+        let Some(awaited) = self.awaiting.take() else { return };
+        if awaited != *device {
+            log::warn!("VR: the window could not draw on the VR software's new device; VR ends");
+            solidcraft_engine::note!("SolidCraft VR: stopped: the window could not draw on the VR software's new device");
+            self.close(app);
+            self.status = Status::Failed(Reason::DeviceLost);
         }
     }
 
@@ -469,8 +573,9 @@ impl Vr {
             return Err(solidcraft_xr::Error::Unsupported("the 3D view could not be set up on this graphics card".into()));
         }
         // Not before the viewport's pipelines are in use: they compile on a thread of their own,
-        // and the runtime shares the device's queue from its first frame.
-        if app.viewport.gpu.is_none() {
+        // and the runtime shares the device's queue from its first frame. After a lost device the
+        // old ones stay until the new device's are in (`gpu_preparing`).
+        if app.viewport.gpu.is_none() || app.viewport.gpu_preparing {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             return Ok(());
         }
@@ -2614,6 +2719,9 @@ pub enum Reason {
     NoHeadset,
     /// The VR software cannot share pictures with a Vulkan app.
     NoVulkan,
+    /// The graphics device was lost, and the window could not draw on a new one of the VR
+    /// software's.
+    DeviceLost,
     /// Anything else, in the runtime's or the device's own words.
     Other(String),
 }
@@ -2641,6 +2749,7 @@ impl Reason {
             Reason::NoRuntime => tr("vr.reason_no_runtime").to_string(),
             Reason::NoHeadset => tr("vr.reason_no_headset").to_string(),
             Reason::NoVulkan => tr("vr.reason_no_vulkan").to_string(),
+            Reason::DeviceLost => tr("vr.reason_device_lost").to_string(),
             Reason::Other(words) => words.clone(),
         }
     }
@@ -2694,7 +2803,7 @@ mod tests {
         assert!(matches!(&other, Reason::Other(words) if words.contains("[37, 44]")), "{other:?}");
         assert!(other.text().contains("[37, 44]"), "the runtime's own words are passed on");
         // Each known reason has words of its own in the catalog.
-        let known = [Reason::Software, Reason::NoLoader, Reason::NoRuntime, Reason::NoHeadset, Reason::NoVulkan];
+        let known = [Reason::Software, Reason::NoLoader, Reason::NoRuntime, Reason::NoHeadset, Reason::NoVulkan, Reason::DeviceLost];
         let texts: std::collections::BTreeSet<String> = known.iter().map(Reason::text).collect();
         assert_eq!(texts.len(), known.len(), "{texts:?}");
     }
@@ -2975,6 +3084,60 @@ mod tests {
         assert_eq!(h.app.docs.closing, None, "no question on the desktop");
         assert!(h.app.session.path.is_none() && h.app.session.is_dirty());
         assert_eq!((h.app.session.uid, h.app.session.revision), (uid, revision), "the same design, unchanged");
+    }
+
+    /// A window setup told apart by its present mode.
+    fn window_setup(mode: wgpu::PresentMode) -> egui_wgpu::WgpuConfiguration {
+        let mut config = egui_wgpu::WgpuConfiguration::default();
+        config.surface.present_mode = mode;
+        config
+    }
+
+    /// A lost device VR did not make is made again as it was: VR has nothing to say about it.
+    #[test]
+    fn a_lost_device_vr_did_not_make_is_left_to_the_window() {
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        let mut vr = Vr::off(solidcraft_xr::Found::Ready);
+        assert!(vr.device_lost_with(&mut h.app, false, |_| panic!("VR was off: nothing to open")).is_none());
+        assert_eq!(vr.status(), &Status::Off(solidcraft_xr::Found::Ready));
+        let mut vr = Vr::failed(Reason::NoHeadset);
+        assert!(vr.device_lost_with(&mut h.app, false, |_| panic!("VR never started")).is_none());
+        assert_eq!(vr.status(), &Status::Failed(Reason::NoHeadset));
+    }
+
+    /// When VR made the lost device, the window's own setup stands in for it: with no session
+    /// open nothing is opened, with the software renderer next VR ends and says so, and a
+    /// session that can't open again says why. Each time nothing is left waiting for the new
+    /// device, and the model is placed in front again by the next session.
+    #[test]
+    fn a_lost_vr_device_falls_back_to_the_windows_own_setup() {
+        use wgpu::PresentMode::{Fifo, Mailbox};
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        let own = |vr: &Vr| vr.window_setup.as_ref().map(|c| c.surface.present_mode);
+        let made = |instead: Option<crate::device_recovery::Instead>| {
+            let instead = instead.expect("VR made the device: it names the new one");
+            (instead.first.surface.present_mode, instead.then.map(|c| c.surface.present_mode))
+        };
+        // The session had ended before: the window's own setup, and the end stays.
+        let mut vr = Vr { window_setup: Some(window_setup(Mailbox)), ..Vr::blank(Status::Ended) };
+        assert_eq!(made(vr.device_lost_with(&mut h.app, false, |_| panic!("VR had ended: not opened again"))), (Mailbox, None));
+        assert_eq!(vr.status(), &Status::Ended);
+        // The software renderer takes over: VR can't draw there.
+        let mut vr = Vr { window_setup: Some(window_setup(Mailbox)), ..Vr::blank(Status::Running) };
+        h.app.viewport.stereo.on = true;
+        assert_eq!(made(vr.device_lost_with(&mut h.app, true, |_| panic!("no VR on the software renderer"))), (Mailbox, None));
+        assert_eq!(vr.status(), &Status::Failed(Reason::Software));
+        assert!(!h.app.viewport.stereo.on, "the window stops drawing for the headset");
+        // The VR software can't open a session again: it says why.
+        let mut vr = Vr { window_setup: Some(window_setup(Fifo)), ..Vr::blank(Status::Waiting) };
+        let failed = vr.device_lost_with(&mut h.app, false, |window| {
+            assert_eq!(window.surface.present_mode, Fifo, "opened with the window's own setup");
+            Err(solidcraft_xr::Error::NoHeadset("XR_ERROR_FORM_FACTOR_UNAVAILABLE".into()))
+        });
+        assert_eq!(made(failed), (Fifo, None), "the window's own, then the software renderer");
+        assert_eq!(vr.status(), &Status::Failed(Reason::NoHeadset));
+        assert!(vr.awaiting.is_none() && vr.session.is_none() && vr.transform.is_none());
+        assert_eq!(own(&vr), Some(Fifo), "kept for the next loss");
     }
 
     /// The headset taken off (the session waiting) lets go of everything as ending the session

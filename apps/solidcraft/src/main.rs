@@ -831,16 +831,15 @@ impl App {
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.lost_at.is_none() && g.lost.is_lost()) else { return };
         let reason = gpu.lost.reason().unwrap_or_default();
         let oom = device_lost::is_out_of_memory(Some(&reason));
-        // A VR session is on the lost device too and can't move to a new one: close and start
-        // again, as a loss did before the runner made new devices.
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        let vr_session = self.vr.as_ref().is_some_and(vr::Vr::has_session);
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        let vr_session = false;
         // On our own runner, once the app is up: a new device for the same windows, and the app
         // keeps everything (`device_recovery`).
-        if self.up && self.recovery.available() && !vr_session {
-            let software = self.recovery.lost();
+        if self.up && self.recovery.available() {
+            // VR made the lost device: its session goes with it, and it names what the new one
+            // is made with (a new session's device, else the window's own setup).
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            let software = self.recovery.lost(|software| self.vr.as_mut().and_then(|vr| vr.device_lost(&mut self.solve, software)));
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            let software = self.recovery.lost(|_| None);
             log::error!("graphics: the device was lost ({reason}); making a new one (loss {} this session)", self.recovery.losses);
             solidcraft_engine::note!("SolidCraft graphics: the device was lost ({reason}); making a new one, software {software}");
             // No crash: the session goes on and nothing closed. The loss is still kept, as a report
@@ -895,6 +894,11 @@ impl App {
             self.watch_device();
             return;
         };
+        // A VR session opened for the new device goes on only if the window got that device.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if let Some(vr) = &mut self.vr {
+            vr.device_recreated(&mut self.solve, &rs.device);
+        }
         let software = self.recovery.on_software || rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu;
         // The fallback (the software renderer) may be what was made.
         self.recovery.on_software = software;

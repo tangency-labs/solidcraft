@@ -182,6 +182,17 @@ would have asked for, wraps both for wgpu (`wgpu-hal`'s `from_raw` constructors)
 to eframe as an existing device. The window, the viewport and the headset then share one device,
 and the model is uploaded once.
 
+### A lost device
+
+When the graphics driver resets, the window's own runner makes a new device in place
+(`device_recovery`) instead of closing and starting again. The VR session lives on the lost device
+and can't move, so `Vr::device_lost` ends it, opens a new session on a new device of the
+runtime's, and has the window made on that one; the model is placed in front of the user again.
+When the runtime can't open a session again, or the window can't draw on its device, VR ends and
+says why, and the window goes on with its own setup. After the third loss in a run the window
+moves to the software renderer, where VR does not run. A loss before the app is up, or with no
+device to be had at all, still closes and starts again.
+
 Those calls have no safe API. They are in `crates/xr/src/session/interop.rs`, one function each
 with its `SAFETY` note, and so are the controllers' models (`XR_EXT_render_model`), which the
 `openxr` crate does not wrap, in its child `interop/render_models.rs`; the rest of the crate
