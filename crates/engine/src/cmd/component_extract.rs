@@ -20,8 +20,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState};
 
 use super::{
@@ -1628,8 +1628,7 @@ fn bring_history(
     }
     t.refresh();
     let path = t.doc.first_path(comp);
-    let origin =
-        crate::cmd::component_clone::Source { doc: &part.doc, model: &part.model, pending_moves: part.uncaptured_moves(), other_design: true };
+    let origin = crate::cmd::component_clone::Source::other_design(&part);
     let (mut next, copy, copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
     let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     super::move_features_to(next.doc_mut(), &new_ids, at);
