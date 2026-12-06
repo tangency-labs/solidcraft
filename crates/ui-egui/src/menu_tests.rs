@@ -2044,11 +2044,11 @@ fn double_click_on_a_body_row_renames_it_in_the_row() {
     assert!(h.app.session.model.state().body("Base").is_some());
 }
 
-/// #25147: renaming one body to a name another body has is refused, as before; with "Number a body
-/// name that is already taken" on, it takes the next free number, as several bodies renamed at
-/// once do, so bodies can be named after their filament one after another.
+/// #25147: renaming one body to a name another body has takes the next free number, as several
+/// bodies renamed at once do (#12341), so bodies can be named after their filament one after
+/// another.
 #[test]
-fn renaming_a_body_to_a_taken_name_numbers_it_when_the_preference_is_on() {
+fn renaming_a_body_to_a_taken_name_numbers_it() {
     let mut h = crate::scenario::Harness::new();
     for (i, name) in ["White", "A", "B"].into_iter().enumerate() {
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20.0 * i as f64, 0, 0], "body_name": name})).unwrap();
@@ -2062,11 +2062,6 @@ fn renaming_a_body_to_a_taken_name_numbers_it_when_the_preference_is_on() {
         context_menu::start_rename(&mut h.app, context_menu::RenameWhat::Body(body.into()), pos2(300.0, 200.0));
         context_menu::finish_rename(&mut h.app, Some("White"), true)
     };
-    assert!(!h.app.preferences.browser_number_body_names, "off by default");
-    assert!(rename(&mut h, "A").is_err(), "a taken name is refused");
-    assert_eq!(names(&h), ["A", "B", "White"]);
-
-    h.app.preferences.browser_number_body_names = true;
     rename(&mut h, "A").unwrap();
     rename(&mut h, "B").unwrap();
     assert_eq!(names(&h), ["White", "White (2)", "White (3)"]);

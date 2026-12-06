@@ -3817,14 +3817,11 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         return Ok(());
     }
     let result = match &r.what {
-        // With "Number a taken body name" on, one body goes the way several do: a name another
-        // body has becomes the next free `name (2)`, `name (3)`… (#25147).
-        RenameWhat::Body(old) if app.preferences.browser_number_body_names => {
-            app.run_heavy("body.rename", json!({ "bodies": [old], "name": name })).map(|_| ())
-        }
         RenameWhat::Body(old) => {
-            // The command renames the body where it is hidden or locked too.
-            app.run_heavy("body.rename", json!({ "body": old, "name": name })).map(|_| ())
+            // One body goes the way several do: a name another body has becomes the next free
+            // `name (2)`, `name (3)`… (#25147, #12341). The command renames the body where it is
+            // hidden or locked too.
+            app.run_heavy("body.rename", json!({ "bodies": [old], "name": name })).map(|_| ())
         }
         RenameWhat::Bodies(list) => app.run_heavy("body.rename", json!({ "bodies": list, "name": name })).map(|_| ()),
         RenameWhat::Feature(f) => app.run("timeline.rename", json!({ "feature": f, "name": name })).map(|_| ()),
