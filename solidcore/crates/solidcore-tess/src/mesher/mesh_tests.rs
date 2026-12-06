@@ -16,7 +16,7 @@ use solidcore::Vec3;
 
 use crate::vec::VecExt as _;
 
-use super::{Lenient, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use super::{Lenient, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, dearest, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
 use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
@@ -944,7 +944,7 @@ fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
         let plan = plan_face(0, "rational spline", &face, std::slice::from_ref(&l), &rules, (h, speed), 3.6e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
         let fp = match plan {
             Ok(Planned::Face(fp)) => fp,
-            Ok(Planned::Split(_)) => panic!("before {before}, after {after}: sides split though they are kept"),
+            Ok(Planned::Split(..)) => panic!("before {before}, after {after}: sides split though they are kept"),
             Err(why) => panic!("before {before}, after {after}: {why:?}"),
         };
         assert!(!fp.triangles.is_empty());
@@ -992,7 +992,7 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
     let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let fp = match plan {
         Ok(Planned::Face(fp)) => fp,
-        Ok(Planned::Split(sides)) => panic!("the sliver asked for {} sides split", sides.len()),
+        Ok(Planned::Split(sides, _)) => panic!("the sliver asked for {} sides split", sides.len()),
         Err(why) => panic!("the sliver is meshed, not refused: {why:?}"),
     };
     assert_eq!(fp.face, 7);
@@ -1159,4 +1159,20 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
     assert_eq!(ring_hits(&below, &[[-0.1, 0.2], [1.1, 0.2], [0.5, -0.1]], [0.5, 1.0]).len(), 2, "a hole reaching over the ring");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, f64::NAN]).is_empty(), "no pole side: no split");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, 0.0]).is_empty(), "the pole on the ring line: no split");
+}
+
+/// A face of many triangles waits while faces of far fewer split their sides, and is planned
+/// once they settle; faces of a like cost, or all of a few triangles, never wait, and the
+/// cheapest face is always planned. Costs are triangles: a face of 140 000 beside the four
+/// sides of a thin plate (2 000 and 300) is past the first step up of more than 8 times
+/// (140 000 > 8 · max(2 000, 4 096) = 32 768); 30 000 beside 5 000 is not (30 000 ≤ 40 000).
+#[test]
+fn a_far_dearer_face_waits_while_the_rest_split() {
+    let cost = [140_000, 2_000, 300, 2_000, 300, 30_000, 5_000];
+    assert_eq!(dearest(&[0, 1, 2, 3, 4], &cost), vec![0]);
+    assert_eq!(dearest(&[0], &cost), Vec::<usize>::new(), "alone it is planned");
+    assert_eq!(dearest(&[5, 6], &cost), Vec::<usize>::new(), "a like cost never waits");
+    assert_eq!(dearest(&[1, 2, 4], &cost), Vec::<usize>::new(), "few triangles never wait");
+    assert_eq!(dearest(&[0, 1, 6], &cost), vec![0], "only the faces past the step up wait");
+    assert_eq!(dearest(&[], &cost), Vec::<usize>::new());
 }

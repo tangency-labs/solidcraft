@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use solidcore::Vec3;
 
 use super::size::{SizeAt, Turn};
-use spade::handles::FixedVertexHandle;
+use spade::handles::{FixedFaceHandle, FixedVertexHandle, InnerTag};
 use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Intersection, LineIntersectionIterator, Point2, PositionInTriangulation, RefinementParameters,
     Triangulation,
@@ -1293,7 +1293,15 @@ fn refine_sag(
             .fold(0.0, f64::max),
         _ => 0.0,
     };
-    for _ in 0..SAG_ROUNDS {
+    // The triangles a round looks at: the first, every one in the region; a later one, those an
+    // insertion of the round before made (each has the inserted point for a corner, a point in
+    // the region, and the cavity it was made in is bounded by constraints, so they lie in the
+    // region too) and those that asked for a point last round and are still there. Every other
+    // triangle passed before and is unchanged, so the rounds find what looking at every
+    // triangle would, without flooding the region and walking the whole face each round.
+    let mut inserted: Vec<FixedVertexHandle> = Vec::new();
+    let mut failed: Vec<[FixedVertexHandle; 3]> = Vec::new();
+    for round in 0..SAG_ROUNDS {
         // `(point, located)`: `located` is true when `point` was already checked off the boundary.
         let mut todo: Vec<(Point2<f64>, bool)> = Vec::new();
         let mut at = |h: FixedVertexHandle, p: Point2<f64>| {
@@ -1302,11 +1310,43 @@ fn refine_sag(
                 (sag.eval)(q[0], q[1])
             })
         };
-        let region = region(cdt, slits);
-        for face in cdt.inner_faces() {
-            if !region.get(face.index()).copied().unwrap_or(false) {
-                continue;
+        let looked: Vec<FixedFaceHandle<InnerTag>> = if round == 0 {
+            let region = region(cdt, slits);
+            cdt.inner_faces()
+                .filter(|f| region.get(f.index()).copied().unwrap_or(false))
+                .map(|f| f.fix())
+                .collect()
+        } else {
+            let mut seen = crate::hash::BitsSet::<usize>::default();
+            let mut out = Vec::new();
+            let star = |v: FixedVertexHandle| {
+                cdt.vertex(v)
+                    .out_edges()
+                    .filter_map(|e| e.face().as_inner().map(|f| f.fix()))
+            };
+            for &v in &inserted {
+                for f in star(v) {
+                    if seen.insert(f.index()) {
+                        out.push(f);
+                    }
+                }
             }
+            for &[a, b, c] in &failed {
+                let found = star(a).find(|&f| {
+                    let vs = cdt.face(f).vertices().map(|x| x.fix());
+                    vs.contains(&b) && vs.contains(&c)
+                });
+                if let Some(f) = found
+                    && seen.insert(f.index())
+                {
+                    out.push(f);
+                }
+            }
+            out
+        };
+        inserted.clear();
+        failed.clear();
+        for face in looked.into_iter().map(|f| cdt.face(f)) {
             let vs = face.vertices();
             let mut key = [
                 vs[0].fix().index(),
@@ -1349,6 +1389,7 @@ fn refine_sag(
                 // of its inner edges instead.
                 let cm = spade::mitigate_underflow(c);
                 let on_boundary = matches!(cdt.locate(cm), PositionInTriangulation::OnEdge(e) if cdt.is_constraint_edge(e.as_undirected()));
+                failed.push(vs.map(|v| v.fix()));
                 if !on_boundary {
                     todo.push((cm, true));
                     continue;
@@ -1389,7 +1430,9 @@ fn refine_sag(
                     any_edge_split = true;
                 }
             }
-            if !any_edge_split {
+            if any_edge_split {
+                failed.push(vs.map(|v| v.fix()));
+            } else {
                 passed.insert(key);
             }
         }
@@ -1415,7 +1458,8 @@ fn refine_sag(
             {
                 continue;
             }
-            if cdt.insert(p).is_ok() {
+            if let Ok(v) = cdt.insert(p) {
+                inserted.push(v);
                 added += 1;
             }
         }
@@ -1456,7 +1500,6 @@ fn region(
     cdt: &Cdt,
     slits: &std::collections::HashSet<(FixedVertexHandle, FixedVertexHandle)>,
 ) -> Vec<bool> {
-    use spade::handles::{FixedFaceHandle, InnerTag};
     let counts = |e: spade::handles::DirectedEdgeHandle<'_, _, _, _, _>| {
         let [a, b] = e.vertices().map(|v| v.fix());
         e.is_constraint_edge()

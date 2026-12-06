@@ -172,10 +172,41 @@ pub(crate) enum Sides {
 /// planning the faces of those edges again.
 const MAX_SPLIT_ROUNDS: usize = 16;
 
-/// A face planned: its plan, or on the mesh path the boundary sides its shaping split.
+/// How many times dearer to plan than every face planned before it a face is, by the triangles
+/// of its last mesh, to wait while those faces still split sides ([`dearest`]).
+const DEARER: usize = 8;
+
+/// Fewer triangles than any face is counted as having, so that only a face of many more than
+/// this waits ([`dearest`]).
+const FEW_TRIANGLES: usize = 4096;
+
+/// The faces of `todo` (sorted) that wait this round, sorted: the mesh path plans a face again
+/// whenever an edge of it takes nodes, and a face of many triangles beside narrow ones that split
+/// their sides round after round (the sides of a thin plate under a relief) would be meshed again
+/// each round, for a split that soon moves again. By the triangles of their last meshes (`cost`),
+/// the faces past the first step up of more than [`DEARER`] times (counting a face of fewer than
+/// [`FEW_TRIANGLES`] as that many) wait; the cheapest face never does, so each round plans one.
+fn dearest(todo: &[usize], cost: &[usize]) -> Vec<usize> {
+    let of = |fi: &usize| cost.get(*fi).copied().unwrap_or(0);
+    let mut by: Vec<usize> = todo.to_vec();
+    by.sort_by_key(of);
+    let cut = by
+        .windows(2)
+        .position(|w| match w {
+            [a, b] => of(b) > DEARER.saturating_mul(of(a).max(FEW_TRIANGLES)),
+            _ => false,
+        })
+        .map_or(by.len(), |i| i + 1);
+    let mut out = by.split_off(cut);
+    out.sort_unstable();
+    out
+}
+
+/// A face planned: its plan, or on the mesh path the boundary sides its shaping split and the
+/// triangles of the mesh it split them on (none where it split them before meshing).
 pub(crate) enum Planned {
     Face(FacePlan),
-    Split(Vec<SplitSide>),
+    Split(Vec<SplitSide>, usize),
 }
 
 /// A boundary side the mesh path's shaping split: its two end points (the shared edge nodes, in
@@ -385,7 +416,8 @@ fn plan_with_stations(
     };
     // Every face once; on the mesh path, the boundary sides a face's shaping splits are put on
     // their edges as nodes, and every face of those edges is planned again, until none splits
-    // one (or the rounds run out, when the faces left keep their sides whole and are named).
+    // one (or the rounds run out, when the faces left keep their sides whole and are named). A
+    // face far dearer to mesh than the rest waits while they split ([`dearest`]).
     let shape = match purpose {
         Purpose::Mesh(shape) => Some(shape),
         Purpose::Display => None,
@@ -396,8 +428,19 @@ fn plan_with_stations(
     let mut kept = vec![false; faces.len()];
     let mut capped = vec![false; faces.len()];
     let mut todo: Vec<usize> = (0..faces.len()).collect();
+    // The triangles of each face's last mesh: what planning it again costs.
+    let mut cost = vec![0usize; faces.len()];
+    // The faces far dearer to plan again than the rest, waiting while the rest still split sides.
+    let mut waiting: Vec<usize> = Vec::new();
     for round in 0..=MAX_SPLIT_ROUNDS {
         let last = round == MAX_SPLIT_ROUNDS;
+        todo.append(&mut waiting);
+        todo.sort_unstable();
+        todo.dedup();
+        if !last {
+            waiting = dearest(&todo, &cost);
+            todo.retain(|fi| waiting.binary_search(fi).is_err());
+        }
         let done = crate::par::map(
             "face tessellation",
             &todo,
@@ -426,9 +469,19 @@ fn plan_with_stations(
             std::collections::BTreeMap::new();
         let mut again: Vec<usize> = Vec::new();
         for (&fi, r) in todo.iter().zip(done) {
+            let made = match &r {
+                Ok((Planned::Face(fp), _)) => fp.triangles.len(),
+                Ok((Planned::Split(_, made), _)) => *made,
+                Err(_) => 0,
+            };
+            if let Some(c) = cost.get_mut(fi)
+                && made > 0
+            {
+                *c = made;
+            }
             let r = match r {
                 Ok((Planned::Face(fp), s)) => Ok((fp, s)),
-                Ok((Planned::Split(sides), _)) => {
+                Ok((Planned::Split(sides, _), _)) => {
                     let on = faces
                         .get(fi)
                         .map_or_else(Vec::new, |f| on_edges(f, &nodes, &sides));
@@ -596,9 +649,10 @@ fn plan_with_stations(
         lost.sort_unstable();
         lost.dedup();
         again.retain(|fi| lost.binary_search(fi).is_err());
+        waiting.retain(|fi| lost.binary_search(fi).is_err());
         again.sort_unstable();
         again.dedup();
-        if again.is_empty() {
+        if again.is_empty() && waiting.is_empty() {
             break;
         }
         todo = again;
@@ -3233,7 +3287,7 @@ fn plan_face(
                 .flatten()
                 .collect();
             if !far.is_empty() {
-                return Ok(Planned::Split(far));
+                return Ok(Planned::Split(far, 0));
             }
         }
         let (mut nodes, mut pos): (Vec<[f64; 2]>, Vec<Vec3>) = (uvs.clone(), fixed.clone());
@@ -3413,7 +3467,7 @@ fn plan_face(
                         })
                     })
                     .collect();
-                return Ok(Planned::Split(sides));
+                return Ok(Planned::Split(sides, tris.len()));
             }
             shape::Shaped::Done(more) => {
                 for l in more {
