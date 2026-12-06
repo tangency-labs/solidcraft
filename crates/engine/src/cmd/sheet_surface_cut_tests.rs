@@ -237,6 +237,44 @@ fn a_round_in_an_inside_corner_of_a_cut_out_is_an_arc_of_the_cut_out() {
     }
 }
 
+/// Through-thickness rounds in a cutout ending on the bend's tangent line stay in the flat
+/// panel. Each round puts back the part of a square outside a quarter circle (#27298).
+#[test]
+fn rounds_in_a_cutout_ending_at_a_bend_line_stay_in_the_panel() {
+    let mut s = session();
+    rule(&mut s, "R2", T, 0.44, 2.0, T);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [{"point": [0, 30, T]}], "height": 20, "angle": 90}));
+    let before_cut = exact_volume(&s);
+    engrave(&mut s, "Cutout", T, [-10.0, 16.0], [10.0, 26.0], T, true);
+    let radius = 3.0;
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 16, 1], [-10, 16, 1]], "radius": radius, "name": "RoundsAway"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 26, 1], [-10, 26, 1]], "radius": radius, "name": "RoundsAtBend"}));
+
+    let want = before_cut - 20.0 * 10.0 * T + 4.0 * radius * radius * (1.0 - PI / 4.0) * T;
+    let check = |s: &mut Session| {
+        let got = exact_volume(s);
+        assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
+        let pattern = flat(s);
+        let arcs: Vec<_> = pattern["cutout_shapes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|shape| shape["segments"].as_array().into_iter().flatten())
+            .filter_map(|segment| segment["arc"]["sweep_deg"].as_f64())
+            .collect();
+        assert_eq!(arcs.len(), 4, "{arcs:?}");
+        assert!(arcs.iter().all(|sweep| (sweep.abs() - 90.0).abs() < 1e-6), "{arcs:?}");
+    };
+    check(&mut s);
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    check(&mut s);
+}
+
 /// A round in an inside corner of a cut-out that widens through the sheet (a variable radius)
 /// gives material back with walls not square to the sheet: refused, and the sheet stays as it was.
 #[test]
