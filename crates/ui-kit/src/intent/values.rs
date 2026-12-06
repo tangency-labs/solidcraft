@@ -5,8 +5,8 @@ use super::{Presenter, widget_id};
 use crate::BackingTooltipExt as _;
 use egui::{Response, Ui, accesskit::Role};
 
-fn value_row<R>(ui: &mut Ui, id: &NodeId, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    crate::row(ui, title, |ui| ui.scope_builder(egui::UiBuilder::new().scope_id(widget_id(id).with("value")), add).inner)
+fn value_row<R>(ui: &mut Ui, id: egui::Id, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    crate::row(ui, title, |ui| ui.scope_builder(egui::UiBuilder::new().scope_id(id.with("value")), add).inner)
 }
 
 fn display(value: &ValueData) -> String {
@@ -61,7 +61,7 @@ impl Presenter<'_> {
             (ValueType::Color, ValueData::Color([r, g, b, a])) => {
                 let mut rgb = [*r, *g, *b];
                 let mut opacity = f64::from(*a) / 255.0;
-                let response = value_row(ui, id, label, |ui| crate::color_field_with_opacity(ui, &mut rgb, &mut opacity));
+                let response = value_row(ui, widget_id(self.instance, id), label, |ui| crate::color_field_with_opacity(ui, &mut rgb, &mut opacity));
                 self.value_control(id, v, &response, label, Role::ColorWell);
                 let rgba = [rgb[0], rgb[1], rgb[2], (opacity * 255.0).round() as u8];
                 if ValueData::Color(rgba) != v.value {
@@ -69,7 +69,7 @@ impl Presenter<'_> {
                 }
             }
             (ValueType::Reference { .. }, ValueData::Reference(picks)) => {
-                value_row(ui, id, label, |ui| {
+                value_row(ui, widget_id(self.instance, id), label, |ui| {
                     // Reserve the trailing button's actual translated width, then fill the rest with the picks.
                     let (r, clear) = ui
                         .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -109,7 +109,7 @@ impl Presenter<'_> {
     }
 
     fn edit(&mut self, ui: &mut Ui, node: &Node, v: &ValueNode, title: &str) {
-        let id = widget_id(&node.id);
+        let id = widget_id(self.instance, &node.id);
         let edit = self.state.edits.entry(node.id.clone()).or_default();
         let was_focused = edit.focused;
         if !was_focused || edit.revision < v.revision {
@@ -126,7 +126,7 @@ impl Presenter<'_> {
             crate::select_all_text(ui.ctx(), id, &edit.buffer);
         }
         let escape = was_focused && ui.input(|i| i.key_pressed(egui::Key::Escape));
-        let r = value_row(ui, &node.id, title, |ui| match &v.ty {
+        let r = value_row(ui, id, title, |ui| match &v.ty {
             ValueType::Search => crate::search_field(ui, id, &mut edit.buffer, ""),
             ty => crate::fields::buffered_field(ui, id, &mut edit.buffer, *ty == ValueType::Expression),
         });
@@ -165,38 +165,34 @@ impl Presenter<'_> {
     // Let the kit render the resting value (including units, precision, count arrows and scrubbing).
     // Once it takes keyboard focus the revision-aware editor owns the unrounded draft and caret.
     fn number_at_rest(&mut self, ui: &mut Ui, node: &Node, v: &ValueNode, title: &str) -> bool {
-        let id = widget_id(&node.id);
-        if self.focus_request.as_ref() == Some(&node.id)
-            || ui.memory(|m| m.has_focus(id))
-            || self.state.edits.get(&node.id).is_some_and(|e| e.focused)
-        {
+        let id = widget_id(self.instance, &node.id);
+        if self.wants_focus(&node.id) || ui.memory(|m| m.has_focus(id)) || self.state.edits.get(&node.id).is_some_and(|e| e.focused) {
             return false;
         }
-        let current = self.state.drags.get(&node.id).unwrap_or(&v.value);
+        let current = self.state.drags.get(&node.id).map_or(&v.value, |drag| &drag.value);
         let (r, value) = match (&v.ty, current) {
             (ValueType::Number { unit, min, max, step }, ValueData::Number(x)) => {
                 let mut value = *x;
                 let suffix = unit.as_ref().map(|u| format!(" {u}")).unwrap_or_default();
-                let r = value_row(ui, &node.id, title, |ui| {
+                let r = value_row(ui, id, title, |ui| {
                     crate::number_field_preserving(ui, &mut value, min.unwrap_or(f64::MIN)..=max.unwrap_or(f64::MAX), step.unwrap_or(0.01), &suffix)
                 });
                 (r, ValueData::Number(value))
             }
             (ValueType::Integer { min, max }, ValueData::Integer(x)) => {
                 let mut value = *x;
-                let r = value_row(ui, &node.id, title, |ui| {
-                    crate::whole_number_field(ui, &mut value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), "")
-                });
+                let r =
+                    value_row(ui, id, title, |ui| crate::whole_number_field(ui, &mut value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), ""));
                 (r, ValueData::Integer(value))
             }
             (ValueType::Length, ValueData::Length(x)) => {
                 let mut value = *x;
-                let r = value_row(ui, &node.id, title, |ui| crate::length_field(ui, &mut value, "mm", 2));
+                let r = value_row(ui, id, title, |ui| crate::length_field(ui, &mut value, "mm", 2));
                 (r, ValueData::Length(value))
             }
             (ValueType::Angle, ValueData::Angle(x)) => {
                 let mut degrees = x.to_degrees();
-                let r = value_row(ui, &node.id, title, |ui| crate::angle_field(ui, &mut degrees));
+                let r = value_row(ui, id, title, |ui| crate::angle_field(ui, &mut degrees));
                 (r, ValueData::Angle(if degrees == x.to_degrees() { *x } else { degrees.to_radians() }))
             }
             _ => return false,
@@ -204,7 +200,7 @@ impl Presenter<'_> {
         let changed =
             r.changed() && *current != value && (r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
         self.value_control(&node.id, v, &r, title, Role::SpinButton);
-        self.number_change(ui, &node.id, &r, value, changed, v.commit);
+        self.number_change(ui, &node.id, &r, value, changed, v);
         if r.has_focus() {
             ui.memory_mut(|m| m.request_focus(id));
         }
@@ -212,11 +208,12 @@ impl Presenter<'_> {
     }
 
     fn slider(&mut self, ui: &mut Ui, node: &Node, v: &ValueNode, title: &str) -> bool {
-        let current = self.state.drags.get(&node.id).unwrap_or(&v.value);
+        let current = self.state.drags.get(&node.id).map_or(&v.value, |drag| &drag.value);
+        let id = widget_id(self.instance, &node.id);
         let (r, changed) = match (&v.ty, current) {
             (ValueType::Integer { min: Some(lo), max: Some(hi) }, ValueData::Integer(x)) => {
                 let mut value = *x;
-                let r = value_row(ui, &node.id, title, |ui| {
+                let r = value_row(ui, id, title, |ui| {
                     crate::fields::slider_with_clamping(
                         ui,
                         &mut value,
@@ -229,7 +226,7 @@ impl Presenter<'_> {
             }
             (ValueType::Number { min: Some(lo), max: Some(hi), step, .. }, ValueData::Number(x)) => {
                 let mut value = *x;
-                let r = value_row(ui, &node.id, title, |ui| {
+                let r = value_row(ui, id, title, |ui| {
                     crate::fields::slider_with_clamping(
                         ui,
                         &mut value,
@@ -251,17 +248,19 @@ impl Presenter<'_> {
         };
         let edited = r.changed() && *current != changed;
         self.value_control(&node.id, v, &r, title, Role::Slider);
-        self.number_change(ui, &node.id, &r, changed, edited, v.commit);
+        self.number_change(ui, &node.id, &r, changed, edited, v);
         true
     }
 
-    fn number_change(&mut self, ui: &Ui, id: &NodeId, r: &Response, changed: ValueData, edited: bool, commit: CommitPolicy) {
-        if edited {
+    fn number_change(&mut self, ui: &Ui, id: &NodeId, r: &Response, changed: ValueData, edited: bool, v: &ValueNode) {
+        if edited && r.enabled() {
             if r.dragged() || r.is_pointer_button_down_on() {
-                self.state.drags.insert(id.clone(), changed.clone());
-                if commit != CommitPolicy::OnSubmit {
-                    self.post(id, Act::Set(changed), Phase::Live);
+                let live = v.commit != CommitPolicy::OnSubmit;
+                if live {
+                    self.post(id, Act::Set(changed.clone()), Phase::Live);
                 }
+                let sent_live = live || self.state.drags.get(id).is_some_and(|drag| drag.sent_live);
+                self.state.drags.insert(id.clone(), super::state::Drag { value: changed, sent_live });
             } else {
                 self.state.drags.remove(id);
                 self.post(id, Act::Set(changed), Phase::Commit);
@@ -270,7 +269,11 @@ impl Presenter<'_> {
         if !ui.input(|i| i.pointer.primary_down())
             && let Some(data) = self.state.drags.remove(id)
         {
-            self.post(id, Act::Set(data), Phase::Commit);
+            if r.enabled() {
+                self.post(id, Act::Set(data.value), Phase::Commit);
+            } else if data.sent_live {
+                self.post(id, Act::Set(v.value.clone()), Phase::Cancel);
+            }
         }
     }
 

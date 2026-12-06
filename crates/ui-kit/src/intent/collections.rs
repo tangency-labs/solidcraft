@@ -17,7 +17,7 @@ impl Presenter<'_> {
             && (end as f32 + 1.0) * crate::row_height() <= ui.clip_rect().height()
             && ui.stack().iter().any(|entry| entry.kind() == Some(egui::UiKind::ScrollArea));
         let scroll = egui::ScrollArea::new([false, !fits_parent])
-            .id_salt(widget_id(&node.id))
+            .id_salt(widget_id(self.instance, &node.id))
             .vertical_scroll_offset(if fits_parent { 0.0 } else { offset })
             .auto_shrink([false, true])
             .show_viewport(ui, |ui, viewport| {
@@ -116,16 +116,17 @@ impl Presenter<'_> {
             actions: &buttons,
             ..Default::default()
         };
+        let instance = self.instance;
         let out = ui
-            .scope_builder(egui::UiBuilder::new().scope_id(widget_id(&row.id).with("row")), |ui| {
+            .scope_builder(egui::UiBuilder::new().scope_id(widget_id(self.instance, &row.id).with("row")), |ui| {
                 if row.availability != Availability::Enabled {
                     ui.disable();
                 }
                 crate::tree::tree_row_with_badges(
                     ui,
-                    widget_id(&row.id),
+                    widget_id(self.instance, &row.id),
                     &view,
-                    |i| actions.get(i).map(|(node, ..)| widget_id(&node.id)),
+                    |i| actions.get(i).map(|(node, ..)| widget_id(instance, &node.id)),
                     |ui, rect| {
                         if row.badges.is_empty() {
                             return 0.0;
@@ -187,7 +188,7 @@ impl Presenter<'_> {
                 }
                 let title = resolve(&row.label);
                 let r = ui
-                    .scope_builder(egui::UiBuilder::new().scope_id(widget_id(&row.id).with("row")), |ui| {
+                    .scope_builder(egui::UiBuilder::new().scope_id(widget_id(self.instance, &row.id).with("row")), |ui| {
                         if row.availability != Availability::Enabled {
                             ui.disable();
                         }

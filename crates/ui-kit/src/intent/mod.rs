@@ -15,20 +15,24 @@ use egui::{Id, Response};
 use intent::{Act, InstanceEpoch, Intent, IntentSink, NodeId, Phase};
 use solidcraft_ui_intent as intent;
 
-fn widget_id(node: &NodeId) -> Id {
-    Id::unique(("ui-intent", node))
+fn widget_id(instance: &InstanceEpoch, node: &NodeId) -> Id {
+    Id::unique(("ui-intent", instance.instance, node))
 }
 
 struct Presenter<'a> {
     instance: &'a InstanceEpoch,
     sink: &'a IntentSink,
     state: &'a mut state::ModuleState,
-    focus_request: &'a mut Option<NodeId>,
+    focus_request: &'a mut Option<(InstanceEpoch, NodeId)>,
     focus_order: Vec<Id>,
     reveals: Vec<(NodeId, NodeId)>,
 }
 
 impl Presenter<'_> {
+    fn wants_focus(&self, node: &NodeId) -> bool {
+        self.focus_request.as_ref().is_some_and(|(instance, target)| instance == self.instance && target == node)
+    }
+
     fn post(&self, node: &NodeId, act: Act, phase: Phase) {
         if let Err(error) = self.sink.post(Intent { node: node.clone(), instance: self.instance.clone(), act, phase }) {
             log::debug!("Desktop intent for {node}: {error}");
@@ -43,7 +47,7 @@ impl Presenter<'_> {
     fn track_focus(&mut self, node: &NodeId, response: &Response) {
         if response.enabled() {
             self.focus_order.push(response.id);
-            if self.focus_request.as_ref() == Some(node) {
+            if self.wants_focus(node) {
                 response.request_focus();
                 *self.focus_request = None;
             }
