@@ -257,11 +257,13 @@ impl Tracer<'_> {
     /// direction the curve runs in from the end): its parameters and point there. `None`
     /// where the end stays as accepted: no jump is found, or the end on the curve's side is
     /// further than a thousandth of `tol` from `x` or from the plane (a jump the end is
-    /// really past, or derivatives that only vary steeply over the probe's step).
+    /// really past, or derivatives that only vary steeply over the probe's step), or further
+    /// than `tol` from `asked`, the point the end was given as.
     fn sided_end(
         &self,
         uv: Point2,
         x: Point3,
+        asked: Point3,
         inward: Point2,
         tol: f64,
     ) -> Result<Option<(Point2, Point3)>> {
@@ -271,7 +273,7 @@ impl Tracer<'_> {
         }
         let at = self.surf.evaluate_point(self.k, sided)?;
         let off = smax(at.distance(x), (at - self.origin).dot(self.normal).abs());
-        if !(off <= 1.0e-3 * tol) {
+        if !(off <= 1.0e-3 * tol && at.distance(asked) <= tol) {
             return Ok(None);
         }
         Ok(Some((sided, at)))
@@ -559,7 +561,7 @@ pub fn surface_plane_curve(
     }
     // the start on the curve's side of a jump in the surface's parameter speed (#26813): the
     // side its tangent leaves it to
-    if let Some((uv, x)) = tr.sided_end(start_uv, start_x, r0, tol)? {
+    if let Some((uv, x)) = tr.sided_end(start_uv, start_x, start, r0, tol)? {
         start_uv = uv;
         start_x = x;
         (t0, r0) = tr.tangent(start_uv, t0)?;
@@ -579,7 +581,7 @@ pub fn surface_plane_curve(
             // on the curve's side of a jump in the surface's parameter speed (#26813): the
             // side the march arrives from
             let back = Point2::new(-last.rate.x, -last.rate.y);
-            if let Some((uv, x)) = tr.sided_end(stop_uv, stop_x, back, tol)? {
+            if let Some((uv, x)) = tr.sided_end(stop_uv, stop_x, end, back, tol)? {
                 stop_uv = uv;
                 stop_x = x;
             }
@@ -1043,12 +1045,15 @@ mod tests {
 
     /// An end the curve's side of a jump would move further than a thousandth of the
     /// tolerance stays where it was accepted. The sheet of
-    /// [`an_end_just_past_a_jump_in_parameter_speed_takes_the_curve_s_side_of_it`], and the
-    /// end `(1.00001, 1.00001, 0)`, really past `u = 1` (at `u = 1.00002`): the curve ends
-    /// at that point, on the plane.
+    /// [`an_end_just_past_a_jump_in_parameter_speed_takes_the_curve_s_side_of_it`] with its
+    /// parameters a million further on (the jump at `u = 1e6 + 1`), where the probe's step
+    /// is 2e-4, and the end `(1.00001, 1.00001, 0)`, really past the jump by 2e-5 in `u`: the
+    /// probe reaches the jump, whose side is 7e-6 from the plane, and the curve ends at the
+    /// given point all the same, on the plane.
     #[test]
     fn an_end_really_past_a_jump_in_parameter_speed_stays_where_it_is() {
         let k = Kernel::new(&KernelOptions::default());
+        let m = 1.0e6;
         let net: Vec<Vec<CPoint>> = [0.0, 1.0, 2.0]
             .iter()
             .map(|&x| vec![CPoint::new(x, 0.0, 0.0, NOW), CPoint::new(x, 2.0, 0.0, NOW)])
@@ -1062,8 +1067,8 @@ mod tests {
                 4,
                 3,
                 &net,
-                &[0.0, 0.0, 1.0, 3.0, 3.0],
-                &[0.0, 0.0, 2.0, 2.0],
+                &[m, m, m + 1.0, m + 3.0, m + 3.0],
+                &[m, m, m + 2.0, m + 2.0],
             )
             .unwrap(),
         );
@@ -1092,6 +1097,121 @@ mod tests {
         let last = r.curve_3d.evaluate_point(&k, ivl.max()).unwrap();
         assert!(last.distance(end) <= 1.0e-9, "{last:?}");
         assert!((last.x - last.y).abs() <= 1.0e-9, "{last:?}");
+    }
+
+    /// A smooth surface's ends stay where they are accepted, however far from zero its
+    /// parameters are. The sheet `(u - 1e6, v, (u - 1e6)^2)` over `u` in `[1e6, 1e6 + 1]`,
+    /// cut by `y = 0` from `(0, 0, 0)` to `(1, 0, 1)`: the probe's step is 1e-4 there, over
+    /// which the sheet's `u` derivative turns by 2e-4, more than the 1e-4 a jump is read
+    /// from. The curve starts and ends at the given points.
+    #[test]
+    fn a_smooth_surface_s_ends_stay_where_they_are_far_from_the_parameters_zero() {
+        let k = Kernel::new(&KernelOptions::default());
+        let m = 1.0e6;
+        let net: Vec<Vec<CPoint>> = [(0.0, 0.0), (0.5, 0.0), (1.0, 1.0)]
+            .iter()
+            .map(|&(x, z)| vec![CPoint::new(x, -1.0, z, NOW), CPoint::new(x, 1.0, z, NOW)])
+            .collect();
+        let surf = Surface::from(
+            BSplineSurface::from_data(
+                2,
+                1,
+                2,
+                1,
+                5,
+                3,
+                &net,
+                &[m, m, m, m + 1.0, m + 1.0, m + 1.0],
+                &[-1.0, -1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let domain = Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let (start, end) = (Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 1.0));
+        let r = surface_plane_curve(&k, &surf, &cutter, start, end, None, 1.0e-6, 0.1).unwrap();
+        let ivl = r.curve_3d.natural_interval();
+        let first = r.curve_3d.evaluate_point(&k, ivl.min()).unwrap();
+        let last = r.curve_3d.evaluate_point(&k, ivl.max()).unwrap();
+        assert!(first.distance(start) <= 1.0e-9, "{first:?}");
+        assert!(last.distance(end) <= 1.0e-9, "{last:?}");
+    }
+
+    /// An end's side is the one the curve arrives from, not the one its chord points to. The
+    /// sheet `z = x - 1 + y - y^2` over `u` in `[0, 3]`, `v = y` in `[-0.5, 1.5]`, with
+    /// `x = u` up to `u = 1` and `x = 1 + (u - 1) / 2` past it, cut by `z = 0`: the curve
+    /// `x = 1 - y + y^2`, from `(1.24, 1.2, 0)`, past the jump, back across it at `y = 1` and
+    /// on, with `x < 1`, to `(1, 0, 0)` on the jump. Given the end `(1 + 1e-11, 0, 0)` its
+    /// parameters land past `u = 1`, the side the chord from the end to the start points to;
+    /// the curve arrives from the other, and its uv is `u = 1 - v + v^2` to its end.
+    #[test]
+    fn an_end_past_a_jump_takes_the_side_the_curve_arrives_from_not_its_chord_s() {
+        let k = Kernel::new(&KernelOptions::default());
+        // y and y - y^2 over [-0.5, 1.5], as Bezier coefficients
+        let across = [(-0.5, -0.75), (0.5, 1.25), (1.5, -0.75)];
+        let net: Vec<Vec<CPoint>> = [0.0, 1.0, 2.0]
+            .iter()
+            .map(|&x| {
+                across
+                    .iter()
+                    .map(|&(y, h)| CPoint::new(x, y, x - 1.0 + h, NOW))
+                    .collect()
+            })
+            .collect();
+        let surf = Surface::from(
+            BSplineSurface::from_data(
+                2,
+                2,
+                1,
+                2,
+                4,
+                5,
+                &net,
+                &[0.0, 0.0, 1.0, 3.0, 3.0],
+                &[-0.5, -0.5, -0.5, 1.5, 1.5, 1.5],
+            )
+            .unwrap(),
+        );
+        let domain = Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let r = surface_plane_curve(
+            &k,
+            &surf,
+            &cutter,
+            Point3::new(1.24, 1.2, 0.0),
+            Point3::new(1.0 + 1.0e-11, 0.0, 0.0),
+            None,
+            1.0e-4,
+            0.1,
+        )
+        .unwrap();
+        let ivl = r.uv_surface.natural_interval();
+        let (lo, hi) = (ivl.min(), ivl.max());
+        // ever nearer the end, from a twentieth of the curve before it
+        let near = (0..40)
+            .flat_map(|j| [0.25, 0.5, 0.75].map(|f| hi - (hi - lo) * 0.05 * f * det::powi(0.5, j)));
+        for t in near.chain([hi]) {
+            let uv = r.uv_surface.evaluate_point(&k, t).unwrap();
+            let on = 1.0 - uv.y + uv.y * uv.y;
+            assert!((uv.x - on).abs() <= 1.0e-6, "at {t}: {uv:?}");
+            assert!(uv.x <= 1.0 + 1.0e-9, "at {t}: {uv:?}");
+        }
+        // the uv tangent at the end is the arriving branch's, du = -dv; past the jump it is
+        // du = -2 dv
+        let rate = r.uv_surface.evaluate(&k, hi, 1, false, true).unwrap()[1];
+        assert!((rate.x / rate.y + 1.0).abs() <= 1.0e-6, "{rate:?}");
     }
 
     /// A span is split on the branch its stations trace. Stations at `u = -0.01` and `0.01` on
