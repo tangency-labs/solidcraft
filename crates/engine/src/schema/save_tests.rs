@@ -219,6 +219,7 @@ fn a_newer_files_reply_matches_the_output_schema() {
         kept_format: Some("solidcraft/99".into()),
         cache_not_saved: None,
         warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
+        link_warning: None,
         not_kept: Some(vec!["x".into()]),
         param_warnings: Vec::new(),
         signature: None,
@@ -229,6 +230,24 @@ fn a_newer_files_reply_matches_the_output_schema() {
         json!({"path": "a.sc", "bytes": 3, "name": "a", "kept_format": "solidcraft/99", "warnings": ["Not kept: x. The previous file is `a.sc.bak`."], "not_kept": ["x"]})
     );
     matches("file.save", &lost);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save As to a new file whose link check stops at its limit: the reply names it in
+/// `link_warning` and matches the output schema.
+#[test]
+fn an_incomplete_link_check_reply_matches_the_output_schema() {
+    let dir = folder("save-link-limit-schema");
+    let source = dir.join("assembly.sc");
+    let mut assembly = solidcraft_doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_io::write_design(&assembly).unwrap()).unwrap();
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    s.execute("doc.open", &json!({"path": source})).unwrap();
+    let saved = s.execute("file.save_as", &json!({"path": dir.join("copy.sc")})).unwrap();
+    assert!(saved["link_warning"].is_string(), "{saved}");
+    matches("file.save_as", &saved);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

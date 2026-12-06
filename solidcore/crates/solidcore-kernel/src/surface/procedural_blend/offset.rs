@@ -17,9 +17,13 @@
 //! - a round of an exact class ([`ExactRound`]) offsets to its kind's own exact offset (a
 //!   cylinder of r to the cylinder of `r'`), which carries the definition of radius `r'`
 //!   on the offset supports, re-certified (an identity: the supports classified again give
-//!   the class, the offset on its surface). Where its kind is its B-spline net, that
-//!   offset is an offset surface of the net with no NURBS form to certify a definition on,
-//!   and it is kept without one.
+//!   the class, the offset on its surface). Where its kind is its B-spline net (a round
+//!   on a conic spine), its kind's offset is an offset surface of the net with no NURBS
+//!   form; the round of `r'` has one, the canal surface of radius `r'` about the same
+//!   centre line ([`canal_of_radius`]: each point of the net moved along its radius, over
+//!   the net's own spans), and that carries the definition. A net with no centre line
+//!   kept, or one not paired with it span by span, stays the offset surface of the net,
+//!   without a definition.
 //!
 //! Where `r'` is not positive (an inward offset at or past the radius) the round collapses
 //! onto its spine: no surface, as a cylinder's offset collapses
@@ -46,8 +50,9 @@ use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
-use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::surface::implicit::canal_of_radius;
 use crate::surface::surface::{Surface, SurfaceKind};
 
 const OP: &str = "surface::procedural_blend::offset";
@@ -301,8 +306,10 @@ fn into_parameters_of(k: &Kernel, made: &mut Surface, like: &ProceduralBlend) ->
 /// The offset of an exact round's surface `surface` (`offset`, its kind's own exact
 /// offset by `distance`, or `None` where that collapses) carrying the definition of the
 /// moved radius on the offset supports, re-certified. An `offset` with no NURBS form (the
-/// offset surface of a round stored as a B-spline net) is returned as it is, keeping no
-/// definition: there is no form to certify the moved one on.
+/// offset surface of a round stored as a B-spline net) is replaced by the canal surface of
+/// the moved radius about the round's centre line ([`canal_of_radius`]); where the net has
+/// no such canal it is returned as it is, keeping no definition: there is no form to
+/// certify the moved one on.
 ///
 /// # Errors
 ///
@@ -324,12 +331,34 @@ pub fn exact_offset(
     };
     // A round whose kind is its B-spline net (a canal class: a plane and a cylinder at a
     // slant, an ellipse its spine) has an offset surface as its kind's offset: S + d n of the
-    // net, which is S (an exact round's bound is 0), so the exact offset, but with no NURBS
-    // form the moved definition could be certified on. It stays that offset surface, keeping
-    // no definition, as a round on a B-spline support does (#3424: a shell refused every
-    // wall).
+    // net, evaluated on demand, with no NURBS form. Its definition's offset has one: the
+    // canal surface of the moved radius about the same centre line, the net's points moved
+    // along their radii ([`canal_of_radius`]), which carries the moved definition as an
+    // analytic kind's offset does. A net not paired with a centre line span by span (none
+    // kept, or a net cut across the line's joints) has no such canal to move, and a support
+    // that shrinks onto its axis at this offset (a boss thinner than the offset, its root's
+    // round growing past it) leaves no supports to define the moved round on: there the
+    // offset stays the offset surface of the net, which is S (an exact round's bound is 0),
+    // keeping no definition, as a round on a B-spline support does (#3424: a shell refused
+    // every wall).
+    let mut canal = false;
     if as_b_spline(k, &offset)?.is_none() {
-        return Ok(BlendOffset::Round(Box::new(offset)));
+        let mut defined = true;
+        for (support, o) in round.supports.iter().zip(round.inputs().offsets) {
+            let side = if o >= 0.0 { 1.0 } else { -1.0 };
+            defined &= !support.offset_collapses(k, -tau * side * distance, tol)?;
+        }
+        let net = match (round.leader(), as_b_spline(k, surface)?) {
+            (Some(leader), Some(form)) if defined => {
+                canal_of_radius(&form, leader, round.leader_map(), r, moved)?
+            }
+            _ => None,
+        };
+        let Some(net) = net else {
+            return Ok(BlendOffset::Round(Box::new(offset)));
+        };
+        offset = Surface::from(BSplineSurface::from_nurb(net, false));
+        canal = true;
     }
     let mut inputs = *round.inputs();
     // the centre's signed offset from support i is side_i r; the support moves by
@@ -345,8 +374,12 @@ pub fn exact_offset(
     let s0 = move_support(r0.as_ref(), o0)?;
     let s1 = move_support(r1.as_ref(), o1)?;
     let (s0, s1) = (&s0, &s1);
-    let moved_round =
+    let mut moved_round =
         ExactRound::create(k, round.class(), [s0, s1], moved, round.leader(), inputs)?;
+    if canal {
+        // the canal keeps the net's parameters, so the centre line runs along it as before
+        moved_round.map = *round.leader_map();
+    }
     moved_round.recertify(k, &offset)?;
     offset.set_exact_round(Some(moved_round));
     Ok(BlendOffset::Round(Box::new(offset)))

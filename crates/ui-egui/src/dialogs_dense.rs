@@ -1,5 +1,5 @@
 //! Dense ports of the common feature forms. Commands and parameter construction stay in dialogs.
-use super::tool_body::{PickLayout, ToolBody, picks_range, render, target_bodies_row};
+use super::tool_body::{PickLayout, ToolBody, picks_range, render};
 use super::*;
 use crate::tool_form::Field;
 #[cfg(test)]
@@ -27,6 +27,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::ViewNavigator(_) => Some("view.navigator"),
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
+        Kind::Gear(g) => Some(crate::dialogs_gear::command_id(g)),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
         Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
@@ -117,6 +118,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::CapturePosition(_) => Some("component.capture_position"),
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
+        Kind::Note(_) => Some(crate::model_notes::ADD),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -174,9 +176,9 @@ fn fillet_corner_tip() -> String {
 /// radius and narrow it only where the faces run out.
 const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
 
-/// How two rounds turn where they meet at a sharp corner edge (`turn`): swept round the edge
-/// where the rolling ball can pass it and mitred elsewhere (the default, `auto`, not sent), in a
-/// mitre, or swept round the edge.
+/// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
+/// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
+/// round the edge where the rolling ball can pass it and mitred elsewhere.
 const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.fillet_turn_mitre", "mitre"), ("ui.fillet_turn_swept", "swept")];
 
 /// Which fillet options apply together, exactly as `solid.fillet` takes them (`fillet` in
@@ -380,7 +382,10 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
     };
     let list_label = if index == 0 { "ui.pattern_spacing_list" } else { "ui.pattern_spacing_list_2" };
     let features = d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES);
+    let Some(&reference_label) = PATTERN_REFERENCE_LABELS.get(index) else { return false };
     if !host.expanded(key, title, true) {
+        // A closed group keeps its reference out of sight with it.
+        host.hide_picks(&[reference_label]);
         return false;
     }
     {
@@ -398,7 +403,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let [first, second, third, fourth] = PATTERN_DISTANCES.map(|(_, label)| label);
         let labels = [first, second, third, fourth, "ui.pattern_up_to_reference"];
         let options = if references { &labels[..] } else { &labels[..reference_choice] };
-        render(host, [Field::choice(type_key, type_label, &mut chosen, options)]);
+        render(host, [Field::choice(type_key, type_label, &mut chosen, options).reveals(&[reference_label])]);
         let to_reference = chosen == reference_choice;
         if had_reference != to_reference {
             set_pattern_reference(d, index, to_reference);
@@ -406,7 +411,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 host.clear_focus();
             }
         }
-        if let Some(input) = d.pattern_reference_input(index) {
+        if d.pattern_reference_input(index).is_some() {
             if let Kind::PatternRect { count, count2, .. } = &mut d.kind {
                 enter |= quantity_row(
                     host,
@@ -416,7 +421,6 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     if index == 0 { count } else { count2 },
                 );
             }
-            picks_range(host, d, &app.session, input..input + 1, PickLayout::Inline);
             let key = PATTERN_OFFSETS[index];
             let label = if index == 0 { "ui.pattern_offset_from" } else { "ui.pattern_offset_from_2" };
             let mut offset = d.extra.get(key).and_then(Value::as_str).unwrap_or("0").to_owned();
@@ -562,6 +566,35 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
         let radii = spline_radii(extra, radius);
         extra.insert("radii".into(), json!(radii));
     }
+}
+
+/// Delete's two modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
+/// whole bodies, Faces takes faces out and heals the gap. Choosing the other mode turns the dialog
+/// into the other command, its picks starting again, and Repeat then repeats that command. An edit
+/// of either feature keeps its command.
+fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let faces = match d.kind {
+        Kind::Remove => false,
+        Kind::DeleteFaces { .. } => true,
+        _ => return,
+    };
+    if d.editing.is_some() {
+        return;
+    }
+    let mut selected = usize::from(faces);
+    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, &["Bodies", "Faces"], &[])]);
+    if selected == usize::from(faces) {
+        return;
+    }
+    let command = if selected == 1 { "face.delete" } else { "solid.remove" };
+    let Some(other) = Dialog::for_command(app, command) else { return };
+    if let Some(spec) = solidcraft_engine::find_command(command) {
+        app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
+    }
+    d.kind = other.kind;
+    d.inputs = other.inputs;
+    d.active = 0;
+    d.error = None;
 }
 
 /// Variable and spline radii have separate field and parameter identities.
@@ -730,11 +763,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(key) = manage_hint {
         render(host, [crate::tool_form::Field::hint("manage", tr(key))]);
     }
-    // Plane, Axis or Point: which method its picks chose, and that more picks choose again.
+    // Plane, Axis or Point: which method the window stands in for, and the Type row to change it
+    // here rather than cancelling the window and running another command (#17274).
     if let Some(hint) = d.auto.as_ref().map(super::auto::hint) {
         render(host, [crate::tool_form::Field::hint("auto", &hint)]);
+        super::auto::type_row(app, d, host);
     }
     placement_row(d, host, app);
+    delete_mode_row(app, d, host);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -789,6 +825,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let n = super::targets::own_inputs_end(&d.inputs);
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         picks_range(host, d, &app.session, 1..n, PickLayout::Scroll { visible_rows: 4.5 });
+    } else if matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::JointOrigin { .. })) {
+        // The Mode first: the picks below are the ones it chooses.
+        crate::dialogs_assembly::joint_origin_mode_row(app, host, d);
+        let range = 0..d.inputs.len();
+        picks_range(host, d, &app.session, range, PickLayout::Group);
     } else {
         let range = 0..d.inputs.len();
         if !range.is_empty() {
@@ -798,6 +839,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     host.advance_focus(d);
     d.sync_material(&app.session);
+    // The pick boxes a control shows, each presented right under the field that reveals it.
+    let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
+    let mut picks = host.hold_picks(picks);
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
@@ -812,6 +856,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
         Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),
+        Kind::Gear(g) => crate::dialogs_gear::rows(host, g),
         Kind::ShaftSpline(k) => {
             // A face taken by a row it does not belong in goes to its own row (a bore out of Shaft, a shaft out
             // of Bore, a start face out of a round face's row). After any change of the picks the row that
@@ -910,7 +955,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [
                     Field::text("name", "Name", &mut name, ""),
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
-                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All"], &mut picked_extent),
+                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All"], &mut picked_extent)
+                        .reveals(&[TO_OBJECT]),
                 ],
             );
             if name != old_name {
@@ -969,7 +1015,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, true);
                 }
                 let mut extent2 = if object_on(&d.inputs, TO_OBJECT2) { 1 } else { usize::from(*all2) * 2 };
-                render(host, [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"])]);
+                render(
+                    host,
+                    [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"]).reveals(&[TO_OBJECT2])],
+                );
                 *all2 = extent2 == 2;
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, extent2 == 1);
                 match extent2 {
@@ -980,7 +1029,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
             }
-            if crate::op_auto::op_row(host, "ex_op", operation, &mut d.op_auto) {
+            if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
             }
@@ -990,7 +1039,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
-            target_bodies_row(host, d, &app.session);
+            enter |= crate::dialogs_new_component::name_row(d, host);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
             let Kind::Extrude {
@@ -1054,7 +1103,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
             let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
-            let mut fields = vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"])];
+            let mut fields =
+                vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
             if old_start != 0 {
                 fields.push(Field::expr("start_offset", "Offset", start, ""));
             }
@@ -1193,7 +1243,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     "hole_ext",
                     HoleChoices { label: "Extents", selected: &mut extent, options: &["Distance", "To Object", "All"], preview: &extent_preview },
                 )
-                .with_help(extent_help),
+                .with_help(extent_help)
+                .reveals(&[TO_OBJECT]),
             ];
             if opts.multiple {
                 fields.extend([Field::toggle("all_points", "All Sketch Points", &mut all_points), Field::toggle("flip", "Flip", &mut flip)]);
@@ -1281,6 +1332,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, host),
+    }
+    if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
+        picks.finish(d, host, &app.session);
     }
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
@@ -1579,8 +1633,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let notice = crate::i18n::tr_diagnostic(&grown.notice());
             render(host, [Field::warning("delete_face_grown", &notice)]);
         }
-        // Pipe: Target Bodies under its Operation, the last field.
-        target_bodies_row(host, d, &app.session);
         return enter;
     }
     if crate::dialogs_move::several_destinations(d) {
@@ -1589,19 +1641,18 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     // Move/Copy of a component without Create Copy moves its placement (`dialogs_move::placements`).
     let placing = !crate::dialogs_move::placements(d).is_empty();
+    let move_constraint = if placing { crate::dialogs_move::constraint(app, d) } else { crate::dialogs_move::MoveConstraint::Free };
     let shared = placing && crate::dialogs_move::moves_shared(app, d);
     // A component just pasted is placed, not copied.
     let pasted = crate::dialogs_move::pasted(d);
     // Picked components moved earlier and not captured: Revert Position puts just them back.
     let revertible = if placing { crate::dialogs_move::revertible(app, d) } else { Vec::new() };
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
-    // Whether a window drew its Target Bodies among its own rows, under Operation.
-    let mut targets_drawn = false;
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
             let cur = usize::from(to_object_on(&d.inputs));
             let mut ty = cur;
-            render(host, [Field::segments("revolve_type", "Type", &mut ty, &["Angle", "To Object"], &[])]);
+            render(host, [Field::segments("revolve_type", "Type", &mut ty, &["Angle", "To Object"], &[]).reveals(&[TO_OBJECT])]);
             if ty != cur {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, ty == 1);
             }
@@ -1642,7 +1693,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "rv_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -1669,7 +1721,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             render(
                 host,
                 [Field::choice("plane_axis_relation", "Axis", &mut reference, &["Default", "Through the axis", "Use axis direction only"])
-                    .target("dialog:plane_axis_relation")],
+                    .target("dialog:plane_axis_relation")
+                    .reveals(&["Pivot"])],
             );
             *through_axis = reference == 1;
             *direction_only = reference == 2;
@@ -1682,7 +1735,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let face_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
             if face_tool {
                 let options = SPLIT_SHEETS.map(solidcraft_ui_text::tr_by_id);
-                render(host, [Field::choice("split_sheet", tr!("ui.split_body.cut_with"), sheet, &options)]);
+                render(
+                    host,
+                    [Field::choice("split_sheet", tr!("ui.split_body.cut_with"), sheet, &options).reveals(&[SPLIT_TOOL_FACES, SPLIT_TOOL_BODIES])],
+                );
             }
             let more = face_tool && *sheet == 1;
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_FACES, FACES, more);
@@ -1811,9 +1867,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Loft { operation, .. } => {
             crate::op_auto::op_row(host, "lf_op", operation, &mut d.op_auto);
-            // Target Bodies under Operation, as in every window with one.
-            target_bodies_row(host, d, &app.session);
-            targets_drawn = true;
             if let Kind::Loft { rail_fit, rail_type, tip, .. } = &mut d.kind {
                 // How the loft closes at a sketch point, once one is among the profiles (#12195).
                 if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
@@ -1829,14 +1882,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Sweep { operation, opts } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
             crate::op_auto::op_row(host, "sw_op", operation, &mut d.op_auto);
-            target_bodies_row(host, d, &app.session);
-            targets_drawn = true;
             if let Kind::Sweep { opts, .. } = &mut d.kind {
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }
         }
         k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k);
+            enter |= crate::dialogs_move::rows(host, k, &move_constraint);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
             if shared {
                 render(
@@ -1954,7 +2005,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                         "ui.combine_offset_which",
                         &mut which,
                         &["ui.combine_offset_all_faces", "ui.combine_offset_picked_faces"],
-                    )],
+                    )
+                    .reveals(&[crate::dialogs::COMBINE_OFFSET_FACES])],
                 );
                 *picked_faces = which == 1;
                 render(host, [Field::toggle("round_edges", "ui.combine_offset_round_edges", round_edges)]);
@@ -2009,6 +2061,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
+        Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
@@ -2069,10 +2122,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     // Loft and Surface Loft: the first and the last section's angle and strength (#16528).
     if crate::loft_handles::applies(d) {
         enter |= crate::loft_handles::rows(app, host, d);
-    }
-    // Target Bodies pick bodies in any component, so a Cut can reach another component's (#20647).
-    if !targets_drawn {
-        target_bodies_row(host, d, &app.session);
     }
     enter
 }
@@ -3271,12 +3320,7 @@ mod tests {
     /// the design). Unavailable choices remain in the draft.
     #[test]
     fn no_reachable_fillet_option_state_is_refused_for_its_options() {
-        let refused_for_options = |e: &str| {
-            e.contains("take a constant radius")
-                || e.contains("is built for")
-                || e.contains("are built for")
-                || e.contains(solidcraft_engine::doc::SWEPT_TAKES)
-        };
+        let refused_for_options = |e: &str| e.contains("take a constant radius") || e.contains("is built for") || e.contains("are built for");
         // Each distinct command is run once.
         let ran = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let check = |h: &Harness, what: &str| {

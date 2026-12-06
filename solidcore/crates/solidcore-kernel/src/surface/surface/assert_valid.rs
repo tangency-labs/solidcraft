@@ -836,30 +836,69 @@ fn b_spline_surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) 
     /*  5 */
     // when surface is not degenerate - check for Planar Control Net that doubles back on itself
     if !degen_point && !degen_curve && !internal_pole && !degen_row {
-        let uv_domain = s.natural_uv_domain_with_nurb(k)?;
-        let (closed_row, _) = s.is_closed(k, &uv_domain, SurfParamType::U, Some(tol), false)?;
-        let (closed_col, _) = s.is_closed(k, &uv_domain, SurfParamType::V, Some(tol), false)?;
-        let net = part.control_point_net()?;
-
-        // (bClosedRow is passed as the grid's bClosedCol and bClosedCol as its
-        // bClosedRow, as upstream)
-        // a step within the rounding of the two control points it is between is no step;
-        // upstream's monotonicity pass skips a step only below an absolute SM_EFF_ZERO,
-        // which one ulp of a coordinate is above past about 8192 mm from the origin, so
-        // it reads a collapsed pole row carrying one ulp of noise as a zigzag that
-        // reverses at every point (WR-737, #2560)
-        let non_monotonic = grid_has_non_monotonic_points_to_rounding(
-            &net.points,
-            net.v_count,
-            closed_row,
-            closed_col,
-        )?;
-        let non_monotonic =
-            non_monotonic && (closed_row || closed_col || !certify_monotone_net(&part, &net)?);
+        let non_monotonic = net_doubles_back(k, s, &part, tol)?;
         rtn &= r.report(B_SPLINE_SURFACE_TYPE, 5, 0, !non_monotonic, UNDEF, UNDEF)?;
     }
 
     Ok(rtn)
+}
+
+/// The question of `SmBSplineSurface` test #5, asked of a surface the test runs on (its net
+/// neither one point nor one curve, without internal pole or degenerate row): whether its
+/// control net `part` doubles back on itself, a row or column turning back by more than 170
+/// degrees between neighbouring steps, where knots inserted into an open net do not certify
+/// it monotone after all ([`certify_monotone_net`]).
+fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) -> Result<bool> {
+    let uv_domain = s.natural_uv_domain_with_nurb(k)?;
+    let (closed_row, _) = s.is_closed(k, &uv_domain, SurfParamType::U, Some(tol), false)?;
+    let (closed_col, _) = s.is_closed(k, &uv_domain, SurfParamType::V, Some(tol), false)?;
+    let net = part.control_point_net()?;
+
+    // (bClosedRow is passed as the grid's bClosedCol and bClosedCol as its
+    // bClosedRow, as upstream)
+    // a step within the rounding of the two control points it is between is no step;
+    // upstream's monotonicity pass skips a step only below an absolute SM_EFF_ZERO,
+    // which one ulp of a coordinate is above past about 8192 mm from the origin, so
+    // it reads a collapsed pole row carrying one ulp of noise as a zigzag that
+    // reverses at every point (WR-737, #2560)
+    let non_monotonic = grid_has_non_monotonic_points_to_rounding(
+        &net.points,
+        net.v_count,
+        closed_row,
+        closed_col,
+    )?;
+    Ok(non_monotonic && (closed_row || closed_col || !certify_monotone_net(part, &net)?))
+}
+
+/// (not upstream) Whether `s` fails `SmBSplineSurface` test #5 as [`Surface::assert_valid`]
+/// runs it: its control net doubles back on itself ([`net_doubles_back`]), as the net of a
+/// wall swept round a bend tighter than its profile does. A surface the test is not run on
+/// (its net one point or one curve, with an internal pole or a degenerate row: tests #2 and
+/// #3 speak for those) never fails it.
+///
+/// # Errors
+///
+/// Those of the NURB's making, the degeneracy tests and [`net_doubles_back`].
+pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
+    let Some(part) = make_nurb(k, s)? else {
+        return Ok(false);
+    };
+    // A net whose rows and columns, each taken as closed, never turn back passes: closing a
+    // line only adds turns to compare (its last step against the closing one, and that against
+    // its first), so the test's own scan finds none either. Most nets end here, without the
+    // degeneracy and closure evaluations below.
+    let net = part.control_point_net()?;
+    if !grid_has_non_monotonic_points_to_rounding(&net.points, net.v_count, true, true)? {
+        return Ok(false);
+    }
+    let tol = ZONE_TOL_3D / 10.0;
+    if s.is_degenerate_point(k, tol, None)? || s.is_degenerate_curve(k, EFF_ZERO_DEG, None, tol)? {
+        return Ok(false);
+    }
+    if has_internal_pole(k, s, &part, tol)? || has_degenerate_control_point_row(&part, tol)? {
+        return Ok(false);
+    }
+    net_doubles_back(k, s, &part, tol)
 }
 
 /// With positive weights a control line whose successive points advance along
@@ -3564,6 +3603,22 @@ mod tests {
         let (ok, failed) = failed_tests(&k, &s);
         assert!(!ok);
         assert_eq!(failed, vec![(B_SPLINE_SURFACE_TYPE, 5)], "{failed:?}");
+    }
+
+    /// [`fails_net_fold_test`] answers test #5 alone as the whole check runs it: the net that
+    /// doubles back fails it, and the same net without the reversal passes it, as it passes the
+    /// whole check.
+    #[test]
+    fn the_fold_test_agrees_with_test_5() {
+        let k = Kernel::default();
+        let plain = bspline(3, 3, &BEZ3, &BEZ3, &bicubic_points());
+        assert_eq!(failed_tests(&k, &plain), (true, vec![]));
+        assert!(!fails_net_fold_test(&k, &plain).unwrap());
+        let mut pts = bicubic_points();
+        pts[2 * 4 + 1] = [0.2, 1.0, 0.0];
+        pts[2 * 4 + 2] = [0.2, 2.0, 0.0];
+        let folded = bspline(3, 3, &BEZ3, &BEZ3, &pts);
+        assert!(fails_net_fold_test(&k, &folded).unwrap());
     }
 
     /// A grid whose one line walks `back` along x while its neighbour walks `straight`,

@@ -381,7 +381,7 @@ const SPLINE_WITH_DEGREE: &str = "sketch.spline.control_point";
 
 /// A Degree row's text as a degree: a whole number from 1 to 9, else none.
 fn degree_of(text: &str) -> Option<u8> {
-    text.trim().parse::<u8>().ok().filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+    text.trim().parse::<u8>().ok().filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
 }
 
 /// The degree Control Point Spline starts at (#12323): the palette's Degree row, or the last
@@ -507,6 +507,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             ss.ends.untied.len(),
         )
     };
+    let is_fully_constrained = remaining == 0 && solved && geometry;
     let status = constraint_status(remaining, solved, geometry);
     let fraction = constrained_fraction(remaining, total, solved && geometry);
     let option_label = |label: &'static str| {
@@ -557,6 +558,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // plane gets a construction rectangle in it to follow. A tool's mode, so it is here and not
     // in Preferences; it is kept for the next time either tool runs.
     let image_tool = image_tool(app);
+    let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
+    let mut chosen_dim_orientation = None;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
@@ -595,7 +598,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_group = button.clicked();
             ui.separator();
         }
-        let status_label = crate::ui_kit::text(ui, &status, crate::ui_kit::Text::Report("sketch_constraints", !solved));
+        let report_style = if is_fully_constrained {
+            crate::ui_kit::Text::SuccessReport("sketch_constraints")
+        } else {
+            crate::ui_kit::Text::Report("sketch_constraints", !solved)
+        };
+        let status_label = crate::ui_kit::text(ui, &status, report_style);
         let meter = crate::ui_kit::progress(ui, "sketch_palette", fraction);
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
@@ -639,7 +647,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if current == SPLINE_WITH_DEGREE {
                     let label = tr!("ui.spline_degree");
                     let eval = |text: &str| degree_of(text).map(f64::from);
-                    let limits = crate::ui_kit::Count { min: 1, max: i64::from(solidcore_record::MAX_BEZIER_DEGREE as u8), eval: &eval };
+                    let limits = crate::ui_kit::Count { min: 1, max: i64::from(cad_values::MAX_BEZIER_DEGREE as u8), eval: &eval };
                     crate::ui_kit::with_row_label_tooltip(ui, tr!("ui.spline_degree_tip"), |ui| {
                         crate::ui_kit::count_row(ui, label, &mut degree_text, &limits)
                     });
@@ -662,6 +670,42 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if image_tool {
             frame_image = frame_mode_row(ui, framing);
             ui.add_space(t.space_6);
+        }
+        if let Some(current_orientation) = dim_orientation {
+            let section = crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                let options = crate::dim_view::DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
+                let mut selected = crate::dim_view::DimensionOrientation::ALL.iter().position(|choice| *choice == current_orientation).unwrap_or(0);
+                let label = app.tr_by_id("sketch.dimension_orientation");
+                let row = crate::ui_kit::with_row_label_tooltip(ui, app.tr_by_id("sketch.dimension_orientation_tip"), |ui| {
+                    ui.scope(|ui| {
+                        crate::ui_kit::row(ui, label, |ui| {
+                            let segments = crate::ui_kit::Segments {
+                                targets: &[
+                                    "sketch_palette:dim_orientation:auto",
+                                    "sketch_palette:dim_orientation:aligned",
+                                    "sketch_palette:dim_orientation:horizontal",
+                                    "sketch_palette:dim_orientation:vertical",
+                                ],
+                                small: true,
+                                compact: true,
+                                ..Default::default()
+                            };
+                            if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                                chosen_dim_orientation = crate::dim_view::DimensionOrientation::ALL.get(selected).copied();
+                            }
+                        });
+                    })
+                    .response
+                });
+                crate::dim_view::set_palette_orientation_rect(Some(row.rect));
+            });
+            if section.is_none() {
+                crate::dim_view::set_palette_orientation_rect(None);
+            }
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            ui.add_space(t.space_6);
+        } else {
+            crate::dim_view::set_palette_orientation_rect(None);
         }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
@@ -845,6 +889,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         app.ui.spline_degree = degree_text;
+    }
+    if let Some(choice) = chosen_dim_orientation {
+        crate::dim_view::set_dimension_orientation(app, choice);
+        crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(id) = start {
         app.start(id);
@@ -1675,6 +1723,21 @@ mod tests {
         assert_eq!(dof_text(4, true, true), "4 degrees of freedom");
         assert_eq!(dof_text(4, false, true), "Constraints conflict");
         assert_eq!(dof_text(0, true, false), "No geometry yet");
+    }
+
+    #[test]
+    fn fully_constrained_sketch_styles_finish_button_and_status_text() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let rectangle = h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.settle();
+        assert!(h.widget("Fully constrained").is_none());
+
+        h.app.run("sketch.constraint.fix", json!({"entities": rectangle["curves"]})).unwrap();
+        h.settle();
+        assert!(h.widget("Fully constrained").is_some(), "fully constrained status text is present");
+        assert!(crate::scenario::handle_at("sketch_palette:finish").is_some(), "finish sketch button is present");
     }
 
     /// #2906: a new sketch has no degree of freedom (only the fixed origin), which is not
