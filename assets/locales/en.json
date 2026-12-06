@@ -2487,7 +2487,6 @@
   "document.save_selected": "Save Selected",
   "document.tab_unsaved_changes": "Unsaved changes",
   "document.unsaved_changes": "{name} has unsaved changes. If you don't save, they are lost.",
-  "drawing.template_saved_as_scdwg": "Saved as {name} (templates with images are saved as .scdwg)",
   "drawing_export.cancelled": "Sheet export canceled",
   "drawing_export.exporting": "Exporting sheet",
   "drawing_export.progress.rows": "Drawing the sheet's rows",

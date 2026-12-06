@@ -631,13 +631,18 @@ its provenance, not its place.
 
 ### Linked design
 
-A design kept in several files that link each other: its parts in part files (`.scprt`), its
-assemblies in assembly files (`.scasm`) and its drawings in drawing files (`.scdwg`).
+A way of working where parts, assemblies and drawings are files of their own that link each other:
+a part file (`.scprt`), an assembly file (`.scasm`) that links part files, and a drawing file
+(`.scdwg`) that draws a part or an assembly file. It mixes freely with a *Unified design*.
 
-- **In SolidCraft:** `component.save_part` and `component.split_all` make one from a Unified
-  design; `file.package` turns it back into one. The extension restricts nothing: a part file
-  is a design file like `.sc`.
-- **For translators:** the opposite of *Unified design*; "linked" as in a component link.
+- **In SolidCraft:** the file types in Save As and in the file managers; the extension is only a
+  label and a starting template. A `.scprt` and a `.scasm` hold the same design file as a `.sc`,
+  and renaming between them loses nothing. `drawing.save_file` and `drawing.open_file` keep a
+  drawing in a `.scdwg` file. `component.save_part` and `component.split_all` move a Unified
+  design's components to part files; `file.package` makes one Unified design again.
+- **Don't use:** distributed design, split files, hybrid design.
+- **Elsewhere:** part and assembly files.
+- **For translators:** "linked" as a component link is linked: the files point to each other.
 
 ### linked subassembly
 
@@ -1233,10 +1238,13 @@ straight edge square to them.
 
 ### Unified design
 
-A design kept in one `.sc` file, with its parts, assemblies and drawings inside it: the default.
+A way of working where one `.sc` file holds everything: its parts, its assemblies and its drawings.
+The default. It mixes freely with a *Linked design*: a `.sc` may link part and assembly files too.
 
-- **In SolidCraft:** every design saved as `.sc`; `file.package` makes one from a Linked design.
-- **For translators:** the opposite of *Linked design*.
+- **In SolidCraft:** a `.sc` design; its drawings are in its own file (`drawings/` in the container).
+- **Don't use:** hybrid design, single-file mode.
+- **Elsewhere:** multi-body part file.
+- **For translators:** one file holds all of the design.
 
 ### view angles
 
