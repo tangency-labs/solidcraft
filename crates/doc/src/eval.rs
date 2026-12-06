@@ -18632,8 +18632,9 @@ fn feature_tools_with_constructor(
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
-        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, .. } => {
-            Ok(unnamed(vec![wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?]))
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, turn, .. } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            Ok(unnamed(vec![turned_box(b, point(vals, corner)?, turn.as_ref())?]))
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
             let axis = direction(vals, axis, "axis")?;
@@ -27927,8 +27928,9 @@ fn eval_feature_kind(
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
             apply_op(doc, st, f, vec![b], *operation, &[])
         }
-        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation } => {
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
             let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
             apply_op(doc, st, f, vec![b], *operation, &[])
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {

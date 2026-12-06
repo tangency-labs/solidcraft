@@ -32,8 +32,9 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
     primitive(&Primitive::Torus { center, major, minor })
 }
 
-/// The wedge of the axis-aligned box `size` from `corner`, its face at y = `size.y` narrowed to
-/// x in `top_x` and z in `top_z` (from `corner`) ([`Primitive::Wedge`]).
+/// The wedge of the axis-aligned box `size` from `corner`. Its face at y = `size.y` spans x in
+/// `top_x` and z in `top_z`, each `[low, high]` measured from `corner`; a span past the box flares
+/// that face outward, and a collapsed span makes it an edge ([`Primitive::Wedge`]).
 pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Result<Body> {
     primitive(&Primitive::Wedge { corner, size, top_x, top_z })
 }

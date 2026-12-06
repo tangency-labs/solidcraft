@@ -185,6 +185,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params("major, minor: expr (radii); center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?, touching?, targets?: [body], name?, body_name?"),
     CommandSpec::new("solid.wedge", "Wedge", crate::checked!("solid.wedge", prim_wedge)).begins_edit()
+        .icon("wedge")
         .contract(&WEDGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
@@ -2635,8 +2636,8 @@ fn prim_torus(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::Torus { center, major, minor, operation: operation(p, cmd)? })
 }
 
-/// A wedge (#23228): a box from its lowest corner whose face at y = `width` is narrowed to the
-/// given x and z spans.
+/// A wedge (#23228): a box from its corner whose face at y = `width` spans the given x and z
+/// ranges.
 fn prim_wedge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.wedge";
     let corner = point_param(s, p, "corner", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
@@ -2655,6 +2656,7 @@ fn prim_wedge(s: &mut Session, p: &Value) -> Result<Value> {
         top_z_min: size("top_z_min")?,
         top_z_max: size("top_z_max")?,
         operation: operation(p, cmd)?,
+        turn: None,
     };
     add_feature(s, p, kind)
 }

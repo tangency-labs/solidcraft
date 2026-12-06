@@ -86,11 +86,11 @@ pub enum Primitive {
         /// The radius of the ring's section.
         minor: f64,
     },
-    /// The axis-aligned box `size` from its lowest corner `corner`, its face at y = `size.y`
-    /// narrowed to x in `top_x` and z in `top_z` (each `[low, high]`, from `corner`). A
-    /// collapsed span makes that face an edge; both collapsed is a pyramid, refused.
+    /// The axis-aligned box `size` from `corner`, its face at y = `size.y` spanning x in `top_x`
+    /// and z in `top_z` (each `[low, high]`, from `corner`). A span past the box flares that face
+    /// outward; a collapsed span makes it an edge; both collapsed is a pyramid, refused.
     Wedge {
-        /// The lowest corner of the box.
+        /// The box's corner at its lowest x, y and z.
         corner: Vec3,
         /// The box's lengths along x, y and z.
         size: Vec3,

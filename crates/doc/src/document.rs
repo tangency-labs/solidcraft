@@ -1555,10 +1555,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         references: Vec<HoleReference>,
     },
-    /// A wedge (#23228): the box `length` × `width` × `height` (along x, y, z) from its lowest
-    /// corner `corner`, its face at y = `width` narrowed to x from `top_x_min` to `top_x_max` and
-    /// z from `top_z_min` to `top_z_max` (measured from `corner`); a span of no length makes that
-    /// face an edge.
+    /// A wedge (#23228): the box `length` × `width` × `height` (along x, y, z) from `corner`, its
+    /// face at y = `width` spanning x from `top_x_min` to `top_x_max` and z from `top_z_min` to
+    /// `top_z_max` (measured from `corner`). A span past the box flares that face outward; a span
+    /// of no length makes it an edge.
     Wedge {
         #[serde(with = "point_expr")]
         #[walk(placement)]
@@ -1579,6 +1579,11 @@ pub enum FeatureKind {
         top_z_max: Expr,
         #[serde(default)]
         operation: Operation,
+        /// The wedge turned about its `corner` by this rotation, as a box's `turn`: `None` leaves
+        /// it square to the component's axes; moving or pasting it into a component placed turned
+        /// sets it, so the wedge keeps its place in the world.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
+        turn: Option<crate::Mat>,
     },
     Combine {
         target: BodyName,

@@ -494,8 +494,8 @@ pub fn create_pyramid(
 }
 
 /// The solid wedge of the box `dims` = (dx, dy, dz) from `origin` (no upstream symbol: the ACIS
-/// `api_wedge` and OCCT `BRepPrimAPI_MakeWedge` wedges): the face at y = dy is narrowed to x in `top_x` and z in `top_z`, and
-/// the box's other faces stay. A collapsed span (`top_x[0] == top_x[1]` or `top_z[0] == top_z[1]`)
+/// `api_wedge` and OCCT `BRepPrimAPI_MakeWedge` wedges): the face at y = dy spans x in `top_x`
+/// and z in `top_z` (a span past the box flares it outward), and the box's other faces stay. A collapsed span (`top_x[0] == top_x[1]` or `top_z[0] == top_z[1]`)
 /// makes that face an edge, so the body has five faces; both collapsed is an apex, refused.
 ///
 /// The faces are exact planes, and the corners of each face come from the box's corners with
@@ -533,7 +533,7 @@ pub fn create_wedge(
     }
 
     let corner = |x: f64, y: f64, z: f64| origin + Vec3::new(x, y, z);
-    // 0..4: the base at y = 0 (dx by dz); 4..8: the top at y = dy, narrowed.
+    // 0..4: the base at y = 0 (dx by dz); 4..8: the top at y = dy, over its spans.
     let corners = [
         corner(0.0, 0.0, 0.0),
         corner(dx, 0.0, 0.0),

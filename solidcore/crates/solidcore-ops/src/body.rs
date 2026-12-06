@@ -1260,9 +1260,9 @@ pub fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
         .map(|b| Body::primitive(b, Template::Block { origin: o, size }))
 }
 
-/// The wedge of the box `size` = (dx, dy, dz) from `origin`: its face at y = dy narrowed to x in
-/// `top_x` and z in `top_z` (`[low, high]` each, measured from `origin`); a collapsed span makes
-/// that face an edge.
+/// The wedge of the box `size` = (dx, dy, dz) from `origin`: its face at y = dy spans x in
+/// `top_x` and z in `top_z` (`[low, high]` each, measured from `origin`); a span past the box
+/// flares that face outward, and a collapsed span makes it an edge.
 ///
 /// # Errors
 /// [`Error::Refused`] for a size not above zero, a span not ordered, or both spans collapsed (an

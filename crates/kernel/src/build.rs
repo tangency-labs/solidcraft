@@ -443,9 +443,9 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
     Ok(body.with_face_sources(Some(std::sync::Arc::new(certified))))
 }
 
-/// The wedge of the axis-aligned box `size` from its lowest corner `corner`: the face at
-/// y = `size.y` narrowed to x in `top_x` and z in `top_z` (`[low, high]`, from `corner`), built
-/// of exact planes by the kernel ([`solidcore_ops::make_wedge`]).
+/// The wedge of the axis-aligned box `size` from `corner`: its face at y = `size.y` spans x in
+/// `top_x` and z in `top_z` (`[low, high]`, from `corner`; a span past the box flares the face),
+/// built of exact planes by the kernel ([`solidcore_ops::make_wedge`]).
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a number that is not finite, a size not above zero, a span not
