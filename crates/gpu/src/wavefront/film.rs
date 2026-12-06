@@ -77,7 +77,7 @@ enum TiledOptics {
     #[default]
     Existing,
     RectangularPaths { contact: Option<CurvedContactPair> },
-    DeltaMeshWitness { receivers: Vec<String>, contact: Option<CurvedContactPair>, scout: Option<Vec3> },
+    DeltaMeshWitness { receivers: Vec<String>, shells: Option<Vec<String>>, contact: Option<CurvedContactPair>, scout: Option<Vec3> },
 }
 impl TiledOptics {
     fn contact(&self) -> Option<&CurvedContactPair> {
@@ -91,34 +91,61 @@ impl TiledOptics {
         match self {
             Self::Existing => Ok(Vec::new()),
             Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb).map(|()| Vec::new()),
-            Self::DeltaMeshWitness { receivers, scout, .. } => {
-                let [shell] = glass else { return Err(invalid("Penumbra delta witness requires one glass mesh")); };
+            Self::DeltaMeshWitness { receivers, shells, scout, .. } => {
+                let active = delta_shell_mask(scene, glass, shells.as_deref())?;
                 let sources = studio.lights.iter().filter(|l| matches!(l, Light::Punctual { .. })).count();
                 let has_panel = studio.lights.iter().any(|l| matches!(l, Light::Rectangle { .. }));
-                if !shell.mesh || !shell.straight_shadow || shell.alpha!=0.0 ||
-                    shell.indices[0]!=shell.indices[2] || shell.finite_slab ||
+                if glass.iter().any(|shell| !shell.mesh || !shell.straight_shadow || shell.alpha != 0.0 ||
+                    shell.indices[0] != shell.indices[2] || shell.finite_slab) ||
                     (!has_panel && studio.environment!=[0.;3]) || sun_rgb!=[0.;3] ||
                     !(1..=solidcraft_render::job::MAX_PUNCTUAL_LIGHTS).contains(&sources) ||
                     studio.lights.len() > core::LIGHT_CAP ||
                     studio.lights.iter().any(|l| matches!(l, Light::Punctual { position, .. }
-                        if position[2] <= shell.hi[2]+0.01))
+                        if glass.iter().any(|shell| position[2] <= shell.hi[2]+0.01)))
                 {
                     return Err(invalid("Penumbra delta witness requires polished nondispersive glass and one to eight point/spot lights above it; bounded rectangles can use ordinary transport"));
                 }
-                let receiver_ids = resolve_delta_receivers(scene, receivers, studio, shell.lo[2], origin, cancel)?;
+                let base_z = glass.iter().map(|shell| shell.lo[2]).fold(f32::INFINITY, f32::min);
+                let receiver_ids = resolve_delta_receivers(scene, receivers, studio, base_z, origin, cancel)?;
                 if let Some(scout) = scout {
+                    let [shell] = glass else { return Err(invalid("explicit delta scout aim requires one shell")); };
                     let local=bounded(*scout-origin)?;
                     if (0..3).any(|axis| local[axis]<shell.lo[axis]-0.001 || local[axis]>shell.hi[axis]+0.001) {
                         return Err(scene_error("Penumbra delta scout is outside the optical envelope"));
                     }
                     shell.delta_witness_aim=Some(local);
                 }
-                shell.physical_area_shadow=true; // no legacy straight-shadow approximation
-                shell.delta_witness_active=true;
+                for (i, shell) in glass.iter_mut().enumerate() {
+                    // Preserve all BVH occluders, without legacy straight-shadow attenuation.
+                    shell.physical_area_shadow = true;
+                    shell.delta_witness_active = active & (1 << i) != 0;
+                }
                 Ok(receiver_ids)
             }
         }
     }
+}
+
+fn delta_shell_mask(scene: &ProductScene, glass: &[OpticalVolume], names: Option<&[String]>) -> Result<u32> {
+    let Some(names) = names else {
+        return if glass.len() == 1 { Ok(1) } else { Err(invalid("Penumbra delta witness requires one glass mesh")) };
+    };
+    if !(1..=MAX_DELTA_SHELLS).contains(&glass.len()) || names.is_empty() || names.len() > glass.len() {
+        return Err(invalid("Penumbra requires one or two explicitly nominated delta meshes"));
+    }
+    let mut mask = 0;
+    for name in names {
+        let mut occurrences = scene.meshes.iter().enumerate().filter(|(_, body)| &body.name == name);
+        let body = occurrences.next().ok_or_else(|| scene_error("Penumbra nominated delta mesh is missing"))?.0;
+        let slot = glass.iter().position(|shell| shell.body == body)
+            .ok_or_else(|| scene_error("Penumbra nominated delta mesh is not glass"))?;
+        let bit = 1 << slot;
+        if occurrences.next().is_some() || mask & bit != 0 {
+            return Err(scene_error("Penumbra nominated delta mesh names must be unique"));
+        }
+        mask |= bit;
+    }
+    Ok(mask)
 }
 
 const MAX_DELTA_RECEIVERS: usize = 64;
@@ -625,7 +652,15 @@ pub fn tiled_delta_mesh_witness_host(receiver: String, contact: Option<CurvedCon
 /// Other opaque objects still participate in visibility.
 #[doc(hidden)]
 pub fn tiled_delta_mesh_receivers_host(receivers: Vec<String>, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {
-    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receivers, contact, scout })
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receivers, shells: None, contact, scout })
+}
+
+/// Opt-in paths through one of two explicitly named, separated mesh shells.
+/// No multi-shell chain, ambiguous contact, or full root enumeration is implied.
+#[doc(hidden)]
+pub fn tiled_delta_mesh_shells_host(receivers: Vec<String>, shells: Vec<String>) -> Result<ImageHost> {
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None,
+        TiledOptics::DeltaMeshWitness { receivers, shells: Some(shells), contact: None, scout: None })
 }
 
 fn select_rectangular_transport(glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3) -> Result<()> {

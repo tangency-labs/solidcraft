@@ -774,6 +774,119 @@ fn run_multiple_receivers(out: &Path) -> R<()> {
     Ok(())
 }
 
+fn run_multiple_shells(out: &Path) -> R<()> {
+    let (width, height) = (16, 8);
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":width,"height":height,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[0.0,0.0,-22.0],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,
+                  "distance":5.0,"fov":1.1}
+    }))?;
+    let mut o = options(None)?;
+    o.samples = 1;
+    let mut meshes = Vec::new();
+    for (name, x, sigma) in [("west", -11., 0.012), ("east", 11., 0.033)] {
+        let mut mesh = body(
+            name,
+            slab(true)
+                .into_iter()
+                .map(|t| t.map(|p| Vec3::new(p.x * 0.58 + x, p.y * 0.65, p.z))),
+            [0; 3],
+        );
+        mesh.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, 1.52)?);
+        mesh.transmission = Some(
+            Transmission::new(Vec3::new(sigma, 0.023, 0.034), None)?.with_shadow_transmission(true),
+        );
+        meshes.push(mesh);
+    }
+    meshes.push(body("receiver", plane(-22., 14.), [200; 3]));
+    let bounds = meshes
+        .iter()
+        .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
+    let scene = ProductScene { bounds, meshes };
+    let modes = [
+        ("west", vec!["west"]),
+        ("east", vec!["east"]),
+        ("both", vec!["west", "east"]),
+        ("reversed", vec!["east", "west"]),
+    ];
+    let witness = |names: Vec<&str>| {
+        wavefront::tiled_delta_mesh_shells_host(
+            vec!["receiver".into()],
+            names.into_iter().map(str::to_owned).collect(),
+        )
+    };
+    let mut frames = Vec::new();
+    for (i, (label, names)) in modes.into_iter().enumerate() {
+        let mut captured = scene.clone();
+        if i == 3 {
+            captured.meshes.reverse();
+        }
+        let host = witness(names)?;
+        frames.push(submit(
+            &host,
+            out,
+            label,
+            470 + i as u64,
+            captured,
+            &req,
+            o,
+        )?);
+    }
+    for (i, names) in [
+        vec!["west", "west"],
+        vec!["west", "missing"],
+        vec!["receiver"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            witness(names)?
+                .prepare_submission(scene.clone(), req.clone(), o, None, CancelToken::default())
+                .is_err(),
+            "invalid nomination {} was accepted",
+            i
+        );
+    }
+    let stride = 8 + width * 16;
+    let data: Vec<_> = frames
+        .iter()
+        .map(|f| f[f.len() - height * stride..].chunks_exact(stride))
+        .collect();
+    let mut positive = [0; 2];
+    let mut residual = 0.0_f32;
+    for (((a, b), c), d) in data[0]
+        .clone()
+        .zip(data[1].clone())
+        .zip(data[2].clone())
+        .zip(data[3].clone())
+    {
+        for j in width..4 * width {
+            let at = |r: &[u8]| f32::from_le_bytes(r[8 + 4 * j..12 + 4 * j].try_into().unwrap());
+            assert!(
+                [at(a), at(b), at(c), at(d)]
+                    .iter()
+                    .all(|v| v.is_finite() && *v >= 0.0)
+            );
+            if j >= 3 * width {
+                positive[0] += usize::from(at(a) > 0.0);
+                positive[1] += usize::from(at(b) > 0.0);
+            }
+            residual = residual
+                .max((at(c) - at(a) - at(b)).abs())
+                .max((at(c) - at(d)).abs());
+        }
+    }
+    assert!(
+        positive.iter().all(|&n| n > 8) && residual < 2e-6,
+        "wrong shell ownership: {positive:?}, max linear residual {residual}"
+    );
+    println!(
+        "MULTIPLE_SHELLS red-channel pixels per shell {positive:?}, max linear residual {residual}"
+    );
+    Ok(())
+}
+
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !matches!(args.len(), 1 | 2 | 4 | 5)
@@ -783,13 +896,14 @@ fn main() -> R<()> {
                 "--punctual-rig",
                 "--mixed-finite-rig",
                 "--multiple-receivers",
+                "--multiple-shells",
             ]
             .iter()
             .any(|mode| args[1] == *mode))
         || (args.len() == 5 && args[4] != "--admission-only")
     {
         return Err(
-            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | --mixed-finite-rig | --multiple-receivers | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
+            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | --mixed-finite-rig | --multiple-receivers | --multiple-shells | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
                 .into(),
         );
     }
@@ -802,6 +916,8 @@ fn main() -> R<()> {
             run_mixed_finite_rig(out)
         } else if args[1] == "--multiple-receivers" {
             run_multiple_receivers(out)
+        } else if args[1] == "--multiple-shells" {
+            run_multiple_shells(out)
         } else {
             run_spotlight_roots(out)
         };

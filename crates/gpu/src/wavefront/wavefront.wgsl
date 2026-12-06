@@ -14,7 +14,7 @@ struct Camera {
     optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
-    optical_upper: vec4<u32>, // high shadow slots, tiled-mesh tag, curved slot, delta receiver
+    optical_upper: vec4<u32>, // high shadow slots, tiled-mesh tag, curved slot, delta shell mask
 
 };
 const HDR_ENABLED: bool = false;
@@ -1695,8 +1695,8 @@ fn delta_scout_projected(footprint:DeltaScoutFootprint,i:u32)->vec3<f32> {
 }
 
 // Opt-in witness only. Between intersection and shade, shadow contains
-// accumulated punctual irradiance and a completion bit in w. shadow_origin.zw
-// are the exact small integer emitter and candidate cursors. Shade then
+// accumulated punctual irradiance and a completion bit in w. shadow_origin.xzw
+// are the exact small integer shell lower bound, emitter, and candidate cursors. Shade then
 // resumes ownership. No receiver result or cursor is shared with another path.
 const DELTA_LIGHT_CACHE_ENABLED: bool = false;
 const DELTA_SCOUT_STRIDE: u32 = 0u;
@@ -1726,7 +1726,10 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     let receiver_face=triangles[receiver];
     if !is_delta_receiver(receiver_face,-ray.d.xyz) {return;}
     let receiver_normal=delta_receiver_normal(receiver_face);
-    let glass=camera.optical[0];
+    let shell_from=u32(ray.shadow_origin.x);
+    let shell_mask=camera.optical_upper.w;
+    let shell=shell_from+firstTrailingBit(shell_mask>>shell_from);
+    let glass=camera.optical[shell];
     let light_index=u32(ray.shadow_origin.z);
     let lamp=studio.lights[light_index];
     let last_light=light_index+1u==u32(camera.back.w);
@@ -1789,8 +1792,12 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
         break;
     }
     if found || end==total {
-        ray.shadow_origin=vec4(0.0,0.0,f32(light_index+1u),0.0);
-        if last_light {ray.shadow.w=1.0;}
+        if shell_mask>>(shell+1u)!=0u {
+            ray.shadow_origin=vec4(f32(shell+1u),0.0,f32(light_index),0.0);
+        } else {
+            ray.shadow_origin=vec4(0.0,0.0,f32(light_index+1u),0.0);
+            if last_light {ray.shadow.w=1.0;}
+        }
     } else {
         ray.shadow_origin.w=f32(end);
     }

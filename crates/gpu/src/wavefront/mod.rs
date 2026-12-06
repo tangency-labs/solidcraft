@@ -20,7 +20,7 @@ mod core;
 mod film;
 mod hdr_environment;
 #[doc(hidden)]
-pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host, tiled_delta_mesh_receivers_host};
+pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host, tiled_delta_mesh_receivers_host, tiled_delta_mesh_shells_host};
 #[doc(hidden)]
 pub use tile_capture::{CompletedTileCapture, TileCaptureAudit};
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
@@ -1046,7 +1046,10 @@ const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
 const LEGACY_OPTICAL_ARRAY_CAP: usize = 32;
 const OPTICAL_VOLUME_CAP: usize = 50;
 const CAMERA_OPTICAL_FEATURES_OFFSET: usize = 132;
-// The receiver word is populated exclusively by the opt-in delta witness.
+// Work limit for the bounded witness, independent of general optical storage.
+const MAX_DELTA_SHELLS: usize = 2;
+const DELTA_SHELL_MASK: u32 = (1 << MAX_DELTA_SHELLS) - 1;
+// Nominated shell bits, populated exclusively by the opt-in delta witness.
 const CAMERA_DELTA_WITNESS_OFFSET: usize = tile_capture::FILM_WINDOW_OFFSET + 16 + 40 * 16 + 12;
 const OPTICAL_FINITE_SLAB_BIT: u32 = 1 << 2;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
@@ -1734,8 +1737,10 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
     let curved_slot = glass.iter().position(|g| g.curved_opaque_occurrence.is_some())
         .map_or(0, |i| i as u32 + 1);
-    let receiver = u32::from(glass.iter().any(|g| g.delta_witness_active));
-    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,receiver] { b.extend_from_slice(&value.to_le_bytes()); }
+    let delta_shells = glass.iter().take(MAX_DELTA_SHELLS).enumerate().fold(0, |mask, (i, shell)| {
+        mask | (u32::from(shell.delta_witness_active) << i)
+    });
+    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,delta_shells] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 

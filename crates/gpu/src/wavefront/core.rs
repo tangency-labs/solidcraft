@@ -168,7 +168,7 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
 /// Qualification only: native BVH layout plus a bound sidecar. Production
 /// still refuses unintegrated bonded meshes instead of silently rendering.
 #[allow(dead_code, reason = "consumed by the bonded layout qualification harness")]
-pub(super) fn pack_bonded_layout(
+fn pack_bonded_layout(
     mut triangles: Vec<Triangle>,
     pairs: &[contact_layout::ContactPair],
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<[u32; 4]>)> {
@@ -752,6 +752,8 @@ struct DeltaLightStage {
 }
 struct DeltaScatterPipelines {
     batches: u32,
+    shell_mask: u32,
+    light_count: u32,
     scout: wgpu::ComputePipeline,
     light_cache: Option<DeltaLightStage>,
 }
@@ -896,7 +898,10 @@ impl Run {
             std::borrow::Cow::Owned(source.replace(switch, "const FINITE_THROUGH_SLAB: bool = true;"))
         } else {source};
         let witness_at=super::CAMERA_DELTA_WITNESS_OFFSET;
-        let delta_witness=camera.get(witness_at..witness_at+4).is_some_and(|word| word!=[0;4]);
+        let delta_shells = u32::from_le_bytes(camera.get(witness_at..witness_at+4)
+            .ok_or("missing delta witness shell mask")?.try_into()?);
+        if delta_shells & !super::DELTA_SHELL_MASK != 0 { return Err("invalid delta witness shell mask".into()); }
+        let delta_witness = delta_shells != 0;
         let delta_lights = if delta_witness {
             let at = super::CAMERA_FINITE_LIGHT_COUNT_OFFSET;
             let word = camera.get(at..at + 4).ok_or("missing delta witness light count")?;
@@ -906,9 +911,9 @@ impl Run {
             }
             n as u32
         } else { 0 };
-        // The existing source-side cache is keyed to the single-source
-        // witness. Multiple emitters cannot use it interchangeably.
-        let cache_enabled = delta_lights == 1 && gpu.supports_delta_light_cache();
+        // The source-side cache is keyed to slot zero and one emitter;
+        // neither another shell nor another emitter can reuse it.
+        let cache_enabled = delta_lights == 1 && delta_shells == 1 && gpu.supports_delta_light_cache();
         let source=if delta_witness {
             if caustic_data.is_some() || texture_data.is_some() || hdr_data.is_some() {
                 return Err("unsupported Penumbra delta witness storage combination".into());
@@ -1025,7 +1030,9 @@ impl Run {
         let primary = pipe("primary");
         let intersect = pipe("intersect");
         let delta_scout = delta_witness.then(|| DeltaScatterPipelines {
-            batches: DELTA_SCOUT_BATCHES * delta_lights,
+            batches: DELTA_SCOUT_BATCHES * delta_lights * delta_shells.count_ones(),
+            shell_mask: delta_shells,
+            light_count: delta_lights,
             scout: pipe("scout_delta_mesh"),
             light_cache: optical_key.map(|optical_key| DeltaLightStage {
                 pipeline: pipe("build_delta_light_cache"),
@@ -1048,8 +1055,17 @@ impl Run {
             || camera.len() as u64 != self.params.size() {
             return Err("invalid wavefront tile reset".into());
         }
-        if let Some(cache) = self.delta_scout.as_ref().and_then(|p| p.light_cache.as_ref()) {
-            if camera.get(DELTA_CAMERA_KEY) != Some(cache.optical_key.as_slice()) {
+        if let Some(scout) = &self.delta_scout {
+            let at = super::CAMERA_DELTA_WITNESS_OFFSET;
+            let lights = super::CAMERA_FINITE_LIGHT_COUNT_OFFSET;
+            if camera.get(at..at+4) != Some(scout.shell_mask.to_le_bytes().as_slice())
+                || camera.get(lights..lights+4) != Some((scout.light_count as f32).to_le_bytes().as_slice())
+            {
+                return Err("delta witness schedule changed between tiles".into());
+            }
+            if scout.light_cache.as_ref().is_some_and(|cache|
+                camera.get(DELTA_CAMERA_KEY) != Some(cache.optical_key.as_slice())
+            ) {
                 return Err("delta light cache optical identity changed between tiles".into());
             }
         }

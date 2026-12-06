@@ -17,7 +17,8 @@ when the refracted source direction is below its face. Non-selected
 objects remain in native visibility. The same source decomposition in
 the [mixed finite witness](MIXED_FINITE_CONTACT.md) remains in force;
 smooth nondispersive glass, bounded source and receiver placement, and
-one optical shell are still preconditions.
+one optical shell are preconditions for this particular capture. The
+[separate two-shell witness](MULTI_SHELL_CAUSTICS.md) does not change it.
 
 ```sh
 cargo test -p solidcraft-gpu --lib cached_layout_reapplies_the_receiver_tag
