@@ -186,6 +186,7 @@ impl StudyPreview {
 /// The placed world shown by the open Motion Study dialog when it previews configuration or
 /// parameter keyframes, `None` when the viewport should draw the live session.
 pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    if let Some(pose) = &app.animation_preview { return Some(pose.world.clone()); }
     let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
         return None;
     };
@@ -194,6 +195,7 @@ pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
 
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
+    if let Some(pose) = &app.animation_preview { return Some(pose.doc.clone()); }
     let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
         return None;
     };
