@@ -2147,11 +2147,15 @@ fn fit_to_earlier(
                 // passed over.
                 let plain = fit(member, &against)?;
                 let opens: Vec<&Traced> = earlier.iter().zip(open).filter(|(_, o)| **o).map(|((_, t), _)| t).collect();
-                let meets = match fit(member, &opens) {
-                    Ok(Some(t)) => !t.body.same_shape(&member.body),
+                // Changed by geometry, not by record: a cut by a tool whose box overlaps the member's gives a new record
+                // though nothing is cut (an open member beside an angled end, inside its box).
+                let changed = |fitted: Result<Option<Traced>>| match fitted {
+                    Ok(Some(t)) => !t.body.same_shape(&member.body) && !same_solid(&t.body, &member.body),
                     Ok(None) => true,
                     Err(_) => false,
                 };
+                // Every tool open (a post onto a beam): the fit as drawn is the open-only fit.
+                let meets = changed(if opens.len() == against.len() { Ok(plain.clone()) } else { fit(member, &opens) });
                 match meets.then(|| fit(&reached, &against).ok().flatten()).flatten() {
                     Some(built_on) if plain.as_ref().is_none_or(|p| !same_solid(&built_on.body, &p.body)) => Some(built_on),
                     _ => plain,

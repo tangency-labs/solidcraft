@@ -11087,6 +11087,23 @@ fn a_tube_clear_of_an_earlier_open_member_is_left_as_drawn() {
 }
 
 #[test]
+fn an_angled_tube_ending_in_an_i_beams_open_side_clear_of_it_is_left_as_drawn() {
+    // The 40 tube at 60° from (500, 30), 30 off the I-beam's line: its end lies within the beam's reach (55.9) and its
+    // low corner, 30 − 20 cos 60° = 20, dips into the open side between the flanges (y < 25, z ±20 against the flanges'
+    // ±43…±50), clear of the web (y 2.25). It touches nothing, though its box overlaps the beam's, so it is left as
+    // drawn: its whole length, as main left it.
+    let (sn, c) = (60f64.to_radians().sin(), 60f64.to_radians().cos());
+    let mut s = tubes_onto(i_beam_100(), "XY", &[[[500.0, 30.0], [500.0 + 400.0 * c, 30.0 + 400.0 * sn]]]);
+    let b = measured(&mut s, "B");
+    assert!((b.2[1] - 20.0).abs() < 1e-6 && (b.2[0] - (500.0 - 20.0 * sn)).abs() < 1e-6, "B's end moved: {b:?}");
+    assert!(rel(b.1, tube_area() * 400.0) < 1e-6, "B is not its whole drawn length: {b:?}");
+    // Not fitted at all: its 18 faces' own names, as main gave them (measured there).
+    let mut want: Vec<String> = (0..=17).map(|k| format!("F4:l1:face:{k}")).collect();
+    want.sort();
+    assert_eq!(built(&mut s).1["B"], want);
+}
+
+#[test]
 fn a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on() {
     // A 25 wide, 60 tall tube along X (faces y ±12.5); the 40 tube at 40° from its line. The 40 tube's end trails
     // 20 cos 40° = 15.3 off the line, past the near face: a closed tube meeting a closed tube is only cut, so that
