@@ -443,6 +443,28 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
     Ok(body.with_face_sources(Some(std::sync::Arc::new(certified))))
 }
 
+/// The wedge of the axis-aligned box `size` from `corner`: its face at y = `size.y` spans x in
+/// `top_x` and z in `top_z` (`[low, high]`, from `corner`; a span past the box flares the face),
+/// built of exact planes by the kernel ([`solidcore_ops::make_wedge`]).
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a number that is not finite, a size not above zero, a span not
+/// ordered, or both spans collapsed (an apex); [`KernelError::Failed`] for a body the kernel
+/// could not finish.
+pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "wedge");
+    // A refusal is the kernel's own words, which name the routine that refused.
+    let refused = |e: solidcore_ops::Error| match e {
+        e @ (solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument) => KernelError::Invalid(e.to_string()),
+        e => KernelError::Failed(format!("wedge: {e}")),
+    };
+    crate::guard("wedge", || {
+        let made = solidcore_ops::make_wedge([corner.x, corner.y, corner.z], [size.x, size.y, size.z], top_x, top_z).map_err(refused)?;
+        let (record, _) = made.to_record().map_err(refused)?;
+        Body::from_record(record)
+    })
+}
+
 /// Where primitives start their circles (radians from the frame's x axis).
 pub(crate) const SEAM_ANGLE: f64 = 0.6131;
 

@@ -222,6 +222,7 @@ impl Modelling for Occt {
                 }
                 Shape::make_torus(xyz(center), [0.0, 0.0, 1.0], major, minor).map_err(failed)
             }
+            Primitive::Wedge { .. } => unsupported("a wedge"),
         }
     }
 
