@@ -34,7 +34,7 @@ use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface::SurfParamType;
 use solidcore::nurbs::crv_fit::p1::ParamMethod;
 use solidcore::primitive::api_primitives::create_box;
-use solidcore::query::api_queries::brep_bounding_box;
+use solidcore::query::api_queries::{brep_bounding_box, brep_material_census};
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::sweep::api_surfaces::create_skin_primitive;
 use solidcore::topology::brep::p1::shells;
@@ -231,5 +231,7 @@ fn a_circular_loft_that_widens_at_its_base_stays_above_its_first_section() {
     assert_eq!(body.face_list().len(), 3); // one wall and two caps
     assert_eq!(body.edge_list().len(), 3); // two rims and one seam
     assert_eq!(body.vertex_list().len(), 2); // one seam endpoint on each rim
-    assert_eq!(shells(&mut k, &body, None).unwrap().len(), 1);
+    assert_eq!(brep_material_census(&body).unwrap(), (1, 0));
+    // Both sides of the same closed boundary have a shell: material and infinite void.
+    assert_eq!(shells(&mut k, &body, None).unwrap().len(), 2);
 }
