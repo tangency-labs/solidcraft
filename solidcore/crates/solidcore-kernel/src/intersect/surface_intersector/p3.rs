@@ -119,12 +119,14 @@ use crate::geom::solution_array::{
 use crate::geom::tol::{is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
+use crate::intersect::surface_drop_lib::knot_lines::KnotLines;
 use crate::kernel::Kernel;
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::surface_cache;
@@ -223,6 +225,7 @@ impl TsectPnt {
             deviation: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
+            corner: false,
         }
     }
 }
@@ -1393,6 +1396,147 @@ impl SurfaceIntersector<'_> {
         res.deviation_found = acc.deviation_found;
         res.angle_found_rad = Some(acc.angle_found_rad);
         Ok(res)
+    }
+
+    /// Not upstream (#18488): where the trace stalls at its last point `at` (its step no
+    /// longer moves the point, or every shorter one is refused)
+    /// beside a `C0` knot line of a surface across which a first derivative jumps, `at` is
+    /// put on that line and the point the trace goes on from is returned: `at` again,
+    /// evaluated from the line's other side and marked [`TsectPnt::corner`].
+    ///
+    /// Across such a line the surface's derivatives, and with them the curve's direction in
+    /// that surface's parameters, jump: a degree-1 profile's corner, or a degree-1 surface's
+    /// crease. The trace cannot step across the corner, since every step past the line is
+    /// solved from the wrong side's derivatives, and stops a rounding error before the line.
+    /// A line counts when `at` is within the parameter zero of it and the trace heads for it
+    /// ([`KnotLines::ahead_within_zero`]); within that zero a parameter is the knot, as
+    /// the drop takes it (`KnotLines::settle`). `at` keeps its curve parameter, is evaluated
+    /// from the side it came from, and must stay a crossing point whose two surface points
+    /// are within the approximation tolerance, with the span from the point before it
+    /// passing the span test again; the returned point must be a crossing point whose UV
+    /// tangents leave each line into its other side. Otherwise `None`, `at` is unchanged
+    /// and the trace stops there, as upstream's. A step that crosses a line is not
+    /// touched: only a stalled trace turns a corner.
+    ///
+    /// The point is evaluated and the span tested by this intersector's own methods, not
+    /// through `IntersectorVirtuals`: a trace that overrides them (the fillet trace) runs on
+    /// offset surfaces, which [`KnotLines::of_trace`] gives no lines, so it never gets here.
+    ///
+    /// # Errors
+    ///
+    /// Unported callees and cancellation in the evaluations; an unknown point id is
+    /// [`SolidError::InvalidInput`].
+    pub(crate) fn corner_at_stall(&mut self, k: &Kernel, at: TsectId) -> Result<Option<TsectPnt>> {
+        let last = self.point(at)?.clone();
+        if last.point_type != IntersectionPointType::Crossing {
+            return Ok(None);
+        }
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let mut uvs = surfaces.map(|s| last.uv_pos(s));
+        // each surface's (u side, v side) the trace comes from and goes to: the span
+        // ending at the knot (right) below it, the one starting there (left) above it
+        let mut came = [(Side::Left, Side::Left); 2];
+        let mut goes = came;
+        // the sign of the UV tangent's component that leaves each line into its other side
+        let mut leaving: [(Option<f64>, Option<f64>); 2] = [(None, None); 2];
+        let per_surface = surfaces
+            .into_iter()
+            .zip(&self.uv_domains)
+            .zip(uvs.iter_mut())
+            .zip(came.iter_mut().zip(goes.iter_mut()))
+            .zip(leaving.iter_mut());
+        for ((((s, domain), uv), (came, goes)), leaving) in per_surface {
+            let along = last.uv_deriv(s);
+            let lines = KnotLines::of_trace(self.surface(s), domain)?;
+            let Some(line) = lines.ahead_within_zero(*uv, along) else {
+                continue;
+            };
+            if !line.jumps_at(k, self.surface(s), *uv)? {
+                continue;
+            }
+            let (from, to, sign) = if line.offset(*uv) < 0.0 {
+                (Side::Right, Side::Left, 1.0)
+            } else {
+                (Side::Left, Side::Right, -1.0)
+            };
+            if line.direction == SurfParamType::U {
+                (came.0, goes.0, leaving.0) = (from, to, Some(sign));
+            } else {
+                (came.1, goes.1, leaving.1) = (from, to, Some(sign));
+            }
+            *uv = line.put_on(*uv);
+        }
+        if leaving == [(None, None); 2] {
+            return Ok(None);
+        }
+
+        // `at` on the lines, from `sides`: the same UV points, a crossing point, both
+        // surface points within the tolerance
+        let tol = self.this_approx_tol_3d;
+        let evaluate =
+            |previous: &TsectPnt, sides: [(Side, Side); 2]| -> Result<Option<TsectPnt>> {
+                let mut p = last.clone();
+                match self.compute_point_values_on(k, uvs, &mut p, Some(previous), None, sides) {
+                    Ok(()) => {}
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+                let kept = surfaces
+                    .into_iter()
+                    .zip(uvs)
+                    .all(|(s, uv)| p.uv_pos(s) == uv);
+                let gap = p
+                    .srf_pos(SrfIndex::First)
+                    .distance(p.srf_pos(SrfIndex::Second));
+                p.curve_parameter = last.curve_parameter;
+                p.deviation = last.deviation;
+                p.corner = false;
+                Ok(
+                    (kept && gap <= tol && p.point_type == IntersectionPointType::Crossing)
+                        .then_some(p),
+                )
+            };
+        let Some(on) = evaluate(&last, came)? else {
+            return Ok(None);
+        };
+        let Some(mut corner) = evaluate(&on, goes)? else {
+            return Ok(None);
+        };
+        let into = |x: f64, sign: Option<f64>| sign.is_none_or(|sign| x * sign > 0.0);
+        let leaves = surfaces.into_iter().zip(leaving).all(|(s, (su, sv))| {
+            let d = corner.uv_deriv(s);
+            into(d.x, su) && into(d.y, sv)
+        });
+        if !leaves {
+            return Ok(None);
+        }
+
+        // the span ending at `at` is tested again with `at` on the lines, and `at` takes
+        // that span's deviation; `at` stays the second point of a corner it was already
+        // (a second line turned at the same point)
+        let mut on = on;
+        on.corner = last.corner;
+        *self.point_mut(at)? = on;
+        let before = match self.curve_points.as_slice() {
+            [.., before, last_id] if *last_id == at => Some(*before),
+            _ => None,
+        };
+        if let Some(before) = before {
+            let acc = match self.test_span_accuracy(k, before, at) {
+                Ok(acc) => Some(acc),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            let Some(acc) = acc.filter(|acc| acc.found_good_point) else {
+                *self.point_mut(at)? = last;
+                return Ok(None);
+            };
+            if let Some(d) = acc.deviation_found {
+                self.point_mut(at)?.deviation = d;
+            }
+        }
+        corner.corner = true;
+        Ok(Some(corner))
     }
 
     /// Not upstream (solidcraft#19261): the intersection point beside a seam, for the

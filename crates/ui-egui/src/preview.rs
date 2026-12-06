@@ -12,6 +12,9 @@
 //! runs once, on OK, and an error it finds shows then, the dialog staying open. A Join the
 //! window's operation check evaluated ahead ([`crate::op_auto`]) shows as the joined body once
 //! that is done, taken from that evaluation (no second boolean), and OK takes it too (T-4536).
+//! Until then, and again while the Join of inputs since changed runs, the tool shows. The joined
+//! body is drawn lit where the view lights the body it stands in for (a Target Body), so the two
+//! pictures look alike and the body doesn't flash at every change of the inputs.
 //!
 //! A combine, whose tools already exist, shows its result selected: a join as the joined body,
 //! a cut with its tools red, an intersect with the tools' material it drops yellow.
@@ -189,6 +192,8 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
+    pub routes: Option<Vec<(String, Vec<Vec3>)>>,
 }
 
 /// The solved joint pose a preview shows: the joints it posed, with what posed them and the
@@ -250,8 +255,9 @@ struct PreviewWork {
     progress: Arc<Progress>,
     fallback: Option<Vec<(String, Value)>>,
     /// The commands are a Join the window's check already evaluated: their whole result, not
-    /// only the tool, taken from that evaluation ([`joined_ahead`]).
-    joined: bool,
+    /// only the tool, taken from that evaluation ([`joined_ahead`]), with the bodies the view
+    /// lights (picked, or the window's Target Bodies), whose stand-ins are drawn lit as well.
+    joined: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -335,6 +341,8 @@ pub struct PreviewState {
     pub mirror_decided: Option<u64>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// The sampled lines of a joint preview (including an empty set if none resolve).
+    pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
     pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
     pub flange_faces: Vec<FlangeCornerFaces>,
@@ -460,6 +468,7 @@ impl PreviewState {
     fn hide_scene(&mut self) {
         self.drop_layer();
         self.interaction = None;
+        self.routes = None;
         self.flange_corners.clear();
         self.flange_faces.clear();
         self.hovered_corner = None;
@@ -574,6 +583,7 @@ impl PreviewState {
         match job {
             Ok(b) => {
                 self.interaction = b.interaction;
+                self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
                 self.outlines = b.outlines;
@@ -995,10 +1005,15 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         (key, crate::move_preview::layered(app)).hash(&mut h);
         key = h.finish();
     }
-    // The joined result and the tool alone are different pictures of the same commands.
-    if joined.is_some() {
+    // The joined result and the tool alone are different pictures of the same commands. The
+    // joined body stands in for bodies the view may light (a target picked by hand, or taken
+    // from the face the sketch is on): it is drawn lit as they are, so the picture doesn't flash
+    // between the lit body (with the tool, while the Join of new inputs runs) and an unlit
+    // stand-in at every change of the inputs (#26551 in 0.56).
+    let lit = joined.as_ref().map(|_| lit_bodies(app));
+    if let Some(lit) = &lit {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (key, "joined").hash(&mut h);
+        (key, "joined", lit).hash(&mut h);
         key = h.finish();
     }
     let stream_key = stream_key(&cmds, app.session.revision, colors);
@@ -1052,7 +1067,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some((_, evaluated)) = &joined {
             scratch.prime(evaluated);
         }
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, joined: joined.is_some(), ..PreviewWork::default() });
+        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, joined: lit, ..PreviewWork::default() });
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     app.preview.busy = app.preview.running.is_some() || waiting;
@@ -1145,6 +1160,20 @@ fn joined_ahead(app: &SolveApp, cmds: &[(String, Value)]) -> Option<(Vec<(String
     Some((ok, evaluated))
 }
 
+/// The bodies the view lights as wholes (picked, or an input of the open window such as Target
+/// Bodies), in their order.
+fn lit_bodies(app: &SolveApp) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in app.highlighted() {
+        if let solidcraft_engine::Sel::Body { name } = item
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// What tells one preview computation from another: its commands, the document revision they
 /// run on and the colours.
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
@@ -1164,7 +1193,9 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
     let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
         let job = scratch.stop_token().within(|| {
-            solidcraft_engine::doc::progress::watch(watched, || compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()))
+            solidcraft_engine::doc::progress::watch(watched, || {
+                compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref())
+            })
         });
         let _ = tx.send(job);
     });
@@ -1182,7 +1213,7 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
     let PreviewWork { progress: _progress, fallback, joined } = work;
-    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()));
+    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref()));
 }
 
 fn compute_candidate(
@@ -1190,13 +1221,13 @@ fn compute_candidate(
     cmds: &[(String, Value)],
     colors: Colors,
     tool: bool,
-    joined: bool,
+    joined: Option<&[String]>,
     fallback: Option<&[(String, Value)]>,
 ) -> Job {
     let result = if tool {
         compute_tool(scratch, cmds, colors)
-    } else if joined {
-        compute_whole(scratch, cmds, colors)
+    } else if let Some(lit) = joined {
+        compute_whole(scratch, cmds, colors, lit)
     } else {
         compute(scratch, cmds, colors)
     };
@@ -1274,13 +1305,14 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             b.error = s.preview(cmds).err().map(|e| e.to_string());
             Ok(b)
         }
-        None => compute_whole(s, cmds, colors),
+        None => compute_whole(s, cmds, colors, &[]),
     }
 }
 
 /// The whole result of `cmds`, drawn in place of the bodies it changes (a Join as the joined body,
-/// not only its tool).
-fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
+/// not only its tool). A body the view lights (`lit`) is drawn lit where it is drawn changed, as
+/// the view draws it unchanged.
+fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> Job {
     let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
         Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
         None => s.preview(cmds),
@@ -1295,7 +1327,10 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     }
     // A plugin run's new bodies in the colours Run gives them (#19707).
     let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-    let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    let mut looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    for name in lit.iter().filter(|name| p.before.body(name).is_some()) {
+        looks.insert(name.clone(), colors.selected);
+    }
     let kept = kept_template(cmds);
     let mut b = guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
@@ -1373,7 +1408,7 @@ pub(crate) fn extrusion_target_error(s: &Session, cmds: &[(String, Value)], befo
     for (id, params) in cmds {
         let params = extrusion_params(id, params)?;
         let op = params.get("operation").and_then(Value::as_str).unwrap_or("new");
-        if op == "new" {
+        if op == "new" || solidcraft_engine::doc::Operation::names_new_component(op) {
             continue;
         }
         let targets = params
@@ -1518,6 +1553,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+        routes: None,
     }
 }
 
@@ -1604,6 +1640,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+        routes: None,
     }
 }
 
@@ -1621,7 +1658,7 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         }
         let p = if p.get("command").is_some() { p.get_mut("params")? } else { p };
         if let Some(op) = p.get_mut("operation")
-            && let Some(o) = op.as_str().filter(|o| *o != "new").map(str::to_string)
+            && let Some(o) = op.as_str().filter(|o| *o != "new" && !solidcraft_engine::doc::Operation::names_new_component(o)).map(str::to_string)
         {
             *op = Value::from("new");
             changed = Some(o);
@@ -1768,6 +1805,8 @@ fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
         .collect()
 }
 
+/// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
+/// make, or of the body colour for one they change.
 fn build_scene(
     before: &ModelState,
     after: &ModelState,
@@ -1873,10 +1912,10 @@ fn build_scene(
         }
         let kept = if picked.is_some() {
             selected
-        } else if old.is_some() {
-            body_color
         } else if let Some(look) = looks.get(&a.name) {
             sc.color(*look)
+        } else if old.is_some() {
+            body_color
         } else {
             new_body
         };
@@ -2022,6 +2061,7 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+        routes: None,
     }
 }
 
@@ -2547,6 +2587,7 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             centrelines: Vec::new(),
+            routes: None,
         }
     }
 
