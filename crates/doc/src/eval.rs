@@ -95,6 +95,9 @@ pub struct ModelBody {
     faces: Arc<std::sync::Mutex<MeasuredFaces>>,
     /// Lazy canonical reference triangles for a proper rigid occurrence placement.
     mesh_placement: Option<Arc<placed_mesh::PlacedMesh>>,
+    /// The definition's measure for a proper rigid occurrence placement: every placement of a
+    /// body is measured from the one measure of the body it places (#27247).
+    measure_placement: Option<Arc<placed_mesh::PlacedMeasure>>,
     /// The mesh a cam's profile is read from: the body's edges at the cam's own tolerance. Made
     /// once and kept, so a solve that works the cam's table out again does not mesh the body
     /// again (#3389).
@@ -363,6 +366,7 @@ impl ModelBody {
             joint_faces: Arc::new(OnceLock::new()),
             faces: Default::default(),
             mesh_placement: None,
+            measure_placement: None,
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(OnceLock::new()),
@@ -524,6 +528,12 @@ impl ModelBody {
             && body.same(&self.body)
         {
             return Ok(m.clone());
+        }
+        // A placement: the measure of the body it places, moved (no integration of its own).
+        if let Some(m) = self.measure_placement.as_deref().and_then(|placed| placed.measure(&self.body)) {
+            let m = m?;
+            let _ = self.measured.set((self.body.clone(), m.clone()));
+            return Ok(m);
         }
         #[cfg(test)]
         cost_tests::count(|c| c.measures += 1);
@@ -29557,6 +29567,9 @@ impl PlacedBodies {
         };
         let mut fresh = ModelBody::new(name, body, b.feature);
         fresh.mesh_placement = placed_mesh::PlacedMesh::new(b, m).map(Arc::new);
+        // The identity places the body as it is, so its measure is the definition's, unmoved.
+        let measured_by = if crate::is_identity(m) { &crate::IDENTITY } else { m };
+        fresh.measure_placement = placed_mesh::PlacedMeasure::new(b, &fresh.body, measured_by).map(Arc::new);
         Ok(fresh)
     }
 
@@ -29570,6 +29583,7 @@ impl PlacedBodies {
             fresh.joint_faces = placed.joint_faces.clone();
             fresh.faces = placed.faces.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
+            fresh.measure_placement = placed.measure_placement.clone();
             fresh.plan = placed.plan.clone();
             fresh.plan_mesh = placed.plan_mesh.clone();
             fresh

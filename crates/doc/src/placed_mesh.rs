@@ -327,6 +327,61 @@ fn straight_runs(positions: &[Vec3], sides: &[(u32, u32)]) -> Vec<Vec<Vec3>> {
     runs
 }
 
+/// A placement's measure from the measure of the body it places (#27247). A proper rigid
+/// motion keeps the volume, the area and the topology counts, and moves the centre of mass; the
+/// box is the placement's own exact box. So a part placed 1,936 times is integrated once, not
+/// once per placement, and a placement measures the same whether its definition was evaluated
+/// or opened from a saved model: the definition's measure is.
+#[derive(Debug)]
+pub(super) struct PlacedMeasure {
+    /// The definition's body and its own measure cell (shared with the definition).
+    source: Body,
+    measured: Arc<OnceLock<(Body, kernel::BodyMeasure)>>,
+    /// The placed body this was made for, to tell a holder whose body was replaced.
+    placed: Body,
+    transform: crate::Mat,
+}
+
+impl PlacedMeasure {
+    /// `None` (the placement measures itself) for a motion that is not a proper rigid one, a
+    /// definition that is itself measured from another's, or a mesh body: a mesh's measure is
+    /// not carried by a motion (an open mesh's centre is its box's, and its box keeps positions
+    /// no triangle uses, which its measure leaves out).
+    pub(super) fn new(source: &ModelBody, placed: &Body, transform: &crate::Mat) -> Option<Self> {
+        if !proper_rigid(transform) || source.measure_placement.is_some() || source.body.is_mesh() {
+            return None;
+        }
+        Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
+    }
+
+    /// The measure of `body` (the placement) from its definition's, or `None` when `body` is not
+    /// the body this placement was made for.
+    pub(super) fn measure(&self, body: &Body) -> Option<kernel::Result<kernel::BodyMeasure>> {
+        if !self.placed.same(body) {
+            return None;
+        }
+        let definition = match self.measured.get() {
+            Some((measured, m)) if measured.same(&self.source) => m.clone(),
+            _ => {
+                #[cfg(test)]
+                super::cost_tests::count(|c| c.measures += 1);
+                match kernel::measure(&self.source) {
+                    Ok(m) => {
+                        let _ = self.measured.set((self.source.clone(), m.clone()));
+                        m
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        };
+        let bbox = match body.exact_bounds() {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(kernel::BodyMeasure { centroid: crate::apply_point(&self.transform, definition.centroid), bbox, ..definition }))
+    }
+}
+
 /// Only proper rotations and translations preserve triangle winding, normal lengths and the
 /// reference chord tolerance. Scale, shear, reflection and malformed matrices use the mesher.
 fn proper_rigid(m: &crate::Mat) -> bool {
