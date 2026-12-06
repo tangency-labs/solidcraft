@@ -1756,6 +1756,65 @@ fn an_overall_size_reads_to_the_tangent_of_a_round_end() {
     reads(&across, 32.0, "32.00");
 }
 
+/// An overall size of a round body is its diameter where no two flat faces bound it (#25951): a
+/// disc of radius 20 and height 10 along Z, called Disc, seen side on from the front, is Ø40 wide
+/// between its silhouettes (the cylinder kind) and 10 high between its end faces (the faces kind,
+/// as before). Seen end on from the top, it is Ø40 across its rim's circle both ways (a diameter).
+/// A box still reads between its two flat faces.
+#[test]
+fn an_overall_size_of_a_round_body_is_its_diameter() {
+    let disc = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Disc"}));
+        s
+    };
+    let (mut s, front) = drawn_from(disc(), NamedView::Front);
+    let width = add(&mut s, front, json!({"overall": {"body": "Disc"}}));
+    reads(&width, 40.0, "Ø40.00");
+    assert_eq!(width["exact"], json!(true), "{width}");
+    assert!(width["record"]["kind"]["cylinder"]["face"]["body"] == "Disc", "{width}");
+    let height = add(&mut s, front, json!({"overall": {"body": "Disc", "direction": "vertical"}}));
+    reads(&height, 10.0, "10.00");
+    assert!(height["record"]["kind"].get("faces").is_some(), "{height}");
+
+    let (mut s, top) = drawn_from(disc(), NamedView::Top);
+    for direction in ["horizontal", "vertical"] {
+        let across = add(&mut s, top, json!({"overall": {"body": "Disc", "direction": direction}}));
+        reads(&across, 40.0, "Ø40.00");
+        assert_eq!(across["record"]["kind"]["radial"]["diameter"], json!(true), "{direction}: {across}");
+    }
+
+    let (mut s, view) = front_view();
+    let width = add(&mut s, view, json!({"overall": {"body": "Box"}}));
+    reads(&width, 80.0, "80.00");
+    assert!(width["record"]["kind"].get("faces").is_some(), "{width}");
+}
+
+/// A shaft with one flat, Ø40 × 60 along Z with the side past x = 12 cut away, is bounded across
+/// the front view by that flat on one side and its round on the other: it reads 32, from the flat
+/// to the round's silhouette, not the round's Ø40. A ball of radius 20 cut the same way has no
+/// cylinder across from its flat (its cut circle, Ø32 too, is seen edge-on), so it is refused, as
+/// a flat on one side only, at 32.000 mm, not as flat faces in one plane.
+#[test]
+fn an_overall_size_of_a_body_with_one_flat_reads_to_its_round_or_says_why_not() {
+    let flatted = |solid: &str, params: Value| {
+        let mut s = Session::default();
+        run(&mut s, solid, params);
+        run(&mut s, "solid.box", json!({"length": 20, "width": 50, "height": 70, "corner": [12, -25, -25], "operation": "cut", "targets": ["D"]}));
+        drawn_from(s, NamedView::Front)
+    };
+    let (mut s, front) = flatted("solid.cylinder", json!({"radius": 20, "height": 20, "base": [0, 0, -10], "body_name": "D"}));
+    let across = add(&mut s, front, json!({"overall": {"body": "D"}}));
+    reads(&across, 32.0, "32.00");
+    assert!(across["record"]["kind"].get("faces").is_some(), "{across}");
+
+    let (mut s, front) = flatted("solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "D"}));
+    let e = refused(&mut s, json!({"view": ids::encode(front), "kind": {"overall": {"body": "D"}}}));
+    assert!(e.contains("a flat face square to the view's width on one side only"), "{e}");
+    assert!(e.contains("(32.000 mm)"), "{e}");
+    assert!(!e.contains("one plane"), "{e}");
+}
+
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the
 /// overall size is (#20123): the top edge of the rounded plate reads 70 of 80. The same edge of the
 /// plain box, and an edge the body reaches no farther than, say nothing.
