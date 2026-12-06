@@ -1,0 +1,686 @@
+[
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "from_face": [
+          "$V",
+          50,
+          101.6
+        ],
+        "to_face": [
+          304,
+          50,
+          101.6
+        ]
+      }
+    },
+    "field": ".from_face",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 202.65,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.align): invalid parameters for `solid.align`: give `from`, `from_face` or `from_plane` ([x, y, z], \"origin\", or a plane)"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "B",
+          "corner": [
+            "10 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "to_plane": "YZ"
+      }
+    },
+    "field": ".from_plane<Plane>.origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -0.25,
+        "text": -0.25,
+        "unit": -6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        },
+        "to_plane": "YZ"
+      }
+    },
+    "field": ".from_plane<Plane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -0.25,
+        "text": -0.25,
+        "unit": -6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": {
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        },
+        "to_plane": "XZ"
+      }
+    },
+    "field": ".from_plane<Plane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -0.25,
+        "text": -0.25,
+        "unit": -6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        },
+        "to_plane": "XY"
+      }
+    },
+    "field": ".from_plane<Plane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -0.25,
+        "text": -0.25,
+        "unit": -6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "to_plane": "YZ"
+      }
+    },
+    "field": ".from_plane<Plane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -0.25,
+        "text": -0.25,
+        "unit": -6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "from_face": [
+          50,
+          50,
+          101.6
+        ],
+        "to_face": [
+          304,
+          "$V",
+          101.6
+        ]
+      }
+    },
+    "field": ".to_face",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 252.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.align): invalid parameters for `solid.align`: give `to`, `to_face` or `to_plane` ([x, y, z], \"origin\", or a plane)"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "B",
+          "corner": [
+            "10 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": "YZ",
+        "to_plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".to_plane<Plane>.origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": "YZ",
+        "to_plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".to_plane<Plane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": "XZ",
+        "to_plane": {
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".to_plane<Plane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": "XY",
+        "to_plane": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        }
+      }
+    },
+    "field": ".to_plane<Plane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.align",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "flip": true,
+        "from_plane": "YZ",
+        "to_plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".to_plane<Plane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

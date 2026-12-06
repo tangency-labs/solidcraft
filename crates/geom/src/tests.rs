@@ -379,6 +379,223 @@ fn a_long_helical_tangent_chain_is_found_quickly() {
 }
 
 #[test]
+fn tangent_chain_indexed_fallback_matches_unindexed_seam_queries() {
+    // Reference walk using the unindexed `MeshGeom::tangent_join` scan on every candidate edge.
+    fn reference_tangent_chain(mesh: &Mesh, e: usize, max_angle: f64) -> Vec<usize> {
+        let end_dir = |p0: Vec3, p1: Vec3, p2: Option<Vec3>| -> Option<Vec3> {
+            let u1 = (p0 - p1).normalized()?;
+            match p2.and_then(|p2| (p1 - p2).normalized()) {
+                Some(u2) => (u1 * 1.5 - u2 * 0.5).normalized(),
+                None => Some(u1),
+            }
+        };
+        let ends = |i: usize| -> Option<[(Vec3, Vec3); 2]> {
+            let p = mesh.edges.get(i)?;
+            let n = p.len();
+            let (a, a1, a2) = (*p.first()?, *p.get(1)?, p.get(2).copied().filter(|_| n > 2));
+            let (b, b1) = (*p.last()?, *p.get(n.checked_sub(2)?)?);
+            let b2 = n.checked_sub(3).and_then(|k| p.get(k)).copied();
+            Some([(a, end_dir(a, a1, a2)?), (b, end_dir(b, b1, b2)?)])
+        };
+        let size = mesh.bounds().diagonal().max(1e-9);
+        let tol = size * 1e-7;
+        let cos = max_angle.cos();
+        let mut chain = vec![e];
+        if mesh.tangent_join(e, max_angle) {
+            return chain;
+        }
+        let mut in_chain: std::collections::HashSet<usize> = chain.iter().copied().collect();
+        let mut todo = vec![e];
+        while let Some(cur) = todo.pop() {
+            let Some(ce) = ends(cur) else { continue };
+            for i in 0..mesh.edges.len() {
+                if in_chain.contains(&i) || !mesh.edge_pickable(i) || mesh.tangent_join(i, max_angle) {
+                    continue;
+                }
+                let Some(ne) = ends(i) else { continue };
+                let smooth = ce.iter().any(|(p, d)| ne.iter().any(|(q, dn)| p.dist(*q) < tol && d.dot(-*dn) > cos));
+                if smooth && chain.len() < 10_000 {
+                    chain.push(i);
+                    in_chain.insert(i);
+                    todo.push(i);
+                }
+            }
+        }
+        chain
+    }
+
+    let push_tri = |m: &mut Mesh, face: u32, p: [Vec3; 3], n: [Vec3; 3]| {
+        let base = m.positions.len() as u32;
+        m.positions.extend_from_slice(&p);
+        m.normals.extend_from_slice(&n);
+        m.triangles.push([base, base + 1, base + 2]);
+        m.tri_face.push(face);
+    };
+
+    // Dense-face mesh mixing sharp creases, boundary, non-manifold, same-face, 2-point half-sharp,
+    // equal-distance tie-breaking, G1 fillet smooth seams, and a multi-edge vertex for memoization.
+    let mut m = Mesh::default();
+    let tilt_1deg = Vec3::new(0.0, 1f64.to_radians().sin(), 1f64.to_radians().cos());
+    // Face 0 (+Z) and Face 1 (+Y): sharp 90° crease.
+    push_tri(&mut m, 0, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 0.0), Vec3::new(5.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 1, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 1, [Vec3::new(75.0, 0.0, 0.0), Vec3::new(76.0, 0.0, 1.0), Vec3::new(75.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 1, [Vec3::new(20.0, 5.0, 0.0), Vec3::new(21.0, 5.0, 1.0), Vec3::new(20.0, 5.0, 1.0)], [Vec3::Y; 3]);
+    // Face 2 (+Z) and Face 3 (+Z at x=40, +Y at x=50): 2-point edge smooth at start, sharp at end.
+    push_tri(&mut m, 2, [Vec3::new(40.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0), Vec3::new(45.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 3, [Vec3::new(40.0, 0.0, 0.0), Vec3::new(41.0, 1.0, 0.0), Vec3::new(40.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 3, [Vec3::new(50.0, 0.0, 0.0), Vec3::new(51.0, 1.0, 0.0), Vec3::new(50.0, 1.0, 0.0)], [Vec3::Y; 3]);
+    // Face 4 (equal-distance tie at x=55: earlier triangle has +Z, later has +Y) vs Face 5 (+Y).
+    push_tri(&mut m, 4, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, 1.0, 0.0), Vec3::new(55.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 4, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, -1.0, 0.0), Vec3::new(55.0, -1.0, 0.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 5, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, 1.0, 0.0), Vec3::new(55.0, 1.0, 0.0)], [Vec3::Y; 3]);
+    // Face 6 (+Z) and Face 7 (1° from +Z at x=65, +Z at (25, 0.02, 0)): unflagged G1 smooth seams.
+    push_tri(&mut m, 6, [Vec3::new(65.0, 0.0, 0.0), Vec3::new(66.0, 1.0, 0.0), Vec3::new(65.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 7, [Vec3::new(65.0, 0.0, 0.0), Vec3::new(66.0, 1.0, 0.0), Vec3::new(65.0, 1.0, 0.0)], [tilt_1deg; 3]);
+    push_tri(&mut m, 6, [Vec3::new(25.0, 0.02, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 7, [Vec3::new(25.0, 0.02, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+
+    m.edges = vec![
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)],
+        vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)],
+        vec![Vec3::new(30.0, 0.0, 0.0), Vec3::new(35.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 0.0)],
+        vec![Vec3::new(40.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0)],
+        vec![Vec3::new(50.0, 0.0, 0.0), Vec3::new(55.0, 0.0, 0.0), Vec3::new(60.0, 0.0, 0.0)],
+        vec![Vec3::new(60.0, 0.0, 0.0), Vec3::new(65.0, 0.0, 0.0), Vec3::new(70.0, 0.0, 0.0)],
+        vec![Vec3::new(70.0, 0.0, 0.0), Vec3::new(75.0, 0.0, 0.0), Vec3::new(80.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.02, 0.0), Vec3::new(30.0, 0.04, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 5.0, 0.0), Vec3::new(20.0, 10.0, 0.0)],
+    ];
+    m.edge_faces = vec![vec![0, 1], vec![0], vec![0, 1, 2], vec![0, 0], vec![2, 3], vec![4, 5], vec![6, 7], vec![0, 1], vec![6, 7], vec![0, 1]];
+
+    // Unflagged (empty smooth_edges / sharp_edges): exact match with reference for every edge.
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(m.tangent_chain(6, TANGENT_CHAIN), vec![6]);
+    assert_eq!(m.tangent_chain(7, TANGENT_CHAIN), vec![7]);
+    assert_eq!(m.tangent_chain(8, TANGENT_CHAIN), vec![8]);
+    assert_eq!(m.tangent_chain(9, TANGENT_CHAIN), vec![9]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "unflagged edge {e}");
+    }
+
+    // Explicit all-false flag vectors must yield bit-identical chains.
+    m.smooth_edges = vec![false; m.edges.len()];
+    m.sharp_edges = vec![false; m.edges.len()];
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "all-false flags edge {e}");
+    }
+
+    // Flag overrides: sharp_edges[6] overrides G1 smooth seam; smooth_edges[4] stops the chain.
+    m.sharp_edges[6] = true;
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "sharp override edge {e}");
+    }
+    m.smooth_edges[4] = true;
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "smooth override edge {e}");
+    }
+
+    // Sparse face-id fallback (`u32::MAX`) plus mismatched `tri_face.len() > triangles.len()`.
+    let (fa, fb, fc) = (u32::MAX - 2, u32::MAX - 1, u32::MAX);
+    let mut sparse = Mesh::default();
+    push_tri(&mut sparse, fa, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 0.0), Vec3::new(5.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut sparse, fb, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut sparse, fc, [Vec3::new(25.0, 0.0, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    sparse.tri_face.push(fc);
+    sparse.edges = vec![
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)],
+        vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)],
+    ];
+    sparse.edge_faces = vec![vec![fa, fb], vec![fa, fb], vec![fa, fc]];
+    assert_eq!(sparse.tangent_chain(0, TANGENT_CHAIN), vec![0, 1]);
+    assert_eq!(sparse.tangent_chain(2, TANGENT_CHAIN), vec![2]);
+    for e in 0..sparse.edges.len() {
+        assert_eq!(sparse.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&sparse, e, TANGENT_CHAIN), "sparse edge {e}");
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+fn bench_tangent_chain_g1_unflagged_scaling() {
+    const FACES: usize = 500;
+    const TRIS_PER_FACE: usize = 100;
+    const CHAIN_EDGES: usize = 300;
+    const SEAM_BRANCHES: usize = 100;
+    const ITERS: usize = 10;
+
+    let radius = 100.0;
+    let total_angle = std::f64::consts::FRAC_PI_2;
+    let at = |t: f64| Vec3::new(radius * t.cos(), radius * t.sin(), 0.0);
+
+    let mut m = Mesh::default();
+    let total_tris = FACES * TRIS_PER_FACE;
+    m.positions.reserve(FACES * (TRIS_PER_FACE + 2));
+    m.normals.reserve(FACES * (TRIS_PER_FACE + 2));
+    m.triangles.reserve(total_tris);
+    m.tri_face.reserve(total_tris);
+
+    for f in 0..FACES {
+        let normal = if f < FACES / 2 { Vec3::Z } else { Vec3::Y };
+        let base_t = total_angle * (f % (FACES / 2)) as f64 / (FACES / 2) as f64;
+        let p0 = at(base_t);
+        let base_v = m.positions.len() as u32;
+        for k in 0..=TRIS_PER_FACE {
+            let off = k as f64 * 0.01;
+            m.positions.push(p0 + Vec3::new(off, 0.0, if f < FACES / 2 { 0.0 } else { off }));
+            m.normals.push(normal);
+        }
+        m.positions.push(p0 + Vec3::new(0.0, 0.5, 0.0));
+        m.normals.push(normal);
+        let apex = base_v + TRIS_PER_FACE as u32 + 1;
+        for k in 0..TRIS_PER_FACE as u32 {
+            m.triangles.push([base_v + k, base_v + k + 1, apex]);
+            m.tri_face.push(f as u32);
+        }
+    }
+
+    let half_faces = (FACES / 2) as u32;
+    for k in 0..CHAIN_EDGES {
+        let t0 = total_angle * k as f64 / CHAIN_EDGES as f64;
+        let t1 = total_angle * (k + 1) as f64 / CHAIN_EDGES as f64;
+        let tm = 0.5 * (t0 + t1);
+        m.edges.push(vec![at(t0), at(tm), at(t1)]);
+        let fa = (k as u32) % half_faces;
+        let fb = half_faces + fa;
+        m.edge_faces.push(vec![fa, fb]);
+    }
+    for j in 0..SEAM_BRANCHES {
+        let k = (j * 3 + 1).min(CHAIN_EDGES - 1);
+        let t0 = total_angle * k as f64 / CHAIN_EDGES as f64;
+        let p0 = at(t0);
+        let dir = Vec3::new(-t0.sin(), t0.cos(), 0.0);
+        m.edges.push(vec![p0, p0 + dir * 0.15, p0 + dir * 0.3]);
+        let fa = (j as u32) % half_faces;
+        let fb = (fa + 1) % half_faces;
+        m.edge_faces.push(vec![fa, fb]);
+    }
+
+    assert_eq!(m.triangles.len(), FACES * TRIS_PER_FACE);
+
+    let start = std::time::Instant::now();
+    let mut checksum = 0usize;
+    for _ in 0..ITERS {
+        let chain = m.tangent_chain(std::hint::black_box(CHAIN_EDGES / 2), TANGENT_CHAIN);
+        checksum += std::hint::black_box(chain.len());
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(checksum, ITERS * CHAIN_EDGES);
+    println!(
+        "bench_tangent_chain_g1_unflagged_scaling: faces={FACES} tris={} chain_edges={CHAIN_EDGES} iters={ITERS} elapsed_ms={:.3} checksum={checksum}",
+        m.triangles.len(),
+        elapsed.as_secs_f64() * 1e3,
+    );
+}
+
+#[test]
 fn circular_rims_group_only_closed_cocircular_edges() {
     let arc = |start: f64, sweep: f64, yscale: f64| -> Vec<Vec3> {
         (0..=32)
