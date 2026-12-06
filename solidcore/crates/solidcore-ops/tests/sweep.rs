@@ -4148,7 +4148,8 @@ fn a_circle_along_a_spline_with_a_bend_between_its_radius_and_its_control_polygo
             PI * r * r * length,
         )
     };
-    // the closed form's own length, against the value worked out for the issue
+    // the helpers' length of the path, against one computed apart from them (the midpoint rule
+    // on the same spans, 20000 steps a span): L = 254.7384982
     let (_, unit) = tube(1.0, 1.0, 0.0);
     assert!(rel(unit, PI * 254.738_498_2) < 1e-9, "pi L = {unit}");
     for (radius, scale, by) in [
