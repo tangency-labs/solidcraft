@@ -14390,3 +14390,284 @@ mod chain_order_tests {
         }
     }
 }
+
+/// Benchmark for #27299 (review point 1): measures per-feature edit and undo times (including
+/// post-undo viewport tessellation via `mesh()`, `display_plan()`, and `edge_lines()`) on a
+/// realistic 7-feature parametric solid (Box Plate + Corner Fillets + 2 Cylindrical Lugs +
+/// Counterbore Hole + 2x2 Hole Pattern + Side Slot). Run in `--release --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark; run with --release -- --ignored --nocapture"]
+fn bench_27299_edit_and_undo_per_feature_timings() {
+    let mut doc = Document::new("bench-27299-edit-undo");
+    doc.set_param("fillet_r", "4 mm", None, None).unwrap();
+    doc.set_param("lug_h", "12 mm", None, None).unwrap();
+    doc.set_param("slot_w", "10 mm", None, None).unwrap();
+
+    block(&mut doc, "Plate", Vec3::ZERO, [80.0, 60.0, 8.0]);
+    let fillet = FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: vec![
+            Position(Vec3::new(0.0, 0.0, 4.0)),
+            Position(Vec3::new(80.0, 0.0, 4.0)),
+            Position(Vec3::new(80.0, 60.0, 4.0)),
+            Position(Vec3::new(0.0, 60.0, 4.0)),
+        ],
+        radius: "fillet_r".into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: false,
+        edge_radii: Vec::new(),
+    };
+    doc.add_feature(fillet, Some("CornerFillets")).unwrap();
+    for (idx, &[x, y]) in [[65.0, 15.0], [65.0, 45.0]].iter().enumerate() {
+        let lug = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(x, y, 8.0)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "5".into(),
+            height: "lug_h".into(),
+            operation: Operation::Join,
+            references: Vec::new(),
+        };
+        doc.add_feature(lug, Some(&format!("Lug{}", idx + 1))).unwrap();
+    }
+    add_cbore_pattern(&mut doc);
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(74.0, 25.0, -1.0)),
+            length: "8".into(),
+            width: "slot_w".into(),
+            height: "10".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        },
+        Some("SideSlot"),
+    )
+    .unwrap();
+
+    let run_step = |label: &str, model: &mut Model, doc: &Document, expect_undo_hit: bool| {
+        let t0 = std::time::Instant::now();
+        model.evaluate(doc);
+        let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{label}: {:?}", model.results.iter().find(|r| r.error.is_some()));
+        if expect_undo_hit {
+            assert_eq!(model.last_recomputed, 0, "{label}: undo should hit EvalCache without recomputing");
+        }
+        let st = model.state();
+        let mesh_cached_before = st.bodies.iter().all(|b| b.cached_mesh().is_some());
+        let t_mesh = std::time::Instant::now();
+        for b in &st.bodies {
+            let _ = b.mesh();
+            let _ = b.display_plan();
+            let _ = b.edge_lines();
+        }
+        let tess_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[#27299-edit-undo] {label}: eval_ms={eval_ms:.3} tess_ms={tess_ms:.3} total_ms={:.3} recomputed={} restored={} mesh_cached_before={mesh_cached_before} state_bytes={}",
+            eval_ms + tess_ms,
+            model.last_recomputed,
+            model.last_restored,
+            st.retained_bytes(),
+        );
+        for (idx, r) in model.results.iter().enumerate() {
+            println!("  feature[{idx}] {:<16} ms={:.3}", r.name, r.ms);
+        }
+    };
+
+    let mut model = Model::new();
+    run_step("initial (r=4, h=12, w=10)", &mut model, &doc, false);
+
+    doc.set_param("fillet_r", "5 mm", None, None).unwrap();
+    run_step("edit_1_upstream (r=5)", &mut model, &doc, false);
+
+    doc.set_param("fillet_r", "3 mm", None, None).unwrap();
+    run_step("edit_2_upstream (r=3)", &mut model, &doc, false);
+
+    doc.set_param("fillet_r", "6 mm", None, None).unwrap();
+    run_step("edit_3_upstream (r=6)", &mut model, &doc, false);
+
+    // Undo step-by-step directly through `EvalCache` (including 3 steps back, past STEP_EVALUATIONS=2).
+    doc.set_param("fillet_r", "3 mm", None, None).unwrap();
+    run_step("undo_1_to_r3", &mut model, &doc, true);
+
+    doc.set_param("fillet_r", "5 mm", None, None).unwrap();
+    run_step("undo_2_to_r5", &mut model, &doc, true);
+
+    doc.set_param("fillet_r", "4 mm", None, None).unwrap();
+    run_step("undo_3_to_r4", &mut model, &doc, true);
+
+    // Downstream edit + undo on the last feature.
+    doc.set_param("slot_w", "14 mm", None, None).unwrap();
+    run_step("edit_4_downstream (w=14)", &mut model, &doc, false);
+
+    doc.set_param("slot_w", "10 mm", None, None).unwrap();
+    run_step("undo_4_to_w10", &mut model, &doc, true);
+}
+
+/// Benchmark for #27299 (review point 2): multi-STEP-import design whose active imports exceed
+/// `SOLIDCRAFT_IMPORT_CACHE_MB=64`, measuring:
+/// 1. Initial STEP import parse times.
+/// 2. A plain edit AFTER the imports (prefix reuse: verifies `imports_read == 0`).
+/// 3. First replay after an edit BEFORE the imports (forces every Import feature to replay).
+/// 4. Second replay after another edit BEFORE the imports.
+///
+/// Run with:
+/// `SOLIDCRAFT_IMPORT_CACHE_MB=64 cargo test --release -p solidcraft-doc bench_27299_import_cache_over_budget -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark; run with SOLIDCRAFT_IMPORT_CACHE_MB=64 and --release -- --ignored --nocapture"]
+fn bench_27299_import_cache_over_budget() {
+    let env_usize = |var: &str| std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+    let step_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/grooved_shaft.step");
+    let raw_step = std::fs::read_to_string(&step_path).unwrap_or_else(|e| panic!("failed to read {}: {e}", step_path.display()));
+    let seed = kernel::step_import(&raw_step).expect("seed grooved_shaft.step import");
+    assert!(!seed.bodies.is_empty());
+
+    let copies_per_import = env_usize("SOLIDCRAFT_BENCH_COPIES").unwrap_or(12);
+    let mut assembly_bodies = Vec::with_capacity(seed.bodies.len() * copies_per_import);
+    for copy_idx in 0..copies_per_import {
+        let shift = Vec3::new(copy_idx as f64 * 120.0, 0.0, 0.0);
+        for b in &seed.bodies {
+            let moved = if copy_idx == 0 {
+                b.body.clone()
+            } else {
+                kernel::transform(&b.body, shift, Vec3::ZERO, Vec3::Z, 0.0).expect("translate seed body")
+            };
+            assembly_bodies.push(moved);
+        }
+    }
+    let refs: Vec<&kernel::Body> = assembly_bodies.iter().collect();
+    let base_step = kernel::step_export(&refs, "ImportBench0").expect("export multi-body bench STEP");
+    drop(assembly_bodies);
+
+    // Measure one multi-body import's retained bytes so default `import_count` reliably exceeds
+    // `SOLIDCRAFT_IMPORT_CACHE_MB=64` (target >= 76 MiB). Set `SOLIDCRAFT_BENCH_IMPORTS=N` to pin
+    // an identical count across before/after branches.
+    let import_count = env_usize("SOLIDCRAFT_BENCH_IMPORTS").unwrap_or_else(|| {
+        let mut probe_doc = Document::new("probe");
+        probe_doc
+            .add_feature(
+                FeatureKind::Import {
+                    file: "ImportBench0.step".into(),
+                    step: Arc::from(base_step.as_str()),
+                    components: Vec::new(),
+                    skip: Vec::new(),
+                    records: None,
+                    body_index: None,
+                },
+                Some("Probe"),
+            )
+            .unwrap();
+        let mut probe_model = Model::new();
+        probe_model.evaluate(&probe_doc);
+        let one_bytes = probe_model.state().retained_bytes().max(1);
+        let target_bytes = 76usize << 20;
+        target_bytes.div_ceil(one_bytes).clamp(4, 16)
+    });
+
+    let mut doc = Document::new("bench-27299-import-over-budget");
+    doc.set_param("up_h", "10 mm", None, None).unwrap();
+    doc.set_param("dn_h", "10 mm", None, None).unwrap();
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, -80.0, 0.0)),
+            length: "20".into(),
+            width: "20".into(),
+            height: "up_h".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        Some("UpstreamBlock"),
+    )
+    .unwrap();
+
+    for i in 0..import_count {
+        let name = format!("Import{i}");
+        let step_text = if i == 0 {
+            base_step.clone()
+        } else {
+            let varied = base_step.replacen("ImportBench0", &format!("ImportBench{i}"), 1);
+            assert_ne!(varied, base_step, "expected unique STEP header per import");
+            varied
+        };
+        let comp = doc.add_component(Some(&name), 0).unwrap();
+        let id = doc
+            .add_feature(
+                FeatureKind::Import {
+                    file: format!("{name}.step"),
+                    step: Arc::from(step_text),
+                    components: Vec::new(),
+                    skip: Vec::new(),
+                    records: None,
+                    body_index: None,
+                },
+                Some(&name),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    }
+
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, -140.0, 0.0)),
+            length: "20".into(),
+            width: "20".into(),
+            height: "dn_h".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        Some("DownstreamBlock"),
+    )
+    .unwrap();
+
+    println!(
+        "[#27299-imports] config: copies_per_import={copies_per_import} import_count={import_count} step_text_bytes={} SOLIDCRAFT_IMPORT_CACHE_MB={:?} SOLIDCRAFT_CHANGE_CACHE_MB={:?}",
+        base_step.len(),
+        std::env::var("SOLIDCRAFT_IMPORT_CACHE_MB").ok(),
+        std::env::var("SOLIDCRAFT_CHANGE_CACHE_MB").ok(),
+    );
+
+    let run_pass = |label: &str, model: &mut Model, doc: &Document| -> Counts {
+        kernel::forget_recent_step_imports();
+        let t0 = std::time::Instant::now();
+        let work = counted(|| model.evaluate(doc));
+        let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{label}: {:?}", model.results.iter().find(|r| r.error.is_some()));
+        let (pinned_count, pinned_bytes) = model.cache.lock().unwrap().pinned_imports();
+        let state_bytes = model.state().retained_bytes();
+        println!(
+            "[#27299-imports] {label}: wall_ms={eval_ms:.3} imports_read={} recomputed={} restored={} state_mib={:.2} pinned=({pinned_count}, {:.2} MiB)",
+            work.imports_read,
+            model.last_recomputed,
+            model.last_restored,
+            state_bytes as f64 / (1024.0 * 1024.0),
+            pinned_bytes as f64 / (1024.0 * 1024.0),
+        );
+        for (idx, r) in model.results.iter().enumerate() {
+            println!("  feature[{idx}] {:<16} recorded_ms={:.3}", r.name, r.ms);
+        }
+        work
+    };
+
+    let mut model = Model::new();
+    let init_work = run_pass("1_initial_build", &mut model, &doc);
+    assert_eq!(init_work.imports_read, import_count);
+
+    // Plain edit AFTER the imports: prefix reuse hits `model.results` without touching EvalCache.
+    doc.set_param("dn_h", "20 mm", None, None).unwrap();
+    let after_work = run_pass("2_plain_edit_after_imports", &mut model, &doc);
+    assert_eq!(after_work.imports_read, 0, "plain edit after imports must never re-parse STEP");
+
+    // 1st replay: edit BEFORE the imports forces every Import feature to replay via EvalCache.
+    doc.set_param("up_h", "20 mm", None, None).unwrap();
+    let _replay1_work = run_pass("3_first_replay_edit_before_imports", &mut model, &doc);
+
+    // 2nd replay: second edit BEFORE the imports verifies whether evicted/demoted imports stay cached.
+    doc.set_param("up_h", "30 mm", None, None).unwrap();
+    let _replay2_work = run_pass("4_second_replay_edit_before_imports", &mut model, &doc);
+}

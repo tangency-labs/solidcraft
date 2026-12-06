@@ -115,6 +115,28 @@ impl PlacedMesh {
             || self.opposite_hand.get().is_some()
     }
 
+    /// Retained heap bytes of populated display caches held by the referenced definition.
+    pub(super) fn display_cache_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if let Some(m) = self.mesh.get() {
+            total = total.saturating_add(kernel::mesh_retained_bytes(m));
+        }
+        for cell in &*self.plans {
+            if let Some(Some(p)) = cell.get() {
+                total = total.saturating_add(kernel::tess_plan_retained_bytes(p));
+            }
+        }
+        for cell in &*self.plan_meshes {
+            if let Some(Some(m)) = cell.get() {
+                total = total.saturating_add(kernel::mesh_retained_bytes(m));
+            }
+        }
+        if let Some(hand) = self.opposite_hand.get() {
+            total = total.saturating_add(hand.retained_bytes());
+        }
+        total
+    }
+
     /// Where this placement puts the definition.
     pub(super) fn transform(&self) -> &crate::Mat {
         &self.transform

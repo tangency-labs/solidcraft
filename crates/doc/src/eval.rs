@@ -742,6 +742,27 @@ impl ModelBody {
         total
     }
 
+    /// Retained bytes of any superseded definition display caches pinned by `mesh_placement` or
+    /// `mirrored_mesh` whose body and definition are neither live in `live_mesh_cells` nor
+    /// already counted in `seen_defs`.
+    fn superseded_placed_display_bytes(
+        &self,
+        live_mesh_cells: &std::collections::HashSet<usize>,
+        seen_defs: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        if live_mesh_cells.contains(&self.mesh_cell_id()) {
+            return 0;
+        }
+        let mut total = 0usize;
+        for placed in [self.mesh_placement.as_deref(), self.mirrored_mesh.as_deref()].into_iter().flatten() {
+            let def_id = placed.definition_id();
+            if !live_mesh_cells.contains(&def_id) && seen_defs.insert(def_id) {
+                total = total.saturating_add(placed.display_cache_bytes());
+            }
+        }
+        total
+    }
+
     /// Retained heap bytes of this body: its exact B-rep/mesh footprint plus any populated
     /// display/picking caches currently attached to it.
     pub fn retained_bytes(&self) -> usize {
@@ -2188,7 +2209,7 @@ impl Default for EvalCache {
         let available = kernel::available_memory_bytes();
         EvalCache {
             states: Store::new(CACHE_BYTES),
-            changes: Store::new(change_bytes(available)),
+            changes: Store::new(change_bytes()),
             imports: std::collections::HashMap::new(),
             import_bytes: 0,
             import_budget: import_cache_bytes(available),
@@ -2421,15 +2442,17 @@ impl EvalCache {
         }
     }
 
-    /// Strips cold display meshes, GPU plans, edge polylines, and placement references from
-    /// superseded cached states and changes whose bodies are no longer in `live_mesh_cells`,
-    /// keeping live display caches intact and reconciling store byte totals without undercharging
-    /// retained B-rep geometry.
+    /// Reconciles lazily populated display-cache bytes on cached states and changes, and—only
+    /// when a store exceeds its byte budget—strips cold display meshes, GPU plans, edge polylines,
+    /// and placement references from lowest-worth superseded entries first (before evicting B-rep
+    /// entries). Undoable states whose display caches fit within budget keep their warm meshes so
+    /// undo does not have to re-tessellate.
     fn strip_superseded_display_caches(&mut self, live_mesh_cells: &std::collections::HashSet<usize>) {
+        let mut seen_change_defs = std::collections::HashSet::new();
+        let mut change_placed_display = 0usize;
         for stored in self.changes.map.values_mut() {
-            let stripped = strip_change_display_caches(&mut stored.value.state, Some(live_mesh_cells));
             let live_display = change_display_cache_bytes(&stored.value.state);
-            if stripped || live_display != stored.display_bytes {
+            if live_display != stored.display_bytes {
                 let base_bytes = stored.bytes.saturating_sub(stored.display_bytes);
                 let old_bytes = stored.bytes;
                 let new_bytes = base_bytes.saturating_add(live_display);
@@ -2437,35 +2460,83 @@ impl EvalCache {
                 stored.display_bytes = live_display;
                 self.changes.bytes = self.changes.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
             }
+            change_placed_display = change_placed_display.saturating_add(change_superseded_placed_display_bytes(
+                &stored.value.state,
+                live_mesh_cells,
+                &mut seen_change_defs,
+            ));
         }
-        self.changes.trim();
-        for stored in self.states.map.values_mut() {
-            let has_superseded =
-                stored.value.state.bodies.iter().any(|b| b.has_strippable_display_cache() && !live_mesh_cells.contains(&b.mesh_cell_id()));
-            if !has_superseded {
-                continue;
-            }
-            if let Some(state_mut) = Arc::get_mut(&mut stored.value.state) {
-                let mut freed_display = 0usize;
-                for b in &mut state_mut.bodies {
-                    if !live_mesh_cells.contains(&b.mesh_cell_id()) {
-                        let (_, freed) = b.strip_display_caches();
-                        freed_display = freed_display.saturating_add(freed);
+        if self.changes.bytes.saturating_add(change_placed_display) > self.changes.budget {
+            let order: Vec<u64> = self.changes.by_worth.iter().map(|&(_, k)| k).collect();
+            for key in order {
+                let Some(stored) = self.changes.map.get_mut(&key) else {
+                    continue;
+                };
+                if strip_change_display_caches(&mut stored.value.state, Some(live_mesh_cells)) {
+                    let live_display = change_display_cache_bytes(&stored.value.state);
+                    let base_bytes = stored.bytes.saturating_sub(stored.display_bytes);
+                    let old_bytes = stored.bytes;
+                    let new_bytes = base_bytes.saturating_add(live_display);
+                    stored.bytes = new_bytes;
+                    stored.display_bytes = live_display;
+                    self.changes.bytes = self.changes.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+                    if change_placed_display > 0 {
+                        let mut seen = std::collections::HashSet::new();
+                        change_placed_display = self
+                            .changes
+                            .map
+                            .values()
+                            .map(|s| change_superseded_placed_display_bytes(&s.value.state, live_mesh_cells, &mut seen))
+                            .fold(0usize, usize::saturating_add);
+                    }
+                    if self.changes.bytes.saturating_add(change_placed_display) <= self.changes.budget {
+                        break;
                     }
                 }
-                let base_bytes = stored.bytes.saturating_sub(stored.display_bytes);
-                let remaining_display: usize = state_mut.bodies.iter().map(ModelBody::display_cache_bytes).fold(0, usize::saturating_add);
-                let new_display = stored.display_bytes.saturating_sub(freed_display).min(remaining_display);
-                if new_display != stored.display_bytes {
-                    let old_bytes = stored.bytes;
-                    let new_bytes = base_bytes.saturating_add(new_display);
-                    stored.bytes = new_bytes;
-                    stored.display_bytes = new_display;
-                    self.states.bytes = self.states.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+            }
+            self.changes.trim();
+        }
+        let unaccounted_state_display = states_superseded_unaccounted_display_bytes(&self.states, live_mesh_cells);
+        if self.states.bytes.saturating_add(unaccounted_state_display) > self.states.budget {
+            let order: Vec<u64> = self.states.by_worth.iter().map(|&(_, k)| k).collect();
+            for key in order {
+                let mut stripped_any = false;
+                if let Some(stored) = self.states.map.get_mut(&key) {
+                    let has_superseded =
+                        stored.value.state.bodies.iter().any(|b| b.has_strippable_display_cache() && !live_mesh_cells.contains(&b.mesh_cell_id()));
+                    if has_superseded && Arc::strong_count(&stored.value.state) == 1 {
+                        let state_mut = Arc::make_mut(&mut stored.value.state);
+                        let mut freed_display = 0usize;
+                        for b in &mut state_mut.bodies {
+                            if !live_mesh_cells.contains(&b.mesh_cell_id()) {
+                                let (did_strip, freed) = b.strip_display_caches();
+                                stripped_any |= did_strip;
+                                freed_display = freed_display.saturating_add(freed);
+                            }
+                        }
+                        if stripped_any {
+                            let base_bytes = stored.bytes.saturating_sub(stored.display_bytes);
+                            let remaining_display: usize = state_mut.bodies.iter().map(ModelBody::display_cache_bytes).fold(0, usize::saturating_add);
+                            let new_display = stored.display_bytes.saturating_sub(freed_display).min(remaining_display);
+                            if new_display != stored.display_bytes {
+                                let old_bytes = stored.bytes;
+                                let new_bytes = base_bytes.saturating_add(new_display);
+                                stored.bytes = new_bytes;
+                                stored.display_bytes = new_display;
+                                self.states.bytes = self.states.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+                            }
+                        }
+                    }
+                }
+                if stripped_any
+                    && self.states.bytes.saturating_add(states_superseded_unaccounted_display_bytes(&self.states, live_mesh_cells))
+                        <= self.states.budget
+                {
+                    break;
                 }
             }
+            self.states.trim();
         }
-        self.states.trim();
     }
 
     /// The byte budget of whole-model results.
@@ -2608,9 +2679,6 @@ const CACHE_BYTES: usize = 64 << 20;
 /// the 256 MiB it was, so each edit rebuilt what the one before had just built.
 const CHANGE_BYTES: usize = 2 << 30;
 
-/// Floor for adaptive change-cache budgeting when host memory headroom is low.
-const CHANGE_CACHE_MIN_BYTES: usize = 128 << 20;
-
 /// Default byte budget of pinned imports ([`EvalCache::imports`]): 1 GiB, scaled down when host
 /// memory headroom is tight, or overridden by `SOLIDCRAFT_IMPORT_CACHE_MB`.
 const IMPORT_CACHE_BYTES: usize = 1 << 30;
@@ -2643,8 +2711,8 @@ fn adaptive_budget(var: &str, default: usize, min_bytes: usize, available: Optio
 }
 
 /// [`CHANGE_BYTES`], or `SOLIDCRAFT_CHANGE_CACHE_MB`.
-fn change_bytes(available: Option<u64>) -> usize {
-    adaptive_budget("SOLIDCRAFT_CHANGE_CACHE_MB", CHANGE_BYTES, CHANGE_CACHE_MIN_BYTES, available)
+fn change_bytes() -> usize {
+    budget_from_env("SOLIDCRAFT_CHANGE_CACHE_MB", CHANGE_BYTES)
 }
 
 /// [`IMPORT_CACHE_BYTES`], or `SOLIDCRAFT_IMPORT_CACHE_MB`.
@@ -6123,6 +6191,70 @@ fn change_display_cache_bytes(change: &Change) -> usize {
             .fold(0usize, usize::saturating_add),
         Change::Import(c) => c.bodies.iter().map(ModelBody::display_cache_bytes).fold(0usize, usize::saturating_add),
     }
+}
+
+/// Total populated display-cache bytes held by superseded placed definitions referenced by `change`.
+fn change_superseded_placed_display_bytes(
+    change: &Change,
+    live_mesh_cells: &std::collections::HashSet<usize>,
+    seen_defs: &mut std::collections::HashSet<usize>,
+) -> usize {
+    let mut total = 0usize;
+    match change {
+        Change::Model(mc) => {
+            for c in mc.bodies.iter() {
+                if let Changed::Made(b) = c {
+                    total = total.saturating_add(b.superseded_placed_display_bytes(live_mesh_cells, seen_defs));
+                }
+            }
+            if let Some(rel) = mc.relative.as_deref() {
+                for (_, fate) in &rel.read {
+                    if let Fate::Changed(b) = fate {
+                        total = total.saturating_add(b.superseded_placed_display_bytes(live_mesh_cells, seen_defs));
+                    }
+                }
+                for b in &rel.made {
+                    total = total.saturating_add(b.superseded_placed_display_bytes(live_mesh_cells, seen_defs));
+                }
+            }
+        }
+        Change::Import(ic) => {
+            for b in ic.bodies.iter() {
+                total = total.saturating_add(b.superseded_placed_display_bytes(live_mesh_cells, seen_defs));
+            }
+        }
+    }
+    total
+}
+
+/// Unaccounted display-cache bytes held exclusively by superseded bodies (and superseded placed
+/// definitions) across `states`: each unique superseded display cell is counted once so bodies
+/// carried through multiple cached states are never multiplied, and any display bytes already
+/// charged on those entries at insert time are subtracted.
+fn states_superseded_unaccounted_display_bytes(
+    states: &Store<CachedEval<Arc<ModelState>>>,
+    live_mesh_cells: &std::collections::HashSet<usize>,
+) -> usize {
+    let mut seen_cells = std::collections::HashSet::new();
+    let mut seen_defs = std::collections::HashSet::new();
+    let mut unique_superseded = 0usize;
+    let mut already_charged = 0usize;
+    for stored in states.map.values() {
+        let mut entry_superseded = 0usize;
+        for b in &stored.value.state.bodies {
+            let cell = b.mesh_cell_id();
+            if !live_mesh_cells.contains(&cell) {
+                let d = b.display_cache_bytes();
+                entry_superseded = entry_superseded.saturating_add(d);
+                if seen_cells.insert(cell) {
+                    unique_superseded = unique_superseded.saturating_add(d);
+                }
+            }
+            unique_superseded = unique_superseded.saturating_add(b.superseded_placed_display_bytes(live_mesh_cells, &mut seen_defs));
+        }
+        already_charged = already_charged.saturating_add(stored.display_bytes.min(entry_superseded));
+    }
+    unique_superseded.saturating_sub(already_charged)
 }
 
 /// Strips cold display/picking caches and placement references from bodies held by a cached
@@ -32088,9 +32220,10 @@ mod cache_retention_tests {
         assert_eq!(unknown, IMPORT_CACHE_BYTES);
     }
 
-    /// #27299: `ModelBody` and `ModelState` account for populated display/picking caches, and
-    /// superseded entries in `EvalCache` strip cold display meshes/plans while keeping their
-    /// B-rep changes reusable on undo.
+    /// #27299: `ModelBody` and `ModelState` account for populated display/picking caches; within
+    /// budget, undoable entries keep their warm display caches so undo does not re-tessellate, and
+    /// under budget pressure superseded entries strip cold display caches first while keeping
+    /// their exact B-rep changes reusable on undo.
     #[test]
     fn model_body_and_eval_cache_account_for_display_caches_and_strip_superseded() {
         let mut doc = Document::new("display cache accounting");
@@ -32142,14 +32275,38 @@ mod cache_retention_tests {
         let weak_plan_mesh = Arc::downgrade(&plan_mesh);
         drop((mesh, plan, plan_mesh));
 
-        // Supersede the body with a parameter edit; EvalCache must release its cold display caches
-        // WITHOUT undercharging the retained B-rep geometry down to 0 (cold insert -> warm -> strip).
+        // 1. Within default generous budgets: editing and undoing keeps warm display caches so
+        // undo does not have to re-tessellate, while `changes` reconciles the warmed bytes.
         doc.set_param("h", "20 mm", None, None).unwrap();
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()));
-        assert!(weak_mesh.upgrade().is_none(), "superseded display mesh must not remain pinned in EvalCache");
-        assert!(weak_plan.upgrade().is_none(), "superseded display plan must not remain pinned in EvalCache");
-        assert!(weak_plan_mesh.upgrade().is_none(), "superseded plan mesh must not remain pinned in EvalCache");
+        {
+            let guard = model.cache.lock().unwrap();
+            let change_entry = guard.changes.map.get(&cold_change_key).expect("superseded change kept for undo");
+            assert_eq!(change_entry.bytes, cold_change_bytes + display_bytes, "reconciled change includes warmed display bytes");
+            assert_eq!(guard.changes.bytes, guard.changes.map.values().map(|s| s.bytes).sum::<usize>());
+        }
+        doc.set_param("h", "10 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!((model.last_recomputed, model.last_restored), (0, 1));
+        assert!(model.state().bodies[0].cached_mesh().is_some(), "within-budget undo keeps warm display mesh without re-tessellating");
+
+        // 2. Under tight budget pressure: superseding the body strips cold display caches first
+        // WITHOUT undercharging the retained B-rep geometry down to 0 (cold insert -> warm -> strip).
+        {
+            let mut guard = model.cache.lock().unwrap();
+            let total_cold_changes = guard.changes.bytes.saturating_sub(display_bytes);
+            let total_cold_states = guard.states.bytes;
+            assert!(display_bytes > 64);
+            guard.changes.budget = total_cold_changes + 64;
+            guard.states.budget = total_cold_states + 64;
+        }
+        doc.set_param("h", "20 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert!(weak_mesh.upgrade().is_none(), "under budget pressure, superseded display mesh must not remain pinned in EvalCache");
+        assert!(weak_plan.upgrade().is_none(), "under budget pressure, superseded display plan must not remain pinned in EvalCache");
+        assert!(weak_plan_mesh.upgrade().is_none(), "under budget pressure, superseded plan mesh must not remain pinned in EvalCache");
         {
             let guard = model.cache.lock().unwrap();
             let change_entry = guard.changes.map.get(&cold_change_key).expect("superseded change kept for undo");
@@ -32249,8 +32406,10 @@ mod cache_retention_tests {
         let mut cache = EvalCache::default();
         let change_bytes = import_change.retained_bytes();
         let change_display = change_display_cache_bytes(&import_change);
+        cache.changes.budget = change_bytes + 64;
         cache.changes.put_with_display(1, make_eval(import_change), change_bytes, change_display, 1.0);
         let state_bytes = state_arc.retained_bytes();
+        cache.states.budget = state_bytes + 64;
         cache.states.put_with_display(1, make_eval(state_arc), state_bytes, 0, 1.0);
 
         // While the placed copy is still live, stripping preserves its placement and definition mesh.
@@ -32258,7 +32417,8 @@ mod cache_retention_tests {
         cache.strip_superseded_display_caches(&live);
         assert!(weak_def_mesh.upgrade().is_some(), "live placed body must keep its definition display cache");
 
-        // Once superseded, stripping releases `mesh_placement` so the definition mesh is freed.
+        // Once superseded under budget pressure, stripping releases `mesh_placement` so the
+        // definition mesh is freed.
         cache.strip_superseded_display_caches(&std::collections::HashSet::new());
         assert!(weak_def_mesh.upgrade().is_none(), "superseded placed body must not pin definition display mesh");
         assert_eq!(cache.changes.bytes, cache.changes.map.values().map(|s| s.bytes).sum::<usize>());
