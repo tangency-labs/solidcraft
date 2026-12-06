@@ -392,6 +392,15 @@ const STAGED_THUMBNAIL_TRIANGLES: usize = 1_000_000;
 /// How long a frame spends on a staged STEP import.
 const STAGED_FRAME_MS: f64 = 30.0;
 
+/// Whether the design a board was picked for is no longer the one being worked in. The browser has
+/// no queue for an insert that waits, so a board picked in another design is refused there, and
+/// the window says so, instead of the board landing somewhere the person did not pick (#26309).
+/// The desktop queues the insert and lands it in its own tab, so it asks this nowhere.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code, reason = "the browser's rule, used there and tested here"))]
+fn board_tab_gone(asked: Option<u64>, active: u64) -> bool {
+    asked.is_some_and(|tab| tab != active)
+}
+
 /// Files read in stages: STEP to insert or open (not IGES, FreeCAD or Rhino, which are first
 /// restated as STEP), by the reader the request names, and designs to open (#10198).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -883,7 +892,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 // The board goes into the design whose tab asked for it, as the native queue sees to
                 // it: the browser has no queue for one that waits, so it says so instead of putting
                 // the board into a design the person did not pick (#26309).
-                if request.tab.is_some_and(|tab| tab != app.docs.active_tab()) {
+                if board_tab_gone(request.tab, app.docs.active_tab()) {
                     Err(tr!("ui.insert_pcb.design_gone").to_string())
                 } else {
                     let (command, params) = request.command();
@@ -2842,6 +2851,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A board picked in a design that is no longer the one being worked in is refused, and a
+    /// board picked in the design being worked in goes in: the browser's rule, which the window
+    /// reports with `ui.insert_pcb.design_gone` (#26309).
+    #[test]
+    fn a_board_asked_for_in_another_design_is_refused() {
+        assert!(board_tab_gone(Some(2), 3));
+        assert!(!board_tab_gone(Some(3), 3), "the design that asked for it takes the board");
+        assert!(!board_tab_gone(None, 3), "an insert with no tab is the shown design's");
+    }
 
     /// A plugin answering `invalid_input` for the file is refusing it, as an importer built
     /// against the first plugin API had to: its reason reaches the window like an `unsupported`
