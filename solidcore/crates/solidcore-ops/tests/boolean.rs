@@ -8255,6 +8255,55 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
     }
 }
 
+/// tangency-labs/solidcore#3437: the wall of an extrusion starts on the same circle
+/// as a full revolve. Its seam at y = r touches the ring at the end of that circle.
+#[test]
+fn a_revolved_ring_joins_an_extrude_of_its_profile() {
+    all_fixes();
+    let (ring, tube, length) = (200.0, 30.0, 300.0);
+    let profile = [Curve::Arc {
+        center: [0.0, 0.0, ring],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: tube,
+        start: 0.0,
+        end: TAU,
+    }];
+    let torus = revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], TAU, true).unwrap();
+    let cylinder = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        length,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let joined = boolean(cylinder, torus, BooleanOp::Union).unwrap().unwrap();
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(joined.solid_count().unwrap(), 1);
+
+    // At y = tube sin(t), the torus slice is an annulus of radii ring ± tube cos(t).
+    // The cylinder covers its outer circular segment above z = ring − tube cos(t),
+    // on the positive-x side only. Its far cap is past the segment since length² > 4 ring tube.
+    // Integrate half that segment over y, using symmetry about y = 0.
+    let overlap = simpson(
+        |t| {
+            let dy_dt = tube * det::cos(t);
+            let outer = ring + dy_dt;
+            let a = det::acos((ring - dy_dt) / outer);
+            outer * outer * (a - det::sin(a) * det::cos(a)) * dy_dt
+        },
+        0.0,
+        PI / 2.0,
+        4096,
+    );
+    let want = PI * tube * tube * (TAU * ring + length) - overlap;
+    let measured = volume(&joined);
+    assert!(near(measured, want), "{measured} vs {want}");
+}
+
 /// SolidCraft #24635: a tilted sketch extrusion cuts the tube close to its seam.
 /// In the cutter's circular cross section, each axial interval runs through the
 /// radial wall from `sqrt(36 − z²)` to `sqrt(144 − z²)`, divided
