@@ -407,6 +407,36 @@ fn a_needle_given_looking_in_inside_a_void_is_a_solid_and_inside_material_a_cavi
 }
 
 #[test]
+fn a_needle_given_looking_in_inside_two_solids_one_in_the_other_stays_a_cavity() {
+    // A review case on #26759: a box (0 to 30 mm) and a smaller box inside it (5 to 25 mm),
+    // both given looking out (two solids, one in the other), and a needle given inside out,
+    // held by the weld, at (14, 14, 14): inside both, so in material twice over. The winding
+    // of the shells round it is 2, so it stays a cavity and takes its volume away. By the
+    // parity of the shells round it (two, so in space) it was turned out and added its volume.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [30.0; 3]);
+    let (inner, inner_triangles) = cuboid([5.0; 3], [25.0; 3]);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(inner_triangles.iter().map(|t| t.map(|c| c + base)));
+    let (needle_points, needle_triangles) = needle(0.0005);
+    let whole = volume(&needle_points, &needle_triangles);
+    assert!(whole > 0.0);
+    let base = points.len() as u32;
+    points.extend(
+        needle_points
+            .iter()
+            .map(|p| [p[0] + 14.0, p[1] + 14.0, p[2] + 14.0]),
+    );
+    triangles.extend(
+        needle_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 27000.0 + 8000.0 - whole, 1e-9);
+}
+
+#[test]
 fn a_closed_cavity_stays_a_cavity() {
     // Every edge has two facets, so the cavity is a closed shell of its own, looking into it.
     let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
@@ -3864,7 +3894,10 @@ fn a_side_that_cannot_be_decided_is_not_taken_for_contact() {
     // whose products floating-point expansions cannot make (and at 1e-200 mm, whose cube is too
     // small). Every side is decided in whole numbers, so the cavity is found inside the box and
     // stays a cavity, and the repair holds 6.4e11 mm³ less the cavity's 2.16e11. Taking an
-    // undecided side for contact turned the cavity out.
+    // undecided side for contact turned the cavity out. The cavity is given with tied votes
+    // (half its facets each way), so only a decided reading keeps it a cavity: where it could
+    // not be told, a tie turns it out (a review on #26759: given looking in, it stayed in
+    // either way, and the test proved no reading).
     for least in [1e-310, 1e-200] {
         let (mut points, mut triangles) = cuboid([least, 0.0, 0.0], [8e8, 8e8, 1e-6]);
         let (hole_points, hole_triangles) = cuboid([1e8, 5e7, 2e-7], [7e8, 6.5e8, 8e-7]);
@@ -3875,8 +3908,12 @@ fn a_side_that_cannot_be_decided_is_not_taken_for_contact() {
                 .iter()
                 .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
         );
+        let mut tied = triangles.clone();
+        for t in tied.iter_mut().skip(12).step_by(2) {
+            t.swap(1, 2);
+        }
         let mut tris = triangles.clone();
-        by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+        by_nesting(&points, &mut tris, &tied, &[], NEVER).unwrap();
         assert!(tris == triangles, "the cavity was turned out at {least}");
         let r = repaired(&points, &triangles);
         assert_solid(&r, 4.24e11, 1e-3);
