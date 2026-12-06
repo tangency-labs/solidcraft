@@ -2187,6 +2187,17 @@ fn evaluate_parsed_design(
         Some((doc, model, _)) => (doc, Some(model)),
         None => (doc, saved),
     };
+    // The link's values with no row are set before the design is first built, so it is built
+    // once, with them. The geometry saved with the design is for its own values and is not used.
+    let early = configuration.filter(|c| c.row.is_none()).and_then(|c| c.parameters);
+    let (doc, saved) = match early {
+        Some(values) => {
+            let mut next = doc;
+            next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+            (next, None)
+        }
+        None => (doc, saved),
+    };
     // A design in memory has no file: its own links stay as they are, as they do in the session
     // that holds it.
     let path = file.map(|f| f.display().to_string());
@@ -2207,13 +2218,18 @@ fn evaluate_parsed_design(
     {
         super::file::write_import_cache(&cache, key, &part.doc, model, pending, &json!({}));
     }
+    if early.is_some()
+        && let Some(failed) = part.model.results.iter().find_map(|r| r.error.clone())
+    {
+        return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
+    }
     if let Some(selected) = configuration {
         if let Some(row) = selected.row {
             // Use the same rule, rebuild and style validation as an interactive activation.
             // Its scratch evaluation cannot use the saved geometry of another row.
             part.execute("config.activate", &json!({"row": row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
         }
-        if let Some(values) = selected.parameters {
+        if let Some(values) = selected.parameters.filter(|_| early.is_none()) {
             // The link's values on top of the row, within the limits the part declares.
             let mut next: Document = (*part.doc).clone();
             next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
