@@ -288,6 +288,19 @@ fn exact_section(faces: [Symmetry; 2], at: Point3, span: f64, tol: f64) -> bool 
     turns || slides()
 }
 
+/// Whether `e` or any of its causes is a stop or an unported call, which passes through a
+/// fallback rather than being taken as one.
+fn stops(e: &SolidError) -> bool {
+    let mut at = Some(e);
+    while let Some(x) = at {
+        if x.is_unported_or_cancelled() {
+            return true;
+        }
+        at = x.cause();
+    }
+    false
+}
+
 /// Whether the section across edge `id` (its edge uses `u0`, `u1`) is exact by its faces' kinds
 /// ([`exact_section`]): read at the edge's middle, over its span (a closed edge's ends meet, so
 /// its middle too). `false` for a face of no plane, cylinder, cone, sphere or torus kind.
@@ -1258,8 +1271,10 @@ impl FilletSession<'_> {
         // kinds (`section_is_exact`), none between planes, may be one the exact section's
         // offsets take (`chain_takes_curved`), with the feet at the same distances in closed
         // form: then it is not routed, decided below from the very offsets that build it. Its
-        // wedges are measured as an unrouted chain's, so that decision is read at the wedge
-        // it is built at. Every other routed chain has no wedge (`wedge_free`).
+        // offsets are solved at its edges' middle wedges, as a routed chain's are kept: on an
+        // exact section the wedge is the same all along the edge, so there is no narrower one
+        // to find and no wider one to unfold to, and the measurement that a routed chain skips
+        // cannot refuse it. Every other routed chain has no wedge at all (`wedge_free`).
         let mut exact_kind = Vec::with_capacity(edges.len());
         for index in 0..edges.len() {
             let (Some(&id), Some(&[u0, u1])) = (edges.get(index), uses.get(index)) else {
@@ -1269,7 +1284,7 @@ impl FilletSession<'_> {
                 && !between_planes.get(index).copied().unwrap_or(true)
                 && match section_is_exact(k, target, id, u0, u1) {
                     Ok(exact) => exact,
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) if stops(&e) => return Err(e),
                     // a section not read stays routed: no new refusal
                     Err(_) => false,
                 };
@@ -1313,7 +1328,7 @@ impl FilletSession<'_> {
             if anchored
                 || !closed
                 || knife.get(index).copied().unwrap_or(false)
-                || wedge_free.get(index).copied().unwrap_or(false)
+                || routed.get(index).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -1373,7 +1388,7 @@ impl FilletSession<'_> {
             let planes = |i: &usize| between_planes.get(*i).copied().unwrap_or(false);
             let setbacks = ChamferDefinition::new(size, wedge).map(|c| c.setbacks());
             // (a routed chain holds its setbacks at every station: no wedge to move up)
-            let routed_here = wedge_free.get(index).copied().unwrap_or(false);
+            let routed_here = routed.get(index).copied().unwrap_or(false);
             if let (false, false, Ok([d1, d2])) =
                 (routed_here, on_chain.iter().any(planes), setbacks)
             {
@@ -1527,7 +1542,8 @@ impl FilletSession<'_> {
             } else {
                 asked
             };
-            let curved = {
+            let candidate = routed.get(index).copied().unwrap_or(false);
+            let curved = (|| -> Result<Option<(ChamferDefinition, [f64; 2])>> {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let middle = self.objects.target.edge(id)?.interval.evaluate(0.5);
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -1544,7 +1560,7 @@ impl FilletSession<'_> {
                 } else {
                     None
                 };
-                match bends {
+                Ok(match bends {
                     Some(bends) if bends.iter().any(|x| x.abs() > chamfer_section::STRAIGHT) => {
                         let bends = if on_second {
                             [bends[1], bends[0]]
@@ -1576,7 +1592,14 @@ impl FilletSession<'_> {
                         }
                     }
                     _ => None,
-                }
+                })
+            })();
+            // (#13710) a routed candidate whose exact section is not read stays routed: no
+            // new refusal where its setbacks built
+            let curved = match curved {
+                Ok(curved) => curved,
+                Err(e) if candidate && !stops(&e) => None,
+                Err(e) => return Err(e),
             };
             built.push(Some(Prepared {
                 straight: chamfer,

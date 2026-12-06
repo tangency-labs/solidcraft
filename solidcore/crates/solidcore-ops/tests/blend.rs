@@ -12793,9 +12793,10 @@ fn setbacks_that_cross_past_the_rim_s_curvature_are_retried_as_offsets_and_say_s
 /// triangle of the edge, p and q less the circle's segment on the edge and q.
 ///
 /// With 12 and 15 the line from q towards p runs into the circle (q's outward normal makes an
-/// obtuse angle with p - q) and leaves it again at r, between q and the edge. The setback path
-/// refuses it (`NoRoom(SetbacksChordIntoSupport)`) and the chain is retried as offsets, which
-/// on this exact section (a slide along the boss's axis) put the feet at the same p and q. The
+/// obtuse angle with p - q) and leaves it again at r, between q and the edge. On this exact
+/// section (a slide along the boss's axis) the exact section's offsets (#25592) put the feet
+/// at p and q as asked; the chamfer of setbacks would refuse the line into the boss
+/// (`NoRoom(SetbacksChordIntoSupport)`), and is not routed here. The
 /// body's boundary in the section runs along the plate to p, along the chamfer's line to q and
 /// on round the boss away from the edge: the boss's cap between the line's q..r and the arc
 /// q..r lies on the far side of the chamfer's face and is cut off. The material added is the
@@ -15837,11 +15838,12 @@ fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
     }
 }
 
-/// #13710: a chamfer of setbacks on an acute edge whose chord points into the retained face.
+/// #13710: a two-distance chamfer on an acute edge whose chord points into the retained face.
 /// A rod of radius `R = 25` and length 10, cut by the plane x = -20 (the part with x <= -20):
 /// the straight edge at `E = (-20, 15)` meets the cylinder at a wedge of `acos(0.8)`, about
-/// 36.9 degrees, and a plane and a cylinder whose axis lies in it are not setbacks' exact
-/// class, so the chamfer is routed through setbacks. Its feet stand `d_p` from the edge on the
+/// 36.9 degrees. The section is exact (a slide along the rod's axis): 1 and 1, 2 and 2 take
+/// the exact section's offsets (#25592); 1 and 3, 3 and 1 have no chamfer there and are
+/// chamfers of setbacks. Either way its feet stand `d_p` from the edge on the
 /// plane, `P = E - d_p y`, and `d_c` on the cylinder, `Q` on the circle with `|Q - E| = d_c`
 /// (central angle `t = 2 asin(d_c / 2R)`, towards (-25, 0)). With `d_c cos w > d_p` (1 and 3:
 /// 2.4 > 1) or `d_p cos w > d_c` (3 and 1) the chord from one foot leans back towards the
