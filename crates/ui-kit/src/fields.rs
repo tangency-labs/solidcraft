@@ -589,6 +589,44 @@ pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut 
     })
 }
 
+/// A short text typed in place on the canvas (a model note at its callout): it wraps at
+/// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
+/// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
+/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+    let t = Tokens::get();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if !modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl)
+            })
+        });
+    let mut response = egui::ScrollArea::vertical()
+        .id_salt(id.with("scroll"))
+        .max_height(dimension(max_height).max(t.control_height))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id(id)
+                    .hint_text(solidcraft_ui_text::tr_label(hint))
+                    .font(egui::FontId::proportional(t.font_small))
+                    .desired_width(dimension(width))
+                    .desired_rows(1)
+                    .margin(vec2(t.form_inset, t.space_4))
+                    .text_color(t.form_ink)
+                    .background_color(t.input_fill())
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+            )
+        })
+        .inner;
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    publish(ui, &response, egui::Role::TextInput);
+    (response, enter)
+}
+
 /// The viewport owns the field chrome; only the editable text and caret scroll.
 fn scroll_text_edit(ui: &mut Ui, height: f32, multiline: bool, edit: egui::TextEdit<'_>) -> Response {
     use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};

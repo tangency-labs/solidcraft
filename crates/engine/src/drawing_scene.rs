@@ -567,13 +567,29 @@ pub struct LineHit {
 /// can't be drawn, or isn't in the scene, has no lines. A view of another configuration evaluates a
 /// copy of the design; the design is unchanged.
 pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, true)
+}
+
+/// [`line_at`] as the sheet shows it now, drawing nothing: a view out of date has no lines until
+/// the provider has drawn it beside the window. For a pick that follows the pointer, which must
+/// not draw a view on the window's thread each time the pointer moves.
+pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, false)
+}
+
+/// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
+fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
     let d = s.drawing(CMD)?.clone();
-    extract(s, sheet)?;
-    settle(s, &d);
-    let answer = extract(s, sheet)?;
+    let answer = if draw {
+        extract(s, sheet)?;
+        settle(s, &d);
+        extract(s, sheet)?
+    } else {
+        extract(s, sheet)?
+    };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    if !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
@@ -1374,18 +1390,26 @@ impl Annotation {
 }
 
 /// What a drawing's dimensions read and are set in: its units (the design's, when it follows them),
-/// how it writes a length, its language and its font. A dimension drawn in other ones is read again.
+/// how it writes a length, its language, its font, and its text direction. A dimension drawn in other
+/// ones is read again.
 #[derive(Clone, Debug, PartialEq)]
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
     language: String,
     font: String,
+    text_direction: crate::drawing_dimension_paper::TextDirection,
 }
 
 impl Lettering {
     fn of(s: &Session, d: &Drawing) -> Lettering {
-        Lettering { units: s.doc.drawing_units(d).to_string(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() }
+        Lettering {
+            units: s.doc.drawing_units(d).to_string(),
+            length_format: d.length_format,
+            language: d.language.clone(),
+            font: d.font.clone(),
+            text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
+        }
     }
 }
 
@@ -1993,6 +2017,7 @@ fn draw_dimensions<'a>(
     let on: Vec<(u64, u64)> = records.iter().map(|record| (record.id, record.view)).collect();
     let read = read_with(s, sessions.as_deref_mut(), d, &on, solidcraft_doc::Document::resolve_dimensions);
     let lettering = PaperFonts::new(&d.font, &d.language, wait);
+    let text_direction = crate::drawing_dimension_paper::TextDirection::of(d);
     let mut noted = drawn_notes(s, sessions.as_deref_mut(), d, &notes, &frame, &lettering).into_iter();
     let mut ballooned = drawn_balloons(s, sessions, d, &balloons, &frame, &lettering).into_iter();
     let one = |at: usize, record: &Arc<Dimension>| match read.as_ref().map(|all| all.get(at)) {
@@ -2009,6 +2034,7 @@ fn draw_dimensions<'a>(
                     rotation,
                     breaks.as_ref(),
                     lines,
+                    text_direction,
                     &lettering,
                     shape(record.view),
                 )
@@ -2124,16 +2150,21 @@ fn drawn_notes(
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
-        // A hardware callout says what its hole's record says now; lost, it keeps the text it had.
-        let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
-            d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
-        });
+        let text = note_text(s, d, note, tree);
         let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_note_paper::note_group(note, &text, &tips, LineKind::Thin.width_mm(group), lettering);
         DrawnDimension { group: Some(Arc::new(paper.group)), fonts: paper.fonts, why: paper.why, pending: paper.pending, ..base }
     };
     notes.iter().enumerate().map(|(at, note)| one(at, note, &mut tree)).collect()
+}
+
+/// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
+/// record says now (lost, the text it had); any other note its content, its fields read for its sheet.
+fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
+    crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
+        d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
+    })
 }
 
 /// `balloons`, each on its view (`frame`, as [`draw_dimensions`] gives it), read once, their edges
@@ -2213,22 +2244,40 @@ struct SheetText {
     why: Option<String>,
 }
 
-/// The note `params` (as `drawing.note.add` takes them, on a sheet) would add, alone on its sheet
-/// and drawn exactly as the sheet will draw it once placed: the same group, in the drawing's
-/// lettering, at its paper size. Added on a copy of the session, so nothing is added and no undo
-/// step made. What the Note tool previews while the note follows the pointer.
+/// The note `params` (as `drawing.note.add` takes them, on a sheet, a view, an edge or a corner)
+/// would add, alone on its sheet and drawn exactly as the sheet will draw it once placed: the same
+/// group, in the drawing's lettering, at its paper size. A note on a sheet is set as the sheet sets
+/// its text ([`sheet_texts`]). One on a view is read as the sheet reads it and laid out by the one
+/// function `drawing.note.inspect` lays it out by ([`crate::cmd::note_alone_on_view`]): through its
+/// view's frame, its leaders ending where they point now, moved to the view's centre. Refused as the
+/// add refuses it, or in the sheet's words when its view isn't drawn or its text waits for a font.
+/// Added on a copy of the session, so nothing is added and no undo step made. What the Note tool
+/// previews while the note follows the pointer.
 pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Scene> {
     const ADD: &str = "drawing.note.add";
     let mut copy = s.scratch();
     let reply = copy.execute(ADD, params)?;
     let id = reply["note"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the note wasn't added"))?;
     let d = copy.drawing(ADD)?.clone();
-    let Some(Anchor::Sheet(sheet)) = d.notes.by_id(id).map(|note| note.anchor.clone()) else {
-        return Err(bad(ADD, "only a note on a sheet is previewed"));
-    };
-    let size = sheet_of(&d, sheet)?.sheet.size_mm().map_err(|e| bad(ADD, e.to_string()))?;
-    let lettering = Lettering::of(&copy, &d);
-    let (texts, _) = sheet_texts(&copy, &d, sheet, &lettering, false);
+    let note = d.notes.by_id(id).ok_or_else(|| bad(ADD, "the note wasn't added"))?;
+    if let Anchor::Sheet(sheet) = note.anchor {
+        return sheet_note_preview(&copy, &d, sheet, id);
+    }
+    let view = note.anchor.view().ok_or_else(|| bad(ADD, "the note is on no sheet and no view"))?;
+    // Read as the sheet reads a note on a view ([`drawn_notes`]), on the copy it was added to.
+    let read = ViewSessions::new(&copy).read_on(&d, &[(id, view)], Document::resolve_notes).map_err(|e| bad(ADD, e.to_string()))?;
+    let resolved = read.into_iter().next().ok_or_else(|| bad(ADD, "the note wasn't read"))?;
+    let state = copy.model.state();
+    let text = note_text(&copy, &d, note, &mut Tree::new(&copy.doc, &state));
+    crate::cmd::note_alone_on_view(&copy, &d, note, &resolved, &text, view).map(|(.., scene)| scene).map_err(|why| bad(ADD, why))
+}
+
+/// [`note_preview_scene`] for note `id` of `d`, on sheet `sheet`, on `copy`, the session it was added to.
+fn sheet_note_preview(copy: &Session, d: &Drawing, sheet: u64, id: u64) -> Result<Scene> {
+    const ADD: &str = "drawing.note.add";
+    let size = sheet_of(d, sheet)?.sheet.size_mm().map_err(|e| bad(ADD, e.to_string()))?;
+    let lettering = Lettering::of(copy, d);
+    let (texts, _) = sheet_texts(copy, d, sheet, &lettering, false);
     let text = texts.into_iter().find(|text| text.object == id).ok_or_else(|| bad(ADD, "the note wasn't drawn"))?;
     let mut scene = Scene::new(size, vec![text.group]);
     scene.add_fonts(text.fonts);
@@ -2367,13 +2416,14 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
         return (Vec::new(), false);
     }
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
+    let cap_mm = crate::drawing_note_paper::label_cap_mm(d.gdt_standard_in_use());
     let mut pending = false;
     let mut set = |(view, text, offset): (u64, String, Option<Vec2>)| {
-        let (paper, half) = crate::drawing_note_paper::label_group(view, &text, &fonts);
+        let (paper, half) = crate::drawing_note_paper::label_group(view, &text, cap_mm, &fonts);
         pending |= paper.pending;
-        let mark = detail_mark(d, view, &fonts);
+        let mark = detail_mark(d, view, cap_mm, &fonts);
         pending |= mark.as_ref().is_some_and(|(_, waits)| *waits);
-        let cut = section_cut(d, view, &fonts);
+        let cut = section_cut(d, view, cap_mm, &fonts);
         pending |= cut.as_ref().is_some_and(|(_, waits)| *waits);
         SetLabel {
             view,
@@ -2390,14 +2440,14 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
     (labels, pending)
 }
 
-/// Detail view `view`'s mark on its parent, its letter set in `fonts`, and whether that text waits
-/// for a font: none for any other view, or one whose letter isn't shown.
-fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
+/// Detail view `view`'s mark on its parent, its letter set in `fonts` at `cap_mm`, and whether
+/// that text waits for a font: none for any other view, or one whose letter isn't shown.
+fn detail_mark(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
     let record = d.view(view)?;
     let ViewKind::Detail { parent, boundary } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
-    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
     let mark = DetailMark {
         parent: *parent,
         boundary: boundary.geometry().ok()?,
@@ -2410,14 +2460,14 @@ fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark
     Some((mark, paper.pending))
 }
 
-/// Section view `view`'s cutting line on its parent, its letter set in `fonts`, and whether that text
-/// waits for a font: none for any other view, or one whose letter isn't shown.
-fn section_cut(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
+/// Section view `view`'s cutting line on its parent, its letter set in `fonts` at `cap_mm`, and
+/// whether that text waits for a font: none for any other view, or one whose letter isn't shown.
+fn section_cut(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
     let record = d.view(view)?;
     let ViewKind::Section { parent, line } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
-    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
     let cut =
         SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: paper.group, fonts: paper.fonts, half };
     Some((cut, paper.pending))
@@ -2450,7 +2500,13 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
 /// view's own annotations, drawn here through the view's frame, each on its session in `sessions`, as
 /// the sheet draws them.
 pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, id: u64, placed: &crate::drawing_view::OnSheet) -> Option<Aabb2> {
-    let lettering = Lettering { units: String::new(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() };
+    let lettering = Lettering {
+        units: String::new(),
+        length_format: d.length_format,
+        language: d.language.clone(),
+        font: d.font.clone(),
+        text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
+    };
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
     let centre = d.view_centre(id).ok()?;

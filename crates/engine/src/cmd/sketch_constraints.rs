@@ -568,6 +568,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
             c.driven = true;
         }
+        sk.refresh_offsets()?;
         before = Some(dof_now(&sk));
         // It holds (its parameter takes the value it measures), so it can only be redundant.
         if let Some(by) = redundancy(s, p, cmd, before, &info, Some(0.0), &cid)? {

@@ -911,11 +911,31 @@ pub fn measured<'a>(
     measured_with_section(shown, view, None)
 }
 
-/// A section already cut from one world state and one selection of visible bodies.
+/// A section already cut from one world state and one selection of visible bodies, with what each
+/// body's cut came to ([`EarlierCut`]): a later world state that holds a body unchanged takes its
+/// cut from here, so the cut body is the same and what was prepared of it is kept.
 pub(crate) struct MeasuredSection {
     source: Weak<ModelState>,
     visible: Vec<Shown>,
     cut: ShownSet,
+    cuts: Vec<EarlierCut>,
+}
+
+/// What one body's cut came to: the body by its display cell (held weakly, so a cell that went is
+/// never matched) and its name, and the outcome. The same display cell is the same geometry at the
+/// same place with the same edges, so its cut by the same line is this one.
+#[derive(Clone)]
+struct EarlierCut {
+    cell: Weak<dyn std::any::Any + Send + Sync>,
+    name: String,
+    outcome: SectionCut,
+}
+
+impl EarlierCut {
+    /// Whether this is `body`'s cut: the same display cell, still held, and the same name.
+    fn of(&self, body: &ModelBody) -> bool {
+        self.name == body.name && self.cell.upgrade().is_some_and(|cell| Arc::ptr_eq(&cell, &body.display_identity()))
+    }
 }
 
 /// Like [`measured`], reusing a cut when its source and filtered bodies still match.
@@ -943,18 +963,20 @@ pub(crate) fn measured_with_section<'a>(
 fn retained_section<'a>(set: &ShownSet, cut: &Cut, kept: &'a mut Option<MeasuredSection>) -> std::result::Result<Cow<'a, ShownSet>, Unmeasured> {
     let source = Arc::downgrade(&set.state);
     if !kept.as_ref().is_some_and(|entry| Weak::ptr_eq(&entry.source, &source) && entry.visible == set.bodies) {
-        *kept = None;
-        let cut = sectioned(set, cut)?;
+        // A body the change left as it was takes its earlier cut.
+        let earlier = kept.take().map(|entry| entry.cuts).unwrap_or_default();
+        let (cut, cuts) = sectioned_reusing(set, cut, &earlier)?;
         // Uncut parts can report an interrupted or failed cut, so measure them again next time.
         if cut.uncut.is_some() {
             return Ok(Cow::Owned(cut));
         }
-        *kept = Some(MeasuredSection { source, visible: set.bodies.clone(), cut });
+        *kept = Some(MeasuredSection { source, visible: set.bodies.clone(), cut, cuts });
     }
     kept.as_ref().map(|entry| Cow::Borrowed(&entry.cut)).ok_or(Unmeasured::NothingChosen)
 }
 
 /// Outcome of cutting one model body along a section plane.
+#[derive(Clone)]
 enum SectionCut {
     /// Kept (whole or cut) on the kept side, with how its cut faces are told.
     Kept(Box<ModelBody>, Option<CutFaces>, SectionEdges),
@@ -991,6 +1013,12 @@ fn warm_mesh_in_place(bodies: &[&ModelBody]) {
 /// faces to cut, so they show whole, and so does a body whose cut fails: [`ShownSet::uncut`] says
 /// which. Each body keeps its place among the state's bodies, so picking a line still finds its part.
 fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasured> {
+    sectioned_reusing(set, cut, &[]).map(|(set, _)| set)
+}
+
+/// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of
+/// cutting it again; with what each body's cut came to now, for the next.
+fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::result::Result<(ShownSet, Vec<EarlierCut>), Unmeasured> {
     let offset = cut.line.kind() == SectionKind::Offset;
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
     let mut state = ModelState::clone(&set.state);
@@ -1040,17 +1068,31 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
             Err(e) => SectionCut::Failed(e.to_string()),
         }
     };
-    let mut results = match &planes {
-        Ok(planes) if to_cut.len() > 1 => {
-            solidcraft_kernel::map_with_local_pools(&to_cut, crate::mesh_lines::WORKERS, |&body| Ok(cut_one(body, planes)))
+    // Each body's earlier cut where it is unchanged; only the others are cut.
+    let reused: Vec<Option<SectionCut>> = to_cut.iter().map(|body| earlier.iter().find(|e| e.of(body)).map(|e| e.outcome.clone())).collect();
+    let fresh: Vec<&ModelBody> = to_cut.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(body, _)| *body).collect();
+    let mut cut_now = match &planes {
+        Ok(planes) if fresh.len() > 1 => {
+            solidcraft_kernel::map_with_local_pools(&fresh, crate::mesh_lines::WORKERS, |&body| Ok(cut_one(body, planes)))
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|e| SectionCut::Failed(e.to_string())))
                 .collect::<Vec<_>>()
                 .into_iter()
         }
-        Ok(planes) => to_cut.iter().map(|&body| cut_one(body, planes)).collect::<Vec<_>>().into_iter(),
+        Ok(planes) => fresh.iter().map(|&body| cut_one(body, planes)).collect::<Vec<_>>().into_iter(),
         Err(_) => Vec::new().into_iter(),
     };
+    let outcomes: Vec<SectionCut> = reused
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| cut_now.next().unwrap_or_else(|| SectionCut::Failed("missing section result".into()))))
+        .collect();
+    let cuts: Vec<EarlierCut> = to_cut
+        .iter()
+        .zip(&outcomes)
+        .filter(|(_, outcome)| !matches!(outcome, SectionCut::Failed(_)))
+        .map(|(body, outcome)| EarlierCut { cell: Arc::downgrade(&body.display_identity()), name: body.name.clone(), outcome: outcome.clone() })
+        .collect();
+    let mut results = outcomes.into_iter();
     let mut section_edges = BTreeMap::new();
     let mut closed: Option<String> = None;
     for shown in &set.bodies {
@@ -1102,7 +1144,7 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
         (meshes, failed) => meshes.or(failed),
     };
-    Ok(ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges })
+    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges }, cuts))
 }
 
 /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:

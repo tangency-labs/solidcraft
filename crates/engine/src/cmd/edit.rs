@@ -3864,7 +3864,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
-    let ownership = if cid == "solid.extrude" && matches!(old.kind, FeatureKind::Extrude { .. }) {
+    let ownership = if matches!((cid, &old.kind), ("solid.extrude", FeatureKind::Extrude { .. }) | ("solid.revolve", FeatureKind::Revolve { .. })) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
         super::extrude_component::Change::Stay(None)
@@ -4254,10 +4254,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A fillet or chamfer is built once, in place, by the trial's evaluation below: its
     // constructor only makes the feature (its picks are read from the model before it), instead
     // of also building a temporary copy that is thrown away (the round built twice per edit).
-    // One behind the history marker is not built by the evaluation below: its constructor's
-    // build is the only check of the edit there, so it still runs.
-    let behind_marker = s.doc.marker.is_some_and(|marker| idx >= marker);
-    let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer") && !behind_marker;
+    let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer");
     trial.construct_only = blend;
     let r = {
         // Offset Plane has no parameter mapping in `frames::map_local`: its constructor maps
@@ -4513,20 +4510,24 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
     // What the blend's own build alone computed, reported with the rest (#5694).
     let mut built_alone = 0;
+    let mut blend_warning = None;
     if blend {
-        // The blend first, alone, as its constructor's build was: a refused edit returns before
-        // the features after it are built for nothing.
+        // The blend first, alone, with the marker just past it, as its constructor's build was:
+        // the edit's check, also where the history marker is before the feature (a window's edit
+        // rolls back to it), and a refused edit returns before the features after it are built
+        // for nothing. Its result is kept (the shared cache), so the evaluation that shows the
+        // edit takes it instead of building the round again.
         let marker = trial.doc.marker;
-        let place = trial.doc.feature_index(id).map(|index| index.saturating_add(1));
-        if let Some(place) = place.filter(|&place| marker.is_none_or(|marker| marker > place)) {
+        if let Some(place) = trial.doc.feature_index(id).map(|index| index.saturating_add(1)) {
             trial.doc_mut().marker = Some(place);
             trial.refresh();
             built_alone = trial.model.last_recomputed;
             trial.doc_mut().marker = marker;
-            if let Some(res) = trial.model.result(id)
-                && let Some(e) = res.error.clone()
-            {
-                return Err(EngineError::of_feature(res, e));
+            if let Some(res) = trial.model.result(id) {
+                if let Some(e) = res.error.clone() {
+                    return Err(EngineError::of_feature(res, e));
+                }
+                blend_warning = res.warning.clone();
             }
         }
     }
@@ -4606,6 +4607,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         built.doc_mut().marker = None;
         built.refresh();
         built.model.result(id).and_then(|r| r.warning.clone())
+    } else if rolled_back && blend {
+        // (its constructor built nothing: the warning its own build met at its place)
+        blend_warning
     } else if rolled_back {
         r.get("warning").and_then(Value::as_str).map(str::to_string)
     } else {
