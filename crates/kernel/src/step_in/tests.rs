@@ -1810,6 +1810,25 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert!(clean.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", clean.warnings);
 }
 
+/// The pocket rim lies 0.3 mm from the floor, inside its 0.45 mm edge zone.
+#[test]
+fn an_imported_pocket_within_its_edge_tolerance_can_be_measured() {
+    let text = include_str!("../../../../tests/step-regressions/cr_edgetol_0001.step");
+    let import = step_import(text).unwrap();
+    assert_eq!(import.bodies.len(), 1, "{:?}", import.warnings);
+    let part = &import.bodies[0];
+    assert!(part.closed, "{:?}", import.warnings);
+    assert_eq!(part.body.face_count(), 7);
+
+    let measured = measure(&part.body).unwrap_or_else(|err| panic!("{err}; {:?}", import.warnings));
+    // Integrate z * n_z. The four omitted vertical walls contribute zero.
+    let expected_volume = 40.0 * 30.0 * 10.0 - 20.0 * 10.0 * 0.3;
+    assert!((measured.volume - expected_volume).abs() < 1e-6, "volume {}", measured.volume);
+    assert!((measured.area - 3800.0).abs() < 1e-6, "area {}", measured.area);
+    let rim_edges = part.body.record().edges.iter().filter(|edge| (edge.tolerance - 0.9).abs() < 1e-9).count();
+    assert_eq!(rim_edges, 4, "the four rim edges keep their imported tolerance");
+}
+
 /// A read for a caller that only meshes what it reads ([`step_import_unchecked`]) runs no check:
 /// the part SMLib's check fails comes in as the file writes it, with no repair asked for.
 #[test]

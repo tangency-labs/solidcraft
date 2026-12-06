@@ -145,6 +145,8 @@ const PROFILE_KEYS: &[&str] = &[
     "theme_options",
     "timeline_origin_bodies",
     "toast_place",
+    "touch_twist_snap",
+    "touch_twist_turns",
     "trackpad_pan",
     "trackpad_twist_rolls",
     "trackpad_twist_turns",
@@ -449,8 +451,17 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
             preferences.insert("theme_options".into(), json!(migrated.theme_options));
         }
     }
+    // Set together, after the rest: the two orbit keys, which can't be the same key and so can't
+    // be swapped one at a time; then the mouse mapping with its older settings
+    // (`nav_bindings::Legacy`), which fold into the mapping the profile chooses, not the one in
+    // use before it.
+    let mapping: Vec<&str> = ["nav", "nav_bindings", "nav_custom", "nav_custom_base"].into_iter().chain(crate::nav_bindings::Legacy::KEYS).collect();
+    let together: [&[&str]; 2] = [&["free_orbit_key", "orbit_snap_key"], &mapping];
     let mut skipped = Vec::new();
     for (key, value) in &preferences {
+        if together.iter().any(|keys| keys.contains(&key.as_str())) {
+            continue;
+        }
         if key == "theme_options" {
             // Restoring saved state keeps stale entries just like loading preferences. The
             // control channel's strict merge is for new edits, not profile restoration.
@@ -465,6 +476,17 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
         if let Err(e) = prefs::set(app, &json!({ key: value })) {
             log::warn!("settings profile: `{key}` keeps its current value: {e}");
             skipped.push(key.clone());
+        }
+    }
+    for keys in together {
+        let group: Map<String, Value> =
+            preferences.iter().filter(|(key, _)| keys.contains(&key.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if group.is_empty() {
+            continue;
+        }
+        if let Err(e) = prefs::set(app, &Value::Object(group.clone())) {
+            log::warn!("settings profile: {} keep their current values: {e}", group.keys().cloned().collect::<Vec<_>>().join(", "));
+            skipped.extend(group.keys().cloned());
         }
     }
     if let Some(s) = doc.get("shortcuts") {

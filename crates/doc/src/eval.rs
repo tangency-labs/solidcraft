@@ -2523,6 +2523,12 @@ impl EvalCache {
         self.hits += usize::from(r.is_some());
         r
     }
+    /// The change [`EvalCache::change`] finds under `key`, among the cached changes or the imports
+    /// held for their features, without counting a hit or marking the entry used: for the work
+    /// done ahead of the timeline, which must skip what the timeline will reuse.
+    fn peek_change(&self, key: u64) -> Option<&CachedEval<Change>> {
+        self.changes.map.get(&key).map(|s| &s.value).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| &p.change))
+    }
 }
 
 impl SolvedSketch {
@@ -3347,10 +3353,13 @@ fn quantize(sk: &mut solidcraft_sketch::Sketch) {
 }
 
 /// The stored solve as a cache key: on the [`QUANTUM`] grid, without the editor state
-/// (see [`solidcraft_sketch::Sketch::clear_id_counters`]).
+/// (see [`solidcraft_sketch::Sketch::clear_id_counters`]), and without the sketch's own colour
+/// (#18115), which only display reads, from the design (`Document::sketch_color`): a new colour
+/// rebuilds nothing.
 fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
     quantize(sk);
     sk.clear_id_counters();
+    sk.view.color = None;
 }
 
 /// A feature as fingerprinted: its definition, a sketch's stored solve quantized, an imported

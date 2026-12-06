@@ -545,6 +545,18 @@ pub const PRESET_BINDINGS: &[PresetBindings] = &[
     // Chosen, SolidWorks leaves the right button to the context menu and mouse gestures (#6492).
     PresetBindings { id: "solidworks", bindings: &[(Pan, on(Keys::CTRL, Middle)), (Zoom, on(Keys::SHIFT, Middle)), (Orbit, on(Keys::NONE, Middle))] },
     PresetBindings { id: "creo", bindings: &[(Zoom, on(Keys::CTRL, Middle)), (Pan, on(Keys::SHIFT, Middle)), (Orbit, on(Keys::NONE, Middle))] },
+    // CATIA: middle drag pans; middle + left or middle + right orbits (and letting that button go
+    // zooms, `NavPreset::chord_release`); Shift+middle orbits, Ctrl+middle zooms.
+    PresetBindings {
+        id: "catia",
+        bindings: &[
+            (Orbit, drag(Keys::NONE, ButtonSet::two(Middle, Left))),
+            (Orbit, drag(Keys::NONE, ButtonSet::two(Middle, Right))),
+            (Orbit, on(Keys::SHIFT, Middle)),
+            (Zoom, on(Keys::CTRL, Middle)),
+            (Pan, on(Keys::NONE, Middle)),
+        ],
+    },
     // NX's CAD1 scheme: middle + right pans, middle + left zooms (#22063).
     PresetBindings {
         id: "nx",
@@ -614,6 +626,17 @@ pub const PRESET_BINDINGS: &[PresetBindings] = &[
 /// Mappings that leave the right button to the context menu when chosen (their right drag orbited
 /// before #6492 unless "Right drag orbits" is turned off).
 const RIGHT_DRAG_FREED: [(&str, bool); 3] = [("solidworks", true), ("nx", false), ("freecad", false)];
+
+/// Whether choosing the mapping `nav` by name (`ui.prefs`, a script) without `right_drag_orbits`
+/// keeps the right-drag orbit of the mapping in use, as it did before `nav_bindings`: that setting
+/// stayed as it was, and only the Preferences picker turned it off for these mappings (#6492).
+pub fn keeps_right_drag_orbit(before: &Prefs, nav: &str) -> bool {
+    let nav = crate::prefs::nav_preset(nav).id;
+    RIGHT_DRAG_FREED.iter().any(|(id, had)| *id == nav && *had)
+        && table(before)
+            .resolve_drag(Right, ButtonSet::one(Right), Modifiers::NONE, &|_| false, &PressContext::FREE)
+            .is_some_and(|e| e.action == Orbit)
+}
 
 fn preset_bindings(id: &str) -> &'static [(NavAction, Binding)] {
     PRESET_BINDINGS.iter().find(|p| p.id == id).map_or(&[], |p| p.bindings)
@@ -1278,6 +1301,17 @@ pub fn chord_with(prefs: &Prefs, a: NavButton, b: NavButton) -> bool {
         .any(|e| matches!(e.binding.trigger, Trigger::Buttons(set, Gesture::Drag) if set.len() > 1 && set.contains(a) && set.contains(b)))
 }
 
+/// What a middle drag does once a chord's second button has been let go (CATIA's zoom,
+/// `NavPreset::chord_release`): the mapping's own plain middle drag doing `mode`.
+pub fn chord_release_entry(mode: NavMode) -> Entry {
+    let action = match mode {
+        NavMode::Orbit => Orbit,
+        NavMode::Pan => Pan,
+        NavMode::Zoom => Zoom,
+    };
+    Entry { action, binding: on(Keys::NONE, Middle), origin: Origin::Preset }
+}
+
 /// The modifiers of `keys`, as egui gives them.
 pub fn modifiers(keys: Keys) -> Modifiers {
     Modifiers { alt: keys.alt, ctrl: keys.ctrl, shift: keys.shift, mac_cmd: false, command: keys.ctrl }
@@ -1349,6 +1383,7 @@ mod tests {
             ("right-drag-orbit", &[(Right, C, Pan), (Right, N, Orbit), (Middle, N, Pan)], &[]),
             ("solidworks", &[(Middle, C, Pan), (Middle, S, Zoom), (Middle, N, Orbit), (Right, N, Orbit)], &[]),
             ("creo", &[(Middle, C, Zoom), (Middle, S, Pan), (Middle, N, Orbit)], &[]),
+            ("catia", &[(Middle, S, Orbit), (Middle, C, Zoom), (Middle, N, Pan)], &[(Left, Orbit), (Right, Orbit)]),
             ("nx", &[(Middle, S, Pan), (Middle, C, Zoom), (Middle, N, Orbit)], &[(Right, Pan), (Left, Zoom)]),
             ("inventor", &[(Middle, S, Orbit), (Middle, C, Zoom), (Middle, N, Pan), (Right, N, Orbit)], &[]),
             ("alias", &[(Left, SA, Orbit), (Middle, SA, Pan), (Right, SA, Zoom), (Middle, C, Zoom), (Middle, N, Pan), (Right, N, Orbit)], &[]),

@@ -218,10 +218,26 @@ pub struct NavPreset {
     pub reverse_drag_zoom: bool,
     /// Choosing the preset sets what a middle double-click does (`None` leaves it as it is).
     pub middle_double_click: Option<&'static str>,
+    /// A chord's second button let go while the middle button stays down switches the rest of
+    /// that middle drag to this mode, until the second button is pressed again (CATIA: zoom,
+    /// #14589). `None`: letting go goes back to the middle drag's own mode.
+    pub chord_release: Option<NavMode>,
+    /// A middle click (no drag) brings the point under the pointer to the middle of the view,
+    /// which the next orbit then turns about (CATIA, #14589).
+    pub middle_click_centres: bool,
 }
 
 const fn preset(id: &'static str, label_id: &'static str, help: &'static str) -> NavPreset {
-    NavPreset { id, label_id, help, reverse_zoom: false, reverse_drag_zoom: false, middle_double_click: None }
+    NavPreset {
+        id,
+        label_id,
+        help,
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        chord_release: None,
+        middle_click_centres: false,
+    }
 }
 
 /// The mouse mappings. The first is the default.
@@ -243,6 +259,22 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             "creo",
             "nav.preset.creo",
             "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",
+        )
+    },
+    // CATIA V5's mouse (#14589): the middle button alone pans; holding left or right too turns the
+    // view (the chords); letting that button go with the middle one still down zooms for the rest
+    // of the drag (`chord_release`). A middle click centres the view on the point under the
+    // pointer. From public descriptions of CATIA-compatible navigation; no product code or
+    // assets are used.
+    // https://support.ptc.com/help/wnc/r12.1.0.0/en/Windchill_Help_Center/common_thingview/Mouse_Navigation_Modes_CATIA.html
+    NavPreset {
+        middle_double_click: Some("fit"),
+        chord_release: Some(NavMode::Zoom),
+        middle_click_centres: true,
+        ..preset(
+            "catia",
+            "nav.preset.catia",
+            "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centers the view",
         )
     },
     // NX's CAD1 scheme drags middle to rotate, middle + left to zoom and middle + right to pan
@@ -288,6 +320,7 @@ impl NavPreset {
 
     pub(crate) fn translated_help(&self) -> &str {
         match self.id {
+            "catia" => tr!("nav.catia.help"),
             "creo" => tr!("nav.creo.help"),
             "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
@@ -758,6 +791,44 @@ pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 /// How far the origin planes' squares may be scaled (Preferences › Design › Origin › Origin plane
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
+
+/// The angular step for a touchscreen twist in an axis view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchTwistSnap {
+    /// Rotate continuously.
+    #[serde(rename = "off")]
+    Off,
+    /// Snap in 15-degree steps.
+    #[serde(rename = "15")]
+    Fifteen,
+    /// Snap in 45-degree steps.
+    #[serde(rename = "45")]
+    FortyFive,
+    /// Snap in 90-degree steps, preserving the original default.
+    #[default]
+    #[serde(rename = "90")]
+    Ninety,
+}
+
+impl TouchTwistSnap {
+    pub(crate) fn radians(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Fifteen => Some(std::f64::consts::PI / 12.0),
+            Self::FortyFive => Some(std::f64::consts::FRAC_PI_4),
+            Self::Ninety => Some(std::f64::consts::FRAC_PI_2),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "prefs.touch_twist_snap_off",
+            Self::Fifteen => "prefs.touch_twist_snap_15",
+            Self::FortyFive => "prefs.touch_twist_snap_45",
+            Self::Ninety => "prefs.touch_twist_snap_90",
+        }
+    }
+}
 
 /// What an orbit turns around (Preferences: "Orbit around").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2295,6 +2366,49 @@ pub fn nav_mode(app: &SolveApp, button: NavButton, mods: Modifiers) -> Option<Na
         .and_then(|e| e.action.mode())
 }
 
+/// What the rest of a middle drag does once a chord's second button is let go with the middle
+/// button still down (CATIA: zoom, #14589). None when the table has no middle chord or the user
+/// gave the plain middle drag to something else.
+pub fn nav_chord_release(app: &SolveApp) -> Option<NavMode> {
+    if !middle_drag_as_mapped(app) || (nav_chord(app, NavButton::Left).is_none() && nav_chord(app, NavButton::Right).is_none()) {
+        return None;
+    }
+    nav_preset(&app.preferences.nav).chord_release
+}
+
+/// What a middle drag with `other` held too does: one of the table's two-button drags (NX:
+/// middle + right pans, middle + left zooms, #22063). None when no binding has both buttons.
+pub fn nav_chord(app: &SolveApp, other: NavButton) -> Option<NavMode> {
+    let ctx = crate::nav_bindings::PressContext { gestures: crate::mouse_gesture::active(app), ..crate::nav_bindings::PressContext::FREE };
+    crate::nav_bindings::table(&app.preferences)
+        .resolve_drag_of(
+            NavButton::Middle,
+            crate::nav_bindings::ButtonSet::two(NavButton::Middle, other),
+            Modifiers::NONE,
+            &|_| false,
+            &ctx,
+            &|e| matches!(e.binding.trigger, crate::nav_bindings::Trigger::Buttons(set, _) if set.len() > 1),
+        )
+        .and_then(|e| e.action.mode())
+}
+
+/// Whether a plain middle drag still does what the mapping gives it: the user's own bindings may
+/// have given the middle button to something else, and then its click is theirs too.
+fn middle_drag_as_mapped(app: &SolveApp) -> bool {
+    let base = crate::nav_bindings::Table::new(crate::nav_bindings::base(&app.preferences.nav));
+    let ctx = crate::nav_bindings::PressContext::FREE;
+    let one = crate::nav_bindings::ButtonSet::one(NavButton::Middle);
+    let mode =
+        |t: &crate::nav_bindings::Table| t.resolve_drag(NavButton::Middle, one, Modifiers::NONE, &|_| false, &ctx).and_then(|e| e.action.mode());
+    mode(&crate::nav_bindings::table(&app.preferences)) == mode(&base)
+}
+
+/// Whether a middle click centres the view on the point under the pointer (CATIA, #14589). Off
+/// when the user's own bindings give the plain middle drag to something else.
+pub fn middle_click_centres(app: &SolveApp) -> bool {
+    nav_preset(&app.preferences.nav).middle_click_centres && middle_drag_as_mapped(app)
+}
+
 /// +1, or −1 when horizontal scrolling pans the other way (#2007).
 pub fn pan_sign_x(app: &SolveApp) -> f32 {
     if app.preferences.pan_reverse_x { -1.0 } else { 1.0 }
@@ -3067,6 +3181,8 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
+    // A measured device lists all its keys from the start, also those without a job yet.
+    numbers.extend(crate::space_mouse::known_buttons(&device));
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -4256,6 +4372,10 @@ fn theme_file(app: &SolveApp, id: &str, system_dark: bool) -> serde_json::Value 
 /// reports rather than spinning the view.
 pub fn migrate(mut p: Prefs) -> Prefs {
     migrate_gruvbox(&mut p);
+    // The two orbit keys as they take effect: a saved pair naming one key twice (or an unknown
+    // key) would otherwise refuse every later change of preferences.
+    let name = |key: OrbitKey| OrbitKey::ALL.iter().find(|(k, _)| *k == key).map_or("none", |(_, id)| *id);
+    (p.free_orbit_key, p.orbit_snap_key) = (name(OrbitKey::free(&p)).into(), name(OrbitKey::snap(&p)).into());
     // Onyx's accent was a choice of three names and its muted/vibrant option is gone: keep the accent as its swatch position.
     if let Some(onyx) = p.theme_options.get_mut("onyx") {
         if let Some(name) = onyx.get("accent").and_then(serde_json::Value::as_str).map(str::to_owned) {
@@ -4620,8 +4740,17 @@ fn prepare_preferences(
     fn field<T: serde::de::DeserializeOwned>(p: &serde_json::Value, key: &str) -> Result<Option<T>, String> {
         p.get(key).cloned().map(serde_json::from_value).transpose().map_err(|_| format!("`{key}` has the wrong type"))
     }
+    let mut right_drag_orbits = field(p, "right_drag_orbits")?;
+    // A mapping chosen by name alone keeps the right-drag orbit of the one in use, as before.
+    if right_drag_orbits.is_none()
+        && p.get("nav_bindings").is_none()
+        && p.get("nav_custom").is_none()
+        && p.get("nav").and_then(serde_json::Value::as_str).is_some_and(|nav| crate::nav_bindings::keeps_right_drag_orbit(base, nav))
+    {
+        right_drag_orbits = Some(true);
+    }
     let legacy = crate::nav_bindings::Legacy {
-        right_drag_orbits: field(p, "right_drag_orbits")?,
+        right_drag_orbits,
         maya_horizontal_zoom: field(p, "maya_horizontal_zoom")?,
         nav_button_map: field(p, "nav_button_map")?,
         roll_key: field(p, "roll_key")?,
@@ -4634,7 +4763,12 @@ fn prepare_preferences(
         return Err("`orbit_snap_key` must be none, shift, alt or ctrl".into());
     }
     if new.free_orbit_key == new.orbit_snap_key && new.free_orbit_key != "none" {
-        return Err("`free_orbit_key` and `orbit_snap_key` can't be the same key".into());
+        // Refused only when this request names one of them; a clash it didn't make is put right
+        // as it takes effect (`OrbitKey::free`), so it can't block an unrelated change.
+        if p.get("free_orbit_key").is_some() || p.get("orbit_snap_key").is_some() {
+            return Err("`free_orbit_key` and `orbit_snap_key` can't be the same key".into());
+        }
+        new.free_orbit_key = "none".into();
     }
     if MiddleDoubleClick::parse(&new.middle_double_click).is_none() {
         return Err("`middle_double_click` must be home, fit or off".into());
@@ -6981,6 +7115,20 @@ mod tests {
         assert!(h.widget("Fit, held").is_none(), "only for the button that has one");
     }
 
+    /// A measured device's keys are listed before any is pressed, also those without a job (the
+    /// Enterprise's V1 to V3, the Pro's key 4); an Enterprise through smed shows its commands on
+    /// keys 1–12.
+    #[test]
+    fn a_measured_device_lists_every_key_before_any_is_pressed() {
+        let h = space_mouse_buttons_page("smed 256f:c633", None);
+        for key in ["V1", "V3", "1", "12"] {
+            assert!(h.widget(key).is_some(), "smed: the row {key}");
+        }
+        assert!(h.widget("Create Sketch").is_some(), "key 1's command");
+        let h = space_mouse_buttons_page("hid 046d:c62b", None);
+        assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
+    }
+
     /// The keys that carry a symbol get their own row names, so the padlock key's row ("Lock key") is
     /// not a second "Rotation lock" beside the checkbox it switches: a click on that name still hits
     /// the checkbox.
@@ -8049,6 +8197,46 @@ mod tests {
         h.frames(4);
         assert!(h.widget("Eraser (end or button)").is_some(), "the eraser appears once reported");
         assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
+    }
+
+    #[test]
+    fn touch_twist_snap_is_shown_only_when_twist_is_enabled() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+        h.call("ui.prefs", json!({"touch_twist_turns":true}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_some());
+        h.call("ui.prefs", json!({"touch_twist_turns":false}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+    }
+
+    #[test]
+    fn touch_twist_preference_is_stored_and_reset_on_the_pen_page() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
+        h.call("ui.prefs", json!({"touch_twist_turns": true, "touch_twist_snap": "15"}));
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let mut legacy = saved.clone();
+        legacy.as_object_mut().unwrap().remove("touch_twist_snap");
+        let legacy: Prefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.touch_twist_snap, TouchTwistSnap::Ninety);
+        let restored: Prefs = serde_json::from_value(saved).unwrap();
+        assert!(restored.touch_twist_turns);
+        assert_eq!(restored.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_NAVIGATION>(&mut h.app);
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_PEN>(&mut h.app);
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
     }
 
     #[test]
@@ -12559,6 +12747,34 @@ mod tests {
         assert_eq!(h.app.preferences.dialog_buttons, DialogButtons::Top);
     }
 
+    /// CATIA's preset (#14589): the middle button alone pans, middle + left or right turns the
+    /// view, letting that button go with the middle one still down zooms, and a middle click
+    /// centres the view. A plain middle drag the user took from Pan turns the release and the
+    /// centring off. The drag itself is walked in `navigation.rs`'s tests.
+    #[test]
+    fn the_catia_preset_pans_turns_with_a_second_button_and_zooms_once_it_is_let_go() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        choose_nav_preset(&mut app.preferences, nav_preset("catia"));
+        assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), Some(NavMode::Pan));
+        assert_eq!(nav_chord(&app, NavButton::Left), Some(NavMode::Orbit));
+        assert_eq!(nav_chord(&app, NavButton::Right), Some(NavMode::Orbit));
+        assert_eq!(nav_chord_release(&app), Some(NavMode::Zoom));
+        assert!(middle_click_centres(&app));
+        assert_eq!(app.preferences.middle_double_click, "fit");
+        // Test change: the user's own middle drag is a binding of the table now, not
+        // `nav_button_map`. Without CATIA's plain middle pan the middle button is the user's: the
+        // two-button turns they kept still turn, but letting go no longer zooms and a click no
+        // longer centres.
+        crate::nav_bindings::start_custom(&mut app.preferences);
+        crate::nav_bindings::clear_action(&mut app.preferences, crate::nav_bindings::NavAction::Pan);
+        assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), None);
+        assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (Some(NavMode::Orbit), None, false));
+        // No other preset zooms on letting a button go, or centres on a middle click.
+        for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
+            assert_eq!((preset.chord_release, preset.middle_click_centres), (None, false), "{}", preset.id);
+        }
+    }
+
     #[test]
     fn navigation_lists_every_action_with_the_mappings_bindings_as_keycaps() {
         for theme in ["light", "dark"] {
@@ -12612,6 +12828,14 @@ mod tests {
                 let labels: Vec<String> = table.of(NavAction::Pan).map(|e| navigation::binding_label(&e.binding)).collect();
                 assert!(labels.iter().any(|l| l == "Middle+Right drag"), "{labels:?}");
             }
+            // CATIA lists its two-button turns (#14589); the zoom on letting the side button go
+            // is the mapping's own, in its description.
+            if preset.id == "catia" {
+                let labels: Vec<String> = table.of(NavAction::Orbit).map(|e| navigation::binding_label(&e.binding)).collect();
+                for chord in ["Left+Middle drag", "Middle+Right drag"] {
+                    assert!(labels.iter().any(|l| l == chord), "{labels:?}");
+                }
+            }
             if preset.id == TOUCHPAD_NAV {
                 assert!(table.of(NavAction::Pan).any(|e| e.binding.text() == "shift:move"));
                 assert!(table.of(NavAction::Orbit).any(|e| e.binding.text() == "alt:move"));
@@ -12635,7 +12859,9 @@ mod tests {
         h.call("ui.resize", json!({"width":1600,"height":4000}));
         h.call("ui.prefs", json!({"language":"en","open":"Navigation"}));
         h.frames(6);
-        // Start from SolidWorks, which leaves the right button to the menu.
+        // Start from SolidWorks, which leaves the right button to the menu. Test change: by way of NX,
+        // since SolidWorks chosen by name keeps the right-drag orbit of the mapping before it.
+        h.call("ui.prefs", json!({"nav":"nx"}));
         h.call("ui.prefs", json!({"nav":"solidworks"}));
         h.frames(3);
         // ＋ opens a new binding with nothing chosen; the editor makes it a right drag with `key`
@@ -13675,9 +13901,16 @@ mod tests {
         let none = Modifiers::default();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.preferences.middle_double_click = "off".into();
-        // A SolidWorks mapping saved before choosing it freed the right button kept its right-drag orbit.
-        set(&mut app, &json!({"nav": "solidworks", "right_drag_orbits": true})).unwrap();
-        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit));
+        // Chosen by name, SolidWorks keeps the right-drag orbit of the mapping in use, as before.
+        set(&mut app, &json!({"nav": "solidworks"})).unwrap();
+        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit), "a saved SolidWorks preset keeps its right-drag orbit");
+        let mut chosen = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut chosen, &json!({"nav": "solidworks", "right_drag_orbits": true})).unwrap();
+        assert_eq!(nav_mode(&chosen, NavButton::Right, none), Some(NavMode::Orbit));
+        // From a mapping whose right drag doesn't orbit, it stays the context menu's.
+        set(&mut chosen, &json!({"nav": "nx"})).unwrap();
+        set(&mut chosen, &json!({"nav": "solidworks"})).unwrap();
+        assert_eq!(nav_mode(&chosen, NavButton::Right, none), None);
         app.preferences.nav_bindings.clear();
         choose_nav_preset(&mut app.preferences, nav_preset("fusion"));
         let p = &app.preferences;

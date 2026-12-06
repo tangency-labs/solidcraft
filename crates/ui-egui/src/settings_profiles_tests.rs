@@ -47,10 +47,12 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // along so a profile can deploy the common setup (#25189); 115 -> 117 because
     // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences; 117 ->
     // 116 because four of the mouse mapping's settings became the Custom mapping's three,
-    // nav_bindings, nav_custom and nav_custom_base; 116 -> 117 for the orbit snap key (orbit_snap_key).
+    // nav_bindings, nav_custom and nav_custom_base; 116 -> 117 for the orbit snap key (orbit_snap_key). 117 -> 119
+    // because touch_twist_turns and touch_twist_snap (two-finger twist and its snap step) are two
+    // more portable Pen & Touch preferences.
     assert_eq!(
         keys.len(),
-        117,
+        119,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -247,6 +249,29 @@ fn gruvbox_legacy_profiles_keep_their_selected_contrast_with_empty_option_maps()
     assert_eq!(out["skipped"], json!([]));
     assert_eq!(h.app.preferences.theme, "custom-gruvbox-dark-hard");
     assert_eq!(h.app.preferences.theme_options["custom-gruvbox-dark-hard"]["contrast"], "personal");
+}
+
+/// An older profile's mapping settings fold into the mapping the profile chooses, not the one in
+/// use before it, and its two orbit keys can trade places with the ones in use.
+#[test]
+fn an_older_profile_folds_its_mapping_settings_into_its_own_mapping_and_swaps_the_orbit_keys() {
+    let mut h = Harness::new();
+    let profile = json!({"format":FORMAT,"name":"Maya","preferences":{
+        "nav":"maya","maya_horizontal_zoom":true,"right_drag_orbits":true,"free_orbit_key":"shift","orbit_snap_key":"alt"}});
+    run(&mut h, "settings.profile.import", json!({"profile":profile}));
+    let out = run(&mut h, "settings.profile.apply", json!({"name":"Maya"}));
+    assert_eq!(out["skipped"], json!([]));
+    let table = crate::nav_bindings::table(&h.app.preferences);
+    assert!(
+        table.of(crate::nav_bindings::NavAction::Zoom).any(|e| e.binding.zoom_axis == crate::nav_bindings::ZoomAxis::Horizontal),
+        "Alt+right zooms horizontally, as the profile's Maya mapping did"
+    );
+    assert_eq!((h.app.preferences.free_orbit_key.as_str(), h.app.preferences.orbit_snap_key.as_str()), ("shift", "alt"));
+    let swapped = json!({"format":FORMAT,"name":"Swapped","preferences":{"free_orbit_key":"alt","orbit_snap_key":"shift"}});
+    run(&mut h, "settings.profile.import", json!({"profile":swapped}));
+    let out = run(&mut h, "settings.profile.apply", json!({"name":"Swapped"}));
+    assert_eq!(out["skipped"], json!([]));
+    assert_eq!((h.app.preferences.free_orbit_key.as_str(), h.app.preferences.orbit_snap_key.as_str()), ("alt", "shift"));
 }
 
 #[test]
@@ -920,6 +945,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_options",
         "timeline_origin_bodies",
         "toast_place",
+        "touch_twist_snap",
+        "touch_twist_turns",
         "trackpad_pan",
         "trackpad_twist_rolls",
         "trackpad_twist_turns",
@@ -950,8 +977,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
     // Test change: four of the mouse mapping's settings became the Custom mapping's three, and
-    // one more for the orbit snap key.
-    assert_eq!(expected.len(), 117);
+    // one more for the orbit snap key. Touchscreen twist and its snap step add two more.
+    assert_eq!(expected.len(), 119);
     assert_eq!(actual, expected);
 }
 
