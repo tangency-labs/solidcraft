@@ -17,7 +17,8 @@ pub(super) struct DesktopState {
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
     frame: u64,
-    painted: Option<u64>,
+    /// Frame number and document session that produced the snapshot.
+    painted: Option<(u64, u64)>,
     waiting: Option<(egui::Context, bool)>,
 }
 
@@ -77,8 +78,8 @@ impl SolveApp {
         let state = &self.module_presentation;
         // A page can bypass the module host altogether (e.g. Home). Discard its
         // previous page's visibility once a frame has passed without presentation.
-        let painted =
-            state.painted.is_some_and(|n| ctx.cumulative_frame_nr().saturating_sub(n) <= 1) && ctx.input(|i| i.viewport().visible() != Some(false));
+        let painted = state.painted.is_some_and(|(frame, uid)| uid == self.session.uid && ctx.cumulative_frame_nr().saturating_sub(frame) <= 1)
+            && ctx.input(|i| i.viewport().visible() != Some(false));
         let selected = |id: &ModuleId| query.module.as_ref().is_none_or(|filter| filter == id);
         // A preference can hide a module before the next paint: the cached tree is
         // only reported as visible while the app still wants it shown.
@@ -92,7 +93,7 @@ impl SolveApp {
     /// Whether the app wants a module on screen now (Classic placement, D4).
     fn module_wanted(&self, id: &str) -> bool {
         match id {
-            "status" => crate::status_bar::shown(self),
+            "status" => crate::status_bar::shown(self) && !self.home.open,
             _ => false,
         }
     }
@@ -133,7 +134,7 @@ impl SolveApp {
             rt.visible.remove("status");
         }
         let mut state = std::mem::take(&mut self.module_presentation);
-        state.painted = ui.is_some().then(|| ctx.cumulative_frame_nr());
+        state.painted = ui.is_some().then(|| (ctx.cumulative_frame_nr(), self.session.uid));
         let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
         let mut report = rt.frame(self, &mut host);
         self.ui_runtime = rt;

@@ -125,7 +125,7 @@ impl<Cx> Runtime<Cx> {
             }
             let id = module.id();
             let nodes = targets.entry(id.clone()).or_insert_with(|| {
-                if self.visible.contains(id) {
+                if report.handled == 0 && self.visible.contains(id) {
                     self.last_frame.modules.iter().find(|m| &m.module == id).map(|m| node_ids(&m.root))
                 } else {
                     let root = module.describe(cx);
@@ -150,6 +150,8 @@ impl<Cx> Runtime<Cx> {
                 continue;
             }
             let outcome = module.handle(cx, intent);
+            // A handler can change any module's description through the shared context.
+            targets.clear();
             let id = module.id();
             report.handled += 1;
             report.undo.push((id.clone(), outcome.undo));

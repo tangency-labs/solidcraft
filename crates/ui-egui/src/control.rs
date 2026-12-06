@@ -2815,6 +2815,10 @@ pub(crate) mod tests {
         json!({"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"})
     }
 
+    fn describe_before_paint(h: &crate::scenario::Harness, all: bool) -> Value {
+        h.app.describe_modules(&h.ctx, crate::module_host::Describe { module: None, all }).unwrap()
+    }
+
     #[test]
     fn control_describe_status_visibility_and_translated_action() {
         let mut h = crate::scenario::Harness::new();
@@ -2842,6 +2846,10 @@ pub(crate) mod tests {
             assert_ne!(tip, "status.units_tip");
             assert_eq!(view["strings"]["status.units_tip"], tip);
         }
+        h.app.home.open = true;
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        assert_eq!(describe_before_paint(&h, true)["modules"][0]["visible"], false);
+        h.app.home.open = false;
         h.app.preferences.status_bar = false;
         // Hidden by a preference before any repaint: not reported as visible.
         assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
@@ -2851,6 +2859,25 @@ pub(crate) mod tests {
         assert_eq!(hidden["result"]["modules"][0]["id"], "status");
         assert_eq!(hidden["result"]["modules"][0]["visible"], false);
         assert_eq!(hidden["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+    }
+
+    #[test]
+    fn control_describe_status_after_document_activation_before_paint() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("file.new", json!({"name":"A"})).unwrap();
+        let first = h.app.session.document_id.clone();
+        h.app.run("file.new", json!({"name":"B","new_tab":true})).unwrap();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.frame();
+        let units = "/modules/0/root/kind/group/children/0/kind/action/label/user";
+        assert_eq!(describe_before_paint(&h, false).pointer(units), Some(&json!("in")));
+        h.app.run("document.activate", json!({"document_id":first})).unwrap();
+        assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
+        let current = describe_before_paint(&h, true);
+        assert_eq!(current.pointer(units), Some(&json!("mm")));
+        assert_eq!(current["modules"][0]["visible"], false);
     }
 
     #[test]
