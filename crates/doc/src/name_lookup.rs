@@ -274,7 +274,7 @@ pub(crate) fn renumbered_positional_edge(b: &ModelBody, m: &Mesh, name: &str, fo
         return None;
     }
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
-    (by_face_numbers(b, naming::edge_name_index(b).names.get(j)?) && runs_along(m, j, dir)).then_some(j)
+    (by_face_numbers(b, naming::edge_name_index(b).names.get(j)?) && runs_along(b, j, dir)).then_some(j)
 }
 
 /// Whether edge name `name` names two faces of body `b` by their numbers (`<body>:face:<k>`, see
@@ -287,16 +287,13 @@ fn by_face_numbers(b: &ModelBody, name: &str) -> bool {
     faces.len() == 2 && faces.iter().all(numbered)
 }
 
-/// Whether edge `i` of mesh `m` is straight and runs along `dir`, either way. Any edge does when
-/// `dir` is zero.
-fn runs_along(m: &Mesh, i: usize, dir: Vec3) -> bool {
-    if dir.len() < 0.5 {
-        return true;
-    }
-    let Some(e) = m.edges.get(i) else { return false };
-    let (Some(&a), Some(&z)) = (e.first(), e.last()) else { return false };
-    let straight = e.iter().all(|p| p.dist_to_segment(a, z) < 1e-6 * (1.0 + a.dist(z)));
-    straight && (z - a).normalized().is_some_and(|d| d.cross(dir).len() < 1e-3)
+/// Whether edge `i` of body `b` is a straight line that runs along `dir`, either way (the kernel
+/// answers with the edge's exact line). Any edge does when `dir` is zero.
+fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
+    dir.len() < 0.5
+        || solidcraft_kernel::datum::edge_line(&b.body, i)
+            .ok()
+            .is_some_and(|(_, along)| solidcraft_kernel::directions_parallel(along, dir, solidcraft_kernel::PARALLEL_ANGLE))
 }
 
 /// Find a saved edge in its body when it may be named with numbered pieces: a Sketch Project edge, or
