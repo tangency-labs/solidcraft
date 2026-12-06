@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="470" viewBox="0 0 900 470">
+  <title>pcurve-gap-between-samples</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="background" x="0" y="0" width="900" height="470" fill="#ffffff"/>
+    <rect id="zone_now" data-name="zone now" x="90" y="135.2" width="750" height="244.8" fill="#dce9f5"/>
+    <line x1="90" y1="380" x2="860" y2="380" fill="none" stroke="#000000" stroke-miterlimit="10"/>
+    <line x1="90" y1="380" x2="90" y2="90" fill="none" stroke="#000000" stroke-miterlimit="10"/>
+    <line id="zone_before" data-name="zone before" x1="90" y1="378.4" x2="840" y2="378.4" fill="none" stroke="#555555" stroke-width="2" stroke-miterlimit="10"/>
+    <polyline id="gap" points="90,380 94.7,379.6 99.4,378.4 104.1,376.4 108.8,373.6 113.4,370 118.1,365.6 122.8,360.4 127.5,354.4 132.2,347.6 136.9,340 141.6,331.6 146.2,322.4 150.9,312.4 155.6,301.6 160.3,290 165,277.6 169.7,264.4 174.4,250.4 179.1,235.6 183.8,220 188.4,204.8 193.1,191.2 197.8,179.2 202.5,168.8 207.2,160 211.9,152.8 216.6,147.2 221.2,143.2 225.9,140.8 230.6,140 235.3,140.8 240,143.2 244.7,147.2 249.4,152.8 254.1,160 258.8,168.8 263.4,179.2 268.1,191.2 272.8,204.8 277.5,220 282.2,235.6 286.9,250.4 291.6,264.4 296.2,277.6 300.9,290 305.6,301.6 310.3,312.4 315,322.4 319.7,331.6 324.4,340 329.1,347.6 333.8,354.4 338.4,360.4 343.1,365.6 347.8,370 352.5,373.6 357.2,376.4 361.9,378.4 366.6,379.6 371.2,380 840,380" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <line x1="90" y1="372" x2="90" y2="388" fill="none" stroke="#000000" stroke-width="2" stroke-miterlimit="10"/>
+    <circle cx="90" cy="380" r="5" fill="#000000"/>
+    <line x1="465" y1="372" x2="465" y2="388" fill="none" stroke="#000000" stroke-width="2" stroke-miterlimit="10"/>
+    <circle cx="465" cy="380" r="5" fill="#000000"/>
+    <line x1="840" y1="372" x2="840" y2="388" fill="none" stroke="#000000" stroke-width="2" stroke-miterlimit="10"/>
+    <circle cx="840" cy="380" r="5" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 82 406)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">0</tspan></text>
+    <text transform="matrix(1 0 0 1 451 406)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">1/16</tspan></text>
+    <text transform="matrix(1 0 0 1 826 406)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">2/16</tspan></text>
+    <text transform="matrix(1 0 0 1 670 430)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">t along the edge</tspan></text>
+    <text transform="matrix(1 0 0 1 350 364)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">samples: the gap is 0 at each</tspan></text>
+    <line x1="230.625" y1="140" x2="320.625" y2="100" fill="none" stroke="#555555" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 326.625 96)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">gap |C(t) - S(W(t))|: 7.5e-4 mm at t = 1.5/64</tspan></text>
+    <text transform="matrix(1 0 0 1 510 157.2)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">zone now: B, a proved bound on the gap</tspan></text>
+    <text transform="matrix(1 0 0 1 510 175.2)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">(tolerance 2 B)</tspan></text>
+    <line x1="420" y1="378.4" x2="450" y2="320" fill="none" stroke="#555555" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 456 316)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">zone before: 5e-6 mm (the file&apos;s 1e-5, 17 samples saw no gap)</tspan></text>
+    <text transform="matrix(1 0 0 1 90 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A pcurve&apos;s gap between the samples</tspan></text>
+    <text transform="matrix(1 0 0 1 90 62)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Every side of the test&apos;s patch: exact at each sample, 7.5e-4 mm off between two</tspan></text>
+    <text transform="matrix(1 0 0 1 90 450)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Gap axis linear: the zone before is 1/150 of the peak.</tspan></text>
+  </g>
+</svg>

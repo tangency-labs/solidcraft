@@ -1810,6 +1810,134 @@ fn curve_face_gap_bound_bounds_splines_and_conics_and_honours_cancel() {
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
 }
 
+/// `GapFace::same_parameter_gap` bounds a record pcurve's gap from its edge at equal parameters
+/// on a plane whose u axis is 2 mm long, so the record's (u, v) are not the kernel's: the line
+/// from (0, 0, 0) to (4, 2, 0) is the pcurve (2t, 2t), here a quadratic spline. Its middle point
+/// moved 0.1 along u puts the pcurve at u = 2t + 0.2 t (1 - t), whose image is 0.4 t (1 - t) mm
+/// from the line's point at t along x: 0.1 at t = 1/2. An analytic label (a cylinder, whose
+/// trims the kernel builds itself) has no `GapFace`; bad numbers are refused.
+#[test]
+fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
+    use solidcore_ops::curve_gap::GapFace;
+    use solidcore_record::brep::{Curve2, Frame};
+
+    let plane = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [2.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let face = GapFace::new(&plane, [[-1.0, 3.0], [-1.0, 3.0]])
+        .unwrap()
+        .unwrap();
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [4.0, 2.0, 0.0],
+    };
+    let pcurve = |middle: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0], middle, [2.0, 2.0]],
+    };
+    let gap =
+        |pc: &Curve2, over: f64| face.same_parameter_gap(&line, [0.0, 1.0], pc, 1e-9, [0.0, over]);
+    let exact = gap(&pcurve([1.0, 1.0]), f64::INFINITY).unwrap().unwrap();
+    // (no gap: what the bound carries is the enclosure's slack, the rounding it counts, far below
+    // the micrometre a file's tolerance starts at)
+    assert!(exact < 1e-6, "the exact pcurve: {exact}");
+    let moved = gap(&pcurve([1.1, 1.0]), f64::INFINITY).unwrap().unwrap();
+    // (pieces close at a thousandth of their end values, as in the test above)
+    assert!(
+        (0.1..=0.1 * (1.0 + 2e-3)).contains(&moved),
+        "the moved pcurve: {moved}"
+    );
+    assert_eq!(
+        gap(&pcurve([1.1, 1.0]), 0.05).unwrap(),
+        Some(f64::INFINITY),
+        "past over"
+    );
+
+    let cylinder = Surface::Cylinder {
+        frame: Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: 1.0,
+    };
+    assert!(GapFace::new(&cylinder, [[0.0, 1.0], [0.0, 1.0]])
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        GapFace::new(&plane, [[f64::NAN, 1.0], [0.0, 1.0]]).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        gap(&pcurve([1.0, 1.0]), f64::NAN).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(&line, [1.0, 0.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(&line, [0.0, 1.0], &pcurve([1.0, 1.0]), -1.0, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(
+            &line,
+            [0.0, 1.0],
+            &pcurve([1.0, 1.0]),
+            1e-9,
+            [f64::NAN, 1.0]
+        )
+        .err(),
+        Some(Error::Argument)
+    );
+    let no_curve = Curve::Spline {
+        knots: vec![0.0, 1.0],
+        points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
+    };
+    assert_eq!(
+        face.same_parameter_gap(&no_curve, [0.0, 1.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    // A plane's box of no area is the kernel's refusal: no face to bound on.
+    assert!(GapFace::new(&plane, [[0.0, 0.0], [0.0, 1.0]])
+        .unwrap()
+        .is_none());
+
+    // The same plane, line and pcurves 1e4 mm from the origin: the bound of the exact pcurve
+    // stays far below a tolerance, and the moved one's is its gap.
+    let far = Surface::Plane {
+        origin: [1e4, 1e4, 0.0],
+        u_axis: [2.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let far_face = GapFace::new(&far, [[-1.0, 3.0], [-1.0, 3.0]])
+        .unwrap()
+        .unwrap();
+    let far_line = Curve::Line {
+        start: [1e4, 1e4, 0.0],
+        end: [1e4 + 4.0, 1e4 + 2.0, 0.0],
+    };
+    let far_gap = |pc: &Curve2| {
+        far_face
+            .same_parameter_gap(&far_line, [0.0, 1.0], pc, 1e-9, [0.0, f64::INFINITY])
+            .unwrap()
+            .unwrap()
+    };
+    let far_exact = far_gap(&pcurve([1.0, 1.0]));
+    assert!(far_exact < 1e-6, "the exact pcurve far out: {far_exact}");
+    let far_moved = far_gap(&pcurve([1.1, 1.0]));
+    assert!(
+        (0.1..=0.1 * (1.0 + 2e-3) + 1e-6).contains(&far_moved),
+        "the moved pcurve far out: {far_moved}"
+    );
+}
+
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
 /// each face of a box and of a holed plate, match per-face calls bit for bit, reject bad indices,
 /// handle empty orders, and stop mid-loop when cancelled.
