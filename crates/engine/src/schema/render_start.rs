@@ -84,7 +84,12 @@ fn read(params: &Value) -> Result<(), String> {
     if let Some(message) = crate::cmd::render_saved_job_refusal(params) {
         return Err(message);
     }
-    let progressive = params.get("progressive").and_then(Value::as_bool) == Some(true);
+    // A named saved job's kind is known only at execution. Inline jobs are
+    // checked above. Lowering still rejects any non-GPU or absent saved job.
+    let saved_selector = params.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2")
+        && (params.get("setup").is_some_and(|v| !v.is_null())
+            || params.get("settings").and_then(|v| v.get("job")).is_some_and(|v| !v.is_null()));
+    let progressive = saved_selector || params.get("progressive").and_then(Value::as_bool) == Some(true);
     if let Some(message) = crate::cmd::render_form_refusal(params, progressive) {
         return Err(message.into());
     }
@@ -172,7 +177,7 @@ impl JsonSchema for RenderRequest {
         );
         put(
             "experimental_executor",
-            json!({"description": "Progressive requests only. Explicitly select the registered experimental Wavefront V2 image executor. Never saved; no fallback. Omit for existing selection rules.",
+            json!({"description": "Explicitly select the experimental Wavefront V2 image executor for a progressive request or saved gpu_path job. Saved options are authoritative. Never saved; no fallback.",
             "type": ["string", "null"], "enum": ["wavefront_v2", null]}),
         );
         put(

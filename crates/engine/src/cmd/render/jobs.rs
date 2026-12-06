@@ -161,9 +161,14 @@ struct Normalized {
     optics: solidcraft_doc::render_optics::OpticalBindings,
 }
 
-/// The runtime key beside a saved job, refused: the job already decides the method and its options.
-fn job_companion_refusal(object: &serde_json::Map<String, Value>) -> Option<String> {
-    let key = object.keys().find(|key| !matches!(key.as_str(), "setup" | "settings" | "replace" | "studio_weights"))?;
+/// The saved job owns all of its options. The only optional engine selector
+/// is explicit Penumbra for a saved GPU path job, never raster or CPU jobs.
+fn job_companion_refusal(object: &serde_json::Map<String, Value>, gpu_path: bool) -> Option<String> {
+    let penumbra = gpu_path && object.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2");
+    let key = object.keys().find(|key| {
+        !matches!(key.as_str(), "setup" | "settings" | "replace" | "studio_weights")
+            && !(penumbra && key.as_str() == "experimental_executor")
+    })?;
     Some(format!(
         "saved job already defines the active method and its options; runtime `{key}` cannot override it (use job: null for a runtime request)"
     ))
@@ -180,10 +185,11 @@ pub(crate) fn saved_job_refusal(params: &Value) -> Option<String> {
         return Some("choose either setup or settings".into());
     }
     let inline = inline.filter(|value| value.get("job").is_some_and(|job| !job.is_null()))?;
-    if let Err(e) = serde_json::from_value::<RenderSetup>(inline.clone()) {
-        return Some(e.to_string());
-    }
-    job_companion_refusal(object)
+    let setup = match serde_json::from_value::<RenderSetup>(inline.clone()) {
+        Ok(setup) => setup,
+        Err(e) => return Some(e.to_string()),
+    };
+    job_companion_refusal(object, matches!(setup.job, Some(RenderJob::GpuPath { .. })))
 }
 
 /// What `prepare` and `prepare_progressive` refuse from the JSON alone before parsing: the runtime
@@ -236,7 +242,8 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
     } else {
         return Ok(None);
     };
-    if let Some(message) = job_companion_refusal(object) {
+    let gpu_path = matches!(settings.job, Some(RenderJob::GpuPath { .. }));
+    if let Some(message) = job_companion_refusal(object, gpu_path) {
         return Err(bad(command, message));
     }
     settings.validate().map_err(|e| bad(command, e.to_string()))?;
@@ -272,6 +279,9 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         }
     };
     lowered["settings"] = serde_json::to_value(settings).map_err(|e| bad(command, e.to_string()))?;
+    if let Some(executor) = object.get("experimental_executor") {
+        lowered["experimental_executor"] = executor.clone();
+    }
     if let Some(weights) = object.get("studio_weights") {
         lowered["studio_weights"] = weights.clone();
     }
@@ -739,6 +749,7 @@ fn prepare_progressive(
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
+    let require_gpu_path = require_gpu_path && !explicit_v2;
     let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
     let mut backend = s.render_backend();
     if explicit_v2 {

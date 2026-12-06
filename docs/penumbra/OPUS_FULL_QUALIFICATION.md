@@ -1,0 +1,34 @@
+# Full authored Opus IV qualification
+
+**Status: not yet qualified.** The 346-body material showcase, a synthetic scene with roughly 733k triangles, and the five-frame rotor optical pilot test useful components, but none renders the full original authored Opus IV asset. A render is not accepted if it silently replaces a source appearance, drops an emitter or object, changes the CAD document, or switches executors.
+
+## Audited original shot
+
+The archived original `OPUS Master` setup contains **511 bodies, 729,874 triangles, 104 surface assignments, 74 distinct catalog role/digest pairs, six coats, and 30 closed-mesh optical bodies**. The glass totals 192,198 triangles; five shells exceed 5,120 triangles and the largest has 89,600. All 30 optical records request transparent shadows. The saved shot has **four rectangles, five point lights, two spots**, and seven active authored aging layers. Its intended settings are 3840 × 2160, 256 spp, depth 16, and the ACES-fitted view transform. The authored CAD design stays unchanged. The real untouched master preflight refused 3840 px against the current 1024 px native limit. The authored 320 × 180 pilot (same 511 bodies and all appearances intact) reached the ordered surface-aging limit and also refused without launching a render.
+
+There are two optical–optical and 134 optical–other conservative AABB candidates. They are **not** proven intersections. Removing this guard without mesh-level separation or ordered-medium validation would be an unsafe optical shortcut. Record the exact geometry and any ambiguity instead of normalizing a failure away.
+
+## Native light rig milestone
+
+Penumbra now accepts bounded mixed rectangles, point lights and spotlights. Point/spot transport uses the authored reference distance, inverse-square falloff, physical minimum-distance exclusion and cosine feather. The native tests load all 11 **original light definitions** from the shot and render a separate Lambert receiver, then compare the mixed result against separate rectangle and punctual runs. The receiver is intentionally not the full Opus geometry.
+
+Hardware and software Vulkan also verify the independent distance and cone references. The 20 mm versus 40 mm center control yields about 3.986×, near the ideal 4× once area sampled across the center crop. Below the minimum distance and outside the spot cone, the relevant pixels are exactly black. The original source-light data, raw captures and the Opus project are not redistributed. Explicit light radiance is preserved; this change adds neither sun-disk transport nor general transparent shadows.
+
+## Acceptance checklist
+
+1. **Keep the real shot whole.** Use the exact original stable-target inventory and saved appearance records. Capture hashes and an immutable CAD/shot receipt, and compare before and after the render. Do not substitute opaque surfaces, trivialize the transparent shadow model, lower geometry without explicit accounting, or replace scanned assets with generic colors.
+2. **Make optical admission complete.** Lift the bounded host's optical slot and shell-size limits in a measured lane. Certify exact boundary winding, noncollapsed shapes, and robust entry/exit. Resolve AABB candidates by exact geometric separation where possible; distinguish contact from nesting and handle real nested media with ordered interfaces rather than silent overlap ignores.
+3. **Carry the authored material/light features.** Exercise layered texture roles, coat and all seven aging layers on the original bodies. Validate the intended transmission/shadow behavior for the actual mixed emitters. Do not treat directional straight-through shadow compatibility as true refractive caustics.
+4. **Prove whole-image quality and delivery.** Pass preflight unchanged, render the whole subject at modest resolution first, then qualify the original full 3840 × 2160 shot plus detail crops against a separate high-quality reference. Check coverage, shadows, optics, temporal stability, linear EXR and optional denoising with equal settings and no fallback. Stream or tile film accumulation if needed, while preserving cross-tile optical behavior and the authored camera.
+5. **Catch architectural regressions.** Run native hardware and software diagnostics, test the exact saved setup after reopen, and keep the default Legacy renderer and CAD viewport untouched until the migration gates pass.
+
+## Reproduce the audit and light regression
+
+```sh
+python3 tools/penumbra/audit_opus_contract.py INVENTORY.json SAVED_SHOT.json --full-opus
+SOLIDCRAFT_GPU=hardware cargo run -p solidcraft-gpu --example penumbra_opus_punctual_lighting -- SAVED_SHOT.json ./opus-light-radeon all
+SOLIDCRAFT_GPU=software cargo run -p solidcraft-gpu --example penumbra_opus_punctual_lighting -- SAVED_SHOT.json ./opus-light-software quick
+python3 tools/penumbra/checks/check_opus_punctual.py ./opus-light-radeon ./opus-light-software
+```
+
+Generate the two JSON inputs from `render.scene` and `render.settings.get` on a separately obtained original Opus IV design. The experimental native example can also run `--full-preflight INPUT.sc "OPUS Master" NEW_RECEIPT.json`, which checks the untouched named setup without launching a render. See [the full-scene inventory audit](../../tools/penumbra/evidence/opus-full-original-audit.json) and [the verified native light controls](../../tools/penumbra/evidence/opus-punctual-native.json).
