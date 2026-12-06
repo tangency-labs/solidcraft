@@ -1093,6 +1093,7 @@ fn mesh_design(positions: Vec<f64>, triangles: Vec<u32>) -> Session {
         triangles: triangles.into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     doc.add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "shapes.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
     Session::new(doc)
