@@ -7,7 +7,6 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::{Document, FeatureKind, Operation};
-use solidcraft_geom::Vec3Geom;
 
 use crate::params::{bad, bool_, str_};
 use crate::{EngineError, Result, Session};
@@ -145,6 +144,14 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             same_model(trial, before, id, cmd, "into a new component")
         }
         Change::Leave { from, to } => {
+            // Its bodies are rebuilt in the parent's axes, so the component must still sit on
+            // them: a turned shape can have the same volume, area, centre and box.
+            if new_body && displaced(trial, *from) {
+                return Err(bad(
+                    cmd,
+                    "can't move the feature out of its component: the component has been moved or turned, or has a joint. Move it back and remove the joint first",
+                ));
+            }
             let before = trial.doc.clone();
             if let Some(feature) = trial.doc_mut().feature_mut(id) {
                 feature.component = *to;
@@ -156,6 +163,17 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             if new_body { same_model(trial, before, id, cmd, "out of its component") } else { Ok(()) }
         }
     }
+}
+
+/// Whether a placement of `component` is, or can be, anywhere but on its parent's axes: moved or
+/// turned, with a move not captured yet, or on a joint (which history steps can drive).
+fn displaced(trial: &Session, component: u64) -> bool {
+    let doc = &trial.doc;
+    doc.occurrences.iter().filter(|o| o.component == component).any(|o| {
+        let moved = o.transform.iter().flatten().zip(solidcraft_doc::IDENTITY.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
+        let jointed = doc.assembly.joints.iter().any(|j| [&j.a, &j.b].iter().any(|end| end.occurrence == o.id || end.inside.contains(&o.id)));
+        moved || jointed || trial.pending_moves.contains_key(&o.id)
+    })
 }
 
 /// Removes `component` when nothing is left that refers to it: no feature or sketch, no
@@ -216,7 +234,6 @@ fn same_bodies(a: &Session, b: &Session) -> Result<bool> {
                     || !close(x.area, y.area)
                     || !corners(&x).iter().zip(corners(&y)).all(|(x, y)| close(*x, y))
                     || !centre(&x).iter().zip(centre(&y)).all(|(x, y)| close(*x, y))
-                    || !same_vertices(&body.body, &other.body)
                 {
                     return Ok(false);
                 }
@@ -227,26 +244,6 @@ fn same_bodies(a: &Session, b: &Session) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// Whether the two bodies have their exact vertices in the same places: bodies with the same
-/// volume, area, centre and box can still be turned differently.
-fn same_vertices(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let points = |body: &solidcraft_kernel::Body| {
-        let mut points: Vec<_> = (0..body.vertex_count()).filter_map(|i| body.vertex_point(i)).collect();
-        points.sort_by(|p, q| p.x.total_cmp(&q.x));
-        points
-    };
-    let (a, mut b) = (points(a), points(b));
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().all(|p| {
-        let reach = 1e-6 * p.x.abs().max(p.y.abs()).max(p.z.abs()).max(1.0);
-        let from = b.partition_point(|q| q.x < p.x - reach);
-        let found = b.iter().skip(from).take_while(|q| q.x <= p.x + reach).position(|q| p.distance(*q) <= 2.0 * reach);
-        found.map(|i| b.remove(from + i)).is_some()
-    })
 }
 
 /// Refuses the ownership change from `before` to `trial` when the model differs after any step

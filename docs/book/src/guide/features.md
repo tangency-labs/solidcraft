@@ -102,7 +102,8 @@ default name (`Component1`, `Component2` and so on). When you edit the Extrude y
 between New Body and New Component. SolidCraft refuses the change when it would move a body or give
 a later feature another result, and names that feature: a later cut that names no bodies, for
 example, reaches the bodies of the active component, or every body when that component has none, so
-moving a body into a new component can change what it cuts. An Extrude made with New Component shows
+moving a body into a new component can change what it cuts. It also refuses to take an Extrude out of a component
+that has been moved or turned, or has a joint. An Extrude made with New Component shows
 it when you edit it. Choosing another operation takes it back to the parent component, and removes
 the component if nothing else uses it.
 

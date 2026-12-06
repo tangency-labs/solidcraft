@@ -288,3 +288,19 @@ fn leaving_a_turned_component_is_refused_when_only_the_turn_differs() {
     assert!(error.contains("moved"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+#[test]
+fn leaving_a_turned_round_part_is_refused_though_it_measures_the_same() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let component = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg", "capture": true}));
+    let before = s.doc.to_json();
+    let error = redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap_err().to_string();
+    assert!(error.contains("turned"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
