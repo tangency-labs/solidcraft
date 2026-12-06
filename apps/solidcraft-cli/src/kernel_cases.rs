@@ -880,8 +880,13 @@ fn check_case_in(
     // What the faces lie on and the edges only one face uses, over every body, as the records
     // hold them: for `surface_types`, `splines` and `boundary_edges`.
     let (mut kinds, mut spline_faces, mut boundary) = (std::collections::BTreeSet::new(), Vec::new(), 0u64);
+    // The largest edge or vertex tolerance the results carry (mm): the gap their kernel had to
+    // declare, the comparison table's accuracy measure (`docs/design/kernel-layer.md` §8).
+    let mut worst_tolerance = 0.0f64;
     for b in &world.bodies {
         let record = b.body.record();
+        let declared = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance));
+        worst_tolerance = declared.filter(|t| t.is_finite()).fold(worst_tolerance, f64::max);
         for f in &record.faces {
             kinds.insert(surface_word(&f.surface));
             // A blend's or a sweep's net is its NURBS form: the spline check reads its degrees there.
@@ -1064,6 +1069,7 @@ fn check_case_in(
     }
     out["status"] = json!(if c.pass { "pass" } else { "fail" });
     out["checks"] = json!(c.list);
+    out["worst_tolerance"] = json!(worst_tolerance);
     out
 }
 
