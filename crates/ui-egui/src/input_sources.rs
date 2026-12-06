@@ -257,6 +257,10 @@ pub struct Contact {
 #[derive(Clone, Debug, Default)]
 pub struct Pointers {
     contacts: Vec<Contact>,
+    /// A single unchorded contact that can still become a short, still tap.
+    tool_tap: Option<PointerEvent>,
+    tool_tap_release: Option<(Pos2, Pos2)>,
+    held_tool_tap_release: Option<(Pos2, Pos2)>,
     /// The pen tip that pressed on the canvas, with every button held before its lift.
     pen_contact: Option<(i64, u16)>,
     /// An eraser press, independent of the contact retained while a barrel button is held.
@@ -265,6 +269,67 @@ pub struct Pointers {
     latest: Option<(Source, Pos2)>,
     /// This frame's events, kept for tools to read.
     frame: PointerFrame,
+    /// A pen hold opened a row's menu: the tip's lift is dropped (`pencil::pen_hold_menu`).
+    pub(crate) hold_menu: bool,
+    /// Features reported by pens or their selected digitizer since the app started.
+    pen_caps: PenCaps,
+    /// Capabilities confirmed by pointer input, kept separate from a shared digitizer descriptor.
+    observed_pen_caps: PenCaps,
+    /// The latest pen or eraser event, as the platform reported it, for Preferences' readout.
+    pen_reading: Option<PenReading>,
+}
+
+/// One pen event as the platform reported it: its source, its raw button bits and its sample.
+/// Preferences shows it as it is, so a tester can see what the hardware sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PenReading {
+    pub source: Source,
+    pub phase: Phase,
+    /// The platform's button bits (1 tip, 2 barrel, 4 middle, 32 eraser, as the web numbers them).
+    pub buttons: u16,
+    pub sample: Sample,
+}
+
+impl PenReading {
+    /// A tip bit is contact; barrel and eraser bits alone also occur while hovering.
+    /// Positive pressure covers platforms that omit the tip bit during an eraser press.
+    pub fn touching(&self) -> bool {
+        self.buttons & 1 != 0 || (self.buttons != 0 && self.sample.pressure.is_some_and(|p| p > 0.0))
+    }
+}
+
+/// Features reported by pen input or an explicitly selected digitizer descriptor, named by
+/// feature rather than device. A descriptor can cover several compatible pens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PenCaps {
+    /// A pen reported input or its digitizer was explicitly detected.
+    pub pen: bool,
+    /// The eraser end, or the button that turns the tip into one.
+    pub eraser: bool,
+    /// The barrel button (the browser's right button).
+    pub barrel: bool,
+    /// A second barrel button (the browser's middle button).
+    pub side: bool,
+    /// The pen moved above the screen without touching it.
+    pub hover: bool,
+}
+
+impl PenCaps {
+    /// Take in what one event says about its pen.
+    fn note(&mut self, e: &PointerEvent) {
+        if !e.is_pen() {
+            return;
+        }
+        self.pen = true;
+        self.eraser |= e.source == Source::Eraser || e.buttons & 32 != 0;
+        self.barrel |= e.buttons & 2 != 0;
+        self.side |= e.buttons & 4 != 0;
+        // A barrel press can be a Down or Move with zero pressure, without tip contact.
+        // Pressure can be absent, so retain button-free moves as evidence of hover too.
+        self.hover |= matches!(e.phase, Phase::Down | Phase::Move)
+            && e.buttons & 1 == 0
+            && (e.sample.pressure == Some(0.0) || (e.phase == Phase::Move && e.buttons == 0));
+    }
 }
 
 impl Pointers {
@@ -312,10 +377,103 @@ impl Pointers {
         (now, tip.filter(|id| self.pen_contact.is_some_and(|(c, _)| c == *id)))
     }
 
+    /// Features reported by pens or their selected digitizer since the app started.
+    pub fn pen_caps(&self) -> PenCaps {
+        self.pen_caps
+    }
+
+    /// Capabilities confirmed by pointer input, for automatic input jobs.
+    pub fn observed_pen_caps(&self) -> PenCaps {
+        self.observed_pen_caps
+    }
+
+    /// Add descriptor capabilities without inventing a pointer event or a hover reading.
+    pub fn note_pen_descriptor(&mut self, caps: crate::pen_detection::Capabilities) {
+        self.pen_caps.pen = true;
+        self.pen_caps.barrel |= caps.barrel;
+        self.pen_caps.side |= caps.secondary_barrel;
+        self.pen_caps.eraser |= caps.eraser || caps.invert;
+    }
+
+    /// The latest pen or eraser event, as the platform reported it.
+    pub fn pen_reading(&self) -> Option<PenReading> {
+        self.pen_reading
+    }
+
+    /// How many fingers are on the screen now.
+    pub fn fingers_down(&self) -> usize {
+        self.contacts.iter().filter(|c| c.source == Source::Touch).count()
+    }
+
+    /// This frame's short, still pen or finger tap, matched to the viewport click separately.
+    pub(crate) fn tool_tap(&self, could_click: bool) -> Option<(Pos2, Pos2)> {
+        self.tool_tap_release.filter(|_| could_click)
+    }
+
+    /// Keep a tool's tap with a click held after typing, including a filtered finger click.
+    pub(crate) fn hold_tool_tap(&mut self, held: bool) {
+        if held {
+            self.held_tool_tap_release = self.tool_tap_release.take().or(self.held_tool_tap_release);
+        } else {
+            self.tool_tap_release = self.tool_tap_release.or(self.held_tool_tap_release.take());
+        }
+    }
+
+    pub(crate) fn has_held_tool_tap(&self) -> bool {
+        self.held_tool_tap_release.is_some()
+    }
+
     /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
     pub fn begin_frame(&mut self, frame: PointerFrame, events: &[Event]) -> PlatformTaps {
+        self.tool_tap_release = None;
+        let mut active: Vec<_> = self.contacts.iter().map(|c| (c.source, c.id)).collect();
+        for event in &frame.events {
+            if matches!(event.phase, Phase::Down | Phase::Cancel) {
+                self.tool_tap_release = None;
+                self.held_tool_tap_release = None;
+            }
+            if event.phase == Phase::Down {
+                self.tool_tap = (active.is_empty()
+                    && self.tool_tap.is_none()
+                    && matches!(event.source, Source::Pen | Source::Touch)
+                    && event.on_canvas
+                    && event.is_primary
+                    && (event.source == Source::Touch || (event.button == Some(0) && event.buttons == 1)))
+                    .then(|| event.clone());
+                active.push((event.source, event.id));
+            } else if let Some(start) = &self.tool_tap
+                && start.id == event.id
+                && (start.source == event.source || (start.source == Source::Pen && event.source == Source::Eraser))
+            {
+                let elapsed = event.sample.time - start.sample.time;
+                if event.phase == Phase::Up
+                    && event.source != Source::Eraser
+                    && event.on_canvas
+                    && (0.0..=0.4).contains(&elapsed)
+                    && event.buttons == 0
+                {
+                    self.tool_tap_release = Some((start.sample.pos, event.sample.pos));
+                }
+                if !event.on_canvas
+                    || event.source == Source::Eraser
+                    || elapsed > 0.4
+                    || event.buttons & !1 != 0
+                    || matches!(event.phase, Phase::Up | Phase::Cancel | Phase::Leave)
+                {
+                    self.tool_tap = None;
+                }
+            }
+            if event.phase == Phase::Cancel || (event.phase == Phase::Up && (event.buttons == 0 || event.source == Source::Touch)) {
+                active.retain(|key| *key != (event.source, event.id));
+            }
+        }
+        if frame.lost || frame.dropped != 0 {
+            self.tool_tap = None;
+            self.tool_tap_release = None;
+            self.held_tool_tap_release = None;
+        }
         let mut taps = PlatformTaps {
             stylus: stylus_touches(&self.contacts, self.pen_contact.map(|(id, _)| id), &mut self.eraser_contact, &frame, events),
             ..Default::default()
@@ -323,6 +481,11 @@ impl Pointers {
         let mut pen_lift = None;
         let mut pen_seen = false;
         for e in &frame.events {
+            self.pen_caps.note(e);
+            self.observed_pen_caps.note(e);
+            if e.is_pen() {
+                self.pen_reading = Some(PenReading { source: e.source, phase: e.phase, buttons: e.buttons, sample: e.sample });
+            }
             let pos = e.sample.pos;
             if e.phase != Phase::Leave {
                 self.latest = Some((e.source, pos));
@@ -493,6 +656,119 @@ mod tests {
             f.push(e);
         }
         f
+    }
+
+    #[test]
+    fn tool_taps_require_one_short_still_pen_or_finger_contact() {
+        for source in [Source::Pen, Source::Touch, Source::Mouse, Source::Eraser, Source::Unknown] {
+            for (duration, could_click, second, lost) in
+                [(0.1, true, false, false), (0.6, true, false, false), (0.1, false, false, false), (0.1, true, true, false), (0.1, true, false, true)]
+            {
+                let mut pointers = Pointers::default();
+                let at = egui::pos2(100.0, 100.0);
+                let event = |id, phase, pos, time| {
+                    let mut e = PointerEvent::new(source, id, phase, pos, time);
+                    e.button = Some(0);
+                    e.buttons = if phase == Phase::Up { 0 } else { 1 };
+                    e
+                };
+                let mut start = PointerFrame::default();
+                start.push(event(1, Phase::Down, at, 1.0));
+                if second {
+                    start.push(event(2, Phase::Down, at, 1.0));
+                }
+                pointers.begin_frame(start, &[]);
+                let mut movement = PointerFrame::default();
+                movement.push(event(1, Phase::Move, at, 1.01));
+                pointers.begin_frame(movement, &[]);
+                let mut end = PointerFrame { lost, ..Default::default() };
+                end.push(event(1, Phase::Up, at, 1.0 + duration));
+                pointers.begin_frame(end, &[]);
+                assert_eq!(
+                    pointers.tool_tap(could_click).is_some_and(|(_, pos)| pos == at),
+                    matches!(source, Source::Pen | Source::Touch) && duration < 0.4 && could_click && !second && !lost
+                );
+                pointers.begin_frame(PointerFrame::default(), &[]);
+                assert!(pointers.tool_tap(true).is_none(), "a release lasts one frame");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_contact_discards_a_held_tool_tap() {
+        for source in [None, Some(Source::Pen), Some(Source::Touch), Some(Source::Mouse)] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true), pen(1, Phase::Up, P, 0, true)]), &[]);
+            pointers.hold_tool_tap(true);
+            assert!(pointers.has_held_tool_tap());
+            let next = source.map(|source| PointerEvent { source, ..pen(2, Phase::Down, P, 1, true) });
+            pointers.begin_frame(frame(next.into_iter().collect()), &[]);
+            pointers.hold_tool_tap(false);
+            assert_eq!(pointers.tool_tap(true).is_some(), source.is_none(), "a new contact discards a held tool tap");
+        }
+    }
+
+    #[test]
+    fn eraser_events_cancel_a_pen_tool_tap() {
+        for (phase, buttons) in [(Phase::Move, 1), (Phase::Move, 32), (Phase::Up, 0)] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
+            let eraser = PointerEvent { source: Source::Eraser, button: Some(5), ..pen(1, phase, P, buttons, true) };
+            pointers.begin_frame(frame(vec![eraser]), &[]);
+            assert!(pointers.tool_tap(true).is_none(), "an eraser contact cancels a pen tool tap");
+            pointers.begin_frame(frame(vec![pen(1, Phase::Up, P, 0, true)]), &[]);
+            assert!(pointers.tool_tap(true).is_none(), "an eraser contact cancels a pen tool tap");
+        }
+    }
+
+    #[test]
+    fn another_button_keeps_a_contact_active_during_a_pen_tap() {
+        for (phase, remaining, allowed) in [(Phase::Up, 2, false), (Phase::Up, 0, true), (Phase::Cancel, 2, true)] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![PointerEvent { source: Source::Mouse, ..pen(9, Phase::Down, P, 3, true) }]), &[]);
+            let mouse = PointerEvent { source: Source::Mouse, ..pen(9, phase, P, remaining, true) };
+            pointers.begin_frame(frame(vec![mouse, pen(1, Phase::Down, P, 1, true), pen(1, Phase::Up, P, 0, true)]), &[]);
+            assert_eq!(pointers.tool_tap(true).is_some(), allowed, "a held mouse button prevents a pen tool tap");
+        }
+    }
+
+    #[test]
+    fn tool_taps_ignore_another_pointers_hover() {
+        for source in [Source::Pen, Source::Touch] {
+            for hover in [Source::Mouse, Source::Pen, Source::Touch] {
+                let mut pointers = Pointers::default();
+                let mut down = pen(1, Phase::Down, P, 1, true);
+                down.source = source;
+                pointers.begin_frame(frame(vec![down]), &[]);
+                pointers.begin_frame(frame(vec![PointerEvent::new(hover, 2, Phase::Move, P, 0.0)]), &[]);
+                let mut up = pen(1, Phase::Up, P, 0, true);
+                up.source = source;
+                pointers.begin_frame(frame(vec![up]), &[]);
+                assert_eq!(pointers.tool_tap(true), Some((P, P)), "{source:?} with {hover:?} hovering");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_taps_reject_cancels_chords_failed_clicks_and_dropped_events() {
+        for cause in 0..6 {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
+            let mut event = pen(1, Phase::Move, P, 1, true);
+            match cause {
+                0 => event.phase = Phase::Cancel,
+                1 => event.buttons = 3,
+                3 => event.on_canvas = false,
+                _ => {}
+            }
+            let mut movement = frame(vec![event]);
+            movement.dropped = u32::from(cause == 4);
+            pointers.begin_frame(movement, &[]);
+            let mut lift = frame(vec![pen(1, Phase::Up, P, 0, true)]);
+            lift.dropped = u32::from(cause == 5);
+            pointers.begin_frame(lift, &[]);
+            assert!(pointers.tool_tap(cause != 2).is_none(), "cause {cause}");
+        }
     }
 
     #[test]
@@ -903,5 +1179,84 @@ mod tests {
         assert!(frame_at(&mut h, vec![], vec![], 100.02), "a held pen tap");
         frame_at(&mut h, vec![], vec![], 100.04);
         assert_eq!(ctx.options(|o| o.input_options.max_click_dist), default, "back after the held tap");
+    }
+
+    /// A pen's features are known once it reports them, and a mouse or a finger adds none: a
+    /// mouse's right button is not a barrel button.
+    #[test]
+    fn pen_caps_follow_what_the_pen_reports() {
+        let mut p = Pointers::default();
+        let mut mouse = PointerEvent { buttons: 2 | 4, ..PointerEvent::new(Source::Mouse, 1, Phase::Down, P, 0.0) };
+        mouse.button = Some(2);
+        let finger = PointerEvent::new(Source::Touch, 2, Phase::Move, P, 0.0);
+        p.begin_frame(frame(vec![mouse, finger]), &[]);
+        assert_eq!(p.pen_caps(), PenCaps::default());
+        p.begin_frame(frame(vec![pen(3, Phase::Down, P, 1, true)]), &[]);
+        assert_eq!(p.pen_caps(), PenCaps { pen: true, ..PenCaps::default() }, "a touching tip is no hover");
+        p.begin_frame(frame(vec![pen(3, Phase::Move, P, 1 | 2, true), pen(3, Phase::Move, P, 0, true)]), &[]);
+        assert_eq!(p.pen_caps(), PenCaps { pen: true, barrel: true, hover: true, ..PenCaps::default() });
+        let mut eraser = pen(3, Phase::Down, P, 32, true);
+        eraser.source = Source::Eraser;
+        p.begin_frame(frame(vec![eraser, pen(3, Phase::Move, P, 4, true)]), &[]);
+        assert_eq!(p.pen_caps(), PenCaps { pen: true, eraser: true, barrel: true, side: true, hover: true });
+    }
+
+    #[test]
+    fn hovering_buttons_register_before_any_tip_contact() {
+        // Pointer-over is also sent before contact on pens without hover support.
+        let mut entered = pen(3, Phase::Enter, P, 0, true);
+        entered.sample.pressure = Some(0.0);
+        let mut p = Pointers::default();
+        p.begin_frame(frame(vec![entered]), &[]);
+        assert!(!p.pen_caps().hover, "entry alone is not evidence of hover");
+        for phase in [Phase::Down, Phase::Move] {
+            for (source, buttons) in [(Source::Pen, 2), (Source::Pen, 4), (Source::Eraser, 32)] {
+                let mut p = Pointers::default();
+                let mut e = pen(3, phase, P, buttons, true);
+                e.source = source;
+                e.button = (phase == Phase::Down).then_some(if buttons == 2 { 2 } else { 1 });
+                e.sample.pressure = Some(0.0);
+                p.begin_frame(frame(vec![e]), &[]);
+                let caps = p.pen_caps();
+                assert!(caps.pen && caps.hover);
+                assert_eq!((caps.barrel, caps.side, caps.eraser), (buttons == 2, buttons == 4, buttons == 32));
+                let reading = p.pen_reading().unwrap();
+                assert_eq!((reading.phase, reading.buttons, reading.sample.pressure), (phase, buttons, Some(0.0)));
+                assert!(!reading.touching());
+                p.begin_frame(frame(vec![pen(3, Phase::Up, P, 0, true)]), &[]);
+                assert_eq!(p.pen_caps(), caps, "release keeps the discovered buttons");
+            }
+        }
+    }
+
+    #[test]
+    fn button_pressure_distinguishes_hover_from_contact() {
+        for buttons in [2, 4, 32] {
+            let mut reading = PenReading { source: Source::Pen, phase: Phase::Move, buttons, sample: Sample { pos: P, ..Default::default() } };
+            reading.sample.pressure = Some(0.0);
+            assert!(!reading.touching());
+            reading.sample.pressure = Some(0.7);
+            assert!(reading.touching());
+            reading.sample.pressure = None;
+            assert!(!reading.touching());
+        }
+    }
+
+    /// The readout keeps the latest pen event as reported, and counts the fingers down.
+    #[test]
+    fn pen_reading_keeps_the_latest_pen_event_and_fingers_are_counted() {
+        let mut p = Pointers::default();
+        assert_eq!(p.pen_reading(), None);
+        let mut barrel = pen(3, Phase::Move, P, 4, true);
+        barrel.sample.pressure = Some(0.5);
+        let finger = PointerEvent::new(Source::Touch, 9, Phase::Down, P, 0.0);
+        p.begin_frame(frame(vec![barrel, finger]), &[]);
+        let r = p.pen_reading().unwrap();
+        assert_eq!((r.source, r.phase, r.buttons, r.sample.pressure), (Source::Pen, Phase::Move, 4, Some(0.5)));
+        assert_eq!(p.fingers_down(), 1);
+        let mouse = PointerEvent { buttons: 1, button: Some(0), ..PointerEvent::new(Source::Mouse, 1, Phase::Down, P, 0.0) };
+        p.begin_frame(frame(vec![mouse, PointerEvent::new(Source::Touch, 9, Phase::Up, P, 0.0)]), &[]);
+        assert_eq!(p.pen_reading().unwrap().buttons, 4, "a mouse is not the pen");
+        assert_eq!(p.fingers_down(), 0);
     }
 }

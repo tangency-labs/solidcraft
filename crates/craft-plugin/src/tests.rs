@@ -1472,7 +1472,8 @@ fn an_importer_claims_extensions_needs_formats_and_never_mixes_with_commands() {
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["X_B"]), "extensions");
-    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["x-b"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["-xb"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb-"]), "extensions");
     let mut underscored = importer();
     underscored["runtime"]["entries"][0]["extensions"] = json!(["x_b", "x_t", "xmt_txt"]);
     let u_runtime = parse(&underscored).unwrap().runtime.unwrap();
@@ -1515,6 +1516,20 @@ fn exporter() -> Value {
                     "input_schema":{"type":"object","properties":{"units":{"type":"string","enum":["mm","in"]}}}}],
         "limits":{"fuel":1000,"memory_mib":512,"deadline_ms":300000}
     }})
+}
+
+#[test]
+fn import_and_export_slots_match_hyphenated_extensions() {
+    let file = Path::new("Part.Sample-Bundle");
+    let mut importing = importer();
+    importing["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&importing).unwrap().runtime.unwrap();
+    assert_eq!(runtime.importer_for(file).map(|entry| entry.name.as_str()), Some("convert"));
+
+    let mut exporting = exporter();
+    exporting["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&exporting).unwrap().runtime.unwrap();
+    assert!(runtime.entries[0].writes(file));
 }
 
 #[test]
