@@ -4745,7 +4745,7 @@ pub(crate) fn is_template_file(name: &str) -> bool {
     const MAX_PATH_BYTES: usize = 4096;
     // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwgt`.
     let json = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    !name.trim().is_empty() && name.len() <= MAX_PATH_BYTES && (json || solidcraft_io::is_template_path(name))
+    !name.trim().is_empty() && name.len() <= MAX_PATH_BYTES && (json || solidcraft_engine::io::is_template_path(name))
 }
 
 /// Whether the template for new drawings of a part or an assembly may be `name`: one of that kind's
