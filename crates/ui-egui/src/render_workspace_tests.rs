@@ -867,6 +867,42 @@ fn penumbra_draft_respects_linear_exr_in_portable_and_runtime_requests() {
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn penumbra_manual_sampling_keeps_the_rest_of_the_saved_job() {
+    let mut h = render_lights_fixture();
+    h.app
+        .run(
+            "render.settings.set",
+            json!({"name":"Studio","set":{"job":{"method":"gpu_path","transparent_background":true,"options":{
+                "samples":48,"max_depth":7,"seed":923,"linear_exr":true
+            }}}}),
+        )
+        .unwrap();
+    setups::load(&mut h.app);
+    assert!(!h.app.render_workspace.view.dirty);
+    assert!(h.app.render_workspace.view.clean_persisted);
+    assert!(!setups::has_runtime_inputs(&h.app));
+    let document = h.app.session.doc.clone();
+    let before = document.to_json();
+    let executor = solidcraft_engine::render::PENUMBRA_EXECUTOR_ID;
+    assert_eq!(penumbra::request(&h.app, false).unwrap(), json!({"setup":"Studio","experimental_executor":executor}));
+
+    h.app.render_workspace.view.samples = 32;
+    h.app.render_workspace.view.max_depth = 6;
+    let mut expected = serde_json::to_value(&document.render.setups["Studio"]).unwrap();
+    expected["job"]["options"]["samples"] = json!(32);
+    expected["job"]["options"]["max_depth"] = json!(6);
+    let named_manual = penumbra::request(&h.app, true).unwrap();
+    assert_eq!(named_manual, json!({"settings":expected,"experimental_executor":executor,"replace":false}));
+
+    h.app.render_workspace.view.dirty = true;
+    let draft_manual = penumbra::request(&h.app, true).unwrap();
+    assert_eq!(draft_manual["settings"]["job"], named_manual["settings"]["job"]);
+    assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
 #[test]
 fn render_lights_editor_opening_is_read_only_and_gpu_point_conversion_is_one_undoable_edit() {
     let mut h = render_lights_fixture();

@@ -49,14 +49,17 @@ pub(super) fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     // Keep this draft unfiltered here, just like clean named/typed launches,
     // so the check can preserve the original authored request separately.
     let mut request = super::raw_image_request(app)?;
-    // Both request schemas already carry the output controls from the editor.
-    let (samples, depth) = if manual { (v.samples, v.max_depth) } else { (144, 8) };
-    if let Some(options) = request.pointer_mut("/settings/job/options") {
-        options["samples"] = json!(samples);
-        options["max_depth"] = json!(depth);
-    } else {
-        request["samples"] = json!(samples);
-        request["max_depth"] = json!(depth);
+    // A named Auto shot above owns its saved budget. An unsaved Auto shot
+    // uses the experimental default until it has a named budget. Manual
+    // drafts already carry the editor budget in either request schema.
+    if !manual {
+        let options = if request.pointer("/settings/job/options").is_some() {
+            &mut request["settings"]["job"]["options"]
+        } else {
+            &mut request
+        };
+        options["samples"] = json!(144);
+        options["max_depth"] = json!(8);
     }
     request["experimental_executor"] = json!(executor);
     request["replace"] = json!(false);
