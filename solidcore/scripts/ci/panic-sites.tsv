@@ -917,7 +917,6 @@ crates/solidcore-kernel/src/primitive/api_curves.rs	create_helix	Ord::clamp	1	pr
 crates/solidcore-kernel/src/primitive/api_curves.rs	segments	int-rem	1	proven	(ii + 1) % points.len()	inside iteration over points, so len() > 0
 crates/solidcore-kernel/src/primitive/api_curves.rs	segments	with_capacity	1	proven	Vec::with_capacity(points.len())	points.len() is an in-memory slice length
 crates/solidcore-kernel/src/primitive/api_primitives.rs	create_pyramid	int-rem	1	proven	(ii + 1) % 4	constant non-zero divisor
-crates/solidcore-kernel/src/primitive/api_primitives.rs	create_pyramid	int-rem	2	proven	(ii + 1) % 4	constant non-zero divisor
 crates/solidcore-kernel/src/primitive/primitive_creation/model.rs	PrimitiveModel::unlock_mark	Vec::remove	1	proven	remove(at)	at is rposition() in the same Vec
 crates/solidcore-kernel/src/primitive/primitive_creation/p1/boolean.rs	finish_with	step_by	1	proven	step_by(2)	constant non-zero step
 crates/solidcore-kernel/src/primitive/primitive_creation/p1/boolean.rs	finish_with	step_by	2	proven	step_by(2)	constant non-zero step

@@ -33,7 +33,7 @@ use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
-use crate::weld_fillet_apart::fillet_weld_between;
+use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
@@ -341,13 +341,21 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
     }
     let line = picked(s, "line", parts)?;
     let mut picks = Vec::new();
+    // each pick's entries in `line`, to find its joint by when the parts stand apart
+    let mut groups = Vec::new();
     let mut first_face = None;
-    for p in &line {
+    for (i, p) in line.iter().enumerate() {
         let point = at(p)?;
         match (p.edge, first_face.take()) {
-            (true, None) => picks.push(FilletPick::Edge(point)),
+            (true, None) => {
+                picks.push(FilletPick::Edge(point));
+                groups.push(i..i + 1);
+            }
             (false, None) => first_face = Some(point),
-            (false, Some(first)) => picks.push(FilletPick::Faces([first, point])),
+            (false, Some(first)) => {
+                picks.push(FilletPick::Faces([first, point]));
+                groups.push(i - 1..i + 1);
+            }
             (true, Some(_)) => return Err(WeldBuildRefusal::Picks("a fillet's face picks come in pairs")),
         }
     }
@@ -355,7 +363,6 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         return Err(WeldBuildRefusal::Picks("a fillet needs edge picks or pairs of face picks in `line`"));
     }
     let order = named(&[&line]);
-    let one_pick = picks.len() == 1;
     // the size the weld is given by (`size_by_leg`: z, else a), the other one when only it is saved
     let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
     let size = match (s.size.get("z1"), s.size.get("z2")) {
@@ -391,9 +398,9 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
         Ok(f) => Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }),
-        // two parts apart, one joint picked: the fillet across the gap between them (flat faces
-        // only for now); the gap builder takes one joint, so more picks keep the refusal
-        Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 && one_pick => {
+        // two parts apart: the fillet across the gap between them along each joint picked (flat
+        // faces only for now), the joints' beads one body wrapped round the corners they meet at
+        Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {
                 FilletSize::Legs([z1, z2]) if z1 == z2 => z1,
@@ -402,11 +409,20 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
                 FilletSize::Legs(_) => return Err(e.into()),
             };
             let joints = find_joints(pair, DEFAULT_REACH_MM)?;
-            let Some(joint) = nearest(&joints, Some(JointKind::InsideCorner), &line, order[0]) else {
-                return Err(e.into());
-            };
+            let mut chosen: Vec<FoundJoint> = Vec::new();
+            for g in &groups {
+                let Some(joint) = nearest(&joints, Some(JointKind::InsideCorner), &line[g.clone()], order[0]) else {
+                    return Err(e.into());
+                };
+                if !chosen.contains(joint) {
+                    chosen.push(joint.clone());
+                }
+            }
             let options = FillOptions { face: contour(s), second_face: None, depth: None };
-            let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;
+            let f = match chosen.as_slice() {
+                [joint] => fillet_weld_between(pair, joint, legs, &options, s, level)?,
+                _ => fillet_weld_between_joints(pair, &chosen, legs, &options, s, level)?,
+            };
             Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::FilletApart).collect() })
         }
         Err(e) => Err(e.into()),
