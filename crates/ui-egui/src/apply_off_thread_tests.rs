@@ -796,12 +796,26 @@ fn built(h: &Harness) -> usize {
     h.app.session.model.cache.lock().unwrap().built
 }
 
+/// Whether this machine has one core, saying that `test` is skipped there: with one core the
+/// feature checks run in line, and OK builds a round again rather than take its preview's build
+/// (#27101), whose check it could only run beside the evaluation.
+fn one_core(test: &str) -> bool {
+    let one = std::thread::available_parallelism().map_or(1, usize::from) < 2;
+    if one {
+        eprintln!("{test}: skipped: one core, the feature checks run in line and OK builds the round again");
+    }
+    one
+}
+
 /// #27101: OK after a fillet's live preview takes the preview's round and only checks it: the
 /// edit builds the round once, for the preview, and OK builds it no more. The round is the one
 /// asked for: the rim's round takes the ring outside a quarter circle of radius r off the corner,
 /// its area r²(1 - π/4), its centroid r/(6(1 - π/4)) out from the round's centre line (Pappus).
 #[test]
 fn ok_takes_the_previews_round_and_builds_it_no_more() {
+    if one_core("ok_takes_the_previews_round_and_builds_it_no_more") {
+        return;
+    }
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
@@ -830,6 +844,9 @@ fn ok_takes_the_previews_round_and_builds_it_no_more() {
 /// exactly what OK says when it builds the round itself.
 #[test]
 fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
+    if one_core("ok_refuses_the_previews_round_with_the_words_building_it_gives") {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("solidcraft-27101-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");

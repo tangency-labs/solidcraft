@@ -9254,8 +9254,10 @@ impl Model {
                         }
                     }
                 };
-                // What a refusal of the check this feature leaves to its end ends with.
+                // What a refusal of the check this feature leaves to its end ends with, and the
+                // bodies that check runs on: the bodies as its steps left them.
                 let check_warning = warning.clone();
+                let checked_bodies: Option<Vec<Body>> = records.then(|| next.bodies.iter().map(|b| b.body.clone()).collect());
                 if r.is_ok()
                     && let Some(after) = apart.take()
                 {
@@ -9335,16 +9337,23 @@ impl Model {
                     _ => (key.whole, StampedBy::Whole),
                 };
                 // Built on its own and recorded whole: an `each_feature` evaluation may take it.
-                let unchecked = recorded.filter(|steps| records && !steps.diverged && r.is_ok() && cached.is_none() && !was_refused).map(|steps| {
-                    Arc::new(UncheckedBuild {
-                        input: before.digest(),
-                        deferred: steps.deferred,
-                        stamped: stamp_key,
-                        stamped_by,
-                        check_warning: check_warning.clone(),
-                        warning: warning.clone(),
-                    })
-                });
+                // Not when what came after its check (a sheet's cut absorbed) changed its bodies:
+                // taken, they would be checked as they are now, not as its steps left them.
+                let kept_as_checked = checked_bodies
+                    .as_ref()
+                    .is_some_and(|c| c.len() == next.bodies.len() && c.iter().zip(&next.bodies).all(|(a, b)| a.same_shape(&b.body)));
+                let unchecked = recorded
+                    .filter(|steps| records && kept_as_checked && !steps.diverged && r.is_ok() && cached.is_none() && !was_refused)
+                    .map(|steps| {
+                        Arc::new(UncheckedBuild {
+                            input: before.digest(),
+                            deferred: steps.deferred,
+                            stamped: stamp_key,
+                            stamped_by,
+                            check_warning: check_warning.clone(),
+                            warning: warning.clone(),
+                        })
+                    });
                 let error = match r {
                     Ok(()) => {
                         // Copies are named after their sources through the instance transforms.

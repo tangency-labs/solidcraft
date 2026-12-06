@@ -13365,6 +13365,17 @@ fn bench_2974_counterbored_hole_pattern_with_distant_cylinders() {
     assert_eq!(lugs_work.cut_tools, plain_work.cut_tools);
 }
 
+/// Whether this machine has one core, saying that `test` is skipped there: with one core the
+/// feature checks run in line ([`super::overlap::Checks`]), and OK builds a round again rather
+/// than take its preview's build (#27101), whose check it could only run beside the evaluation.
+fn one_core(test: &str) -> bool {
+    let one = std::thread::available_parallelism().map_or(1, usize::from) < 2;
+    if one {
+        eprintln!("{test}: skipped: one core, the feature checks run in line and OK builds the round again");
+    }
+    one
+}
+
 /// `doc` with feature `name` of `kind` (as a command stores it) added at its end.
 fn with_feature(doc: &Document, name: &str, kind: serde_json::Value) -> (Document, u64) {
     let mut doc = doc.clone();
@@ -13389,6 +13400,9 @@ fn previewed(m: &Model, doc: &Document) -> Model {
 /// evaluation offered the same build, whose check has taken it, builds the round again.
 #[test]
 fn ok_takes_its_previews_round_and_only_checks_it() {
+    if one_core("ok_takes_its_previews_round_and_only_checks_it") {
+        return;
+    }
     let mut block = Document::new("rounded block");
     block
         .add_feature(
@@ -13415,11 +13429,8 @@ fn ok_takes_its_previews_round_and_only_checks_it() {
     let ok = counted(|| m.evaluate(&rounded));
     m.unprime();
     assert_eq!((ok.blends, ok.unchecked_builds_taken, m.last_recomputed), (0, 1, 0), "OK built the round again");
-    // Checked beside the evaluation, as a round it builds is (a machine with one core checks in
-    // line, and builds it).
-    if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
-        assert_eq!((ok.detached_checks, building.detached_checks), (1, 1));
-    }
+    // Checked beside the evaluation, as a round it builds is.
+    assert_eq!((ok.detached_checks, building.detached_checks), (1, 1));
     let (took, made) = (m.result(round).unwrap(), fresh.result(round).unwrap());
     assert_eq!((&took.error, &took.warning), (&made.error, &made.warning));
     assert!(took.unchecked.is_none(), "checked now");
@@ -13443,6 +13454,9 @@ fn ok_takes_its_previews_round_and_only_checks_it() {
 /// round fails with exactly the error and warning it fails with when OK builds it.
 #[test]
 fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
+    if one_core("ok_refuses_its_previews_round_with_the_words_building_it_gives") {
+        return;
+    }
     let mut imported = Document::new("refused round");
     let step: Arc<str> = kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
