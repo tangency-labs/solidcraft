@@ -40,7 +40,8 @@ fn face_centre(axis: usize, upper: bool) -> [i32; 3] {
 
 impl CellKind {
     /// Every kind, in a fixed order.
-    pub const ALL: &[CellKind] = &[CellKind::Cubic, CellKind::BodyCentred, CellKind::FaceCentred, CellKind::Octet];
+    #[cfg(test)]
+    pub(crate) const ALL: &[CellKind] = &[CellKind::Cubic, CellKind::BodyCentred, CellKind::FaceCentred, CellKind::Octet];
 
     /// The reduced template's struts, in half cell units.
     pub(crate) fn struts(self) -> Vec<HalfStrut> {

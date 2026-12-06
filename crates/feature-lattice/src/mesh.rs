@@ -46,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 use solidcraft_math::interval::Ivl;
 
 use crate::field::{BoxState, Solid};
-use crate::{LatticeError, LatticeMesh, Limits};
+use crate::{LatticeError, LatticeMesh, Limits, check_cancel};
 
 type Index = [u32; 3];
 
@@ -223,10 +223,11 @@ impl Pass<'_> {
 
 /// Checks that every edge is used twice in opposite directions and every vertex's triangles form
 /// one fan.
-fn check_closed(positions: usize, triangles: &[[u32; 3]]) -> Result<(), LatticeError> {
+fn check_closed(positions: usize, triangles: &[[u32; 3]], cancelled: &dyn Fn() -> bool) -> Result<(), LatticeError> {
     let mut edges: HashMap<(u32, u32), (u32, i32)> = HashMap::with_capacity(triangles.len() * 3 / 2);
     let mut links: Vec<Vec<(u32, u32)>> = vec![Vec::new(); positions];
     for &[a, b, c] in triangles {
+        check_cancel(cancelled)?;
         for (v, x, y) in [(a, b, c), (b, c, a), (c, a, b)] {
             links.get_mut(v as usize).ok_or_else(|| LatticeError::Topology("a triangle names a missing vertex".into()))?.push((x, y));
             let (key, sense) = if v < x { ((v, x), 1) } else { ((x, v), -1) };
@@ -235,16 +236,21 @@ fn check_closed(positions: usize, triangles: &[[u32; 3]]) -> Result<(), LatticeE
             entry.1 += sense;
         }
     }
-    if edges.values().any(|&(count, sense)| count != 2 || sense != 0) {
-        return Err(LatticeError::Topology("an edge is open or used the same way twice".into()));
+    for &(count, sense) in edges.values() {
+        check_cancel(cancelled)?;
+        if count != 2 || sense != 0 {
+            return Err(LatticeError::Topology("an edge is open or used the same way twice".into()));
+        }
     }
     for link in &links {
+        check_cancel(cancelled)?;
         if link.is_empty() {
             return Err(LatticeError::Topology("a vertex is in no triangle".into()));
         }
         // The link of a vertex: each triangle gives the edge opposite it. One fan is one cycle.
         let mut next: HashMap<u32, u32> = HashMap::with_capacity(link.len());
         for &(x, y) in link {
+            check_cancel(cancelled)?;
             if next.insert(x, y).is_some() {
                 return Err(LatticeError::Topology("a vertex joins two sheets".into()));
             }
@@ -252,6 +258,7 @@ fn check_closed(positions: usize, triangles: &[[u32; 3]]) -> Result<(), LatticeE
         let start = link.first().map(|l| l.0).unwrap_or_default();
         let (mut at, mut steps) = (start, 0usize);
         loop {
+            check_cancel(cancelled)?;
             at = *next.get(&at).ok_or_else(|| LatticeError::Topology("a vertex's fan is open".into()))?;
             steps += 1;
             if at == start || steps > link.len() {
@@ -271,7 +278,14 @@ const VOLUME_LEVELS: u32 = 1;
 /// The volume enclosure: the proved-inside volume `solid`, and the unknown cells (lower corners,
 /// side `side`) halved up to [`VOLUME_LEVELS`] times while `budget` boxes allow, each half again
 /// proved inside, outside or unknown. Returns the enclosure.
-fn volume(solid: &Solid, mut boxes: Vec<[f64; 3]>, mut side: f64, mut inside: Ivl, budget: usize) -> [f64; 2] {
+fn volume(
+    solid: &Solid,
+    mut boxes: Vec<[f64; 3]>,
+    mut side: f64,
+    mut inside: Ivl,
+    budget: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<[f64; 2], LatticeError> {
     let mut used = 0usize;
     for _ in 0..VOLUME_LEVELS {
         let more = boxes.len().saturating_mul(8);
@@ -283,6 +297,7 @@ fn volume(solid: &Solid, mut boxes: Vec<[f64; 3]>, mut side: f64, mut inside: Iv
         let child = Ivl::from(half) * Ivl::from(half) * Ivl::from(half);
         let mut next = Vec::with_capacity(boxes.len() * 4);
         for lo in boxes {
+            check_cancel(cancelled)?;
             for bits in 0..8u32 {
                 let a: [f64; 3] = std::array::from_fn(|i| if (bits >> i) & 1 == 1 { lo[i] + half } else { lo[i] });
                 let b: [f64; 3] = std::array::from_fn(|i| a[i] + half);
@@ -298,7 +313,7 @@ fn volume(solid: &Solid, mut boxes: Vec<[f64; 3]>, mut side: f64, mut inside: Iv
     }
     #[allow(clippy::cast_precision_loss)]
     let unknown = Ivl::from(side) * Ivl::from(side) * Ivl::from(side) * Ivl::from(boxes.len() as f64);
-    [inside.lo.max(0.0), (inside + unknown).hi]
+    Ok([inside.lo.max(0.0), (inside + unknown).hi])
 }
 
 /// The largest power of two at most `x` (`x` positive and normal).
@@ -366,10 +381,11 @@ fn make_grid(region: &crate::field::Region, edge: f64) -> Result<Grid, LatticeEr
 
 /// The smallest reach, up to [`MOST_REACH`], within which every unknown cell has a mixed cell;
 /// `None` when some unknown cell has none that near.
-fn reach(unknown: &[Index], mixed: &HashSet<Index>, count: u32) -> Option<u32> {
+fn reach(unknown: &[Index], mixed: &HashSet<Index>, count: u32, cancelled: &dyn Fn() -> bool) -> Result<Option<u32>, LatticeError> {
     let mut most = 0;
     for cell in unknown {
-        let near = (0..=MOST_REACH).find(|&d| {
+        check_cancel(cancelled)?;
+        let Some(near) = (0..=MOST_REACH).find(|&d| {
             let d = i64::from(d);
             (-d..=d).any(|x| {
                 (-d..=d).any(|y| {
@@ -379,13 +395,15 @@ fn reach(unknown: &[Index], mixed: &HashSet<Index>, count: u32) -> Option<u32> {
                     })
                 })
             })
-        })?;
+        }) else {
+            return Ok(None);
+        };
         most = most.max(near);
     }
-    Some(most)
+    Ok(Some(most))
 }
 
-pub(crate) fn mesh(solid: &Solid, tolerance: f64, limits: &Limits) -> Result<LatticeMesh, LatticeError> {
+pub(crate) fn mesh(solid: &Solid, tolerance: f64, limits: &Limits, cancelled: &dyn Fn() -> bool) -> Result<LatticeMesh, LatticeError> {
     let region = solid.region;
     // A smooth surface has a mixed cell next to every unknown one; a pass that finds more sizes the
     // next grid for what it found (module docs).
@@ -398,6 +416,7 @@ pub(crate) fn mesh(solid: &Solid, tolerance: f64, limits: &Limits) -> Result<Lat
         let mut unknown = Vec::new();
         let mut solid_volume = Ivl::from(0.0);
         while let Some((index, width)) = pending.pop() {
+            check_cancel(cancelled)?;
             cells += 1;
             if cells > limits.max_cells {
                 return Err(LatticeError::CellBudget { tolerance, max: limits.max_cells });
@@ -436,17 +455,25 @@ pub(crate) fn mesh(solid: &Solid, tolerance: f64, limits: &Limits) -> Result<Lat
         };
         let mut mixed = HashSet::new();
         for &cell in &unknown {
+            check_cancel(cancelled)?;
             if pass.polygonise(cell)? {
                 mixed.insert(cell);
             }
         }
-        let covered = if pass.triangles.is_empty() { None } else { reach(&unknown, &mixed, count) };
+        let covered = if pass.triangles.is_empty() { None } else { reach(&unknown, &mixed, count, cancelled)? };
         if let Some(d) = covered
             && bound(d, grid.edge) <= tolerance
         {
-            check_closed(pass.positions.len(), &pass.triangles)?;
-            let boxes: Vec<[f64; 3]> = unknown.iter().map(|&c| grid.point(c)).collect();
-            let volume = volume(solid, boxes, grid.edge, solid_volume, limits.max_cells.saturating_sub(cells));
+            check_closed(pass.positions.len(), &pass.triangles, cancelled)?;
+            let boxes = unknown
+                .iter()
+                .map(|&c| {
+                    check_cancel(cancelled)?;
+                    Ok(grid.point(c))
+                })
+                .collect::<Result<Vec<_>, LatticeError>>()?;
+            let volume = volume(solid, boxes, grid.edge, solid_volume, limits.max_cells.saturating_sub(cells), cancelled)?;
+            check_cancel(cancelled)?;
             return Ok(LatticeMesh { positions: pass.positions, triangles: pass.triangles, deviation: bound(d, grid.edge), volume, tolerance });
         }
         drop(pass);

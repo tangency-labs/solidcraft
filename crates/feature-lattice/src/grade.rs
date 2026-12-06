@@ -34,7 +34,7 @@ pub enum Grade {
 }
 
 /// The shortest distance between a linear grade's two points, in millimetres.
-pub const MIN_GRADE_LENGTH: f64 = 1e-3;
+const MIN_GRADE_LENGTH: f64 = 1e-3;
 
 impl Grade {
     /// The smallest and the largest value it takes.

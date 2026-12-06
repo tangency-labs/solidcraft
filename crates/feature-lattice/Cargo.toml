@@ -17,7 +17,6 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 # Exact rationals, to decide which side of the surface a grid point is on when rounded intervals
 # cannot (a point exactly on the surface, as round numbers give).
-num-bigint = { workspace = true }
 num-rational = { workspace = true }
 num-traits = { workspace = true }
 

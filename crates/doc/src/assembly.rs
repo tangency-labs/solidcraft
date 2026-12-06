@@ -29,6 +29,19 @@ pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
     r
 }
 
+/// Map between two placements using the already computed inverse of the destination.
+pub fn relative_placement(from: &Mat, to: &Mat, to_inverse: &Mat) -> Mat {
+    if from[..3] == to[..3] && is_placement(from) && is_placement(to) {
+        let origin = |m: &Mat| Vec3::new(m[3][0], m[3][1], m[3][2]);
+        let t = apply_vector(to_inverse, origin(from) - origin(to));
+        let mut result = IDENTITY;
+        result[3] = [t.x, t.y, t.z, 1.0];
+        result
+    } else {
+        mat_mul(to_inverse, from)
+    }
+}
+
 /// How much `m` scales a volume: the size of the determinant of its linear part (1 for a rigid
 /// placement).
 pub fn mat_volume_scale(m: &Mat) -> f64 {

@@ -189,7 +189,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|from| *from != comp)
         .map(|from| {
             let source = placed.path_transform(from, &placed.first_path(from)).unwrap_or(solidcraft_doc::IDENTITY);
-            (from, solidcraft_doc::mat_mul(&to_target, &source))
+            (from, solidcraft_doc::relative_placement(&source, &target_frame, &to_target))
         })
         .collect();
     drop(placed);

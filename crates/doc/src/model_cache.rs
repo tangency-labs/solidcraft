@@ -797,6 +797,9 @@ impl Model {
     /// save one right now (`None` when the model is ready to save or when every non-skipped
     /// feature has an error, which the caller names specifically).
     pub fn cache_skip_reason(&self, doc: &Document) -> Option<&'static str> {
+        if doc.has_lattice_features() {
+            return Some("lattice certificates are rebuilt from the design");
+        }
         if self.checking_imports() {
             return Some("an imported file's parts were still being checked (a save once the check ends keeps it)");
         }
@@ -837,6 +840,7 @@ impl Model {
             || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
             || !self.is_current(doc)
             || has_legacy_names(doc)
+            || doc.has_lattice_features()
         {
             return None;
         }
@@ -1697,6 +1701,9 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        if doc.has_lattice_features() {
+            return Err(bad("saved model: lattice certificates need reevaluation"));
+        }
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {

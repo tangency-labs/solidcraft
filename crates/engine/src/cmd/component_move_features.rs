@@ -61,14 +61,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} works on bodies that would be split between components", f.name)));
         }
     }
-    let to_dest = mat_inverse(&s.doc.component_transform(dest)).ok_or_else(|| bad(cmd, "the target component's frame is not invertible"))?;
+    let dest_frame = s.doc.component_transform(dest);
+    let to_dest = mat_inverse(&dest_frame).ok_or_else(|| bad(cmd, "the target component's frame is not invertible"))?;
     let dest_path = s.doc.first_path(dest);
     let before_errors: BTreeMap<u64, bool> = s.doc.features.iter().map(|f| (f.id, s.model.result(f.id).is_some_and(|r| r.error.is_some()))).collect();
 
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
     for old in &moved {
-        let delta = mat_mul(&to_dest, &s.doc.component_transform(old.component));
+        let from = s.doc.component_transform(old.component);
+        let delta = solidcraft_doc::relative_placement(&from, &dest_frame, &to_dest);
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
         if !is_identity(&delta) || matches!(f.kind, FeatureKind::Lattice { .. }) {

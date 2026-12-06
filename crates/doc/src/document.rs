@@ -7850,6 +7850,11 @@ impl Document {
             .or_else(|| self.resolve_feature_name(name).ok())
     }
 
+    /// Whether model caches must be rebuilt to recover lattice certificates.
+    pub fn has_lattice_features(&self) -> bool {
+        self.features.iter().any(|f| matches!(f.kind, FeatureKind::Lattice { .. }))
+    }
+
     /// The name a new feature of `base`'s kind gets (`Extrude` → `Extrude3`): the first number not taken.
     pub fn unique_name(&self, base: &str) -> String {
         // The numbers taken after `base`, gathered once: the thousandth cylinder of a design

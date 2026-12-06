@@ -3,6 +3,9 @@
 /// Why a lattice body could not be built. Each refusal names its cause.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum LatticeError {
+    /// The caller stopped the build.
+    #[error("lattice build cancelled")]
+    Cancelled,
     /// A parameter is refused.
     #[error("lattice: {0}")]
     Parameter(String),

@@ -97,6 +97,7 @@ fn a_saved_lattice_opens_as_the_same_body() {
         (points.to_vec(), triangles.to_vec())
     };
     let authored_mesh = mesh(&s);
+    assert!(s.model.saved(&s.doc).is_none());
     s.execute("file.save_as", &json!({"path": path})).unwrap();
     s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
     s.execute("file.revert_saved", &json!({})).unwrap();
@@ -104,6 +105,9 @@ fn a_saved_lattice_opens_as_the_same_body() {
     let names: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["Lattice"]);
     assert_eq!(mesh(&s), authored_mesh);
+    assert!(st.body("Lattice").unwrap().lattice.is_some());
+    let error = s.execute("mesh.convert", &json!({"body": "Lattice"})).unwrap_err().to_string();
+    assert!(error.contains("body `Lattice` is a terminal lattice"), "{error}");
     let feature = s.doc.find_feature("Core").unwrap();
     let solidcraft_doc::FeatureKind::Lattice { spec } = &feature.kind else { panic!("expected the saved lattice") };
     assert_eq!(
@@ -214,4 +218,90 @@ fn authoring_and_moving_a_graded_lattice_use_the_component_frame() {
     let e = s.execute("solid.lattice", &p).unwrap_err().to_string();
     assert!(e.contains("only be reframed by translation"), "{e}");
     assert!(s.doc.find_feature("Refused").is_none());
+}
+
+#[test]
+fn stl_refuses_a_thin_lattice_that_rounds_to_a_plane_within_tolerance() {
+    let mut s = Session::default();
+    let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    run(&mut s, json!({"fill": "cubic", "size": 4, "radius": 0.5, "min": [0, 0, 0], "max": [0.001, 0.125, 0.125], "tolerance": 0.237}));
+    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [524288, 0, 0], "move_grounded": true})).unwrap();
+    let state = s.world_state().unwrap();
+    for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+        let e = solidcraft_io::export(&state, &[], format, "Thin").unwrap_err();
+        assert!(matches!(e, solidcraft_io::IoError::LatticeStlDeviation(name) if name == "Lattice"));
+    }
+    assert!(matches!(
+        solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()),
+        Err(solidcraft_io::IoError::LatticeStlDeviation(name)) if name == "Lattice"
+    ));
+}
+
+#[test]
+fn reach_and_sketch_sections_exclude_terminal_lattice_geometry() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    let plane = solidcore_record::Plane::XY;
+    let reach = |s: &Session| solidcraft_doc::through_all_distance(&s.model.state(), &plane, 0.0, &[]).unwrap();
+    let before = reach(&s);
+    let mut p = one_cell();
+    p["min"] = json!([0, 0, 20]);
+    p["max"] = json!([4, 4, 24]);
+    run(&mut s, p);
+    assert_eq!(reach(&s), before);
+    let explicit = solidcraft_doc::through_all_distance(&s.model.state(), &plane, 0.0, &["Lattice".into()]);
+    assert!(matches!(explicit, Err(solidcraft_doc::DocError::TerminalLattice(name)) if name == "Lattice"));
+    s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 22], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    let e = s.execute("sketch.fit_curves_to_section", &json!({"body": "Lattice"})).unwrap_err().to_string();
+    assert!(e.contains("body `Lattice` is a terminal lattice"), "{e}");
+}
+
+#[test]
+fn parallel_turned_components_accept_lattice_move_and_paste() {
+    let mut s = Session::default();
+    let a = s.execute("component.create", &json!({"name": "A"})).unwrap();
+    let mut p = one_cell();
+    p["name"] = json!("Core");
+    p["grade"] = json!({"from": [0, 0, 1], "to": [0, 0, 3], "end": 0.6});
+    run(&mut s, p);
+    let b = s.execute("component.create", &json!({"name": "B", "parent": 0, "activate": false})).unwrap();
+    for (part, z) in [(&a, 0), (&b, 20)] {
+        s.execute(
+            "occurrence.move",
+            &json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "8 deg", "translate": [0, 0, z], "move_grounded": true}),
+        )
+        .unwrap();
+    }
+    s.execute("timeline.copy", &json!({"features": ["Core"]})).unwrap();
+    let pasted = s.execute("timeline.paste", &json!({"component": b["component"]})).unwrap();
+    let pasted_id = pasted["pasted"][0]["id"].as_u64().unwrap();
+    s.execute("component.move_features", &json!({"features": ["Core"], "component": b["component"]})).unwrap();
+    for f in [s.doc.find_feature("Core").unwrap(), s.doc.feature(pasted_id).unwrap()] {
+        let solidcraft_doc::FeatureKind::Lattice { spec } = f.kind else { panic!("expected a lattice") };
+        assert_eq!(f.component, b["component"].as_u64().unwrap());
+        assert!(s.model.result(f.id).unwrap().error.is_none());
+        assert!((spec.min.z + 20.0).abs() < 1e-9);
+        assert!((spec.max.z + 16.0).abs() < 1e-9);
+        let solidcraft_feature_lattice::Fill::Struts { radius: solidcraft_feature_lattice::Grade::Linear { from, to, .. }, .. } = spec.fill else {
+            panic!("expected a graded lattice")
+        };
+        assert!((from.z + 19.0).abs() < 1e-9 && (to.z + 17.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn native_component_link_refuses_to_flatten_a_lattice() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-lattice-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.sc").to_string_lossy().to_string();
+    let mut part = Session::default();
+    part.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    run(&mut part, one_cell());
+    part.execute("file.save_as", &json!({"path": path})).unwrap();
+
+    let mut assembly = Session::default();
+    let error = assembly.execute("component.insert_design", &json!({"path": path})).unwrap_err().to_string();
+    assert!(error.contains("body `Lattice` is a terminal lattice"), "{error}");
+    assert!(assembly.doc.links.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

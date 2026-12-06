@@ -1,7 +1,8 @@
 //! Contract of `solid.lattice` (`cmd/lattice.rs`).
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
+use solidcraft_derive::json;
 
 /// What fills the box.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -32,10 +33,25 @@ pub struct LatticeGradeParam {
     pub end: f64,
 }
 
+fn lattice_modes(schema: &mut Schema) {
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"properties": {"fill": {"enum": ["gyroid"]}, "radius": {"type": "null"}}},
+            {"required": ["radius"], "properties": {
+                "fill": {"enum": ["cubic", "body_centred", "face_centred", "octet"]},
+                "radius": {"type": "number"},
+                "level": {"type": "null"}
+            }}
+        ]),
+    );
+}
+
 /// Fill a box with a strut lattice or a network gyroid, as a mesh body with a proved distance to
 /// the exact surface and a proved volume. Lengths are in millimetres.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = lattice_modes)]
 pub struct LatticeParams {
     /// What fills the box.
     pub fill: LatticeFillParam,

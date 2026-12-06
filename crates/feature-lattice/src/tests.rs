@@ -335,3 +335,14 @@ fn a_spec_goes_to_json_and_back() {
     let back: LatticeSpec = serde_json::from_str(&json).unwrap();
     assert_eq!(back, spec);
 }
+
+#[test]
+fn cancellation_stops_an_in_progress_certificate() {
+    let spec = struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25);
+    let polls = std::cell::Cell::new(0);
+    let cancelled = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 12
+    };
+    assert_eq!(build_with_cancel(&spec, &Limits::default(), cancelled), Err(LatticeError::Cancelled));
+}

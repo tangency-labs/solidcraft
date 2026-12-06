@@ -12197,7 +12197,12 @@ fn through_all_side_reaches(st: &ModelState, plane: &Plane, start: f64, targets:
     let mut neg: f64 = 0.0;
     let mut pos: f64 = 0.0;
     let mut any = false;
-    for b in st.bodies.iter().filter(|b| targets.is_empty() || targets.contains(&b.name)) {
+    let automatic = targets.is_empty() || targets == ["*"];
+    for b in st.bodies.iter().filter(|b| automatic || targets.contains(&b.name)) {
+        if automatic && b.lattice.is_some() {
+            continue;
+        }
+        b.require_model_operand()?;
         let bb = b.body.exact_bounds().map_err(|e| DocError::Invalid(e.to_string()))?;
         if bb.is_empty() {
             continue;
@@ -27771,7 +27776,8 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::Lattice { spec } => {
-            let mesh = solidcraft_feature_lattice::build(spec, &solidcraft_feature_lattice::Limits::default())?;
+            let mesh =
+                solidcraft_feature_lattice::build_with_cancel(spec, &solidcraft_feature_lattice::Limits::default(), crate::progress::cancelled)?;
             let body = kernel::mesh_body(&mesh.points(), mesh.indices())?;
             let name = BodyNames::new(st).import_copy(&f.body_names, 0, "Lattice");
             let mut body = ModelBody::new(name, body, f.id);

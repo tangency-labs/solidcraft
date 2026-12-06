@@ -384,7 +384,7 @@ pub const MAX_DESIGN_BYTES: usize = 256 << 20;
 pub enum IoError {
     #[error("unsupported format `{0}` (use stl, obj, step, 3mf, glb, urdf or sc)")]
     Format(String),
-    #[error("STL placement or float encoding of terminal lattice `{0}` cannot be proved within its mesh tolerance")]
+    #[error("STL placement or float encoding of terminal lattice `{0}` cannot preserve its closed mesh within tolerance")]
     LatticeStlDeviation(String),
     #[error("nothing to export: the design has no bodies")]
     Empty,

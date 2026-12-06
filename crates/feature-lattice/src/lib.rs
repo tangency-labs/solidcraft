@@ -25,12 +25,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-pub mod cell;
+mod cell;
 mod error;
 mod exact;
-pub mod field;
+mod field;
 mod grade;
-pub mod mesh;
+mod mesh;
 mod trig;
 
 #[cfg(test)]
@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 pub use cad_values::Vec3;
 pub use cell::CellKind;
 pub use error::LatticeError;
-pub use grade::{Grade, MIN_GRADE_LENGTH};
+pub use grade::Grade;
 
 use field::{Field, Gyroid, Lattice, Region, Solid};
 
@@ -158,7 +158,8 @@ impl LatticeMesh {
             Ivl::from(linear.iter().map(row_bound).fold(0.0, f64::max)).sqrt()
         };
         let placed_bound = stretch * Ivl::from(self.deviation);
-        self.positions
+        let points: Vec<_> = self
+            .positions
             .iter()
             .map(|point| {
                 let mut encoded = [0.0; 3];
@@ -174,7 +175,30 @@ impl LatticeMesh {
                 }
                 ((placed_bound + error_squared.sqrt()).hi <= self.tolerance).then(|| Vec3::from(encoded))
             })
-            .collect()
+            .collect::<Option<_>>()?;
+        let mut seen = std::collections::HashSet::with_capacity(points.len());
+        if points.iter().any(|p| !seen.insert(p.to_f32().map(|x| (x + 0.0).to_bits()))) {
+            return None;
+        }
+        let origin = <[f64; 3]>::from(*points.first()?);
+        let mut volume = Ivl::from(0.0);
+        for &[a, b, c] in &self.triangles {
+            let [a, b, c] = [a, b, c].map(|i| points.get(i as usize).copied().map(<[f64; 3]>::from));
+            let (Some(a), Some(b), Some(c)) = (a, b, c) else { return None };
+            let u: [Ivl; 3] = std::array::from_fn(|i| Ivl::from(b[i]) - Ivl::from(a[i]));
+            let v: [Ivl; 3] = std::array::from_fn(|i| Ivl::from(c[i]) - Ivl::from(a[i]));
+            let normal: [Ivl; 3] = std::array::from_fn(|i| {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                u[j] * v[k] - u[k] * v[j]
+            });
+            if !normal.iter().any(|area| area.lo > 0.0 || area.hi < 0.0) {
+                return None;
+            }
+            for i in 0..3 {
+                volume = volume + normal[i] * (Ivl::from(a[i]) - Ivl::from(origin[i]));
+            }
+        }
+        (volume.lo > 0.0 || volume.hi < 0.0).then_some(points)
     }
 }
 
@@ -241,9 +265,23 @@ impl LatticeSpec {
 /// A refused parameter, a build past `limits`, a region too far out for the grid, a gyroid grid
 /// point that cannot be decided, or a box that holds no material ([`LatticeError`]).
 pub fn build(spec: &LatticeSpec, limits: &Limits) -> Result<LatticeMesh, LatticeError> {
+    build_with_cancel(spec, limits, || false)
+}
+
+/// Builds a lattice, stopping with [`LatticeError::Cancelled`] when the caller cancels.
+///
+/// # Errors
+///
+/// As [`build`], or cancellation.
+pub fn build_with_cancel(spec: &LatticeSpec, limits: &Limits, cancelled: impl Fn() -> bool) -> Result<LatticeMesh, LatticeError> {
+    check_cancel(&cancelled)?;
     spec.validate()?;
     if limits.max_cells == 0 || limits.max_vertices < 4 {
         return Err(LatticeError::Parameter("the limits must allow at least one cell and four vertices".into()));
     }
-    mesh::mesh(&spec.solid(), spec.tolerance, limits)
+    mesh::mesh(&spec.solid(), spec.tolerance, limits, &cancelled)
+}
+
+fn check_cancel(cancelled: &dyn Fn() -> bool) -> Result<(), LatticeError> {
+    if cancelled() { Err(LatticeError::Cancelled) } else { Ok(()) }
 }
