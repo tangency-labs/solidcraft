@@ -8442,7 +8442,24 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
                 "{degrees} degrees: vertex {p:?} is inside the bore"
             );
         }
-        counts.push(joined.counts().unwrap());
+        // Faces: the rod's top and bottom; its five neck and end sides (two neck arcs, three
+        // lines); one R6 cylinder (the rod's end round and the ring's outside are the same
+        // surface); one 4 mm bore through both; the ring's bottom; and the two slivers of the
+        // ring's top that the narrowing neck leaves uncovered, one each side: 13. Loops: one
+        // per face, plus the bore's hole in the rod's top and in the ring's bottom: 15. One
+        // shell with one through hole (genus 1), so Euler–Poincaré gives
+        // V - E + F - (L - F) = 2 (shells - genus) = 0.
+        let record = joined.to_record().unwrap().0;
+        let loops: usize = record.faces.iter().map(|f| f.loops.len()).sum();
+        let [faces, edges, vertices] = joined.counts().unwrap();
+        assert_eq!(faces, 13, "{degrees} degrees: faces");
+        assert_eq!(loops, 15, "{degrees} degrees: loops");
+        assert_eq!(
+            vertices + 2 * faces,
+            edges + loops,
+            "{degrees} degrees: V - E + 2F - L must be 0"
+        );
+        counts.push([faces, edges, vertices]);
     }
     // Turning the outline about the bore's axis changes no face, edge or vertex.
     assert_eq!(
