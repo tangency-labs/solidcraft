@@ -233,11 +233,17 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
     let mut metal = body("Retained metal support", mfaces, [158, 160, 169]);
     let finish = OpaqueSurface::new(Vec3::new(0.52, 0.53, 0.55), 1., 0.53, 1.5)?;
     metal.surface = Some(finish);
-    let matte = body(
-        "Measured receiver",
-        plane(0., 2.).map(|row| row.map(|p| p + center)),
-        [210; 3],
-    );
+    let split = probe
+        .get("split_receivers")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let matte = |name, scale, shift| {
+        body(
+            name,
+            plane(0., 2.).map(|row| row.map(|p| Vec3::new(p.x * scale + shift, p.y, p.z) + center)),
+            [210; 3],
+        )
+    };
     let reference = [
         [471.0, 2.32, 3.10],
         [496.0, 2.36, 3.19],
@@ -258,7 +264,18 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
             provided.as_deref().unwrap_or(&reference),
         )?,
     };
-    let meshes = vec![glass, metal, matte];
+    let mut meshes = vec![glass, metal];
+    let receiver_names = if split {
+        meshes.push(matte("Left retained receiver", 0.5, -1.0));
+        meshes.push(matte("Right retained receiver", 0.5, 1.0));
+        vec![
+            "Left retained receiver".into(),
+            "Right retained receiver".into(),
+        ]
+    } else {
+        meshes.push(matte("Measured receiver", 1.0, 0.0));
+        vec!["Measured receiver".into()]
+    };
     let bounds = meshes
         .iter()
         .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
@@ -320,8 +337,8 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         );
         return Ok(());
     }
-    let host = wavefront::tiled_delta_mesh_witness_host(
-        "Measured receiver".into(),
+    let host = wavefront::tiled_delta_mesh_receivers_host(
+        receiver_names,
         Some(pair),
         probe["scout"]
             .as_array()
@@ -650,17 +667,129 @@ fn run_mixed_finite_rig(out: &Path) -> R<()> {
     Ok(())
 }
 
+fn run_multiple_receivers(out: &Path) -> R<()> {
+    let (width, height) = (40, 20);
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":width,"height":height,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[0.0,0.0,-22.0],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,
+                  "distance":5.0,"fov":0.6}
+    }))?;
+    let o: JobOptions = serde_json::from_value(json!({
+        "seed":473,"samples":1,"max_depth":6,"linear_exr":true,
+        "lighting":{"environment":[0,0,0],"punctual_lights":[{
+            "position_mm":[2.0,1.1,28.0],"color":[1.0,1.0,1.0],
+            "intensity":54.0,"reference_distance_mm":4.0,"minimum_distance_mm":0.1
+        }]}
+    }))?;
+    let mut scene = scene(1, None, false)?;
+    // Red plane and independently tessellated, tilted green plane.
+    let red = body(
+        "red receiver",
+        plane(0., 0.9).map(|t| t.map(|p| p + Vec3::new(-1.5, 0., -22.))),
+        [255, 0, 0],
+    );
+    let green = body(
+        "green receiver",
+        plane(0., 0.9)
+            .into_iter()
+            .flat_map(subdivide)
+            .map(|t| t.map(|p| Vec3::new(p.x + 1.5, p.y, -22.0 + 0.25 * p.x))),
+        [0, 255, 0],
+    );
+    scene.meshes.truncate(1);
+    scene.meshes.extend([red, green]);
+    scene.bounds = scene
+        .meshes
+        .iter()
+        .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
+    let modes = [
+        ("red", vec!["red receiver"]),
+        ("green", vec!["green receiver"]),
+        ("both", vec!["red receiver", "green receiver"]),
+        ("reversed", vec!["green receiver", "red receiver"]),
+    ];
+    let mut frames = Vec::new();
+    for (i, (label, names)) in modes.into_iter().enumerate() {
+        let host = wavefront::tiled_delta_mesh_receivers_host(
+            names.into_iter().map(str::to_owned).collect(),
+            None,
+            None,
+        )?;
+        let mut captured = scene.clone();
+        if i == 3 {
+            captured.meshes.reverse();
+        }
+        frames.push(submit(
+            &host,
+            out,
+            label,
+            450 + i as u64,
+            captured,
+            &req,
+            o,
+        )?);
+    }
+    let stride = 8 + width * 16;
+    let data = frames
+        .iter()
+        .map(|f| f[f.len() - height * stride..].chunks_exact(stride))
+        .collect::<Vec<_>>();
+    let mut red_count = 0;
+    let mut green_count = 0;
+    let mut error = 0.0_f32;
+    for (((a, b), c), d) in data[0]
+        .clone()
+        .zip(data[1].clone())
+        .zip(data[2].clone())
+        .zip(data[3].clone())
+    {
+        for j in width..4 * width {
+            let at =
+                |row: &[u8]| f32::from_le_bytes(row[8 + j * 4..12 + j * 4].try_into().unwrap());
+            error = error
+                .max((at(c) - at(a) - at(b)).abs())
+                .max((at(c) - at(d)).abs());
+            if j >= 3 * width && at(a) > 0.0 {
+                red_count += 1;
+            }
+            if j >= 2 * width && j < 3 * width && at(b) > 0.0 {
+                green_count += 1;
+            }
+        }
+    }
+    assert!(
+        red_count > 20 && green_count > 20 && error < 2e-6,
+        "wrong packed receiver ownership: red {red_count}, green {green_count}, max residual {error}"
+    );
+    println!(
+        "MULTIPLE_RECEIVERS red {red_count}, tilted green {green_count}, max linear residual {error}"
+    );
+    let duplicate = wavefront::tiled_delta_mesh_receivers_host(
+        vec!["red receiver".into(), "red receiver".into()],
+        None,
+        None,
+    )?;
+    let bad = duplicate.prepare_submission(scene, req, o, None, CancelToken::default());
+    assert!(matches!(bad,Err(e) if e.message.contains("unique bounded matte")));
+    Ok(())
+}
+
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !matches!(args.len(), 1 | 2 | 4 | 5)
         || (args.len() == 2
-            && !["--two-roots", "--punctual-rig", "--mixed-finite-rig"]
-                .iter()
-                .any(|mode| args[1] == *mode))
+            && ![
+                "--two-roots",
+                "--punctual-rig",
+                "--mixed-finite-rig",
+                "--multiple-receivers",
+            ]
+            .iter()
+            .any(|mode| args[1] == *mode))
         || (args.len() == 5 && args[4] != "--admission-only")
     {
         return Err(
-            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | --mixed-finite-rig | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
+            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | --mixed-finite-rig | --multiple-receivers | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
                 .into(),
         );
     }
@@ -671,6 +800,8 @@ fn main() -> R<()> {
             run_punctual_rig(out)
         } else if args[1] == "--mixed-finite-rig" {
             run_mixed_finite_rig(out)
+        } else if args[1] == "--multiple-receivers" {
+            run_multiple_receivers(out)
         } else {
             run_spotlight_roots(out)
         };

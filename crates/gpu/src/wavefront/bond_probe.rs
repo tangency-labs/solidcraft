@@ -328,6 +328,7 @@ fn fill(
             normals[0][0] = (i + 1) as f32; // trace-only receipt, ignored by the transport for this diagnostic
             Triangle {
                 capture_index: 0,
+                delta_receiver: false,
                 occurrence,
                 ggx_alpha: 0.,
                 dielectric_f0: 0.,
@@ -549,7 +550,7 @@ fn probe(
         mesh: true,
         straight_shadow: false,
         physical_area_shadow: false,
-        delta_witness_receiver: None,
+        delta_witness_active: false,
         delta_witness_aim: None,
         finite_slab: false,
         authored_large: false,

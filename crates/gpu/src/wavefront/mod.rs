@@ -20,7 +20,7 @@ mod core;
 mod film;
 mod hdr_environment;
 #[doc(hidden)]
-pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host};
+pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host, tiled_delta_mesh_receivers_host};
 #[doc(hidden)]
 pub use tile_capture::{CompletedTileCapture, TileCaptureAudit};
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
@@ -1034,7 +1034,7 @@ struct OpticalVolume {
     // Keep the saved shadow intent, but do not switch on the legacy
     // unbent visibility approximation for the area-light path estimator.
     physical_area_shadow: bool,
-    delta_witness_receiver: Option<u32>,
+    delta_witness_active: bool,
     delta_witness_aim: Option<V3>,
     finite_slab: bool,
     authored_large: bool,
@@ -1184,7 +1184,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         mesh,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
         physical_area_shadow: false,
-        delta_witness_receiver: None,
+        delta_witness_active: false,
         delta_witness_aim: None,
         finite_slab,
         authored_large,
@@ -1322,6 +1322,7 @@ fn lower_scene_profile_finish(
             }
             triangles.push(Triangle {
                 capture_index: 0,
+                delta_receiver: false,
                 occurrence,
                 ggx_alpha: finish.ggx_alpha,
                 dielectric_f0: finish.dielectric_f0,
@@ -1733,7 +1734,7 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
     let curved_slot = glass.iter().position(|g| g.curved_opaque_occurrence.is_some())
         .map_or(0, |i| i as u32 + 1);
-    let receiver = glass.iter().find_map(|g| g.delta_witness_receiver).unwrap_or(0);
+    let receiver = u32::from(glass.iter().any(|g| g.delta_witness_active));
     for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,receiver] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }

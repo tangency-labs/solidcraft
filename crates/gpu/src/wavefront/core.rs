@@ -32,6 +32,9 @@ const DELTA_SCOUT_BATCHES: u32 = (11 + 2 * DELTA_SCOUT_PER_ENDPOINT).div_ceil(DE
 
 pub(super) const LIGHT_CAP: usize = 16;
 pub(super) const TRIANGLE_BYTES: u64 = 144;
+// Shared ABI with DELTA_RECEIVER_TAG in wavefront.wgsl. The bonded
+// diagnostic reserves -1 and positive indices, not this opt-in tag.
+const DELTA_RECEIVER_TAG: f32 = -2.0;
 pub(super) const PATH_BYTES: u64 = 11 * 16;
 pub(super) const PATH_EXTRA_BYTES: u64 = PATH_BYTES - 144;
 pub(super) const NODE_BYTES: u64 = 32;
@@ -49,6 +52,7 @@ pub(super) struct Studio {
 #[derive(Clone, Copy)]
 pub(super) struct Triangle {
     pub(super) capture_index: u32, // CPU layout permutation; never serialized
+    pub(super) delta_receiver: bool, // opt-in receiver membership travels with the BVH permutation
     pub(super) occurrence: u32,
     pub(super) ggx_alpha: f32,
     pub(super) dielectric_f0: f32,
@@ -154,7 +158,7 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
             vec4(&mut geom, n, match index {
                 0 => t.dielectric_f0,
                 1 => f32::from(u8::from(t.passive_stage)),
-                _ => 0.0,
+                _ => if t.delta_receiver { DELTA_RECEIVER_TAG } else { 0.0 },
             });
         }
         words(&mut geom, t.optics_or_coat);
@@ -168,6 +172,9 @@ pub(super) fn pack_bonded_layout(
     mut triangles: Vec<Triangle>,
     pairs: &[contact_layout::ContactPair],
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<[u32; 4]>)> {
+    if triangles.iter().any(|t| t.delta_receiver) {
+        return Err("bonded sidecar and delta receiver annotations cannot share the same packed lane".into());
+    }
     let n=triangles.len();
     u32::try_from(n)?;
     for (i, t) in triangles.iter_mut().enumerate() {
@@ -319,6 +326,7 @@ mod layout_tests {
     fn tri(i: u32) -> Triangle {
         let x = (i / 3) as f32;
         Triangle {
+            delta_receiver: false,
             capture_index: 0,
             occurrence: i + 1,
             ggx_alpha: 0.0,
@@ -352,6 +360,30 @@ mod layout_tests {
         assert_eq!(s.layout_hits, 1);
         assert_eq!(s.triangle_records_packed, 102);
     }
+    #[test]
+    fn cached_layout_reapplies_the_receiver_tag_after_its_permutation() {
+        let cache = LayoutCache::default();
+        let base: Vec<_> = (0..64).rev().map(tri).collect();
+        let mut tagged = base.clone();
+        let occurrence = tagged[25].occurrence as f32;
+        tagged[25].delta_receiver = true;
+        let plain = cache.pack(base, true).unwrap();
+        let reuses = cache.pack(tagged.clone(), true).unwrap();
+        assert_eq!(reuses, pack(tagged).unwrap());
+        assert_eq!(plain.1, reuses.1);
+        let read = |r: &[u8], at| f32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+        for tri in plain.0.chunks_exact(TRIANGLE_BYTES as usize) {
+            assert_eq!(read(tri, 124), 0.);
+        }
+        let mut tagged_count = 0;
+        for tri in reuses.0.chunks_exact(TRIANGLE_BYTES as usize) {
+            let yes = read(tri, 12) == occurrence;
+            assert_eq!(read(tri, 124), if yes { DELTA_RECEIVER_TAG } else { 0. });
+            tagged_count += usize::from(yes);
+        }
+        assert_eq!(tagged_count, 1);
+    }
+
     #[test]
     fn key_keeps_bitwise_geometry_occurrence_and_capture_order() {
         let cache = LayoutCache::default();

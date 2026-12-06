@@ -77,7 +77,7 @@ enum TiledOptics {
     #[default]
     Existing,
     RectangularPaths { contact: Option<CurvedContactPair> },
-    DeltaMeshWitness { receiver: String, contact: Option<CurvedContactPair>, scout: Option<Vec3> },
+    DeltaMeshWitness { receivers: Vec<String>, contact: Option<CurvedContactPair>, scout: Option<Vec3> },
 }
 impl TiledOptics {
     fn contact(&self) -> Option<&CurvedContactPair> {
@@ -87,11 +87,11 @@ impl TiledOptics {
         }
     }
 
-    fn prepare_lighting(&self, scene: &ProductScene, glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3, origin: Vec3) -> Result<()> {
+    fn prepare_lighting(&self, scene: &ProductScene, glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u32>> {
         match self {
-            Self::Existing => Ok(()),
-            Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb),
-            Self::DeltaMeshWitness { receiver, scout, .. } => {
+            Self::Existing => Ok(Vec::new()),
+            Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb).map(|()| Vec::new()),
+            Self::DeltaMeshWitness { receivers, scout, .. } => {
                 let [shell] = glass else { return Err(invalid("Penumbra delta witness requires one glass mesh")); };
                 let sources = studio.lights.iter().filter(|l| matches!(l, Light::Punctual { .. })).count();
                 let has_panel = studio.lights.iter().any(|l| matches!(l, Light::Rectangle { .. }));
@@ -105,29 +105,7 @@ impl TiledOptics {
                 {
                     return Err(invalid("Penumbra delta witness requires polished nondispersive glass and one to eight point/spot lights above it; bounded rectangles can use ordinary transport"));
                 }
-                let mut selected=scene.meshes.iter().enumerate().filter(|(_,body)| &body.name==receiver);
-                let (i, body)=selected.next().ok_or_else(|| scene_error("Penumbra delta witness receiver is missing"))?;
-                let bounds=body.mesh.bounds();
-                if selected.next().is_some() || !body.faces.is_empty() || body.transmission.is_some()
-                    || body.surface.is_some() || body.mesh.triangles.len()!=2
-                    || bounds.min.z!=bounds.max.z || bounded(bounds.max-origin)?[2]>=shell.lo[2]-0.01 {
-                    return Err(scene_error("Penumbra delta witness requires one named plain matte planar receiver below the glass"));
-                }
-                let receiver_z=bounded(bounds.max-origin)?[2];
-                if studio.lights.iter().any(|light| matches!(light, Light::Punctual { position, minimum_sq, .. }
-                    if (position[2]-receiver_z).powi(2) <= *minimum_sq)) {
-                    return Err(scene_error("Penumbra delta witness receiver lies within the light minimum-distance bound"));
-                }
-                // Synthetic receiver faces must really be planar and point up;
-                // do not infer winding from the choice of camera.
-                for row in &body.mesh.triangles {
-                    let vertex=|k:u32| body.mesh.positions.get(k as usize).copied()
-                        .ok_or_else(|| scene_error("invalid delta receiver vertex"));
-                    let (a,b,c)=(vertex(row[0])?,vertex(row[1])?,vertex(row[2])?);
-                    if (b-a).cross(c-a).z<=0.0 {
-                        return Err(scene_error("Penumbra delta witness receiver must face +Z"));
-                    }
-                }
+                let receiver_ids = resolve_delta_receivers(scene, receivers, studio, shell.lo[2], origin, cancel)?;
                 if let Some(scout) = scout {
                     let local=bounded(*scout-origin)?;
                     if (0..3).any(|axis| local[axis]<shell.lo[axis]-0.001 || local[axis]>shell.hi[axis]+0.001) {
@@ -136,11 +114,49 @@ impl TiledOptics {
                     shell.delta_witness_aim=Some(local);
                 }
                 shell.physical_area_shadow=true; // no legacy straight-shadow approximation
-                shell.delta_witness_receiver=Some(u32::try_from(i+1).map_err(|_| scene_error("invalid delta receiver identity"))?);
-                Ok(())
+                shell.delta_witness_active=true;
+                Ok(receiver_ids)
             }
         }
     }
+}
+
+const MAX_DELTA_RECEIVERS: usize = 64;
+const MAX_DELTA_RECEIVER_FACETS: usize = 16_384;
+
+fn resolve_delta_receivers(
+    scene: &ProductScene, receivers: &[String], studio: &Studio, shell_base_z: f32, origin: Vec3, cancel: &CancelToken,
+) -> Result<Vec<u32>> {
+    if receivers.is_empty() || receivers.len() > MAX_DELTA_RECEIVERS {
+        return Err(invalid("Penumbra delta witness needs one to 64 matte receivers"));
+    }
+    let mut ids = Vec::with_capacity(receivers.len());
+    let mut facets = 0usize;
+    for name in receivers {
+        cancel.check()?;
+        let mut selected = scene.meshes.iter().enumerate().filter(|(_,body)| &body.name == name);
+        let (i, body) = selected.next().ok_or_else(|| scene_error("Penumbra delta witness receiver is missing"))?;
+        let id = u32::try_from(i+1).map_err(|_| scene_error("invalid delta receiver identity"))?;
+        let bounds = body.mesh.bounds();
+        let receiver_top = bounded(bounds.max-origin)?[2];
+        facets = facets.saturating_add(body.mesh.triangles.len());
+        if selected.next().is_some() || ids.contains(&id) || !body.faces.is_empty()
+            || body.transmission.is_some() || body.surface.is_some() || body.opacity != 1.0
+            || body.mesh.triangles.is_empty() || facets > MAX_DELTA_RECEIVER_FACETS
+            || receiver_top >= shell_base_z-0.01
+        {
+            return Err(scene_error("Penumbra delta receivers must be unique bounded matte meshes below the glass"));
+        }
+        if studio.lights.iter().any(|light| matches!(light, Light::Punctual { position, minimum_sq, .. }
+            if (position[2]-receiver_top).powi(2) <= *minimum_sq)) {
+            return Err(scene_error("Penumbra delta witness receiver lies within the light minimum-distance bound"));
+        }
+        // Actual facet normals are computed on the GPU; no implicit +Z
+        // normal or assumption that a receiver is one planar quad.
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 const DEFAULT_TILE: [u32; 2] = [256, 128];
@@ -399,9 +415,9 @@ fn prepare_trace_inputs(
         &executor.gpu,
     )?;
     let mut glass = optical_volumes_at(scene, tile_request, options, executor.workload, origin)?;
-    optics.prepare_lighting(scene, &mut glass, &studio, rgb, origin)?;
+    let delta_receivers = optics.prepare_lighting(scene, &mut glass, &studio, rgb, origin, cancel)?;
     let curved_contact = optics.contact();
-    let geometry = lower_scene_profile_finish(
+    let mut geometry = lower_scene_profile_finish(
         scene,
         origin,
         limits.triangles as usize,
@@ -412,6 +428,14 @@ fn prepare_trace_inputs(
         layered_metallic,
         opaque_packing_loss,
     )?;
+    if !delta_receivers.is_empty() {
+        for chunk in geometry.chunks_mut(1024) {
+            cancel.check()?;
+            for t in chunk {
+                t.delta_receiver = delta_receivers.binary_search(&t.occurrence).is_ok();
+            }
+        }
+    }
     if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
         let certified = curved_contact.map(|contact| contact.certify(scene, &geometry, &mut glass, origin, cancel)).transpose()?;
         retained_separation::validate(&geometry, &glass, scene.meshes.len(), certified, cancel)?;
@@ -594,7 +618,14 @@ pub fn tiled_final_host_with_rectangular_glass() -> Result<ImageHost> {
 /// keep their standard transport. This is not the default renderer.
 #[doc(hidden)]
 pub fn tiled_delta_mesh_witness_host(receiver: String, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {
-    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receiver, contact, scout })
+    tiled_delta_mesh_receivers_host(vec![receiver], contact, scout)
+}
+
+/// Opt-in all-in-one witness for multiple bounded matte receivers.
+/// Other opaque objects still participate in visibility.
+#[doc(hidden)]
+pub fn tiled_delta_mesh_receivers_host(receivers: Vec<String>, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receivers, contact, scout })
 }
 
 fn select_rectangular_transport(glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3) -> Result<()> {

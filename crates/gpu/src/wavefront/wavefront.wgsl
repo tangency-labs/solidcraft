@@ -1706,6 +1706,15 @@ const DELTA_SCOUT_PER_ENDPOINT: u32 = 0u;
 fn delta_cached_pair(i:u32)->vec2<u32> {return vec2(MISS);}
 fn delta_cache_ready()->bool {return true;}
 
+fn delta_receiver_normal(t:Triangle)->vec3<f32> {
+    return normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+}
+// Must match the packed triangle lane in core.rs.
+const DELTA_RECEIVER_TAG:f32=-2.0;
+fn is_delta_receiver(t:Triangle,view:vec3<f32>)->bool {
+    return t.nc.w==DELTA_RECEIVER_TAG && dot(delta_receiver_normal(t),view)>0.0;
+}
+
 @compute @workgroup_size(64)
 fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     if !DELTA_MESH_WITNESS || id.x>=atomicLoad(&incoming.size){return;}
@@ -1713,7 +1722,10 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     var ray=rays[i];
     let receiver=ray.state.y;
     if ray.shadow.w==1.0 || ray.medium.w!=0.0 || ray.state.w!=0u
-        || receiver>=arrayLength(&triangles) || triangles[receiver].a.w!=f32(camera.optical_upper.w) {return;}
+        || receiver>=arrayLength(&triangles) {return;}
+    let receiver_face=triangles[receiver];
+    if !is_delta_receiver(receiver_face,-ray.d.xyz) {return;}
+    let receiver_normal=delta_receiver_normal(receiver_face);
     let glass=camera.optical[0];
     let light_index=u32(ray.shadow_origin.z);
     let lamp=studio.lights[light_index];
@@ -1765,7 +1777,7 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
         let path=delta_mesh_verify_pair(p,source,glass.attenuation_ior.w,glass.lo.w,receiver,pair);
         if !path.valid {continue;}
         let cone=select(1.0,smoothstep(lamp.v.y,lamp.v.z,dot(lamp.u.xyz,-path.w)),lamp.v.w>0.0);
-        let receiver_cosine=max(0.0,path.u.z);
+        let receiver_cosine=max(0.0,dot(receiver_normal,path.u));
         // Geometric validity alone is insufficient: a narrower spotlight
         // can illuminate another stationary path but not this one.
         if !(cone>0.0 && receiver_cosine>0.0) {continue;}
@@ -2021,7 +2033,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         rays[i]=ray;return;
     }
-    if DELTA_MESH_WITNESS && t.a.w==f32(camera.optical_upper.w) {
+    if DELTA_MESH_WITNESS && is_delta_receiver(t,-ray.d.xyz) {
         let direct=ray.shadow.xyz;
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*(direct/PI),ray.value.w);
         ray.shadow=vec4(0.0);
