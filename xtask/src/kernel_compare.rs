@@ -31,6 +31,18 @@ fn load(dir: &Path) -> Result<Run, String> {
     Ok(Run { kernel, cases })
 }
 
+/// A case's relative volume and area error against its own answer: the largest of
+/// `|got - want| / max(|want|, 1)` over its `volume_mm3` and `area_mm2` checks (the scale the rig
+/// grades them on). `None` when it has neither.
+fn measure_error(r: &Value) -> Option<f64> {
+    let checks = r["checks"].as_array()?;
+    let errors = checks.iter().filter(|c| matches!(c["check"].as_str(), Some("volume_mm3" | "area_mm2"))).filter_map(|c| {
+        let (got, want) = (c["got"].as_f64()?, c["want"].as_f64()?);
+        Some((got - want).abs() / want.abs().max(1.0))
+    });
+    errors.reduce(f64::max)
+}
+
 /// How a case ended, as the table counts it.
 fn bucket(status: &str) -> &'static str {
     match status {
@@ -81,7 +93,8 @@ fn table(runs: &[Run]) -> Value {
                     let passing: Vec<&Value> = passing.collect();
                     let seconds = median(passing.iter().filter_map(|r| r["seconds"].as_f64()).collect());
                     let worst = passing.iter().filter_map(|r| r["worst_tolerance"].as_f64()).reduce(f64::max);
-                    json!({"kernel": run.kernel, "counts": counts, "median_seconds": seconds, "worst_tolerance": worst})
+                    let error = passing.iter().filter_map(|r| measure_error(r)).reduce(f64::max);
+                    json!({"kernel": run.kernel, "counts": counts, "median_seconds": seconds, "worst_tolerance": worst, "worst_measure_error": error})
                 })
                 .collect();
             let differ: Vec<Value> = paths
@@ -95,16 +108,23 @@ fn table(runs: &[Run]) -> Value {
                     json!({"case": p, "runs": each})
                 })
                 .collect();
-            // A pass on another kernel holding a larger tolerance than the reference's pass of the
-            // same case: never routed (§8's accuracy gate).
-            let tolerance = |run: &Run, p: &str| run.cases.get(p).filter(|r| r["status"] == "pass").and_then(|r| r["worst_tolerance"].as_f64());
+            // A pass on another kernel less accurate than the reference's pass of the same case (a
+            // larger tolerance carried, or a larger volume or area error): never routed (§8's
+            // accuracy gate).
+            let pass = |run: &Run, p: &str| run.cases.get(p).filter(|r| r["status"] == "pass").cloned();
             let looser: Vec<Value> = paths
                 .iter()
                 .flat_map(|p| {
-                    let reference = tolerance(&runs[0], p);
-                    runs.iter().skip(1).filter_map(move |run| match (reference, tolerance(run, p)) {
-                        (Some(a), Some(b)) if b > a * (1.0 + 1e-9) => Some(json!({"case": p, "kernel": run.kernel, "tolerance": b, "reference": a})),
-                        _ => None,
+                    let reference = pass(&runs[0], p);
+                    runs.iter().skip(1).filter_map(move |run| {
+                        let (a, b) = (reference.as_ref()?, pass(run, p)?);
+                        let worse = |x: Option<f64>, y: Option<f64>, slack: f64| matches!((x, y), (Some(x), Some(y)) if y > x * (1.0 + 1e-9) + slack);
+                        let tolerance = worse(a["worst_tolerance"].as_f64(), b["worst_tolerance"].as_f64(), 0.0);
+                        let error = worse(measure_error(a), measure_error(&b), 1e-12);
+                        (tolerance || error).then(|| {
+                            json!({"case": p, "kernel": run.kernel, "tolerance": b["worst_tolerance"], "reference": a["worst_tolerance"],
+                                   "error": measure_error(&b), "reference_error": measure_error(a)})
+                        })
                     })
                 })
                 .collect();
@@ -120,7 +140,7 @@ fn markdown(t: &Value) -> String {
     let mut out =
         String::from("# Kernel comparison\n\nThe kernel rig's cases on each kernel (`cargo xtask kernel-compare`), the first the reference.\n");
     out.push_str(
-        "Each kernel's column: pass / refused / failed / fell back, the median seconds of its passing cases, and the largest tolerance they carry.\n\n| Area | Cases |",
+        "Each kernel's column: pass / refused / failed / fell back, the median seconds of its passing cases, the largest tolerance they carry, and their largest relative volume or area error.\n\n| Area | Cases |",
     );
     for k in &kernels {
         out.push_str(&format!(" {k} |"));
@@ -135,7 +155,8 @@ fn markdown(t: &Value) -> String {
             let n = |b: &str| col["counts"][b].as_u64().unwrap_or(0);
             let secs = col["median_seconds"].as_f64().map_or_else(|| "-".to_string(), |s| format!("{s:.3} s"));
             let tol = col["worst_tolerance"].as_f64().map_or_else(|| "-".to_string(), |t| format!("{t:.1e} mm"));
-            out.push_str(&format!(" {} / {} / {} / {}, {secs}, {tol} |", n("pass"), n("refused"), n("failed"), n("fell back")));
+            let err = col["worst_measure_error"].as_f64().map_or_else(|| "-".to_string(), |e| format!("{e:.1e}"));
+            out.push_str(&format!(" {} / {} / {} / {}, {secs}, {tol}, {err} |", n("pass"), n("refused"), n("failed"), n("fell back")));
         }
         let count = |key: &str| a[key].as_array().map_or(0, Vec::len);
         out.push_str(&format!(" {} | {} |\n", count("looser"), count("differ")));
@@ -148,12 +169,16 @@ fn markdown(t: &Value) -> String {
         }
         out.push_str(&format!("\n## {}\n\n", a["area"].as_str().unwrap_or("?")));
         for l in &looser {
+            let pair = |x: &Value, y: &Value, unit: &str| match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) => format!("{x:.1e}{unit} against {y:.1e}{unit}"),
+                _ => "-".to_string(),
+            };
             out.push_str(&format!(
-                "- `{}`: looser on {}: {:.1e} mm against {:.1e} mm\n",
+                "- `{}`: looser on {}: tolerance {}, volume/area error {}\n",
                 l["case"].as_str().unwrap_or("?"),
                 l["kernel"].as_str().unwrap_or("?"),
-                l["tolerance"].as_f64().unwrap_or(0.0),
-                l["reference"].as_f64().unwrap_or(0.0)
+                pair(&l["tolerance"], &l["reference"], " mm"),
+                pair(&l["error"], &l["reference_error"], "")
             ));
         }
         for d in &differ {
@@ -222,10 +247,25 @@ mod tests {
         assert_eq!(fillets["differ"].as_array().map(Vec::len), Some(1));
         assert_eq!(fillets["differ"][0]["case"], "fillets/b");
         assert_eq!(t["areas"][0]["differ"].as_array().map(Vec::len), Some(0));
-        assert_eq!(fillets["looser"], json!([{"case": "fillets/a", "kernel": "probe", "tolerance": 1e-7, "reference": 1e-9}]));
+        assert_eq!(fillets["looser"].as_array().map(Vec::len), Some(1));
+        assert_eq!((fillets["looser"][0]["case"].as_str(), fillets["looser"][0]["tolerance"].as_f64()), (Some("fillets/a"), Some(1e-7)));
         let md = markdown(&t);
-        assert!(md.contains("| fillets | 2 | 2 / 0 / 0 / 0, 2.000 s, 1.0e-9 mm | 1 / 0 / 0 / 1, 2.000 s, 1.0e-7 mm | 1 | 1 |"), "{md}");
-        assert!(md.contains("- `fillets/a`: looser on probe: 1.0e-7 mm against 1.0e-9 mm"), "{md}");
+        assert!(md.contains("| fillets | 2 | 2 / 0 / 0 / 0, 2.000 s, 1.0e-9 mm, - | 1 / 0 / 0 / 1, 2.000 s, 1.0e-7 mm, - | 1 | 1 |"), "{md}");
+        assert!(md.contains("- `fillets/a`: looser on probe: tolerance 1.0e-7 mm against 1.0e-9 mm, volume/area error -"), "{md}");
+        // A pass whose volume is further from the case's answer than the reference's is looser
+        // too: 1% off against 0.1%.
+        let volume = |got: f64| json!([{"check": "volume_mm3", "got": got, "want": 1000.0, "ok": true}]);
+        let mut solidcore = run_of("solidcore", &[("solids/v", "pass", 1.0)]);
+        let mut other = run_of("other", &[("solids/v", "pass", 1.0)]);
+        for (run, got) in [(&mut solidcore, 1001.0), (&mut other, 1010.0)] {
+            if let Some(v) = run.cases.get_mut("solids/v") {
+                v["checks"] = volume(got);
+            }
+        }
+        assert_eq!(measure_error(&other.cases["solids/v"]), Some(0.01));
+        let t = table(&[solidcore, other]);
+        assert_eq!(t["areas"][0]["looser"][0]["error"].as_f64(), Some(0.01));
+        assert_eq!(t["areas"][0]["runs"][1]["worst_measure_error"].as_f64(), Some(0.01));
         assert!(md.contains("- `fillets/b`: solidcore: pass; probe: fallback"), "{md}");
     }
 }
