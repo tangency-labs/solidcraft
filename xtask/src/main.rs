@@ -8,6 +8,7 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod document_icons;
 mod drawing_corpus;
 mod drawing_standards;
 mod external_corpus;
@@ -69,6 +70,8 @@ commands:
   package-includes check compile-time includes stay inside their package
   assets          check that every non-code asset file is attributed in ATTRIBUTION.md
   app-icons       regenerate shared app-icon exports for Linux, FreeBSD and Windows
+  document-icons  regenerate the Part, Assembly, Drawing and Drawing Template file icons' exports
+                  (Linux, FreeBSD, Windows, macOS) from assets/icons/documents/source
   icons           validate UI icon standards, discovery and review-tool behavior (Python 3.11+)
   plugin-examples [--run]
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
@@ -247,6 +250,7 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
+        Some("document-icons") => document_icons::run(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),

@@ -1988,7 +1988,13 @@ fn check_recipe_shard(shard: usize) {
             }
         }
         if bless {
-            std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&recipes).unwrap())).unwrap();
+            // Write beside the file and rename over it, so another shard reading the
+            // recipes meanwhile sees the old file or the new one, never half of one. The
+            // process id keeps two blessing runs from sharing a staging file, and
+            // `recipe_files` skips the `.json.<pid>.tmp` name.
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&recipes).unwrap())).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
         }
     }
     assert!(

@@ -886,11 +886,11 @@ mod tests {
         app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
     }
 
-    /// A template saved as `.scdwg` names the file, and a design's name in the wait for an
+    /// A template saved as `.scdwgt` names the file, and a design's name in the wait for an
     /// assembly's links is its name: neither is an engine sentence, so both stay as they are in German.
     #[cfg(unix)]
     #[test]
-    fn rt_german_template_saved_as_scdwg_keeps_a_stitch_diagnostic_file_name() {
+    fn rt_german_template_saved_as_scdwgt_keeps_a_stitch_diagnostic_file_name() {
         crate::i18n::install();
         let _language = solidcraft_ui_text::scope("de");
         let sentence = "Stitch result `A` remains open (boundary edges: 2).";
@@ -898,12 +898,12 @@ mod tests {
         assert_ne!(stitch, sentence);
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = "de".into();
-        let file = format!("{sentence}scdwg");
+        let file = format!("{sentence}scdwgt");
         let path = h.dir.join(&file).to_string_lossy().into_owned();
         h.app.finish_command("drawing.template.save", &Ok(json!({"path": path, "renamed_from": "t.json"})));
         let status = said(&h.app);
         let language = solidcraft_ui_text::Locale::for_language("de");
-        assert_eq!(status, tr!(language, "drawing.template_saved_as_scdwg", name = &file));
+        assert_eq!(status, tr!(language, "drawing.template_saved_as_scdwgt", name = &file));
         assert!(!status.contains(&stitch), "{status}");
     }
 
