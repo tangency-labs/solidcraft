@@ -237,16 +237,15 @@ fn check_circular_slab(sections: &[(f64, f64)], degree: usize, expected: f64) {
     let bounds = brep_bounding_box(&k, &body, true).unwrap();
     let measured = volume(&k, &mut body);
     let (top, _) = sections.last().copied().unwrap();
-    // Z rounding is compared at the scale of the largest section coordinate. The volume
-    // tolerance is half the last decimal place of the issue's reported 10,148.8 mm^3.
-    let radius = sections.iter().map(|&(_, r)| r).fold(0.0_f64, f64::max);
-    let slack = 64.0 * f64::EPSILON * radius;
+    // Rounding floor for parts tens of millimetres across (definitions-and-certificates.md §5).
+    let height_rounding = 1e-10;
     assert!(
-        bounds.min().z.abs() <= slack && (bounds.max().z - top).abs() <= slack,
+        bounds.min().z.abs() <= height_rounding && (bounds.max().z - top).abs() <= height_rounding,
         "z from {} to {}, volume {measured} mm^3",
         bounds.min().z,
         bounds.max().z,
     );
+    // Half the last decimal place of the issue's reported 10,148.8 mm^3.
     assert!(
         (measured - expected).abs() < 0.05,
         "{measured} vs {expected}"
