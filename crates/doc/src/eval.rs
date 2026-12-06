@@ -12384,6 +12384,11 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
         return st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
     }
     let p = points.first().ok_or_else(|| DocError::Invalid("no faces selected".into()))?;
+    // Only one body to choose from: its box cannot change the answer, and measuring the exact box of
+    // a body with a rounded edge a notch cuts through took 15 s of an Offset Face's 17 s (#18294).
+    if let [_] = st.bodies.as_slice() {
+        return Ok(0);
+    }
     st.bodies
         .iter()
         .enumerate()
