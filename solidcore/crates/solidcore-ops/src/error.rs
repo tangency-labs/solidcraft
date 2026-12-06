@@ -17,6 +17,12 @@ pub const INVALID_INPUT: i32 = solidcore::error::SM_ERR_INVALID_INPUT;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// The kernel's own status (1001 `SM_ERR`, 1007 `SM_ERR_INVALID_INPUT`, …).
+    ///
+    /// Read it through [`Error::is_generic_kernel_failure`] or, where a reader needs more, a
+    /// typed cause. The variant goes when no reader of the number is left (RFC 0024 §7.4).
+    #[deprecated(
+        note = "read `is_generic_kernel_failure()` or a typed cause; the status number goes (RFC 0024 §7.4)"
+    )]
     Status(i32),
     /// Input the kernel refuses, in its words (`SolidError::InvalidInput` or a typed
     /// refusal retained here): the routine and what was wrong, as the kernel states them. Displays as
@@ -614,6 +620,7 @@ impl Error {
     /// alike (for example as one a thinner wall may cure) asks this rather than matching the
     /// variant, so it stays correct when the status leaves the error (RFC 0024 §7.2, §7.4).
     #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
     pub const fn is_generic_kernel_failure(&self) -> bool {
         matches!(self, Error::Status(_))
     }
@@ -621,6 +628,7 @@ impl Error {
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
     /// of the failure's values in it. A variant keeps its name once released.
     #[must_use]
+    #[allow(deprecated)] // every variant has its name, the deprecated one too
     pub const fn name(&self) -> &'static str {
         match self {
             Error::Status(..) => "Status",
@@ -1316,6 +1324,7 @@ impl FitKind {
 }
 
 impl std::fmt::Display for Error {
+    #[allow(deprecated)] // the status variant displays as before
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Status(INVALID_INPUT) => {
@@ -1606,6 +1615,7 @@ pub fn status(e: SolidError) -> Error {
 }
 
 /// [`status`]'s typing of the kernel error `e`.
+#[allow(deprecated)] // a kernel failure ops has no type for passes on as its status
 fn typed(e: SolidError) -> Error {
     use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
@@ -1726,6 +1736,59 @@ pub fn is_no_answer(e: &SolidError) -> bool {
         && !e.is_port_failure()
         && !std::iter::successors(Some(e), |e| e.cause())
             .any(|c| c.is_cancelled() || c.is_not_certified())
+}
+
+/// The status a caller whose own error still has a status variant passes on for the kernel
+/// error `e`, or `None` when it types `e` itself. This is the mapping SolidCraft's
+/// `smlib::core::blend::status` does with the kernel error in hand, so the caller reads it here
+/// instead of naming `SolidError::Upstream`, `sm_status` and `is_status_answer` (RFC 0024 §7.2
+/// item 3, §7.3 item 4):
+///
+/// - an [`SolidError::Upstream`]: its code;
+/// - a failure of a family that replaced a status its routine returned (a B-spline method's;
+///   an intersection, primitive, mass-property, healing, geometry-utility, query, topology or
+///   surface routine's; a sweep, curve or offset routine's that replaced one): its status;
+/// - a failure of the Boolean engine (a `boolean::` stage) that is a status answer
+///   ([`SolidError::is_status_answer`]): its status. A stage that failed because a call is not
+///   ported, or because it was cancelled, is not one.
+///
+/// A blend failure that [`crate::blend::failure`] types gives `None`, because the caller takes
+/// that first. This function goes when the status variant goes (RFC 0024 §7.4).
+#[must_use]
+pub fn passed_status(e: &SolidError) -> Option<i32> {
+    use solidcore::error::{
+        curve::CurveFailure, nurbs::NurbsFailure, offset::OffsetFailure, sweep::SweepFailure,
+        SM_ERR,
+    };
+    if crate::blend::failure(e).is_some() {
+        return None;
+    }
+    if let SolidError::Upstream { code, .. } = e {
+        return Some(*code);
+    }
+    let stands_for_status = matches!(e.nurbs_failure(), Some(NurbsFailure::BSpline(_)))
+        || e.intersect_failure().is_some()
+        || e.primitive_failure().is_some()
+        || e.mass_failure().is_some()
+        || e.heal_failure().is_some()
+        || e.geom_failure().is_some()
+        || e.sweep_failure()
+            .is_some_and(SweepFailure::replaces_upstream_status)
+        || e.query_failure().is_some()
+        || e.topology_failure().is_some()
+        || e.curve_failure()
+            .is_some_and(CurveFailure::replaces_upstream_status)
+        || e.surface_failure().is_some()
+        || e.offset_failure()
+            .is_some_and(OffsetFailure::replaces_upstream_status);
+    if stands_for_status {
+        return Some(e.sm_status().unwrap_or(SM_ERR));
+    }
+    let boolean = matches!(e, SolidError::Failed(f) if f.operation.starts_with("boolean::"));
+    if boolean && e.is_status_answer() {
+        return e.sm_status();
+    }
+    None
 }
 
 /// The kernel-to-ops typing of `compute_point_parameters`' ambiguous point solve: the typed
@@ -2036,6 +2099,7 @@ mod no_answer_tests {
     }
 
     #[test]
+    #[allow(deprecated)] // the predicate is tested on the variant it stands in for
     fn a_generic_kernel_failure_is_the_status_variant_and_nothing_else() {
         assert!(Error::Status(SM_ERR).is_generic_kernel_failure());
         assert!(Error::Status(SM_ERR_INVALID_INPUT).is_generic_kernel_failure());
@@ -2059,5 +2123,127 @@ mod no_answer_tests {
         };
         assert!(status(upstream).is_generic_kernel_failure());
         assert!(!status(SolidError::invalid_input(OP, "x")).is_generic_kernel_failure());
+    }
+
+    /// [`passed_status`] gives the statuses SolidCraft's `smlib::core::blend::status` passes on
+    /// (its test `a_boolean_failure_from_another_operation_keeps_its_status` pins the same
+    /// values, from the kernel's status tables), and nothing for what that mapping types itself.
+    #[test]
+    fn passed_status_is_the_status_the_consumer_passes_on() {
+        use super::passed_status;
+        use solidcore::error::nurbs::BSplineFailure;
+        use solidcore::error::SM_ERR_AXIS_INSIDE_FACE;
+        let upstream = SolidError::Upstream {
+            operation: OP,
+            code: SM_ERR_AXIS_INSIDE_FACE,
+            entity: None,
+        };
+        assert_eq!(passed_status(&upstream), Some(1025));
+        let boolean = |cause: Option<SolidError>| {
+            let f = Failure::new(
+                "boolean::merge::p3",
+                Reason::Failed("a Boolean of the tree failed"),
+            );
+            match cause {
+                Some(c) => f.caused_by(c),
+                None => f,
+            }
+            .into_error()
+        };
+        assert_eq!(passed_status(&boolean(None)), Some(1001));
+        let inner = SolidError::sm_err("test::inner");
+        assert_eq!(passed_status(&boolean(Some(inner))), Some(1001));
+        let unported = SolidError::unported("test::callee", "test.unit");
+        assert_eq!(passed_status(&boolean(Some(unported))), None);
+        let cancelled = SolidError::cancelled("test::callee");
+        assert_eq!(passed_status(&boolean(Some(cancelled))), None);
+        let intersect = |f| Failure::new("intersect::point_class", f).into_error();
+        let failed = IntersectFailure::Failed("no point");
+        assert_eq!(passed_status(&intersect(failed)), Some(1001));
+        let missing = IntersectFailure::Missing("the face's surface");
+        assert_eq!(passed_status(&intersect(missing)), Some(1006));
+        let primitive = |f| Failure::new("primitive::primitive_creation::p3", f).into_error();
+        let axis = PrimitiveFailure::AxisInsideFace;
+        assert_eq!(passed_status(&primitive(axis)), Some(1025));
+        let helix = PrimitiveFailure::HelixDeviates {
+            deviation: 0.5,
+            tolerance: 0.25,
+        };
+        assert_eq!(passed_status(&primitive(helix)), Some(1021));
+        let mass = Failure::new("mass::integrator", Reason::Mass(MassFailure::StepControl));
+        assert_eq!(passed_status(&mass.into_error()), Some(1001));
+        let heal = Failure::new(
+            "heal::stitch::p1",
+            Reason::Heal(HealFailure::NotYetHealable),
+        );
+        assert_eq!(passed_status(&heal.into_error()), Some(1040));
+        let geom = |f| Failure::new("geom::matrix", Reason::Geom(f)).into_error();
+        assert_eq!(passed_status(&geom(GeomFailure::CoincidentPoints)), Some(0));
+        let small = GeomFailure::ToleranceTooSmall { tolerance: 0.0 };
+        assert_eq!(passed_status(&geom(small)), Some(1007));
+        // one failure of each other family the consumer's tests pin (crates/smlib/src/core/blend.rs)
+        let op = "nurbs::b_spline_surface::p2::BSplineSurface::split_at";
+        let b_spline = Failure::new(op, NurbsFailure::BSpline(BSplineFailure::ZeroAxis));
+        assert_eq!(passed_status(&b_spline.into_error()), Some(1007));
+        let sweep = |w| Failure::new("sweep::topology_sweep", w).into_error();
+        assert_eq!(passed_status(&sweep(SweepFailure::NullTarget)), Some(1006));
+        let curve =
+            |c| Failure::new("curve::curve::p2::Curve::create_by_split_curve", c).into_error();
+        let missing = CurveFailure::Missing("the curve's cache");
+        assert_eq!(passed_status(&curve(missing)), Some(1006));
+        let query = QueryFailure::InvalidValue("a vector of zero length has no direction");
+        let query = Failure::new("query::edge", query).into_error();
+        assert_eq!(passed_status(&query), Some(1007));
+        let topology = TopologyFailure::Inconsistent("two outer loops");
+        let topology = Failure::new("topology::edge", topology).into_error();
+        assert_eq!(passed_status(&topology), Some(1005));
+        let surface = SurfaceFailure::OutsideDomain("the point is outside the sweep");
+        let surface =
+            Failure::new("surface::surface::p2::Surface::step_inversion", surface).into_error();
+        assert_eq!(passed_status(&surface), Some(1020));
+        let offset = |o| Failure::new("offset::offset_executive::crossing_loops", o).into_error();
+        assert_eq!(
+            passed_status(&offset(OffsetFailure::Inconsistent("x"))),
+            Some(1005)
+        );
+        // the refusals of those families that replaced no status
+        let cap = SweepFailure::RailPastStationCap {
+            asked: 1e-6,
+            reached: 1e-3,
+            wires: 64,
+        };
+        assert_eq!(passed_status(&sweep(cap)), None);
+        let floor = CurveFailure::LengthBelowFloor {
+            asked: 1e-12,
+            floor: 1e-10,
+            pieces: 8,
+        };
+        assert_eq!(passed_status(&curve(floor)), None);
+        let folds = OffsetFailure::Folds {
+            face: FaceId::from_index(1),
+            distance: 2.0,
+            largest: 1.0,
+            at: None,
+        };
+        assert_eq!(passed_status(&offset(folds)), None);
+        // what the consumer types itself: a stage of another family that only failed, input the
+        // kernel refuses, a refusal of what is not supported or ported, a blend failure, a stop
+        let offset = Failure::new(
+            "offset::offset_executive::p2",
+            Reason::Failed("the offset could not be built"),
+        );
+        for e in [
+            offset.into_error(),
+            SolidError::invalid_input(OP, "x"),
+            SolidError::Unsupported {
+                operation: OP,
+                reason: "x",
+            },
+            SolidError::unported("X::y", "geom.x"),
+            SolidError::blend(OP, BlendFailure::BevelVertexNotFilleted),
+            SolidError::cancelled(OP),
+        ] {
+            assert_eq!(passed_status(&e), None, "{e:?}");
+        }
     }
 }

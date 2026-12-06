@@ -9,21 +9,24 @@
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
 use serde_json::{Value, json};
+use solidcraft_doc::routes::{CableRoute, RouteAnchor};
 use solidcraft_feature_route::{RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error};
 use solidcraft_geom::mesh_distance::TriangleSet;
 
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, RouteCheckParams, RouteChecked, RouteClearance, RouteLength, RoutePose, RouteRounded, RouteRoundedSample, RouteSlackLoop, RouteTurn,
-    RouteUnresolved, RouteUnrounded,
+    MAX_ANCHORS, RouteAnchorParam, RouteCheckParams, RouteChecked, RouteClearance, RouteLength, RoutePose, RouteRounded, RouteRoundedSample,
+    RouteSlackLoop, RouteTurn, RouteUnresolved, RouteUnrounded,
 };
-use crate::{Result, Session};
+use crate::{Result, Session, Vec3};
 
-pub(crate) const DOC: &str = "anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, radius?: mm, round?: true: the \
+pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, radius?: mm, round?: true: the \
      cable may round past this corner at its radius, instead of passing through it (only a corner between two spans, and it needs a radius: the \
-     anchor's own or the route's)}…] (2…64, in order along the route); radius?: the bend radius every anchor without its own allows (mm, above 0); od?: the cable's \
-     outside diameter (mm, above 0), with against: [parts] the tube around the route is checked against (the parts the anchors sit \
+     anchor's own or the call's)}…] (2…64, in order along the route) — one of the two, not both; radius?: the bend radius every anchor \
+     without its own allows (mm, above 0); saved rounded corners keep their own radii; od?: the cable's outside diameter (mm, above 0), \
+     only with against: [parts] the tube around the route is checked against. With `against`, a saved route's own diameter stands in \
+     when `od` is left out (the parts the anchors sit \
      on usually stay out: the cable passes through their glands); cut_length?: the length the cable is cut to (mm, above 0): the \
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance check runs for \
      (above 0, at most 86400; past it it stops with what it found); study: id|name, or joint: id|name with from and to (degrees for \
@@ -46,11 +49,73 @@ const MAX_PLACED: usize = 500_000_000;
 
 /// A bend radius, in mm: above 0, finite and smaller than 1e7, or the message. `None` stays
 /// `None`.
-fn radius(r: Option<f64>, cmd: &str, what: &str) -> Result<Option<f64>> {
+pub(super) fn radius(r: Option<f64>, cmd: &str, what: impl std::fmt::Display) -> Result<Option<f64>> {
     match r {
         None => Ok(None),
         Some(r) if r.is_finite() && r > 0.0 && r < 1e7 => Ok(Some(r)),
         Some(_) => Err(bad(cmd, format!("{what} must be above 0, in mm (smaller than 1e7)"))),
+    }
+}
+
+/// The bend radius each turn allows and the subset of corners that are actually rounded.
+pub(super) struct Bends {
+    radii: Vec<Option<f64>>,
+    pub(super) corners: Vec<(usize, f64)>,
+}
+
+pub(super) fn anchor_count(count: usize, route: Option<&str>, cmd: &str) -> Result<()> {
+    if (2..=MAX_ANCHORS).contains(&count) {
+        Ok(())
+    } else if let Some(name) = route {
+        Err(bad(cmd, format!("route `{name}` lists 2…{MAX_ANCHORS} anchors along it")))
+    } else {
+        Err(bad(cmd, format!("`anchors` lists 2…{MAX_ANCHORS} anchors along the route")))
+    }
+}
+
+impl Bends {
+    pub(super) fn given(anchors: &[RouteAnchorParam], default_radius: Option<f64>, cmd: &str) -> Result<Self> {
+        anchor_count(anchors.len(), None, cmd)?;
+        if anchors.iter().any(|a| a.occurrence.is_none() || a.point.is_none()) {
+            return Err(bad(cmd, "each anchor needs `occurrence` and `point`"));
+        }
+        Self::resolve(anchors.iter().map(|a| (a.radius, a.round)), default_radius, None, cmd)
+    }
+
+    pub(super) fn saved(anchors: &[RouteAnchor], default_radius: Option<f64>, name: &str, cmd: &str) -> Result<Self> {
+        anchor_count(anchors.len(), Some(name), cmd)?;
+        Self::resolve(anchors.iter().map(|a| (a.radius, a.round)), default_radius, Some(name), cmd)
+    }
+
+    fn resolve(
+        anchors: impl ExactSizeIterator<Item = (Option<f64>, bool)>,
+        default_radius: Option<f64>,
+        route: Option<&str>,
+        cmd: &str,
+    ) -> Result<Self> {
+        let count = anchors.len();
+        let prefix = route.map_or_else(String::new, |name| format!("route `{name}` "));
+        let mut radii = Vec::with_capacity(count);
+        let mut corners = Vec::new();
+        for (i, (r, round)) in anchors.enumerate() {
+            let own = radius(r, cmd, format_args!("{prefix}anchor {i}'s `radius`"))?;
+            let effective = own.or(default_radius);
+            if round {
+                if i == 0 || i + 1 == count {
+                    return Err(bad(cmd, format!("{prefix}anchor {i} is an end of the route: `round` marks a corner between two spans")));
+                }
+                // Saved rounding must describe the same geometry in a check and in the view.
+                // A check's radius can still fill in a turn measurement at an unmarked anchor.
+                let r = if route.is_some() { own } else { effective };
+                let Some(r) = r else {
+                    let fix = if route.is_some() { "give `radius` for the anchor" } else { "give `radius` for the anchor or for the route" };
+                    return Err(bad(cmd, format!("{prefix}anchor {i} is marked `round` with no bend radius: {fix}")));
+                };
+                corners.push((i, r));
+            }
+            radii.push(effective);
+        }
+        Ok(Self { radii, corners })
     }
 }
 
@@ -68,33 +133,24 @@ struct Clearance {
 pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.check";
     let params: RouteCheckParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-    if params.anchors.len() < 2 || params.anchors.len() > MAX_ANCHORS {
-        return Err(bad(cmd, format!("`anchors` lists 2…{MAX_ANCHORS} anchors along the route")));
-    }
-    for anchor in &params.anchors {
-        if anchor.occurrence.is_none() || anchor.point.is_none() {
-            return Err(bad(cmd, "each anchor needs `occurrence` and `point`"));
-        }
-    }
     let default_radius = radius(params.radius, cmd, "`radius`")?;
-    let radii =
-        params.anchors.iter().map(|a| radius(a.radius, cmd, "an anchor's `radius`").map(|r| r.or(default_radius))).collect::<Result<Vec<_>>>()?;
-    // The corners `round` marks, with the bends they ask for: only a corner between two spans
-    // can be rounded past, and it needs a radius — its own or the route's.
-    let mut corners: Vec<(usize, f64)> = Vec::new();
-    for (i, anchor) in params.anchors.iter().enumerate() {
-        if !anchor.round {
-            continue;
+    // The route to check: its anchors given here, or a saved route by id or name — not both,
+    // and not neither. A saved route's anchors are already resolved to the parts they sit
+    // on; ad-hoc ones are resolved below.
+    let (saved, anchors, Bends { radii, corners }) = match (params.anchors, params.route) {
+        (Some(anchors), None) => {
+            let bends = Bends::given(&anchors, default_radius, cmd)?;
+            (None, anchors, bends)
         }
-        if i == 0 || i + 1 == params.anchors.len() {
-            return Err(bad(cmd, format!("anchor {i} is an end of the route: `round` marks a corner between two spans")));
+        (None, Some(key)) => {
+            let saved = super::routes::saved_route(s, &key, cmd)?;
+            let bends = Bends::saved(&saved.anchors, default_radius, &saved.name, cmd)?;
+            (Some(saved), Vec::new(), bends)
         }
-        let Some(r) = radii.get(i).copied().flatten() else {
-            return Err(bad(cmd, format!("anchor {i} is marked `round` with no bend radius: give `radius` for the anchor or for the route")));
-        };
-        corners.push((i, r));
-    }
-    let od = radius(params.od, cmd, "`od`")?;
+        (None, None) => return Err(bad(cmd, "give `anchors`, or a saved `route` by id or name")),
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `anchors`, or a saved `route`, not both")),
+    };
+    let explicit_od = radius(params.od, cmd, "`od`")?;
     let cut_length = radius(params.cut_length, cmd, "`cut_length`")?;
     let budget_s = match params.budget_s {
         None => None,
@@ -102,14 +158,33 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, format!("`budget_s` must be a number of seconds above 0, at most {}", super::analysis::MAX_BUDGET_S))),
     };
 
-    // With `od`, the tube around the route is checked against the chosen parts at every pose.
-    let clearance = match (od, p.get("against")) {
-        (None, None) => None,
-        (Some(od), Some(raw)) => {
-            // A study that keys configuration switches or parameter overrides rebuilds parts as
-            // it plays: the anchors ride placements and stay right, but the checked meshes would
-            // be the ones from before the rebuild.
-            if p.get("study").is_some() && s.doc.assembly.studies.get(super::study_index(s, p, cmd)?).is_some_and(|m| m.has_model_keys()) {
+    let mut t = s.scratch();
+    // Moves only shown (an exploded view or an uncaptured move) are not where the joints solve.
+    t.clear_pending_moves();
+    let saved_points = |t: &Session, route: &CableRoute| {
+        route.anchors.iter().enumerate().map(|(i, anchor)| super::routes::saved_anchor_at(t, route, i, anchor, cmd)).collect::<Result<Vec<_>>>()
+    };
+    if let Some(route) = saved {
+        // Verify path and identity before sampling as well as on keyed poses; the first key
+        // must not hide a broken anchor in the design the caller selected.
+        for (i, anchor) in route.anchors.iter().enumerate() {
+            super::routes::saved_anchor_at(&t, route, i, anchor, cmd)?;
+        }
+    }
+
+    let model_keys = params.motion.study.is_some()
+        && params.motion.joint.is_none()
+        && s.doc.assembly.studies.get(super::study_index(s, p, cmd)?).is_some_and(|m| m.has_model_keys());
+    // Only `against` asks for clearance. Saved OD is a fallback for that check, not a request
+    // on its own. An explicitly supplied OD still needs targets as it does for an ad-hoc route.
+    let clearance = match p.get("against") {
+        Some(raw) => {
+            let od = explicit_od.or(saved.and_then(|route| route.od));
+            let Some(od) = radius(od, cmd, "`od`")? else {
+                return Err(bad(cmd, "give `od` and `against` together: the tube's size, and the parts it is checked against"));
+            };
+            // A keyed rebuild can change the parts, but these meshes were taken before it runs.
+            if model_keys {
                 return Err(bad(
                     cmd,
                     "clearance does not follow a study that rebuilds parts: give a study without model keys, or drive a `joint` from `from` to `to`",
@@ -128,25 +203,25 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
             Some(Clearance { radius, chord, bodies, sets, verts, deadline })
         }
-        _ => return Err(bad(cmd, "give `od` and `against` together: the tube's size, and the parts it is checked against")),
+        None if explicit_od.is_some() => {
+            return Err(bad(cmd, "give `od` and `against` together: the tube's size, and the parts it is checked against"));
+        }
+        None => None,
     };
 
     // Every anchor's point, as Motion Trace reads it; the motion is then walked once, as a trace
     // walks it, and every anchor read at each pose. One walk, not one per anchor: 64 anchors
     // over 500 samples solve the joints 500 times, not 32,000, and the samples line up by
     // construction, stopping together where the motion stops short.
-    let mut anchored = Vec::with_capacity(params.anchors.len());
-    for anchor in &params.anchors {
+    let mut anchored = Vec::with_capacity(anchors.len());
+    for anchor in &anchors {
         let call = json!({
             "occurrence": anchor.occurrence.clone().unwrap_or(Value::Null),
             "point": anchor.point.clone().unwrap_or(Value::Null),
         });
         anchored.push(super::traced_point(s, &call, cmd)?);
     }
-    let mut t = s.scratch();
-    // Checked from where the parts are placed: moves only shown (an exploded view, a move not
-    // captured yet) are not where the joints are solved.
-    t.clear_pending_moves();
+    let count = saved.map_or(anchored.len(), |route| route.anchors.len());
     let (default, given, mut plan) = super::motion_plan(s, p, cmd)?;
     let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
     let mut sampled = Vec::with_capacity(n);
@@ -157,10 +232,11 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     for k in 0..n {
         let want = plan(&mut t, k, n)?;
         let (r, _) = super::drive_with_contact(&mut t, &want, &given)?;
-        let mut at = Vec::with_capacity(anchored.len());
-        for (path, local) in anchored.iter() {
-            at.push(solidcraft_doc::apply_point(&super::path_world(&t, path, cmd)?, *local));
-        }
+        let at = match saved {
+            Some(route) if model_keys => saved_points(&t, route)?,
+            Some(route) => route.anchors.iter().map(|a| world_point(&t, &a.occurrence, a.point, cmd)).collect::<Result<Vec<_>>>()?,
+            None => anchored.iter().map(|(path, local)| world_point(&t, path, *local, cmd)).collect::<Result<Vec<_>>>()?,
+        };
         if let Some(clearance) = &clearance
             && clearance_stop.is_none()
         {
@@ -213,7 +289,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     super::typed_reply(
         cmd,
         RouteChecked {
-            anchors: anchored.len(),
+            anchors: count,
             samples: sampled.len(),
             lengths_mm: measured.lengths_mm,
             length: RouteLength { min_mm: measured.min_mm, max_mm: measured.max_mm, swing_mm: measured.swing_mm },
@@ -241,6 +317,11 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+fn world_point(t: &Session, path: &[u64], local: Vec3, cmd: &str) -> Result<Vec3> {
+    let point = solidcraft_doc::apply_point(&super::path_world(t, path, cmd)?, local);
+    point.is_finite().then_some(point).ok_or_else(|| bad(cmd, "an anchor's world point is not finite"))
 }
 
 /// The reply's `rounded` block: the feature crate's per-pose outcomes in the schema's words,
