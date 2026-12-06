@@ -3442,9 +3442,7 @@ impl OffsetExecutive {
                 }
                 // (not upstream, #27064) a kept face of a local operation lies on its own
                 // surface within its own trims, its edges and vertices those of the input:
-                // nothing meets it past its rim, so it is not extended. Extending it swapped a
-                // copy of the extension in and the surface back and dropped its trims, on
-                // every offset: each earlier thread's walls made the next offset cost more.
+                // nothing meets it past its rim, so it is not extended and keeps its trims.
                 if self.closing_faces().contains(&id) || self.is_kept_offset_face(id) {
                     continue;
                 }
@@ -6777,63 +6775,83 @@ mod tests {
         assert!(log.0.is_empty());
     }
 
-    /// #27064: in a local operation, an offset face whose source keeps its surface and every
-    /// edge and vertex (a wall of an earlier thread beside the moved face) already lies on
-    /// its own surface within its own trims. `extend_result_faces_prefix` leaves it as it
-    /// is: no extended surface swapped in and back, its trims not dropped. Each such face
-    /// was extended on every offset, so every earlier thread made the next offset cost more.
-    /// A face that is not kept (here: inverted) is still extended.
+    /// #27064: in a local operation, an offset face whose sources all keep their surfaces and
+    /// every edge and vertex (a wall of an earlier thread beside the moved face) already lies
+    /// on its own surface within its own trims. `extend_result_faces_prefix` leaves it as it
+    /// is: no extended surface swapped in and back, its trims not dropped. A face that is not
+    /// kept is still extended: one with no kept source, one with only one of two sources
+    /// kept, and an inverted one.
     #[test]
     fn kept_faces_are_not_extended_again() {
-        let mut kernel = Kernel::default();
-        kernel
-            .context
-            .set_user_notify_callback(Some(Box::<NotificationLog>::default()));
-        let (mut result, face_id) = one_face(true);
-        let key = result_key(EntityRef::Face(face_id));
-        result.set_key(result_key(EntityRef::Brep(BrepId::from_index(0))).key);
-        result.face_mut(face_id).unwrap().rectangular_trim = 1;
-        let original_domain = result.face(face_id).unwrap().uv_domain;
-        let mut fixture = NotificationFixture::new(&source_brep());
-        let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
         let source_fu = FaceuseId::from_index(0);
-        exec.relate_faceuse(source_fu, face_id);
-        exec.kept_faceuses.insert(source_fu);
-        exec.insert_extended_surface(
-            key.key.0,
-            Surface::from(Plane::from_normal(Vec3::Z, Vec3::Z)),
-        );
-        exec.set_offset_brep(result);
-        assert_eq!(
-            exec.extend_result_faces_prefix(&mut kernel, MarkType::Mark, &mut fixture.context()),
-            Ok(())
-        );
-        let kept = exec.offset_brep().unwrap();
-        assert_eq!(kept.face(face_id).unwrap().rectangular_trim, 1);
-        assert_eq!(kept.face(face_id).unwrap().uv_domain, original_domain);
-        let log = kernel
-            .context
-            .user_notify_callback()
-            .unwrap()
-            .as_any()
-            .unwrap()
-            .downcast_ref::<NotificationLog>()
-            .unwrap();
-        assert!(log.0.is_empty());
+        let other_fu = FaceuseId::from_index(1);
+        // the face's `rectangular_trim` and `uv_domain` after the step, with its record's
+        // notifications, for an executive `setup` relates to it
+        let run = |setup: &dyn Fn(&mut OffsetExecutive, FaceId)| {
+            let mut kernel = Kernel::default();
+            kernel
+                .context
+                .set_user_notify_callback(Some(Box::<NotificationLog>::default()));
+            let (mut result, face_id) = one_face(true);
+            let key = result_key(EntityRef::Face(face_id));
+            result.set_key(result_key(EntityRef::Brep(BrepId::from_index(0))).key);
+            result.face_mut(face_id).unwrap().rectangular_trim = 1;
+            let original_domain = result.face(face_id).unwrap().uv_domain;
+            let mut fixture = NotificationFixture::new(&source_brep());
+            let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
+            setup(&mut exec, face_id);
+            exec.insert_extended_surface(
+                key.key.0,
+                Surface::from(Plane::from_normal(Vec3::Z, Vec3::Z)),
+            );
+            exec.set_offset_brep(result);
+            assert_eq!(
+                exec.extend_result_faces_prefix(
+                    &mut kernel,
+                    MarkType::Mark,
+                    &mut fixture.context()
+                ),
+                Ok(())
+            );
+            let face = exec.offset_brep().unwrap().face(face_id).unwrap();
+            let notified = !kernel
+                .context
+                .user_notify_callback()
+                .unwrap()
+                .as_any()
+                .unwrap()
+                .downcast_ref::<NotificationLog>()
+                .unwrap()
+                .0
+                .is_empty();
+            (
+                face.rectangular_trim,
+                face.uv_domain == original_domain,
+                notified,
+            )
+        };
 
-        exec.inverted_faces.insert(face_id);
-        assert_eq!(
-            exec.extend_result_faces_prefix(&mut kernel, MarkType::Mark, &mut fixture.context()),
-            Ok(())
-        );
-        assert_eq!(
-            exec.offset_brep()
-                .unwrap()
-                .face(face_id)
-                .unwrap()
-                .rectangular_trim,
-            crate::topology::face::p2::UNSURE
-        );
+        let kept = |exec: &mut OffsetExecutive, face: FaceId| {
+            exec.relate_faceuse(source_fu, face);
+            exec.kept_faceuses.insert(source_fu);
+        };
+        assert_eq!(run(&kept), (1, true, false));
+
+        let unsure = crate::topology::face::p2::UNSURE;
+        let not_kept = |exec: &mut OffsetExecutive, face: FaceId| {
+            exec.relate_faceuse(source_fu, face);
+        };
+        assert_eq!(run(&not_kept).0, unsure);
+        let half_kept = |exec: &mut OffsetExecutive, face: FaceId| {
+            kept(exec, face);
+            exec.relate_faceuse(other_fu, face);
+        };
+        assert_eq!(run(&half_kept).0, unsure);
+        let inverted = |exec: &mut OffsetExecutive, face: FaceId| {
+            kept(exec, face);
+            exec.inverted_faces.insert(face);
+        };
+        assert_eq!(run(&inverted).0, unsure);
     }
 
     #[test]

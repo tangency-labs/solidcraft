@@ -3981,15 +3981,10 @@ mod tests {
         )
     }
 
-    /// A gap the search cannot close is a defect of the search (the gaps are in the offset
-    /// loops the kernel built), naming the input's face and its numbers, with the status
-    /// (`SM_ERR`) of the stage failure it replaced and where the search stood; a reviewed
-    /// defect of the search keeps the same status and site.
-    /// #27064: in a local operation, the gap search never reads an offset face whose source
-    /// keeps its surface and every edge and vertex: its loops are the input's own and have
-    /// no gap. Each such face was searched on every offset, so every earlier thread made the
-    /// next offset cost more. Here the face has no face use, which the search reports for a
-    /// face it reads; a kept one is passed over.
+    /// In a local operation, the gap search never reads an offset face whose source keeps its
+    /// surface and every edge and vertex: its loops are the input's own and have no gap
+    /// (#27064). Here the face has no face use, which the search reports for a face it reads;
+    /// a kept one is passed over.
     #[test]
     fn the_gap_search_passes_over_kept_faces() {
         use crate::geom::attribute::{AttributeStore, ObjectKey};
@@ -4043,6 +4038,10 @@ mod tests {
         assert_eq!(search(&mut exec, &mut b), (Ok(()), 0, 0));
     }
 
+    /// A gap the search cannot close is a defect of the search (the gaps are in the offset
+    /// loops the kernel built), naming the input's face and its numbers, with the status
+    /// (`SM_ERR`) of the stage failure it replaced and where the search stood; a reviewed
+    /// defect of the search keeps the same status and site.
     #[test]
     fn a_gap_the_search_cannot_close_is_a_defect_with_its_numbers_and_status() {
         let (executive, original, offset, face, edgeuse, input_face, input_edge) = mapped_gap();

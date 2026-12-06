@@ -1121,6 +1121,14 @@ impl OffsetExecutive {
                 if !bp1::faces(&offset, None)?.contains(&f) {
                     return Ok(());
                 }
+                // (not upstream, #22806) a kept face of a local operation keeps its surface,
+                // edges and vertices and is not extended: its loops are the input's own and
+                // cannot cross. Its copied UV trims need not span their edges' intervals
+                // exactly until `restore_kept_edges` puts the original edges and trims back,
+                // so it is not read here.
+                if self.is_kept_offset_face(f) {
+                    return Ok(());
+                }
                 self.resolve_crossing_loops_of_face(kernel, original, &mut offset, f, notifications)
                     .map_err(|e| self.on_input_face(original, f, e))
             })
@@ -1180,14 +1188,6 @@ impl OffsetExecutive {
         f: FaceId,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
-        // (not upstream, #22806, #27064) in a local operation, a kept offset face keeps its
-        // surface, edges and vertices, and `extend_result_faces_prefix` leaves it as it is:
-        // its loops are the input's own and cannot cross. Its copied UV trims may not span
-        // their edges' intervals exactly until `restore_kept_edges` puts the original edges
-        // and trims back, so it is not read here.
-        if self.is_kept_offset_face(f) {
-            return Ok(());
-        }
         // (the face's tolerance model: SmTol::GetZoneTol3d reads the surface's face)
         let (zone_tol, uv_tol, orig_uv_tol) = {
             let surface = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?;
@@ -3589,10 +3589,12 @@ mod tests {
         assert_eq!(strip_result(Ok(7_u8)).ok(), Some(Some(7)));
     }
 
-    /// #22806, #27064: in a local operation, `resolve_crossing_loops_of_face` passes over a
-    /// kept offset face (its loops are the input's own, and `extend_result_faces_prefix` left
-    /// it as it is until `restore_kept_edges` restores the original edges and trims). A face
-    /// that is not kept is read.
+    /// #22806, #27064: in a local operation, `resolve_crossing_loops` passes over a kept
+    /// offset face (its loops are the input's own, and `extend_result_faces_prefix` leaves it
+    /// as it is until `restore_kept_edges` restores the original edges and trims) and reads a
+    /// face that is not kept. `resolve_crossing_loops_of_face` itself, which the periodic
+    /// boundary step calls on the face it rebuilds, reads a kept face too. Here the face has
+    /// no surface, which a read reports.
     #[test]
     fn crossing_loops_skip_kept_faces_of_a_local_operation() {
         use crate::geom::attribute::{AttributeStore, ObjectKey};
@@ -3601,7 +3603,13 @@ mod tests {
 
         let mut kernel = Kernel::default();
         let mut original = Brep::new();
-        let mut offset = Brep::new();
+        let build = || {
+            let mut b = Brep::new();
+            let shell = b.add_shell().unwrap();
+            let face = b.add_face(shell).unwrap();
+            (b, face)
+        };
+        let (mut offset, face_id) = build();
         let mut records = topology::NotifyRecords::new();
         let mut attributes = AttributeStore::default();
         let dummy = ObjectRef {
@@ -3623,37 +3631,31 @@ mod tests {
             merge_identities: None,
         };
 
-        let face_id = FaceId::from_index(0);
         let source_fu = FaceuseId::from_index(0);
         let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
         exec.relate_faceuse(source_fu, face_id);
+        exec.set_offset_brep(build().0);
 
-        // A face that is not kept is read (here: it is not there).
-        assert!(matches!(
-            exec.resolve_crossing_loops_of_face(
-                &mut kernel,
-                &mut original,
-                &mut offset,
-                face_id,
-                &mut notifications,
-            ),
-            Err(SolidError::NotFound {
-                entity: EntityRef::Face(id),
-                ..
-            }) if id == face_id
-        ));
+        // A face that is not kept is read.
+        assert!(exec
+            .resolve_crossing_loops(&mut kernel, &mut original, &mut notifications)
+            .is_err());
 
-        // A kept face is passed over.
+        // A kept face is passed over by the pass, not by the face's own resolution.
         exec.kept_faceuses.insert(source_fu);
+        exec.set_offset_brep(build().0);
         assert_eq!(
-            exec.resolve_crossing_loops_of_face(
-                &mut kernel,
-                &mut original,
-                &mut offset,
-                face_id,
-                &mut notifications,
-            ),
+            exec.resolve_crossing_loops(&mut kernel, &mut original, &mut notifications),
             Ok(())
         );
+        assert!(exec
+            .resolve_crossing_loops_of_face(
+                &mut kernel,
+                &mut original,
+                &mut offset,
+                face_id,
+                &mut notifications,
+            )
+            .is_err());
     }
 }
