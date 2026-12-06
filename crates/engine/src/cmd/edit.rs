@@ -2253,6 +2253,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
         }
     }
+    // Hole edits refuse out-of-range drill tip angles and through-all counterbore / head-clearance
+    // depths that reach the far exit face (#9088), matching `solid.hole` while leaving saved
+    // designs untouched when evaluated directly.
+    if matches!(nf.kind, FeatureKind::Hole { .. }) && (nf.kind != f.kind || nf.participants != f.participants) {
+        super::features::check_hole_tip_angle_on(s, &nf.kind, cmd)?;
+        if !unbuilt_before && super::features::hole_needs_through_recess_check(&nf.kind) {
+            s.flush_deferred_edits();
+            super::features::check_hole_through_recess(s, &s.model.state_before(id), &nf, cmd)?;
+        }
+    }
     // A new To or From Object pick measures against the placements shown now (#16732).
     if let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&nf.kind, &f.kind)
         && (a.to != b.to || a.from != b.from)

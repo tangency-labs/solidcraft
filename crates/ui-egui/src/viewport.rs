@@ -8549,10 +8549,29 @@ fn origin_sizes_key(app: &SolveApp, h: &mut std::collections::hash_map::DefaultH
 }
 
 fn highlight_key_with_projection(app: &SolveApp, projection: impl FnOnce() -> Proj) -> u64 {
-    highlight_key_with_projection_and_scene(app, scene_key(app), projection)
+    let routes = shown_route_lines(app);
+    highlight_key_with_projection_and_scene(app, scene_key(app), &routes, projection)
 }
 
-fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, projection: impl FnOnce() -> Proj) -> u64 {
+// A route is world-space modelling feedback. Product views do not draw it. Resolve it
+// once per frame: use the very same polyline for invalidation and for drawing.
+fn shown_route_lines(app: &SolveApp) -> std::borrow::Cow<'_, [(String, Vec<Vec3>)]> {
+    if crate::render_workspace::active(app) {
+        return std::borrow::Cow::Borrowed(&[]);
+    }
+    if app.preview.active
+        && !app.preview.rolled_back
+        && let Some(routes) = &app.preview.routes
+    {
+        return std::borrow::Cow::Borrowed(routes);
+    }
+    if let Some(routes) = crate::dialogs_motion::preview_routes(app) {
+        return std::borrow::Cow::Borrowed(routes);
+    }
+    std::borrow::Cow::Owned(app.session.shown_routes())
+}
+
+fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let selected = highlighted_cow(app);
     highlight_geometry_key_with(app, model_key, &selected).hash(&mut h);
@@ -8568,6 +8587,15 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, proje
     crate::plane_resize::live_key().hash(&mut h);
     for p in preview_points(app) {
         [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
+    }
+    // The routes' centrelines follow the shown placements (a drag moves them) and the routes
+    // themselves (a command makes or edits one), so both belong to the key.
+    routes.len().hash(&mut h);
+    for (_, line) in routes {
+        line.len().hash(&mut h);
+        for p in line {
+            [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
+        }
     }
     // Body triangles and outlines live in world space; the GPU applies the new camera.
     // Sketch feedback follows the projection, as do the clipped extensions of long origin axes.
@@ -9001,10 +9029,10 @@ fn patch_edges<'a>(m: &'a solidcraft_engine::geom::Mesh, patch: &'a [usize]) -> 
 
 /// The highlight scene: origin widget, construction planes, selection and hover.
 pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
-    build_highlight_with_projection(app, || display_proj(app))
+    build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app))
 }
 
-fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> Proj) -> GpuScene {
+fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> GpuScene {
     let began = crate::now_ms();
     let t = Tokens::get();
     // The model scene's stable palette slots first: whole faded or see-through bodies are drawn
@@ -9214,6 +9242,17 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             let r = view_size * 0.04;
             for d in [Vec3::X, Vec3::Y, Vec3::Z] {
                 sc.line((p - d * r).to_f32(), (p + d * r).to_f32(), col, 2.0, true);
+            }
+        }
+        // The saved cable routes' centrelines follow the joints as the view shows them
+        // (#3719), in the centreline colour, drawn over the parts: rounded where their marked
+        // bends fit at the pose, plain where they do not, and nothing while an anchor is
+        // broken. As the component origins' axes: resolved from the shown placements, this
+        // scene rebuilt whenever they move.
+        for (_, line) in routes {
+            let col = sc.color(c4(t.sketch_centerline));
+            for span in line.windows(2) {
+                sc.line(span[0].to_f32(), span[1].to_f32(), col, 1.6, true);
             }
         }
         // Where the open dialog's construction point will land: the same star, drawn bolder so it
@@ -10666,9 +10705,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if app.viewport.wireframe.busy() {
             ui.ctx().request_repaint();
         }
-        let hk = highlight_key_with_projection_and_scene(app, key, || proj);
+        let routes = shown_route_lines(app);
+        let hk = highlight_key_with_projection_and_scene(app, key, &routes, || proj);
         if hk != app.viewport.hl_key {
-            let hl = build_highlight_with_projection(app, || proj);
+            let hl = build_highlight_with_projection(app, &routes, || proj);
             app.viewport.hover_body = hl.hover_body.clone();
             if let Ok(mut slot) = app.viewport.hl_slot.lock() {
                 *slot = Some(hl);

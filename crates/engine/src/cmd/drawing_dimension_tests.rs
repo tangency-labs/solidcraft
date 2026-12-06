@@ -1323,6 +1323,35 @@ fn an_ordinate_set_kept_off_another_view_never_leaves_the_paper() {
     assert_eq!(over, [set["dimension"].clone()], "{check}");
 }
 
+/// A set stays inside its sheet's drawing space, not only on the paper: ISO 5457 and ASME Y14.1 keep the
+/// drawing inside the border, as a view is held ([`crate::drawing_view::Room`]). The block from the
+/// front 28 mm above the paper's bottom edge, 18 above the border: a set along its bottom corners, 10
+/// below, would stay on the paper but run its numbers past the border into the margin. It goes 10 above
+/// instead, where the drawing space holds it, and stays clear of the title block.
+#[test]
+fn an_ordinate_set_keeps_inside_the_border_not_only_on_the_paper() {
+    let (mut s, front, _) = the_block_beside(&[]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [120.0, 38.0]}}}));
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 0.0], "targets": [[60.0, 0.0, 0.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": -10.0}));
+    let sheet = sheet_now(&s);
+    let block = view_boundary(&sheet, front);
+    assert!((block.min.y - 28.0).abs() < 1e-6, "{block:?}");
+    let d = s.drawing("test").unwrap().clone();
+    let room = crate::drawing_view::Room::on(&d.sheets[0], "test").unwrap();
+    assert!(room.space.min.y > 0.0 && room.space.min.y < block.min.y, "the border lies between the paper's edge and the block: {room:?}");
+    let drawn = drawn_box(&sheet, &set);
+    assert!(room.holds(&drawn), "the set {drawn:?} leaves the drawing space {room:?}");
+    let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    for (start, _, _, end) in &leaders {
+        assert!((start.y - (block.max.y + GAP_MM)).abs() < 1e-6 && (end.y - (block.max.y + 10.0)).abs() < 1e-6, "{start:?} to {end:?}");
+    }
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().cloned().unwrap_or_default();
+    assert!(findings.iter().all(|f| f["kind"] != "outside_sheet"), "{check}");
+}
+
 /// Where no place keeps a set off the views round its own, it stays where it was and Check Drawing lists
 /// it over the view it overlaps. The block from the front, with views 8 mm above it (from the top) and
 /// below it (from the bottom): 10 out on either side its line runs inside one, and even at 7 out (the

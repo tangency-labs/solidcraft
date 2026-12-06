@@ -53,6 +53,7 @@ mod drawing_centre_mark;
 mod drawing_check;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
+pub mod drawing_file;
 mod drawing_fill;
 pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
@@ -878,6 +879,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_dimension::COMMANDS.iter());
     v.extend(drawing_model_dimensions::COMMANDS.iter());
     v.extend(drawing_export::COMMANDS.iter());
+    v.extend(drawing_file::COMMANDS.iter());
     v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());

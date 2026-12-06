@@ -2665,14 +2665,16 @@ fn a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut() {
 /// less the r 0.06 notch from z = 999.5 to the top, centred on the r 0.5 circle at the angle
 /// (0.06 + d) / 0.5 from the seam (the half plane y = 0, x > 0), for d = 2e-5 (the issue's
 /// script), turned about +z to d = 1e-5, 0 and -1e-5. The notch's wall dips across the round's
-/// seam by up to 1.2e-4 between where it meets the seam at the round's foot and higher up the
-/// round. Its curve runs within tolerance of the seam from the foot and is kept on the seam
-/// there; that run ends where the curve leaves the seam, 3.5e-5 from it, and the boolean puts
-/// the run's end vertex on the seam. The step after the merge's cleanup that moves a vertex onto
-/// the corner its faces define then moved that vertex 3.5e-5 off the seam, onto the wall's
-/// corner with the round, and the round's seam test refused the result (test 36, "Face Near
-/// missing Seam"). Each turn is one valid solid of 7 faces, 16 edges and 11 vertices (15 edges
-/// and 10 vertices at d = -1e-5).
+/// seam by up to 1.5e-4 between where it meets the seam at the round's foot and higher up the
+/// round. The cut once kept the stretch of that curve within tolerance of the seam on the seam,
+/// as an edge of its own ending at a vertex on the seam where the curve leaves it, 3.5e-5 away.
+/// The step after the merge's cleanup that moves a vertex onto the corner its faces define moved
+/// that vertex 3.5e-5 off the seam, onto the wall's corner with the round, and the round's seam
+/// test refused the result (test 36, "Face Near missing Seam"). The cut is one edge along the
+/// notch's wall from the round's foot to where the wall meets the seam's plane again on the
+/// round, both ends worked by hand. Each turn is one valid solid of 7 faces, 15 edges and 10
+/// vertices (14 edges and 9 vertices at d = -1e-5, where the notch's foot on the cone is on the
+/// seam).
 /// V = the rounded frustum less the notch: the frustum up to where the round meets the cone and
 /// the round's torus above it, by Pappus in closed form, less the integral over z of the area
 /// the notch's disc shares with the profile's circle there (two circles' lens, in closed form),
@@ -2736,10 +2738,10 @@ fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
     let want = rounded - on_cone - on_round;
     let cone = include_bytes!("data/issue_22814_rounded_cone.smb");
     for (d, counts) in [
-        (2e-5, [7, 16, 11]),
-        (1e-5, [7, 16, 11]),
-        (0.0, [7, 16, 11]),
-        (-1e-5_f64, [7, 15, 10]),
+        (2e-5, [7, 15, 10]),
+        (1e-5, [7, 15, 10]),
+        (0.0, [7, 15, 10]),
+        (-1e-5_f64, [7, 14, 9]),
     ] {
         let notch = read(include_bytes!("data/issue_22814_notch.smb"));
         // the turn about +z that takes the notch's centre from d = 2e-5 to d (`p' = p·A`)
@@ -2756,6 +2758,36 @@ fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
             .unwrap()
             .unwrap();
         one_valid_solid_of_volume(&cut, counts, want, 1e-9);
+        // the notch's wall (centre `at`, radius r) meets the seam's plane on the round at `x`,
+        // where the round's torus is at height `top[2]`; the cut runs there from the round's foot
+        let at = [c[0] * co - c[1] * s, c[0] * s + c[1] * co];
+        let x = at[0] - (r * r - at[1] * at[1]).sqrt();
+        let foot = [cone_at(zt), 0.0, zt];
+        let top = [x, 0.0, zc + (round * round - (x - rc) * (x - rc)).sqrt()];
+        let (record, order) = cut.to_record().unwrap();
+        let fractions: Vec<f64> = (0..=8).map(|i| f64::from(i) / 8.0).collect();
+        let samples = cut.edge_samples(&order, &fractions).unwrap();
+        let apart = |p: [f64; 3], q: [f64; 3]| {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        let cuts = record
+            .edges
+            .iter()
+            .zip(&samples)
+            .filter(|(edge, points)| {
+                let on_wall = points
+                    .iter()
+                    .all(|p| (det::hypot(p[0] - at[0], p[1] - at[1]) - r).abs() <= edge.tolerance);
+                let tol = |end: usize| record.vertices[edge.vertices[end] as usize].tolerance;
+                let ends = [points[0], points[points.len() - 1]];
+                let joins = |a, b| apart(ends[0], a) <= tol(0) && apart(ends[1], b) <= tol(1);
+                on_wall && (joins(foot, top) || joins(top, foot))
+            })
+            .count();
+        assert_eq!(
+            cuts, 1,
+            "d {d}: edges on the notch's wall from the round's foot to its seam"
+        );
     }
 }
 
