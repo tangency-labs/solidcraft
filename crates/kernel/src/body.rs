@@ -99,14 +99,26 @@ impl Placing {
 #[derive(Debug)]
 pub(crate) struct LazyMove {
     source: std::sync::Arc<Brep>,
+    /// Exact tight bounds of `source`, shared with the unmoved body and all its lazy copies so
+    /// pattern copies reuse one template measurement instead of re-measuring SMLib bounds per copy.
+    source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+    /// Weak handle to `source`'s SMLib form so the first copy measuring `source_bounds` reuses it
+    /// if alive without pinning it past [`Body::release_kernel_form`].
+    source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
     motion: crate::placement::Rigid,
     matrix: [[f64; 4]; 4],
     made: std::sync::OnceLock<std::sync::Arc<Brep>>,
 }
 
 impl LazyMove {
-    pub(crate) fn new(source: std::sync::Arc<Brep>, motion: crate::placement::Rigid, matrix: [[f64; 4]; 4]) -> LazyMove {
-        LazyMove { source, motion, matrix, made: std::sync::OnceLock::new() }
+    pub(crate) fn new(
+        source: std::sync::Arc<Brep>,
+        source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+        source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
+        motion: crate::placement::Rigid,
+        matrix: [[f64; 4]; 4],
+    ) -> LazyMove {
+        LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new() }
     }
 
     fn record(&self) -> &std::sync::Arc<Brep> {
@@ -128,6 +140,18 @@ impl LazyMove {
     /// its counts, its size.
     pub(crate) fn source(&self) -> &std::sync::Arc<Brep> {
         &self.source
+    }
+
+    pub(crate) fn source_bounds(&self) -> &std::sync::Arc<std::sync::Mutex<Option<Aabb3>>> {
+        &self.source_bounds
+    }
+
+    pub(crate) fn source_smlib(&self) -> &std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>> {
+        &self.source_smlib
+    }
+
+    pub(crate) fn motion(&self) -> &crate::placement::Rigid {
+        &self.motion
     }
 }
 
@@ -1395,7 +1419,8 @@ impl Body {
                 Some(t) => t,
                 None => h.record(std::panic::Location::caller()).tolerance,
             },
-            RecordCell::Ready(_) | RecordCell::Moved(_) => self.record.arc().tolerance,
+            RecordCell::Ready(r) => r.tolerance,
+            RecordCell::Moved(m) => m.source().tolerance,
         }
     }
 
@@ -2427,9 +2452,14 @@ impl Body {
             Some((shared, t)) => Some(std::sync::Arc::new((shared.clone(), solidcore_ops::affine::then(t, &matrix).ok()?))),
             None => None,
         };
-        let (source, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
-            Some(inner) => (inner.source().clone(), solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?),
-            None => (self.record.arc().clone(), matrix),
+        let (source, source_bounds, source_smlib, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
+            Some(inner) => (
+                inner.source().clone(),
+                inner.source_bounds().clone(),
+                inner.source_smlib().clone(),
+                solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?,
+            ),
+            None => (self.record.arc().clone(), self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix),
         };
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
@@ -2438,7 +2468,7 @@ impl Body {
             return None;
         }
         Some(Body {
-            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, motion, matrix))),
+            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, source_bounds, source_smlib, motion, matrix))),
             placing: self.placing.clone(),
             smlib: std::sync::Arc::default(),
             ops: std::sync::Arc::default(),
@@ -2644,9 +2674,74 @@ impl Body {
         Some(*self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(b))
     }
 
-    /// Whether [`Body::exact_bounds`] is already cached for this body.
+    /// Whether [`Body::exact_bounds`] is already cached for this body (directly or via an
+    /// axis-aligned lazy move of a template whose bounds are already cached).
     pub(crate) fn has_cached_bounds(&self) -> bool {
-        self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some())
+        self.is_mesh()
+            || self.bounds.lock().ok().is_some_and(|g| g.is_some())
+            || self.record.lazy().is_some_and(|l| l.motion().is_axis_aligned() && l.source_bounds().lock().ok().is_some_and(|g| g.is_some()))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling SMLib.
+    pub(crate) fn cold_bounds_key(&self) -> Option<usize> {
+        if self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some()) {
+            return None;
+        }
+        if let Some(lazy) = self.record.lazy() {
+            if lazy.source_bounds().lock().ok().is_some_and(|g| g.is_some()) {
+                return None;
+            }
+            return Some(std::sync::Arc::as_ptr(lazy.source_bounds()) as usize);
+        }
+        Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
+    }
+
+    /// Measure (once) and return the exact tight bounds of `lazy.source()`, reusing the source
+    /// body's cached SMLib form if still alive and caching the result in `lazy.source_bounds` so
+    /// every rigidly placed copy of the same template shares one measurement.
+    fn lazy_source_bounds(&self, lazy: &LazyMove) -> Result<Aabb3> {
+        let mut src_slot = lazy.source_bounds().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(b) = *src_slot {
+            return Ok(b);
+        }
+        let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
+            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+        } else {
+            let fast = self.unchecked_faces();
+            let brep = solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
+                .map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+        };
+        let b = Aabb3 { min: v3(lo), max: v3(hi) };
+        *src_slot = Some(b);
+        Ok(b)
+    }
+
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact
+    /// (`true`: [`Body::exact_bounds`]; `false`: the template's exact tight box rigidly rotated
+    /// into place, a conservative enclosing box that avoids re-measuring SMLib bounds per copy).
+    pub(crate) fn conservative_bounds(&self) -> Result<(Aabb3, bool)> {
+        if let Some(held) = self.held_bounds() {
+            return Ok((held, true));
+        }
+        if self.is_mesh() {
+            return Ok((self.outline_bounds(), true));
+        }
+        if let Some(b) = self.bounds.lock().ok().and_then(|g| *g) {
+            return Ok((b, true));
+        }
+        if let Some(lazy) = self.record.lazy() {
+            let src_bb = self.lazy_source_bounds(lazy)?;
+            if let Some(moved_bb) = lazy.motion().transform_aabb(src_bb) {
+                if lazy.motion().is_axis_aligned() {
+                    *self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moved_bb);
+                    return Ok((moved_bb, true));
+                }
+                return Ok((moved_bb, false));
+            }
+        }
+        Ok((self.exact_bounds()?, true))
     }
 
     /// The exact box of the body's faces, edges and vertices (SMLib's tight box); a mesh body's
@@ -2665,6 +2760,17 @@ impl Body {
         }
         let b = if self.is_mesh() {
             self.outline_bounds()
+        } else if let Some(lazy) = self.record.lazy()
+            && lazy.motion().is_axis_aligned()
+        {
+            let src_bb = self.lazy_source_bounds(lazy)?;
+            match lazy.motion().transform_aabb(src_bb) {
+                Some(moved_bb) => moved_bb,
+                None => {
+                    let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+                    Aabb3 { min: v3(lo), max: v3(hi) }
+                }
+            }
         } else {
             let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
             Aabb3 { min: v3(lo), max: v3(hi) }
