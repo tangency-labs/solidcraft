@@ -74,7 +74,7 @@
 //!
 //! **Across a closed surface's seam.** Where the surface closes on itself in a direction (its
 //! two boundary curves there within the kernel's zone tolerance, by
-//! [`boundary_gap_bound`](crate::nurbs::b_spline_surface::BSplineSurface::boundary_gap_bound)),
+//! [`Surface::is_closed`]),
 //! a rail along or across the seam has its nodes found on either side of it: one near the low
 //! end of the parameter, the next near the high end. The line between them runs the long way,
 //! across the whole surface, and no halving brings it back (#25084: a closed section given as
@@ -90,8 +90,8 @@
 //! [`meridian_collapse`]'s, at most [`MAX_COLLAPSE_HALVINGS`] deep and
 //! [`MAX_COLLAPSE_PIECES`] in all).
 
-use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -401,24 +401,15 @@ struct Segment {
 
 /// Per direction (u, then v) the ends of the patches' domain where the surface closes on
 /// itself across them: its two boundary curves in that direction within `zone` by
-/// [`boundary_gap_bound`](crate::nurbs::b_spline_surface::BSplineSurface::boundary_gap_bound)
-/// (module docs, "Across a closed surface's seam"). `None` for a direction that does not
-/// close, or a surface with no B-spline form.
+/// [`Surface::is_closed`] over that domain (module docs, "Across a closed surface's seam").
+/// `None` for a direction that does not close.
 fn seams(k: &Kernel, surf: &Surface, pieces: &[Piece], zone: f64) -> Result<[Option<[f64; 2]>; 2]> {
-    let Some(form) = as_b_spline(k, surf)? else {
-        return Ok([None, None]);
-    };
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for piece in pieces {
         let [u0, u1, v0, v1] = piece.uv;
         lo = [lo[0].min(u0), lo[1].min(v0)];
         hi = [hi[0].max(u1), hi[1].max(v1)];
     }
-    let closes = |param: SurfParamType| -> Result<bool> {
-        Ok(form
-            .boundary_gap_bound(param)?
-            .is_some_and(|gap| gap <= zone))
-    };
     let mut out = [None, None];
     for (i, (slot, param)) in out
         .iter_mut()
@@ -428,8 +419,12 @@ fn seams(k: &Kernel, surf: &Surface, pieces: &[Piece], zone: f64) -> Result<[Opt
         let (Some(&l), Some(&h)) = (lo.get(i), hi.get(i)) else {
             continue;
         };
-        if l < h && closes(param)? {
-            *slot = Some([l, h]);
+        if l < h {
+            let domain =
+                Extent2d::from_points(Point2::new(lo[0], lo[1]), Point2::new(hi[0], hi[1]));
+            if surf.is_closed(k, &domain, param, Some(zone), false)?.0 {
+                *slot = Some([l, h]);
+            }
         }
     }
     Ok(out)
