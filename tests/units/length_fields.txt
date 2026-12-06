@@ -1002,6 +1002,8 @@ sketch.line3d .points<DrawnPoints>[]<PointExpr3>.y LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>.z LengthExpr
 sketch.line3d .points<DrawnPoints>[]<PointExpr3>[] LengthExpr
 sketch.move .center<SketchPointOrId> Point2
+sketch.move .spatial<SpatialMoveParams>.center Point3
+sketch.move .spatial<SpatialMoveParams>.translate Move3
 sketch.move .translate Move2
 sketch.move3d .by Point3
 sketch.move3d .to Point3
