@@ -756,9 +756,9 @@ fn drive_with_contact_within(
             (n, n)
         };
         let samples = samples.max(1);
-        let mut intersections = 0;
-        set(s, 0.0);
-        let overlaps = |s: &Session, intersections: &mut usize, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, intersections, all)
+        let mut spent = contact_sweep::Spent::default();
+        // `s` still stands at t = 0, where it was placed before the geometry was made.
+        let overlaps = |s: &Session, spent: &mut contact_sweep::Spent, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, spent, all)
         {
             Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
                 *ran = contact_sweep::ran_out(&e);
@@ -768,7 +768,7 @@ fn drive_with_contact_within(
         };
         // Keep the existing recovery behaviour: an initially overlapping assembly may move
         // out of its invalid placement. Sweeps constrain motions that start collision-free.
-        if overlaps(s, &mut intersections, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
+        if overlaps(s, &mut spent, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
             let mut lo = 0.0;
             let mut bracket = None;
             for sample in 1..=samples {
@@ -778,7 +778,7 @@ fn drive_with_contact_within(
                     break;
                 }
                 set(s, hi);
-                let Some(hits) = overlaps(s, &mut intersections, true, &mut ran)? else { break };
+                let Some(hits) = overlaps(s, &mut spent, true, &mut ran)? else { break };
                 if !hits.is_empty() {
                     bracket = Some((lo, hi, hits));
                     break;
@@ -788,45 +788,28 @@ fn drive_with_contact_within(
             if ran.is_some() {
                 budget_lo = Some(lo);
             }
-            // Where the bodies found passing into each other first touch, closed in on from the
-            // clear side (conservative advancement): from a clear placement, a move in which no
-            // point of a pair goes further than the pair's gap keeps it clear. Only clear
-            // placements are measured, so no intersection is asked to tell touching bodies from
-            // overlapping ones within its tolerance.
             if let Some((lo, hi, hits)) = bracket {
-                let touch = 1e-9 * cache.scale();
-                let mut t = lo;
-                set(s, t);
-                for _ in 0..MAX_ADVANCES {
-                    let gap = cache.gap(s, &hits)?;
-                    if gap <= touch {
-                        break;
+                // Where `s` stands, and the solve that put it there.
+                let mut last = None;
+                let mut place = |s: &mut Session, t: f64| last = Some((t, set(s, t)));
+                match cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent) {
+                    // A check closing in ran out: the drive stops at the last clear sample, as when one
+                    // of the samples runs out.
+                    Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
+                        ran = contact_sweep::ran_out(&e);
+                        budget_lo = Some(lo);
+                        sol = set(s, lo);
                     }
-                    let from = cache.frames(s)?;
-                    // The furthest step whose move stays within the gap: guessed from the move to
-                    // `hi` (nearly proportional over a sample), then halved until it does.
-                    set(s, hi);
-                    let whole = cache.pair_travel(&from, s, &hits)?;
-                    let mut step = if whole > 0.0 { (hi - t) * (0.5 * gap / whole).min(1.0) } else { hi - t };
-                    let mut next = None;
-                    for _ in 0..64 {
-                        set(s, t + step);
-                        if cache.pair_travel(&from, s, &hits)? < gap {
-                            next = Some(t + step);
-                            break;
-                        }
-                        step *= 0.5;
+                    found => {
+                        let (lo, hits) = found?;
+                        sol = match last {
+                            Some((t, solved)) if t == lo => solved,
+                            _ => set(s, lo),
+                        };
+                        let (a, b) = hits.first().map(|h| (h.a.clone(), h.b.clone())).unwrap_or_default();
+                        stopped = Some(json!({"a": a, "b": b, "fraction": lo}));
                     }
-                    match next {
-                        Some(n) if n > t => t = n,
-                        _ => break,
-                    }
-                    set(s, t);
                 }
-                let lo = t;
-                sol = set(s, lo);
-                let (a, b) = hits.first().map(|h| (h.a.clone(), h.b.clone())).unwrap_or_default();
-                stopped = Some(json!({"a": a, "b": b, "fraction": lo}));
             } else if let Some(lo) = budget_lo {
                 sol = set(s, lo);
             } else {
@@ -873,10 +856,6 @@ fn drive_with_contact_within(
     }
     Ok((out, sol))
 }
-
-/// Most steps a joint drive takes closing in on a contact. Each moves the pair by up to half its
-/// gap; past the last, the drive stops at the last clear placement, short of the touch.
-const MAX_ADVANCES: usize = 200;
 
 /// Drive one joint (joint.drive), honouring contact sets.
 pub fn drive_joint(s: &mut Session, id: u64, q: Vec<f64>, given: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
@@ -1428,22 +1407,60 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let model_keyed = raw.has_model_keys();
     let prev_state = if model_keyed {
         let prev = (s.doc.clone(), s.model.clone());
-        let (base_doc, base_model) = match &s.study_model_baseline {
-            Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => (b.base_doc.clone(), b.base_model.clone()),
+        let (base_doc, base_model, merged) = match &s.study_model_baseline {
+            Some(b) if b.study_id == raw.id && std::sync::Arc::ptr_eq(&s.doc, &b.after_doc) => {
+                (b.base_doc.clone(), b.base_model.clone(), b.carries_generated)
+            }
             // A route-only edit between steps keeps the pre-study baseline, with the edit
             // carried in, so stepping back does not re-capture the study-modified state as
-            // the new baseline. Any other change still discards the baseline.
+            // the new baseline. The occurrences a keyed study generated come along too —
+            // both the document's own records and the pattern features' occurrence lists,
+            // which name the copies to reconcile — so the replay regrows a generated copy
+            // under the id it recorded for it, where the counter a route edit advanced
+            // would give a fresh one and break an anchor made on that copy. A net-zero
+            // edit (a route created and deleted again) keeps the baseline the same way.
+            // Any other change still discards it.
             Some(b) if b.study_id == raw.id && s.doc.differs_only_in_routes(&b.after_doc) => {
                 let mut base = (*b.base_doc).clone();
                 base.cable_routes.clone_from(&s.doc.cable_routes);
                 base.next_id = s.doc.next_id;
-                (std::sync::Arc::new(base), b.base_model.clone())
+                let mut merged = false;
+                for occurrence in &s.doc.occurrences {
+                    if !base.occurrences.iter().any(|o| o.id == occurrence.id) {
+                        base.occurrences.push(occurrence.clone());
+                        merged = true;
+                    }
+                }
+                for feature in &mut base.features {
+                    let solidcraft_doc::FeatureKind::Pattern { occurrences, .. } = &mut feature.kind else { continue };
+                    let extra: Vec<u64> = s
+                        .doc
+                        .feature(feature.id)
+                        .and_then(|current| match &current.kind {
+                            solidcraft_doc::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+                            _ => None,
+                        })
+                        .map(|ids| ids.iter().copied().filter(|id| !occurrences.contains(id)).collect())
+                        .unwrap_or_default();
+                    if !extra.is_empty() {
+                        occurrences.extend(extra);
+                        merged = true;
+                    }
+                }
+                (std::sync::Arc::new(base), b.base_model.clone(), merged)
             }
-            _ => (s.doc.clone(), s.model.clone()),
+            _ => (s.doc.clone(), s.model.clone(), false),
         };
         s.doc = base_doc.clone();
         s.model = base_model.clone();
-        Some((prev.0, prev.1, base_doc, base_model))
+        // A merged-in occurrence the retained baseline's own evaluation never placed: with
+        // no keyed config or parameter at this step to settle the model, make the document
+        // and the model agree now, so the reconciliation lands before the baseline below
+        // records the document this play ends with.
+        if merged && raw.active_config_at(clamped).is_none() && raw.active_params_at(clamped).is_empty() {
+            s.refresh();
+        }
+        Some((prev.0, prev.1, base_doc, base_model, merged))
     } else {
         None
     };
@@ -1501,8 +1518,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep the drive's placements on refresh, as joint.drive does. A fresh solve for the
     // same model would move the floating groups that the drive deliberately left alone.
     s.joints_placed();
-    if let Some((_, _, base_doc, base_model)) = prev_state {
-        s.study_model_baseline = Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, after_doc: s.doc.clone() });
+    if let Some((_, _, base_doc, base_model, carries_generated)) = prev_state {
+        s.study_model_baseline =
+            Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, carries_generated, after_doc: s.doc.clone() });
     }
     let drive = drive_report(cmd, out)?;
     let after = positions(s);

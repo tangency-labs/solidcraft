@@ -1040,6 +1040,19 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     assert!(!parse(&hidden).unwrap().runtime.unwrap().ui.unwrap().panels[0].initially_visible);
     hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!("false");
     assert!(parse(&hidden).is_err());
+    assert_eq!(declarations.panels[0].default_height, None, "a panel leaves its height to the host unless it says otherwise");
+    let mut short = valid.clone();
+    short["runtime"]["ui"]["panels"][0]["default_height"] = json!(160);
+    assert_eq!(parse(&short).unwrap().runtime.unwrap().ui.unwrap().panels[0].default_height, Some(160.0));
+    for hostile in [json!(0), json!(-40), json!(1e40), json!("160"), json!(null), json!([160])] {
+        short["runtime"]["ui"]["panels"][0]["default_height"] = hostile.clone();
+        let parsed = parse(&short);
+        if hostile.is_null() {
+            assert_eq!(parsed.unwrap().runtime.unwrap().ui.unwrap().panels[0].default_height, None, "null is the same as leaving it out");
+        } else {
+            assert!(parsed.is_err(), "default_height {hostile} is refused");
+        }
+    }
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});

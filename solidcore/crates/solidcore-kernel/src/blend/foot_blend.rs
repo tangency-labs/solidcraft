@@ -56,6 +56,7 @@
 
 pub mod bead_end;
 pub use bead_end::{bead_pair, face_holds, read_edge_use, BeadEnd};
+use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support};
 
 use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
@@ -506,6 +507,17 @@ impl FootBlend {
         let mut tol = 1e-9_f64;
         let mut surfaces = Vec::new();
         let mut outward = [1.0_f64; 2];
+        // the box round the joint, grown by its own spread: where a split plane's pieces are
+        // compared ([`reaching_support`]); the toes are checked on them over their own reach
+        let ends = [
+            joint.evaluate_point(k, interval.min())?,
+            joint.evaluate_point(k, interval.evaluate(0.5))?,
+            joint.evaluate_point(k, interval.max())?,
+        ];
+        let spread = ends
+            .iter()
+            .flat_map(|a| ends.iter().map(move |b| a.distance(*b)))
+            .fold(0.0, f64::max);
         for ((body, face), out) in supports.iter().zip(outward.iter_mut()) {
             tol = tol
                 .max(body.tolerance())
@@ -515,6 +527,19 @@ impl FootBlend {
                 .surface
                 .clone()
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
+            // a plane split past the piece the joint lies on reaches on over the pieces
+            let zone = tol.max(crate::geom::tol::zone_tol3d(
+                k,
+                crate::geom::tol::USE_DEFAULT,
+            ));
+            let surface = reaching_support(
+                k,
+                body,
+                *face,
+                surface,
+                zone,
+                &reach_box(&ends, spread + zone),
+            )?;
             let up = crate::topology::face::p2::outer_faceuse(body, *face)?
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face with no face use"))?;
             // the face's outer use is the one on a void: the infinite region or a cavity
@@ -2065,7 +2090,9 @@ impl FootBlend {
     /// Checks that each toe lies on its face of `target` at the legs `legs`, with square ends:
     /// at [`FootBlend::check_stations`] of `within` (sampled), each foot's parameters
     /// classified on its face (trims included; `weld_bead`'s `face_holds`, on a copy of the
-    /// part where the classification would make a trim curve in it). Stations not made are
+    /// part where the classification would make a trim curve in it). A toe off its face but on
+    /// a face that continues its surface past a split (an imprint, a seam, a plate of two
+    /// faces: [`continuing_faces`]) holds there. Stations not made are
     /// skipped (the build refuses them). `target` is left as it came in. Shaped ends:
     /// [`Self::toes_on_faces_except`].
     ///
@@ -2225,14 +2252,32 @@ impl FootBlend {
             let periods = periods_of(k, &side.surface, &domain)?;
             frames.push((domain, periods));
         }
-        let on_face =
-            |targets: &mut Toes<'_>, i: usize, face: FaceId, uv: Point2| -> Result<bool> {
-                let (Some((domain, periods)), Some(target)) = (frames.get(i), targets.get(i))
-                else {
-                    return Ok(true);
-                };
-                face_holds(k, target, face, wrapped(domain, *periods, uv))
+        // the faces each side's toe may run on onto past a split of its face, found the first
+        // time a toe of that side is off its face ([`FootBlend::onward`])
+        let onward: std::cell::RefCell<[Option<Vec<FaceId>>; 2]> =
+            std::cell::RefCell::new([None, None]);
+        // whether the foot `p` (`uv` on support `i`) is on `face`, or on a face it runs on onto
+        let on_face = |targets: &mut Toes<'_>,
+                       i: usize,
+                       face: FaceId,
+                       uv: Point2,
+                       p: Point3|
+         -> Result<bool> {
+            let (Some((domain, periods)), Some(target)) = (frames.get(i), targets.get(i)) else {
+                return Ok(true);
             };
+            if face_holds(k, target, face, wrapped(domain, *periods, uv))? {
+                return Ok(true);
+            }
+            let mut slots = onward.borrow_mut();
+            let Some(slot) = slots.get_mut(i) else {
+                return Ok(false);
+            };
+            if slot.is_none() {
+                *slot = Some(self.onward(k, target, face, legs)?);
+            }
+            held_on_any(k, target, slot.as_deref().unwrap_or(&[]), p)
+        };
         // the stations, each from the one before; and the first toe off its face
         let mut off: Option<(usize, Point3)> = None;
         // two bodies: a station with no toe, its side and the leg its feet are found at
@@ -2273,7 +2318,7 @@ impl FootBlend {
                 else {
                     continue;
                 };
-                if !excused(foot) && !on_face(&mut targets, i, face, uv)? {
+                if !excused(foot) && !on_face(&mut targets, i, face, uv, foot)? {
                     off = Some((i, foot));
                     break 'stations;
                 }
@@ -2330,7 +2375,7 @@ impl FootBlend {
                     let Ok((p, uv, r)) = self.foot(k, i, root, tangent, at, near.as_ref())? else {
                         return Ok(Ok(false));
                     };
-                    if !excused(p) && !on_face(targets, i, face, uv)? {
+                    if !excused(p) && !on_face(targets, i, face, uv, p)? {
                         return Ok(Ok(false));
                     }
                     let mut s = near.unwrap_or(FootStation {
@@ -2804,9 +2849,74 @@ enum Strip {
 }
 
 impl FootBlend {
+    /// The faces of `target` a toe on `face` may run on onto past a split of it (an imprint, a
+    /// seam, a plate of two faces: [`continuing_faces`]), their planes compared within the
+    /// larger of the part's and the kernel's zone tolerance over the box round the leader's
+    /// enclosure grown by the larger of `legs`. `target` is only read.
+    ///
+    /// # Errors
+    ///
+    /// Those of the enclosure, the topology and the comparison.
+    fn onward(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        face: FaceId,
+        legs: [f64; 2],
+    ) -> Result<Vec<FaceId>> {
+        use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+        let joint = NurbsCurve::of(&self.leader)?;
+        let along = Ivl::new(self.interval.min(), self.interval.max());
+        let Some(c) = curve_derivs_over(&joint, along, 0, None)?.first().copied() else {
+            return Ok(Vec::new());
+        };
+        let tol = crate::geom::tol::zone_tol3d(k, crate::geom::tol::USE_DEFAULT)
+            .max(target.tolerance())
+            .max(target.face(face)?.tolerance);
+        let reach = reach_box(
+            &[
+                Point3::new(c.x.lo, c.y.lo, c.z.lo),
+                Point3::new(c.x.hi, c.y.hi, c.z.hi),
+            ],
+            legs.into_iter().fold(0.0, f64::max) + tol,
+        );
+        continuing_faces(target, face, tol, &reach)
+    }
+
+    /// [`FootBlend::strip_off_faces`] on `face` alone, and where its strip runs off it or is not
+    /// proved, again on `face` with the faces it runs on onto past a split ([`FootBlend::onward`]), where it
+    /// has any: the edges between those faces are then inside the strip's face, not its
+    /// boundary. A part with no split face is proved as before.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::strip_off_faces`] and [`FootBlend::onward`].
+    fn strip_off_face(
+        &self,
+        k: &Kernel,
+        i: usize,
+        target: &mut Brep,
+        face: FaceId,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<Strip> {
+        // a split's edge in the strip leaves it off the face or, where the proof stops at it,
+        // unproved: either way it is tried again over the faces that continue the face
+        let alone = self.strip_off_faces(k, i, target, face, &[], legs, within)?;
+        if matches!(alone, Strip::Held) {
+            return Ok(alone);
+        }
+        let onward = self.onward(k, target, face, legs)?;
+        if onward.is_empty() {
+            return Ok(alone);
+        }
+        self.strip_off_faces(k, i, target, face, &onward, legs, within)
+    }
+
     /// Whether the strip of support `i` at the leg `z`, from the root to the toe over the
     /// weld's spans `within` (leader parameters, ascending; none: the whole joint), lies on
-    /// `face` of `target`: [`Strip::Held`] where it is **proved** to,
+    /// `face` of `target`, or on it and the faces `onward` that continue its surface past a
+    /// split (one face, their shared edges inside it): [`Strip::Held`] where it is **proved** to,
     /// [`Strip::Off`] at a point where it is proved not to, [`Strip::Unproved`] where the proof
     /// stopped (past [`STRIP_PAIRS`] pairs, or a piece halved down to rounding).
     ///
@@ -2851,12 +2961,14 @@ impl FootBlend {
     ///
     /// A defect for a support that is not one; those of the topology, the evaluations and the
     /// enclosures.
-    fn strip_off_face(
+    #[allow(clippy::too_many_arguments)]
+    fn strip_off_faces(
         &self,
         k: &Kernel,
         i: usize,
         target: &mut Brep,
         face: FaceId,
+        onward: &[FaceId],
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<Strip> {
@@ -2887,7 +2999,7 @@ impl FootBlend {
             match self.foot(k, i, root, tangent, 0.5 * z, None)? {
                 Ok((p, uv, r)) => {
                     let uv = wrapped(&domain, periods, uv);
-                    if !face_holds(k, target, face, uv)? {
+                    if !face_holds(k, target, face, uv)? && !held_on_any(k, target, onward, p)? {
                         return Ok(Strip::Off(p));
                     }
                     root_uv = root_uv.or(Some(r));
@@ -2960,23 +3072,27 @@ impl FootBlend {
             let [ms, me] = margins(span);
             (ms > 0.0 && t.hi <= span[0] + ms) || (me > 0.0 && t.lo >= span[1] - me)
         };
-        // the face's boundary edges, each with how many uses it has in the face's loops
+        // the boundary edges of the face and the faces it runs on onto, each with how many uses
+        // it has in their loops: an edge between two of them has two, as a seam has
         let mut edges: Vec<(EdgeId, usize)> = Vec::new();
-        for l in crate::topology::face::p2::loops(target, face, false, None)? {
-            for eu in crate::topology::loopuse::loop_edgeuses(target, l)? {
-                let Some(e) = eu1::edge(target, eu)? else {
-                    continue;
-                };
-                match edges.iter_mut().find(|(f, _)| *f == e) {
-                    Some((_, uses)) => *uses += 1,
-                    None => edges.push((e, 1)),
+        let mut face_tolerance = crate::topology::face::p2::tolerance(target, face)?;
+        for f in std::iter::once(face).chain(onward.iter().copied()) {
+            face_tolerance = face_tolerance.max(crate::topology::face::p2::tolerance(target, f)?);
+            for l in crate::topology::face::p2::loops(target, f, false, None)? {
+                for eu in crate::topology::loopuse::loop_edgeuses(target, l)? {
+                    let Some(e) = eu1::edge(target, eu)? else {
+                        continue;
+                    };
+                    match edges.iter_mut().find(|(g, _)| *g == e) {
+                        Some((_, uses)) => *uses += 1,
+                        None => edges.push((e, 1)),
+                    }
                 }
             }
         }
         // a curved support's strip enclosed over the whole joint, made the first time a pair
         // needs it ([`FootBlend::strip_cover`]); a cover refused for a reason not the kernel's
         // fault is not made (no pair is then cleared by it), a defect or a cancel is reported
-        let face_tolerance = crate::topology::face::p2::tolerance(target, face)?;
         let cover: std::cell::RefCell<Option<Option<StripCover>>> = std::cell::RefCell::new(None);
         // whether the edge's points `p`, each within `pad` of the edge's curve, lie outside
         // the strip's enclosure over the stations they have ([`StripCover::clears`]; `roots`

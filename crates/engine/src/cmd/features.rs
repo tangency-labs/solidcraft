@@ -22,7 +22,7 @@ use crate::schema::features::{
     AppliedRadius, BoundingSolidParams, BoxParams, ChamferParams, CombineParams, CombineResult, ConeParams, CylinderParams, DraftParams,
     ExtrudeParams, FeatureNotice, FeatureResult, FilletParams, FilletResult, FingerJointParams, MirrorParams, MoveParams, MoveResult, NoticeAction,
     OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams, SphereParams,
-    TorusParams,
+    TorusParams, WedgeParams,
 };
 use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
@@ -38,6 +38,7 @@ const CYLINDER_CONTRACT: TypedContract<CylinderParams> = TypedContract::new();
 const SPHERE_CONTRACT: TypedContract<SphereParams> = TypedContract::new();
 const TORUS_CONTRACT: TypedContract<TorusParams> = TypedContract::new();
 const CONE_CONTRACT: TypedContract<ConeParams> = TypedContract::new();
+const WEDGE_CONTRACT: TypedContract<WedgeParams> = TypedContract::new();
 const PIPE_CONTRACT: TypedContract<PipeParams> = TypedContract::new();
 const SWEEP_CONTRACT: TypedContract<SweepParams> = TypedContract::new();
 const BOUNDING_SOLID_CONTRACT: TypedContract<BoundingSolidParams> = TypedContract::new();
@@ -118,7 +119,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "direction?: symmetric (angle split either side, independent of axis direction); ",
             "convention?: sketch_normal|legacy_axis_start (default sketch_normal; legacy retains older angular starts); ",
             "to?: [x,y,z] (To Object: turn until that face, vertex or point); ",
-            "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?, touching?, targets?, name?, body_name?",
+            "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.sweep", "Sweep", crate::checked!("solid.sweep", sweep)).begins_edit()
         .at("SOLID", "CREATE")
@@ -183,6 +184,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TORUS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("major, minor: expr (radii); center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?, touching?, targets?: [body], name?, body_name?"),
+    CommandSpec::new("solid.wedge", "Wedge", crate::checked!("solid.wedge", prim_wedge)).begins_edit()
+        .icon("wedge")
+        .contract(&WEDGE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!(
+            "length, width, height: expr (the box along x, y, z); ",
+            "top_x_min, top_x_max, top_z_min, top_z_max: expr (the x and z spans of the face at y = width, from the corner); ",
+            "corner?: [x,y,z] (numbers in mm or length expressions; default: the origin); ",
+            "operation?, touching?, targets?: [body], name?, body_name?",
+        )),
     CommandSpec::new("solid.cone", "Cone", crate::checked!("solid.cone", prim_cone)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("cone")
@@ -1312,7 +1323,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // Primitives have no `targets` of their own: their `targets` are the bodies taking part (#259).
     let primitive = matches!(
         kind,
-        FeatureKind::Box { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Sphere { .. } | FeatureKind::Torus { .. } | FeatureKind::Cone { .. }
+        FeatureKind::Box { .. }
+            | FeatureKind::Cylinder { .. }
+            | FeatureKind::Sphere { .. }
+            | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
     );
     let (participants, key) = match string_list(UNKNOWN_COMMAND, p, "participants")? {
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
@@ -1534,7 +1550,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
-    super::extrude_component::construct(s, p, extrude_profiles)
+    super::extrude_component::construct(s, p, "solid.extrude", extrude_profiles)
 }
 
 /// The extrusions `p` asks for, in the active component.
@@ -2281,6 +2297,11 @@ fn fixed_param(p: &Value, cmd: &str) -> Result<bool> {
 }
 
 fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.revolve", revolve_body)
+}
+
+/// The revolve `p` asks for, in the active component.
+fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.revolve";
     // A planar body face revolves like a profile (its edges projected into a sketch on it).
     let (sketch, face_profile, face_body) = match p.get("face").and_then(vec3) {
@@ -2536,11 +2557,15 @@ fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft
 /// `stored` one, both as they evaluate now. Two directions are the same when their unit vectors
 /// point one way to within the kernel's `same_direction` (about 0.008 degrees): a direction sent
 /// back as stored is the same, one the user typed differently is not. No direction, or one that
-/// cannot be read (the command refuses it itself), is not a change.
+/// cannot be read (the command refuses it itself), is not a change. A stored direction that no
+/// longer evaluates is no direction to compare with, so a direction given now is a change.
 pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirExpr, given: Option<&Value>) -> bool {
     let Some(given) = given.filter(|v| !v.is_null()) else { return false };
     let Ok((_, new)) = hole_direction_param(s, given, "solid.hole") else { return false };
-    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return false };
+    // A stored direction that can no longer be evaluated (a parameter the design no longer has, a
+    // component expression with a length unit) is not a direction to compare with: the one given
+    // now is a change, so the hole takes it and drops `mirror_outward`.
+    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return true };
     !solidcraft_kernel::points::same_direction([new.x, new.y, new.z], [old.x, old.y, old.z])
 }
 
@@ -2618,6 +2643,31 @@ fn prim_torus(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &minor, Kind::Length, cmd, "minor")?;
     let center = point_param(s, p, "center", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     add_feature(s, p, FeatureKind::Torus { center, major, minor, operation: operation(p, cmd)? })
+}
+
+/// A wedge (#23228): a box from its corner whose face at y = `width` spans the given x and z
+/// ranges.
+fn prim_wedge(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.wedge";
+    let corner = point_param(s, p, "corner", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
+    let size = |key: &str| -> Result<solidcraft_doc::Expr> {
+        let e = req_expr(cmd, p, key)?;
+        check_expr(s, &e, Kind::Length, cmd, key)?;
+        Ok(e)
+    };
+    let kind = FeatureKind::Wedge {
+        corner,
+        length: size("length")?,
+        width: size("width")?,
+        height: size("height")?,
+        top_x_min: size("top_x_min")?,
+        top_x_max: size("top_x_max")?,
+        top_z_min: size("top_z_min")?,
+        top_z_max: size("top_z_max")?,
+        operation: operation(p, cmd)?,
+        turn: None,
+    };
+    add_feature(s, p, kind)
 }
 
 /// A cone or truncated cone (#5641), placed and sized like a cylinder, with the top circle's
@@ -3355,8 +3405,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`setbacks` are built for a constant-radius fillet (`type: constant`, `fit: exact`) only"));
         }
     }
-    // How two rounds turn at a sharp side edge: a new fillet sweeps each turn where the swept turn
-    // builds and mitres the rest (`auto`), except one at per-edge radii, which is mitred.
+    // How two rounds turn at a sharp side edge: a new fillet mitres them, sweeping a turn only
+    // where the mitre does not build (`auto`), except one at per-edge radii, which is mitred;
+    // `swept` sweeps each turn where the swept turn builds and mitres the rest.
     let turn = match str_(p, "turn").map(str::to_ascii_lowercase).as_deref() {
         None if edge_radii.is_empty() => solidcraft_doc::FilletTurn::Auto,
         Some("auto") => solidcraft_doc::FilletTurn::Auto,
@@ -3364,14 +3415,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("swept") => solidcraft_doc::FilletTurn::Swept,
         Some(o) => return Err(bad(cmd, format!("unknown turn `{o}` (auto, mitre or swept)"))),
     };
-    if turn == solidcraft_doc::FilletTurn::Swept
-        && (!style.is_constant() || fit == solidcraft_doc::FilletFit::Taper || !corner.is_rolling() || !setbacks.is_empty())
-    {
-        return Err(bad(cmd, solidcraft_doc::SWEPT_TAKES));
-    }
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
-        && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.is_mitre() || tangent_chain)
+        && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
@@ -3997,6 +4043,13 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !copy_frames.is_empty() && (copy_frames.len() != bodies.len() || copy_frames.iter().any(|m| !solidcraft_doc::valid_transfer_matrix(m))) {
         return Err(bad(cmd, "invalid copy placements"));
     }
+    // The joints on the parts whose bodies move keep them where they are moved (#26624): the
+    // refresh that adds the feature solves them.
+    if !copy && !s.doc.assembly.joints.is_empty() {
+        let st = s.model.state();
+        let moved: Vec<u64> = st.bodies.iter().filter(|b| bodies.contains(&b.name)).map(|b| s.doc.model_body_component(b)).collect();
+        s.hold_after_body_move.extend(moved);
+    }
     let reply = add_feature(
         s,
         p,
@@ -4012,7 +4065,10 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             carry: construction_ids(s, cmd, p, "carry")?,
             leave: construction_ids(s, cmd, p, "leave")?,
         },
-    )?;
+    );
+    // A Move that was refused leaves no hold for a later refresh.
+    s.hold_after_body_move.clear();
+    let reply = reply?;
     if copy {
         copy_keeps_appearance(s, &reply, &bodies, cmd)?;
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
@@ -4117,13 +4173,18 @@ pub(super) fn copy_keeps_appearance_for(
                 s.doc_mut().appearances.bodies.remove(&copy);
             }
         }
-        // A new copy, or one whose source changed, takes the source's edge lines; a copy rebuilt
-        // from the same body keeps what was set on it.
+        // A new copy, or one whose source changed, takes the source's edge lines and triangle
+        // edges; a copy rebuilt from the same body keeps what was set on it.
         if !same_source {
             if s.doc.edgeless_bodies.contains(&source) {
                 s.doc_mut().edgeless_bodies.insert(copy.clone());
             } else {
                 s.doc_mut().edgeless_bodies.remove(&copy);
+            }
+            if s.doc.triangle_edge_bodies.contains(&source) {
+                s.doc_mut().triangle_edge_bodies.insert(copy.clone());
+            } else {
+                s.doc_mut().triangle_edge_bodies.remove(&copy);
             }
         }
         if !same_source && s.doc.materials.contains_key(&copy) {
@@ -8262,11 +8323,14 @@ mod corner_tests {
     /// beyond both walls, whose section's first moment about the upright edge is
     /// M = (5/6 - π/4) r³: mitred, 8 M; swept, that section revolved a quarter turn at each corner,
     /// 2π M, the corner's face the horn torus of radii r, r about the upright edge, centred r above
-    /// the plate. The default, auto, sweeps every turn the swept turn builds: these four concave
-    /// rounds turn round convex upright edges, so it is the swept body. The turn is saved (a
-    /// mitred one writes none); an unknown turn and a swept chord round are
-    /// refused as parameters, and swept rounds along a pocket's floor (its upright edges concave)
-    /// with the kernel's reason.
+    /// the plate. The default, auto, mitres every turn the mitre builds, so it is the mitred body
+    /// (T-4834); swept sweeps every turn the swept turn builds: these four concave rounds turn
+    /// round convex upright edges, so it is the swept body. The turn is saved (a mitred one
+    /// writes none); an unknown turn is refused as a parameter. Swept takes every option the
+    /// mitre takes (a chord round, built mitred, does as the mitre does), and along a pocket's
+    /// floor, its upright edges concave,
+    /// where no ball turns, it mitres: the mitre's closed form 11000 + 60 A - 8 M of
+    /// [`the_default_turn_mitres_where_no_ball_turns_and_at_per_edge_radii`].
     #[test]
     fn rounds_turning_round_a_boss_edge_are_mitred_or_swept() {
         use std::f64::consts::PI;
@@ -8298,8 +8362,8 @@ mod corner_tests {
         let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
         assert!(near(mitre.volume, 12500.0 + 40.0 * a + 8.0 * m), "{}", mitre.volume);
         assert!(near(swept.volume, 12500.0 + 40.0 * a + 2.0 * PI * m), "{}", swept.volume);
-        assert_eq!(auto.volume.to_bits(), swept.volume.to_bits(), "the default sweeps every turn here");
-        assert_eq!((mitre.faces, swept.faces, auto.faces), (15, 19, 19));
+        assert_eq!(auto.volume.to_bits(), mitre.volume.to_bits(), "the default mitres every turn here");
+        assert_eq!((mitre.faces, swept.faces, auto.faces), (15, 19, 15));
         // The four corner faces (the record's torus is a ring torus, so a horn torus is its exact
         // rational form): every point on the horn torus about its upright edge.
         let mut corners = 0;
@@ -8327,21 +8391,28 @@ mod corner_tests {
         let mut s = boss();
         let e = s.execute("solid.fillet", &json!({"edges": BASE, "radius": 1, "turn": "round"})).unwrap_err().to_string();
         assert!(e.contains("unknown turn `round` (auto, mitre or swept)"), "{e}");
-        let e = s.execute("solid.fillet", &json!({"edges": BASE, "radius": 1, "turn": "swept", "type": "chord"})).unwrap_err().to_string();
-        assert!(e.contains(solidcraft_doc::SWEPT_TAKES), "{e}");
+        // A chord round is built mitred whatever its turn: swept is no longer refused for it,
+        // and gives what the mitre gives.
+        let chord = |turn: &str| {
+            boss().execute("solid.fillet", &json!({"edges": BASE, "radius": 1, "turn": turn, "type": "chord"})).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(chord("swept"), chord("mitre"));
         // A pocket 5 deep in the plate, its floor's edges rounded: the rounds meet at its concave
         // upright edges.
         let mut s = Session::default();
         run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "P"}));
         run(&mut s, "solid.box", &json!({"corner": [10, 10, 5], "length": 20, "width": 10, "height": 6, "operation": "cut"}));
         let rim = json!([[20, 10, 5], [30, 15, 5], [20, 20, 5], [10, 15, 5]]);
-        let e = s.execute("solid.fillet", &json!({"edges": rim, "radius": 1, "turn": "swept"})).unwrap_err().to_string();
-        eprintln!("swept along a pocket's rim: {e}");
-        assert!(e.contains("swept corner at (") && e.contains("round that edge at a radius of at least 1 first"), "{e}");
+        let reply = run(&mut s, "solid.fillet", &json!({"edges": rim, "radius": 1, "turn": "swept"}));
+        assert_eq!(reply["warning"], json!(null), "{reply}");
+        let body = s.world_state().unwrap().body("P").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let v = solidcraft_kernel::measure(&body).unwrap().volume;
+        assert!(near(v, 11000.0 + 60.0 * a - 8.0 * m), "swept along a pocket's floor mitres: {v}");
     }
 
     /// The default turn never refuses a fillet the mitre builds. Along a pocket's floor the
-    /// rounds meet at its concave upright edges, where no ball turns (`turn: swept` is refused
+    /// rounds meet at its concave upright edges, where no ball turns (`turn: swept` mitres them too
     /// there): the default mitres them, the mitre's closed form 11000 + 60 A - 8 M (A and M as in
     /// [`rounds_turning_round_a_boss_edge_are_mitred_or_swept`], the floor's rounds adding
     /// material). A fillet at per-edge radii, which builds only mitred, is mitred by default and
@@ -8366,6 +8437,215 @@ mod corner_tests {
         run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
         run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10], [20, 30, 10]], "radius": 1, "edge_radii": [1, 3], "tangent_chain": false}));
         assert!(!s.doc.to_json().contains("\"turn\""));
+    }
+
+    /// The surface types of `body`'s faces, counted (`model.faces`' `surface_type`).
+    fn face_types(s: &mut Session, body: &str) -> std::collections::BTreeMap<String, usize> {
+        let faces = run(s, "model.faces", &json!({"body": body}));
+        let mut count = std::collections::BTreeMap::new();
+        for f in faces["faces"].as_array().unwrap() {
+            *count.entry(f["surface_type"].as_str().unwrap().to_owned()).or_default() += 1;
+        }
+        count
+    }
+
+    /// The edges of `body` where two rounds meet in a mitre at a corner of the rim's outline
+    /// `[0, l] x [0, w]`: edges near a corner whose start, middle and end all lie in the plane at
+    /// 45° through that corner's upright edge (|x - cx| = |y - cy|), each to 1e-9 mm.
+    fn mitres(s: &mut Session, body: &str, l: f64, w: f64, top: f64) -> usize {
+        let edges = run(s, "model.edges", &json!({"body": body}));
+        let point = |v: &Value| [v[0].as_f64().unwrap(), v[1].as_f64().unwrap(), v[2].as_f64().unwrap()];
+        let mut found = 0;
+        for e in edges["edges"].as_array().unwrap() {
+            let (a, m, b) = (point(&e["start"]), point(&e["mid"]), point(&e["end"]));
+            if (m[2] - top).abs() > 5.0 || (a[0] - b[0]).abs() < 1e-9 || (a[1] - b[1]).abs() < 1e-9 {
+                continue;
+            }
+            for (cx, cy) in [(0.0, 0.0), (l, 0.0), (0.0, w), (l, w)] {
+                let on = |p: [f64; 3]| ((p[0] - cx).abs() - (p[1] - cy).abs()).abs() < 1e-9 && (p[0] - cx).abs() < 12.0;
+                if on(a) && on(m) && on(b) {
+                    found += 1;
+                }
+            }
+        }
+        found
+    }
+
+    /// T-4834: rounds all round a rim turn in a mitre by default, at the outside corners and at
+    /// the inside ones, where the rounds turn round the rim's concave upright edges. On a
+    /// 100 x 60 x 30 box shelled with its top removed (walls 2 and 3), a square tube (a box less
+    /// one 4 smaller, walls 2), and the box alone, every top edge rounded r 1: each round takes the
+    /// spandrel A = (1 - π/4) r² over its run between the mitre planes, the planes at 45° through
+    /// the outline's corners. A mitred prism's volume is its section's area times the length of
+    /// its centroid line, which lies c = (10 - 3π) r / (3 (4 - π)) in from the edge: each outside
+    /// run is 2c shorter than its edge and each inside run 2c longer, so a rim loses
+    /// A (P_out + P_in), its two perimeters, and the box alone A (P - 8c) = 320 A - (2/3)(10 - 3π) r³.
+    /// No face is a torus, and the 8 (4 on the box) mitre edges lie on those planes. Swept rounds
+    /// the inside turns instead: 4 tori, never refused.
+    #[test]
+    fn rim_rounds_mitre_at_inside_and_outside_corners_by_default() {
+        use std::f64::consts::PI;
+        let a = 1.0 - PI / 4.0;
+        let top_edges = |w: f64| {
+            json!([[50, 0, 30], [50, 60, 30], [0, 30, 30], [100, 30, 30], [50, w, 30], [50, 60.0 - w, 30], [w, 30, 30], [100.0 - w, 30, 30]])
+        };
+        let build = |shape: &str, w: f64, turn: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 100, "width": 60, "height": 30, "corner": [0, 0, 0], "body_name": "T"}));
+            let edges = match shape {
+                "tray" => {
+                    run(&mut s, "solid.shell", &json!({"faces": [[50, 30, 30]], "thickness": w}));
+                    top_edges(w)
+                }
+                "tube" => {
+                    let inner = json!({"corner": [w, w, -5], "length": 100.0 - 2.0 * w, "width": 60.0 - 2.0 * w, "height": 40, "operation": "cut"});
+                    run(&mut s, "solid.box", &inner);
+                    top_edges(w)
+                }
+                _ => json!([[50, 0, 30], [50, 60, 30], [0, 30, 30], [100, 30, 30]]),
+            };
+            let mut p = json!({"edges": edges, "radius": 1});
+            if let Some(t) = turn {
+                p["turn"] = json!(t);
+            }
+            let reply = run(&mut s, "solid.fillet", &p);
+            assert_eq!(reply["warning"], json!(null), "{reply}");
+            let body = s.world_state().unwrap().body("T").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{shape} {w}: {:?}", body.validity());
+            let volume = solidcraft_kernel::measure(&body).unwrap().volume;
+            (s, volume)
+        };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        for (shape, w) in [("tray", 2.0), ("tray", 3.0), ("tube", 2.0)] {
+            let (mut s, v) = build(shape, w, None);
+            let inside = (100.0 - 2.0 * w) * (60.0 - 2.0 * w);
+            let v0 = if shape == "tray" { 180_000.0 - inside * (30.0 - w) } else { 30.0 * (6000.0 - inside) };
+            let rims = 320.0 + 2.0 * (100.0 - 2.0 * w + 60.0 - 2.0 * w);
+            assert!(near(v, v0 - a * rims), "{shape} {w}: {v} against {}", v0 - a * rims);
+            let types = face_types(&mut s, "T");
+            assert_eq!(types.get("torus"), None, "{shape} {w}: {types:?}");
+            assert_eq!(types.get("cylinder"), Some(&8), "{shape} {w}: {types:?}");
+            assert_eq!(mitres(&mut s, "T", 100.0, 60.0, 30.0), 8, "{shape} {w}");
+            assert!(s.doc.to_json().contains("\"turn\": \"auto\""));
+            // Mitre is the same body.
+            let (_, mitred) = build(shape, w, Some("mitre"));
+            assert_eq!(v.to_bits(), mitred.to_bits(), "{shape} {w}");
+            // Swept rounds the 4 inside turns, and mitres the outside ones it cannot sweep.
+            let (mut swept, sv) = build(shape, w, Some("swept"));
+            assert!(sv > v, "{shape} {w}: the rounded inside corners take off less: {sv} against {v}");
+            assert_eq!(face_types(&mut swept, "T").get("torus"), Some(&4), "{shape} {w}");
+            assert_eq!(mitres(&mut swept, "T", 100.0, 60.0, 30.0), 4, "{shape} {w}");
+        }
+        let (mut s, v) = build("box", 0.0, None);
+        let want = 180_000.0 - 320.0 * a + 2.0 / 3.0 * (10.0 - 3.0 * PI);
+        assert!(near(v, want), "box: {v} against {want}");
+        assert_eq!(face_types(&mut s, "T").get("torus"), None);
+        assert_eq!(mitres(&mut s, "T", 100.0, 60.0, 30.0), 4);
+    }
+
+    /// T-4834's design, saved by SolidCraft 0.56.0: a 100 x 100 x 50 square tube (walls 10), its
+    /// top face's edges rounded r 5 with that release's `turn: auto` and its bottom face's with
+    /// the mitre. It opens with the top fillet's turn as `swept`, the turn `auto` was, and so
+    /// rebuilds as it did: 4 tori at the top's inside corners, its outside corners and the bottom
+    /// mitred; the same body, to 1e-9 of its volume, as the tube built afresh with `turn: swept`
+    /// on top. Built afresh with the default turn on top, it mitres every corner: the tube's
+    /// 50 (100² - 80²) less A r² (400 + 320) for each of the two rims (A as in
+    /// [`rim_rounds_mitre_at_inside_and_outside_corners_by_default`]), no torus.
+    #[test]
+    fn a_tube_saved_with_the_old_auto_turn_keeps_its_swept_corners() {
+        use std::f64::consts::PI;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-tube-rim-auto-0.56.0.sc");
+        let mut old = Session::default();
+        run(&mut old, "doc.open", &json!({"path": path.to_string_lossy()}));
+        assert!(old.model.results.iter().all(|r| r.error.is_none()), "{:?}", old.model.results);
+        let turns: Vec<_> = old
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Fillet { turn, .. } => Some((f.name.clone(), *turn)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns, [("Fillet2".to_owned(), solidcraft_doc::FilletTurn::Swept), ("Fillet3".to_owned(), solidcraft_doc::FilletTurn::Mitre)]);
+        let saved = old.world_state().unwrap().body("Body2").unwrap().body.clone();
+        assert!(saved.validity().is_empty(), "{:?}", saved.validity());
+        let saved_volume = solidcraft_kernel::measure(&saved).unwrap().volume;
+        let types = face_types(&mut old, "Body2");
+        assert_eq!((types.get("torus"), types.get("cylinder"), types.get("plane")), (Some(&4), Some(&16), Some(&12)), "{types:?}");
+        let tube = |top: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 100, "width": 100, "height": 50, "corner": [0, 0, 0], "body_name": "Body2"}));
+            run(&mut s, "solid.box", &json!({"corner": [10, 10, -5], "length": 80, "width": 80, "height": 60, "operation": "cut"}));
+            let rim = |z: f64| json!([[50, 0, z], [50, 100, z], [0, 50, z], [100, 50, z], [50, 10, z], [50, 90, z], [10, 50, z], [90, 50, z]]);
+            let mut p = json!({"edges": rim(50.0), "radius": 5});
+            if let Some(t) = top {
+                p["turn"] = json!(t);
+            }
+            run(&mut s, "solid.fillet", &p);
+            run(&mut s, "solid.fillet", &json!({"edges": rim(0.0), "radius": 5, "turn": "mitre"}));
+            let body = s.world_state().unwrap().body("Body2").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            let v = solidcraft_kernel::measure(&body).unwrap().volume;
+            (s, v)
+        };
+        let (_, swept) = tube(Some("swept"));
+        assert!((swept - saved_volume).abs() < 1e-9 * saved_volume, "{swept} against the saved design's {saved_volume}");
+        let (mut fresh, mitred) = tube(None);
+        let want = 50.0 * (100.0f64.powi(2) - 80.0f64.powi(2)) - 2.0 * (1.0 - PI / 4.0) * 25.0 * 720.0;
+        assert!((mitred - want).abs() < 1e-9 * want, "{mitred} against {want}");
+        assert_eq!(face_types(&mut fresh, "Body2").get("torus"), None);
+        assert_eq!(mitres(&mut fresh, "Body2", 100.0, 100.0, 50.0), 8);
+    }
+
+    /// The default never refuses a fillet the swept turn builds. The boss of
+    /// [`rounds_turning_round_a_boss_edge_are_mitred_or_swept`], its base rounded r 2, with a
+    /// 5 x 5 x 2 notch cut into the plate on the diagonal of the boss's corner at (15, 10), the
+    /// notch's corner 1.6 from it along each axis: the mitre's foot there is the square 2 x 2
+    /// beside the corner, which the notch's corner reaches into, so the mitre is not built; the
+    /// swept turn's foot is the quarter disc of radius 2, 2.263 from the notch, and builds. The
+    /// default falls back to the swept turns: the plate and boss less the notch, 12500 - 50, plus
+    /// 40 A + 2π M (A and M at r 2), the same body as `turn: swept`.
+    #[test]
+    fn the_default_sweeps_a_turn_the_mitre_cannot_build() {
+        use std::f64::consts::PI;
+        let notched = |turn: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            run(&mut s, "solid.box", &json!({"corner": [15, 10, 10], "length": 10, "width": 10, "height": 5, "operation": "join"}));
+            run(&mut s, "solid.box", &json!({"corner": [8.4, 3.4, 8], "length": 5, "width": 5, "height": 3, "operation": "cut"}));
+            let mut p = json!({"edges": [[20, 10, 10], [25, 15, 10], [20, 20, 10], [15, 15, 10]], "radius": 2});
+            if let Some(t) = turn {
+                p["turn"] = json!(t);
+            }
+            s.execute("solid.fillet", &p).map(|_| solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().volume)
+        };
+        assert!(notched(Some("mitre")).is_err(), "the mitre is not built beside the notch");
+        let v = notched(None).unwrap();
+        let (a, m) = (4.0 * (1.0 - PI / 4.0), 8.0 * (5.0 / 6.0 - PI / 4.0));
+        let want = 12450.0 + 40.0 * a + 2.0 * PI * m;
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}");
+        assert_eq!(v.to_bits(), notched(Some("swept")).unwrap().to_bits());
+    }
+
+    /// A corner where three rounded edges meet is the rolling ball's, whatever the turn: the
+    /// default and `turn: mitre` give the same body, one sphere face filling the corner.
+    #[test]
+    fn three_rounds_at_a_corner_still_meet_in_the_balls_sphere() {
+        let three = |turn: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "B"}));
+            let mut p = json!({"edges": [[10, 0, 0], [0, 10, 0], [0, 0, 10]], "radius": 4});
+            if let Some(t) = turn {
+                p["turn"] = json!(t);
+            }
+            run(&mut s, "solid.fillet", &p);
+            let v = solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().volume;
+            (face_types(&mut s, "B"), v)
+        };
+        let (types, v) = three(None);
+        assert_eq!((types.get("sphere"), types.get("cylinder"), types.get("torus")), (Some(&1), Some(&3), None), "{types:?}");
+        assert_eq!(v.to_bits(), three(Some("mitre")).1.to_bits());
     }
 
     /// `solid.fillet edge_radii: [r, ...]`: each picked edge at its own radius in one blend. On a
