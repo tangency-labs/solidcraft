@@ -19,13 +19,17 @@
 //! Mathematical Functions*, NBS Applied Mathematics Series 55, 1964, eq. 7.1.26 (error function
 //! rational approximation).
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
+use solidcraft_doc::drawing::dimension::Status;
+use solidcraft_doc::expr::{Kind, Value as ParameterValue};
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_stack::{
-    CoatingEffect, MonteCarloSummary, RssSummary, StackContributorInput, StackContributorReport, ToleranceDistribution, ToleranceStackParams,
-    ToleranceStackReply, WorstCaseSummary,
+    CoatingEffect, DrawingDimensionReference, MonteCarloSummary, RssSummary, StackContributorInput, StackContributorReport, ToleranceDistribution,
+    ToleranceStackParams, ToleranceStackReply, WorstCaseSummary,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -52,7 +56,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStackReply>)
 .params(
-    "contributors: [{name?, nominal? (mm) | parameter? (design parameter name), tolerance? (±mm) | plus?/minus? (mm), sign?: +1|-1|number (default 1), coating_thickness?: mm (default 0), coating_tolerance?: ±mm (default 0), coating_surfaces?: 0..=16, coating_effect?: reduce_clearance|add_to_dimension, distribution?: normal|uniform|triangular, sigma_level?: (0, 12] (default 3)}], min_clearance?: mm (default 0), rss_sigma?: (0, 12] (default 3), trials?: 1..=500000 (default 10000), seed?: u64 (default 42) \
+    "contributors: [{name?, nominal? (mm) | parameter? (design length parameter name) | drawing_dimension?: {drawing: id, dimension: id, member?: zero-based chain/set member}, tolerance? (±mm) | plus?/minus? (mm), sign?: +1|-1|number (default 1), coating_thickness?: mm (default 0), coating_tolerance?: ±mm (default 0), coating_surfaces?: 0..=16, coating_effect?: reduce_clearance|add_to_dimension, distribution?: normal|uniform|triangular, sigma_level?: (0, 12] (default 3)}], min_clearance?: mm (default 0), rss_sigma?: (0, 12] (default 3), trials?: 1..=500000 (default 10000), seed?: u64 (default 42). Sources are resolved afresh; drawing values use the saved view, never overridden text or last_good. Broken links name their contributor. \
      → nominal, nominal_uncoated, coating_shift_total, min_clearance, worst_case: {min, max, half_band, binds}, rss: {mean, std_dev, sigma_multiplier, min, max, p_bind_analytical, binds}, monte_carlo: {trials, seed, mean, std_dev, min, max, p01, p05, p50, p95, p99, bind_count, p_bind}, contributors: [{...}]",
 )];
 
@@ -60,6 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 struct ResolvedContributor {
     name: String,
     parameter: Option<String>,
+    drawing_dimension: Option<DrawingDimensionReference>,
     nominal: f64,
     plus: f64,
     minus: f64,
@@ -186,41 +191,98 @@ fn std_dev_from_half_band(half: f64, dist: ToleranceDistribution, sigma_level: f
     }
 }
 
-fn resolve_contributor(idx: usize, input: &StackContributorInput, param_rows: &[solidcraft_doc::ParamRow]) -> Result<ResolvedContributor> {
+fn drawing_nominal(s: &Session, sessions: &mut crate::drawing_view::ViewSessions<'_>, source: &DrawingDimensionReference, link: &str) -> Result<f64> {
+    let drawing_id = solidcraft_doc::ids::encode(source.drawing);
+    let dimension_id = solidcraft_doc::ids::encode(source.dimension);
+    let link = format!("{link}: drawing `{drawing_id}`, dimension `{dimension_id}`");
+    let drawing =
+        s.doc.drawing(source.drawing).ok_or_else(|| bad(CMD, format!("{link}: drawing not found; restore it or relink this contributor")))?;
+    let dimension =
+        drawing.dimension(source.dimension).ok_or_else(|| bad(CMD, format!("{link}: dimension not found; restore it or relink this contributor")))?;
+    if dimension.kind.is_angle() {
+        return Err(bad(CMD, format!("{link}: an angular dimension cannot supply a length")));
+    }
+    let view = drawing.resolve_view(dimension.view).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
+    let source_session = s.drawn(drawing, view.source).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
+    if let Some(why) = crate::drawing_view::state_reason(source_session, &view, &[]) {
+        return Err(bad(CMD, format!("{link}: repair the view's references: {why}")));
+    }
+    // A view whose state cannot be built must not fall back to the currently placed model.
+    let from = sessions.of(&view).map_err(|why| bad(CMD, format!("{link}: view cannot be evaluated: {why}")))?;
+    let resolved = from
+        .doc
+        .resolve_dimensions(&from.model, drawing, &[source.dimension])
+        .map_err(|why| bad(CMD, format!("{link}: {why}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| bad(CMD, format!("{link}: dimension could not be read")))?;
+    if !matches!(resolved.status, Status::Ok | Status::Overridden) {
+        let (status, why, _) = super::drawing_dimension::status_words(resolved.status);
+        return Err(bad(
+            CMD,
+            format!(
+                "{link}: {status}{}. Inspect with drawing.dimension.inspect; repair lost geometry with drawing.dimension.repair",
+                why.map(|why| format!(": {why}")).unwrap_or_default()
+            ),
+        ));
+    }
+    if !resolved.exact {
+        return Err(bad(CMD, format!("{link}: unverified geometry reference; inspect the dimension before using this contributor")));
+    }
+    let measured = match source.member {
+        Some(member) => {
+            resolved.members.get(member).map(|member| member.measured).ok_or_else(|| bad(CMD, format!("{link}: member {member} not found")))?
+        }
+        None if resolved.members.is_empty() => resolved.measured.ok_or_else(|| bad(CMD, format!("{link}: no current measurement")))?,
+        None => return Err(bad(CMD, format!("{link}: a chain, baseline or ordinate requires an explicit member"))),
+    };
+    if !measured.value.is_finite() {
+        return Err(bad(CMD, format!("{link}: measurement is not finite")));
+    }
+    Ok(measured.value)
+}
+
+fn resolve_contributor(
+    s: &Session,
+    sessions: &mut crate::drawing_view::ViewSessions<'_>,
+    idx: usize,
+    input: &StackContributorInput,
+    param_values: &BTreeMap<String, ParameterValue>,
+    param_errors: &BTreeMap<String, String>,
+) -> Result<ResolvedContributor> {
     let label = match &input.name {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
         Some(_) => return Err(bad(CMD, format!("contributors[{idx}]: `name` must not be empty"))),
         None => format!("item_{}", idx + 1),
     };
 
-    let (nominal, parameter) = match (input.nominal, &input.parameter) {
-        (Some(_), Some(_)) => {
-            return Err(bad(CMD, format!("contributors[{idx}] (`{label}`): give either `nominal` or `parameter`, not both")));
-        }
-        (None, None) => {
-            return Err(bad(CMD, format!("contributors[{idx}] (`{label}`): must specify `nominal` or `parameter`")));
-        }
-        (Some(v), None) => {
+    let link = format!("contributors[{idx}] (`{label}`)");
+    let (nominal, parameter, drawing_dimension) = match (input.nominal, &input.parameter, &input.drawing_dimension) {
+        (Some(v), None, None) => {
             if !v.is_finite() {
                 return Err(bad(CMD, format!("contributors[{idx}] (`{label}`): `nominal` must be finite")));
             }
-            (v, None)
+            (v, None, None)
         }
-        (None, Some(param_name)) => {
+        (None, Some(param_name), None) => {
             let trimmed = param_name.trim();
             if trimmed.is_empty() {
                 return Err(bad(CMD, format!("contributors[{idx}] (`{label}`): `parameter` must not be empty")));
             }
-            let row = param_rows
-                .iter()
-                .find(|r| r.name == trimmed)
-                .ok_or_else(|| bad(CMD, format!("contributors[{idx}] (`{label}`): parameter `{trimmed}` not found in design")))?;
-            let v = row
-                .value
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| bad(CMD, format!("contributors[{idx}] (`{label}`): parameter `{trimmed}` does not have a finite numeric value")))?;
-            (v, Some(trimmed.to_string()))
+            if let Some(why) = param_errors.get(trimmed) {
+                return Err(bad(CMD, format!("{link}: parameter `{trimmed}` cannot be evaluated: {why}")));
+            }
+            let value = param_values
+                .get(trimmed)
+                .ok_or_else(|| bad(CMD, format!("{link}: parameter `{trimmed}` not found in design; restore it or relink this contributor")))?;
+            let v = value.to_kind(Kind::Length).map_err(|why| bad(CMD, format!("{link}: parameter `{trimmed}` must be a length: {why}")))?;
+            if !v.is_finite() {
+                return Err(bad(CMD, format!("{link}: parameter `{trimmed}` does not have a finite numeric value")));
+            }
+            (v, Some(trimmed.to_string()), None)
         }
+        (None, None, Some(source)) => (drawing_nominal(s, sessions, source, &link)?, None, Some(source.clone())),
+        _ => return Err(bad(CMD, format!("{link}: give exactly one of `nominal`, `parameter` or `drawing_dimension`"))),
     };
 
     let (plus, minus) = match (input.tolerance, input.plus, input.minus) {
@@ -297,6 +359,7 @@ fn resolve_contributor(idx: usize, input: &StackContributorInput, param_rows: &[
     Ok(ResolvedContributor {
         name: label,
         parameter,
+        drawing_dimension,
         nominal,
         plus,
         minus,
@@ -338,16 +401,17 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
     let seed = params.seed.unwrap_or(DEFAULT_SEED);
 
     let needs_params = params.contributors.iter().any(|c| c.parameter.is_some());
-    let param_rows = if needs_params {
+    let (param_values, param_errors) = if needs_params {
         let live_driven = s.model.state().driven_params();
-        s.doc.param_rows_with(Some(&live_driven))
+        s.doc.param_values_with(Some(&live_driven))
     } else {
-        Vec::new()
+        (BTreeMap::new(), BTreeMap::new())
     };
 
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
     let mut items = Vec::with_capacity(params.contributors.len());
     for (i, c) in params.contributors.iter().enumerate() {
-        items.push(resolve_contributor(i, c, &param_rows)?);
+        items.push(resolve_contributor(s, &mut sessions, i, c, &param_values, &param_errors)?);
     }
 
     // Exact nominal, worst-case, and RSS calculations.
@@ -451,6 +515,7 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
             StackContributorReport {
                 name: item.name.clone(),
                 parameter: item.parameter.clone(),
+                drawing_dimension: item.drawing_dimension.clone(),
                 nominal: item.nominal,
                 plus: item.plus,
                 minus: item.minus,
