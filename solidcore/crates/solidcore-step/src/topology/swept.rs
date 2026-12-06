@@ -788,11 +788,51 @@ const CIRCLE_SAMPLES: usize = 64;
 /// [`CIRCLE_SAMPLES`] + 1 samples a fraction of a turn apart. A non-finite sample, point or
 /// weight refuses.
 pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
+    let (centre, axis, radius, x, swept) = circle_of_spline(b)?;
+    Some((Curve::Circle { position: Placement { origin: p3(centre), axis: p3(axis), ref_direction: p3(x) }, radius }, swept))
+}
+
+fn knot_spans(knots: &[f64], t0: f64, t1: f64) -> Vec<[f64; 2]> {
+    let mut spans = Vec::new();
+    let mut prev = t0;
+    for k in knots.iter().copied().filter(|&k| k > t0 && k < t1).chain(std::iter::once(t1)) {
+        if k > prev {
+            spans.push([prev, k]);
+            prev = k;
+        }
+    }
+    spans
+}
+
+/// Samples along each knot span of `b` inside `[t0, t1]` so multi-turn circular splines never
+/// alias across turns.
+fn circle_samples(b: &crate::geom::BSplineCurve, spans: &[[f64; 2]]) -> Option<Vec<Vec3>> {
+    if spans.is_empty() || spans.len() > 65_536 {
+        return None;
+    }
+    let raw = CIRCLE_SAMPLES.checked_div(spans.len())?;
+    let sub = if raw < 4 { 4 } else { raw };
+    let mut out = Vec::new();
+    for (idx, [a, c]) in spans.iter().enumerate() {
+        let start = if idx == 0 { 0 } else { 1 };
+        for k in start..=sub {
+            out.push(v3(b.point(a + (c - a) * (k as f64 / sub as f64))?));
+        }
+    }
+    Some(out)
+}
+
+/// `(centre, axis, radius, x_axis, swept)` when `b` is an exact circle or multi-turn circular arc.
+fn circle_of_spline(b: &crate::geom::BSplineCurve) -> Option<(Vec3, Vec3, f64, Vec3, f64)> {
     let weights = b.weights.as_ref()?;
     let (t0, t1) = b.domain()?;
-    let at = |s: f64| b.point(t0 + (t1 - t0) * s).map(v3);
-    let samples: Vec<Vec3> = (0..=CIRCLE_SAMPLES).map(|k| at(k as f64 / CIRCLE_SAMPLES as f64)).collect::<Option<_>>()?;
-    let (a, m, c) = (at(0.0)?, at(1.0 / 3.0)?, at(2.0 / 3.0)?);
+    let spans = knot_spans(&b.knots, t0, t1);
+    let samples = circle_samples(b, &spans)?;
+    // Take three points from the widest knot span inside `[t0, t1]` so a multi-turn spline never
+    // aliases `0`, `1/3`, `2/3` onto the same point on the circle.
+    let [sa, sb] = spans.into_iter().max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))?;
+    let at = |t: f64| b.point(t).map(v3);
+    let (a, m, c) = (at(sa)?, at(sa + (sb - sa) / 3.0)?, at(sa + 2.0 * (sb - sa) / 3.0)?);
     let (ab, ac) = (m - a, c - a);
     let n = ab.cross(ac);
     let nn = n.dot(n);
@@ -803,7 +843,7 @@ pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
     let centre = a + (n.cross(ab) * ac.dot(ac) + ac.cross(n) * ab.dot(ab)) * (0.5 / nn);
     let radius = (a - centre).len();
     let axis = n.normalized()?;
-    let x = (a - centre).normalized()?;
+    let x = (at(t0)? - centre).normalized()?;
     let y = axis.cross(x);
     // On the circle to 1e-9 of the spline's own size, its samples' spread, the same wherever it
     // lies; not of the circle's radius and centre: three points of a spline that is nearly
@@ -843,7 +883,94 @@ pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
     if !(sagitta > 1e-6 * (hi - lo).len()) {
         return None;
     }
-    Some((Curve::Circle { position: Placement { origin: p3(centre), axis: p3(axis), ref_direction: p3(x) }, radius }, swept))
+    Some((centre, axis, radius, x, swept))
+}
+
+/// A rational B-spline surface that is an exact multi-turn cylinder (a circle extruded linearly
+/// along its axis for more than one turn, so its surface overlaps itself in 3D) mapped to the
+/// analytic cylinder it is, so wound pcurve tracking follows angles continuously instead of
+/// dropping edges onto arbitrary turns.
+fn spline_cylinder(b: &crate::geom::BSplineSurface, reversed: &mut bool) -> Option<BSurface> {
+    let weights = b.weights.as_ref()?;
+    let nu = b.points.len();
+    let nv = b.points.first()?.len();
+    if weights.len() != nu || b.points.iter().any(|r| r.len() != nv) || weights.iter().any(|r| r.len() != nv) {
+        return None;
+    }
+    let u_circ = match (b.u_degree, b.v_degree) {
+        (2, 1) if nu >= 3 && nv >= 2 => true,
+        (1, 2) if nv >= 3 && nu >= 2 => false,
+        _ => return None,
+    };
+    let (n, m) = if u_circ { (nu, nv) } else { (nv, nu) };
+    let pt = |i: usize, j: usize| if u_circ { b.points.get(i)?.get(j).copied() } else { b.points.get(j)?.get(i).copied() };
+    let wt = |i: usize, j: usize| if u_circ { weights.get(i)?.get(j).copied() } else { weights.get(j)?.get(i).copied() };
+    let (circ_knots, circ_mults, lin_knots, lin_mults) = if u_circ {
+        (&b.u_knots, &b.u_multiplicities, &b.v_knots, &b.v_multiplicities)
+    } else {
+        (&b.v_knots, &b.v_multiplicities, &b.u_knots, &b.u_multiplicities)
+    };
+    // Verify valid degree-1 knot vector along the linear direction.
+    if lin_knots.len() != lin_mults.len()
+        || lin_mults.iter().try_fold(0usize, |a, k| a.checked_add(*k))? != m.checked_add(2)?
+        || lin_knots.iter().zip(lin_knots.iter().skip(1)).any(|(a, c)| !(c > a))
+    {
+        return None;
+    }
+    let c0_pts: Vec<P3> = (0..n).map(|i| pt(i, 0)).collect::<Option<_>>()?;
+    let c0_wts: Vec<f64> = (0..n).map(|i| wt(i, 0)).collect::<Option<_>>()?;
+    let c0 = crate::geom::BSplineCurve {
+        degree: 2,
+        points: c0_pts.clone(),
+        weights: Some(c0_wts.clone()),
+        knots: circ_knots.clone(),
+        multiplicities: circ_mults.clone(),
+        form: crate::geom::CurveForm::Unspecified,
+        closed: crate::geom::Logical::Unknown,
+        self_intersect: crate::geom::Logical::Unknown,
+        knot_spec: crate::geom::KnotSpec::Unspecified,
+    };
+    let (centre, axis, radius, x, swept) = circle_of_spline(&c0)?;
+    if !(swept > TAU + 1e-6) {
+        return None;
+    }
+    let size = (c0_pts.iter().map(|p| (v3(*p) - centre).len()).fold(0.0_f64, f64::max)).max(radius);
+    let mut prev_h = 0.0_f64;
+    let mut sign_dir = 0.0_f64;
+    for j in 1..m {
+        let ratio = wt(0, j)? / c0_wts.first().copied()?;
+        if !(ratio > 0.0 && ratio.is_finite()) {
+            return None;
+        }
+        let delta = v3(pt(0, j)?) - v3(*c0_pts.first()?);
+        let h = delta.dot(axis);
+        if delta.cross(axis).len() > 1e-9 * (1.0 + delta.len()) {
+            return None;
+        }
+        let step = h - prev_h;
+        if !(step.abs() > 1e-9 * (1.0 + size)) {
+            return None;
+        }
+        if j == 1 {
+            sign_dir = step.signum();
+        } else if step.signum() != sign_dir {
+            return None;
+        }
+        prev_h = h;
+        for (i, (&p0, &w0)) in c0_pts.iter().zip(&c0_wts).enumerate() {
+            let wj = wt(i, j)?;
+            if (wj / w0 - ratio).abs() > 1e-12 * ratio {
+                return None;
+            }
+            let diff = v3(pt(i, j)?) - v3(p0) - delta;
+            if diff.len() > 1e-9 * (1.0 + size + v3(p0).len() + delta.len()) {
+                return None;
+            }
+        }
+    }
+    *reversed ^= (sign_dir < 0.0) ^ !u_circ;
+    let y = axis.cross(x);
+    Some(BSurface::Cylinder { frame: Frame { origin: p3(centre), x_axis: p3(x), y_axis: p3(y) }, radius })
 }
 
 /// Whether every point of the rational spline `b` (weights `weights`) lies within `reach` of the
@@ -979,12 +1106,16 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
             return torus_revolved(position, *major_radius, *minor_radius, ext);
         }
         Surface::BSpline(b) => {
-            let mapped = super::map_bspline_surface(b)?;
-            if recognise_bspline && let Some((recognised, flip)) = crate::kernel::recognise_revolved_bspline(&mapped)? {
-                *reversed ^= flip;
-                recognised
+            if let Some(cylinder) = spline_cylinder(b, reversed) {
+                cylinder
             } else {
-                mapped
+                let mapped = super::map_bspline_surface(b)?;
+                if recognise_bspline && let Some((recognised, flip)) = crate::kernel::recognise_revolved_bspline(&mapped)? {
+                    *reversed ^= flip;
+                    recognised
+                } else {
+                    mapped
+                }
             }
         }
         Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline)?,
