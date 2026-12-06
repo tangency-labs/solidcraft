@@ -112,6 +112,8 @@ pub(super) struct Resources {
     pub layout: wgpu::BindGroupLayout,
     pub maps: Maps,
     size: [u32; 2],
+    #[cfg(test)]
+    recreations: u64,
     prepass: OpaquePipelines,
     term: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
@@ -303,7 +305,21 @@ impl Resources {
         let term = screen("sc_ao_term", "fs_ao_term_screen");
         let blur = screen("sc_ao_blur", "fs_ao_blur");
         let maps = maps(device, &layout, [1, 1]);
-        Self { layout, maps, size: [1, 1], prepass, term, blur }
+        Self {
+            layout,
+            maps,
+            size: [1, 1],
+            #[cfg(test)]
+            recreations: 0,
+            prepass,
+            term,
+            blur,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn size(&self) -> [u32; 2] {
+        self.size
     }
 
     pub fn prepare(
@@ -317,11 +333,16 @@ impl Resources {
         timer: Option<&super::pass_times::PassTimer>,
     ) {
         let enabled = radius.is_finite() && radius > 0.0;
-        // Bound memory at large window sizes; normalized coordinates also handle downsampling.
+        // Run the AO prepass, term and blur at half viewport resolution (capped at 1024 per side);
+        // normalized coordinates and bilateral upsampling align them with the full-res lit pass.
         let size = target_size(enabled, size_px, device.limits().max_texture_dimension_2d);
         if size != self.size {
             self.maps = maps(device, &self.layout, size);
             self.size = size;
+            #[cfg(test)]
+            {
+                self.recreations += 1;
+            }
         }
         // The blur reads the frame's uniform through the first scene's bind (the model's).
         let Some(&(first, _)) = layers.first().filter(|_| enabled) else {
@@ -399,8 +420,8 @@ fn target_size(enabled: bool, pixels: [f32; 2], device_limit: u32) -> [u32; 2] {
     if !enabled {
         return [1, 1];
     }
-    let limit = device_limit.clamp(1, 2048);
-    let pixels = pixels.map(|s| if s.is_finite() { s.max(1.0) } else { 1.0 });
+    let limit = device_limit.clamp(1, 1024);
+    let pixels = pixels.map(|s| if s.is_finite() { (s.max(1.0) * 0.5).ceil().max(1.0) } else { 1.0 });
     let scale = (limit as f32 / pixels[0].max(pixels[1])).min(1.0);
     pixels.map(|s| (s * scale).ceil().clamp(1.0, limit as f32) as u32)
 }
@@ -453,10 +474,62 @@ mod tests {
     }
     #[test]
     fn depth_map_is_bounded_and_released_when_disabled() {
-        assert_eq!(target_size(true, [6000.0, 3000.0], 8192), [2048, 1024]);
+        assert_eq!(target_size(true, [6000.0, 3000.0], 8192), [1024, 512]);
         assert_eq!(target_size(true, [6000.0, 3000.0], 1024), [1024, 512]);
+        assert_eq!(target_size(true, [6000.0, 3000.0], 512), [512, 256]);
         assert_eq!(target_size(false, [6000.0, 3000.0], 8192), [1, 1]);
         assert_eq!(target_size(true, [f32::NAN, f32::INFINITY], 8192), [1, 1]);
         assert_eq!(target_size(true, [0.0, -1.0], 8192), [1, 1]);
+    }
+
+    #[test]
+    fn half_res_size_handles_odd_dimensions_and_aspect_ratios() {
+        assert_eq!(target_size(true, [1920.0, 1080.0], 8192), [960, 540]);
+        assert_eq!(target_size(true, [1921.0, 1081.0], 8192), [961, 541]);
+        assert_eq!(target_size(true, [3.0, 5.0], 8192), [2, 3]);
+        assert_eq!(target_size(true, [1.0, 1.0], 8192), [1, 1]);
+        assert_eq!(target_size(true, [2048.0, 1024.0], 8192), [1024, 512]);
+        assert_eq!(target_size(true, [3840.0, 2160.0], 8192), [1024, 576]);
+        assert_eq!(target_size(true, [2560.0, 1440.0], 8192), [1024, 576]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prepare_recreates_maps_on_resize_and_releases_when_disabled() {
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let mut renderer = crate::view::Renderer::new(
+            &device,
+            crate::view::GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false },
+            None,
+        );
+        assert_eq!(renderer.ao.size(), [1, 1]);
+        assert_eq!(renderer.ao.recreations, 0);
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.ao.prepare(&device, &mut encoder, 4.0, [1920.0, 1080.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [960, 540]);
+        assert_eq!(renderer.ao.recreations, 1);
+
+        renderer.ao.prepare(&device, &mut encoder, 4.0, [1921.0, 1081.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [961, 541]);
+        assert_eq!(renderer.ao.recreations, 2);
+
+        renderer.ao.prepare(&device, &mut encoder, 4.0, [1921.0, 1081.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [961, 541]);
+        assert_eq!(renderer.ao.recreations, 2);
+
+        renderer.ao.prepare(&device, &mut encoder, 0.0, [1921.0, 1081.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [1, 1]);
+        assert_eq!(renderer.ao.recreations, 3);
     }
 }
