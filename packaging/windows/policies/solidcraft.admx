@@ -210,6 +210,16 @@
         <text id="ThemeFile" valueName="ThemeFile" maxLength="4096" required="true" />
       </elements>
     </policy>
+    <policy name="AllowCrashReports" class="Both" displayName="$(string.AllowCrashReports)" explainText="$(string.AllowCrashReports_Explain)" presentation="$(presentation.AllowCrashReports)" key="Software\Policies\SolidCraft" valueName="AllowCrashReports">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
     <policy name="SettingsProfile" class="Both" displayName="$(string.SettingsProfile)" explainText="$(string.SettingsProfile_Explain)" presentation="$(presentation.SettingsProfile)" key="Software\Policies\SolidCraft">
       <parentCategory ref="SolidCraft" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_54" />

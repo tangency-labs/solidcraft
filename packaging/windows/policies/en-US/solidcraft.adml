@@ -181,6 +181,14 @@ If the file is missing or is not a theme file, the last theme that loaded stays 
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="AllowCrashReports">Allow crash reports</string>
+      <string id="AllowCrashReports_Explain">When SolidCraft crashes or hits an internal error, it writes a crash report in its crashes folder on this computer. A report often holds the design and the commands that led to the error. Reports are never sent anywhere unless a person sends one with Report a problem.
+
+Enabled or Not configured: SolidCraft writes crash reports.
+
+Disabled: SolidCraft writes no crash report, so it keeps no copy of a design for one. Reports written before stay in the folder until they are deleted.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="SettingsProfile">Settings profile</string>
       <string id="SettingsProfile_Explain">A settings profile file (.json) that gives each new person your preferred settings, such as the toolbar buttons and the Donate and Discord buttons. Export it in SolidCraft with the settings.profile.export command.
 
@@ -405,6 +413,7 @@ In the export dialog the setting shows as set by the organization. The person's 
           <label>Theme file path:</label>
         </textBox>
       </presentation>
+      <presentation id="AllowCrashReports" />
       <presentation id="SettingsProfile">
         <textBox refId="SettingsProfile">
           <label>Settings profile path:</label>
