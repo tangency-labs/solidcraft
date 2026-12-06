@@ -191,35 +191,58 @@ fn lofts_that_stay_between_their_end_planes_keep_their_chord_length_shape() {
 /// The dimensions are the four circular sections from SolidCraft #27243.
 #[test]
 fn a_circular_loft_that_widens_at_its_base_stays_above_its_first_section() {
+    // At plane-distance parameters the cubic radius is 30 + 5/4 (z-1)(z-2)(z-4).
+    // Integrating pi times its square from 0 to 4 gives 67840 pi / 21 mm^3.
+    check_circular_slab(
+        &[(0.0, 20.0), (1.0, 30.0), (2.0, 30.0), (4.0, 30.0)],
+        3,
+        67840.0 * std::f64::consts::PI / 21.0,
+    );
+}
+
+/// With three of the issue's sections the quadratic still needs a slab check near the first cap.
+#[test]
+fn a_three_circle_loft_stays_above_its_first_section() {
+    // The radius is 20 + 29z/2 - 9z^2/2. Its squared integral over [0, 2] is 24724/15.
+    check_circular_slab(
+        &[(0.0, 20.0), (1.0, 30.0), (2.0, 31.0)],
+        2,
+        24724.0 * std::f64::consts::PI / 15.0,
+    );
+}
+
+fn check_circular_slab(sections: &[(f64, f64)], degree: usize, expected: f64) {
     let mut k = Kernel::default();
-    let curves = [(0.0, 20.0), (1.0, 30.0), (2.0, 30.0), (4.0, 30.0)].map(|(z, r)| {
-        Curve::from(
-            Ellipse::new_circle(
-                &k,
-                Point3::new(0.0, 0.0, z),
-                Vec3::X,
-                Vec3::Y,
-                Extent1d::from_min_max(0.0, 360.0),
-                r,
-                &EllipseOptions::default(),
+    let curves: Vec<_> = sections
+        .iter()
+        .map(|&(z, r)| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    Point3::new(0.0, 0.0, z),
+                    Vec3::X,
+                    Vec3::Y,
+                    Extent1d::from_min_max(0.0, 360.0),
+                    r,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-    });
-    let refs = curves.each_ref().map(Some);
-    let mut body = create_skin_primitive(&mut k, &[1; 4], &refs, 3, true)
+        })
+        .collect();
+    let refs: Vec<_> = curves.iter().map(Some).collect();
+    let mut body = create_skin_primitive(&mut k, &vec![1; curves.len()], &refs, degree, true)
         .unwrap()
         .brep;
     let bounds = brep_bounding_box(&k, &body, true).unwrap();
     let measured = volume(&k, &mut body);
-    // At plane-distance parameters the cubic radius is 30 + 5/4 (z-1)(z-2)(z-4).
-    // Integrating pi times its square from 0 to 4 gives 67840 pi / 21 mm^3.
-    let expected = 67840.0 * std::f64::consts::PI / 21.0;
+    let (top, _) = sections.last().copied().unwrap();
     // Z rounding is compared at the scale of the largest section coordinate. The volume
     // tolerance is half the last decimal place of the issue's reported 10,148.8 mm^3.
-    let slack = 64.0 * f64::EPSILON * 30.0;
+    let radius = sections.iter().map(|&(_, r)| r).fold(0.0_f64, f64::max);
+    let slack = 64.0 * f64::EPSILON * radius;
     assert!(
-        bounds.min().z.abs() <= slack && (bounds.max().z - 4.0).abs() <= slack,
+        bounds.min().z.abs() <= slack && (bounds.max().z - top).abs() <= slack,
         "z from {} to {}, volume {measured} mm^3",
         bounds.min().z,
         bounds.max().z,

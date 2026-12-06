@@ -76,6 +76,7 @@ use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
+use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
 use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
@@ -321,6 +322,8 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
+    /// Points and outward normals of the two end caps, including a permitted tilt.
+    end_planes: [(Point3, Vec3); 2],
     /// The last plane's height above the first along `unit` (non-zero).
     last: f64,
     /// Each plane's height over `last`: 0 at the first section, 1 at the last.
@@ -384,9 +387,19 @@ impl SectionPlanes {
         if !params.iter().all(|t| t.is_finite()) {
             return Ok(None);
         }
+        let Some(&(end_point, end_normal)) = planes.last() else {
+            return Ok(None);
+        };
+        let toward_end = unit * last.signum();
+        let end_out = if end_normal.dot(toward_end) > 0.0 {
+            end_normal
+        } else {
+            -end_normal
+        };
         Ok(Some(Self {
             origin,
             unit,
+            end_planes: [(origin, -normal * last.signum()), (end_point, end_out)],
             last,
             params,
         }))
@@ -435,30 +448,35 @@ impl SectionPlanes {
         }))
     }
 
-    /// Bounds for how far `point` lies beyond either end plane. The intervals include rounding
-    /// in the point, the projection onto the section normal, and the distance from the slab.
+    /// Bounds for how far `point` lies beyond either actual end plane. The intervals include
+    /// rounding in the point and the signed distance from each cap's own plane.
     fn outside_slab(&self, point: [Ivl; 3]) -> Ivl {
-        let origin = [self.origin.x, self.origin.y, self.origin.z];
-        let unit = [self.unit.x, self.unit.y, self.unit.z];
-        let height = point
+        self.end_planes
             .into_iter()
-            .zip(origin)
-            .zip(unit)
-            .fold(Ivl::from(0.0), |h, ((p, o), n)| {
-                h.add_ulp(p.sub_ulp(Ivl::from(o)).mul_ulp(Ivl::from(n)))
-            });
-        outside_interval(height, 0.0_f64.min(self.last), 0.0_f64.max(self.last))
+            .map(|(origin, normal)| {
+                point
+                    .into_iter()
+                    .zip([origin.x, origin.y, origin.z])
+                    .zip([normal.x, normal.y, normal.z])
+                    .fold(Ivl::from(0.0), |d, ((p, o), n)| {
+                        d.add_ulp(p.sub_ulp(Ivl::from(o)).mul_ulp(Ivl::from(n)))
+                    })
+            })
+            .fold(Ivl::from(0.0), |a, b| {
+                Ivl::new(a.lo.max(b.lo), a.hi.max(b.hi))
+            })
     }
 
     /// Prove the plane-distance skin stays in the slab and that its maximum reach outside
     /// the slab and section box is smaller than the chord-length skin's departure from the slab.
-    /// This keeps the check for sideways bulges such as #15863 while distinguishing a bulge on
-    /// the surface from one on its unrefined control polygon (#27243).
+    /// Also prove regularity before taking that skin: it can stay inside the box while pinching
+    /// to a point. This keeps the check for sideways bulges such as #15863 while distinguishing
+    /// a bulge on the surface from one on its unrefined control net (#27243).
     fn certified_closer<'a>(
         &self,
         k: &crate::kernel::Kernel,
         chord: impl Iterator<Item = &'a BSplineSurface>,
-        plane: impl Iterator<Item = &'a BSplineSurface>,
+        plane: impl Iterator<Item = &'a BSplineSurface> + Clone,
         within: (Point3, Point3),
         tol: f64,
     ) -> Result<bool> {
@@ -467,9 +485,9 @@ impl SectionPlanes {
         }
         let mut upper = 0.0_f64;
         let (lo, hi) = within;
-        for surface in plane {
-            k.check_cancelled(OP)?;
+        for surface in plane.clone() {
             for strip in skin_strips(surface) {
+                k.check_cancelled(OP)?;
                 let Some((rows, slack)) = surface.piece_points(&strip) else {
                     return Ok(false);
                 };
@@ -487,9 +505,10 @@ impl SectionPlanes {
                 }
             }
         }
-        for surface in chord {
-            k.check_cancelled(OP)?;
+        let mut witnessed = false;
+        'chord: for surface in chord {
             for strip in skin_strips(surface) {
+                k.check_cancelled(OP)?;
                 let Some((rows, slack)) = surface.piece_points(&strip) else {
                     continue;
                 };
@@ -498,13 +517,25 @@ impl SectionPlanes {
                 for row in [rows.first(), rows.last()].into_iter().flatten() {
                     for &p in [row.first(), row.last()].into_iter().flatten() {
                         if self.outside_slab(skin_point_bounds(p, slack)).lo > upper.max(tol) {
-                            return Ok(true);
+                            witnessed = true;
+                            break 'chord;
                         }
                     }
                 }
             }
         }
-        Ok(false)
+        if !witnessed {
+            return Ok(false);
+        }
+        for surface in plane {
+            let Some(net) = surface.gw_nurb() else {
+                return Ok(false);
+            };
+            if certify_regular(k, net, 0.0, None)? != Regularity::Regular {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Plane-distance parameters (each section's height is then one linear function of
@@ -529,17 +560,23 @@ fn skin_point_bounds(p: Point3, slack: f64) -> [Ivl; 3] {
     [p.x, p.y, p.z].map(|x| Ivl::from(x).add_ulp(Ivl::new(-slack, slack)))
 }
 
-/// Two bisections across the sections of the skin. A fixed budget keeps the extra check
-/// bounded. Boehm knot insertion bounds each strip by its local hull of positive-weight
-/// control points without changing its shape.
-fn skin_strips(surface: &BSplineSurface) -> [Extent2d; 4] {
+/// Bisect to eighths across the skin: a cubic can dip and return before the first quarter.
+/// Boehm knot insertion bounds each strip by its local hull of positive-weight controls.
+fn skin_strips(surface: &BSplineSurface) -> impl Iterator<Item = Extent2d> {
     let domain = surface.natural_uv_domain();
     let (a, b) = (domain.min(), domain.max());
     let mid = a.x.midpoint(b.x);
     let left = a.x.midpoint(mid);
     let right = mid.midpoint(b.x);
     [(a.x, left), (left, mid), (mid, right), (right, b.x)]
-        .map(|(start, end)| Extent2d::from_bounds(start, a.y, end, b.y))
+        .into_iter()
+        .flat_map(move |(start, end)| {
+            let split = start.midpoint(end);
+            [
+                Extent2d::from_bounds(start, a.y, split, b.y),
+                Extent2d::from_bounds(split, a.y, end, b.y),
+            ]
+        })
 }
 
 /// Parameters for `CreateBlendPrimitive`.
