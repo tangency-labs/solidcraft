@@ -55,9 +55,26 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     }
     .symbol()
 }
-/// Manufacturing side; `convention` chooses ISO A's identification-line position for it.
+/// Manufacturing side; `convention` chooses ISO A's identification-line position for it. A weld
+/// on both sides is kept as the arrow side with `both_sides`.
 fn on_other_side(state: &WeldPanelState) -> bool {
-    state.side == 1
+    state.side == 1 && !state.both_sides
+}
+
+/// Why the symbol is not drawn in full for the weld as it is set now, as a catalog id. `None`
+/// when it is drawn, or when a size box that is not a number is the reason.
+pub(super) fn undrawn(state: &WeldPanelState) -> Option<&'static str> {
+    if record(state).is_ok() {
+        return None;
+    }
+    match state.weld_type {
+        WeldType::Fillet if state.legs_unequal() => Some("ui.weld.symbol.legs_unavailable"),
+        WeldType::Butt if state.groove > 1 => Some("ui.weld.symbol.shape_unavailable"),
+        WeldType::Fillet | WeldType::Butt => None,
+        WeldType::Edge | WeldType::Plug | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Surfacing | WeldType::Tack => {
+            Some("ui.weld.symbol.type_unavailable")
+        }
+    }
 }
 
 fn basic(state: &WeldPanelState) -> Option<weld::Weld> {
@@ -71,7 +88,7 @@ fn basic(state: &WeldPanelState) -> Option<weld::Weld> {
     let other = on_other_side(state);
     Some(weld::Weld {
         arrow_side: if other { None } else { side.clone() },
-        other_side: if other { side } else { None },
+        other_side: if other || state.both_sides { side } else { None },
         all_round: false,
         field: false,
         tail: None,

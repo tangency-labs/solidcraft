@@ -1735,10 +1735,19 @@ pub(crate) fn wire_ghost(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) 
     isolate_ghost(app, &b.name) == Some(solidcraft_engine::schema::view_navigation::IsolateShow::Wireframe) && !b.mesh_in_place().0.edges.is_empty()
 }
 
+/// A bead the view draws while the Weld panel is open that is no part to pick: the panel's
+/// preview (its beads, and the spot under the pointer) and the placed welds' beads. The hover, a
+/// click, a marquee and a see-through pick go to the part behind them, so a face under the
+/// preview is picked, and clicked again to take it out.
+pub(crate) fn weld_ghost(app: &SolveApp, name: &str) -> bool {
+    crate::dialogs_weld::is_open(app) && (crate::dialogs_weld::is_preview(app, name) || app.session.weld_of_body(name).is_some())
+}
+
 /// Body `name` can be picked: shown, or drawn see-through or as edges because an Isolate hid it
 /// ([`isolate_ghost`]) while clicks select such parts (`isolate_others_pick`, on by default).
+/// Never a bead the open Weld panel draws ([`weld_ghost`]).
 pub(crate) fn body_shown(app: &SolveApp, name: &str) -> bool {
-    app.body_drawn(name) || (app.preferences.isolate_others_pick && isolate_ghost(app, name).is_some())
+    (app.body_drawn(name) || (app.preferences.isolate_others_pick && isolate_ghost(app, name).is_some())) && !weld_ghost(app, name)
 }
 
 /// With a component active, bodies outside it are drawn faded.
@@ -5792,18 +5801,10 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         return hits.clone();
     }
     // Hover feedback mirrors what a 3D bridge click will snap to; clicks still go through `pick`.
-    let Some(mut hits) = picks_with_feedback(app, proj, pos, crate::sketch3d::drawing(app), feedback) else {
+    let Some(hits) = picks_with_feedback(app, proj, pos, crate::sketch3d::drawing(app), feedback) else {
         // No partial answer or cached miss: retry when the index is ready.
         return Vec::new();
     };
-    // While the Weld panel is open its preview and the placed beads are not picked: a click goes
-    // to the part under them (a picked face under the preview can be clicked again to take it out).
-    if crate::dialogs_weld::is_open(app) {
-        hits.retain(|hit| match hit {
-            Hit::Face { body, .. } | Hit::Edge { body, .. } => !(crate::dialogs_weld::is_preview(app, body) || app.session.weld_of_body(body).is_some()),
-            _ => true,
-        });
-    }
     app.viewport.last_pick = Some((key, hits.clone()));
     hits
 }
@@ -6051,6 +6052,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         Some(moved)
     };
     let sketches = if through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
+    // A body no face, edge or vertex of is picked: one not shown, unless the pick sees through,
+    // and what the open Weld panel draws that is no part ([`weld_ghost`]), whichever the pick.
+    let passed_over = |name: &str| if through { weld_ghost(app, name) } else { !body_shown(app, name) };
     let mut hits = Vec::new();
     let (o, d) = proj.ray(pos);
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.
@@ -6372,7 +6376,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let Some(b) = st.bodies.get(i) else { continue };
         // A ghosted frame member's faces don't stop a click: it goes through to what is behind.
         // Nor do the faces of what an Isolate hid shown as wireframe: only its edges are drawn.
-        if (!through && !crate::viewport::body_shown(app, &b.name)) || frame_ghosted(app, b) || wire_ghost(app, b) {
+        if passed_over(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
             continue;
         }
         let best = if app.session.body_disabled(&b.name) { &mut bestd } else { &mut bestf };
@@ -6491,7 +6495,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     };
     for i in edge_bodies {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !through && !crate::viewport::body_shown(app, &b.name) {
+        if passed_over(&b.name) {
             continue;
         }
         // A ghosted frame member's vertices are picked, its edges are not.
@@ -10362,6 +10366,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::joint_handles::sync(app);
     crate::selection_mode::prepare(app);
+    // A weld stays selected only while nothing else is, however that came to be selected.
+    crate::browser::keep_weld_alone(app);
     let t = Tokens::get();
     let rect = ui.max_rect();
     app.viewport.rect = Some(rect);
@@ -11131,22 +11137,26 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             if picked.is_none() && !add && !crate::dim_view::model_text_at(p) {
                                 app.viewport.edit_dimensions = None;
                             }
-                            // A bead is drawn like a body but is none: a click on it selects its weld
-                            // in the Welds folder.
+                            // A bead is drawn like a body but is none: a click on it (a face, an edge
+                            // or a corner of it) selects its weld alone, as its row in the Welds
+                            // folder does, so Delete takes the whole weld.
                             let weld = picked.as_ref().and_then(|(hit, _)| match hit {
-                                Hit::Face { body, .. } | Hit::Edge { body, .. } => app.session.weld_of_body(body),
+                                Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } => app.session.weld_of_body(body),
                                 _ => None,
                             });
                             let picked = if weld.is_some() { None } else { picked };
-                            if weld.is_some() || !add {
-                                app.tree.selected_weld = weld;
-                            }
+                            let sel = picked.as_ref().map(|(_, sel)| sel.clone());
                             if let Some(id) = weld {
+                                crate::browser::select_weld(app, id);
                                 let name = app.session.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()).unwrap_or_default();
                                 app.set_status(format!("{name} selected in the Welds folder: double-click the bead to edit it"), false);
+                            } else {
+                                // A click on empty space or on anything else lets a selected weld go.
+                                if !add {
+                                    app.tree.selected_weld = None;
+                                }
+                                select(app, sel.clone(), add, allow_toggle);
                             }
-                            let sel = picked.as_ref().map(|(_, sel)| sel.clone());
-                            select(app, sel.clone(), add && weld.is_none(), allow_toggle);
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
                             }
@@ -11258,12 +11268,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !dim_edit
             && mods.is_none()
             && app.tool.is_none()
-            && (app.dialog.is_none() || crate::dialogs_weld::is_open(app))
+            && app.dialog.is_none()
             && crate::sketch_view::active_sketch(app).is_none()
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
-            && (app.dialog.is_none() || app.session.weld_of_body(&body).is_some())
         {
-            // A bead opens its weld in the Weld panel.
+            // A bead opens its weld in the Weld panel (with the panel open no bead is under the
+            // pointer: `weld_ghost`).
             if let Some(weld) = app.session.weld_of_body(&body) {
                 crate::dialogs_weld::edit(app, weld);
             } else if !crate::edit_in_place::double_click_face(app, &body) {
@@ -11722,6 +11732,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
+    paint_weld_spot(app, &painter, &proj);
     draw_notes(app, &painter, &proj);
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press();
@@ -12638,6 +12649,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             {
                 continue;
             }
+            // A bead is drawn like a body but is none: a marquee takes no body, face or edge of it.
+            if app.session.weld_of_body(&b.name).is_some() {
+                continue;
+            }
             let m = b.mesh();
             if accept & EDGES != 0 {
                 for (ei, e) in m.edges.iter().enumerate() {
@@ -12861,6 +12876,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         d.take_box(&app.session, out, add);
         app.dialog = Some(d);
         return;
+    }
+    // A marquee that replaces the selection lets a selected weld go too, also when it took nothing.
+    if !add {
+        app.tree.selected_weld = None;
     }
     let items = serde_json::to_value(&out).unwrap_or_default();
     if app.run("select.set", json!({"items": items, "add": add})).is_ok() {
@@ -13615,6 +13634,37 @@ fn paint_device_pivot(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.circle_filled(p + vec2(-2.5, -2.5), 2.5, t.accent.gamma_multiply(0.3));
     } else if let Some(p) = app.viewport.orbit_mark.and_then(|p| proj.to_screen(p)) {
         painter.circle(p, 3.5, t.sketch, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.8)));
+    }
+}
+
+/// The spot weld under the pointer before it is clicked (Weld tool): a disc of the spot's
+/// diameter lying on the face, painted over the view. No body is made for it, so it follows the
+/// pointer without the model being drawn again.
+fn paint_weld_spot(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    const SIDES: usize = 48;
+    let Some(spot) = crate::dialogs_weld::hover_spot(app) else { return };
+    let (at, n) = (spot.at, spot.normal);
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let unit = |v: [f64; 3]| {
+        let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (length > 1e-12).then(|| [v[0] / length, v[1] / length, v[2] / length])
+    };
+    // two directions in the face, square to its normal and to each other
+    let seed = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let Some(u) = unit(cross(n, seed)) else { return };
+    let Some(v) = unit(cross(n, u)) else { return };
+    let r = spot.across / 2.0;
+    let ring: Vec<Pos2> = (0..SIDES)
+        .filter_map(|k| {
+            let turn = std::f64::consts::TAU * k as f64 / SIDES as f64;
+            let (c, s) = (r * turn.cos(), r * turn.sin());
+            proj.to_screen(Vec3::new(at[0] + c * u[0] + s * v[0], at[1] + c * u[1] + s * v[1], at[2] + c * u[2] + s * v[2]))
+        })
+        .collect();
+    // every point in front of the camera: a whole outline
+    if ring.len() == SIDES {
+        let colour = Tokens::get().preview_add;
+        painter.add(Shape::convex_polygon(ring, colour.gamma_multiply(0.45), Stroke::new(1.5, colour)));
     }
 }
 

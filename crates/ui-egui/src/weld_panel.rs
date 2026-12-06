@@ -33,26 +33,28 @@ pub struct TypeInfo {
     pub family: usize,
 }
 
-// One source of type metadata; the four quick choices and the family picker share it.
+// One source of type metadata; the four quick choices and the family picker share it. The icons
+// are the welds' elementary symbols (ISO 2553) on a reference line; a groove weld's follows its
+// groove ([`groove_icon`]).
 macro_rules! types {
     ($( $variant:ident, $id:literal, $icon:literal, $kind:ident, $visible:literal, $soon:literal, $tbd:literal, $family:literal; )*) => {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub enum WeldType { #[default] Fillet, $($variant,)* }
         pub const TYPES: &[TypeInfo] = &[
-            TypeInfo { weld_type: WeldType::Fillet, label: "ui.weld.type.fillet", icon: "weld_type_fillet", kind: WhereKind::Line, visible: true, soon: false, look_tbd: false, family: 0 },
+            TypeInfo { weld_type: WeldType::Fillet, label: "ui.weld.type.fillet", icon: "weld_symbol_fillet", kind: WhereKind::Line, visible: true, soon: false, look_tbd: false, family: 0 },
             $(TypeInfo { weld_type: WeldType::$variant, label: concat!("ui.weld.type.", $id), icon: $icon, kind: WhereKind::$kind, visible: $visible, soon: $soon, look_tbd: $tbd, family: $family },)*
         ];
     }
 }
 types! {
-    Butt, "butt", "weld_type_groove", Line, true, false, false, 0;
-    Edge, "edge", "weld_type_edge", Line, false, false, false, 0;
-    Plug, "plug", "weld_type_plug_slot", Hole, false, false, false, 1;
-    Spot, "spot", "weld_type_spot", Point, true, false, false, 2;
-    Seam, "seam", "weld_type_resistance_seam", Line, false, false, false, 0;
-    Stud, "stud", "weld_type_stud", Ring, false, false, false, 3;
-    Surfacing, "surfacing", "weld_type_overlay", Area, false, false, false, 4;
-    Tack, "tack", "weld_flag_tack", Line, true, false, false, 0;
+    Butt, "butt", "weld_symbol_v", Line, true, false, false, 0;
+    Edge, "edge", "weld_symbol_edge", Line, false, false, false, 0;
+    Plug, "plug", "weld_symbol_plug", Hole, false, false, false, 1;
+    Spot, "spot", "weld_symbol_spot", Point, true, false, false, 2;
+    Seam, "seam", "weld_symbol_seam", Line, false, false, false, 0;
+    Stud, "stud", "weld_symbol_stud", Ring, false, false, false, 3;
+    Surfacing, "surfacing", "weld_symbol_surfacing", Area, false, false, false, 4;
+    Tack, "tack", "weld_symbol_tack", Line, true, false, false, 0;
 }
 
 impl WeldType {
@@ -60,6 +62,23 @@ impl WeldType {
         // Exhaustive table above; use a safe fallback if a future variant omits its row.
         TYPES.iter().find(|t| t.weld_type == self).unwrap_or(&TYPES[0])
     }
+}
+
+/// The icon of a groove weld made with the groove at `groove` in the document's list
+/// (`solidcraft_engine::doc::weld::GROOVES`): that groove's elementary symbol.
+fn groove_icon(groove: usize) -> &'static str {
+    const ICONS: [&str; 9] = [
+        "weld_symbol_square",
+        "weld_symbol_v",
+        "weld_symbol_bevel",
+        "weld_symbol_u",
+        "weld_symbol_j",
+        "weld_symbol_y",
+        "weld_symbol_hy",
+        "weld_symbol_x",
+        "weld_symbol_k",
+    ];
+    ICONS.get(groove).copied().unwrap_or("weld_symbol_v")
 }
 
 pub use solidcraft_panel_layout::form::weld::Face;
@@ -162,6 +181,7 @@ pub struct WeldTypeDraft {
     kind: WeldType,
     size: SizeValues,
     face: Face,
+    blend_toes: bool,
     process: String,
     overlap: String,
 }
@@ -183,9 +203,15 @@ pub struct WeldPanelState {
     pub picks_expanded: bool,
     pub size: SizeValues,
     pub size_by_leg: bool,
+    /// A fillet sized by its two legs z1 and z2 (the a or z box is then hidden, its value kept).
+    pub unequal_legs: bool,
+    /// 0: arrow side, 1: other side. Both sides is `both_sides`, with the arrow side here.
     pub side: usize,
     pub face: Face,
+    /// A groove weld's convex cap running out smoothly over the plates (`face` is then convex).
     pub blend_toes: bool,
+    /// A surfacing layer laid as separate rows of width w (else one smooth layer: no w, no overlap).
+    pub surfacing_rows: bool,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
     pub span_count: String,
@@ -216,6 +242,27 @@ pub struct WeldPanelState {
     pub tack_mode: usize,
     /// A stud weld's stud is picked by its own part (its foot edge or side), which gives its size.
     pub stud_picked: bool,
+    /// The Symbol section's rows are shown.
+    pub symbol_open: bool,
+    /// The rare tail entries of the Symbol section (WPS, testing note) are shown.
+    pub symbol_more_open: bool,
+    /// Set by a click on the pinned symbol, which only reads the panel: the next pass opens the
+    /// Symbol section and gives its size box the keyboard.
+    pub symbol_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Quality level kept with the weld, `<standard>-<B|C|D>` ("ISO 5817-C"); empty: none.
+    pub quality: String,
+    /// ISO 6947 welding position (PA..PK); empty: none.
+    pub position: String,
+    /// Filler metal designation; empty: none.
+    pub filler: String,
+    /// Welding procedure specification reference; empty: none.
+    pub wps: String,
+    /// Free text for the symbol's tail; empty: none.
+    pub tail_text: String,
+    /// The testing note; empty: none.
+    pub ndt_note: String,
+    /// A saved weld's testing methods with their extents, kept as they are when it is edited.
+    pub ndt_methods: std::collections::BTreeMap<String, f64>,
 }
 
 impl Default for WeldPanelState {
@@ -235,9 +282,11 @@ impl Default for WeldPanelState {
             picks_expanded: false,
             size: SizeValues::default(),
             size_by_leg: false,
+            unequal_legs: false,
             side: 0,
             face: Face::Standard,
             blend_toes: false,
+            surfacing_rows: false,
             sheet_picked: false,
             tangent_chain: false,
             span_count: "4".into(),
@@ -266,6 +315,16 @@ impl Default for WeldPanelState {
             type_picker_open: false,
             tack_mode: 0,
             stud_picked: false,
+            symbol_open: false,
+            symbol_more_open: false,
+            symbol_requested: std::sync::Arc::default(),
+            quality: String::new(),
+            position: String::new(),
+            filler: String::new(),
+            wps: String::new(),
+            tail_text: String::new(),
+            ndt_note: String::new(),
+            ndt_methods: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -279,6 +338,76 @@ impl WeldPanelState {
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }
+
+    /// A fillet sized by two legs: chosen in the panel, or a leg has a value (a saved weld's).
+    pub fn legs_unequal(&self) -> bool {
+        self.weld_type == WeldType::Fillet && (self.unequal_legs || !self.size.z1.trim().is_empty() || !self.size.z2.trim().is_empty())
+    }
+
+    /// A surfacing layer laid as separate rows (else one smooth layer).
+    pub fn rows_separate(&self) -> bool {
+        self.weld_type == WeldType::Surfacing && self.surfacing_rows
+    }
+
+    /// The sizes the Size section has a box for as the weld is set now, by letter, in the order
+    /// they are listed. The sketch dimensions exactly these.
+    pub fn size_letters(&self) -> Vec<&'static str> {
+        let curved = matches!(self.face, Face::Convex | Face::Concave);
+        let mut letters = Vec::new();
+        match self.weld_type {
+            WeldType::Fillet => {
+                if self.legs_unequal() {
+                    letters.extend(["z1", "z2"]);
+                } else {
+                    letters.push(if self.size_by_leg { "z" } else { "a" });
+                }
+                if curved {
+                    letters.push("h");
+                }
+            }
+            WeldType::Butt => {
+                if curved || self.blend_toes {
+                    letters.push("h");
+                }
+                if self.blend_toes {
+                    letters.push("o");
+                }
+                if self.partial_penetration {
+                    letters.push("s");
+                }
+            }
+            WeldType::Spot | WeldType::Stud => {
+                // a stud picked by its own part has that part's size
+                if self.weld_type == WeldType::Spot || !self.stud_picked {
+                    letters.push("d");
+                }
+            }
+            // a plug's width comes from its hole; only a curved face has a size to give
+            WeldType::Plug => {
+                if curved {
+                    letters.push("h");
+                }
+            }
+            WeldType::Surfacing => {
+                letters.push("t");
+                if self.rows_separate() {
+                    letters.extend(["w", "o"]);
+                }
+            }
+            WeldType::Tack => {
+                letters.push("l");
+                match self.tack_mode {
+                    0 => letters.push("e"),
+                    1 => letters.push("n"),
+                    _ => {}
+                }
+            }
+            // an edge weld's width is the two plate edges together: no size to type
+            WeldType::Edge => {}
+            WeldType::Seam => letters.push("w"),
+        }
+        letters
+    }
     pub fn pick_type(&mut self, weld_type: WeldType) {
         if self.weld_type == weld_type {
             return;
@@ -287,6 +416,7 @@ impl WeldPanelState {
             kind: self.weld_type,
             size: std::mem::take(&mut self.size),
             face: self.face,
+            blend_toes: std::mem::take(&mut self.blend_toes),
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
         });
@@ -297,6 +427,7 @@ impl WeldPanelState {
             let draft = self.type_drafts.swap_remove(i);
             self.size = draft.size;
             self.face = draft.face;
+            self.blend_toes = draft.blend_toes;
             self.process = draft.process;
             self.overlap = draft.overlap;
             return;
@@ -433,6 +564,12 @@ pub(crate) fn diagram_height(t: &Tokens) -> f32 {
     sections::chrome::symbol_band_height(t)
 }
 
+/// The pinned symbol. A click on it opens the panel's Symbol section on the next pass (this
+/// drawing only reads the panel), so it never reports a click of its own to the host.
 pub(crate) fn diagram(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) -> bool {
-    sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default())
+    if sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default()) {
+        state.symbol_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+        ui.ctx().request_repaint();
+    }
+    false
 }

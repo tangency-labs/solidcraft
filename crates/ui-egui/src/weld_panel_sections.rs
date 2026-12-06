@@ -5,6 +5,7 @@ use crate::tool_form::{Content, Control, Field, Report};
 use crate::ui_kit::{self as kit, BackingTooltipExt as _, Button, Container};
 use crate::weld_figures::SizeFigure;
 use egui::{Sense, vec2};
+use solidcraft_panel_layout::form::weld::{SizeRow, SizeSection};
 
 #[path = "weld_panel/chrome.rs"]
 pub(super) mod chrome;
@@ -12,6 +13,8 @@ pub(super) mod chrome;
 pub(super) mod look;
 #[path = "weld_panel/size.rs"]
 pub(super) mod size;
+#[path = "weld_panel/symbol_form.rs"]
+pub(super) mod symbol_form;
 
 fn card_width(t: &Tokens) -> f32 {
     t.form_card_width + 2.0 * (t.space_24 + t.space_16)
@@ -25,13 +28,13 @@ fn group(host: &mut impl ToolBody, key: &'static str, add: impl FnOnce(&mut Fiel
     host.block(key, solidcraft_ui_text::tr_by_id(&title), key == "type", add);
 }
 
-fn render<'a>(fields: &mut FieldsSink<'_>, items: impl IntoIterator<Item = Field<'a>>) -> bool {
-    fields(items.into_iter().collect())
+/// A section whose heading is not in the message catalogs yet (English for now).
+fn group_titled(host: &mut impl ToolBody, key: &'static str, title: &str, add: impl FnOnce(&mut FieldsSink<'_>)) {
+    host.block(key, title, false, add);
 }
 
-fn grey(host: &mut impl ToolBody, key: &'static str, text: &str) {
-    let target = format!("weld:inactive:{key}");
-    host.show([Field::accessory(key, crate::tool_form::Accessory::InactiveGroup(text)).target(&target)]);
+fn render<'a>(fields: &mut FieldsSink<'_>, items: impl IntoIterator<Item = Field<'a>>) -> bool {
+    fields(items.into_iter().collect())
 }
 
 fn at_button(ui: &mut Ui, m: &mut Measurements, rect: Rect, key: &str, text: &str, tone: Button) -> egui::Response {
@@ -45,12 +48,14 @@ fn at_button(ui: &mut Ui, m: &mut Measurements, rect: Rect, key: &str, text: &st
 fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
     group(host, "type", |sink| {
         let groups = ["ui.weld.kind.line", "ui.weld.kind.hole", "ui.weld.kind.point", "ui.weld.kind.ring", "ui.weld.kind.area"];
+        // a groove weld is shown by the symbol of the groove it is made with
+        let groove = state.groove;
         let items = TYPES
             .iter()
             .map(|info| crate::tool_form::PaletteItem {
                 key: info.icon,
                 label: tr(info.label),
-                icon: info.icon,
+                icon: if info.weld_type == WeldType::Butt { groove_icon(groove) } else { info.icon },
                 group: groups.get(info.family).map_or("", |key| tr(key)),
                 // weld playground: every type in the row, none behind "More types", so the type
                 // the clicks chose is always seen lit
@@ -84,14 +89,9 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
             *event = WeldPanelEvent::TypePicked(info.weld_type);
         }
         let description = format!("{}.desc", state.weld_type.info().label);
-        // the chosen type by name first, as the row's icons have no words
-        // weld playground (English only, never shipped): what the process number builds as
-        let builds_as = match state.weld_type {
-            WeldType::Spot => " Process 21: resistance spot. 23: projection weld (click each projection on one face). 135/141: fusion spot through a lap. 51/52: beam fusion spot.",
-            WeldType::Seam => " Process 22: resistance seam. 135/141/51/52: fusion lap seam; over a web standing under the sheet it builds as a stake weld.",
-            _ => "",
-        };
-        let named = format!("{}: {}{builds_as}", tr(state.weld_type.info().label), solidcraft_ui_text::tr_by_id(&description));
+        // the chosen type by name first, as the row's icons have no words (what a spot or a seam
+        // builds as for its process is the choice just below, and a line under Process)
+        let named = format!("{}: {}", tr(state.weld_type.info().label), solidcraft_ui_text::tr_by_id(&description));
         let rows = [Report::Note("type_description".into(), named)];
         render(sink, [Field::content("type_description", Content::Report(&rows))]);
         // weld playground (English only): the welds a spot or a seam builds as, by name; choosing
@@ -256,154 +256,145 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             state.picks_expanded = !expanded;
         }
         // the side is a choice only where the bead can be built on either: a fillet's corner on
-        // the other side of a standing plate, a groove's face on its root side
-        if matches!(state.weld_type, WeldType::Fillet | WeldType::Butt) {
-            render(
-                sink,
-                [Field::segments("side", "", &mut state.side, &[tr!("ui.weld.arrow"), tr!("ui.weld.other")], &["ui.weld.arrow", "ui.weld.other"])],
-            );
+        // the other side of the standing part, a groove weld from the plates' other face
+        if sided(state.weld_type) {
+            side_choice(sink, state, "side", "Side", &["ui.weld.arrow", "ui.weld.other", "ui.weld.both_sides"]);
             let side_hint = if groove {
-                "Other side: the bead's face on the root side, where the joint is open there."
+                "Other side: welded from the opposite face. Both: one bead from each face (X and K grooves, or a V with a backing run)."
             } else {
-                "Other side: the corner on the far side of the standing plate."
+                "Other side: the corner on the far side of the standing part. Both: one bead on each side."
             };
             render(sink, [Field::hint("side_hint", side_hint)]);
         } else {
             state.side = 0;
+            state.both_sides = false;
         }
     });
 }
 
-fn face(host: &mut impl ToolBody, state: &mut WeldPanelState) {
-    if state.weld_type == WeldType::Spot {
-        grey(host, "face", tr!("ui.weld.face.spot"));
-        return;
+/// The types whose bead can be built on the arrow side, the other side or both.
+pub(super) fn sided(weld_type: WeldType) -> bool {
+    matches!(weld_type, WeldType::Fillet | WeldType::Butt)
+}
+
+/// Arrow side, other side or both sides, as one control. Both sides is kept as `both_sides`
+/// with the arrow side: the document knows the two sides only, and a flag for both.
+pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str, targets: &[&str; 3]) {
+    if state.both_sides {
+        state.side = 0;
     }
-    if matches!(state.weld_type, WeldType::Surfacing | WeldType::Stud | WeldType::Seam | WeldType::Tack) {
-        grey(host, "face", tr!("ui.weld.face.unused"));
-        return;
+    let current = if state.both_sides { 2 } else { state.side.min(1) };
+    let mut selected = current;
+    render(
+        sink,
+        [Field::segments(id, label, &mut selected, &[tr!("ui.weld.arrow"), tr!("ui.weld.other"), tr!("ui.weld.both_sides")], targets)],
+    );
+    if selected != current {
+        state.both_sides = selected == 2;
+        state.side = usize::from(selected == 1);
     }
-    group(host, "face", |sink| {
-        // only the finishes this type's bead can be built with, as named buttons, the chosen one
-        // lit (the finish icons have no pictures yet)
-        let all = [
-            (Face::Standard, "ui.weld.face.standard"),
-            (Face::Flat, "ui.weld.face.flat_flush"),
-            (Face::Convex, "ui.weld.convex"),
-            (Face::Concave, "ui.weld.concave"),
-        ];
-        // an edge weld builds flat (flush) or with its natural crown (convex); no concave
-        let count = match state.weld_type {
-            WeldType::Edge => 3,
-            _ => 4,
-        };
-        let faces = &all[..count];
-        if !faces.iter().any(|(face, _)| *face == state.face) {
-            state.face = if state.weld_type == WeldType::Edge { Face::Flat } else { Face::Standard };
-        }
-        let current = faces.iter().position(|(face, _)| *face == state.face).unwrap_or(0);
-        let mut selected = current;
-        let keys: Vec<&str> = faces.iter().map(|(_, key)| *key).collect();
-        let icons = &["weld_face_standard", "weld_face_flat", "weld_face_convex", "weld_face_concave"][..count];
-        render(
-            sink,
-            [Field::control("face_profile", Control::Icons { leading: None, label: tr!("ui.weld.section.face"), labels: &keys, icons, selected: &mut selected })],
-        );
-        // the chosen finish by name under the icons
-        render(sink, [Field::hint("face_chosen", tr(keys.get(current).copied().unwrap_or("ui.weld.face.standard")))]);
-        if selected != current
-            && let Some((face, _)) = faces.get(selected)
-        {
-            state.face = *face;
-        }
-        // blended toes are built on a groove weld's cap only
-        if state.weld_type == WeldType::Butt {
-            render(
-                sink,
-                [
-                    Field::toggle("blend_toes", tr!("ui.weld.blend"), &mut state.blend_toes),
-                    Field::hint("blend_hint", "A convex cap that runs out smoothly over the plates, by the toe overlap under Advanced."),
-                ],
-            );
-        } else {
+}
+
+/// The finishes a bead can be built with: its face, whether its toes are blended, its name (a
+/// catalog key, or English for now) and its contour mark ([`finish_icon`]).
+static FINISHES: [(Face, bool, &str, &str); 5] = [
+    (Face::Standard, false, "ui.weld.face.standard", "none"),
+    (Face::Flat, false, "ui.weld.face.flat_flush", "flat"),
+    (Face::Convex, false, "ui.weld.convex", "convex"),
+    (Face::Concave, false, "ui.weld.concave", "concave"),
+    (Face::Convex, true, "Blended toes", "blended"),
+];
+
+/// A finish's icon: its contour mark (ISO 2553's supplementary symbol) drawn on the symbol of the
+/// weld it finishes, as it stands in the weld symbol. On a fillet the mark lies along the slanted
+/// side, on the others level above.
+fn finish_icon(weld_type: WeldType, mark: &str) -> &'static str {
+    match (weld_type, mark) {
+        (WeldType::Fillet, "flat") => "weld_contour_fillet_flat",
+        (WeldType::Fillet, "convex") => "weld_contour_fillet_convex",
+        (WeldType::Fillet, "concave") => "weld_contour_fillet_concave",
+        (WeldType::Fillet, _) => "weld_contour_fillet_none",
+        (WeldType::Edge, "flat") => "weld_contour_edge_flat",
+        (WeldType::Edge, "convex") => "weld_contour_edge_convex",
+        (WeldType::Edge, _) => "weld_contour_edge_none",
+        (WeldType::Plug, "flat") => "weld_contour_plug_flat",
+        (WeldType::Plug, "convex") => "weld_contour_plug_convex",
+        (WeldType::Plug, "concave") => "weld_contour_plug_concave",
+        (WeldType::Plug, _) => "weld_contour_plug_none",
+        (_, "flat") => "weld_contour_butt_flat",
+        (_, "convex") => "weld_contour_butt_convex",
+        (_, "concave") => "weld_contour_butt_concave",
+        (_, "blended") => "weld_contour_butt_blended",
+        _ => "weld_contour_butt_none",
+    }
+}
+
+/// The types whose bead takes a finish.
+pub(super) fn finished(weld_type: WeldType) -> bool {
+    matches!(weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Plug)
+}
+
+/// The finishes this type's bead can be built with, as icons with the chosen one lit. Returns
+/// the chosen finish's name. Blended toes is a groove weld's own choice: a convex cap whose
+/// toes run out smoothly over the plates.
+pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) -> &'static str {
+    let weld_type = state.weld_type;
+    // an edge weld builds flat (flush) or with its crown (convex): no concave
+    let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
+        .iter()
+        .filter(|(face, blended, ..)| match weld_type {
+            WeldType::Butt => true,
+            WeldType::Edge => !*blended && *face != Face::Concave,
+            _ => !*blended,
+        })
+        .collect();
+    let find = |state: &WeldPanelState| choices.iter().position(|(face, blended, ..)| *blended == state.blend_toes && (*blended || *face == state.face));
+    let current = match find(state) {
+        Some(index) => index,
+        None => {
             state.blend_toes = false;
+            state.face = if weld_type == WeldType::Edge { Face::Flat } else { Face::Standard };
+            find(state).unwrap_or(0)
+        }
+    };
+    let mut selected = current;
+    let labels: Vec<&'static str> = choices.iter().map(|choice| choice.2).collect();
+    let icons: Vec<&'static str> = choices.iter().map(|choice| finish_icon(weld_type, choice.3)).collect();
+    render(sink, [Field::control(id, Control::Icons { leading: None, label, labels: &labels, icons: &icons, selected: &mut selected })]);
+    if selected != current
+        && let Some((face, blended, ..)) = choices.get(selected)
+    {
+        state.face = *face;
+        state.blend_toes = *blended;
+    }
+    choices.get(selected).or(choices.first()).map_or("", |choice| choice.2)
+}
+
+/// The bead's finish: its face, as icons. Shown for the types whose bead takes one.
+fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    // blended toes are built on a groove weld's cap only
+    if state.weld_type != WeldType::Butt {
+        state.blend_toes = false;
+    }
+    if !finished(state.weld_type) {
+        return;
+    }
+    group_titled(host, "face", "Finish", |sink| {
+        let chosen = finish_choice(sink, state, "face_profile", tr!("ui.weld.section.face"));
+        // the chosen finish by name under the icons, and what blended toes are
+        render(sink, [Field::hint("face_chosen", tr(chosen))]);
+        if state.blend_toes {
+            render(sink, [Field::hint("blend_hint", "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size.")]);
         }
     });
 }
 
-fn extent(host: &mut impl ToolBody, state: &mut WeldPanelState) {
-    if state.where_kind() != WhereKind::Line {
-        let id = if state.weld_type == WeldType::Tack {
-            "ui.weld.extent.tack_points".into()
-        } else if state.where_kind() == WhereKind::Point {
-            "ui.weld.extent.spot".into()
-        } else {
-            format!("ui.weld.extent.{}", state.weld_type.info().label.trim_start_matches("ui.weld.type."))
-        };
-        grey(host, "extent", solidcraft_ui_text::tr_by_id(&id));
-        return;
-    }
-    // weld playground: the bead builder makes no spans and no second side for any weld yet, so
-    // neither is offered (a control that changes nothing, or stops the bead building, is worse)
-    const SPANS_BUILT: bool = false;
-    if !SPANS_BUILT {
-        state.spans = false;
-        state.both_sides = false;
-        grey(host, "extent", tr!("ui.weld.extent.whole_hint"));
-        return;
-    }
-    group(host, "extent", |sink| {
-        let mut selected = usize::from(state.staggered);
-        render(
-            sink,
-            [
-                Field::hint("whole_extent_hint", tr!("ui.weld.extent.whole_hint")),
-                Field::toggle("spans", tr!("ui.weld.spans_short"), &mut state.spans),
-                Field::segments(
-                    "span_pattern",
-                    "",
-                    &mut selected,
-                    &[tr!("ui.weld.chain"), tr!("ui.weld.staggered")],
-                    &["ui.weld.chain", "ui.weld.staggered"],
-                ),
-            ],
-        );
-        state.staggered = selected == 1;
-        if state.spans {
-            let focus = state.focus_dimension == Some("n");
-            render(
-                sink,
-                [Field::accessory(
-                    "span_count",
-                    crate::tool_form::Accessory::Dimension {
-                        label: Some(tr!("ui.weld.spans.n")),
-                        value: &mut state.span_count,
-                        placeholder: "",
-                        unit: "",
-                        focus,
-                    },
-                )],
-            );
-            if focus {
-                state.focus_dimension = None;
-            }
-            dimension_row(sink, "l", &mut state.span_length, &mut state.focus_dimension);
-            dimension_row(sink, "e", &mut state.span_pitch, &mut state.focus_dimension);
-        }
-        render(sink, [Field::toggle("both_sides", tr!("ui.weld.both_sides"), &mut state.both_sides)]);
-        render(
-            sink,
-            [Field::hint("extent_corners_hint", tr!("ui.weld.extent.corners_hint")), Field::hint("corner_hint", tr!("ui.weld.corner_hint"))],
-        );
-    });
-}
-
+/// What a weld problem says is listed only when there is one.
 fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelEvent) {
+    if state.notices.is_empty() {
+        return;
+    }
     group(host, "notices", |sink| {
-        if state.notices.is_empty() {
-            let rows = [Report::Note("no_notices".into(), tr!("ui.weld.no_notices").into())];
-            render(sink, [Field::content("no_notices", Content::Report(&rows))]);
-        }
         // Stable sort retains source order among notices of equal severity.
         let mut order: Vec<_> = state.notices.iter().enumerate().collect();
         order.sort_by_key(|(_, n)| match n.kind {
@@ -469,44 +460,31 @@ fn icon_name(kind: NoticeKind) -> &'static str {
     }
 }
 
-/// A size box with its meaning spelled out as its label.
-fn named_row(sink: &mut FieldsSink<'_>, id: &'static str, label: &str, value: &mut String, placeholder: &str) {
-    render(
-        sink,
-        [Field::accessory(id, crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit: tr!("ui.weld.mm"), focus: false })],
-    );
-}
-
-fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
-    // only the types with something under Advanced that changes the bead (or its mass)
-    if !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Plug | WeldType::Surfacing) {
-        return;
-    }
-    render(
-        sink,
-        [Field::accessory(
-            "advanced",
-            crate::tool_form::Accessory::Disclosure { label: tr!("ui.weld.section.advanced"), expanded: &mut state.advanced_open },
-        )
-        .target("weld:advanced")],
-    );
-    if !state.advanced_open {
-        return;
-    }
-    // The main sketch above also carries the advanced letters and redraws with these values.
-    match state.weld_type {
-        WeldType::Fillet => {
-            render(sink, [Field::hint("legs_hint", "Unequal legs: fill in one or both. An empty one keeps the size above.")]);
-            named_row(sink, "z1", "Leg on the first part (z1)", &mut state.size.z1, "");
-            named_row(sink, "z2", "Leg on the second part (z2)", &mut state.size.z2, "");
-            // (deep penetration s and the root gap b do not change the bead: not offered)
-            state.size.s.clear();
-            state.root_gap.clear();
+/// The rare things, closed until asked for. Only the types with something there have the section.
+fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    // (a root gap and an added fillet do not change the bead: never kept; the gap is the gap
+    // between the plates as modelled)
+    state.root_gap.clear();
+    state.add_fillet = false;
+    // what is inside, said on the closed row (English for now)
+    let inside = match state.weld_type {
+        WeldType::Fillet => "Penetration depth, density, ends",
+        WeldType::Butt => "Root, density",
+        WeldType::Edge | WeldType::Plug => "Density",
+        WeldType::Surfacing | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => return,
+    };
+    group(host, "advanced", |sink| {
+        render(
+            sink,
+            [Field::accessory("advanced", crate::tool_form::Accessory::Disclosure { label: inside, expanded: &mut state.advanced_open })
+                .target("weld:advanced")],
+        );
+        if !state.advanced_open {
+            return;
         }
-        WeldType::Butt => {
-            named_row(sink, "overlap", "Toe overlap (blended toes)", &mut state.overlap, "2");
-            // the root's shape under a full-penetration weld; a backing strip is a part of its own,
-            // clicked as a third part
+        if state.weld_type == WeldType::Butt {
+            // the root's shape under a full-penetration weld; a backing strip is a part of its
+            // own, clicked as a third part
             render(
                 sink,
                 [
@@ -528,78 +506,62 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                     ),
                 ],
             );
-            // (an added fillet and the root gap b do not change the bead: not offered; the gap is
-            // the gap between the plates as modelled)
-            state.add_fillet = false;
-            state.root_gap.clear();
         }
-        WeldType::Surfacing => {
-            render(
-                sink,
-                [Field::hint("rows_hint", "Leave the row width empty for one smooth layer. With a width the layer is laid as rows side by side.")],
-            );
-            named_row(sink, "w", "Width of one row", &mut state.size.w, "");
-            named_row(sink, "o", "Overlap between rows", &mut state.overlap, "half a row");
+        let mut rows = Vec::new();
+        if state.weld_type == WeldType::Fillet {
+            rows.push(SizeRow {
+                name: "s",
+                label: "Penetration depth",
+                letter: Some("s"),
+                value: &mut state.size.s,
+                placeholder: "",
+                unit: tr!("ui.weld.mm"),
+                hint: Some("Kept with the weld and shown on its symbol. The bead's shape does not change yet."),
+            });
         }
-        // (a plug's or a stud's pitch e and a seam's length l are in the symbol only: not offered)
-        WeldType::Edge | WeldType::Plug | WeldType::Tack | WeldType::Spot | WeldType::Seam | WeldType::Stud => {}
-    }
-    if matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Plug) {
+        rows.push(SizeRow {
+            name: "density",
+            label: tr!("ui.weld.density"),
+            letter: None,
+            value: &mut state.density,
+            placeholder: "",
+            unit: tr!("ui.weld.kg_m3"),
+            hint: Some("ui.weld.no_mass_hint"),
+        });
         render(
             sink,
             [Field::accessory(
-                "density",
-                crate::tool_form::Accessory::Dimension {
-                    label: Some(tr!("ui.weld.density")),
-                    value: &mut state.density,
-                    placeholder: "",
-                    unit: tr!("ui.weld.kg_m3"),
-                    focus: false,
-                },
+                "advanced_values",
+                crate::tool_form::Accessory::WeldSize(SizeSection { sketch: None, rows, focus: &mut state.focus_dimension, reveal: false }),
             )],
         );
-        render(sink, [Field::hint("no_mass_hint", tr!("ui.weld.no_mass_hint"))]);
-    }
-    // only a fillet's bead takes end shapes
-    if state.weld_type == WeldType::Fillet {
-        render(
-            sink,
-            [Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")])],
-        );
-    }
-    // (the reference plane had one choice and changed nothing: not offered)
+        // only a fillet's bead takes end shapes
+        if state.weld_type == WeldType::Fillet {
+            render(
+                sink,
+                [Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")])],
+            );
+        }
+    });
 }
 
-fn dimension_row(sink: &mut FieldsSink<'_>, letter: &'static str, value: &mut String, focus: &mut Option<&'static str>) {
-    let requested = *focus == Some(letter);
-    let label = if letter == "b" { "ui.weld.root_gap".into() } else { format!("ui.weld.dim.{letter}") };
-    render(
-        sink,
-        [Field::accessory(
-            letter,
-            crate::tool_form::Accessory::Dimension {
-                label: Some(solidcraft_ui_text::tr_by_id(&label)),
-                value,
-                placeholder: "",
-                unit: tr!("ui.weld.mm"),
-                focus: requested,
-            },
-        )],
-    );
-    if requested {
-        *focus = None;
-    }
-}
+/// The whole panel, top to bottom: what the weld is, where it goes, how big it is, how it is
+/// finished and made, how it looks, then the rare things, its symbol, and what is wrong with it.
 pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool) -> WeldPanelEvent {
     let mut event = WeldPanelEvent::None;
+    // (welds in spans along the joint are not built yet: never kept)
+    state.spans = false;
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);
     size::show(host, state);
-    face(host, state);
-    extent(host, state);
+    finish(host, state);
     look::process(host, state);
     look::show(host, state);
+    advanced(host, state);
+    symbol_form::show(host, state, &mut event);
     notices(host, state, &mut event);
+    // a box asked for that this pass did not show is not waited for
+    state.focus_dimension = None;
     event
 }
 
@@ -629,13 +591,9 @@ fn measure_body(rects: &[(String, Rect)]) -> Measurements {
         more_button: find("weld_type:more"),
         ..Default::default()
     };
-    for key in ["type", "where", "size", "advanced", "face", "extent", "process", "look", "notices"] {
-        let rect = if key == "advanced" {
-            find("weld:advanced")
-        } else {
-            find(&format!("dialog:group:{key}")).or_else(|| find(&format!("weld:inactive:{key}")))
-        };
-        if let Some(rect) = rect {
+    // the sections in the order the panel shows them; a type has only the ones it uses
+    for key in ["type", "where", "size", "face", "process", "look", "advanced", "symbol", "notices"] {
+        if let Some(rect) = find(&format!("dialog:group:{key}")) {
             m.sections.push((key, rect));
         }
     }
@@ -711,8 +669,11 @@ pub(super) fn show_contents_measured(
     measured.body = Some(scroll.inner_rect);
     solidcraft_ui_registry::publish_rect("dialog:body:viewport", scroll.inner_rect);
     solidcraft_ui_registry::publish_count("dialog:body:scroll_y", f64::from(scroll.state.clamped_offset().y));
-    // Two pinned rows: the live symbol (click to define it), then the shared Cancel / OK bar.
+    // Two pinned rows: the live symbol (a click opens the Symbol section on the next pass), then
+    // the shared Cancel / OK bar.
     if chrome::symbol_band(ui, symbol_height, state, t, &mut measured) {
+        state.symbol_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+        ui.ctx().request_repaint();
         event = WeldPanelEvent::DefineSymbol;
     }
     // One pinned section: the symbol row and the shared bar share the fill, with no rule between.

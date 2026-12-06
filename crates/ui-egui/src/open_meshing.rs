@@ -312,7 +312,10 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
         return w;
     }
     let world = session_world(&app.session);
-    let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, app.session.with_weld_beads(w));
+    // beads that have to be built again (the model changed under them) are built off the window
+    // thread and drawn when they are ready; tests build them in place
+    let beads = |w: Arc<ModelState>| if cfg!(test) { app.session.with_weld_beads(w) } else { app.session.with_weld_beads_soon(w) };
+    let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, beads(w));
     let Some(m) = app.open_meshing.as_ref() else { return welded(world) };
     if !Arc::ptr_eq(&world, &m.world) {
         return welded(world);

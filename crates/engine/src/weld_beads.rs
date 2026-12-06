@@ -6,7 +6,7 @@ use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::WeldSettings;
 use solidcraft_doc::{ModelBody, ModelState};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Weld blue ([`solidcraft_doc::weld_process::BLUE`]) as the view's colour.
 const WELD_BLUE: [f32; 3] = {
@@ -26,6 +26,11 @@ pub struct WeldBeads {
     /// The last world shown with beads: the world, the welds drawn, and the result (the same Arc
     /// while nothing changes, so the view's caches see the same state).
     shown: Option<(Weak<ModelState>, Vec<u64>, Arc<ModelState>)>,
+    /// Beads are being built on a thread of their own ([`Session::with_weld_beads_soon`]).
+    building: bool,
+    /// The beads the weld tool last previewed: the model and the weld they were built from.
+    /// Placing exactly that weld on that model takes them as they are ([`Session::keep_weld_preview`]).
+    previewed: Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>,
 }
 
 struct Built {
@@ -43,13 +48,88 @@ pub(crate) fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<
 /// The beads of `settings` on the model `world` (the slow half of [`Session::weld_preview`], which
 /// may run off the window thread).
 pub fn build_weld_preview(settings: &WeldSettings, world: &ModelState) -> Result<Vec<Body>, String> {
+    build_weld_preview_noted(settings, world).map(|(beads, _)| beads)
+}
+
+/// [`build_weld_preview`] with what the weld tool tells the user about the weld that built (a
+/// size that did not fit and was made smaller, say), in words.
+pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Vec<String>), String> {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    build(settings, &parts)
+    solidcraft_doc::weld_build::build_weld(settings, &parts)
+        .map(|built| {
+            let notes = built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text).collect();
+            (built.bodies, notes)
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// The shape of the groove a butt weld of `settings` lies in, as the two plates are cut on the
+/// model `world` (one of [`solidcraft_doc::weld::GROOVES`]); `None` for another weld type or
+/// picks that name no pair of plates. Slow like the preview: for a thread of its own.
+pub fn weld_groove_shape(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::groove_shape_of(settings, &parts)
 }
 
 /// `beads` as the view's bodies of the weld named `name`: weld blue, "W1 fillet 1".
 fn named(name: &str, kind: &str, beads: Vec<Body>) -> Vec<ModelBody> {
     beads.into_iter().enumerate().map(|(k, bead)| ModelBody::new(format!("{name} {kind} {}", k + 1), bead.with_color(Some(WELD_BLUE)), 0)).collect()
+}
+
+/// A weld whose beads have to be built again: on another model, or with other settings.
+#[derive(Clone)]
+struct Stale {
+    id: u64,
+    settings: WeldSettings,
+    name: String,
+}
+
+/// Keep `beads`, built for `weld` on the model `model`. The beads the weld was placed with stay
+/// when they cannot be rebuilt.
+fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>, String>, model: &Arc<ModelState>) {
+    let mut beads = beads;
+    if beads.is_err()
+        && let Some(kept) = held.built.remove(&weld.id)
+        && kept.settings == weld.settings
+        && kept.name == weld.name
+        && kept.beads.as_ref().is_ok_and(|v| !v.is_empty())
+    {
+        beads = kept.beads;
+    }
+    held.built.insert(weld.id, Built { world: Arc::downgrade(model), settings: weld.settings, name: weld.name, beads });
+}
+
+/// Says the build off the window thread is over when its thread ends, however it ends.
+struct Building(Arc<Mutex<WeldBeads>>);
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.0.lock() {
+            held.building = false;
+            held.shown = None;
+        }
+    }
+}
+
+/// Build the beads of `stale` on `world` (the session's model `model` as the view draws it) on a
+/// thread of their own, each kept in `shared` as it is ready. False where no thread can be
+/// started (the web build): the caller then builds them in place.
+fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model: &Arc<ModelState>, stale: &[Stale]) -> bool {
+    let (shared, world, model) = (shared.clone(), world.clone(), model.clone());
+    let stale = stale.to_vec();
+    std::thread::Builder::new()
+        .name("weld-beads".into())
+        .spawn(move || {
+            let done = Building(shared);
+            let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+            for weld in stale {
+                let beads = build(&weld.settings, &parts).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
+                let Ok(mut held) = done.0.lock() else { return };
+                keep_rebuilt(&mut held, weld, beads, &model);
+                held.shown = None;
+            }
+        })
+        .is_ok()
 }
 
 impl Session {
@@ -64,6 +144,29 @@ impl Session {
             held.built.insert(id, Built { world: Arc::downgrade(&self.model.state()), settings: weld.settings.clone(), name, beads });
             held.shown = None;
         }
+    }
+
+    /// Keep `beads`, built off the window thread as the preview of `settings` on `world`: placing
+    /// exactly that weld on that model (OK in the weld tool) then takes them as they are, and
+    /// the bead is not built a second time on the window thread.
+    pub fn keep_weld_preview(&self, settings: WeldSettings, world: &Arc<ModelState>, beads: Vec<Body>) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.previewed = Some((Arc::downgrade(world), settings, beads));
+        }
+    }
+
+    /// The beads kept by [`Session::keep_weld_preview`], when they are the beads of `settings`
+    /// on `world`.
+    pub(crate) fn previewed_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<Vec<Body>> {
+        let held = self.weld_beads.lock().ok()?;
+        let (built_on, built_from, beads) = held.previewed.as_ref()?;
+        // the groove's name builds nothing: the bead follows the plates as they are cut
+        let same = {
+            let mut built_from = built_from.clone();
+            built_from.groove.clone_from(&settings.groove);
+            built_from == *settings
+        };
+        (same && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then(|| beads.clone())
     }
 
     /// The beads `weld.create` with `params` would place on the model as it is now (the Weld
@@ -89,45 +192,69 @@ impl Session {
     /// `world` with the beads of the shown welds added, weld blue, each named after its weld
     /// ("W1 fillet 1"). A weld that cannot be built adds nothing ([`Session::weld_problem`]).
     pub fn with_weld_beads(&self, world: Arc<ModelState>) -> Arc<ModelState> {
+        self.weld_beads_on(world, false)
+    }
+
+    /// [`Session::with_weld_beads`] for the window thread: beads that have to be built again (the
+    /// model changed under them, a design with welds was opened) are built on a thread of their
+    /// own, and until they are ready each weld is drawn with the beads it had.
+    /// [`Session::weld_beads_building`] says when to look again. Where no thread can be started
+    /// (the web build) they are built in place.
+    pub fn with_weld_beads_soon(&self, world: Arc<ModelState>) -> Arc<ModelState> {
+        self.weld_beads_on(world, true)
+    }
+
+    /// Whether beads are being built off the window thread ([`Session::with_weld_beads_soon`]).
+    pub fn weld_beads_building(&self) -> bool {
+        self.weld_beads.lock().is_ok_and(|held| held.building)
+    }
+
+    fn weld_beads_on(&self, world: Arc<ModelState>, soon: bool) -> Arc<ModelState> {
         if self.doc.welds.is_empty() {
             return world;
         }
         let Ok(mut held) = self.weld_beads.lock() else { return world };
         let held = &mut *held;
         held.built.retain(|id, _| self.doc.welds.iter().any(|w| w.id == *id));
-        let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         // beads are current while the session's model is the one they were built on (the view may
         // draw a copy of it, an opened design's picture: no reason to build them again)
         let model = self.model.state();
-        let mut live = Vec::new();
+        let stale: Vec<Stale> = self
+            .doc
+            .welds
+            .iter()
+            .filter_map(|weld| {
+                let name = weld.name();
+                let current = held
+                    .built
+                    .get(&weld.id)
+                    .is_some_and(|b| b.world.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model)) && b.settings == weld.settings && b.name == name);
+                (!current).then(|| Stale { id: weld.id, settings: weld.settings.clone(), name })
+            })
+            .collect();
         let mut rebuilt = false;
-        for weld in &self.doc.welds {
-            let name = weld.name();
-            let current = held
-                .built
-                .get(&weld.id)
-                .is_some_and(|b| b.world.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model)) && b.settings == weld.settings && b.name == name);
-            if !current {
+        // one build runs off the window thread at a time: until it is done the welds are drawn as
+        // they are, and what is stale when it ends is built after it
+        let waits = soon && held.building;
+        if !stale.is_empty() && !waits {
+            if soon && start_building(&self.weld_beads, &world, &model, &stale) {
+                held.building = true;
+            } else {
                 rebuilt = true;
-                let mut beads = build(&weld.settings, &parts).map(|beads| named(&name, &weld.settings.weld_type, beads));
-                // the beads the weld was placed with stay when they cannot be rebuilt here
-                if beads.is_err()
-                    && let Some(kept) = held.built.remove(&weld.id)
-                    && kept.settings == weld.settings
-                    && kept.name == name
-                    && kept.beads.as_ref().is_ok_and(|v| !v.is_empty())
-                {
-                    beads = kept.beads;
+                let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+                for weld in stale {
+                    let beads = build(&weld.settings, &parts).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
+                    keep_rebuilt(held, weld, beads, &model);
                 }
-                held.built.insert(weld.id, Built { world: Arc::downgrade(&model), settings: weld.settings.clone(), name, beads });
-            }
-            if !held.folder_hidden
-                && !held.hidden.contains(&weld.id)
-                && held.built.get(&weld.id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
-            {
-                live.push(weld.id);
             }
         }
+        let live: Vec<u64> = self
+            .doc
+            .welds
+            .iter()
+            .map(|weld| weld.id)
+            .filter(|id| !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty())))
+            .collect();
         if live.is_empty() {
             return world;
         }

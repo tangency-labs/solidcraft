@@ -159,8 +159,15 @@ fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>
     let mut placed = None;
     if settings.picks.values().any(|group| !group.is_empty()) {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
-        let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-        let beads = crate::weld_beads::build(&settings, &parts).map_err(|why| bad(CMD, why))?;
+        // the bead the weld tool previewed for exactly this weld on this model is placed as it
+        // is: building it again here would hold the window for as long as the preview took
+        let beads = match s.previewed_weld_beads(&settings, &state) {
+            Some(beads) => beads,
+            None => {
+                let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+                crate::weld_beads::build(&settings, &parts).map_err(|why| bad(CMD, why))?
+            }
+        };
         placed = Some((state.clone(), beads));
     }
     if let Some(old) = replace {

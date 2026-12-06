@@ -372,7 +372,12 @@ pub struct TreeState {
     /// is written to both sets ([`set_open`]), so it keeps its state whichever way it starts.
     pub expanded: BTreeSet<String>,
     /// The weld selected in the Welds folder: its row clicked, or its bead clicked in the view.
+    /// Set it with [`select_weld`] (which notes the design it is of); it is the selected thing
+    /// only while nothing else is ([`selected_weld`]).
     pub selected_weld: Option<u64>,
+    /// The design the selected weld is of (its session's `uid`): the Browser's state is shared
+    /// by the open designs, whose welds are numbered alike.
+    selected_weld_in: u64,
     /// Scroll to this body's row (by the name it has in the world, which tells the placements
     /// of a part apart): Find in Browser, and a body picked in the viewport while the Browser
     /// follows the 3D view (#3005). [`find_in_tree`] opens the rows above it.
@@ -3048,6 +3053,7 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
 /// (display only, not saved), a double click opening it in the Weld panel, a right click its
 /// menu. A weld whose bead cannot be built shows why.
 fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    keep_weld_alone(app);
     if app.session.doc.welds.is_empty() {
         return;
     }
@@ -3100,7 +3106,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
             app.session.set_weld_hidden(id, shown);
         }
         if r.clicked {
-            app.tree.selected_weld = Some(id);
+            select_weld(app, id);
         }
         if r.double {
             crate::dialogs_weld::edit(app, id);
@@ -3111,6 +3117,64 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
     }
 }
 
+/// Select weld `id` alone, as a click on its row in the Welds folder or on its bead in the view
+/// does: whatever else was selected or picked in the Browser lets go, as for a joint's row
+/// ([`crate::dialogs_assembly::pick_joint`]), so the weld is what Delete takes.
+pub(crate) fn select_weld(app: &mut SolveApp, id: u64) {
+    app.tree.picked_timeline_groups.clear();
+    app.tree.timeline_anchor = None;
+    app.tree.picked_joints.clear();
+    app.tree.picked_links.clear();
+    app.tree.picked_canvases.clear();
+    app.tree.picked_components.clear();
+    let _ = app.run("select.clear", json!({}));
+    app.tree.selected_weld = Some(id);
+    app.tree.selected_weld_in = app.session.uid;
+}
+
+/// The selected weld while it is the selected thing: a weld of the design shown, with nothing
+/// else selected in the view or picked in the Browser. Its row is lit and Delete removes it only
+/// then.
+pub(crate) fn selected_weld(app: &SolveApp) -> Option<u64> {
+    let id = app.tree.selected_weld?;
+    let alone = app.tree.selected_weld_in == app.session.uid
+        && !app.session.has_selection()
+        && app.tree.picked_components.is_empty()
+        && app.tree.picked_canvases.is_empty()
+        && app.tree.picked_joints.is_empty()
+        && app.tree.picked_links.is_empty()
+        && app.tree.picked_timeline_groups.is_empty();
+    (alone && app.session.doc.welds.iter().any(|w| w.id == id)).then_some(id)
+}
+
+/// Let the selected weld go once it is no longer the selected thing ([`selected_weld`]): another
+/// item was selected by any way there is, the weld is gone, or another design is shown. It never
+/// comes back as selected when that other selection is cleared.
+pub(crate) fn keep_weld_alone(app: &mut SolveApp) {
+    if app.tree.selected_weld.is_some() && selected_weld(app).is_none() {
+        app.tree.selected_weld = None;
+    }
+}
+
+/// The weld Delete removes now: the selected one ([`selected_weld`]), with no dialog or tool
+/// open (they keep Delete for their own picks) and not behind an open drawing.
+pub(crate) fn weld_to_delete(app: &SolveApp) -> Option<u64> {
+    selected_weld(app).filter(|_| app.dialog.is_none() && app.tool.is_none() && !crate::drawing_workspace::active(app))
+}
+
+/// Delete's part for a selected weld (the Delete and Backspace keys, and a menu's Delete): the
+/// whole weld goes, by `weld.delete`, whether its bead was clicked in the view or its row in the
+/// Welds folder. Whether there was a weld to delete ([`weld_to_delete`]): it was deleted, or the
+/// status line says why not.
+pub(crate) fn delete_selected_weld(app: &mut SolveApp) -> bool {
+    let Some(id) = weld_to_delete(app) else { return false };
+    app.tree.selected_weld = None;
+    if let Err(why) = app.run("weld.delete", json!({ "id": id })) {
+        app.set_status(why, true);
+    }
+    true
+}
+
 /// A weld's menu in the Welds folder.
 pub fn weld_items(_app: &SolveApp, id: u64) -> Vec<Item> {
     vec![
@@ -3118,7 +3182,7 @@ pub fn weld_items(_app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         Item::action("ui.weldVisible", "Show/Hide", "eye").key("V").with(json!({ "weld": id })),
         Item::sep(),
-        Item::action("ui.weldDelete", "Delete", "delete").with(json!({ "weld": id })),
+        Item::action("ui.weldDelete", "Delete", "delete").key("Del").with(json!({ "weld": id })),
     ]
 }
 

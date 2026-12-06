@@ -39,6 +39,13 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
     }
 }
 
+/// The processes a weld of this kind can be made with, as (ISO 4063 number, name), in the order
+/// the process picker lists them.
+pub(in crate::weld_panel) fn named(kind: WeldType) -> Vec<(&'static str, &'static str)> {
+    let allowed = numbers(kind);
+    PROCESSES.iter().filter(|(_, number, _)| allowed.contains(number)).map(|(name, number, _)| (*number, tr(*name))).collect()
+}
+
 pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group(host, "process", |sink| {
         let allowed = numbers(state.weld_type);
