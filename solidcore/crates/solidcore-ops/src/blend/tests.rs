@@ -185,13 +185,15 @@ fn mitre_first_reports_the_larger_fit_of_two_size_refusals() {
 /// solidcore#3370: a blend's result that fails the validity check at level 2 (here a corner
 /// moved 0.1 mm along each axis, off the three faces and edges it ends) is refused where the
 /// blend's input passes the check, naming the part that fails (the pointer check, which a vertex
-/// off its edges fails). A result that passes is kept, and so is
-/// the result of an input that already fails the check.
+/// off its edges fails). A result that passes is kept, and so is the result of an input the
+/// result is not held to: one that already fails the check, one the check cannot run on (no
+/// naming scheme), and a sheet.
 #[test]
 fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
-    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::primitive::api_primitives::{create_box, create_plane};
     use solidcore::topology::brep::validation::{check_brep, CheckLevel};
     use solidcore::topology::brep::SolidTest;
+    use solidcore::topology::NamingScheme;
     let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
     let moved = |k: &mut Kernel| {
         let mut b = boxed(k);
@@ -222,6 +224,29 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
     );
 
     let mut input = moved(&mut k);
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let mut made = moved(&mut k);
+    assert_eq!(
+        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
+        Ok(())
+    );
+
+    // the check cannot run on an input that records no naming scheme: the blend goes on,
+    // its result held to nothing more than before
+    let mut input = boxed(&mut k);
+    input.set_naming(NamingScheme::Unknown);
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let mut made = moved(&mut k);
+    assert_eq!(
+        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
+        Ok(())
+    );
+
+    // a sheet's result is not held to it
+    let mut input = create_plane(&mut k, Vec3::ZERO, 10.0, 10.0).unwrap();
+    assert!(check_brep(&mut k, &mut input, CheckLevel::Level2)
+        .unwrap()
+        .is_valid());
     let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
     let mut made = moved(&mut k);
     assert_eq!(
