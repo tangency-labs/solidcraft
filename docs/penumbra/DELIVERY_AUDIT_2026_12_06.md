@@ -58,3 +58,18 @@ merge conflicts; #26451 is unstable. Do not enqueue or flip the default.
 Revalidate the exact rebased review heads and run the native smoke gates
 after resolving conflicts. The retained index rebuild per candidate
 also remains separate from the allocation improvement.
+
+## Second follow-up: from witnesses to the registered Tiled host
+
+| Track | Verified delta | Next gate |
+| --- | --- | --- |
+| 1 · Contact ownership | An explicitly declared crossing works in a nonzero optical slot; reversing body order is pixel-invariant. A second non-nominated crossing refuses. The support's finite shadow segment now uses both words of its origin. | General authored contact representation and consistent support BSDF; no scene-specific bypass. |
+| 2 · Material closure | Changing the declared conductor spectrum changes the mixed-light capture. | The real support's exterior RGB is not a measured immersed closure. Keep explicit n/k provenance and test exterior/interior consistency. |
+| 3 · Caustics and lights | The atlas binding bug is fixed; a mixed point/rect capture in registered opt-in Tiled Final now has per-source, order and conductor controls. | This is ordinary direct visibility with optical shadow intent already off. Original glass-to-punctual shadow intent still refuses; do not strip it or infer general mixed caustics. |
+| 4 · Authored Opus | Previous current preflight reached the same crossing at 4K and 480x270. | Full untouched Opus V image still not produced. Smaller resolution does not reduce the software adapter's geometry binding. |
+| 5 · Film | Caller cancellation reaches the row writer and the pre-publication boundary of the tiled EXR example; four focused CPU publication tests pass. | Native job cancellation ownership and resume receipts; no claim that the standalone CLI handles OS signals. |
+| 6 · Denoise | No promotion or threshold relaxation. | New independent seeds/temporal holdouts; the two-frame smoke is not a temporal denoise test. |
+| 7 · Desktop | EXR checkbox fix remains in place. | Auto still masks sample/depth choices on drafts, and the desktop host has smaller limits. Use a typed admission-aware quality plan instead of silent clamping. |
+| 8 · Animation | Saved the two-box fixture and named shot, reopened cold, and reproduced both PNG and raw EXR masters byte for byte per adapter. | Track persistence and desktop execution are not proved by the synthetic test; use a short real sequence before Opus export. |
+| 9 · Materials | Existing native subsets and reference tests are unchanged. | Live editing/reopen and independent PBR, HDR background, and aging-mask qualification remain. |
+| 10 · Migration | Changes are independently reviewable commits on the umbrella draft. | Do not enqueue outdated/conflicting review heads or change the default. |

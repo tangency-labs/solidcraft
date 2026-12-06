@@ -59,3 +59,24 @@ probe's, and the support still uses the explicit reference spectrum.
 The result verifies that the rig can run through the coupled
 diagnostic; it does not demonstrate a contribution from every light or
 qualify the complete saved shot.
+
+## Registered Tiled Final: ordinary direct-light control
+
+```sh
+PEN_CONTACT_FIXTURE_WIDTH=48 PEN_CONTACT_FIXTURE_HEIGHT=32 PEN_CONTACT_FIXTURE_SAMPLES=4 \
+  cargo run -p solidcraft-gpu --example penumbra_tiled_curved_contact -- NEW_OUTPUT_DIR --mixed-direct
+```
+
+This separate control uses an explicitly declared curved contact and a
+second separated glass shell. It does not enable the punctual scout or
+rewrite optical shadow intent. Ordinary surface lighting uses both a
+rectangle and a point source. On the declared support, the physical
+finite-light displacement and the visibility ray both account for the
+split origin, rather than forming a segment from the high part alone.
+The control renders a nonzero response with each source isolated, a
+different response when changing the reference immersed conductor,
+and a byte-identical combined EXR after reversing the capture. Radeon
+and software Vulkan both report 546 positive RGB channel samples.
+Adding a crossing at the other shell or enabling a punctual-through-glass
+shadow intent still refuses. This is not a proof of full Opus or of
+matching immersed and exterior conductor appearance.

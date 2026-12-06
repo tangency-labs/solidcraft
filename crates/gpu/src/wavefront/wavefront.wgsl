@@ -2160,7 +2160,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if ggx==0.0 {ray.weight=vec4(incoming_weight*albedo,1);}
     var to_scene=ray.hit.xyz+ng*(4.0*EPS);
     let exterior_contact=curved_contact_slot();
-    if exterior_contact<50u && t.a.w==camera.optical[exterior_contact].planes[4].x {
+    let on_contact_support=exterior_contact<50u && t.a.w==camera.optical[exterior_contact].planes[4].x;
+    if on_contact_support {
         // A genuine glass-to-air gap can be smaller than the general
         // opaque offset. Keep this certified support on its own plane;
         // advancing by an epsilon could teleport a ray inside the glass.
@@ -2223,7 +2224,10 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         }
-        let delta=destination.xyz-ray.hit.xyz;
+        // The visibility traversal starts at the split origin. Form its
+        // physical displacement without rounding that origin back to one word.
+        let segment=(destination.xyz-to_scene)-ray.transport_low.xyz;
+        let delta=select(destination.xyz-ray.hit.xyz,segment,on_contact_support);
         let r2=dot(delta,delta);
         if destination.w>0.0 && r2>64.0*EPS*EPS && any(light.rgb.xyz>vec3<f32>(0)) {
             let omega=delta*inverseSqrt(r2);
@@ -2246,7 +2250,6 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 // Inverse selection PMF. Rectangles are non-geometric emitters
                 // sampled only here; no overlap with BRDF sampling of the emitter.
-                let segment=destination.xyz-to_scene;
                 let end=length(segment);
                 if end>2.0*EPS {
                     ray.shadow_segment=vec4(segment/end,end-EPS);

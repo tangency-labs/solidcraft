@@ -124,9 +124,10 @@ fn body(name: &str, faces: Vec<[Vec3; 3]>, finish: OpaqueSurface, glass: bool) -
 }
 fn main() -> R<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if !matches!(args.len(), 1 | 3 | 4) {
+    let mixed = args.len() == 2 && args[1] == "--mixed-direct";
+    if !(matches!(args.len(), 1 | 3 | 4) || mixed) {
         return Err(
-            "usage: penumbra_tiled_curved_contact OUT_DIR [GLASS_PACKET SUPPORT_PACKET [SAVED_SETUP_RECTANGLES_ONLY]]".into(),
+            "usage: penumbra_tiled_curved_contact OUT_DIR [--mixed-direct | GLASS_PACKET SUPPORT_PACKET [SAVED_SETUP_RECTANGLES_ONLY]]".into(),
         );
     }
     let out = Path::new(&args[0]);
@@ -300,6 +301,124 @@ fn main() -> R<()> {
     }
     if let Ok(height) = std::env::var("PEN_CONTACT_FIXTURE_HEIGHT") {
         r.height = height.parse()?;
+    }
+    if mixed {
+        let shift = Vec3::new(54., 0., 0.);
+        let decoy = body(
+            "Separated glass",
+            rounded_shell()
+                .into_iter()
+                .map(|t| t.map(|p| p + shift))
+                .collect(),
+            g.surface.ok_or("missing glass finish")?,
+            true,
+        )?;
+        let mut both = scene(false);
+        both.meshes.insert(0, decoy);
+        both.bounds = both
+            .meshes
+            .iter()
+            .fold(solidcraft_geom::Aabb3::EMPTY, |b, m| {
+                b.union(&m.mesh.bounds())
+            });
+        let mut second_pair = both.clone();
+        let other_support = body(
+            "Unnominated support",
+            box_faces()
+                .into_iter()
+                .map(|t| t.map(|p| p + shift))
+                .collect(),
+            bulk,
+            false,
+        )?;
+        second_pair.bounds = second_pair.bounds.union(&other_support.mesh.bounds());
+        second_pair.meshes.push(other_support);
+
+        let mut rig = serde_json::to_value(opt)?;
+        rig["lighting"] = json!({
+            "environment":[0,0,0],
+            "area_lights":[{"center":[-36.,-18.,49.],"u":[8.,0.,0.],"v":[0.,-7.,0.],"radiance":[19.,9.,5.]}],
+            "punctual_lights":[{"position_mm":[-31.,24.,47.],"color":[0.7,0.8,1.],
+                 "intensity":32.,"reference_distance_mm":32.,"minimum_distance_mm":0.1}]
+        });
+        let both_lights: JobOptions = serde_json::from_value(rig.clone())?;
+        let refusal = test
+            .prepare_submission(
+                second_pair,
+                r.clone(),
+                both_lights,
+                None,
+                CancelToken::default(),
+            )
+            .err()
+            .ok_or("unnominated contact was accepted")?;
+        assert!(
+            refusal.message.contains("touching or overlapping"),
+            "{refusal}"
+        );
+        let mut flagged = both.clone();
+        let t = flagged.meshes[1]
+            .transmission
+            .ok_or("lost nominated glass")?;
+        flagged.meshes[1].transmission = Some(t.with_shadow_transmission(true));
+        let refusal = test
+            .prepare_submission(
+                flagged,
+                r.clone(),
+                both_lights,
+                None,
+                CancelToken::default(),
+            )
+            .err()
+            .ok_or("authored glass-to-punctual shadow silently approximated")?;
+        assert!(refusal.message.contains("point/spot"), "{refusal}");
+        let combined = render(&test, 60, "mixed", both.clone(), &r, both_lights)?;
+        let mut reversed = both.clone();
+        reversed.meshes.reverse();
+        assert_eq!(
+            combined,
+            render(&test, 61, "mixed-reversed", reversed, &r, both_lights)?
+        );
+        let stride = 8 + r.width as usize * 16;
+        let positive = |exr: &[u8]| {
+            exr[exr.len() - stride * r.height as usize..]
+                .chunks_exact(stride)
+                .map(|row| {
+                    row[8 + r.width as usize * 4..]
+                        .chunks_exact(4)
+                        .filter(|v| f32::from_le_bytes((*v).try_into().unwrap()) > 0.)
+                        .count()
+                })
+                .sum::<usize>()
+        };
+        for (i, key) in ["area_lights", "punctual_lights"].into_iter().enumerate() {
+            let mut arm = rig.clone();
+            arm["lighting"][key] = json!([]);
+            let isolated = render(
+                &test,
+                62 + i as u64,
+                &format!("mixed-without-{key}"),
+                both.clone(),
+                &r,
+                serde_json::from_value(arm)?,
+            )?;
+            assert!(
+                positive(&isolated) > 0,
+                "source remaining without {key} lit no pixels"
+            );
+            assert_ne!(combined, isolated, "mixed rig did not exercise {key}");
+        }
+        let alternate = render(&different, 64, "mixed-index-control", both, &r, both_lights)?;
+        assert_ne!(
+            combined, alternate,
+            "no immersed conductor response in mixed rig"
+        );
+        let covered = positive(&combined);
+        assert!(covered > 0);
+        println!(
+            "MIXED_DIRECT_TILED_CONTACT positive RGB channel samples {covered}; reversed identical, second pair refused"
+        );
+        return Ok(());
     }
     let exact = render(&test, 1, "contact", scene(false), &r, opt)?;
     let reverse = render(&test, 2, "reversed", scene(true), &r, opt)?;
