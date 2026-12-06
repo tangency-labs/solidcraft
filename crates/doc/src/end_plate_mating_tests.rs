@@ -861,3 +861,47 @@ fn beside_a_plate_with_nothing_in_reach_lies_nothing() {
     let fid = doc.add_feature(kind, None).unwrap();
     assert!(beside(&doc, &st, doc.feature(fid).unwrap(), &fr, 0.0, [-40.0, -40.0, 40.0, 40.0], 10.0).is_empty());
 }
+
+/// Connector `fid`'s plate and holes, changed by `change`.
+fn change_type(doc: &mut Document, fid: u64, change: impl FnOnce(&mut Plate, &mut Vec<Hole>)) {
+    let Some(FeatureKind::FrameEndPlate { plate, holes, .. }) = doc.feature_mut(fid).map(|f| &mut f.kind) else { panic!() };
+    change(plate, holes);
+}
+
+#[test]
+fn a_wall_scan_is_given_again_for_the_same_body_and_query_and_asked_again_when_either_changes() {
+    let (mut doc, st) = beam_onto_column(500.0, turned());
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let fid = add_connector(&mut doc, &st, vec![end], rect(-60.0, 60.0, -60.0, 60.0, 10.0), vec![hole(0.0, 30.0), hole(50.0, 30.0)]);
+    let mut model = crate::Model::new();
+    let report = |model: &mut crate::Model, doc: &Document| {
+        model.evaluate(doc);
+        let r = model.result(fid).unwrap();
+        assert!(r.error.is_none(), "{:?}", r.error);
+        (r.state.mating_report(fid).unwrap().clone(), model.state_before(fid).body("C").unwrap().body.clone())
+    };
+    WALL_SCANS.set(0);
+    let (first, column) = report(&mut model, &doc);
+    assert_eq!(WALL_SCANS.get(), 1);
+    // A thicker inward plate asks the same of the very same column: given again.
+    change_type(&mut doc, fid, |p, _| p.thickness = e("12"));
+    let (thicker, same) = report(&mut model, &doc);
+    assert!(same.same_shape(&column));
+    assert_eq!(WALL_SCANS.get(), 1);
+    assert_eq!((&thicker.kinds, &thicker.lines), (&first.kinds, &first.lines));
+    // Another model builds the column afresh: another body, scanned again, to the same report.
+    let (fresh, other) = report(&mut crate::Model::new(), &doc);
+    assert!(!other.same_shape(&column));
+    assert_eq!(WALL_SCANS.get(), 2);
+    assert_eq!((&fresh.kinds, &fresh.lines), (&first.kinds, &first.lines));
+    // A hole moved asks something else: scanned again.
+    change_type(&mut doc, fid, |_, h| h[1] = hole(45.0, 30.0));
+    let (moved, _) = report(&mut model, &doc);
+    assert_eq!(WALL_SCANS.get(), 3);
+    assert_eq!(moved.kinds.len(), 1);
+    // The editor's scan lines: asked once, then given again.
+    let lines = moved.scanned(0).unwrap();
+    assert_eq!(WALL_SCANS.get(), 4);
+    assert_eq!(moved.scanned(0).unwrap(), lines);
+    assert_eq!(WALL_SCANS.get(), 4);
+}

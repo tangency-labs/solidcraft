@@ -490,7 +490,7 @@ impl MatingReport {
         }
         let flip = |q: [f64; 2]| [q[0] * src.hand, q[1]];
         let q = WallQuery { points: Vec::new(), lines: lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(), ..src.query.clone() };
-        let scan = kernel::probe::probe(&src.body, "wall scan", |p| p.wall_scan(&q)).ok()??;
+        let (_, scan) = scan_wall(&src.body, &q)?;
         let lines: Vec<(([f64; 2], [f64; 2]), Vec<WallRun>)> = lines.into_iter().zip(scan.lines).collect();
         let rough = non_flat(&lines);
         let holes = kind
@@ -954,7 +954,7 @@ fn read_end(
         points: ask.points.iter().map(|&p| flip(p)).collect(),
         lines: ask.lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(),
     };
-    let Ok((tol, Some(scan))) = kernel::probe::probe(&b.body, "wall scan", |p| (p.zone_tolerance(), p.wall_scan(&q))) else {
+    let Some((tol, scan)) = scan_wall(&b.body, &q) else {
         return Outcome::Refused;
     };
     let outline = loops(&regions);
@@ -972,6 +972,39 @@ fn read_end(
     let depths = ask.holes.iter().map(|range| hole_depth(&scan, range, tol).0).collect();
     let face_at = outer.origin + n * face.gap;
     Outcome::Read(Box::new(Read { number: 0, label, face, outline, scan, tol, source, axis: n, slots, face_at, depths, through: Vec::new() }))
+}
+
+/// The most wall scans [`scan_wall`] keeps.
+const SCANS_KEPT: usize = 16;
+
+/// The wall scans asked lately: of the very same body (shared, not just equal) for the very same
+/// query, with the body's zone tolerance.
+#[allow(clippy::type_complexity)]
+static SCANS: std::sync::Mutex<crate::end_plate::Recent<(kernel::Body, WallQuery), (f64, WallScan)>> =
+    std::sync::Mutex::new(crate::end_plate::Recent::new(SCANS_KEPT));
+
+#[cfg(test)]
+thread_local! {
+    /// How many wall scans [`scan_wall`] has asked the kernel for (not given again) on this thread.
+    static WALL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `body`'s wall scan for `q` and the body's zone tolerance; `None` when the kernel refuses it.
+/// A scan of the very same body for the very same query is given again ([`SCANS_KEPT`]): an
+/// edit evaluates the connector again with its mating body unchanged, and the editor asks for
+/// the same scan lines with every preview.
+fn scan_wall(body: &kernel::Body, q: &WallQuery) -> Option<(f64, WallScan)> {
+    let kept = |k: &(kernel::Body, WallQuery)| k.0.same_shape(body) && k.1 == *q;
+    if let Some(found) = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(kept) {
+        return Some(found);
+    }
+    let Ok((tol, Some(scan))) = kernel::probe::probe(body, "wall scan", |p| (p.zone_tolerance(), p.wall_scan(q))) else {
+        return None;
+    };
+    #[cfg(test)]
+    WALL_SCANS.set(WALL_SCANS.get() + 1);
+    SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put((body.clone(), q.clone()), (tol, scan.clone()));
+    Some((tol, scan))
 }
 
 /// The kind's label: the mating body's library profile and the face's role (`I-Beam 200x200x8
