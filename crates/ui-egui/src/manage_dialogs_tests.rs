@@ -1384,6 +1384,106 @@ fn configurations_as_columns_swap_the_table_and_its_keys() {
     h.frames(3);
     assert!(scenario::rect_of("dialog:table:configuration_table:viewport").is_some(), "and switched back");
 }
+
+/// In Configurations-as-columns mode, the top bar converts "+ Add column" to "+ Add row",
+/// places a frozen "+" button in the top-right header corner behind a vertical divider so
+/// scrolling configuration columns reveal from its left, and the empty Configuration rules
+/// table keeps a left margin on "No matching rows." aligned with its headers.
+#[test]
+fn configurations_as_columns_top_bar_and_empty_rules_margin() {
+    let mut h = configuration_cells();
+    let t = solidcraft_theme::Tokens::get();
+    // Default mode: "+ Add column" on the top bar, "+ Add configuration" below the table.
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_some());
+    assert!(scenario::rect_of("dialog:menu:Add Row").is_none());
+    let bottom_add = scenario::rect_of("dialog:table:configuration_table:add").unwrap();
+    let col_btn = scenario::rect_of("dialog:menu:Add Column").unwrap();
+    assert!(bottom_add.top() > col_btn.bottom(), "Add configuration sits below the table in rows mode");
+
+    // Empty Configuration rules table: "No matching rows." aligns with the first column header.
+    let rules_vp = scenario::rect_of("dialog:table:configuration_rules:viewport").unwrap();
+    let rules_header = scenario::rect_of("dialog:column:configuration_rules:Enabled").unwrap();
+    let rules_note = scenario::rect_of("dialog:note:configuration_rules").unwrap();
+    assert!(
+        rules_note.left() >= rules_vp.left() + t.space_12 - 1.0,
+        "No matching rows should not touch the left edge: note={rules_note:?}, viewport={rules_vp:?}"
+    );
+    assert!(
+        (rules_note.left() - rules_header.left()).abs() <= 1.0,
+        "No matching rows should line up with the Enabled header: note={rules_note:?}, header={rules_header:?}"
+    );
+
+    // Switch to Configurations as columns.
+    let toggle_before = scenario::handle_at("config:as_columns").unwrap();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_none(), "Add column is replaced in columns mode");
+    let row_btn = scenario::rect_of("dialog:menu:Add Row").unwrap();
+    let toggle_after = scenario::handle_at("config:as_columns").unwrap();
+    assert!(
+        (row_btn.width() - col_btn.width()).abs() <= 0.5 && (toggle_after.x - toggle_before.x).abs() <= 0.5,
+        "Configurations as columns checkbox stays put when Add column becomes Add row: col={col_btn:?}, row={row_btn:?}, toggle={toggle_before:?}->{toggle_after:?}"
+    );
+    let plus_btn = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let table_vp = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    let divider = scenario::rect_of("dialog:table:configuration_table_swapped:frozen_right_divider").unwrap();
+    let first_col = scenario::rect_of("dialog:column:configuration_table_swapped:Default").unwrap();
+    assert!(
+        (plus_btn.center().y - first_col.center().y).abs() <= 2.0,
+        "+ button sits in the swapped table header row: plus={plus_btn:?}, header={first_col:?}"
+    );
+    assert!(
+        plus_btn.right() <= table_vp.right() && plus_btn.right() >= table_vp.right() - t.space_16,
+        "+ button is pinned in the top-right corner of the table: plus={plus_btn:?}, table={table_vp:?}"
+    );
+    assert!(divider.left() < plus_btn.left(), "vertical divider separates scrollable columns from +");
+
+    // Clicking "+ Add row" opens the same filtered menu; clicking "+" adds a configuration column
+    // and keeps "+" frozen at the right edge even when columns overflow and scroll sideways.
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Row"}})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at("dialog:menu:Add Row:filter").is_some(), "Add row opens the filterable item menu");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    let before = h.app.session.doc.configs.rows.len();
+    for _ in 0..4 {
+        h.step(&json!({"click":{"handle":"dialog:table:configuration_table_swapped:add"}})).unwrap();
+        h.frames(3);
+    }
+    assert_eq!(h.app.session.doc.configs.rows.len(), before + 4, "+ in the header adds configurations");
+    let plus_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let vp_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    assert!(
+        plus_overflow.right() <= vp_overflow.right() && (plus_overflow.right() - plus_btn.right()).abs() <= 2.0,
+        "+ stays frozen at the right edge when columns overflow: before={plus_btn:?}, overflow={plus_overflow:?}, vp={vp_overflow:?}"
+    );
+}
+
+/// Clicking the header "+" button in the same frame as leaving an edited parameter cell commits
+/// the pending edit before copying the active configuration into the new one.
+#[test]
+fn swapped_plus_button_copies_pending_same_frame_cell_edit() {
+    let mut h = configuration_cells();
+    let active = h.app.session.doc.configs.rows[0].name.clone();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    // Focus Default's width cell and type a new value without pressing Enter so the draft is still pending.
+    h.run(&json!([{"click":{"handle":format!("config:cell:{active}:param:width")}}, {"key":"A","cmd":true}, {"text":"55 mm"}, {"frames":1}]))
+        .unwrap();
+    let plus = scenario::handle_at("dialog:table:configuration_table_swapped:add").unwrap();
+    let before_count = h.app.session.doc.configs.rows.len();
+    // Same-frame press + release on "+": value_cell commits "55 mm" before config.row copies active.
+    h.frame_with(vec![
+        egui::Event::PointerMoved(plus),
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frames(2);
+    assert_eq!(h.app.session.doc.configs.rows.len(), before_count + 1, "+ added a configuration");
+    let created = h.app.session.doc.configs.rows.last().unwrap().name.clone();
+    assert_eq!(config_cell(&h, &active, 0), "55 mm", "active configuration committed its draft");
+    assert_eq!(config_cell(&h, &created, 0), "55 mm", "copied configuration includes the pending same-frame edit");
+}
 #[test]
 fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = Harness::new();

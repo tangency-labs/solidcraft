@@ -4251,12 +4251,18 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.remove("name");
     }
     trial.pattern_edit = Some(id);
+    // A fillet or chamfer is built once, in place, by the trial's evaluation below: its
+    // constructor only makes the feature (its picks are read from the model before it), instead
+    // of also building a temporary copy that is thrown away (the round built twice per edit).
+    let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer");
+    trial.construct_only = blend;
     let r = {
         // Offset Plane has no parameter mapping in `frames::map_local`: its constructor maps
         // the complete definition, or captures a face directly in the authoring frame.
         let _world = (spec.id == "construct.plane.offset").then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
+    trial.construct_only = false;
     trial.pattern_edit = None;
     let r = r?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
@@ -4502,14 +4508,40 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
     super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
+    // What the blend's own build alone computed, reported with the rest (#5694).
+    let mut built_alone = 0;
+    let mut blend_warning = None;
+    if blend {
+        // The blend first, alone, with the marker just past it, as its constructor's build was:
+        // the edit's check, also where the history marker is before the feature (a window's edit
+        // rolls back to it), and a refused edit returns before the features after it are built
+        // for nothing. Its result is kept (the shared cache), so the evaluation that shows the
+        // edit takes it instead of building the round again.
+        let marker = trial.doc.marker;
+        if let Some(place) = trial.doc.feature_index(id).map(|index| index.saturating_add(1)) {
+            trial.doc_mut().marker = Some(place);
+            trial.refresh();
+            built_alone = trial.model.last_recomputed;
+            trial.doc_mut().marker = marker;
+            if let Some(res) = trial.model.result(id) {
+                if let Some(e) = res.error.clone() {
+                    return Err(EngineError::of_feature(res, e));
+                }
+                blend_warning = res.warning.clone();
+            }
+        }
+    }
     trial.refresh();
-    if let Some(e) = trial.model.result(id).and_then(|r| r.error.clone()) {
-        return Err(EngineError::Other(e));
+    if let Some(res) = trial.model.result(id)
+        && let Some(e) = res.error.clone()
+    {
+        // A blend's only build is this one: its failure is the constructor's, with its code.
+        return Err(if blend { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).
-    let rebuilt = trial.model.last_recomputed;
+    let rebuilt = built_alone + trial.model.last_recomputed;
     let reused = trial.model.last_restored;
     let original_ids: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|feature| feature.id).collect();
     let added_ids: std::collections::BTreeSet<u64> =
@@ -4575,6 +4607,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         built.doc_mut().marker = None;
         built.refresh();
         built.model.result(id).and_then(|r| r.warning.clone())
+    } else if rolled_back && blend {
+        // (its constructor built nothing: the warning its own build met at its place)
+        blend_warning
     } else if rolled_back {
         r.get("warning").and_then(Value::as_str).map(str::to_string)
     } else {

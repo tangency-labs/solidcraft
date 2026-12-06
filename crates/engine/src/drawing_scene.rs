@@ -563,13 +563,29 @@ pub struct LineHit {
 /// can't be drawn, or isn't in the scene, has no lines. A view of another configuration evaluates a
 /// copy of the design; the design is unchanged.
 pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, true)
+}
+
+/// [`line_at`] as the sheet shows it now, drawing nothing: a view out of date has no lines until
+/// the provider has drawn it beside the window. For a pick that follows the pointer, which must
+/// not draw a view on the window's thread each time the pointer moves.
+pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, false)
+}
+
+/// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
+fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
     let d = s.drawing(CMD)?.clone();
-    extract(s, sheet)?;
-    settle(s, &d);
-    let answer = extract(s, sheet)?;
+    let answer = if draw {
+        extract(s, sheet)?;
+        settle(s, &d);
+        extract(s, sheet)?
+    } else {
+        extract(s, sheet)?
+    };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    if !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
@@ -1898,16 +1914,21 @@ fn drawn_notes(
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
-        // A hardware callout says what its hole's record says now; lost, it keeps the text it had.
-        let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
-            d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
-        });
+        let text = note_text(s, d, note, tree);
         let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_note_paper::note_group(note, &text, &tips, LineKind::Thin.width_mm(group), lettering);
         DrawnDimension { group: Some(Arc::new(paper.group)), fonts: paper.fonts, why: paper.why, pending: paper.pending, ..base }
     };
     notes.iter().enumerate().map(|(at, note)| one(at, note, &mut tree)).collect()
+}
+
+/// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
+/// record says now (lost, the text it had); any other note its content, its fields read for its sheet.
+fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
+    crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
+        d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
+    })
 }
 
 /// `balloons`, each on its view (`frame`, as [`draw_dimensions`] gives it), read once, their edges
@@ -1987,22 +2008,40 @@ struct SheetText {
     why: Option<String>,
 }
 
-/// The note `params` (as `drawing.note.add` takes them, on a sheet) would add, alone on its sheet
-/// and drawn exactly as the sheet will draw it once placed: the same group, in the drawing's
-/// lettering, at its paper size. Added on a copy of the session, so nothing is added and no undo
-/// step made. What the Note tool previews while the note follows the pointer.
+/// The note `params` (as `drawing.note.add` takes them, on a sheet, a view, an edge or a corner)
+/// would add, alone on its sheet and drawn exactly as the sheet will draw it once placed: the same
+/// group, in the drawing's lettering, at its paper size. A note on a sheet is set as the sheet sets
+/// its text ([`sheet_texts`]). One on a view is read as the sheet reads it and laid out by the one
+/// function `drawing.note.inspect` lays it out by ([`crate::cmd::note_alone_on_view`]): through its
+/// view's frame, its leaders ending where they point now, moved to the view's centre. Refused as the
+/// add refuses it, or in the sheet's words when its view isn't drawn or its text waits for a font.
+/// Added on a copy of the session, so nothing is added and no undo step made. What the Note tool
+/// previews while the note follows the pointer.
 pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Scene> {
     const ADD: &str = "drawing.note.add";
     let mut copy = s.scratch();
     let reply = copy.execute(ADD, params)?;
     let id = reply["note"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the note wasn't added"))?;
     let d = copy.drawing(ADD)?.clone();
-    let Some(Anchor::Sheet(sheet)) = d.notes.by_id(id).map(|note| note.anchor.clone()) else {
-        return Err(bad(ADD, "only a note on a sheet is previewed"));
-    };
-    let size = sheet_of(&d, sheet)?.sheet.size_mm().map_err(|e| bad(ADD, e.to_string()))?;
-    let lettering = Lettering::of(&copy, &d);
-    let (texts, _) = sheet_texts(&copy, &d, sheet, &lettering, false);
+    let note = d.notes.by_id(id).ok_or_else(|| bad(ADD, "the note wasn't added"))?;
+    if let Anchor::Sheet(sheet) = note.anchor {
+        return sheet_note_preview(&copy, &d, sheet, id);
+    }
+    let view = note.anchor.view().ok_or_else(|| bad(ADD, "the note is on no sheet and no view"))?;
+    // Read as the sheet reads a note on a view ([`drawn_notes`]), on the copy it was added to.
+    let read = ViewSessions::new(&copy).read_on(&d, &[(id, view)], Document::resolve_notes).map_err(|e| bad(ADD, e.to_string()))?;
+    let resolved = read.into_iter().next().ok_or_else(|| bad(ADD, "the note wasn't read"))?;
+    let state = copy.model.state();
+    let text = note_text(&copy, &d, note, &mut Tree::new(&copy.doc, &state));
+    crate::cmd::note_alone_on_view(&copy, &d, note, &resolved, &text, view).map(|(.., scene)| scene).map_err(|why| bad(ADD, why))
+}
+
+/// [`note_preview_scene`] for note `id` of `d`, on sheet `sheet`, on `copy`, the session it was added to.
+fn sheet_note_preview(copy: &Session, d: &Drawing, sheet: u64, id: u64) -> Result<Scene> {
+    const ADD: &str = "drawing.note.add";
+    let size = sheet_of(d, sheet)?.sheet.size_mm().map_err(|e| bad(ADD, e.to_string()))?;
+    let lettering = Lettering::of(copy, d);
+    let (texts, _) = sheet_texts(copy, d, sheet, &lettering, false);
     let text = texts.into_iter().find(|text| text.object == id).ok_or_else(|| bad(ADD, "the note wasn't drawn"))?;
     let mut scene = Scene::new(size, vec![text.group]);
     scene.add_fonts(text.fonts);
@@ -2641,14 +2680,14 @@ fn banded(of: DrawnFor) -> impl Fn(SheetObject) -> (u8, SheetObject) {
     move |object| (object.kind.band(of), object)
 }
 
+fn is_iso_a_sheet(record: &Sheet) -> bool {
+    matches!(record.sheet.size, SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5))
+}
+
 /// On ISO A-size sheets, the projection symbol's centre lines use the sheet's line group, falling
 /// back to the drawing's group.
 fn projection_symbol_line_group(record: &Sheet, drawing_group: LineGroup) -> Option<LineGroup> {
-    let iso = matches!(
-        record.sheet.size,
-        SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5)
-    );
-    iso.then_some(record.line_group.unwrap_or(drawing_group))
+    is_iso_a_sheet(record).then_some(record.line_group.unwrap_or(drawing_group))
 }
 
 /// The scene of sheet `record`: its border, then `images`, then each of `views` (its id, centre and

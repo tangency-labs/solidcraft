@@ -237,6 +237,28 @@ fn reach_of(b: &Body) -> Result<f64> {
     Ok(lo.iter().zip(hi).map(|(a, b)| b - a).sum::<f64>())
 }
 
+/// How far the part `below` lies under the hole of the top part whose record face `wall` the user
+/// picked: from the hole's rim at its bottom face, down the hole's way, to the first face of `below`
+/// met, by the kernel's exact ray, as [`plug_weld`] finds its floor. `None` where no loop of the hole
+/// has `below` under it. Both parts are read, never changed.
+///
+/// # Errors
+/// [`PlugRefusal::Invalid`] for a face the top part does not have; the other [`PlugRefusal`]s where
+/// the face is of no hole the weld takes; the errors of the kernel calls otherwise.
+pub fn gap_below(top: &Body, below: &Body, wall: usize) -> Result<Option<f64>> {
+    if wall >= top.face_count() {
+        return Err(PlugRefusal::Invalid("a face the top part does not have"));
+    }
+    let tol = profiles::zone_tolerance()?;
+    let hole = match find_hole(top, below, wall, tol) {
+        Ok(hole) => hole,
+        // no loop of the hole with `below` under it
+        Err(PlugRefusal::NotAHole { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(hits_below(below, hole.at, hole.up, tol)?.first().map(|h| h.distance))
+}
+
 /// The weld that fills the hole of the top part whose record face `wall` the user picked (any face
 /// of the hole), down to the part below, in `style`. Both parts are read, never changed.
 ///

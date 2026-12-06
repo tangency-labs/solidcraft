@@ -121,6 +121,10 @@ pub struct WeldSettings {
     pub different_halves: bool,
     pub field_weld: bool,
     pub all_around: bool,
+    /// The user keeps the all-around mark off: a weld that runs closed round its joint does not get
+    /// it by itself ([`crate::weld_build::build_record`], T326). Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_around_kept_off: bool,
     pub passes_shown: bool,
     /// The pass layout shown when `passes_shown` is on: passes per layer, root first (none: one
     /// pass). Fillet, butt, edge, plug and surfacing welds only ([`crate::weld_passes`]).
@@ -166,6 +170,15 @@ pub struct WeldSettings {
     /// Left out of the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stretch: Option<[f64; 2]>,
+    /// Which run of its two faces the weld lies along, where they meet in more than one (a wall's
+    /// edge crossing a hole in the face it stands on): `[place, runs]`, its place among those runs,
+    /// counted from 0 in the order [`crate::weld_joints::find_joints`] gives them, which each
+    /// part's own edges fix, so it holds as the parts move (T216), and how many runs there were.
+    /// The weld is refused when the faces no longer meet in that many runs, so a run that is gone
+    /// never moves it onto another (until it names its run with its faces, T306). None where the
+    /// faces meet once. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact: Option<[usize; 2]>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -193,6 +206,7 @@ impl Default for WeldSettings {
             different_halves: false,
             field_weld: false,
             all_around: false,
+            all_around_kept_off: false,
             passes_shown: false,
             passes: Vec::new(),
             penetration_shown: false,
@@ -212,6 +226,7 @@ impl Default for WeldSettings {
             filler: None,
             plain_texture: false,
             stretch: None,
+            contact: None,
         }
     }
 }

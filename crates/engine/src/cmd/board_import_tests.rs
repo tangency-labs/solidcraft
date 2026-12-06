@@ -586,6 +586,26 @@ fn a_kicad_board_is_inserted_and_linked_to_its_file() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
 }
 
+/// A board's thickness reads the same with the parameter check on and off, and the check names the
+/// bound a board has rather than a set of files' (#26309): more than 0 and at most 1000 mm, a set
+/// taking at most 20 in the same words.
+#[test]
+fn a_board_thickness_past_a_metre_reads_the_same_with_the_check_on_and_off() {
+    use crate::schema::ParamCheck;
+    let error = |level: ParamCheck| {
+        let mut s = Session { param_check: level, ..Session::default() };
+        s.execute("file.insert_gerber", &json!({"set": "amp.kicad_pcb", "thickness": 1001})).err().map(|e| e.to_string())
+    };
+    let off = error(ParamCheck::Off).expect("1001 mm is refused");
+    assert!(off.contains("at most 1000") && off.contains("at most 20"), "{off}");
+    assert_eq!(error(ParamCheck::Strict).as_deref(), Some(off.as_str()));
+    // A board the thickness a set of files may not take is not refused by the check: the handler
+    // reads the board and finds no such file.
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let too_thick_for_a_set = s.execute("file.insert_gerber", &json!({"set": "amp.kicad_pcb", "thickness": 25})).err().map(|e| e.to_string());
+    assert!(too_thick_for_a_set.as_deref().is_some_and(|e| !e.contains("thickness")), "{too_thick_for_a_set:?}");
+}
+
 /// The board's own options are `doc.open`'s, and a board takes none of the fabrication keys: those
 /// name files the board already holds.
 #[test]
