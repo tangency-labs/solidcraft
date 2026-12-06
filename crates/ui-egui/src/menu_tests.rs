@@ -110,6 +110,24 @@ fn empty_space_offers_view_items_and_greys_out_undo() {
     assert!(!app.origin_shown());
 }
 
+/// Measure sits at the top level of the empty-space menu too (#27137), as it does on a face or
+/// an edge: it opens Measure, which asks for what to measure, one right-click away.
+#[test]
+fn the_empty_space_menu_offers_measure() {
+    let mut app = sample_app();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let measure = find(&items, "Measure");
+    assert_eq!(measure.id, "inspect.measure");
+    assert!(measure.enabled, "Measure is offered on empty space");
+    // Beside the modelling entries it joins: after Fillet, before Undo.
+    let at = |label: &str| items.iter().position(|i| i.label == label).unwrap_or_else(|| panic!("no `{label}`"));
+    assert!(at("Fillet") < at("Measure") && at("Measure") < at("Undo"), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    // A plane under the cursor gets this same menu (#3032), so it offers Measure too.
+    app.menu.plane = Some("XY".into());
+    let on_plane = context_menu::items(&app, &Target::Viewport);
+    assert!(on_plane.iter().any(|i| i.id == "inspect.measure"), "a plane under the cursor offers Measure too");
+}
+
 #[test]
 fn appearance_browser_action_targets_the_clicked_body() {
     let mut app = sample_app();
