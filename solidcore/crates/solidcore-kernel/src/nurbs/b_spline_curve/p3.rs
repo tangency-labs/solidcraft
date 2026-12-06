@@ -1196,7 +1196,8 @@ const ENCLOSED_PIECES: usize = 8;
 /// curvature `|C'|^3 / |C' x C''|` at least that distance cubed over the largest length of
 /// the box of `C' x C''`. A piece whose bounds do not clear `speed_goal` and `radius_goal` is
 /// halved, up to [`ENCLOSED_PIECES`] pieces a span. `None` when the curve has no NURBS data,
-/// an enclosure fails, or a piece's speed is not proved positive: the searches then run.
+/// a degree the searches cannot take, an enclosure fails, or a piece's speed is not proved
+/// positive: the searches then run.
 fn enclosed_bounds(
     curve: &BSplineCurve,
     domain: &Extent1d,
@@ -1206,6 +1207,11 @@ fn enclosed_bounds(
     use crate::blend::fillet_section::certificate::{curve_derivs_over_centred, NurbsCurve};
     use crate::blend::fillet_section::interval::Ivl;
     let cn = NurbsCurve::of(curve).ok()?;
+    // a degree the searches cannot take (their Bezier segments, `sm_CreateBezSegments`) fails
+    // the tests as the fork does (issue_2009): the searches run and fail
+    if cn.p >= crate::nurbs::nurbs_crv::MAX_DEGREE {
+        return None;
+    }
     let (lo, hi) = (domain.min(), domain.max());
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return None;
