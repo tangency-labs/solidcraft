@@ -934,10 +934,9 @@ fn a_closed_intersection_refuses_unproved_loop_coverage() {
             .map(|failure| failure.message.as_str())
             .chain(read.solids.iter().flat_map(|part| part.notes.iter().map(String::as_str)))
             .collect::<Vec<_>>();
-        assert!(
-            messages.iter().any(|msg| msg.contains("coverage of the closed intersection") && msg.contains("could not be proved")),
-            "{messages:?}"
-        );
+        // Unproved coverage builds no arc from the loops: the edge goes to the kernel trace, as
+        // on main, and its refusal names the edge whose faces do not meet along it.
+        assert!(messages.iter().any(|msg| msg.contains("an edge with no curve whose faces do not meet along it")), "{messages:?}");
     }
 }
 
