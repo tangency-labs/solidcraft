@@ -374,6 +374,40 @@ fn slider_releases_the_last_live_value_even_without_a_snapshot_update() {
 }
 
 #[test]
+fn a_slider_hidden_mid_drag_commits_its_last_live_value() {
+    let mut test = Test::new(number("on_release"));
+    test.d.root.hints.continuous = Some(Continuous(true));
+    test.frame(vec![]);
+    let rect = solidcraft_ui_registry::rect_of("intent:test").unwrap();
+    let from = egui::pos2(rect.left() + rect.width() * 0.3, rect.center().y);
+    let to = egui::pos2(rect.left() + rect.width() * 0.7, rect.center().y);
+    test.frame(pointer(from, true));
+    test.frame(vec![egui::Event::PointerMoved(to)]);
+    let live = test.intents().into_iter().rfind(|i| i.phase == Phase::Live).unwrap().act;
+    let NodeKind::Value(value) = &mut test.d.root.kind else { panic!("value fixture") };
+    value.availability = Availability::Hidden;
+    test.frame(vec![]);
+    let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(_))).collect();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].act, live);
+}
+
+#[test]
+fn drafts_accept_the_kits_number_spellings_exactly() {
+    let ctx = context();
+    let value = |ty: Value, data: Value| -> ValueNode {
+        serde_json::from_value(json!({"label":null,"ty":ty,"value":data,"revision":0,"availability":"enabled","commit":"on_submit"})).unwrap()
+    };
+    let integer = value(json!({"integer":{"min":null,"max":null}}), json!({"integer":0}));
+    assert_eq!(values::parse(&ctx, &integer, "\u{2212}12"), Some(ValueData::Integer(-12)));
+    assert_eq!(values::parse(&ctx, &integer, "1 000"), Some(ValueData::Integer(1000)));
+    assert_eq!(values::parse(&ctx, &integer, "9007199254740993"), Some(ValueData::Integer(9_007_199_254_740_993)));
+    assert_eq!(values::parse(&ctx, &integer, "1.5"), None);
+    let length = value(json!("length"), json!({"length":0.0}));
+    assert_eq!(values::parse(&ctx, &length, "2,5"), Some(ValueData::Length(2.5)));
+}
+
+#[test]
 fn blur_submits_the_focused_field() {
     let mut test =
         Test::new(json!({"focus_scope":{"children":[{"id":"test/depth","kind":number("on_submit")},{"id":"test/apply","kind":action()}]}}));
