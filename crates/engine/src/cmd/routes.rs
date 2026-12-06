@@ -233,19 +233,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let od = radius(params.od, cmd, "`od`")?;
     let anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
     let count = anchors.len();
-    // The route's id comes from the routes alone, not the document's shared counter: a
-    // route edit between keyed study steps then leaves the counter where it was, so the
-    // study's replay regrows a generated occurrence under the id it already had, and a
-    // saved anchor on that copy keeps holding.
-    let id = s
-        .doc
-        .cable_routes
-        .iter()
-        .map(|route| route.id)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| bad(cmd, "the design's route ids are exhausted"))?;
+    let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
     s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })

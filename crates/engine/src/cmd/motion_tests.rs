@@ -4126,6 +4126,16 @@ fn a_route_edit_between_keyed_study_steps_keeps_the_baseline() {
     assert_eq!(reach(&mut s), 30.0);
     assert_eq!((s.doc.cable_routes.len(), s.doc.cable_routes[0].name.as_str()), (1, "Dress pack"), "the step back kept the deletion");
 
+    // A route created and deleted again leaves the routes as they were and moves only the
+    // id counter: the baseline is kept all the same.
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
+    let net_zero =
+        run(&mut s, "route.create", json!({"anchors": [{"occurrence": "root", "point": [0, 0, 1]}, {"occurrence": "root", "point": [5, 0, 1]}]}));
+    run(&mut s, "route.delete", json!({"route": net_zero["name"].as_str().unwrap()}));
+    run(&mut s, "motion.play", json!({"study": "Scan", "step": 0, "quiet": true}));
+    assert_eq!(reach(&mut s), 30.0, "a net-zero route edit keeps the baseline");
+    assert_eq!(s.doc.cable_routes.len(), 1, "the routes stand as they were");
+
     // A model edit is not a route-only change: the pre-study baseline is discarded, so the
     // step back does not revert the edit, and the study-modified value stands.
     run(&mut s, "motion.play", json!({"study": "Scan", "step": 2, "quiet": true}));
