@@ -132,6 +132,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// rail fits).
             Loft {
                 rail_fit: usize,
+                /// How smoothly each end meets its section's extrusion or the face beside its
+                /// edges (#20545), [first, last].
+                continuity: [Continuity; 2],
             },
             /// `continuity`: each end's, [from, to]; `bulge`: how
             /// full each end leaves (0 is the plain bridge); `stitch`: sew the blend onto both bodies.
@@ -242,6 +245,15 @@ pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
 /// `allowed` shows the first. Tokens: `row, dropdown`.
 pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
     continuity_row_noted(host, label, id, value, allowed, None)
+}
+
+/// A loft's two continuity rows, its first section's and its last's (#20545), over what a loft's
+/// ends build (`Construction::Bridge`), as Blend's two are. `id` prefixes the rows' ids.
+pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2]) {
+    let [first, last] = continuity;
+    let offered = Construction::Bridge.offered();
+    continuity_row(host, "Start continuity", &format!("{id}_cont0"), first, &offered);
+    continuity_row(host, "End continuity", &format!("{id}_cont1"), last, &offered);
 }
 
 /// [`continuity_row`] with a feature's own line under the orders' hover lines (what a patch does
@@ -432,7 +444,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0 },
+        "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2] },
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
         "surface.patch" => Surf::Patch { continuity: Continuity::G0 },
@@ -653,7 +665,10 @@ pub(crate) fn rows(
             );
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
-        Surf::Loft { rail_fit } => crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit),
+        Surf::Loft { rail_fit, continuity } => {
+            crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
+            loft_continuity_rows(host, "sl", continuity);
+        }
         Surf::SplitFace | Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
     }
     enter
@@ -943,7 +958,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit } => {
+        Surf::Loft { rail_fit, continuity } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -982,6 +997,8 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             // Connectors and end leaves set with the canvas handles (#16528).
             crate::loft_handles::shape_params(extra, count, &mut p);
+            // Each end's continuity, as the dialog shows it (#20545).
+            p["continuity"] = json!(continuity.map(Continuity::as_str));
             ("surface.loft", p)
         }
         Surf::Blend { continuity, bulge, stitch } => {
@@ -1509,11 +1526,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
         FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, .. } => {
-            // What the dialog does not show is kept as it was: each end's continuity and crown,
-            // and the connectors and end leaves the canvas handles edit (#16528).
-            if *continuity != [Continuity::G0, Continuity::G0] {
-                kept.insert("continuity".into(), json!(continuity.map(Continuity::as_str)));
-            }
+            // What the dialog does not show is kept as it was: each end's crown, and the
+            // connectors and end leaves the canvas handles edit (#16528). Each end's continuity
+            // is the dialog's own (#20545).
             if *crown != [0.0, 0.0] {
                 kept.insert("crown".into(), json!(crown));
             }
@@ -1529,7 +1544,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 })
                 .collect();
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rails, s.active_sketch)).collect();
-            (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit) }, fill)
+            (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), continuity: *continuity }, fill)
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);

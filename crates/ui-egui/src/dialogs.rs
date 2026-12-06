@@ -380,6 +380,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 rail_fit: usize,
                 rail_type: usize,
                 tip: usize,
+                /// How smoothly each end meets its section's extrusion (#20545), [first, last].
+                continuity: [solidcraft_engine::kernel::Continuity; 2],
             },
             /// Sweep a profile along a path of sketch curves.
             Sweep {
@@ -1670,10 +1672,19 @@ impl Dialog {
                 Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() },
                 vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
             ),
-            "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0, rail_type: 0, tip: 0 }, {
-                let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
-                vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
-            }),
+            "solid.loft" => Dialog::new(
+                Kind::Loft {
+                    operation: usize::from(has_bodies),
+                    rail_fit: 0,
+                    rail_type: 0,
+                    tip: 0,
+                    continuity: [solidcraft_engine::kernel::Continuity::G0; 2],
+                },
+                {
+                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+                    vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
+                },
+            ),
             "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
                 vec![
@@ -9535,7 +9546,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             ("solid.pattern.circular", p)
         }
-        Kind::Loft { operation, rail_fit, rail_type, tip } => {
+        Kind::Loft { operation, rail_fit, rail_type, tip, continuity } => {
             need(0, "profiles of two or more sketches, or flat faces of bodies")?;
             // Sections follow the picks. Profiles picked one after another in one sketch are one
             // section, such as both halves of a split outline (#11720); a later return to that
@@ -9591,6 +9602,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // Connectors and end leaves set with the canvas handles (#16528).
             crate::loft_handles::shape_params(&d.extra, count, &mut p);
+            // Each end's continuity, as the dialog shows it (#20545).
+            p["continuity"] = json!(continuity.map(solidcraft_engine::kernel::Continuity::as_str));
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -12974,7 +12987,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, .. } => {
+        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
             let mut d = start("solid.loft")?;
             let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
             d.kind = Kind::Loft {
@@ -12982,6 +12995,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
                 rail_type: crate::dialogs_sweep::rail_type_index(centerline.is_some()),
                 tip: usize::from(tangent),
+                continuity: *continuity,
             };
             // A centerline is picked in the first rail row, as the rail type says.
             let picked = centerline.as_ref().map_or(rails.as_slice(), std::slice::from_ref);

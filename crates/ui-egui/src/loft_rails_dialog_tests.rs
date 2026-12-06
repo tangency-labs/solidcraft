@@ -81,7 +81,7 @@ fn a_rail_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0 })), "{:?}", d.kind);
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0, .. })), "{:?}", d.kind);
     assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: "out".into(), sketch: Some(rail_sketch) }]);
     ok(&mut h);
     assert_eq!(rails(&h).0.len(), 1);
