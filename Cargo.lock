@@ -6410,6 +6410,7 @@ dependencies = [
  "solidcraft-dynamics",
  "solidcraft-feature-cam",
  "solidcraft-feature-cell-grid",
+ "solidcraft-feature-contact",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
  "solidcraft-feature-frames",
@@ -6475,6 +6476,15 @@ dependencies = [
  "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-contact"
+version = "0.56.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-kernel",
+ "solidcraft-math",
 ]
 
 [[package]]
