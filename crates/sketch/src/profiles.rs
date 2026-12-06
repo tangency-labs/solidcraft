@@ -1029,36 +1029,94 @@ pub fn without_text_counters(sk: &Sketch, profiles: Vec<Profile>) -> Vec<Profile
 /// For each of `profiles`, whether it is the counter of a letter (see [`without_text_counters`]).
 pub fn text_counters(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-    let text_only: Vec<bool> = profiles
+    let text_indices: Vec<usize> = profiles
         .iter()
-        .map(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|id| index.get(id.as_str()).is_some_and(|ci| sk.is_text_curve(*ci))))
+        .enumerate()
+        .filter_map(|(i, p)| {
+            (!p.outer_curves.is_empty() && p.outer_curves.iter().all(|id| index.get(id.as_str()).is_some_and(|ci| sk.is_text_curve(*ci))))
+                .then_some(i)
+        })
         .collect();
-    if !text_only.iter().any(|t| *t) {
-        return vec![false; profiles.len()];
+    let mut counters = vec![false; profiles.len()];
+    if text_indices.len() < 2 {
+        return counters;
     }
-    // Outer polylines and their boxes, once.
-    let polys: Vec<Ring<Vec2>> = profiles.iter().map(|p| p.region.outer.polyline(1e-3)).collect();
+    // Outer polylines, boxes, areas, and probes for text-only profiles, once.
+    let polys: Vec<Ring<Vec2>> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.polyline(1e-3))).collect();
     let boxes: Vec<solidcraft_geom::Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
-    let areas: Vec<f64> = profiles.iter().map(|p| p.region.outer.signed_area().abs()).collect();
-    (0..profiles.len())
-        .map(|i| {
-            if !text_only.get(i).copied().unwrap_or(false) {
-                return false;
-            }
-            let Some(probe) = profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid) else { return false };
+    let areas: Vec<f64> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.signed_area().abs())).collect();
+    let probes: Vec<Option<Vec2>> = text_indices.iter().map(|&i| profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid)).collect();
+    if areas.iter().any(|a| !a.is_finite()) {
+        for (i, &orig_i) in text_indices.iter().enumerate() {
+            let Some(probe) = probes.get(i).copied().flatten() else { continue };
             let ai = areas.get(i).copied().unwrap_or(0.0);
-            let depth = (0..profiles.len())
+            let depth = (0..text_indices.len())
                 .filter(|&j| {
                     j != i
-                        && text_only.get(j).copied().unwrap_or(false)
                         && areas.get(j).copied().unwrap_or(0.0) > ai
                         && boxes.get(j).is_some_and(|b| b.contains(probe))
                         && polys.get(j).is_some_and(|pl| pl.contains(probe))
                 })
                 .count();
-            depth % 2 == 1
-        })
-        .collect()
+            if let Some(slot) = counters.get_mut(orig_i) {
+                *slot = depth % 2 == 1;
+            }
+        }
+    } else {
+        // Sweep along x keeping active text loops sorted by (area, index), matching `assemble`.
+        let mut box_order: Vec<usize> = (0..text_indices.len()).filter(|&j| boxes.get(j).is_some_and(|b| !b.is_empty())).collect();
+        box_order.sort_by(|&a, &b| {
+            let ax = boxes.get(a).map_or(f64::INFINITY, |box_a| box_a.min.x);
+            let bx = boxes.get(b).map_or(f64::INFINITY, |box_b| box_b.min.x);
+            ax.total_cmp(&bx)
+        });
+        let mut probe_order: Vec<usize> =
+            (0..text_indices.len()).filter(|&i| probes.get(i).copied().flatten().is_some_and(|p| p.is_finite())).collect();
+        probe_order.sort_by(|&a, &b| {
+            let ax = probes.get(a).copied().flatten().map_or(f64::INFINITY, |pa| pa.x);
+            let bx = probes.get(b).copied().flatten().map_or(f64::INFINITY, |pb| pb.x);
+            ax.total_cmp(&bx)
+        });
+        let mut active: Vec<usize> = Vec::new();
+        let mut next_box = 0usize;
+        for i in probe_order {
+            let Some(probe) = probes.get(i).copied().flatten() else { continue };
+            let Some(&ai) = areas.get(i) else { continue };
+            active.retain(|&j| boxes.get(j).is_some_and(|b| b.max.x >= probe.x));
+            while let Some(&j) = box_order.get(next_box) {
+                if boxes.get(j).is_some_and(|b| b.min.x <= probe.x) {
+                    next_box += 1;
+                    if boxes.get(j).is_some_and(|b| b.max.x >= probe.x) {
+                        let aj = areas.get(j).copied().unwrap_or(0.0);
+                        let pos = active.partition_point(|&k| {
+                            let ak = areas.get(k).copied().unwrap_or(0.0);
+                            ak.total_cmp(&aj).then_with(|| k.cmp(&j)).is_lt()
+                        });
+                        active.insert(pos, j);
+                    }
+                } else {
+                    break;
+                }
+            }
+            let start = active.partition_point(|&j| areas.get(j).copied().unwrap_or(0.0) <= ai);
+            let depth = active
+                .get(start..)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|&&j| {
+                    j != i
+                        && boxes.get(j).is_some_and(|b| (b.min.y..=b.max.y).contains(&probe.y))
+                        && polys.get(j).is_some_and(|pl| pl.contains(probe))
+                })
+                .count();
+            if let Some(&orig_i) = text_indices.get(i)
+                && let Some(slot) = counters.get_mut(orig_i)
+            {
+                *slot = depth % 2 == 1;
+            }
+        }
+    }
+    counters
 }
 
 /// Curves above which [`enclosed_gaps`] does not look for drawn loops (it then finds no gap).
@@ -2372,29 +2430,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         }
     }
     let unambiguous_splits = edges.len() == edge_count && alive.iter().all(|&kept| kept);
-    let degree = loop {
-        let mut deg = vec![0usize; n];
-        for (e, a) in edges.iter().zip(&alive) {
-            if *a {
-                if let Some(d) = deg.get_mut(e.u) {
-                    *d += 1;
-                }
-                if let Some(d) = deg.get_mut(e.v) {
-                    *d += 1;
-                }
-            }
-        }
-        let mut changed = false;
-        for (e, a) in edges.iter().zip(alive.iter_mut()) {
-            if *a && (deg.get(e.u).copied().unwrap_or(0) < 2 || deg.get(e.v).copied().unwrap_or(0) < 2) {
-                *a = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break deg;
-        }
-    };
+    let degree = prune_dangling_edges(n, &edges, &mut alive);
     // A split within an analytic curve is transparent to boundary identity only when its
     // other incident edges were dangling. Collapsed or overlapping edges cannot supply
     // that proof. Complete loop coverage still checks every piece in order.
@@ -2433,6 +2469,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         let Some((ci, k, _, _)) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
         Some(exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, seg.start(), seg.end(), tol)).unwrap_or(seg))
     };
+    let curve_end_index = if alive.iter().any(|&a| a) { CurveEndIndex::new(&curve_ends, tol) } else { CurveEndIndex::new(&[], tol) };
     let mut pass = 0;
     let kept = loops.len();
     loop {
@@ -2513,7 +2550,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             if !ok || h != start {
                 continue;
             }
-            let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_ends.iter().any(|e| e.dist(q) <= tol));
+            let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_end_index.contains(q));
             // The lobe traced from its other side is a loop of its own: no region either (below).
             lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
             if keep.iter().any(|k| !k) {
@@ -2539,12 +2576,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             // drawing has no region there, so its longest chord goes and the sliver joins the region
             // across it (one more pass) -- but only where its corners are crossings, not a curve's own
             // ends: a thin region a curve closes against its chord, at its ends, is a region.
-            let at_end = |q: Vec2| curve_ends.iter().any(|e| e.dist(q) <= tol);
             if pass == 0
                 && area > 1e-9
                 && area < SLIVER_AREA
                 && 2.0 * area / perimeter.max(1e-12) < SLIVER_WIDTH
-                && !lp.segs.iter().any(|s| at_end(s.start()))
+                && !lp.segs.iter().any(|s| curve_end_index.contains(s.start()))
             {
                 let chord = hs
                     .iter()
@@ -2590,6 +2626,104 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         break;
     }
     Island { loops, incomplete }
+}
+
+/// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
+/// Kahn-style peeling, returning the final degree of every node over the surviving alive edges.
+fn prune_dangling_edges(n: usize, edges: &[Edge], alive: &mut [bool]) -> Vec<usize> {
+    let mut degree = vec![0usize; n];
+    let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ei, (e, &kept)) in edges.iter().zip(alive.iter()).enumerate() {
+        if !kept {
+            continue;
+        }
+        if let Some(d) = degree.get_mut(e.u) {
+            *d += 1;
+        }
+        if let Some(d) = degree.get_mut(e.v) {
+            *d += 1;
+        }
+        if let Some(adj) = incident.get_mut(e.u) {
+            adj.push(ei);
+        }
+        if e.v != e.u
+            && let Some(adj) = incident.get_mut(e.v)
+        {
+            adj.push(ei);
+        }
+    }
+    let mut queue: std::collections::VecDeque<usize> = degree.iter().enumerate().filter_map(|(v, &d)| (d == 1).then_some(v)).collect();
+    while let Some(v) = queue.pop_front() {
+        let Some(adj) = incident.get(v) else { continue };
+        for &ei in adj {
+            let Some(a) = alive.get_mut(ei) else { continue };
+            if !*a {
+                continue;
+            }
+            *a = false;
+            let Some(e) = edges.get(ei) else { continue };
+            if let Some(d) = degree.get_mut(e.u) {
+                *d = d.saturating_sub(1);
+                if *d == 1 {
+                    queue.push_back(e.u);
+                }
+            }
+            if let Some(d) = degree.get_mut(e.v) {
+                *d = d.saturating_sub(1);
+                if *d == 1 {
+                    queue.push_back(e.v);
+                }
+            }
+        }
+    }
+    degree
+}
+
+/// Spatial lookup for curve endpoints within `tol`, switching to a uniform `tol`-sized grid
+/// once there are more than 16 endpoints so each query only checks its 3x3 cell neighbourhood.
+struct CurveEndIndex<'a> {
+    ends: &'a [Vec2],
+    tol: f64,
+    cell_size: f64,
+    grid: Option<std::collections::HashMap<(i64, i64), Vec<Vec2>>>,
+}
+
+impl<'a> CurveEndIndex<'a> {
+    fn new(ends: &'a [Vec2], tol: f64) -> Self {
+        let cell_size = tol.max(1e-12);
+        let grid = (ends.len() > 16).then(|| {
+            let mut map: std::collections::HashMap<(i64, i64), Vec<Vec2>> = std::collections::HashMap::with_capacity(ends.len());
+            for &p in ends {
+                if p.is_finite() {
+                    let cell = ((p.x / cell_size).floor() as i64, (p.y / cell_size).floor() as i64);
+                    map.entry(cell).or_default().push(p);
+                }
+            }
+            map
+        });
+        Self { ends, tol, cell_size, grid }
+    }
+
+    fn contains(&self, q: Vec2) -> bool {
+        if !q.is_finite() {
+            return false;
+        }
+        let Some(grid) = &self.grid else {
+            return self.ends.iter().any(|e| e.dist(q) <= self.tol);
+        };
+        let cx = (q.x / self.cell_size).floor() as i64;
+        let cy = (q.y / self.cell_size).floor() as i64;
+        for dx in -1..=1 {
+            let Some(nx) = cx.checked_add(dx) else { continue };
+            for dy in -1..=1 {
+                let Some(ny) = cy.checked_add(dy) else { continue };
+                if grid.get(&(nx, ny)).is_some_and(|pts| pts.iter().any(|e| e.dist(q) <= self.tol)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Which half-edges of a traced loop stay: a lobe (a stretch back to the node it left) of no area
@@ -5082,5 +5216,323 @@ mod tests {
         // The 0.88 mm² halves are no slivers: picking one sliver takes neither along.
         let one = [slivers[0].clone()];
         assert!(with_slivers_between(&all, &one).iter().all(|r| r.area() < 1e-3));
+    }
+
+    fn text_counters_naive(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
+        let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+        let text_only: Vec<bool> = profiles
+            .iter()
+            .map(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|id| index.get(id.as_str()).is_some_and(|ci| sk.is_text_curve(*ci))))
+            .collect();
+        if !text_only.iter().any(|t| *t) {
+            return vec![false; profiles.len()];
+        }
+        let polys: Vec<Ring<Vec2>> = profiles.iter().map(|p| p.region.outer.polyline(1e-3)).collect();
+        let boxes: Vec<solidcraft_geom::Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
+        let areas: Vec<f64> = profiles.iter().map(|p| p.region.outer.signed_area().abs()).collect();
+        (0..profiles.len())
+            .map(|i| {
+                if !text_only[i] {
+                    return false;
+                }
+                let Some(probe) = profiles[i].region.outer.segs.first().map(Seg2::mid) else { return false };
+                let ai = areas[i];
+                let depth = (0..profiles.len())
+                    .filter(|&j| j != i && text_only[j] && areas[j] > ai && boxes[j].contains(probe) && polys[j].contains(probe))
+                    .count();
+                depth % 2 == 1
+            })
+            .collect()
+    }
+
+    fn add_text_geom(sk: &mut Sketch, geom: &[crate::LinkGeom]) {
+        let source = crate::LinkSource::Text {
+            text: "O".into(),
+            at: Vec2::ZERO,
+            height: 10.0,
+            angle: 0.0,
+            font: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
+        sk.add_link(crate::LinkKind::Text, source, geom).unwrap();
+    }
+
+    fn prune_dangling_edges_naive(n: usize, edges: &[Edge], alive: &mut [bool]) -> Vec<usize> {
+        loop {
+            let mut deg = vec![0usize; n];
+            for (e, a) in edges.iter().zip(alive.iter()) {
+                if *a {
+                    deg[e.u] += 1;
+                    deg[e.v] += 1;
+                }
+            }
+            let mut changed = false;
+            for (e, a) in edges.iter().zip(alive.iter_mut()) {
+                if *a && (deg[e.u] < 2 || deg[e.v] < 2) {
+                    *a = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return deg;
+            }
+        }
+    }
+
+    #[test]
+    fn text_counters_sweep_matches_naive_on_nested_rings_islands_and_mixed_profiles() {
+        // 0 and 1 text profiles (early-return path).
+        let mut sk_small = Sketch::new();
+        assert_eq!(text_counters(&sk_small, &[]), Vec::<bool>::new());
+        add_text_geom(&mut sk_small, &[crate::LinkGeom::Circle(Vec2::ZERO, 5.0)]);
+        let small_profiles = find_profiles(&sk_small);
+        assert_eq!(small_profiles.len(), 1);
+        assert_eq!(text_counters(&sk_small, &small_profiles), text_counters_naive(&sk_small, &small_profiles));
+        assert_eq!(text_counters(&sk_small, &small_profiles), [false]);
+
+        // Nested rings + islands + sibling counters + same-X disjoint-Y rings + mixed normal profiles.
+        let mut sk = Sketch::new();
+        // Group 1: concentric rings at (0, 0) — text r=20 (d0), normal r=17, text r=14 (d1), text r=8 (d2), text r=3 (d3).
+        add_text_geom(
+            &mut sk,
+            &[
+                crate::LinkGeom::Circle(Vec2::ZERO, 20.0),
+                crate::LinkGeom::Circle(Vec2::ZERO, 14.0),
+                crate::LinkGeom::Circle(Vec2::ZERO, 8.0),
+                crate::LinkGeom::Circle(Vec2::ZERO, 3.0),
+            ],
+        );
+        sk.add_circle(Vec2::ZERO, 17.0, None, None).unwrap();
+
+        // Group 2: outer text box [30, 50] x [-12, 12] with two sibling circular counters.
+        add_text_geom(
+            &mut sk,
+            &[
+                crate::LinkGeom::Line(Vec2::new(30.0, -12.0), Vec2::new(50.0, -12.0)),
+                crate::LinkGeom::Line(Vec2::new(50.0, -12.0), Vec2::new(50.0, 12.0)),
+                crate::LinkGeom::Line(Vec2::new(50.0, 12.0), Vec2::new(30.0, 12.0)),
+                crate::LinkGeom::Line(Vec2::new(30.0, 12.0), Vec2::new(30.0, -12.0)),
+                crate::LinkGeom::Circle(Vec2::new(40.0, 5.0), 3.0),
+                crate::LinkGeom::Circle(Vec2::new(40.0, -5.0), 3.0),
+            ],
+        );
+
+        // Group 3: text ring overlapping Group 2 in X but disjoint in Y.
+        add_text_geom(&mut sk, &[crate::LinkGeom::Circle(Vec2::new(40.0, 30.0), 6.0), crate::LinkGeom::Circle(Vec2::new(40.0, 30.0), 3.0)]);
+
+        // Group 4: large normal rectangle enclosing Groups 1..3 (must not change text parity).
+        rectangle(&mut sk, -30.0, -30.0, 100.0, 50.0);
+
+        // Group 5: mixed-boundary square (2 text lines + 2 normal lines) enclosing a text circle.
+        add_text_geom(
+            &mut sk,
+            &[
+                crate::LinkGeom::Line(Vec2::new(-50.0, 0.0), Vec2::new(-40.0, 0.0)),
+                crate::LinkGeom::Line(Vec2::new(-40.0, 0.0), Vec2::new(-40.0, 10.0)),
+                crate::LinkGeom::Circle(Vec2::new(-45.0, 5.0), 2.0),
+            ],
+        );
+        sk.add_line(Vec2::new(-40.0, 10.0), Vec2::new(-50.0, 10.0), None, None, None).unwrap();
+        sk.add_line(Vec2::new(-50.0, 10.0), Vec2::new(-50.0, 0.0), None, None, None).unwrap();
+
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 13);
+        let got = text_counters(&sk, &profiles);
+        let want = text_counters_naive(&sk, &profiles);
+        assert_eq!(got, want);
+        assert_eq!(got.iter().filter(|&&c| c).count(), 5);
+        assert_eq!(without_text_counters(&sk, profiles.clone()).len(), 8);
+
+        // Equal-area tie: duplicating a depth-1 counter must not count itself or its clone.
+        let counter_idx = got.iter().position(|&c| c).unwrap();
+        let mut with_tie = profiles.clone();
+        with_tie.push(profiles[counter_idx].clone());
+        let got_tie = text_counters(&sk, &with_tie);
+        assert_eq!(got_tie, text_counters_naive(&sk, &with_tie));
+        assert!(got_tie[counter_idx]);
+        assert!(*got_tie.last().unwrap());
+    }
+
+    #[test]
+    fn kahn_peel_and_curve_end_index_match_naive_on_chains_self_loops_and_multi_edges() {
+        let mk_edge = |u: usize, v: usize| Edge {
+            seg: Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 0.0) },
+            u,
+            v,
+            id: String::new(),
+            tag: None,
+            coverage: None,
+            analytic: true,
+            curve: 0,
+        };
+        let check_peel = |n: usize, edges: &[Edge], init_alive: &[bool]| {
+            let mut got_alive = init_alive.to_vec();
+            let mut want_alive = init_alive.to_vec();
+            let got_deg = prune_dangling_edges(n, edges, &mut got_alive);
+            let want_deg = prune_dangling_edges_naive(n, edges, &mut want_alive);
+            assert_eq!(got_alive, want_alive);
+            assert_eq!(got_deg, want_deg);
+            (got_alive, got_deg)
+        };
+
+        // 1. Pure 50-segment open chain: everything peels away.
+        let chain: Vec<Edge> = (0..50).map(|i| mk_edge(i, i + 1)).collect();
+        let (alive, deg) = check_peel(51, &chain, &[true; 50]);
+        assert!(alive.iter().all(|&a| !a));
+        assert!(deg.iter().all(|&d| d == 0));
+
+        // 2. Triangle + 20-edge dangling tail + branching tree.
+        let mut tree_edges = vec![mk_edge(0, 1), mk_edge(1, 2), mk_edge(2, 0)];
+        let mut prev = 0;
+        for next in 3..23 {
+            tree_edges.push(mk_edge(prev, next));
+            prev = next;
+        }
+        tree_edges.extend([mk_edge(10, 23), mk_edge(23, 24), mk_edge(10, 25)]);
+        let tree_init = vec![true; tree_edges.len()];
+        let (alive, deg) = check_peel(26, &tree_edges, &tree_init);
+        assert_eq!(alive.iter().filter(|&&a| a).count(), 3);
+        assert_eq!(&deg[..3], &[2, 2, 2]);
+        assert!(deg[3..].iter().all(|&d| d == 0));
+
+        // 3. Self-loops (alone, with dangling tail, double self-loop, and dead self-loop + tail).
+        let self_edges = [
+            mk_edge(0, 0), // survives (deg 2)
+            mk_edge(1, 1), // survives (deg 2 after tail peels)
+            mk_edge(1, 2), // peels
+            mk_edge(2, 3), // peels
+            mk_edge(4, 4), // survives (deg 4)
+            mk_edge(4, 4), // survives
+            mk_edge(4, 5), // peels
+            mk_edge(6, 6), // starts dead
+            mk_edge(6, 7), // peels because (6, 6) is dead
+        ];
+        let self_init = [true, true, true, true, true, true, true, false, true];
+        let (alive, deg) = check_peel(8, &self_edges, &self_init);
+        assert_eq!(alive, [true, true, false, false, true, true, false, false, false]);
+        assert_eq!(deg, [2, 2, 0, 0, 4, 0, 0, 0]);
+
+        // 4. Multi-edges (alone, with tails on both ends, and with one dead copy).
+        let multi_edges = [
+            mk_edge(0, 1), // survives
+            mk_edge(0, 1), // survives
+            mk_edge(0, 2), // peels
+            mk_edge(1, 3), // peels
+            mk_edge(4, 5), // survives initially, peels because twin starts dead
+            mk_edge(4, 5), // starts dead
+        ];
+        let multi_init = [true, true, true, true, true, false];
+        let (alive, deg) = check_peel(6, &multi_edges, &multi_init);
+        assert_eq!(alive, [true, true, false, false, false, false]);
+        assert_eq!(deg, [2, 2, 0, 0, 0, 0]);
+
+        // 5. CurveEndIndex linear (<= 16) and gridded (> 16) paths vs exact scan.
+        let tol = MERGE_TOL * 10.0;
+        let small_ends: Vec<Vec2> = (0..10_i32).map(|i| Vec2::new(f64::from(i) * 0.5, -f64::from(i) * 0.25)).collect();
+        let small_idx = CurveEndIndex::new(&small_ends, tol);
+        let large_ends: Vec<Vec2> = (0..64_i32)
+            .map(|i| {
+                let x = (f64::from(i) - 32.0) * 1.5;
+                let y = f64::from(i % 8) * tol * 10.0 - 0.001;
+                Vec2::new(x, y)
+            })
+            .collect();
+        let large_idx = CurveEndIndex::new(&large_ends, tol);
+        for (ends, idx) in [(&small_ends, &small_idx), (&large_ends, &large_idx)] {
+            for &e in ends {
+                for offset in [
+                    Vec2::ZERO,
+                    Vec2::new(tol * 0.9, 0.0),
+                    Vec2::new(0.0, -tol * 0.9),
+                    Vec2::new(tol * 0.6, tol * 0.6),
+                    Vec2::new(tol * 1.1, 0.0),
+                    Vec2::new(0.0, tol * 1.1),
+                    Vec2::new(tol * 3.0, -tol * 3.0),
+                ] {
+                    let q = e + offset;
+                    assert_eq!(idx.contains(q), ends.iter().any(|p| p.dist(q) <= tol), "mismatch at {q:?}");
+                }
+            }
+            assert!(!idx.contains(Vec2::new(f64::NAN, 0.0)));
+            assert!(!idx.contains(Vec2::new(f64::INFINITY, 0.0)));
+        }
+
+        // 6. End-to-end sketches: rectangle + dangling chains (> 16 curve ends), self-loop circle, and multi-edge lens.
+        let mut sk_rect = Sketch::new();
+        rectangle(&mut sk_rect, 0.0, 0.0, 10.0, 10.0);
+        for k in 0..30_u32 {
+            let p0 = Vec2::new(10.0 + f64::from(k), if k.is_multiple_of(2) { 0.0 } else { 1.0 });
+            let p1 = Vec2::new(10.0 + f64::from(k + 1), if (k + 1).is_multiple_of(2) { 0.0 } else { 1.0 });
+            sk_rect.add_line(p0, p1, None, None, None).unwrap();
+        }
+        for k in 0..20_u32 {
+            let p0 = Vec2::new(f64::from(k), 25.0);
+            let p1 = Vec2::new(f64::from(k + 1), 26.0);
+            sk_rect.add_line(p0, p1, None, None, None).unwrap();
+        }
+        let rect_ps = find_profiles(&sk_rect);
+        assert_eq!(rect_ps.len(), 1);
+        assert!((rect_ps[0].area - 100.0).abs() < 1e-9);
+
+        // Self-loop: circle cut at one point by a dangling chain.
+        let mut sk_loop = Sketch::new();
+        sk_loop.add_circle(Vec2::ZERO, 5.0, None, Some("c1")).unwrap();
+        sk_loop.add_line(Vec2::new(5.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap();
+        sk_loop.add_line(Vec2::new(10.0, 0.0), Vec2::new(15.0, 2.0), None, None, None).unwrap();
+        let loop_ps = find_profiles(&sk_loop);
+        assert_eq!(loop_ps.len(), 1);
+        assert!((loop_ps[0].area - 25.0 * std::f64::consts::PI).abs() < 1e-6);
+        assert!(loop_ps[0].whole_curve_boundaries().is_some());
+
+        // Multi-edge: two semicircle arcs sharing endpoints + dangling tail.
+        let mut sk_multi = Sketch::new();
+        sk_multi.add_arc(Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), [None, None, None], None).unwrap();
+        sk_multi.add_arc(Vec2::ZERO, Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0), [None, None, None], None).unwrap();
+        sk_multi.add_line(Vec2::new(1.0, 0.0), Vec2::new(3.0, 0.0), None, None, None).unwrap();
+        sk_multi.add_line(Vec2::new(3.0, 0.0), Vec2::new(5.0, 1.0), None, None, None).unwrap();
+        let multi_ps = find_profiles(&sk_multi);
+        assert_eq!(multi_ps.len(), 1);
+        assert!((multi_ps[0].area - std::f64::consts::PI).abs() < 1e-6);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_stress_text_counters_and_open_chain() {
+        // (A) 1,500 text-tagged rings/counters (750 outer circles + 750 inner counters in a 30x25 grid).
+        let mut sk_text = Sketch::new();
+        for row in 0..25_u32 {
+            let mut row_geom = Vec::with_capacity(60);
+            for col in 0..30_u32 {
+                let c = Vec2::new(f64::from(col) * 10.0, f64::from(row) * 10.0);
+                row_geom.push(crate::LinkGeom::Circle(c, 4.0));
+                row_geom.push(crate::LinkGeom::Circle(c, 2.0));
+            }
+            add_text_geom(&mut sk_text, &row_geom);
+        }
+        let text_profiles = find_profiles(&sk_text);
+        assert_eq!(text_profiles.len(), 1500);
+        let t_a = std::time::Instant::now();
+        let counters = text_counters(&sk_text, &text_profiles);
+        let elapsed_a_ms = t_a.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(counters.iter().filter(|&&c| c).count(), 750);
+
+        // (B) Closed rectangle + 2,000-segment open chain attached to a corner.
+        let mut sk_chain = Sketch::new();
+        rectangle(&mut sk_chain, 0.0, 0.0, 10.0, 10.0);
+        for k in 0..2000_u32 {
+            let p0 = Vec2::new(10.0 + f64::from(k), if k.is_multiple_of(2) { 0.0 } else { 1.0 });
+            let p1 = Vec2::new(10.0 + f64::from(k + 1), if (k + 1).is_multiple_of(2) { 0.0 } else { 1.0 });
+            sk_chain.add_line(p0, p1, None, None, None).unwrap();
+        }
+        let t_b = std::time::Instant::now();
+        let chain_profiles = find_profiles(&sk_chain);
+        let elapsed_b_ms = t_b.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(chain_profiles.len(), 1);
+        assert!((chain_profiles[0].area - 100.0).abs() < 1e-6);
+
+        println!(
+            "perf_stress_text_counters_and_open_chain: A(1500 text rings/counters)={elapsed_a_ms:.2} ms, B(rect + 2000-seg open chain)={elapsed_b_ms:.2} ms"
+        );
     }
 }

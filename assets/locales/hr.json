@@ -1329,6 +1329,7 @@
   "config.column_filter_empty": "Nema odgovarajućih stupaca",
   "config.rule_parameter_columns": "Navedeni su samo parametri koji imaju stupac u tablici. Dodajte stupac pomoću Dodaj stupac (+) kako biste parametar mogli upotrijebiti ovdje.",
   "config.rule_suppression_columns": "Navedene su samo značajke koje imaju stupac Potisni u tablici. Dodajte stupac pomoću Dodaj stupac (+) kako biste ovdje mogli upravljati značajkom.",
+  "config.update": "Ažuriraj",
   "contact.components_count": "Komponente: {count}",
   "contact.enabled_label": "omogućeno",
   "coupling.gear_1": "Zupčanik 1",

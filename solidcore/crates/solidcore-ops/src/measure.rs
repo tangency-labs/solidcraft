@@ -3,6 +3,10 @@
 //! application's picks compare, and each face's area, centroid and plane normal and each edge's
 //! length and middle. Every number is the kernel's; ops converts and compares.
 
+// ops' own checks here still report a kernel status (`Error::Status`, RFC 0024 §6.2: each
+// becomes `Argument` or a named cause when the status goes)
+#![allow(deprecated)]
+
 use solidcore::curve::from_parameters;
 use solidcore::error::EntityRef;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -64,6 +68,7 @@ impl Answer for Vec<Vec<Option<f64>>> {}
 impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
+impl Answer for Vec<(usize, [f64; 3])> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
 
 /// A kernel measure that has a read-only form, under one lock of the body
@@ -2142,6 +2147,61 @@ impl Body {
         })?
     }
 
+    /// Where each of record edges `edges` has its crease turn over, from convex to concave, its
+    /// faces parting by more than `smooth` radians on either side (the kernel's
+    /// [`solidcore::query::tangent_edge::crease_turns`]): two tubes mitred, tangent at two points
+    /// of the mitre's ellipse. Each turn as its record edge's index and its point, in the order
+    /// of `edges`. An edge the kernel cannot decide gives none, and stays whole for the caller.
+    /// Only `edges` are looked at: each costs its samples' enclosures, so a caller passes the
+    /// edges whose crease can turn over, not every edge of a large body.
+    ///
+    /// # Errors
+    /// A cancel, or the work budget spent; [`Error::Argument`] for an order that does not
+    /// number this body or an edge index past it.
+    pub fn crease_turns(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        smooth: f64,
+    ) -> Result<Vec<(usize, [f64; 3])>> {
+        let edges = edges
+            .iter()
+            .map(|&i| order::edge(order, i).map(|e| (i, e)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("crease_turns", self, |k, b| {
+            let mut out = Vec::new();
+            for (i, e) in edges {
+                match solidcore::query::tangent_edge::crease_turns(k, b, e, smooth) {
+                    Ok(turns) => out.extend(turns.into_iter().map(|(_, p)| (i, [p.x, p.y, p.z]))),
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The record vertices where a crease closes (the kernel's
+    /// [`solidcore::query::edge_turn::crease_closings`], faces within `angle` radians of tangent
+    /// there): two edges between faces that touch at the vertex but cross along the edges, as
+    /// the halves of a mitre's ellipse between two tubes meet where the tubes are tangent.
+    /// Sorted.
+    ///
+    /// # Errors
+    /// The kernel's, for an `angle` not in `(0, pi / 2)`; a cancel.
+    pub fn crease_closings(&self, order: &Order, angle: f64) -> Result<Vec<usize>> {
+        with_body("crease_closings", self, |k, b| {
+            let found = solidcore::query::edge_turn::crease_closings(k, b, angle)?;
+            Ok(order
+                .vertices
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| found.contains(v))
+                .map(|(i, _)| i)
+                .collect())
+        })
+    }
+
     /// The principal curvatures of trimmed record face `face` at `p`, or `None` off that face
     /// (the band of [`Body::face_normal_at_point`]) and where the kernel has none there (a
     /// pole, an apex, a degenerate point): the kernel's
@@ -3455,6 +3515,28 @@ pub fn point_along_line(
 pub fn distance_across_surface(point_: [f64; 3], foot: [f64; 3], q: [f64; 3]) -> Option<f64> {
     let (p, f, q) = (point(point_).ok()?, point(foot).ok()?, point(q).ok()?);
     Some(solidcore::query::distance_across_surface(p, f, q))
+}
+
+/// Whether two record cylinders can touch: have parallel normals at a common point (the
+/// kernel's [`solidcore::query::edge_turn::cylinders_touch`]). Where they cannot, no crease
+/// between them turns over ([`Body::crease_turns`]). `None` where either surface is not a
+/// cylinder, or its frame or radius is not usable.
+#[must_use]
+pub fn cylinders_touch(
+    a: &solidcore_record::brep::Surface,
+    b: &solidcore_record::brep::Surface,
+) -> Option<bool> {
+    use solidcore_record::brep::Surface;
+    let cylinder = |s: &Surface| match s {
+        Surface::Cylinder { frame, radius } => Some((
+            Vec3::from_array(frame.origin),
+            Vec3::from_array(frame.x_axis),
+            Vec3::from_array(frame.y_axis),
+            *radius,
+        )),
+        _ => None,
+    };
+    solidcore::query::edge_turn::cylinders_touch(cylinder(a)?, cylinder(b)?)
 }
 
 /// Each entry of `list` with its first place in it: the index a search of the list from the

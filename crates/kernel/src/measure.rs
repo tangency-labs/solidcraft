@@ -466,6 +466,83 @@ mod tests {
         assert_eq!(*b.bounds.lock().unwrap(), None);
     }
 
+    /// Overlapping cylinders with seams rotated to the worst-case angle (`pi/8`) between 8 uniform
+    /// circle samples are still rejected by `apart` and `union_apart` via exact full-circle
+    /// extrema without materializing lazy moves or measuring any exact box.
+    #[test]
+    fn overlapping_rotated_seam_cylinders_rejected_without_measuring() {
+        let base = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let angle = std::f64::consts::FRAC_PI_8;
+        let a = transform(&base, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let b = transform(&base, Vec3::new(9.6, 0.0, 0.0), Vec3::ZERO, Vec3::Z, angle).unwrap();
+        assert!(!crate::apart(&a, &b).unwrap());
+        assert!(crate::union_apart(&[a.clone(), b.clone()]).unwrap().is_none());
+        assert_eq!(*base.bounds.lock().unwrap(), None);
+        assert_eq!(*a.bounds.lock().unwrap(), None);
+        assert_eq!(*b.bounds.lock().unwrap(), None);
+        assert!(a.has_pending_lazy_record());
+        assert!(b.has_pending_lazy_record());
+    }
+
+    /// Translated and 90°-rotated lazy copies of a template reuse the template's exact tight box
+    /// once without materializing lazy records or building SMLib forms on each copy.
+    #[test]
+    fn translated_and_axis_rotated_copies_reuse_template_bounds_without_smlib() {
+        let template = cylinder(Vec3::ZERO, Vec3::Z, 2.5, 10.0).unwrap();
+        let mut copies: Vec<Body> =
+            (0..6).map(|i| transform(&template, Vec3::new(15.0 * i as f64, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap()).collect();
+        let turned = transform(&template, Vec3::new(0.0, 30.0, 0.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2).unwrap();
+        copies.push(turned);
+        for (i, copy) in copies.iter().take(6).enumerate() {
+            let bb = copy.exact_bounds().unwrap();
+            let dx = 15.0 * i as f64;
+            assert!((bb.min.x - (dx - 2.5)).abs() < 1e-9 && (bb.max.x - (dx + 2.5)).abs() < 1e-9, "{bb:?}");
+            assert!((bb.min.y + 2.5).abs() < 1e-9 && (bb.max.y - 2.5).abs() < 1e-9, "{bb:?}");
+            assert!((bb.min.z - 0.0).abs() < 1e-9 && (bb.max.z - 10.0).abs() < 1e-9, "{bb:?}");
+            assert!(copy.has_pending_lazy_record(), "copy {i} should stay lazy");
+            assert!(!copy.holds_kernel_form(), "copy {i} must not build an SMLib form");
+        }
+        let turned_bb = copies[6].exact_bounds().unwrap();
+        // Rotating +Z (height 10) by +90° about X sends (0, 0, 10) -> (0, -10, 0), then +30 in Y -> y in [20, 30].
+        assert!((turned_bb.min.x + 2.5).abs() < 1e-9 && (turned_bb.max.x - 2.5).abs() < 1e-9, "{turned_bb:?}");
+        assert!((turned_bb.min.y - 20.0).abs() < 1e-9 && (turned_bb.max.y - 30.0).abs() < 1e-9, "{turned_bb:?}");
+        assert!((turned_bb.min.z + 2.5).abs() < 1e-9 && (turned_bb.max.z - 2.5).abs() < 1e-9, "{turned_bb:?}");
+        assert!(copies[6].has_pending_lazy_record());
+        assert!(!copies[6].holds_kernel_form());
+        assert!(template.bounds.lock().unwrap().is_some(), "template bounds cached once for all copies");
+        let joined = crate::union_apart(&copies).unwrap().expect("all copies apart");
+        assert_eq!(joined.lumps().map_or(0, |l| l.len()), copies.len());
+    }
+
+    /// Arbitrarily rotated lazy copies prove disjointness from the conservative rotated template
+    /// AABB without building SMLib forms per copy, while pairs whose rotated AABBs overlap refine
+    /// cleanly to exact tight bounds.
+    #[test]
+    fn rotated_copies_apart_reuse_conservative_template_bounds_and_refine_close_pairs() {
+        let template = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let angle = std::f64::consts::FRAC_PI_4;
+        // Conservative rotated AABB has half-width 5 * sqrt(2) ≈ 7.071; exact half-width is 5.0.
+        let a = transform(&template, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let far = transform(&template, Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let close = transform(&template, Vec3::new(11.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, angle).unwrap();
+        // Well-separated rotated copies: conservative boxes do not meet, so no per-copy SMLib bounds.
+        assert!(crate::apart(&a, &far).unwrap());
+        assert!(a.has_pending_lazy_record() && !a.holds_kernel_form());
+        assert!(far.has_pending_lazy_record() && !far.holds_kernel_form());
+        assert_eq!(*a.bounds.lock().unwrap(), None);
+        assert_eq!(*far.bounds.lock().unwrap(), None);
+        assert!(template.bounds.lock().unwrap().is_some());
+        // `union_apart` on well-separated rotated copies also avoids per-copy SMLib forms.
+        let joined_far = crate::union_apart(&[a.clone(), far.clone()]).unwrap().expect("far rotated copies apart");
+        assert_eq!(joined_far.lumps().map_or(0, |l| l.len()), 2);
+        assert!(!a.holds_kernel_form() && !far.holds_kernel_form());
+        // Close rotated copies: conservative rotated boxes overlap (7.071 + 7.071 > 11.0) while
+        // exact boxes are 1.0 mm apart (5.0 + 5.0 < 11.0), so refinement still proves them apart.
+        assert!(crate::apart(&a, &close).unwrap());
+        let joined_close = crate::union_apart(&[a.clone(), close.clone()]).unwrap().expect("close rotated copies apart");
+        assert_eq!(joined_close.lumps().map_or(0, |l| l.len()), 2);
+    }
+
     /// Contact tests reject clearly apart bodies from their exact boxes without meshing either,
     /// while pairs within the contact-mesh chord margin (`gap + 2 * tol`) still run the mesh test.
     #[test]
