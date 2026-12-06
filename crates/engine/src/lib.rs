@@ -779,7 +779,8 @@ pub struct Preview {
     /// are as the solver placed them, after motion links and limits, as `joint.inspect` and
     /// `joint.drive` give them. Empty when the commands posed no joint.
     pub joints: Vec<crate::schema::joints::ReachedJoint>,
-    /// Routes resolved in the same solved pose as the parts, for a preview that posed joints.
+    /// Routes resolved in the same solved pose as the parts, for a preview whose result has
+    /// cable routes: a joint it posed, or a placement it moved without posing any joint.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The document after the commands: for what a front end works out of a previewed feature
     /// (Frame Member's centrelines).
@@ -793,7 +794,7 @@ impl Preview {
         let shown_sketches = after.sketches.iter().filter(|sketch| view::sketch_shown(result, sketch.feature)).map(|sketch| sketch.feature).collect();
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
-        let routes = (!joints.is_empty() && !result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
+        let routes = (!result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
         Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
     }
 
