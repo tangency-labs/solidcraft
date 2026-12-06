@@ -2266,8 +2266,5 @@ fn offset_field_stays_by_its_base_when_the_tip_leaves_the_view() {
     // The field stays inside the view, by the base it offsets from.
     let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the distance field");
     assert!(view.contains_rect(field), "the field must stay inside the viewport: {field:?} in {view:?}");
-    assert!(
-        field.expand(150.0).contains(base),
-        "the field must stay by the arrow's base, not at a clamped viewport edge: {field:?}, base {base:?}"
-    );
+    assert!(field.expand(150.0).contains(base), "the field must stay by the arrow's base, not at a clamped viewport edge: {field:?}, base {base:?}");
 }
