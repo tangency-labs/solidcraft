@@ -149,7 +149,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             if new_body && displaced(trial, *from) {
                 return Err(bad(
                     cmd,
-                    "can't move the feature out of its component: the component has been moved or turned, or has a joint. Move it back and remove the joint first",
+                    "can't move the feature out of its component: the component has been moved or turned (now or by a step in the history), or has a joint. Move it back, delete those steps and remove the joint first",
                 ));
             }
             let before = trial.doc.clone();
@@ -166,13 +166,20 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
 }
 
 /// Whether a placement of `component` is, or can be, anywhere but on its parent's axes: moved or
-/// turned, with a move not captured yet, or on a joint (which history steps can drive).
+/// turned, with a move not captured yet, moved by a captured position step (which can turn it and
+/// turn it back), or on a joint.
 fn displaced(trial: &Session, component: u64) -> bool {
     let doc = &trial.doc;
     doc.occurrences.iter().filter(|o| o.component == component).any(|o| {
         let moved = o.transform.iter().flatten().zip(solidcraft_doc::IDENTITY.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
         let jointed = doc.assembly.joints.iter().any(|j| [&j.a, &j.b].iter().any(|end| end.occurrence == o.id || end.inside.contains(&o.id)));
-        moved || jointed || trial.pending_moves.contains_key(&o.id)
+        let captured = doc.features.iter().any(|f| match &f.kind {
+            FeatureKind::CapturePosition { moves, .. } => {
+                moves.iter().any(|m| m.occurrence == o.id || m.path.as_ref().is_some_and(|path| path.contains(&o.id)))
+            }
+            _ => false,
+        });
+        moved || jointed || captured || trial.pending_moves.contains_key(&o.id)
     })
 }
 
