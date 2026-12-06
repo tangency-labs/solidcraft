@@ -133,6 +133,7 @@ fn a_butt_or_an_edge_weld_on_a_flush_tab_runs_round_its_slot_from_its_settings()
         body: Some(body.into()),
         index: Some(index),
         name: None,
+        from_edges: None,
     };
     let tops = vec![pick("plate", p, BESIDE), pick("tab", t, [9.0, 0.0, 0.0])];
     let settings = |weld_type: &str, group: &str, size: &[(&str, f64)]| WeldSettings {
