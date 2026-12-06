@@ -393,6 +393,8 @@ fn pieces(
         ));
     }
     let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
+    // every edge's size: the name reach is one edge's size further down
+    let reaches = reach;
     let tol_deg = k.tolerances.ang_tol_deg;
     let mut out = Pieces::default();
     // the pieces the session runs a picked edge on into across seams' vertices (#2864), each
@@ -411,7 +413,9 @@ fn pieces(
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
                 for split in splits_beside(k, b, e, at, edges, r)? {
-                    if !out.splits.iter().any(|s| s.edge == split.edge) {
+                    if one_size(b, &split, edges, reaches)?
+                        && !out.splits.iter().any(|s| s.edge == split.edge)
+                    {
                         out.splits.push(split);
                     }
                 }
@@ -449,7 +453,9 @@ fn pieces(
                 // of a smooth edge. Joined, the picked edge is the whole edge
                 None => {
                     if let Some(split) = split {
-                        if !out.splits.iter().any(|s| s.edge == split.edge) {
+                        if one_size(b, &split, edges, reaches)?
+                            && !out.splits.iter().any(|s| s.edge == split.edge)
+                        {
                             out.splits.push(split);
                         }
                     }
@@ -495,19 +501,9 @@ fn pieces(
                 continue;
             }
             if let Some(split) = split {
-                // the join makes one edge of the pieces at both of the split's ends: chain
-                // edges asked at different sizes there are left apart
-                let mut one_size = true;
-                for &v in &split.ends {
-                    let mut sizes = Vec::new();
-                    for x in vertex::edges(b, v, None)? {
-                        if let Some(r) = edges.iter().position(|&y| y == x).and_then(reach_of) {
-                            sizes.push(r.to_bits());
-                        }
-                    }
-                    one_size &= sizes.first().is_none_or(|q| sizes.iter().all(|r| r == q));
-                }
-                if one_size && !out.splits.iter().any(|s| s.edge == split.edge) {
+                if one_size(b, &split, edges, reaches)?
+                    && !out.splits.iter().any(|s| s.edge == split.edge)
+                {
                     out.splits.push(split);
                 }
                 continue;
@@ -523,6 +519,34 @@ fn pieces(
     // at, and the joined edge takes one size and one side
     out.faces.retain(|f| !apart.contains(f));
     Ok(out)
+}
+
+/// Whether the chain `edges` at each end of seam split `split` are asked at one size (`reach`:
+/// one for all, or one an edge). The join makes one edge of the pieces at both of the split's
+/// ends, and one edge takes one size: chain edges asked at different sizes there are left apart.
+///
+/// # Errors
+/// Those of the topology walks.
+fn one_size(b: &Brep, split: &SeamSplit, edges: &[EdgeId], reach: &[f64]) -> Result<bool> {
+    if reach.len() == 1 {
+        return Ok(true);
+    }
+    for &v in &split.ends {
+        let mut sizes = Vec::new();
+        for x in vertex::edges(b, v, None)? {
+            if let Some(r) = edges
+                .iter()
+                .position(|&y| y == x)
+                .and_then(|i| reach.get(i))
+            {
+                sizes.push(r.to_bits());
+            }
+        }
+        if !sizes.first().is_none_or(|q| sizes.iter().all(|r| r == q)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The faces of the seam edges at vertex `at` other than `e` and `n` (each with both its sides
