@@ -21,6 +21,7 @@ mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
 mod kernel_perf;
+mod kernel_stub;
 mod known_failing;
 mod layers;
 mod licences;
@@ -181,6 +182,12 @@ commands:
   skills          check that AGENTS.md, skills/ and .agents/skills/ cite files, `cargo xtask` commands and skills
                   that exist, that the router table lists exactly the skills there are, and that
                   AGENTS.md and new skills stay short
+  kernel-stub     the acceptance test of docs/design/kernel-layer.md §3: lists every edge from the
+                  app's composition roots (solidcraft, solidcraft-cli) into solidcore's side (a
+                  solidcore crate but cad-values and, until its schema moves, solidcore-record;
+                  solidcore's adapter crates), each with its chain; with none left, cargo check of
+                  the roots' `--no-default-features --features kernel-stub` build. Fails until
+                  that build compiles. Not run in CI
   mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
@@ -284,6 +291,7 @@ fn main() -> ExitCode {
         Some("fold-pending") => pending::run(&root()),
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
+        Some("kernel-stub") => kernel_stub::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
