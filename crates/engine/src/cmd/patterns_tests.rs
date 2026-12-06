@@ -4783,6 +4783,25 @@ fn copies_of_a_tapped_hole_are_threaded() {
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "only the original hole's thread");
 }
 
+/// #27215: a tapped hole drilled over a bore that is already there removes nothing. When that
+/// bore's wall cannot take the thread the hole is left unthreaded, and it says so, as the copies
+/// of a tapped hole do.
+#[test]
+fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+    // The bore: 10 mm deep, threaded 6 mm down its wall.
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 12], "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "Bore"}));
+    assert_eq!(s.world_state().unwrap().threads.len(), 1, "the bore's thread");
+    // A tapped hole over the same bore: it removes nothing, and asks for 20 mm of thread on a
+    // wall 10 mm long, so its thread is skipped and the hole is left as the bore was.
+    let r = run(&mut s, "solid.hole", json!({"position": [10, 15, 12], "thread": "M4", "depth": 10, "thread_depth": 20, "modeled": false, "name": "Tapped"}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(r.to_string().contains("the hole removes no material"), "{r}");
+    assert!(r.to_string().contains("the hole is not threaded: its wall cannot take the thread"), "{r}");
+    assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
+}
+
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.
 #[test]
 fn separate_body_pattern_copies_tapped_hole_markings() {
