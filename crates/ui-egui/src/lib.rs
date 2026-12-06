@@ -3739,7 +3739,7 @@ impl SolveApp {
             return;
         }
         // Any pipe route command from the toolbar or the command search: the Pipe Routes window.
-        if id.starts_with("route.") {
+        if id.starts_with("pipe_route.") {
             route_ui::open(self);
             return;
         }
