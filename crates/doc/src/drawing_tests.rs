@@ -1020,6 +1020,21 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
 }
 
 #[test]
+fn a_newer_drawing_loads_its_saved_drafting_profile() {
+    let profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["drafting_profile"] = profile.clone();
+
+    let opened = read(&saved).unwrap();
+    assert!(opened.newer_file.is_some(), "the drawing opens through the newer-file reader");
+    // Serialize the editable drawing directly, before the file writer restores unreadable fields.
+    let editable = serde_json::to_value(&opened).unwrap();
+    assert_eq!(editable.get("drafting_profile"), Some(&profile), "the newer-file reader loads the saved drafting profile");
+}
+
+#[test]
 fn newer_drawing_list_elements_are_reported_and_restored() {
     use table::{Kind, Place, SheetTable};
 
