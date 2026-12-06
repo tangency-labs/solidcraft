@@ -1009,7 +1009,8 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, exempt: &[u32]) -> Res
 
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
 /// (negative: against them), or by half each way when `symmetric`, by SMLib's thicken
-/// ([`crate::offset_backend::thicken`]).
+/// ([`crate::offset_backend::thicken`]). A closed single-shell sheet becomes a hollow two-shell
+/// solid.
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
@@ -1018,6 +1019,12 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         return Err(invalid(format!(
             "not supported yet: thickening a sheet whose faces face different ways (faces {a} and {b}): turn them to one side with Reverse Normal first"
         )));
+    }
+    if !body.is_surface() {
+        let r = body.kernel_record();
+        if r.shells.len() != 1 || r.regions.iter().skip(1).any(|g| g.void) {
+            return Err(invalid("thicken: cannot thicken a closed body that has multiple shells or an inner cavity"));
+        }
     }
     imp::thicken(body, thickness, symmetric)
 }
@@ -1777,30 +1784,6 @@ fn lofted_sheet(
     faced: bool,
     shape: &LoftShape,
 ) -> Result<Body> {
-    // Through runs of one curve along one or two rails, a loft the rails cannot follow is built
-    // piece by piece, as before #17014 (`crate::build::retry_piece_by_piece`, T-3530).
-    match lofted_sheet_by(sections, joins, rails, fit, faced, shape) {
-        Err(e) if retried_piece_by_piece(joins, rails, &e) && shape.is_plain() => {
-            lofted_sheet_by(sections, None, rails, fit, faced, shape).map_err(|_| e)
-        }
-        built => built,
-    }
-}
-
-/// Whether a sheet loft given `joins` that failed with `e` along `rails` is tried again with every
-/// piece a curve of its own ([`crate::build::retry_piece_by_piece`]).
-fn retried_piece_by_piece(joins: Option<&[Vec<bool>]>, rails: &[Vec<Vec3>], e: &KernelError) -> bool {
-    joins.is_some_and(|j| !j.is_empty()) && (1..=2).contains(&rails.len()) && crate::build::retry_piece_by_piece(e)
-}
-
-fn lofted_sheet_by(
-    sections: &[(Plane, Vec<Seg2>)],
-    joins: Option<&[Vec<bool>]>,
-    rails: &[Vec<Vec3>],
-    fit: crate::RailFit,
-    faced: bool,
-    shape: &LoftShape,
-) -> Result<Body> {
     let (all_closed, matched, reversed) = sheet_matched(sections, joins, rails, shape)?;
     if rails.len() > 2 {
         // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
@@ -1837,20 +1820,6 @@ fn lofted_sheet_by(
 }
 
 fn lofted_sheet_space(
-    sections: &[SpaceLoftSection],
-    joins: Option<&[Vec<bool>]>,
-    rails: &[Vec<Vec3>],
-    fit: crate::RailFit,
-    faced: bool,
-) -> Result<Body> {
-    // As [`lofted_sheet`]: piece by piece where the rails cannot follow the runs.
-    match lofted_sheet_space_by(sections, joins, rails, fit, faced) {
-        Err(e) if retried_piece_by_piece(joins, rails, &e) => lofted_sheet_space_by(sections, None, rails, fit, faced).map_err(|_| e),
-        built => built,
-    }
-}
-
-fn lofted_sheet_space_by(
     sections: &[SpaceLoftSection],
     joins: Option<&[Vec<bool>]>,
     rails: &[Vec<Vec3>],
@@ -1987,8 +1956,9 @@ fn closed_sections(
                 .iter()
                 .map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect())
                 .collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs }
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs, pieces }
         })
         .collect();
     Ok((out, reversed))
@@ -2036,8 +2006,9 @@ fn open_sections(
         .zip(runs)
         .map(|((plane, segs, _), runs)| {
             let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| segs.get(*i).map(|(_, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect() }
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect(), pieces }
         })
         .collect())
 }
@@ -2325,8 +2296,9 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 Vec::new()
             };
             let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| sec.items.get(*i).map(|(_, _, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs }
+            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs, pieces }
         })
         .collect())
 }
@@ -3855,6 +3827,119 @@ mod tests {
     #[test]
     fn thicken_a_sphere_patch_across_the_seam_of_the_face_below() {
         thicken_a_sphere_patch_across_its_seam(50.0);
+    }
+
+    /// #2693: thickening a closed sheet (sphere, box, or hexagonal torus) builds a hollow two-shell
+    /// solid with exact analytic volume, while open sheets keep their existing single-shell behaviour
+    /// and a thickness past curvature / room is refused clearly.
+    #[test]
+    fn thicken_closed_sheets_build_hollow_two_shell_solids() {
+        use std::f64::consts::PI;
+
+        let check_hollow = |body: &Body, want_v: f64, want_faces: usize, label: &str| {
+            assert!(!body.is_surface(), "{label}: must be a closed solid");
+            assert_eq!(body.shell_count(), 2, "{label}: expected 2 shells");
+            assert_eq!(body.material_region_count(), 1, "{label}: expected 1 material region");
+            assert_eq!(body.face_count(), want_faces, "{label}: face count");
+            let r = body.record();
+            assert_eq!(r.regions.len(), 3, "{label}: expected infinite + solid + void");
+            assert!(!r.regions[1].void && r.regions[2].void, "{label}: {:?}", r.regions);
+            assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
+            let v = measure(body).unwrap().volume;
+            assert!(rel(v, want_v) < 1e-7, "{label}: V {v} vs {want_v}");
+        };
+
+        // 1. Sphere sheet (R = 10, revolved semicircle full turn): +2, -2, symmetric 2 (±1).
+        let semi = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: PI }];
+        let sphere_sheet = revolve_sheet(&Plane::XZ, &[semi], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, 2.0 * PI).unwrap();
+        assert_eq!(sphere_sheet.open_edge_count().unwrap(), 0);
+        let sphere_v = |r: f64| (4.0 / 3.0) * PI * r * r * r;
+        let s_pos = thicken(&sphere_sheet, 2.0, false).unwrap();
+        let s_neg = thicken(&sphere_sheet, -2.0, false).unwrap();
+        let s_sym = thicken(&sphere_sheet, 2.0, true).unwrap();
+        let v_out = sphere_v(12.0) - sphere_v(10.0);
+        let v_in = sphere_v(10.0) - sphere_v(8.0);
+        let v_sym = sphere_v(11.0) - sphere_v(9.0);
+        // Depending on the revolve's normal sense, +2 is either outward or inward and -2 the other.
+        let (v_pos, v_neg) = (measure(&s_pos).unwrap().volume, measure(&s_neg).unwrap().volume);
+        let sphere_outward = (v_pos - v_out).abs() < (v_pos - v_in).abs();
+        check_hollow(&s_pos, if sphere_outward { v_out } else { v_in }, 2, "sphere +2");
+        check_hollow(&s_neg, if sphere_outward { v_in } else { v_out }, 2, "sphere -2");
+        check_hollow(&s_sym, v_sym, 2, "sphere sym 2");
+        assert!((v_pos - v_neg).abs() > 500.0, "one-sided signs must differ: {v_pos} vs {v_neg}");
+        // Curvature / room refusal on R = 10 sphere.
+        let inward_too_thick = if sphere_outward { -12.0 } else { 12.0 };
+        let err = thicken(&sphere_sheet, inward_too_thick, false).unwrap_err().to_string();
+        assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+        assert!(thicken(&sphere_sheet, 24.0, true).is_err(), "symmetric 24 mm past R=10 must fail");
+
+        // 2. Box sheet (20 x 20 x 20, all 6 faces stitched): +2, -2, symmetric 2 (±1).
+        let box_b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let box_pts = [
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(10.0, 10.0, 20.0),
+            Vec3::new(0.0, 10.0, 10.0),
+            Vec3::new(20.0, 10.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(10.0, 20.0, 10.0),
+        ];
+        let box_faces: Vec<Body> = box_pts.iter().map(|p| copy_faces(&box_b, &[*p]).unwrap()).collect();
+        let box_refs: Vec<&Body> = box_faces.iter().collect();
+        let box_sheet = stitch(&box_refs, 0.0).unwrap();
+        assert_eq!(box_sheet.open_edge_count().unwrap(), 0);
+        let b_out = thicken(&box_sheet, 2.0, false).unwrap();
+        let b_in = thicken(&box_sheet, -2.0, false).unwrap();
+        let b_sym = thicken(&box_sheet, 2.0, true).unwrap();
+        check_hollow(&b_out, 24.0_f64.powi(3) - 20.0_f64.powi(3), 12, "box +2");
+        check_hollow(&b_in, 20.0_f64.powi(3) - 16.0_f64.powi(3), 12, "box -2");
+        check_hollow(&b_sym, 22.0_f64.powi(3) - 18.0_f64.powi(3), 12, "box sym 2");
+        // History on symmetric closed box: 6 Face origins (inner) + 6 Offset origins (outer).
+        let bh = b_sym.history().expect("box sym history");
+        let n_face = bh.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 0, .. }])).count();
+        let n_off = bh.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Offset { operand: 0, .. }])).count();
+        assert_eq!((n_face, n_off), (6, 6), "symmetric closed box history");
+        let err = thicken(&box_sheet, -12.0, false).unwrap_err().to_string();
+        assert!(err.contains("no room"), "expected clear no-room refusal, got: {err}");
+        // Thickening an already-hollow solid is refused clearly.
+        assert!(thicken(&b_out, 1.0, false).is_err());
+
+        // 3. Hexagonal torus from #2693: regular hexagon circumradius 10 at x = 40 on XZ,
+        //    swept round a circle of radius 40 on XY.
+        //    Exact inradius r0 = 5 * sqrt(3). By Pappus, V(r) = 2*pi*40 * 2*sqrt(3)*r^2 = 160*sqrt(3)*pi*r^2.
+        let r0 = 5.0 * 3.0_f64.sqrt();
+        let hex_pts =
+            [Vec2::new(50.0, 0.0), Vec2::new(45.0, r0), Vec2::new(35.0, r0), Vec2::new(30.0, 0.0), Vec2::new(35.0, -r0), Vec2::new(45.0, -r0)];
+        let hex_segs: Vec<Seg2> = (0..6).map(|i| Seg2::Line { a: hex_pts[i], b: hex_pts[(i + 1) % 6] }).collect();
+        let hex_plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let path = [crate::PathSeg::Arc { a: Vec3::new(40.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::Z, angle: 2.0 * PI }];
+        let hex_torus = sweep_sheet(&hex_plane, std::slice::from_ref(&hex_segs), &path).unwrap();
+        assert_eq!(hex_torus.face_count(), 6);
+        assert_eq!(hex_torus.open_edge_count().unwrap(), 0);
+        let hex_vol = |r: f64| 160.0 * 3.0_f64.sqrt() * PI * r * r;
+        let h_v_out = hex_vol(r0 + 2.0) - hex_vol(r0);
+        let h_v_in = hex_vol(r0) - hex_vol(r0 - 2.0);
+        let h_v_sym = hex_vol(r0 + 1.0) - hex_vol(r0 - 1.0);
+        let h_pos = thicken(&hex_torus, 2.0, false).unwrap();
+        let h_neg = thicken(&hex_torus, -2.0, false).unwrap();
+        let h_sym = thicken(&hex_torus, 2.0, true).unwrap();
+        let h_pos_v = measure(&h_pos).unwrap().volume;
+        let hex_outward = (h_pos_v - h_v_out).abs() < (h_pos_v - h_v_in).abs();
+        check_hollow(&h_pos, if hex_outward { h_v_out } else { h_v_in }, 12, "hex torus +2");
+        check_hollow(&h_neg, if hex_outward { h_v_in } else { h_v_out }, 12, "hex torus -2");
+        check_hollow(&h_sym, h_v_sym, 12, "hex torus sym 2");
+        // Inward past hexagon inradius (r0 ≈ 8.660) is refused clearly.
+        let hex_too_thick = if hex_outward { -9.0 } else { 9.0 };
+        let err = thicken(&hex_torus, hex_too_thick, false).unwrap_err().to_string();
+        assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+
+        // 4. Existing open-sheet behaviour unchanged: 5-sided open hexagon thickens into a single-shell solid.
+        let open_hex = sweep_sheet(&hex_plane, &[hex_segs[..5].to_vec()], &path).unwrap();
+        assert!(open_hex.is_surface());
+        let open_solid = thicken(&open_hex, 2.0, false).unwrap();
+        assert!(!open_solid.is_surface());
+        assert_eq!(open_solid.shell_count(), 1);
+        assert_eq!(open_solid.face_count(), 12);
+        assert!(open_solid.validity().is_empty());
     }
 
     #[test]

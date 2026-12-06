@@ -1088,13 +1088,17 @@ const DESCRIBE_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::De
 /// A command's prose documentation and, for converted commands, its schemas.
 fn describe(s: &mut Session, p: &Value) -> Result<Value> {
     let id = p.get("command").and_then(Value::as_str).ok_or_else(|| crate::params::bad("engine.describe", "`command` must be a command id"))?;
-    if let Some(entry) = crate::plugin::describe_entry(s, id)? {
+    if let Some(mut entry) = crate::plugin::describe_entry(s, id)? {
+        if let Some(fields) = entry.as_object_mut() {
+            fields.insert("state".into(), json!(super::state::CommandState::default()));
+        }
         return Ok(entry);
     }
     let spec = super::find_command(id).ok_or_else(|| crate::EngineError::UnknownCommand(id.to_string()))?;
     let reply = crate::schema::inspect::DescribeResult {
         id: spec.id.to_string(),
         label: spec.label.to_string(),
+        state: super::state::command_state(s, &super::state::StateOverlay::default(), spec.id),
         params: spec.params.to_string(),
         input: spec.contract.map(|c| c.input_schema().to_value()),
         output: spec.output.map(|f| f().to_value()),
@@ -1119,6 +1123,7 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
                     shortcut: None,
                     params: "approval, params: declared entry inputs (engine.describe)".into(),
                     enabled: !s.disabled_plugins.contains(package_id),
+                    state: Default::default(),
                     disabled_reason: s.disabled_plugins.contains(package_id).then(|| "plugin is disabled".into()),
                     planned: None,
                 });
@@ -1130,7 +1135,15 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn model_threads(s: &mut Session, _p: &Value) -> Result<Value> {
     let st = s.world_state()?;
-    reply("model.threads", ModelThreads { threads: st.threads.iter().map(ModelThread::from).collect(), param_warnings: Vec::new() })
+    // Cosmetic and modelled threads, in timeline order: a modelled thread is the body's groove,
+    // not a cosmetic marking, and it is listed here too (#26387).
+    let mut threads: Vec<ModelThread> = st.threads.iter().map(ModelThread::from).collect();
+    threads.extend(st.modelled_threads.values().flatten().map(ModelThread::from));
+    // Timeline order is the feature's place in the design, not its id (a reordered feature keeps
+    // its id): a feature's own rows keep their order.
+    let order: std::collections::HashMap<u64, usize> = s.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    threads.sort_by_key(|t| order.get(&t.feature).copied().unwrap_or(usize::MAX));
+    reply("model.threads", ModelThreads { threads, param_warnings: Vec::new() })
 }
 
 fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {

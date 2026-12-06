@@ -1,5 +1,6 @@
 //! The offer to turn Pencil mode on, the first time a pen is used: people with a pen don't know the
-//! mode exists, and it is what lets the pen select while fingers move the view. It works like the
+//! mode exists. It enables finger navigation and palm rejection; pen selection works either way.
+//! It works like the
 //! 3D mouse's calibration offer (`space_mouse_offer`): one of the shared toasts, gone after
 //! `SHOW_SECONDS` unless pointed at, hidden for the run when a status or computing toast comes up.
 //! A pen has no identity to remember, so it is offered once, ever: its close (×) and its button
@@ -41,7 +42,7 @@ impl Action {
 /// Whether to offer Pencil mode: a pen has been used, Pencil mode is off, the offer hasn't been
 /// answered, and it hasn't gone for this run. No side effects.
 pub(crate) fn offerable(app: &SolveApp) -> bool {
-    app.pointers.pen_caps().pen && !app.preferences.pencil_mode && !app.preferences.pen_offered && !app.pen_offer.hidden
+    app.pointers.observed_pen_caps().pen && !app.preferences.pencil_mode && !app.preferences.pen_offered && !app.pen_offer.hidden
 }
 
 /// Whether the offer is due this frame, for the shared toast (`viewport::transient_messages`) to

@@ -89,7 +89,7 @@ fn without_parallel<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn available_cores() -> usize {
+pub(super) fn available_cores() -> usize {
     #[cfg(test)]
     if FORCE_SEQUENTIAL.with(std::cell::Cell::get) {
         return 1;
@@ -196,8 +196,10 @@ pub(super) fn prefetch_imports(
         if primed.iter().any(|p| p.results.contains_key(&f.id)) || rolled_results.get(&f.id).is_some_and(|(c, _, _)| *c == ctx) {
             continue;
         }
+        // An import's change is held for its feature outside the other changes
+        // ([`EvalCache::imports`]); the main loop finds it there, so look where it looks.
         let reads_key = import_reads_key(doc, vals, f, shared_ctx, import_digests);
-        if cache_guard.as_ref().is_some_and(|m| m.changes.map.contains_key(&reads_key)) {
+        if cache_guard.as_ref().is_some_and(|m| m.peek_change(reads_key).is_some()) {
             continue;
         }
         let (bucket_key, payload) = match records {
@@ -226,6 +228,8 @@ pub(super) fn prefetch_imports(
     if jobs.is_empty() || (jobs.len() == 1 && total_features <= 1) {
         return PreparedImports::default();
     }
+    #[cfg(test)]
+    cost_tests::count(|c| c.imports_prefetched += jobs.len());
     let outer = cores.min(MAX_WORKERS).min(jobs.len());
     let inner = (cores / outer.max(1)).clamp(1, 8);
     let decoded = kernel::map_on_threads(&jobs, outer, |job| -> Option<PreparedImport> {
@@ -407,7 +411,7 @@ pub(super) fn prefetch_components(
     // Workers start with no file scope: they run in the caller's, so the reads a chain makes
     // (a sketch text's font file) stay inside it.
     let carried = crate::worker_scope::capture();
-    let results = kernel::map_on_threads(&chains, outer, |chain| {
+    let run_chain = |chain: &ComponentChain<'_>| {
         crate::worker_scope::within(&carried, || {
             crate::progress::watch_nested(progress.clone(), || {
                 eval_component_chain(
@@ -430,7 +434,23 @@ pub(super) fn prefetch_components(
                 )
             })
         })
-    });
+    };
+    #[cfg(not(test))]
+    let results = kernel::map_on_threads(&chains, outer, run_chain);
+    // The imports a chain read on its worker, counted on this thread.
+    #[cfg(test)]
+    let results: Vec<_> = kernel::map_on_threads(&chains, outer, |chain| {
+        let (entries, work) = cost_tests::measure(|| run_chain(chain));
+        (entries, work.imports_read)
+    })
+    .into_iter()
+    .map(|r| {
+        r.map(|(entries, read)| {
+            cost_tests::count(|c| c.imports_prefetched += read);
+            entries
+        })
+    })
+    .collect();
     let mut by_key = HashMap::new();
     for entries in results.into_iter().flatten().flatten() {
         for (k, v) in entries {
@@ -492,7 +512,8 @@ fn eval_component_chain(
         // without recomputing or perturbing `EvalCache::hits` so later cold steps in the same
         // component can still run in parallel.
         let cached_change = if read.import {
-            cache.lock().ok().and_then(|m| m.changes.map.get(reads_key).map(|s| s.value.clone()))
+            // An import's change is held for its feature ([`EvalCache::imports`]).
+            cache.lock().ok().and_then(|m| m.peek_change(*reads_key).cloned())
         } else {
             key.relative.and_then(|k| cache.lock().ok().and_then(|m| m.changes.map.get(&k).map(|s| s.value.clone())))
         };
@@ -581,6 +602,9 @@ fn eval_component_chain(
             break;
         };
         if read.import {
+            // No change carries an import step's work to the main loop: count it with the chain.
+            #[cfg(test)]
+            cost_tests::add(counts);
             // Stage 1 already decoded the import payload; advance local state so subsequent
             // parametric features in this component can pre-evaluate, and let the main loop apply
             // the import itself in microseconds.
@@ -688,10 +712,12 @@ mod tests {
                 sheet: false,
                 copy_of: None,
                 mesh: None,
+                unchecked_faces: Vec::new(),
             }],
             vec![kernel::StepNode {
                 name: name.into(),
                 transform: crate::IDENTITY,
+                metadata: Default::default(),
                 bodies: vec![0],
                 items: Vec::new(),
                 left_out: Vec::new(),

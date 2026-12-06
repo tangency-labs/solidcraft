@@ -1653,7 +1653,8 @@ fn large_sketch_solves_fast() {
         sk.add_constraint(Length { l: l[0], value: 40.0 }, None).unwrap();
         sk.add_constraint(Length { l: l[1], value: 30.0 }, None).unwrap();
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time, not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve(&mut sk);
     let ms = t.elapsed().as_millis();
     assert!(rep.ok());
@@ -1725,7 +1726,9 @@ fn long_connected_chain_solves() {
         sk.add_constraint(ConstraintKind::Length { l, value: 10.0 }, None).unwrap();
         prev = p;
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time (70 s against this
+    // 10 s bound with every test binary running at once), not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve(&mut sk);
     let ms = t.elapsed().as_millis();
     eprintln!("chain: {ms} ms, iters {}", rep.iterations);
@@ -1991,6 +1994,89 @@ fn a_degree_nine_control_spline_stays_exact_and_closes_a_profile_exactly() {
     assert!(
         sk.add_curve(CurveKind::Spline { pts: high, control: true, degree: 10, periodic: false, nurbs: None, handles: Vec::new() }, None).is_err()
     );
+}
+
+#[test]
+fn point_on_high_degree_control_spline_solves_accurately_across_open_periodic_and_c0_nurbs() {
+    // #25984: 10 points constrained onto a 28-control-point degree-5 spline plus 10 free points
+    // must solve accurately onto the exact spline while leaving unrelated free points untouched.
+    let mut sk = Sketch::new();
+    let ctrl: Vec<usize> = (0..28)
+        .map(|i| {
+            let x = i as f64 * 4.0;
+            let y = 12.0 * ((i as f64) * 0.45).sin();
+            sk.add_point(v(x, y), None).unwrap()
+        })
+        .collect();
+    let spline = sk
+        .add_curve(CurveKind::Spline { pts: ctrl.clone(), control: true, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    let mut constrained = Vec::new();
+    for j in 0..10 {
+        let x = 8.0 + j as f64 * 10.0;
+        let y = 12.0 * ((x / 4.0) * 0.45).sin() + if j % 2 == 0 { 1.5 } else { -1.5 };
+        let p = sk.add_point(v(x, y), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: spline }, None).unwrap();
+        constrained.push(p);
+    }
+    let free_starts: Vec<(usize, Vec2)> = (0..10)
+        .map(|j| {
+            let pos = v(5.0 + j as f64 * 9.0, 40.0 + j as f64);
+            (sk.add_point(pos, None).unwrap(), pos)
+        })
+        .collect();
+    let solved = solve(&mut sk);
+    assert_eq!(solved.status, SolveStatus::Solved, "{solved:?}");
+    assert!(solved.max_residual < 1e-6, "residual={}", solved.max_residual);
+    for &p in &constrained {
+        let q = sk.point(p).unwrap();
+        assert!(off_curve(&sk, spline, q) < 1e-6, "point {p} at {q:?} off spline");
+    }
+    for (p, start) in free_starts {
+        assert!(sk.point(p).unwrap().dist(start) < 1e-12, "free point {p} drifted");
+    }
+
+    // Closed periodic degree-5 control spline.
+    let mut periodic_sk = Sketch::new();
+    let loop_pts: Vec<usize> = (0..10)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i as f64) / 10.0;
+            let r = 20.0 + 3.0 * (2.0 * a).cos();
+            periodic_sk.add_point(v(r * a.cos(), r * a.sin()), None).unwrap()
+        })
+        .collect();
+    let periodic_spline = periodic_sk
+        .add_curve(CurveKind::Spline { pts: loop_pts, control: true, degree: 5, periodic: true, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    let qp = periodic_sk.add_point(v(24.0, 2.0), None).unwrap();
+    periodic_sk.add_constraint(ConstraintKind::PointOnCurve { p: qp, c: periodic_spline }, None).unwrap();
+    let periodic_solved = solve(&mut periodic_sk);
+    assert_eq!(periodic_solved.status, SolveStatus::Solved, "{periodic_solved:?}");
+    assert!(off_curve(&periodic_sk, periodic_spline, periodic_sk.point(qp).unwrap()) < 1e-6);
+
+    // Non-rational custom-knot NURBS with a C0 triple interior knot at u = 0.5 and an open-end
+    // point: both the C0 corner and open-end fallbacks must solve cleanly.
+    let mut nurbs_sk = Sketch::new();
+    let npts_pos = [v(0.0, 0.0), v(4.0, 6.0), v(8.0, 6.0), v(12.0, 0.0), v(16.0, 6.0), v(20.0, 6.0), v(24.0, 0.0)];
+    let npts: Vec<usize> = npts_pos.iter().map(|q| nurbs_sk.add_point(*q, None).unwrap()).collect();
+    for &p in &npts {
+        nurbs_sk.points[p].fixed = true;
+    }
+    let nurbs = crate::nurbs::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0; npts.len()] };
+    let ncurve = nurbs_sk
+        .add_curve(CurveKind::Spline { pts: npts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+        .unwrap();
+    let p_corner = nurbs_sk.add_point(v(12.0, -1.0), None).unwrap();
+    let p_end = nurbs_sk.add_point(v(-1.0, 0.5), None).unwrap();
+    let p_mid = nurbs_sk.add_point(v(6.0, 3.0), None).unwrap();
+    for p in [p_corner, p_end, p_mid] {
+        nurbs_sk.add_constraint(ConstraintKind::PointOnCurve { p, c: ncurve }, None).unwrap();
+    }
+    let nurbs_solved = solve(&mut nurbs_sk);
+    assert_eq!(nurbs_solved.status, SolveStatus::Solved, "{nurbs_solved:?}");
+    for p in [p_corner, p_end, p_mid] {
+        assert!(off_curve(&nurbs_sk, ncurve, nurbs_sk.point(p).unwrap()) < 1e-6, "nurbs point {p} off curve");
+    }
 }
 
 /// How far apart two curves run: the largest distance from a sample of either to the other.
@@ -2678,6 +2764,60 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
     assert!(
         sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None).is_err()
     );
+}
+
+/// T-4688: a projected rim the kernel carries as a rational cubic (an ellipse's quarters raised
+/// from conics, each joint knot three times) is its conics exactly, one a span, not 24 chords a
+/// span: an extrusion of the chords had a flat wall each (11,522 faces, 144 s). A rational cubic
+/// that is not a raised conic still has no exact pieces.
+#[test]
+fn a_rational_cubic_raised_from_conics_is_its_conics() {
+    let mut sk = Sketch::new();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    // Two quarters of the ellipse of semi-axes 5 and 2 about (9, 1), each the conic (a, apex, b)
+    // of middle weight w, raised to a cubic in homogeneous points.
+    let (c, a, b) = (v(9.0, 1.0), v(5.0, 0.0), v(0.0, 2.0));
+    let quarters = [[c + a, c + a + b, c + b], [c + b, c + b - a, c - a]];
+    let mut ctrl = Vec::new();
+    let mut weights = Vec::new();
+    for (k, [p0, p1, p2]) in quarters.iter().enumerate() {
+        let h = [(*p0, 1.0), (*p1, w), (*p2, 1.0)];
+        let raised = [h[0], blend(h[0], h[1], 2.0 / 3.0), blend(h[1], h[2], 1.0 / 3.0), h[2]];
+        for (i, (p, wt)) in raised.iter().enumerate() {
+            if k == 1 && i == 0 {
+                continue; // the joint, shared
+            }
+            ctrl.push(*p);
+            weights.push(*wt);
+        }
+    }
+    fn blend((p, wp): (Vec2, f64), (q, wq): (Vec2, f64), t: f64) -> (Vec2, f64) {
+        let wt = wp * (1.0 - t) + wq * t;
+        ((p * (wp * (1.0 - t)) + q * (wq * t)) * (1.0 / wt), wt)
+    }
+    let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], weights };
+    let pts: Vec<usize> = ctrl.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+    let s = sk
+        .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() }, None)
+        .unwrap();
+    let pieces = sk.exact_pieces(s);
+    assert_eq!(pieces.len(), 2, "one conic a span: {pieces:?}");
+    for (piece, [p0, p1, p2]) in pieces.iter().zip(&quarters) {
+        let Seg2::Conic { a, apex, b, w: cw } = *piece else { panic!("{piece:?}") };
+        for (got, want) in [(a, *p0), (apex, *p1), (b, *p2)] {
+            assert!(got.dist(want) < 1e-12, "{got:?} {want:?}");
+        }
+        assert!((cw - w).abs() < 1e-12, "{cw}");
+    }
+    // Every point of the spline lies on the ellipse.
+    for k in 0..=40 {
+        let q = nurbs.point(&ctrl, 3, k as f64 / 40.0).unwrap() - c;
+        assert!(((q.x / 5.0).powi(2) + (q.y / 2.0).powi(2) - 1.0).abs() < 1e-12, "{k}");
+    }
+    // One weight moved: a cubic no conic was raised to, which keeps no exact pieces.
+    let mut bent = nurbs.clone();
+    bent.weights[1] *= 1.01;
+    assert!(bent.segs(&ctrl, 3).is_none());
 }
 
 /// #8639: two rounded rectangles drawn as closed control-point splines with the same straight

@@ -90,6 +90,10 @@ macro_rules! unpaged_preferences {
             render_library_recent: std::collections::VecDeque<(String, String)> = Default::default();
             /// Render shell preference, independent of the document and Design history.
             render_shots_strip: bool = true;
+            /// A problem report attaches the model (.sc file): ticked or not on the last report, kept for
+            /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
+            /// or resets it. Off until the person first ticks it.
+            report_include_design: bool = false;
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
@@ -158,6 +162,8 @@ macro_rules! unpaged_preferences {
             /// so fingers move the view on a device with a pen; once they have, their choice stays.
             /// Settings loaded from another tab or an older build are not a change made here.
             touchscreen_navigation_set_by_user: bool = false;
+            /// Remember the opt-in from the Trace Region card. Off keeps Alt-wheel for camera zoom.
+            trace_tolerance_wheel: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
             /// URDF export writes motion links as `<mimic>`. Default false: each joint is free, as
