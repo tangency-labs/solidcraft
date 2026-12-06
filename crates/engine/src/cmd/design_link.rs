@@ -352,7 +352,103 @@ type LinkLocation = (PathBuf, Option<PathBuf>);
 struct LinkFrame {
     file: PathBuf,
     location: LinkLocation,
-    children: std::vec::IntoIter<String>,
+    children: Arc<Vec<String>>,
+    next: usize,
+}
+
+enum CachedLinkRead {
+    Paths(Arc<Vec<String>>),
+    BudgetExceeded,
+    Unreadable,
+}
+
+type CachedPathsMap = std::collections::HashMap<PathBuf, Option<(Arc<Vec<String>>, u64)>>;
+
+/// Shared memoization cache across multiple [`check_component_cycles_cached`] calls for the same
+/// root design (e.g. Phase 2A of `update_links`).
+///
+/// Scoped to a single operation and dropped immediately afterwards so edits between commands never
+/// see stale state. Caches canonicalized `LinkLocation`s, parsed child link paths (with exact
+/// scan-budget charges), and `LinkLocation`s proven free of any path to `root` by a completed
+/// (`Ok(true)`) walk.
+#[derive(Default)]
+pub(super) struct CycleWalkCache {
+    locations: std::sync::Mutex<std::collections::HashMap<PathBuf, LinkLocation>>,
+    paths: std::sync::Mutex<CachedPathsMap>,
+    safe: std::sync::Mutex<std::collections::HashSet<LinkLocation>>,
+    #[cfg(test)]
+    disk_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl CycleWalkCache {
+    fn link_location(&self, file: &Path, root: Option<&str>) -> LinkLocation {
+        if let Ok(locations) = self.locations.lock()
+            && let Some(cached) = locations.get(file)
+        {
+            return cached.clone();
+        }
+        let computed = link_location(file, root);
+        if let Ok(mut locations) = self.locations.lock() {
+            locations.insert(file.to_path_buf(), computed.clone());
+        }
+        computed
+    }
+
+    fn is_safe(&self, location: &LinkLocation) -> bool {
+        self.safe.lock().ok().is_some_and(|safe| safe.contains(location))
+    }
+
+    fn mark_safe(&self, locations: impl IntoIterator<Item = LinkLocation>, destination: Option<&Path>) {
+        if let Ok(mut safe) = self.safe.lock() {
+            for location in locations {
+                if destination != Some(location.0.as_path()) {
+                    safe.insert(location);
+                }
+            }
+        }
+    }
+
+    fn read_link_paths(&self, identity: &Path, shown: &str, root: Option<&str>, scan_left: &mut u64) -> CachedLinkRead {
+        if let Ok(paths) = self.paths.lock()
+            && let Some(cached) = paths.get(identity)
+        {
+            return match cached {
+                Some((children, charged)) => match scan_left.checked_sub(*charged) {
+                    Some(left) => {
+                        *scan_left = left;
+                        CachedLinkRead::Paths(Arc::clone(children))
+                    }
+                    None => CachedLinkRead::BudgetExceeded,
+                },
+                None => CachedLinkRead::Unreadable,
+            };
+        }
+        #[cfg(test)]
+        self.disk_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let before = *scan_left;
+        match solidcraft_io::read_design_link_paths_file(shown, root, scan_left) {
+            Ok(Some(children)) => {
+                let charged = before.saturating_sub(*scan_left);
+                let children = Arc::new(children);
+                if let Ok(mut paths) = self.paths.lock() {
+                    paths.insert(identity.to_path_buf(), Some((Arc::clone(&children), charged)));
+                }
+                CachedLinkRead::Paths(children)
+            }
+            Ok(None) => CachedLinkRead::BudgetExceeded,
+            Err(_) => {
+                if let Ok(mut paths) = self.paths.lock() {
+                    paths.insert(identity.to_path_buf(), None);
+                }
+                CachedLinkRead::Unreadable
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn disk_reads(&self) -> usize {
+        self.disk_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
@@ -382,7 +478,13 @@ fn path_bytes(paths: &[String]) -> usize {
 /// A session with no file (`root` is `None`) cannot be on a loop either: nothing can link back to
 /// a design that has no file, so a loop below `source` is not closed by this link.
 pub(super) fn check_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>) -> crate::Result<bool> {
-    walk_component_cycles(root, source, paths, None, false)
+    walk_component_cycles(root, source, paths, None, false, None)
+}
+
+/// [`check_component_cycles`] sharing memoized file reads and proven-safe subgraphs across sibling
+/// links in one operation (such as Phase 2A of `update_links`).
+pub(super) fn check_component_cycles_cached(root: Option<&str>, source: &Path, paths: Vec<String>, cache: &CycleWalkCache) -> crate::Result<bool> {
+    walk_component_cycles(root, source, paths, None, false, Some(cache))
 }
 
 /// Check the component paths as they will be stored at `path`. A move will also
@@ -392,7 +494,7 @@ pub(super) fn check_written_component_cycles(path: &str, paths: Vec<String>, rem
         return Ok(true);
     }
     let removed = removed.map(|old| link_location(Path::new(old), Some(path)).0);
-    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref(), false)
+    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref(), false, None)
 }
 
 /// Walk only the component dependency graph. A missing or unavailable descendant cannot be read,
@@ -401,60 +503,89 @@ pub(super) fn check_written_component_cycles(path: &str, paths: Vec<String>, rem
 ///
 /// `any_loop`: report a loop anywhere below `source` (the open warning); otherwise only one that
 /// leads back to the destination, the design being written or linked into.
-fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, removed: Option<&Path>, any_loop: bool) -> crate::Result<bool> {
+fn walk_component_cycles(
+    root: Option<&str>,
+    source: &Path,
+    paths: Vec<String>,
+    removed: Option<&Path>,
+    any_loop: bool,
+    cache: Option<&CycleWalkCache>,
+) -> crate::Result<bool> {
     let mut active = BTreeMap::new();
     let mut finished = BTreeSet::new();
     let mut stack = Vec::new();
     let file = link_target(source);
-    let location = link_location(source, root);
+    let resolve_location = |p: &Path| match cache {
+        Some(cache) => cache.link_location(p, root),
+        None => link_location(p, root),
+    };
+    let location = resolve_location(source);
     let mut destination = None;
     if let Some(root) = root {
         let base = link_target(Path::new(root));
         if file == base {
             destination = Some(location.0.clone());
         } else if solidcraft_io::vfs::check_design_path(root, Some(root)).is_ok() {
-            let base_location = link_location(Path::new(root), Some(root));
+            let base_location = resolve_location(Path::new(root));
             if base_location.0 == location.0 {
                 return Err(component_cycle_error([base, file]));
             }
             destination = Some(base_location.0.clone());
             active.insert(base_location.clone(), 0);
-            stack.push(LinkFrame { file: base, location: base_location, children: Vec::new().into_iter() });
+            stack.push(LinkFrame { file: base, location: base_location, children: Arc::new(Vec::new()), next: 0 });
         }
     }
+    let use_safe_cache = cache.filter(|_| removed.is_none() && !any_loop);
+    if let Some(cache) = use_safe_cache
+        && destination.as_deref() != Some(location.0.as_path())
+        && cache.is_safe(&location)
+    {
+        return Ok(true);
+    }
+    let source_location = location.clone();
     // When opening a design, source is the root itself. When inserting a link it is the child.
     let mut retained = path_bytes(&paths);
     active.insert(location.clone(), stack.len());
-    stack.push(LinkFrame { file, location, children: paths.into_iter() });
+    stack.push(LinkFrame { file, location, children: Arc::new(paths), next: 0 });
 
     let mut edges = 0;
     let mut scan_left = MAX_LINK_SCAN_BYTES;
     let mut complete = true;
-    while let Some(frame) = stack.last_mut() {
+    while !stack.is_empty() {
         if solidcraft_doc::progress::cancelled() {
             return Err(crate::EngineError::Cancelled("check component links".to_owned()));
         }
-        let Some(path) = frame.children.next() else {
-            if let Some(done) = stack.pop() {
-                active.remove(&done.location);
+        let file = {
+            let Some(frame) = stack.last_mut() else {
+                break;
+            };
+            if frame.next >= frame.children.len() {
+                if let Some(done) = stack.pop() {
+                    active.remove(&done.location);
+                }
+                continue;
             }
-            continue;
+            let next = frame.next;
+            frame.next += 1;
+            let Some(path) = frame.children.get(next) else {
+                continue;
+            };
+            edges += 1;
+            if edges > MAX_LINK_EDGES || retained > MAX_LINK_PATH_BYTES {
+                complete = false;
+                break;
+            }
+            if solidcraft_io::vfs::design_path_refusal(path, root).is_some() {
+                continue;
+            }
+            let from = frame.file.to_string_lossy();
+            absolute(&resolve(Some(&from), path))
         };
-        edges += 1;
-        if edges > MAX_LINK_EDGES || retained > MAX_LINK_PATH_BYTES {
-            complete = false;
-            break;
-        }
-        let from = frame.file.to_string_lossy();
-        if solidcraft_io::vfs::design_path_refusal(&path, root).is_some() {
-            continue;
-        }
-        let file = absolute(&resolve(Some(&from), &path));
         let shown = file.to_string_lossy();
         if solidcraft_io::vfs::check_design_path(&shown, root).is_err() {
             continue;
         }
-        let location = link_location(&file, root);
+        let location = resolve_location(&file);
         // An alias of the destination refers to the design being edited, regardless of the
         // alias's folder. Elsewhere the folder still determines a file's outgoing links.
         let start = if destination.as_ref() == Some(&location.0) { Some(0) } else { active.get(&location).copied() };
@@ -465,20 +596,36 @@ fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, 
             // A loop that does not pass through the destination: not closed by this write.
             continue;
         }
-        if removed == Some(location.0.as_path()) || !finished.insert(location.clone()) || !solidcraft_io::is_design_path(&shown) {
+        if removed == Some(location.0.as_path())
+            || use_safe_cache.is_some_and(|c| c.is_safe(&location))
+            || !finished.insert(location.clone())
+            || !solidcraft_io::is_design_path(&shown)
+        {
             continue;
         }
-        match solidcraft_io::read_design_link_paths_file(&shown, root, &mut scan_left) {
-            Ok(Some(children)) if !children.is_empty() => {
+        let read = match cache {
+            Some(cache) => cache.read_link_paths(&location.0, &shown, root, &mut scan_left),
+            None => match solidcraft_io::read_design_link_paths_file(&shown, root, &mut scan_left) {
+                Ok(Some(children)) => CachedLinkRead::Paths(Arc::new(children)),
+                Ok(None) => CachedLinkRead::BudgetExceeded,
+                Err(_) => CachedLinkRead::Unreadable,
+            },
+        };
+        match read {
+            CachedLinkRead::Paths(children) if !children.is_empty() => {
                 retained = retained.saturating_add(path_bytes(&children));
                 active.insert(location.clone(), stack.len());
-                stack.push(LinkFrame { file, location, children: children.into_iter() });
+                stack.push(LinkFrame { file, location, children, next: 0 });
             }
-            Ok(None) => complete = false,
+            CachedLinkRead::BudgetExceeded => complete = false,
             _ => {}
         }
     }
-    if !complete {
+    if complete {
+        if let Some(cache) = use_safe_cache {
+            cache.mark_safe(finished.into_iter().chain([source_location]), destination.as_deref());
+        }
+    } else {
         log::info!("{}: could not finish checking component links within the link graph limits", source.display());
     }
     Ok(complete)
@@ -490,7 +637,7 @@ pub fn component_link_open_warning(doc: &Document, path: &str) -> Option<String>
         return None;
     }
     let paths = doc.links.values().map(|link| link.path.clone()).collect();
-    match walk_component_cycles(Some(path), Path::new(path), paths, None, true) {
+    match walk_component_cycles(Some(path), Path::new(path), paths, None, true, None) {
         Err(error @ crate::EngineError::LinkCycle { .. }) => Some(format!("The design opened with its saved linked bodies. {error}")),
         Ok(false) => {
             let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
