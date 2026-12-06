@@ -5792,10 +5792,18 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         return hits.clone();
     }
     // Hover feedback mirrors what a 3D bridge click will snap to; clicks still go through `pick`.
-    let Some(hits) = picks_with_feedback(app, proj, pos, crate::sketch3d::drawing(app), feedback) else {
+    let Some(mut hits) = picks_with_feedback(app, proj, pos, crate::sketch3d::drawing(app), feedback) else {
         // No partial answer or cached miss: retry when the index is ready.
         return Vec::new();
     };
+    // While the Weld panel is open its preview and the placed beads are not picked: a click goes
+    // to the part under them (a picked face under the preview can be clicked again to take it out).
+    if crate::dialogs_weld::is_open(app) {
+        hits.retain(|hit| match hit {
+            Hit::Face { body, .. } | Hit::Edge { body, .. } => !(crate::dialogs_weld::is_preview(app, body) || app.session.weld_of_body(body).is_some()),
+            _ => true,
+        });
+    }
     app.viewport.last_pick = Some((key, hits.clone()));
     hits
 }
@@ -11129,13 +11137,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 Hit::Face { body, .. } | Hit::Edge { body, .. } => app.session.weld_of_body(body),
                                 _ => None,
                             });
-                            // The bead's face or edge is selected too, so the click shows in the view
-                            // (weld playground).
+                            let picked = if weld.is_some() { None } else { picked };
                             if weld.is_some() || !add {
                                 app.tree.selected_weld = weld;
                             }
+                            if let Some(id) = weld {
+                                let name = app.session.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()).unwrap_or_default();
+                                app.set_status(format!("{name} selected in the Welds folder: double-click the bead to edit it"), false);
+                            }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
-                            select(app, sel.clone(), add, allow_toggle);
+                            select(app, sel.clone(), add && weld.is_none(), allow_toggle);
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
                             }

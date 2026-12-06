@@ -86,7 +86,10 @@ pub(crate) struct Preview(Arc<Mutex<PreviewBeads>>);
 #[derive(Default)]
 struct PreviewBeads {
     beads: Vec<ModelBody>,
-    /// Counts the changes of `beads`.
+    /// A spot not clicked yet, under the pointer: a disc of its diameter, and where it is.
+    ghost: Option<ModelBody>,
+    ghost_at: String,
+    /// Counts the changes of `beads` and `ghost`.
     generation: u64,
     /// The world last drawn with them: the world, the generation, the world with the beads.
     shown: Option<(Weak<ModelState>, u64, Arc<ModelState>)>,
@@ -102,7 +105,7 @@ impl std::fmt::Debug for Preview {
 const PREVIEW_WHITE: [f32; 3] = [0.72, 0.83, 1.0];
 
 /// How much of the preview bead the view draws: a see-through ghost.
-pub(crate) const PREVIEW_OPACITY: f64 = 0.6;
+pub(crate) const PREVIEW_OPACITY: f64 = 0.5;
 
 /// Whether the Weld panel is open (a double click on a placed bead then opens that weld instead).
 pub(crate) fn is_open(app: &SolveApp) -> bool {
@@ -118,7 +121,7 @@ pub(crate) fn is_preview(app: &SolveApp, name: &str) -> bool {
 pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelState> {
     let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return world };
     let Ok(mut held) = state.preview.0.lock() else { return world };
-    if held.beads.is_empty() {
+    if held.beads.is_empty() && held.ghost.is_none() {
         return world;
     }
     if let Some((w, generation, shown)) = &held.shown
@@ -129,6 +132,7 @@ pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelS
     }
     let mut st = (*world).clone();
     st.bodies.extend(held.beads.iter().cloned());
+    st.bodies.extend(held.ghost.iter().cloned());
     let shown = Arc::new(st);
     held.shown = Some((Arc::downgrade(&world), held.generation, shown.clone()));
     shown
@@ -218,20 +222,35 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         // the preview waits for the type
         return true;
     }
-    let Ok(mut p) = request(d) else { return false };
-    // a spot follows the pointer before it is clicked: the place under it on a part's face
-    // (to half a millimetre, so a still pointer asks for nothing new) previews as one more spot
-    let mut shown = items.clone();
+    let Ok(p) = request(d) else { return false };
+    let shown = items.clone();
+    // a spot follows the pointer before it is clicked: a ghost disc of its diameter on the face
+    // under the pointer, made at once (no weld is built for it, so it never lags); the spots
+    // already clicked are the built preview
+    let hover = match (&d.kind, &app.viewport.hover) {
+        (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point })) if state.panel.weld_type == WeldType::Spot => {
+            let snap = |v: f64| (v * 4.0).round() / 4.0;
+            let across = crate::ui_kit::parse_number(&state.panel.size.d).filter(|v| *v > 0.0).unwrap_or(5.0);
+            Some((body.clone(), *index, [snap(point.x), snap(point.y), snap(point.z)], across))
+        }
+        _ => None,
+    };
+    let hover_at = hover.as_ref().map(|(body, index, at, across)| format!("{body} {index} {at:?} {across}")).unwrap_or_default();
     if let Kind::Weld(state) = &d.kind
-        && state.panel.weld_type == WeldType::Spot
-        && let Some(crate::viewport::Hit::Face { body, index, point }) = &app.viewport.hover
-        && app.session.world_state().is_ok_and(|w| w.body(body).is_some())
+        && let Ok(mut held) = state.preview.0.lock()
+        && held.ghost_at != hover_at
     {
-        let snap = |v: f64| (v * 2.0).round() / 2.0;
-        let mut point = *point;
-        (point.x, point.y, point.z) = (snap(point.x), snap(point.y), snap(point.z));
-        shown.push(Sel::Face { body: body.clone(), index: *index, point });
-        p["picks"] = Value::Object(grouped(state, &shown));
+        let ghost = hover.and_then(|(body, index, at, across)| {
+            let world = app.session.world_state().ok()?;
+            let part = world.body(&body)?;
+            let normal = part.body.face_normal_at(index, at.into()).ok().flatten()?;
+            let disc = solidcraft_engine::doc::kernel::cylinder(at.into(), normal, across / 2.0, 0.3).ok()?;
+            Some(ModelBody::new(format!("{} preview spot", state.panel.number), disc.with_color(Some(PREVIEW_WHITE)), 0))
+        });
+        held.ghost = ghost;
+        held.ghost_at = hover_at;
+        held.generation = held.generation.wrapping_add(1);
+        held.shown = None;
     }
     let key = p.to_string();
     let Kind::Weld(state) = &mut d.kind else { return false };
@@ -316,6 +335,9 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
     let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
+    // blended toes with an overlap of 0 are the plain convex face
+    let no_overlap = crate::ui_kit::parse_number(&p.overlap).is_some_and(|v| v <= 0.0);
+    let face = if p.blend_toes && no_overlap { Face::Convex } else { p.face };
     let mut result = json!({
         "weld_type":weld_type, "picks":{}, "size":size,
         "symbol_standard":p.symbol_standard,
@@ -325,9 +347,9 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "tack_mode":tack_mode,
         "root_gap":(!p.root_gap.trim().is_empty()).then_some(&p.root_gap),
         "add_fillet":p.add_fillet,
-        "face":match p.face {Face::Standard=>"standard",Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
+        "face":match face {Face::Standard=>"standard",Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
         "size_by_leg":p.size_by_leg,
-        "blend_toes":p.blend_toes,
+        "blend_toes":p.blend_toes && !no_overlap,
         "sheet_picked":p.sheet_picked,
         "tangent_chain":p.tangent_chain,
         "spans":if p.spans {
@@ -350,7 +372,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "spot_look":spot_look,
         "reference_plane":"sketch",
         "density":(!p.density.trim().is_empty()).then_some(&p.density),
-        "overlap":(!p.overlap.trim().is_empty()).then_some(&p.overlap),
+        "overlap":(!p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap),
         "symbol":crate::weld_panel::symbol::record(p).ok()
     });
     if let Some(object) = result.as_object_mut() {
@@ -359,18 +381,25 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
     Ok(result)
 }
 
-/// Passes per layer as typed ("1, 2, 3", root first); empty: none given (one pass).
+/// The pass layout as typed, root first: one number is that many layers of one pass each,
+/// stacked up through the groove ("3"); a list is the passes in each layer ("1, 2, 3"). Empty:
+/// none given (one pass).
 fn passes(p: &WeldPanelState) -> Result<Option<Vec<u32>>, String> {
     if !p.passes_shown || p.passes_layout.trim().is_empty() {
         return Ok(None);
     }
-    p.passes_layout
+    let typed = p
+        .passes_layout
         .split([',', ' ', ';'])
         .filter(|t| !t.is_empty())
         .map(|t| t.parse::<u32>().ok().filter(|&n| n > 0))
         .collect::<Option<Vec<u32>>>()
-        .map(Some)
-        .ok_or_else(|| tr!("ui.weld.passes_layout.invalid").to_string())
+        .ok_or_else(|| tr!("ui.weld.passes_layout.invalid").to_string())?;
+    let layers = if let [layers] = typed[..] { Some(layers) } else { None };
+    Ok(Some(match layers {
+        Some(layers) => vec![1; layers.min(20) as usize],
+        None => typed,
+    }))
 }
 
 /// The group of weld.create's picks a weld type reads.
@@ -465,6 +494,14 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
             if !sized && !size.contains_key(*key) {
                 size.insert((*key).into(), json!(value));
             }
+        }
+        // partial penetration with no depth typed yet: a basic depth, so the weld builds
+        if state.panel.weld_type == WeldType::Butt && state.panel.partial_penetration && !size.contains_key("s") {
+            size.insert("s".into(), json!(3.0));
+        }
+        // one unequal leg typed: the weld needs a or z for the other
+        if state.panel.weld_type == WeldType::Fillet && !size.contains_key("a") && !size.contains_key("z") && size.contains_key("z1") != size.contains_key("z2") {
+            size.insert("a".into(), json!(3.0));
         }
     }
     let picks = d.inputs.first().map(|i| grouped(state, &i.items)).unwrap_or_default();
@@ -632,6 +669,17 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         }
     }
     chips(d, false);
+    // a stud picked by its own part (its foot edge or its side) takes its size from that part
+    let stud_picked = d.inputs.first().and_then(|input| input.items.iter().find(|sel| matches!(sel, Sel::Face { .. } | Sel::Edge { .. }))).is_some_and(
+        |sel| match sel {
+            Sel::Edge { .. } => true,
+            Sel::Face { body, index, .. } => world.body(body).is_some_and(|part| part.body.planar_face(*index).is_none()),
+            _ => false,
+        },
+    );
+    if let Kind::Weld(state) = &mut d.kind {
+        state.panel.stud_picked = stud_picked;
+    }
     if follow_picks(app, d) {
         // look again for the type or the preview's beads worked out off the window thread
         host.request_frame_after(std::time::Duration::from_millis(30));

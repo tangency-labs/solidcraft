@@ -214,6 +214,8 @@ pub struct WeldPanelState {
     pub notices: Vec<WeldNotice>,
     pub type_picker_open: bool,
     pub tack_mode: usize,
+    /// A stud weld's stud is picked by its own part (its foot edge or side), which gives its size.
+    pub stud_picked: bool,
 }
 
 impl Default for WeldPanelState {
@@ -263,6 +265,7 @@ impl Default for WeldPanelState {
             notices: Vec::new(),
             type_picker_open: false,
             tack_mode: 0,
+            stud_picked: false,
         }
     }
 }
@@ -417,7 +420,7 @@ pub(super) struct Measurements {
 
 /// Scrollable content only; the host supplies the shared tool-panel chrome.
 pub(crate) fn show_body(host: &mut impl crate::dialogs::tool_body::ToolBody, state: &mut WeldPanelState) -> WeldPanelEvent {
-    sections::fields(host, state, false)
+    sections::fields(host, state, true)
 }
 
 /// Bounded tool card, 344 points wide in the standard app metrics.

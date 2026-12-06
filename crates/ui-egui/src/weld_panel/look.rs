@@ -153,13 +153,16 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             }
             state.penetration_shown = false;
             if state.passes_shown {
-                // a first layout to see passes at once: a root pass, then two on top
+                // a first layout to see passes at once: three layers stacked up through the groove
                 if state.passes_layout.trim().is_empty() {
-                    state.passes_layout = "1, 2".into();
+                    state.passes_layout = "3".into();
                 }
                 render(
                     sink,
-                    [Field::text("passes_layout", tr!("ui.weld.passes_layout"), &mut state.passes_layout, tr!("ui.weld.passes_layout.hint"))],
+                    [
+                        Field::text("passes_layout", "Layers", &mut state.passes_layout, "3"),
+                        Field::hint("passes_layout_hint", "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer."),
+                    ],
                 );
             }
         }

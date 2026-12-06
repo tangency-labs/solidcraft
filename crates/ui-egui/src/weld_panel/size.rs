@@ -46,12 +46,44 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             render(sink, fields);
             state.partial_penetration = selected == 1;
         }
-        if state.weld_type == WeldType::Stud {
-            render(
-                sink,
-                [Field::hint("stud_size_from_part", "d is used only for a stud placed by a point on the plate. A picked stud part keeps its own size.")],
-            );
-        }
+        // what each size means, in words (the letters alone are not clear enough)
+        let face_word = match state.face {
+            Face::Concave => "how far the face dips in",
+            _ => "how far the face bulges out",
+        };
+        let legend: Vec<String> = match state.weld_type {
+            WeldType::Fillet => {
+                let size_word = if state.size_by_leg { "z: leg, how far the bead runs along each part." } else { "a: throat, from the corner straight out to the bead's face." };
+                let mut lines = vec![size_word.to_owned()];
+                if matches!(state.face, Face::Convex | Face::Concave) {
+                    lines.push(format!("h: {face_word}."));
+                }
+                lines.push("Too large for the joint? The largest size that fits is used.".to_owned());
+                lines
+            }
+            WeldType::Butt => {
+                let mut lines = Vec::new();
+                if matches!(state.face, Face::Convex | Face::Concave) || state.blend_toes {
+                    lines.push(format!("h: {face_word}."));
+                }
+                if state.partial_penetration {
+                    lines.push("s: how deep the weld goes into the groove, from the plates' face.".to_owned());
+                }
+                lines
+            }
+            WeldType::Spot => vec!["d: diameter of each spot.".to_owned()],
+            WeldType::Plug => vec![format!("h: {face_word} (convex or concave face). The width comes from the hole.")],
+            WeldType::Stud if state.stud_picked => vec!["The stud's size comes from the stud part picked.".to_owned()],
+            WeldType::Stud => vec!["d: diameter of the stud placed at the click.".to_owned()],
+            WeldType::Surfacing => vec!["t: thickness of the layer built up on the face.".to_owned()],
+            WeldType::Tack => match state.tack_mode {
+                0 => vec!["l: length of each tack.".to_owned(), "e: distance from one tack's start to the next.".to_owned()],
+                1 => vec!["l: length of each tack.".to_owned(), "n: number of tacks, spread evenly along the joint.".to_owned()],
+                _ => vec!["l: length of each tack.".to_owned()],
+            },
+            WeldType::Edge => vec!["The bead covers both plate edges: its width comes from the plates.".to_owned()],
+            WeldType::Seam => vec!["w: width of the seam.".to_owned()],
+        };
         let figure_state = crate::weld_figures::from_panel(state);
         let mut rows = Vec::new();
         let values = &mut state.size;
@@ -72,8 +104,14 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 SizeFigure::Fillet
             }
             WeldType::Butt => {
-                rows.push(SizeRow { name: "h", value: &mut values.h, hint: None });
+                // the cap's height only where the face has one
+                if matches!(face, Face::Convex | Face::Concave) || state.blend_toes {
+                    rows.push(SizeRow { name: "h", value: &mut values.h, hint: None });
+                }
                 if state.partial_penetration {
+                    if values.s.trim().is_empty() {
+                        values.s = "3.0".into();
+                    }
                     rows.push(SizeRow { name: "s", value: &mut values.s, hint: None });
                 }
                 SizeFigure::Groove
@@ -87,7 +125,10 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 SizeFigure::Plug
             }
             WeldType::Stud => {
-                rows.push(SizeRow { name: "d", value: &mut values.d, hint: None });
+                // a stud picked by its own part has that part's size
+                if !state.stud_picked {
+                    rows.push(SizeRow { name: "d", value: &mut values.d, hint: None });
+                }
                 SizeFigure::Stud
             }
             WeldType::Surfacing => {
@@ -104,10 +145,8 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 }
                 SizeFigure::Tack
             }
-            WeldType::Edge => {
-                rows.push(SizeRow { name: "w", value: &mut values.w, hint: None });
-                SizeFigure::Edge
-            }
+            // (an edge weld's width is the two plate edges together: no size to type)
+            WeldType::Edge => SizeFigure::Edge,
             WeldType::Seam => {
                 rows.push(SizeRow { name: "w", value: &mut values.w, hint: None });
                 SizeFigure::Seam
@@ -127,6 +166,9 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 }),
             )],
         );
+        for (line, id) in legend.iter().zip(["size_legend_1", "size_legend_2", "size_legend_3"]) {
+            render(sink, [Field::hint(id, line)]);
+        }
         // A and z describe the same equal-leg fillet. Convert only on an actual numeric edit;
         // merely opening a design or selecting a dimension preserves its authored text.
         if let Some(before) = before {
