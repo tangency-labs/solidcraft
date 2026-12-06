@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcore_record::brep::{Loop, OrientedEdge};
 use solidcraft_doc::drawing::{self, Drawing};
 use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
+use solidcraft_kernel::api::record::brep::{Loop, OrientedEdge};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
@@ -396,6 +396,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
+    s.trim_undo_history();
     s.trim_step_evaluations();
     reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
 }
@@ -3036,7 +3037,7 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
 /// followed by the next use round its face's loop; where that edge is inside the set, the walk
 /// crosses to the edge's other use and goes on round that face's loop. So two loops that only
 /// meet at a vertex are two walks. `uses` holds every use of an edge in the set's loops.
-fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
+fn boundary_walks(record: &solidcraft_kernel::api::record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
     let loop_of = |f: usize, l: usize| match record.faces.get(f).and_then(|face| face.loops.get(l)) {
         Some(Loop::Edges { edges }) => edges.as_slice(),
         _ => &[],
@@ -3398,7 +3399,7 @@ fn reorder_features(
 /// without parsing the name; or, for an edge with no name, its pick point exactly, the only key
 /// such a reference has (docs/design/persistent-naming-proposal.md, change 1). Two picks are the
 /// same edge when they name the same edge, never by how near their points are.
-fn edge_token(names: &[String], k: usize, point: solidcore_record::Vec3) -> String {
+fn edge_token(names: &[String], k: usize, point: cad_values::Vec3) -> String {
     match names.get(k).filter(|n| !n.is_empty()) {
         Some(name) => format!("name{}:{name}", name.len()),
         None => format!("point:{},{},{}", point.x.to_bits(), point.y.to_bits(), point.z.to_bits()),
@@ -4174,6 +4175,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
     ) && params.get("participants").is_none()
         && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it

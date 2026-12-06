@@ -75,12 +75,12 @@ tiny-skia = { workspace = true }
 crc32fast = { workspace = true }
 png = { workspace = true }
 solidcraft-views = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+cad-values = { workspace = true }
 solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-print-bridges = { workspace = true }
 solidcraft-doc = { workspace = true }
