@@ -1222,6 +1222,17 @@ fn a_vertex_a_hair_off_its_spheres_pole_classifies_on_its_face() {
         let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "hair {hair:e}: {}", report.text);
     }
+    // Moved past its tolerance (from 1.5 times it up), the vertex is off its edges' ends: the
+    // pointer check refuses the body (Brep test 61, the edges' geometry) before the face tests
+    // run, and the trim end is not taken for the vertex, which is not within its tolerance there.
+    for times in [1.5, 1000.0] {
+        let far = times * s.brep.vertices[at_pole].tolerance;
+        let mut rec = s.brep.clone();
+        rec.vertices[at_pole].point = std::array::from_fn(|i| pole[i] + far * away[i]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&rec, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(!report.is_valid() && report.text.lines().any(|l| l.contains("SmBrep::Test #61")), "{far:e} off the pole: {}", report.text);
+    }
 }
 
 /// A rod along x capped at its far end by a half sphere whose sphere has another axis (#19570).

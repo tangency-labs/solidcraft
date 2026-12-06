@@ -744,15 +744,17 @@ pub fn init_vertex_face_gap(b: &mut Brep, vu: VertexuseId) -> Result<()> {
 
 /// Not upstream: where the trims of edge vertex use `vu`'s edge use and of the previous edge use
 /// meet on a singular side of their face's surface (a sphere's pole, a cone's apex, a side
-/// collapsed to a point), the start of the edge use's trim: a point of the face, at the vertex
-/// within its tolerance. That is where the two trim ends are apart in the surface's parameters
+/// collapsed to a point), the start of the edge use's trim: a point of the face. That is where the
+/// two trim ends are apart in the surface's parameters
 /// only along a direction in which both are singular (`Surface::is_singularity` within the
 /// vertex's tolerance), as the loop check reads the same jump as closed (`check_loop`, tests 1
 /// and 2). Every point of such a side is the same point, so the vertex's foot there
 /// ([`compute_uv_point`]) has nothing to choose the parameter along the side by, and lies
 /// outside the face's range when the vertex is a hair off the side away from the face. `None`
-/// for a loop vertex use, a use without both trims, and where the two ends meet in the
-/// parameters (within `1000 * EFF_ZERO_PARAM`, as `compute_uv_point`'s seam test).
+/// for a loop vertex use, a use without both trims, where the two ends meet in the parameters
+/// (within `1000 * EFF_ZERO_PARAM`, as `compute_uv_point`'s seam test), and where the vertex is
+/// farther from the surface's point at the trim end than the vertex's and the face's tolerances,
+/// the reach [`compute_uv_point`] accepts a foot at: the foot then decides.
 ///
 /// # Errors
 ///
@@ -794,7 +796,17 @@ pub(crate) fn uv_on_singular_side(
     let has = |d: SurfParamType, along: SurfParamType| d == along || d == SurfParamType::Both;
     let along_u = dv <= meet && has(this_dir, SurfParamType::U) && has(prev_dir, SurfParamType::U);
     let along_v = du <= meet && has(this_dir, SurfParamType::V) && has(prev_dir, SurfParamType::V);
-    Ok((along_u || along_v).then_some(this_uv))
+    if !(along_u || along_v) {
+        return Ok(None);
+    }
+    // the trim end stands for the vertex only where the vertex is there: within the tolerance
+    // `compute_uv_point` accepts its foot at (the vertex's and the face's)
+    let reach = tol + face_tolerance(b, f)?;
+    let point = b.vertex(v)?.point;
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    Ok((surface.evaluate_point(k, this_uv)?.distance(point) <= reach).then_some(this_uv))
 }
 
 /// `pFace->GetUVDomain()` (unit `topology.face_p2`).
