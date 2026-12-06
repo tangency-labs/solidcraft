@@ -2536,11 +2536,15 @@ fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft
 /// `stored` one, both as they evaluate now. Two directions are the same when their unit vectors
 /// point one way to within the kernel's `same_direction` (about 0.008 degrees): a direction sent
 /// back as stored is the same, one the user typed differently is not. No direction, or one that
-/// cannot be read (the command refuses it itself), is not a change.
+/// cannot be read (the command refuses it itself), is not a change. A stored direction that no
+/// longer evaluates is no direction to compare with, so a direction given now is a change.
 pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirExpr, given: Option<&Value>) -> bool {
     let Some(given) = given.filter(|v| !v.is_null()) else { return false };
     let Ok((_, new)) = hole_direction_param(s, given, "solid.hole") else { return false };
-    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return false };
+    // A stored direction that can no longer be evaluated (a parameter the design no longer has, a
+    // component expression with a length unit) is not a direction to compare with: the one given
+    // now is a change, so the hole takes it and drops `mirror_outward`.
+    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return true };
     !solidcraft_kernel::points::same_direction([new.x, new.y, new.z], [old.x, old.y, old.z])
 }
 
