@@ -466,16 +466,17 @@ fn open_supports(
 /// the domain's size: rounding, far below any tolerance.
 const TRIM_ROUNDING: f64 = 1e-9;
 
-/// The UV trim `uv` (over `span`) on `surface` moved back inside the surface's domain where
-/// its certified box runs past the edge of a closed direction by no more than rounding
-/// ([`TRIM_ROUNDING`]), and the other side leaves room: moved so that it stays that margin
-/// inside. A trim projected onto a closed surface from a point on its seam ends on the
+/// The UV trim `uv` (over `span`) on `surface` moved off the edge of a closed direction of the
+/// surface's domain where its certified box reaches within rounding ([`TRIM_ROUNDING`]) of that
+/// edge, or past it by no more than that, and the other side leaves room: moved so that it
+/// stays that margin inside. A trim projected onto a closed surface from a point on its seam ends on the
 /// seam's side of the domain, and the lift of a trim is certified only on a part that keeps
 /// inside the domain (past it, a closed surface wraps round); the outward rounding of the
 /// part at the trim's end reaches past the edge. The move is at most twice the margin, far
 /// less than any edge's tolerance, and the removal's check of the result still refuses a
-/// trim it takes off its edge. `None` where the trim's box keeps inside (or the direction is
-/// open), it has no certified box, runs past by more, or reaches both edges.
+/// trim it takes off its edge. `None` where the trim keeps that far inside already (or the
+/// direction is open: an open direction does not wrap), has no certified box, runs past by
+/// more, or reaches both edges.
 ///
 /// # Errors
 /// Those of the box, the domain and moving the curve.
@@ -494,12 +495,13 @@ fn trim_inside_domain(
     let (closed_u, _) = surface.is_closed(k, &dom, SurfParamType::U, None, false)?;
     let (closed_v, _) = surface.is_closed(k, &dom, SurfParamType::V, None, false)?;
     // the step along one direction that keeps [lo, hi] `margin` inside [dlo, dhi], where the
-    // trim's box reaches past one edge (a trim inside stays as it is)
+    // trim's box comes within `margin` of one edge: a lift is certified only on a part whose own
+    // outward rounding stays inside, so a trim inside by less than that is moved too
     let step = |closed: bool, lo: f64, hi: f64, dlo: f64, dhi: f64| -> Option<f64> {
         if !closed {
             return Some(0.0);
         }
-        let (low, high) = (lo < dlo, hi > dhi);
+        let (low, high) = (lo < dlo + margin, hi > dhi - margin);
         match (low, high) {
             (false, false) => Some(0.0),
             (true, false) => {
