@@ -103,6 +103,24 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
 }
 
+#[test]
+fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
+    use crate::drawing::view::ViewBreaks;
+    use solidcraft_geom::drawing_break::Band;
+
+    let (mut drawing, _) = measured();
+    Arc::make_mut(&mut drawing.views[0]).breaks = Some(ViewBreaks {
+        line_angle: -std::f64::consts::FRAC_PI_2,
+        shortening_axis: [1.0, 0.0],
+        bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }],
+    });
+    assert!(drawing.validate().unwrap_err().to_string().contains("non-linear dimension"));
+    drawing.dimensions.retain(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
+    assert_eq!(drawing.dimensions.len(), 2);
+    drawing.validate().unwrap();
+    assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
+}
+
 /// A dimension saves what it measures by name, its offset, its text's place and its decimals, and
 /// nothing it leaves out. The dimensions save by id, whatever order they were added in, and read
 /// back as saved, the same bytes again; a file that lists them in another order reads by id. An
@@ -1157,22 +1175,4 @@ fn a_corner_reads_its_saved_end_of_first_old_or_new() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
-    use crate::drawing::view::ViewBreaks;
-    use solidcraft_geom::drawing_break::Band;
-
-    let (mut drawing, _) = measured();
-    Arc::make_mut(&mut drawing.views[0]).breaks = Some(ViewBreaks {
-        line_angle: -std::f64::consts::FRAC_PI_2,
-        shortening_axis: [1.0, 0.0],
-        bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }],
-    });
-    assert!(drawing.validate().unwrap_err().to_string().contains("non-linear dimension"));
-    drawing.dimensions.retain(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
-    assert_eq!(drawing.dimensions.len(), 2);
-    drawing.validate().unwrap();
-    assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
 }
