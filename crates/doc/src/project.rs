@@ -4320,15 +4320,24 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     let view = hlr::View { x: plane.x, y: plane.y, d: n };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let mut sils = Vec::new();
+    let mut traced = Vec::new();
     for s in hlr::silhouettes(def, &placed, &view, &opts).ok()? {
-        // A traced silhouette along an edge already in the outline (a round's end, where the
-        // view grazes the round) is that edge.
-        if !matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic)
-            && s.points.iter().all(|p| edges.iter().any(|g| solidcraft_kernel::projection::near(g, Vec2::new(p[0], p[1]), size * 1e-6)))
-        {
+        if matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
+            sils.extend(silhouette_pieces(&s, size)?);
             continue;
         }
-        sils.extend(silhouette_pieces(&s, size)?);
+        let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        // A traced silhouette along an edge already in the outline (a round's end, where the
+        // view grazes the round) is that edge.
+        if pts.iter().all(|p| edges.iter().any(|g| solidcraft_kernel::projection::near(g, *p, size * 1e-6))) {
+            continue;
+        }
+        traced.push(pts);
+    }
+    // One surface split into faces (a revolved spline's spans) has its silhouette traced on
+    // each: the pieces that run on into each other are fitted as one curve.
+    for run in joined_runs(traced, 8.0 * def.report.max_trim_chord + size * 1e-6) {
+        sils.extend(fitted_run(&run, size).into_iter().map(outline_piece));
     }
     // A silhouette ends where it meets an edge, on the face's trim: within its chords of the
     // edge's own end there. Edges come first, so their exact ends are the ones kept.
@@ -4348,13 +4357,61 @@ fn silhouette_pieces(s: &solidcraft_kernel::hlr::Silhouette, size: f64) -> Optio
         return Some(solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect()));
     }
     let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    Some(fitted_run(&pts, size).into_iter().map(outline_piece).collect())
+}
+
+/// Curves through the points `pts` of a traced silhouette of a body of size `size`: one spline
+/// where one fits them, lines and arcs otherwise.
+fn fitted_run(pts: &[Vec2], size: f64) -> Vec<LinkGeom> {
     let tol = size * 1e-5;
     let mut fitted = Vec::new();
-    match as_spline(&pts, tol) {
+    match as_spline(pts, tol) {
         Some(sp) => fitted.push(sp),
-        None => fit_chain(&pts, Some(tol), &mut fitted),
+        None => fit_chain(pts, Some(tol), &mut fitted),
     }
-    Some(fitted.into_iter().map(outline_piece).collect())
+    fitted
+}
+
+/// `runs` of points joined where one ends within `tol` of where another starts or ends and
+/// runs on the same way (within 10 degrees): one run each.
+fn joined_runs(mut runs: Vec<Vec<Vec2>>, tol: f64) -> Vec<Vec<Vec2>> {
+    // The way a run leaves its end `at_end` (or its start), from a few points in.
+    let heading = |run: &[Vec2], at_end: bool| -> Option<Vec2> {
+        let k = run.len().checked_sub(1)?.min(3);
+        if at_end { (run[run.len() - 1] - run[run.len() - 1 - k]).normalized() } else { (run[0] - run[k]).normalized() }
+    };
+    let straight = 10f64.to_radians().cos();
+    let mut out = Vec::new();
+    while let Some(mut chain) = runs.pop() {
+        for at_end in [true, false] {
+            while let (Some(&end), Some(out_way)) = (if at_end { chain.last() } else { chain.first() }, heading(&chain, at_end)) {
+                // A run whose start (or end) is here and that leaves it the way the chain goes.
+                let next = runs.iter().enumerate().find_map(|(i, run)| {
+                    [false, true].into_iter().find_map(|from_end| {
+                        let start = if from_end { *run.last()? } else { *run.first()? };
+                        let way = heading(run, from_end).map(|w| -w)?;
+                        (start.dist(end) <= tol && way.dot(out_way) >= straight).then_some((i, from_end))
+                    })
+                });
+                let Some((i, from_end)) = next else { break };
+                let mut run = runs.swap_remove(i);
+                if from_end {
+                    run.reverse();
+                }
+                // `run` now leaves the chain's end it meets.
+                if at_end {
+                    chain.extend(run.into_iter().skip(1));
+                } else {
+                    run.reverse();
+                    run.pop();
+                    run.extend(chain);
+                    chain = run;
+                }
+            }
+        }
+        out.push(chain);
+    }
+    out
 }
 
 /// The ends of `g` (none for a closed curve or a point).
