@@ -141,6 +141,16 @@ fn num(p: Option<&Param>, what: &str) -> R<f64> {
     }
 }
 
+/// Convert to model or parameter units, refusing overflow rather than storing infinity.
+fn scaled(x: f64, factor: f64, what: &str) -> R<f64> {
+    let converted = x * factor;
+    if converted.is_finite() {
+        Ok(converted)
+    } else {
+        Err(format!("{what}: non-finite after unit conversion"))
+    }
+}
+
 fn logical(p: Option<&Param>, what: &str) -> R<Logical> {
     match p.and_then(Param::as_enum) {
         Some("T") => Ok(Logical::True),
@@ -372,11 +382,11 @@ impl<'a> Reader<'a> {
     }
 
     fn length(&self, p: Option<&Param>, what: &str) -> R<f64> {
-        Ok(num(p, what)? * self.units.len)
+        scaled(num(p, what)?, self.units.len, what)
     }
 
     fn angle(&self, p: Option<&Param>, what: &str) -> R<f64> {
-        Ok(num(p, what)? * self.units.ang)
+        scaled(num(p, what)?, self.units.ang, what)
     }
 
     /// A `CARTESIAN_POINT`, each coordinate times its factor in `sp`.
@@ -405,9 +415,13 @@ impl<'a> Reader<'a> {
         };
         let [sx, sy, sz] = sp.pts;
         Ok([
-            g(0)? * sx,
-            g(1)? * sy,
-            if sp.dim == 3 { g(2)? * sz } else { 0.0 },
+            scaled(g(0)?, sx, "coordinate")?,
+            scaled(g(1)?, sy, "coordinate")?,
+            if sp.dim == 3 {
+                scaled(g(2)?, sz, "coordinate")?
+            } else {
+                0.0
+            },
         ])
     }
 
@@ -440,9 +454,13 @@ impl<'a> Reader<'a> {
         };
         let [sx, sy, sz] = s;
         let d = [
-            g(0)? * sx,
-            g(1)? * sy,
-            if dim == 3 { g(2)? * sz } else { 0.0 },
+            scaled(g(0)?, sx, "direction ratio")?,
+            scaled(g(1)?, sy, "direction ratio")?,
+            if dim == 3 {
+                scaled(g(2)?, sz, "direction ratio")?
+            } else {
+                0.0
+            },
         ];
         if d == [0.0; 3] {
             return Err(format!("#{id}: zero direction"));
@@ -605,7 +623,10 @@ impl<'a> Reader<'a> {
                 let position = self.placement_in(reference(p.get(1), "circle placement")?, sp)?;
                 Ok(Curve::Circle {
                     position,
-                    radius: positive(num(p.get(2), "radius")? * k, "circle radius")?,
+                    radius: positive(
+                        scaled(num(p.get(2), "radius")?, k, "radius")?,
+                        "circle radius",
+                    )?,
                 })
             }
             "ELLIPSE" => {
@@ -613,8 +634,14 @@ impl<'a> Reader<'a> {
                 let position = self.placement_in(reference(p.get(1), "ellipse placement")?, sp)?;
                 Ok(Curve::Ellipse {
                     position,
-                    semi_axis_1: positive(num(p.get(2), "semi axis")? * k, "ellipse axis")?,
-                    semi_axis_2: positive(num(p.get(3), "semi axis")? * k, "ellipse axis")?,
+                    semi_axis_1: positive(
+                        scaled(num(p.get(2), "semi axis")?, k, "semi axis")?,
+                        "ellipse axis",
+                    )?,
+                    semi_axis_2: positive(
+                        scaled(num(p.get(3), "semi axis")?, k, "semi axis")?,
+                        "ellipse axis",
+                    )?,
                 })
             }
             "HYPERBOLA" => {
@@ -623,9 +650,16 @@ impl<'a> Reader<'a> {
                     self.placement_in(reference(p.get(1), "hyperbola placement")?, sp)?;
                 Ok(Curve::Hyperbola {
                     position,
-                    semi_axis: positive(num(p.get(2), "semi axis")? * k, "hyperbola axis")?,
+                    semi_axis: positive(
+                        scaled(num(p.get(2), "semi axis")?, k, "semi axis")?,
+                        "hyperbola axis",
+                    )?,
                     semi_imag_axis: positive(
-                        num(p.get(3), "semi imaginary axis")? * k,
+                        scaled(
+                            num(p.get(3), "semi imaginary axis")?,
+                            k,
+                            "semi imaginary axis",
+                        )?,
                         "hyperbola axis",
                     )?,
                 })
@@ -633,7 +667,7 @@ impl<'a> Reader<'a> {
             "PARABOLA" => {
                 let k = Self::conic_scale(sp)?;
                 let position = self.placement_in(reference(p.get(1), "parabola placement")?, sp)?;
-                let focal_dist = num(p.get(2), "focal distance")? * k;
+                let focal_dist = scaled(num(p.get(2), "focal distance")?, k, "focal distance")?;
                 if focal_dist == 0.0 {
                     return Err("parabola focal distance must not be zero".into());
                 }
@@ -757,12 +791,16 @@ impl<'a> Reader<'a> {
             .iter()
             .map(|t| match t {
                 Param::Ref(r) => Ok(Trim::Point(self.point_in(*r, sp)?)),
-                Param::Typed(name, v) if name == "PARAMETER_VALUE" => Ok(Trim::Parameter(
-                    num(v.first(), "trim parameter")? * self.factor(kind),
-                )),
-                Param::Real(_) | Param::Int(_) => Ok(Trim::Parameter(
-                    num(Some(t), "trim parameter")? * self.factor(kind),
-                )),
+                Param::Typed(name, v) if name == "PARAMETER_VALUE" => Ok(Trim::Parameter(scaled(
+                    num(v.first(), "trim parameter")?,
+                    self.factor(kind),
+                    "trim parameter",
+                )?)),
+                Param::Real(_) | Param::Int(_) => Ok(Trim::Parameter(scaled(
+                    num(Some(t), "trim parameter")?,
+                    self.factor(kind),
+                    "trim parameter",
+                )?)),
                 _ => Err("bad trim".into()),
             })
             .collect()
@@ -990,10 +1028,10 @@ impl<'a> Reader<'a> {
                 let (ku, kv) = Self::param_kinds(&basis);
                 let (fu, fv) = (self.factor(ku), self.factor(kv));
                 Ok(Surface::RectangularTrimmed {
-                    u1: num(p.get(2), "u1")? * fu,
-                    u2: num(p.get(3), "u2")? * fu,
-                    v1: num(p.get(4), "v1")? * fv,
-                    v2: num(p.get(5), "v2")? * fv,
+                    u1: scaled(num(p.get(2), "u1")?, fu, "u1")?,
+                    u2: scaled(num(p.get(3), "u2")?, fu, "u2")?,
+                    v1: scaled(num(p.get(4), "v1")?, fv, "v1")?,
+                    v2: scaled(num(p.get(5), "v2")?, fv, "v2")?,
                     u_sense: boolean(p.get(6), "usense")?,
                     v_sense: boolean(p.get(7), "vsense")?,
                     basis,

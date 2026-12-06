@@ -4,6 +4,22 @@ use crate::scenario::{self, Harness};
 use serde_json::json;
 
 #[test]
+fn direct_mesh_reduce_status_uses_saved_language() {
+    let mut h = Harness::new();
+    let path = h.dir.join("reduce-language.obj");
+    std::fs::write(&path, "v 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\nv 1 1 0\nf 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\n").unwrap();
+    h.app.run("file.insert_mesh", json!({"path":path})).unwrap();
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    h.app.preferences.language = "ja".into();
+    assert_eq!(tr!("ui.preferences"), "Preferences");
+    let result = h.app.run("mesh.reduce", json!({"body":body,"triangle_count":1})).unwrap();
+    assert_eq!(result["achieved_triangles"], 2);
+    let (status, _, is_error) = h.app.status.as_ref().unwrap();
+    assert_eq!(status, "メッシュを削減: 元の三角形数 4、目標 1、結果 2。今回の処理では目標に達しませんでした。");
+    assert!(!is_error);
+}
+
+#[test]
 fn japanese_dialog_keeps_english_scenario_handles() {
     let mut h = Harness::new();
     h.app.preferences.language = "ja".into();
@@ -13,7 +29,7 @@ fn japanese_dialog_keeps_english_scenario_handles() {
     assert!(h.widget("平面").is_some(), "the input label must be translated");
     assert!(h.widget("キャンセル").is_some(), "the close button must be translated");
     assert!(!scenario::handles("dialog:Plane").is_empty(), "scenario handles must retain source labels");
-    assert_eq!(solidcraft_ui_text::tr("ui.preferences"), "Preferences", "the render scope must restore English");
+    assert_eq!(solidcraft_ui_text::tr_by_id("ui.preferences"), "Preferences", "the render scope must restore English");
 
     h.app.preferences.language = "en".into();
     h.frames(3);
@@ -31,7 +47,7 @@ fn italian_dialog_keeps_english_scenario_handles() {
     assert!(h.widget("Piano").is_some());
     assert!(h.widget("Annulla").is_some());
     assert!(!scenario::handles("dialog:Plane").is_empty());
-    assert_eq!(solidcraft_ui_text::tr("ui.preferences"), "Preferences");
+    assert_eq!(solidcraft_ui_text::tr_by_id("ui.preferences"), "Preferences");
 
     h.app.preferences.language = "en".into();
     h.frames(3);
@@ -70,7 +86,20 @@ fn language_preference_cancel_restores_previous_locale() {
     assert_eq!(h.app.preferences.language, "ja");
     h.call("ui.prefs", json!({"button":"cancel"}));
     assert_eq!(h.app.preferences.language, "en");
-    assert_eq!(h.app.tr("ui.preferences"), "Preferences");
+    assert_eq!(h.app.tr_by_id("ui.preferences"), "Preferences");
+}
+
+/// "Close" is also the Hole dialog's close-fit label (`ui.fit_close`), which a bare English
+/// text resolves to: the About window's button must say 关闭, not the fit's 紧.
+#[test]
+fn about_closes_with_the_generic_close_translation() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "zh".into();
+    h.app.home.open = false;
+    h.app.help.about = true;
+    h.frames(3);
+    assert!(h.widget("关闭").is_some(), "the About window's button reads 关闭");
+    assert!(h.widget("紧").is_none(), "the hole fit's label must not label the close button");
 }
 
 /// A first start (no saved language) shows `System` as the interface language choice (#10138).
@@ -80,7 +109,7 @@ fn language_dropdown_defaults_to_system() {
     h.app.home.open = false;
     assert_eq!(h.app.preferences.language, "system");
     h.call("ui.prefs", json!({"open":"General"}));
-    let system = h.app.tr("prefs.language_system").to_owned();
+    let system = h.app.tr_by_id("prefs.language_system").to_owned();
     assert!(h.widget(&system).is_some(), "the language dropdown reads {system}");
 }
 
@@ -121,7 +150,11 @@ fn window_chrome_renders_in_the_active_language() {
         });
         h.step(&json!({"click": [select.x, select.y]})).unwrap();
         h.frames(2);
-        assert!(h.widget(filter).is_some(), "{lang}: the selection filter must show {filter:?}");
+        let heading = filter.to_uppercase();
+        assert!(
+            h.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text() == heading)),
+            "{lang}: the shared selection menu heading must render {heading:?}"
+        );
         assert!(h.widget(faces).is_some(), "{lang}: the Faces checkbox must show {faces:?}");
     }
 }
@@ -303,8 +336,27 @@ fn interference_dialog_renders_in_the_active_language() {
         assert!(h.widget(english).is_none(), "{english:?} is still shown in English");
     }
     let fr = solidcraft_ui_text::Locale::for_language("fr");
-    assert_eq!(fr.format("dialog.bodies_count", &[("count", "3")]), "3 corps");
+    assert_eq!(tr!(fr, "dialog.bodies_count", count = "3"), "3 corps");
     assert_eq!(fr.text("dialog.compute_again"), "Recalculer");
+}
+
+/// A design tab's menu says Close as the dialog does, not the Hole dialog's "Close" clearance
+/// fit, which has the same English word.
+#[test]
+fn tab_menu_close_is_not_the_close_clearance_fit() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "ja".into();
+    h.app.home.open = false;
+    h.app.custom_titlebar = true;
+    h.call("ui.resize", json!({"width": 1400, "height": 720}));
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "tab:design:0"}, "button": "right"})).unwrap();
+    h.frames(2);
+    let close = solidcraft_ui_text::Locale::for_language("ja").text("ui.close").to_owned();
+    let fit = solidcraft_ui_text::Locale::for_language("ja").text("ui.fit_close").to_owned();
+    assert_ne!(close, fit);
+    assert!(h.widget(&close).is_some(), "{close:?} must be shown");
+    assert!(h.widget(&fit).is_none(), "{fit:?} is the clearance fit, not the button");
 }
 
 /// The continuity legend's Gap (an opening between faces) and the sheet-metal hem's gap are
@@ -320,7 +372,8 @@ fn continuity_gap_and_sheet_metal_gap_are_separate_messages() {
 }
 
 /// The reference labels of the cataloguing fix: a label passed as text (`Cylindrical face`) and an
-/// id (`thread.iso_metric`).
+/// id (`thread.series.iso_metric_coarse`, the Series row's choice, which took the place of the
+/// form's `thread.iso_metric`).
 #[test]
 fn newly_catalogued_dialog_labels_show_in_german() {
     let mut h = Harness::new();
@@ -329,8 +382,8 @@ fn newly_catalogued_dialog_labels_show_in_german() {
     h.call("ui.start", json!({"command":"solid.thread"}));
     h.frames(3);
     assert!(h.widget("Zylindrische Fläche").is_some(), "the Cylindrical face row must be translated");
-    assert!(h.widget("ISO metrisch").is_some(), "the thread.iso_metric label must be translated");
-    assert!(h.widget("ISO metric").is_none(), "the label must not fall back to English");
+    assert!(h.widget("ISO metrisch, Regelgewinde (M)").is_some(), "the thread.series.iso_metric_coarse label must be translated");
+    assert!(h.widget("ISO metric coarse (M)").is_none(), "the label must not fall back to English");
 }
 
 /// The kit's widgets in SolidCraft's languages: they translate labels once, show options in the
@@ -407,7 +460,7 @@ mod kit_translation {
                         content = ui.max_rect().intersect(ui.clip_rect());
                         ui.set_clip_rect(content);
                         scope(ui, |ui| {
-                            clicked = theme_option_notice(ui, "guard", NOTICE, solidcraft_ui_text::tr("prefs.theme_notice_dismiss"), can_undo);
+                            clicked = theme_option_notice(ui, "guard", NOTICE, solidcraft_ui_text::tr_by_id("prefs.theme_notice_dismiss"), can_undo);
                         });
                     });
                     for (target, present) in [("prefs:theme_notice_undo:guard", can_undo), ("prefs:theme_notice_dismiss:guard", true)] {
@@ -437,9 +490,9 @@ mod kit_translation {
                 let mut dismiss_width = 0.0;
                 let mut label_wrap_width = 0.0;
                 test_support::frame(&crate::fonts::test_context(), vec![], |ui| {
-                    undo_width = ContentWidth::button(ui, solidcraft_ui_text::tr("ui.undo"));
-                    dismiss_width = ContentWidth::button(ui, solidcraft_ui_text::tr("prefs.theme_notice_dismiss"));
-                    label_wrap_width = (ContentWidth::label(ui, solidcraft_ui_text::tr("prefs.theme_notice_dismiss")) / 3.0).ceil();
+                    undo_width = ContentWidth::button(ui, solidcraft_ui_text::tr_by_id("ui.undo"));
+                    dismiss_width = ContentWidth::button(ui, solidcraft_ui_text::tr_by_id("prefs.theme_notice_dismiss"));
+                    label_wrap_width = (ContentWidth::label(ui, solidcraft_ui_text::tr_by_id("prefs.theme_notice_dismiss")) / 3.0).ceil();
                 });
                 let actions_width = undo_width + dismiss_width + t.space_8 * 2.0;
                 let narrow_width = undo_width.max(dismiss_width);
@@ -488,4 +541,19 @@ mod kit_translation {
         }
         solidcraft_theme::set_dark(previous);
     }
+}
+
+/// `app.tr("ui.x")`, as code written before `tr!` reads a message, gives the app's language as
+/// `tr!(app, "ui.x")` does.
+#[test]
+fn a_string_id_reads_in_the_apps_language_as_the_checked_message() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "ja".into();
+    // The ids in variables, so `cargo xtask ui-text-ids` does not count these as new calls.
+    let (cancel, preferences, unknown) = ("ui.cancel", String::from("ui.preferences"), "ui.no_such_message");
+    assert_eq!(h.app.tr(cancel), tr!(h.app, "ui.cancel"));
+    assert_ne!(h.app.tr(cancel), "Cancel", "not translated, so this test proves nothing");
+    let preferences = &preferences;
+    assert_eq!(h.app.tr(preferences), h.app.tr_by_id("ui.preferences"));
+    assert_eq!(h.app.tr(unknown), unknown);
 }

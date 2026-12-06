@@ -15,7 +15,7 @@
 //! the corner's surface of revolution, turned round (`SwapUV`) and rebuilt from its net,
 //! failed `SmSurfOfRevolution` #7 by roundoff (its polar circle started 1.19e-10 degrees
 //! past the sweep's 0; the check allows 9.1e-11):
-//! `plan/findings/blend.fillet_solver_p2--wr592-revolution-polar-start-angle.md`. `SwapUV`
+//! finding `blend.fillet_solver_p2--wr592-revolution-polar-start-angle`. `SwapUV`
 //! now keeps the surface's definition (WR-701), so with the fix the corner checks clean.
 #![allow(
     clippy::unwrap_used,

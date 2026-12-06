@@ -23,7 +23,8 @@ use solidcraft_geom::Vec3Geom as _;
 use super::check::whole;
 use super::config::NameList;
 use super::types::{
-    AngleExpr, FeatureCommon, LengthExpr, LipSideParam, LipTypeParam, NumberExpr, Point3, TouchingParam, feature_common, not_blank_pattern, present,
+    AngleExpr, Direction3, FeatureCommon, LengthExpr, LipSideParam, LipTypeParam, NumberExpr, Point3, TouchingParam, feature_common,
+    not_blank_pattern, present,
 };
 
 /// The longest rule name, in bytes once trimmed, as `plastic.manage_rules` reads it.
@@ -290,12 +291,12 @@ pub struct RulesResult {
 /// `v` as `params::vec3` reads it. With `direction`, it must also have a length, since the
 /// handlers make it a unit vector and refuse a zero one.
 fn vector(v: &Value, direction: bool) -> Option<Vec3> {
-    let p = crate::params::vec3(v)?;
-    if direction { p.normalized() } else { Some(p) }
+    if direction { crate::params::direction3(v)?.normalized() } else { crate::params::vec3(v) }
 }
 
 /// A point or direction key of the plastic features: read as [`vector`] reads it, refused with
-/// the handler's whole message, published as a [`Point3`] with the key's own description.
+/// the handler's whole message, published as a [`Point3`] or, with `direction`, a [`Direction3`],
+/// with the key's own description.
 macro_rules! plastic_vector {
     ($(#[$doc:meta])* $name:ident, direction: $direction:literal, $message:literal, $description:literal) => {
         $(#[$doc])*
@@ -316,7 +317,7 @@ macro_rules! plastic_vector {
                 true
             }
             fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-                let mut schema = generator.subschema_for::<Point3>();
+                let mut schema = if $direction { generator.subschema_for::<Direction3>() } else { generator.subschema_for::<Point3>() };
                 schema.insert("description".into(), $description.into());
                 schema
             }

@@ -70,6 +70,9 @@ class Synthetic(unittest.TestCase):
     def test_docs_only_selects_nothing(self):
         self.assertEqual(affected.select(SYNTH, ["docs/book/a.md", "README.md", "packaging/x.yml"]), (False, []))
 
+    def test_typescript_client_selects_no_rust_package(self):
+        self.assertEqual(affected.select(SYNTH, ["typescript/src/compile.ts", "typescript/package.json"]), (False, []))
+
     def test_no_code_paths_select_nothing(self):
         # What CI reads as "no code changed", on pull requests and pushes to main alike.
         for p in [".github/workflows/docker.yml", ".github/ISSUE_TEMPLATE/bug.yml", "scripts/claim/claim.js",
@@ -132,7 +135,8 @@ class RealWorkspace(unittest.TestCase):
     def test_embedded_root_files_select_their_crate(self):
         for path, pkg in [("ATTRIBUTION.md", "solidcraft-ui-egui"), ("LICENSE-MIT", "solidcraft-engine"),
                           ("NOTICE", "solidcraft-engine"), ("THIRD-PARTY-LICENSES.txt", "solidcraft-engine"),
-                          ("skills/solidcraft-modeling/SKILL.md", "solidcraft-mcp")]:
+                          ("skills/solidcraft-modeling/SKILL.md", "solidcraft-mcp"),
+                          (".agents/skills/solidcraft-tests/SKILL.md", "xtask"), (".claude/skills", "xtask")]:
             full, pk = affected.select(self.meta, [path])
             self.assertFalse(full, path)
             self.assertIn(pkg, pk, path)

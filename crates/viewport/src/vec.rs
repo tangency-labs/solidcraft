@@ -3,7 +3,7 @@
 //! section hatch and the GPU pipelines need. The renderer takes no geometry crate, so it keeps
 //! these here rather than reach for an app's.
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 
 /// Lengths shorter than this (mm) have no direction ([`Vec3Ops::normalized`]).
 const MIN_LENGTH: f64 = 1e-9;
@@ -138,7 +138,7 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::{Bounds, Vec2Ops, Vec3Ops};
-    use solidcore_record::{Vec2, Vec3};
+    use cad_values::{Vec2, Vec3};
 
     #[test]
     fn products_lengths_and_blends() {

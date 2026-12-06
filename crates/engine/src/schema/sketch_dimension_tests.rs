@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{DimensionResult, SketchDimensionParams};
 use crate::Session;
@@ -14,6 +15,7 @@ fn schemas_and_the_key_check_agree() {
             "entities",
             "half_axes",
             "if_redundant",
+            "name",
             "orientation",
             "previous_axis",
             "scale_about_origin",
@@ -47,6 +49,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.dimension", json!({"entities": vec!["l1"; 1001]})),
         ("sketch.dimension", json!({"entities": [{"edge": 5}]})),
         ("sketch.dimension", json!({"entities": [{"vertex": [1, 2]}]})),
+        // A planar model face is a 3D sketch's plane (#10616): the 3D handler reads it.
+        ("sketch.dimension", json!({"entities": ["w1.start", {"face": [0, 0, 10], "body": "Body1"}]})),
         // The handler looks the sketch up before it reads a model reference's form.
         ("sketch.dimension", json!({"entities": [{"edge": 5}], "sketch": true})),
         ("sketch.dimension", json!({"entities": ["l1"], "half_axes": "no"})),
@@ -202,10 +206,13 @@ fn the_types_read_each_key_like_the_handler() {
         json!([{"vertex": [1, 2, 3]}, {"edge": {"x": 1, "y": 2, "z": 3}}]),
         // Forms the handler passes on to the design: a body, a sketch or a plane in place of a point.
         json!([{"edge": 5, "body": "B"}]),
+        // A 3D dimension takes a model face as its plane; the handler checks the sketch context.
+        json!([{"face": [1, 2, 3]}]),
+        json!(["w1.start", {"face": [1, 2, 3], "body": "Flange"}]),
     ] {
         assert!(parses(json!({"entities": entities})), "{entities}");
     }
-    for entities in [json!(5), json!([5]), json!([null]), json!([{"face": [1, 2, 3]}]), json!([{}]), json!({"edge": [1, 2, 3]}), json!([["a"]])] {
+    for entities in [json!(5), json!([5]), json!([null]), json!([{}]), json!({"edge": [1, 2, 3]}), json!([["a"]])] {
         assert!(!parses(json!({"entities": entities})), "{entities}");
     }
     // The count is the handler's: one or two.
@@ -389,4 +396,51 @@ fn the_reply_leaves_out_what_is_absent() {
     assert_eq!(keys(&driven), "created,driven,measured,param,sketch,type,unit", "{driven}");
     let defined = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "d = 12"}));
     assert_eq!(keys(&defined), "created,defined,expression,measured,param,sketch,type,unit", "{defined}");
+}
+
+/// Explicit `orientation` (`aligned`, `horizontal`, `vertical`) overrides `text_at` cursor
+/// inference for both lines and point pairs, while omitting it or passing `auto` preserves the
+/// default `text_at`-driven inference (#26398).
+#[test]
+fn orientation_overrides_cursor_inference_while_auto_preserves_it() {
+    use crate::sketch::ConstraintKind;
+
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    // A 30 x 40 diagonal line (length 50).
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 40]], "ids": ["diag"], "infer": false, "connect": false}));
+    // Nearly level two points (delta x = 20, delta y = 1).
+    run(&mut s, "sketch.line", json!({"points": [[0, 60], [20, 61]], "ids": ["flat"], "infer": false, "connect": false}));
+
+    // Default (`auto` / omitted) still follows `text_at`: pulling past the end up gives horizontal.
+    let auto_h = run(&mut s, "sketch.dimension", json!({"entities": ["diag"], "text_at": [15, 65], "driven": true}));
+    assert!((auto_h["measured"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{auto_h}");
+
+    // Explicit `aligned` keeps the 50 mm line length even when `text_at` is pulled up or sideways.
+    let aligned_line = run(&mut s, "sketch.dimension", json!({"entities": ["diag"], "orientation": "aligned", "text_at": [15, 65], "driven": true}));
+    assert!((aligned_line["measured"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{aligned_line}");
+
+    let aligned_pts =
+        run(&mut s, "sketch.dimension", json!({"entities": ["diag.start", "diag.end"], "type": "aligned", "text_at": [55, 20], "driven": true}));
+    assert!((aligned_pts["measured"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{aligned_pts}");
+
+    // Explicit `horizontal` and `vertical` measure X/Y even when `text_at` is across from the entities
+    // or the points are nearly level.
+    let horiz = run(&mut s, "sketch.dimension", json!({"entities": ["diag"], "orientation": "horizontal", "text_at": [10, 25], "driven": true}));
+    assert!((horiz["measured"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{horiz}");
+
+    let vert = run(
+        &mut s,
+        "sketch.dimension",
+        json!({"entities": ["flat.start", "flat.end"], "orientation": "vertical", "text_at": [10, 75], "driven": true}),
+    );
+    assert!((vert["measured"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{vert}");
+
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let kinds: Vec<_> = sk.constraints.iter().map(|c| &c.kind).collect();
+    assert!(matches!(kinds[0], ConstraintKind::DistanceX { .. }), "{kinds:?}");
+    assert!(matches!(kinds[1], ConstraintKind::Length { .. }), "{kinds:?}");
+    assert!(matches!(kinds[2], ConstraintKind::Distance { .. }), "{kinds:?}");
+    assert!(matches!(kinds[3], ConstraintKind::DistanceX { .. }), "{kinds:?}");
+    assert!(matches!(kinds[4], ConstraintKind::DistanceY { .. }), "{kinds:?}");
 }

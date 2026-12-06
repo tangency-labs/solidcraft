@@ -70,6 +70,30 @@ pub fn with_exprs(v: &Value, mut eval: impl FnMut(&str) -> std::result::Result<f
     Ok((Value::Array(out), kept))
 }
 
+/// Raw trimmed text for any string entries in `matrix`'s translation column (preserving both
+/// parameter expressions and unit-qualified literals for `CapturePosition`).
+pub fn translation_exprs(v: &Value) -> [Option<String>; 3] {
+    let mut exprs: [Option<String>; 3] = Default::default();
+    let Some(a) = v.as_array() else {
+        return exprs;
+    };
+    let rows = a.iter().all(Value::is_array);
+    if rows {
+        for (i, slot) in exprs.iter_mut().enumerate() {
+            if let Some(s) = a.get(i).and_then(Value::as_array).and_then(|r| r.get(3)).and_then(Value::as_str) {
+                *slot = Some(s.trim().to_string());
+            }
+        }
+    } else {
+        for (i, slot) in exprs.iter_mut().enumerate() {
+            if let Some(s) = a.get(i * 4 + 3).and_then(Value::as_str) {
+                *slot = Some(s.trim().to_string());
+            }
+        }
+    }
+    exprs
+}
+
 /// Read `matrix` as a rigid transform. It is row-major: 12 numbers (three rows of rotation
 /// and translation, `[r00, r01, r02, tx, r10, …, tz]`) or 16 (a fourth row `0, 0, 0, 1`), flat
 /// or as rows.
@@ -167,9 +191,9 @@ fn inverse_transpose(r: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 
 /// Axis and angle of an already validated rotation (column-major). Near a half turn the
 /// largest diagonal gives the axis without dividing by sin(angle), which is then nearly zero.
-pub fn axis_angle(m: &Mat) -> (solidcore_record::Vec3, f64) {
-    use solidcore_record::Vec3;
+pub fn axis_angle(m: &Mat) -> (solidcraft_kernel::api::record::Vec3, f64) {
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::api::record::Vec3;
     let skew = Vec3::new(m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0]);
     let cosine = ((m[0][0] + m[1][1] + m[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
     let angle = (skew.len() * 0.5).atan2(cosine);

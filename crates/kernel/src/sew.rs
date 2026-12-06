@@ -11,14 +11,17 @@
 //! geometric edge keep an edge each.
 
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
+use crate::face_flux::face_flux;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::Ring;
-use solidcraft_geom::brep::eval::{SurfaceEval, face_flux};
+use solidcraft_geom::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
@@ -940,6 +943,7 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
     let faces = welded.as_deref().unwrap_or(faces);
     let (mut lo, mut hi) =
         (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+    let mut shortest = f64::INFINITY;
     for f in faces {
         for l in &f.loops {
             if l.is_empty() {
@@ -953,12 +957,23 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
                 }
                 lo = lo.min(a).min(b);
                 hi = hi.max(a).max(b);
+                let length = match e {
+                    EdgeSpec::Line { .. } => a.dist(b),
+                    EdgeSpec::Arc { mid, .. } => a.dist(*mid) + mid.dist(b),
+                    EdgeSpec::Chain { .. } => f64::INFINITY,
+                };
+                shortest = shortest.min(length);
             }
         }
     }
     // The record's working tolerance: 10⁻⁶ of the solid's size, at least 10⁻⁵ mm (the tolerance
-    // of a fitted face, `fill::face_tolerance`).
+    // of a fitted face, `fill::face_tolerance`). SMLib's check holds an edge to its zone, half
+    // the record's tolerance, so an edge whose ends lie nearer than that fails it (a cut's outline
+    // that runs a hair inside a sheet's edge leaves one, #23744). Where a line or an arc is that
+    // short (an arc no longer than its two chords through its middle), the record is as fine as
+    // that edge, though never finer than 10⁻⁵ mm.
     let tol = (lo.dist(hi) * 1e-6).max(1e-5);
+    let tol = if shortest * 2.0 < tol { shortest.max(1e-5) } else { tol };
     guard("sew", || {
         // Separate fans at a point only where contact is expected (as for edge sheets); a plain
         // sew refuses bodies touching at a vertex.
@@ -1040,6 +1055,57 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
     })
 }
 
+/// Sentinel index for linked-list ends and unshared vertices inside [`join_touching_loops`].
+const NO_LOOP_NODE: usize = usize::MAX;
+
+struct LoopMergeNode {
+    part_use: Option<PartUse>,
+    vid: usize,
+    prev: usize,
+    next: usize,
+    s_next: usize,
+}
+
+/// Advance `vert_head[vid]` past any loop `<= a` or already merged (`!active[li]`), pushing the
+/// next active loop `> a` (if any) into `heap`.
+fn push_next_active_loop(
+    vid: usize,
+    a: usize,
+    active: &[bool],
+    vert_loops: &[Vec<usize>],
+    vert_head: &mut [usize],
+    heap: &mut BinaryHeap<Reverse<(usize, usize)>>,
+) {
+    let (Some(h_slot), Some(vloops)) = (vert_head.get_mut(vid), vert_loops.get(vid)) else { return };
+    while let Some(&li) = vloops.get(*h_slot) {
+        if li <= a || !active.get(li).copied().unwrap_or(false) {
+            *h_slot += 1;
+        } else {
+            heap.push(Reverse((li, vid)));
+            return;
+        }
+    }
+}
+
+/// Register shared vertex `vid` in `a`'s frontier heap at most once (`vert_in_a[vid] == stamp`).
+fn register_vert_in_frontier(
+    vid: usize,
+    a: usize,
+    stamp: usize,
+    active: &[bool],
+    vert_loops: &[Vec<usize>],
+    vert_head: &mut [usize],
+    vert_in_a: &mut [usize],
+    heap: &mut BinaryHeap<Reverse<(usize, usize)>>,
+) {
+    let Some(seen) = vert_in_a.get_mut(vid) else { return };
+    if *seen == stamp {
+        return;
+    }
+    *seen = stamp;
+    push_next_active_loop(vid, a, active, vert_loops, vert_head, heap);
+}
+
 /// Each face's loops that meet at a vertex as one loop through it twice: the first loop up to the
 /// vertex, the other from the vertex round to it again, then the rest of the first. That is how
 /// SMLib keeps a face whose hole touches its outline, or whose holes touch each other, at a
@@ -1052,35 +1118,304 @@ fn join_touching_loops(faces: &mut [PartFace], edges: &[PartEdge]) -> Result<()>
         Ok(if u.forward { e.vertices[0] } else { e.vertices[1] })
     };
     for f in faces {
-        // Each join takes one loop away.
-        'join: while f.loops.len() > 1 {
-            for a in 0..f.loops.len() {
-                for b in a + 1..f.loops.len() {
-                    let (Some(la), Some(lb)) = (f.loops.get(a), f.loops.get(b)) else { continue };
-                    let mut at = None;
-                    'find: for (ia, ua) in la.iter().enumerate() {
-                        let v = start(ua)?;
-                        for (ib, ub) in lb.iter().enumerate() {
-                            if start(ub)? == v {
-                                at = Some((ia, ib));
-                                break 'find;
+        if f.loops.len() <= 1 {
+            for u in f.loops.iter().flatten() {
+                start(u)?;
+            }
+            continue;
+        }
+        // Single pass over the face's edges: checks whether any vertex is shared across distinct
+        // loops (fast path for a perforated plate's thousands of disjoint holes) while indexing
+        // only the vertices that actually appear in 2+ loops.
+        let total_uses: usize = f.loops.iter().map(Vec::len).sum();
+        let mut first: HashMap<u32, usize> = HashMap::with_capacity(total_uses);
+        let mut shared_vid: HashMap<u32, usize> = HashMap::new();
+        let mut vert_loops: Vec<Vec<usize>> = Vec::new();
+        for (li, l) in f.loops.iter().enumerate() {
+            for u in l {
+                let v = start(u)?;
+                match first.entry(v) {
+                    Entry::Vacant(e) => {
+                        e.insert(li);
+                    }
+                    Entry::Occupied(e) => {
+                        let first_li = *e.get();
+                        if first_li != li {
+                            let vid = *shared_vid.entry(v).or_insert_with(|| {
+                                let id = vert_loops.len();
+                                vert_loops.push(vec![first_li]);
+                                id
+                            });
+                            if let Some(list) = vert_loops.get_mut(vid)
+                                && list.last().copied() != Some(li)
+                            {
+                                list.push(li);
                             }
                         }
                     }
-                    let Some((ia, ib)) = at else { continue };
-                    let mut lb = f.loops.remove(b);
-                    if let Some(la) = f.loops.get_mut(a) {
-                        let rest = la.split_off(ia);
-                        let head: Vec<PartUse> = lb.drain(..ib).collect();
-                        la.extend(lb);
-                        la.extend(head);
-                        la.extend(rest);
-                    }
-                    continue 'join;
                 }
             }
-            break;
         }
+        if vert_loops.is_empty() {
+            continue;
+        }
+
+        let num_loops = f.loops.len();
+        let num_shared = vert_loops.len();
+        let mut loop_shared_vids: Vec<Vec<usize>> = vec![Vec::new(); num_loops];
+        for (vid, loops_at_v) in vert_loops.iter().enumerate() {
+            for &li in loops_at_v {
+                if let Some(slot) = loop_shared_vids.get_mut(li) {
+                    slot.push(vid);
+                }
+            }
+        }
+
+        let mut active = vec![true; num_loops];
+        let mut vert_head = vec![0usize; num_shared];
+        let mut vert_in_a = vec![0usize; num_shared];
+        let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+        let mut lb_first_shared_pos = vec![NO_LOOP_NODE; num_shared];
+        let mut lb_touched_vids: Vec<usize> = Vec::new();
+        let mut lb_shared_nodes: Vec<usize> = Vec::new();
+        let mut nodes: Vec<LoopMergeNode> = Vec::new();
+
+        // Exact lexicographic merge-order invariant:
+        // Original loop indices `0..num_loops` preserve the relative order of all remaining active
+        // loops across any sequence of removals. When all active loops `b > a` touching `a` (directly
+        // or transitively) have been merged into `a`, no active loop `x <= a` can share a vertex with
+        // any other active loop: if a newly absorbed `b > a` had shared a vertex with some earlier
+        // active `x < a`, then `b` would already have been merged into `x` when the outer scan was
+        // at `x`. Therefore `a` advances monotonically `0..num_loops`, and for each active `a` the
+        // min-heap yields the exact smallest active `b > a` touching the current merged loop `a`.
+        for a in 0..num_loops {
+            if !active.get(a).copied().unwrap_or(false) || loop_shared_vids.get(a).is_none_or(Vec::is_empty) {
+                continue;
+            }
+            let stamp = a + 1;
+            heap.clear();
+            if let Some(vids) = loop_shared_vids.get(a) {
+                for &vid in vids {
+                    register_vert_in_frontier(vid, a, stamp, &active, &vert_loops, &mut vert_head, &mut vert_in_a, &mut heap);
+                }
+            }
+
+            let mut merged_any = false;
+            let mut head = NO_LOOP_NODE;
+            let mut s_head = NO_LOOP_NODE;
+
+            while let Some(Reverse((b, vid))) = heap.pop() {
+                if !active.get(b).copied().unwrap_or(false) {
+                    push_next_active_loop(vid, a, &active, &vert_loops, &mut vert_head, &mut heap);
+                    continue;
+                }
+                if let Some(slot) = active.get_mut(b) {
+                    *slot = false;
+                }
+                push_next_active_loop(vid, a, &active, &vert_loops, &mut vert_head, &mut heap);
+
+                if !merged_any {
+                    merged_any = true;
+                    nodes.clear();
+                    let la = f.loops.get_mut(a).map(std::mem::take).unwrap_or_default();
+                    let len_a = la.len();
+                    let mut prev_s = NO_LOOP_NODE;
+                    for (ia, u) in la.into_iter().enumerate() {
+                        let v = start(&u)?;
+                        let nvid = shared_vid.get(&v).copied().unwrap_or(NO_LOOP_NODE);
+                        nodes.push(LoopMergeNode {
+                            part_use: Some(u),
+                            vid: nvid,
+                            prev: if ia == 0 { NO_LOOP_NODE } else { ia - 1 },
+                            next: if ia + 1 == len_a { NO_LOOP_NODE } else { ia + 1 },
+                            s_next: NO_LOOP_NODE,
+                        });
+                        if nvid != NO_LOOP_NODE {
+                            if prev_s == NO_LOOP_NODE {
+                                s_head = ia;
+                            } else if let Some(pn) = nodes.get_mut(prev_s) {
+                                pn.s_next = ia;
+                            }
+                            prev_s = ia;
+                        }
+                    }
+                    if len_a > 0 {
+                        head = 0;
+                    }
+                }
+
+                let lb = f.loops.get_mut(b).map(std::mem::take).unwrap_or_default();
+                let len_b = lb.len();
+                if len_b == 0 {
+                    continue;
+                }
+                let base = nodes.len();
+                lb_shared_nodes.clear();
+                lb_touched_vids.clear();
+                for (ib, u) in lb.into_iter().enumerate() {
+                    let v = start(&u)?;
+                    let nvid = shared_vid.get(&v).copied().unwrap_or(NO_LOOP_NODE);
+                    let idx = base + ib;
+                    nodes.push(LoopMergeNode {
+                        part_use: Some(u),
+                        vid: nvid,
+                        prev: if ib == 0 { NO_LOOP_NODE } else { idx - 1 },
+                        next: if ib + 1 == len_b { NO_LOOP_NODE } else { idx + 1 },
+                        s_next: NO_LOOP_NODE,
+                    });
+                    if nvid != NO_LOOP_NODE {
+                        let pos = lb_shared_nodes.len();
+                        lb_shared_nodes.push(idx);
+                        if let Some(slot) = lb_first_shared_pos.get_mut(nvid)
+                            && *slot == NO_LOOP_NODE
+                        {
+                            *slot = pos;
+                            lb_touched_vids.push(nvid);
+                        }
+                    }
+                }
+
+                // Walk only shared-vertex nodes of `la` in its current order to find the exact
+                // smallest `(ia, ib)` pair, lazily unlinking vertices with no remaining active
+                // loops `> a`.
+                let mut s_prev = NO_LOOP_NODE;
+                let mut cur = s_head;
+                let mut found: Option<(usize, usize)> = None;
+                while cur != NO_LOOP_NODE {
+                    let Some(node) = nodes.get(cur) else {
+                        return Err(KernelError::Failed("sew: loop splice".into()));
+                    };
+                    let nvid = node.vid;
+                    let next_s = node.s_next;
+                    let pos = lb_first_shared_pos.get(nvid).copied().unwrap_or(NO_LOOP_NODE);
+                    if pos != NO_LOOP_NODE {
+                        found = Some((cur, pos));
+                        break;
+                    }
+                    if let (Some(h_slot), Some(vloops)) = (vert_head.get_mut(nvid), vert_loops.get(nvid)) {
+                        while let Some(&li) = vloops.get(*h_slot) {
+                            if li <= a || !active.get(li).copied().unwrap_or(false) {
+                                *h_slot += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if *h_slot >= vloops.len() {
+                            if s_prev == NO_LOOP_NODE {
+                                s_head = next_s;
+                            } else if let Some(pn) = nodes.get_mut(s_prev) {
+                                pn.s_next = next_s;
+                            }
+                            cur = next_s;
+                            continue;
+                        }
+                    }
+                    s_prev = cur;
+                    cur = next_s;
+                }
+
+                for &tvid in &lb_touched_vids {
+                    if let Some(slot) = lb_first_shared_pos.get_mut(tvid) {
+                        *slot = NO_LOOP_NODE;
+                    }
+                }
+
+                let Some((curr_a, pos)) = found else {
+                    return Err(KernelError::Failed("sew: loop splice".into()));
+                };
+                let Some(&b_first) = lb_shared_nodes.get(pos) else {
+                    return Err(KernelError::Failed("sew: loop splice".into()));
+                };
+                let ib = b_first.saturating_sub(base);
+                let tail_b = base + len_b - 1;
+                let b_last = if ib == 0 { tail_b } else { b_first - 1 };
+
+                // Splice rotated `lb` (`lb[ib..] ++ lb[..ib]`) into `la` right before `curr_a`.
+                if ib > 0 {
+                    if let Some(tn) = nodes.get_mut(tail_b) {
+                        tn.next = base;
+                    }
+                    if let Some(hn) = nodes.get_mut(base) {
+                        hn.prev = tail_b;
+                    }
+                }
+                let prev_a = nodes.get(curr_a).map_or(NO_LOOP_NODE, |n| n.prev);
+                if let Some(bf) = nodes.get_mut(b_first) {
+                    bf.prev = prev_a;
+                }
+                if prev_a == NO_LOOP_NODE {
+                    head = b_first;
+                } else if let Some(pa) = nodes.get_mut(prev_a) {
+                    pa.next = b_first;
+                }
+                if let Some(bl) = nodes.get_mut(b_last) {
+                    bl.next = curr_a;
+                }
+                if let Some(ca) = nodes.get_mut(curr_a) {
+                    ca.prev = b_last;
+                }
+
+                // Splice rotated `lb`'s shared nodes into `la`'s shared-only list before `curr_a`.
+                let k = lb_shared_nodes.len();
+                for pair in lb_shared_nodes.windows(2) {
+                    if let [from, to] = *pair
+                        && let Some(fn_node) = nodes.get_mut(from)
+                    {
+                        fn_node.s_next = to;
+                    }
+                }
+                if pos > 0
+                    && let (Some(&last_s), Some(&first_s)) = (lb_shared_nodes.last(), lb_shared_nodes.first())
+                    && let Some(ln) = nodes.get_mut(last_s)
+                {
+                    ln.s_next = first_s;
+                }
+                let b_s_first = b_first;
+                let b_s_last = if pos == 0 {
+                    lb_shared_nodes.get(k.saturating_sub(1)).copied().unwrap_or(b_first)
+                } else {
+                    lb_shared_nodes.get(pos - 1).copied().unwrap_or(b_first)
+                };
+                if s_prev == NO_LOOP_NODE {
+                    s_head = b_s_first;
+                } else if let Some(sp) = nodes.get_mut(s_prev) {
+                    sp.s_next = b_s_first;
+                }
+                if let Some(bsl) = nodes.get_mut(b_s_last) {
+                    bsl.s_next = curr_a;
+                }
+
+                if let Some(b_vids) = loop_shared_vids.get(b) {
+                    for &b_vid in b_vids {
+                        register_vert_in_frontier(b_vid, a, stamp, &active, &vert_loops, &mut vert_head, &mut vert_in_a, &mut heap);
+                    }
+                }
+            }
+
+            if merged_any {
+                let mut out_loop = Vec::with_capacity(nodes.len());
+                let mut cur = head;
+                while cur != NO_LOOP_NODE {
+                    let Some(node) = nodes.get_mut(cur) else {
+                        return Err(KernelError::Failed("sew: loop splice".into()));
+                    };
+                    if let Some(u) = node.part_use.take() {
+                        out_loop.push(u);
+                    }
+                    cur = node.next;
+                }
+                if let Some(slot) = f.loops.get_mut(a) {
+                    *slot = out_loop;
+                }
+            }
+        }
+
+        let mut keep_idx = 0usize;
+        f.loops.retain(|_| {
+            let keep = active.get(keep_idx).copied().unwrap_or(false);
+            keep_idx += 1;
+            keep
+        });
     }
     Ok(())
 }
@@ -1129,6 +1464,111 @@ pub(crate) struct Assembled {
     pub edges: Vec<Option<usize>>,
 }
 
+/// Turns coaxial cylinder, cone, sphere and torus faces that share a circle edge onto one quarter
+/// grid so that each shared circle's NURBS form has an exact linear pcurve on every coaxial face
+/// it bounds (#21829). Faces with caller-supplied pcurves or non-turnable surfaces act as fixed
+/// anchors; among all-turnable groups, prefers a member's frame that keeps every face in the
+/// group within four quarters.
+fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
+    let nf = faces.len();
+    let face_frames: Vec<Option<b::Frame>> = faces.iter().map(|f| solidcraft_geom::brep::form::frame_of(&f.surface)).collect();
+    let mut given_on = vec![false; edges.len()];
+    for u in faces.iter().flat_map(|f| f.loops.iter().flatten()).filter(|u| u.given.is_some()) {
+        if let Some(slot) = given_on.get_mut(u.edge as usize) {
+            *slot = true;
+        }
+    }
+    let turnable: Vec<bool> = faces
+        .iter()
+        .map(|f| {
+            matches!(f.surface, b::Surface::Cylinder { .. } | b::Surface::Cone { .. } | b::Surface::Sphere { .. } | b::Surface::Torus { .. })
+                && f.loops.iter().flatten().all(|u| u.given.is_none())
+        })
+        .collect();
+    let mut edge_faces: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
+    for (fi, f) in faces.iter().enumerate() {
+        if face_frames[fi].is_none() {
+            continue;
+        }
+        for u in f.loops.iter().flatten() {
+            if let Some(slot) = edge_faces.get_mut(u.edge as usize)
+                && !slot.contains(&fi)
+            {
+                slot.push(fi);
+            }
+        }
+    }
+    let mut parent: Vec<usize> = (0..nf).collect();
+    for ((e, &given), users) in edges.iter().zip(&given_on).zip(&edge_faces) {
+        if e.nurbs.is_some() || given || users.len() < 2 || !matches!(e.curve, b::Curve::Circle { .. }) {
+            continue;
+        }
+        let coaxial: Vec<usize> = users
+            .iter()
+            .copied()
+            .filter(|&fi| face_frames[fi].as_ref().is_some_and(|fr| solidcraft_geom::brep::form::on_frame(&e.curve, e.interval, fr, tol).is_some()))
+            .collect();
+        if let Some(&first) = coaxial.first() {
+            for &other in coaxial.iter().skip(1) {
+                join(&mut parent, first, other);
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    for (fi, frame) in face_frames.iter().enumerate() {
+        if frame.is_some() {
+            let r = root(&mut parent, fi);
+            groups[r].push(fi);
+        }
+    }
+    for g in &groups {
+        if g.len() < 2 {
+            continue;
+        }
+        let fits = |ref_frame: &b::Frame| -> bool {
+            g.iter().all(|&fj| {
+                if !turnable[fj] {
+                    return true;
+                }
+                let f = &faces[fj];
+                let Some(aligned) = solidcraft_geom::brep::form::aligned_to_frame(&f.surface, ref_frame, tol) else {
+                    return false;
+                };
+                let boundary: Vec<Vec<(&b::Curve, [f64; 2], bool)>> = f
+                    .loops
+                    .iter()
+                    .map(|l| {
+                        let edge_of = |u: &PartUse, forward: bool| edges.get(u.edge as usize).map(|edge| (&edge.curve, edge.interval, forward));
+                        if f.forward {
+                            l.iter().filter_map(|u| edge_of(u, u.forward)).collect()
+                        } else {
+                            l.iter().rev().filter_map(|u| edge_of(u, !u.forward)).collect()
+                        }
+                    })
+                    .collect();
+                solidcraft_geom::brep::form::extent(&aligned, &boundary)
+                    .and_then(|ex| solidcraft_geom::brep::form::turn_quarters(&aligned, ex, 0.0))
+                    .is_some_and(|q| q <= 4)
+            })
+        };
+        let anchor = g
+            .iter()
+            .copied()
+            .find(|&fi| !turnable[fi])
+            .and_then(|fi| face_frames[fi].as_ref())
+            .or_else(|| g.iter().filter_map(|&fi| face_frames[fi].as_ref()).find(|fr| fits(fr)))
+            .or_else(|| g.iter().find_map(|&fi| face_frames[fi].as_ref()));
+        let Some(ref_frame) = anchor else { continue };
+        for &fj in g {
+            if turnable[fj]
+                && let Some(aligned) = solidcraft_geom::brep::form::aligned_to_frame(&faces[fj].surface, ref_frame, tol)
+            {
+                faces[fj].surface = aligned;
+            }
+        }
+    }
+}
+
 /// The schema 4 record of `parts`: each face its pcurves (the caller's exact ones where given,
 /// else `pcurve::pcurves`) and parameter box; the faces grouped into shells through shared edges;
 /// closed shells (every edge used twice in them) enclosing material, or a cavity where the
@@ -1138,11 +1578,14 @@ pub(crate) struct Assembled {
 pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     let _span = solidcraft_profile::span("kernel", "assemble");
     let fail = |m: String| KernelError::Invalid(format!("sew: {m}"));
-    let Parts { vertices, edges, faces, tolerance: tol } = parts;
+    let Parts { vertices, edges, mut faces, tolerance: tol } = parts;
     let nf = faces.len();
     if nf == 0 {
         return Err(fail("no faces".into()));
     }
+    // Faces sharing a circle edge about the same axis must share one quarter grid so the edge's
+    // NURBS form has an exact linear pcurve on every coaxial face it bounds (#21829).
+    align_coaxial_frames(&mut faces, &edges, tol);
     // The loops as the record keeps them: relative to the surface's natural normal.
     let loops: Vec<Vec<Vec<(u32, bool, Option<&Curve2>)>>> = faces
         .iter()
@@ -1549,6 +1992,17 @@ mod tests {
         assert!(sew(&hostile).unwrap_err().to_string().contains("budget"));
     }
 
+    /// Two boxes sharing a face touch face to face: at each edge of that face two faces leave
+    /// the same way and lie on each other, so which faces bound which box there is ambiguous. The
+    /// touching sew refuses that rather than guess (a sheet's fold must never hand it such faces).
+    #[test]
+    fn faces_lying_on_each_other_at_an_edge_are_refused_as_ambiguous() {
+        let mut faces = box_faces(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0));
+        faces.extend(box_faces(Vec3::X * 2.0, Vec3::new(2.0, 3.0, 4.0)));
+        let e = sew_touching_traced(&faces).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("ambiguous edge contact"), "{e}");
+    }
+
     #[test]
     fn flat_arcs_far_from_the_origin_keep_their_ends_and_their_faces_planes() {
         // A 12 x 30 x 2 slab 1000 mm out whose y = 0 side bows 0.00008 mm (a 225 m radius).
@@ -1620,6 +2074,46 @@ mod tests {
             record.faces.iter().filter(|f| f.loops.len() == 1 && matches!(&f.loops[0], b::Loop::Edges { edges } if edges.len() == 8)).collect();
         assert_eq!(caps.len(), 2, "each cap one loop of the outline's five edges and the cut-out's three");
         assert_eq!(record.vertices.len(), 14, "the corner one vertex on each cap");
+        let v = crate::validity(&body);
+        assert!(v.ok(), "{v:?}");
+    }
+
+    /// A 40 x 40 x 1 plate with a grid of 400 square holes, as a perforated sheet's caps carry
+    /// them: the holes touch nothing, so each cap keeps its outline and every hole as a loop of
+    /// its own, and no wall's vertex is shared with another loop.
+    #[test]
+    fn a_plate_of_many_holes_keeps_each_hole_a_loop_of_its_own() {
+        let n = 20;
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let ring = |pts: &[(f64, f64)], z: f64| -> Vec<EdgeSpec> {
+            (0..pts.len())
+                .map(|i| EdgeSpec::Line { a: at(pts[i].0, pts[i].1, z), b: at(pts[(i + 1) % pts.len()].0, pts[(i + 1) % pts.len()].1, z) })
+                .collect()
+        };
+        let down = |l: Vec<EdgeSpec>| -> Vec<EdgeSpec> { l.into_iter().rev().map(|e| e.reversed()).collect() };
+        let side = 2.0 * n as f64;
+        let outline = vec![(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)];
+        // Clockwise: holes, 1 x 1 on a 2 mm grid.
+        let holes: Vec<Vec<(f64, f64)>> = (0..n)
+            .flat_map(|i| (0..n).map(move |j| (2.0 * i as f64 + 0.5, 2.0 * j as f64 + 0.5)))
+            .map(|(x, y)| vec![(x, y), (x, y + 1.0), (x + 1.0, y + 1.0), (x + 1.0, y)])
+            .collect();
+        let loops = std::iter::once(&outline).chain(&holes);
+        let mut faces = vec![
+            FaceSpec { loops: loops.clone().map(|l| ring(l, 1.0)).collect(), surface: SurfSpec::Plane, probe: None },
+            FaceSpec { loops: loops.clone().map(|l| down(ring(l, 0.0))).collect(), surface: SurfSpec::Plane, probe: None },
+        ];
+        for pts in loops {
+            for i in 0..pts.len() {
+                let ((ax, ay), (bx, by)) = (pts[i], pts[(i + 1) % pts.len()]);
+                faces.push(quad(at(ax, ay, 0.0), at(bx, by, 0.0), at(bx, by, 1.0), at(ax, ay, 1.0)));
+            }
+        }
+        let body = sew_touching(&faces).unwrap();
+        let record = crate::brep_record(&body).unwrap();
+        assert_eq!(record.faces.len(), 2 + 4 + 4 * n * n);
+        assert_eq!(record.faces.iter().filter(|f| f.loops.len() == 1 + n * n).count(), 2, "each cap: the outline and every hole");
+        assert_eq!(record.vertices.len(), 8 * (1 + n * n), "no vertex shared between loops");
         let v = crate::validity(&body);
         assert!(v.ok(), "{v:?}");
     }
@@ -1815,5 +2309,406 @@ mod tests {
         let p = Vec3::new(0.0, 0.0, 10.0);
         flat[1] = quad(p, p + Vec3::X * 3.0, p + Vec3::X * 7.0, p + Vec3::X * 10.0);
         assert!(sew(&flat).unwrap_err().to_string().contains("not on one plane"));
+    }
+
+    /// #21829: coaxial cone faces whose frames start at different azimuths (as a cone roll's caps
+    /// and rim walls do at any non-90° sweep) must align onto one quarter grid during `sew`,
+    /// regardless of face ordering (caps before walls or walls before caps).
+    #[test]
+    fn coaxial_cones_sharing_circle_edges_sew_at_non_quarter_sweeps() {
+        // Cross-section from #21829: outer cone (60, 0) -> (30, 40), inner cone (59.2, -0.6) -> (29.2, 39.4).
+        let pt = |r: f64, z: f64, deg: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            Vec3::new(r * c, r * s, z)
+        };
+        let arc = |r: f64, z: f64, a0: f64, a1: f64| EdgeSpec::Arc { a: pt(r, z, a0), b: pt(r, z, a1), mid: pt(r, z, 0.5 * (a0 + a1)) };
+        let line = |a: Vec3, b: Vec3| EdgeSpec::Line { a, b };
+        let build_frustum = |sweep_deg: f64, walls_first: bool| {
+            let (a0, a1) = (0.0, sweep_deg);
+            let angle = sweep_deg.to_radians();
+            let (ob0, ob1) = (pt(60.0, 0.0, a0), pt(60.0, 0.0, a1));
+            let (ot0, ot1) = (pt(30.0, 40.0, a0), pt(30.0, 40.0, a1));
+            let (ib0, ib1) = (pt(59.2, -0.6, a0), pt(59.2, -0.6, a1));
+            let (it0, it1) = (pt(29.2, 39.4, a0), pt(29.2, 39.4, a1));
+            let outer = FaceSpec {
+                loops: vec![vec![arc(60.0, 0.0, a0, a1), line(ob1, ot1), arc(30.0, 40.0, a1, a0), line(ot0, ob0)]],
+                surface: SurfSpec::Revolved { a: ob0, b: ot0, axis_origin: Vec3::ZERO, axis: Vec3::Z, angle },
+                probe: Some((pt(45.0, 20.0, 0.5 * a1), pt(0.8, 0.6, 0.5 * a1))),
+            };
+            let inner = FaceSpec {
+                loops: vec![vec![arc(59.2, -0.6, a1, a0), line(ib0, it0), arc(29.2, 39.4, a0, a1), line(it1, ib1)]],
+                surface: SurfSpec::Revolved { a: ib0, b: it0, axis_origin: Vec3::ZERO, axis: Vec3::Z, angle },
+                probe: Some((pt(44.2, 19.4, 0.5 * a1), pt(-0.8, -0.6, 0.5 * a1))),
+            };
+            // Top rim wall starts at `a1` (turned by `sweep_deg` from the caps' frame!).
+            let top_rim = FaceSpec {
+                loops: vec![vec![arc(30.0, 40.0, a0, a1), line(ot1, it1), arc(29.2, 39.4, a1, a0), line(it0, ot0)]],
+                surface: SurfSpec::Revolved { a: ot1, b: it1, axis_origin: Vec3::ZERO, axis: Vec3::Z, angle },
+                probe: Some((pt(29.6, 39.7, 0.5 * a1), pt(-0.6, 0.8, 0.5 * a1))),
+            };
+            let bot_rim = FaceSpec {
+                loops: vec![vec![arc(60.0, 0.0, a1, a0), line(ob0, ib0), arc(59.2, -0.6, a0, a1), line(ib1, ob1)]],
+                surface: SurfSpec::Revolved { a: ob1, b: ib1, axis_origin: Vec3::ZERO, axis: Vec3::Z, angle },
+                probe: Some((pt(59.6, -0.3, 0.5 * a1), pt(0.6, -0.8, 0.5 * a1))),
+            };
+            let end0 =
+                FaceSpec { loops: vec![vec![line(ob0, ot0), line(ot0, it0), line(it0, ib0), line(ib0, ob0)]], surface: SurfSpec::Plane, probe: None };
+            let end1 =
+                FaceSpec { loops: vec![vec![line(ob1, ib1), line(ib1, it1), line(it1, ot1), line(ot1, ob1)]], surface: SurfSpec::Plane, probe: None };
+            if walls_first { vec![top_rim, bot_rim, end0, end1, outer, inner] } else { vec![outer, inner, top_rim, bot_rim, end0, end1] }
+        };
+        // Analytic volume of the 1 mm thick frustum: area (50 mm²) * centroid radius (44.6 mm) * sweep_rad.
+        for (deg, want_vol) in [(100.0, 3_892.084), (200.0, 7_784.168), (359.0, 13_972.582)] {
+            for walls_first in [false, true] {
+                let body = sew(&build_frustum(deg, walls_first)).unwrap_or_else(|e| panic!("{deg}° walls_first={walls_first}: {e}"));
+                assert_eq!(body.face_count(), 6);
+                assert!(body.validity().is_empty(), "{deg}° walls_first={walls_first}: {:?}", body.validity());
+                let vol = crate::measure(&body).unwrap().volume;
+                assert!((vol - want_vol).abs() < 0.05, "{deg}° walls_first={walls_first}: got {vol:.3}, want {want_vol:.3}");
+            }
+        }
+    }
+
+    /// Verbatim reference implementation of `join_touching_loops` prior to #27238, used for
+    /// bit-exact parity tests and A+B benchmarking.
+    fn naive_join_touching_loops(faces: &mut [PartFace], edges: &[PartEdge]) -> Result<()> {
+        let start = |u: &PartUse| -> Result<u32> {
+            let e = edges.get(u.edge as usize).ok_or_else(|| KernelError::Failed("sew: edge reference".into()))?;
+            Ok(if u.forward { e.vertices[0] } else { e.vertices[1] })
+        };
+        for f in faces {
+            let mut first: HashMap<u32, usize> = HashMap::new();
+            let mut uses = f.loops.iter().enumerate().flat_map(|(li, l)| l.iter().map(move |u| (li, u)));
+            if !uses.try_fold(false, |shared, (li, u)| Ok::<_, KernelError>(shared || *first.entry(start(u)?).or_insert(li) != li))? {
+                continue;
+            }
+            'join: while f.loops.len() > 1 {
+                for a in 0..f.loops.len() {
+                    for b in a + 1..f.loops.len() {
+                        let (Some(la), Some(lb)) = (f.loops.get(a), f.loops.get(b)) else { continue };
+                        let mut at = None;
+                        'find: for (ia, ua) in la.iter().enumerate() {
+                            let v = start(ua)?;
+                            for (ib, ub) in lb.iter().enumerate() {
+                                if start(ub)? == v {
+                                    at = Some((ia, ib));
+                                    break 'find;
+                                }
+                            }
+                        }
+                        let Some((ia, ib)) = at else { continue };
+                        let mut lb = f.loops.remove(b);
+                        if let Some(la) = f.loops.get_mut(a) {
+                            let rest = la.split_off(ia);
+                            let head: Vec<PartUse> = lb.drain(..ib).collect();
+                            la.extend(lb);
+                            la.extend(head);
+                            la.extend(rest);
+                        }
+                        continue 'join;
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn make_test_part_edge(v0: u32, v1: u32) -> PartEdge {
+        PartEdge { curve: b::Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] }, nurbs: None, interval: [0.0, 1.0], vertices: [v0, v1] }
+    }
+
+    fn make_test_part_face(loops: Vec<Vec<PartUse>>) -> PartFace {
+        PartFace { surface: b::Surface::Plane { origin: [0.0, 0.0, 0.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] }, forward: true, loops }
+    }
+
+    fn clone_part_faces(faces: &[PartFace]) -> Vec<PartFace> {
+        faces
+            .iter()
+            .map(|f| PartFace {
+                surface: f.surface.clone(),
+                forward: f.forward,
+                loops: f
+                    .loops
+                    .iter()
+                    .map(|l| l.iter().map(|u| PartUse { edge: u.edge, forward: u.forward, given: u.given.clone() }).collect())
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn snapshot_face_loops(faces: &[PartFace]) -> Vec<Vec<Vec<(u32, bool, Option<Curve2>)>>> {
+        faces.iter().map(|f| f.loops.iter().map(|l| l.iter().map(|u| (u.edge, u.forward, u.given.clone())).collect()).collect()).collect()
+    }
+
+    fn build_face_from_vertex_cycles(cycles: &[Vec<u32>], mix_directions: bool, tag_pcurves: bool) -> (PartFace, Vec<PartEdge>) {
+        let mut edges: Vec<PartEdge> = Vec::new();
+        let mut loops: Vec<Vec<PartUse>> = Vec::with_capacity(cycles.len());
+        for cycle in cycles {
+            let len: usize = cycle.len();
+            let mut uses: Vec<PartUse> = Vec::with_capacity(len);
+            for i in 0usize..len {
+                let v_start = cycle[i];
+                let v_end = cycle[(i + 1) % len];
+                let edge_idx: usize = edges.len();
+                let forward = !mix_directions || edge_idx.is_multiple_of(2);
+                if forward {
+                    edges.push(make_test_part_edge(v_start, v_end));
+                } else {
+                    edges.push(make_test_part_edge(v_end, v_start));
+                }
+                let given = if tag_pcurves && edge_idx.is_multiple_of(3) {
+                    Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[edge_idx as f64, 0.0], [edge_idx as f64, 1.0]] })
+                } else {
+                    None
+                };
+                uses.push(PartUse { edge: edge_idx as u32, forward, given });
+            }
+            loops.push(uses);
+        }
+        (make_test_part_face(loops), edges)
+    }
+
+    fn assert_join_touching_loops_parity(label: &str, faces: &[PartFace], edges: &[PartEdge]) {
+        let mut expected = clone_part_faces(faces);
+        let mut actual = clone_part_faces(faces);
+        naive_join_touching_loops(&mut expected, edges).unwrap_or_else(|e| panic!("{label}: naive failed: {e}"));
+        join_touching_loops(&mut actual, edges).unwrap_or_else(|e| panic!("{label}: optimized failed: {e}"));
+        assert_eq!(snapshot_face_loops(&actual), snapshot_face_loops(&expected), "{label}: bit-exact parity mismatch");
+    }
+
+    #[test]
+    fn join_touching_loops_parity_disjoint_single_pair_and_errors() {
+        // Empty face and single-loop face.
+        let (empty_face, empty_edges) = build_face_from_vertex_cycles(&[], true, true);
+        assert_join_touching_loops_parity("empty face", &[empty_face], &empty_edges);
+
+        let (single_face, single_edges) = build_face_from_vertex_cycles(&[vec![0, 1, 2, 3]], true, true);
+        assert_join_touching_loops_parity("single loop", &[single_face], &single_edges);
+
+        // 200 disjoint square holes (fast path).
+        let disjoint_cycles: Vec<Vec<u32>> = (0u32..200u32).map(|i: u32| vec![4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3]).collect();
+        let (disjoint_face, disjoint_edges) = build_face_from_vertex_cycles(&disjoint_cycles, true, false);
+        assert_join_touching_loops_parity("200 disjoint loops", &[disjoint_face], &disjoint_edges);
+
+        // Single touching pair among 200 holes at early, middle, late, and outer+last positions.
+        for (label, a, b, va, vb) in [
+            ("early pair", 0usize, 1usize, 2usize, 1usize),
+            ("middle pair", 99usize, 100usize, 3usize, 0usize),
+            ("late pair", 198usize, 199usize, 1usize, 3usize),
+            ("outer and last", 0usize, 199usize, 0usize, 2usize),
+        ] {
+            let mut cycles = disjoint_cycles.clone();
+            let shared_v = cycles[a][va];
+            cycles[b][vb] = shared_v;
+            let (face, edges) = build_face_from_vertex_cycles(&cycles, true, true);
+            assert_join_touching_loops_parity(label, &[face], &edges);
+        }
+
+        // Empty loop mixed with touching loops.
+        let (mixed_empty, mixed_edges) = build_face_from_vertex_cycles(&[vec![0, 1, 2], vec![], vec![2, 3, 4]], true, true);
+        assert_join_touching_loops_parity("empty loop among touching", &[mixed_empty], &mixed_edges);
+
+        // Multiple faces in one batch (empty, single, disjoint, touching).
+        let mut batch_edges: Vec<PartEdge> = Vec::new();
+        let mut add_cycles = |cycles: &[Vec<u32>]| -> PartFace {
+            let mut loops: Vec<Vec<PartUse>> = Vec::with_capacity(cycles.len());
+            for cycle in cycles {
+                let len: usize = cycle.len();
+                let mut uses: Vec<PartUse> = Vec::with_capacity(len);
+                for i in 0usize..len {
+                    let edge_idx: usize = batch_edges.len();
+                    batch_edges.push(make_test_part_edge(cycle[i], cycle[(i + 1) % len]));
+                    uses.push(PartUse { edge: edge_idx as u32, forward: true, given: None });
+                }
+                loops.push(uses);
+            }
+            make_test_part_face(loops)
+        };
+        let batch_faces = vec![
+            add_cycles(&[]),
+            add_cycles(&[vec![0, 1, 2]]),
+            add_cycles(&[vec![10, 11, 12], vec![13, 14, 15]]),
+            add_cycles(&[vec![20, 21, 22], vec![22, 23, 24], vec![24, 25, 26]]),
+        ];
+        assert_join_touching_loops_parity("multi-face batch", &batch_faces, &batch_edges);
+
+        // Out-of-bounds edge reference returns Err for both single-loop and multi-loop faces.
+        let mut bad_single = vec![make_test_part_face(vec![vec![PartUse { edge: 99, forward: true, given: None }]])];
+        assert!(join_touching_loops(&mut bad_single, &[]).is_err());
+        let mut bad_multi = vec![make_test_part_face(vec![
+            vec![PartUse { edge: 0, forward: true, given: None }],
+            vec![PartUse { edge: 99, forward: true, given: None }],
+        ])];
+        assert!(join_touching_loops(&mut bad_multi, &[make_test_part_edge(0, 1)]).is_err());
+    }
+
+    #[test]
+    fn join_touching_loops_parity_chains_stars_multi_shared_and_self_touching() {
+        // Forward chain of 16 loops: L0-L1-L2-...-L15.
+        let mut next_v: u32 = 100;
+        let forward_chain: Vec<Vec<u32>> = (0u32..16u32)
+            .map(|i: u32| {
+                let a = i;
+                let b = i + 1;
+                let c = next_v;
+                let d = next_v + 1;
+                next_v += 2;
+                vec![c, a, d, b]
+            })
+            .collect();
+        let (face, edges) = build_face_from_vertex_cycles(&forward_chain, true, true);
+        assert_join_touching_loops_parity("forward chain of 16", &[face], &edges);
+
+        // Reverse chain where L0 connects to L15, L15 to L14, ..., L2 to L1: forces repeated
+        // decreasing `b` selections as new vertices enter L0.
+        let mut rev_chain = forward_chain.clone();
+        rev_chain[1..].reverse();
+        let (face, edges) = build_face_from_vertex_cycles(&rev_chain, true, true);
+        assert_join_touching_loops_parity("reverse chain of 16", &[face], &edges);
+
+        // Star / hub vertex shared by 6 loops (hub at varying positions inside each loop).
+        let star = vec![vec![10, 11, 0, 12], vec![20, 0, 21], vec![0, 30, 31, 32], vec![40, 41, 42, 0], vec![50, 0, 51, 52], vec![60, 61, 0]];
+        let (face, edges) = build_face_from_vertex_cycles(&star, true, true);
+        assert_join_touching_loops_parity("6-loop star hub", &[face], &edges);
+
+        // Two stars attached to one base loop, with the earlier vertex touching a higher loop index.
+        let two_stars =
+            vec![vec![100, 1, 101, 2, 102], vec![200, 2, 201], vec![202, 2, 203], vec![204, 2, 205], vec![300, 1, 301], vec![302, 1, 303]];
+        let (face, edges) = build_face_from_vertex_cycles(&two_stars, true, true);
+        assert_join_touching_loops_parity("two stars on one base loop", &[face], &edges);
+
+        // Multiple shared vertices between two loops + post-splice vertex order change.
+        let multi_shared = vec![vec![0, 1, 2], vec![1, 3], vec![2, 3]];
+        let (face, edges) = build_face_from_vertex_cycles(&multi_shared, true, true);
+        assert_join_touching_loops_parity("post-splice order changes first shared vertex", &[face], &edges);
+
+        // Self-touching / repeated vertices inside one loop (fast path) and across two loops.
+        let self_only = vec![vec![0, 1, 0, 2], vec![10, 11, 10, 12]];
+        let (face, edges) = build_face_from_vertex_cycles(&self_only, true, true);
+        assert_join_touching_loops_parity("self-touching disjoint loops", &[face], &edges);
+
+        let self_and_cross = vec![vec![5, 1, 6, 1, 7], vec![8, 1, 9, 1], vec![10, 6, 11, 1]];
+        let (face, edges) = build_face_from_vertex_cycles(&self_and_cross, true, true);
+        assert_join_touching_loops_parity("repeated vertices inside la and lb", &[face], &edges);
+
+        // Interleaved transitive merge unlocking smaller active `b`, multi-shared vertices,
+        // repeated vertices in `lb`, and an untouched disjoint loop.
+        let interleaved = vec![vec![0, 1, 2], vec![3, 4], vec![2, 5, 1], vec![5, 6, 4], vec![7, 8], vec![6, 3, 6]];
+        let (face, edges) = build_face_from_vertex_cycles(&interleaved, true, true);
+        assert_join_touching_loops_parity("interleaved transitive multi-shared graph", &[face], &edges);
+    }
+
+    #[test]
+    fn join_touching_loops_parity_randomized_dense_graphs() {
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        // 32 dense small multi-merge graphs (high vertex collision rate, repeated vertices, 1-edge loops).
+        for seed in 0usize..32usize {
+            let num_loops: usize = 3 + (next_u64() as usize % 18);
+            let num_verts: u32 = 3 + (next_u64() as u32 % 12);
+            let mut cycles: Vec<Vec<u32>> = Vec::with_capacity(num_loops);
+            for _ in 0usize..num_loops {
+                let len: usize = 1 + (next_u64() as usize % 8);
+                let mut cycle: Vec<u32> = Vec::with_capacity(len);
+                for _ in 0usize..len {
+                    cycle.push((next_u64() as u32) % num_verts);
+                }
+                cycles.push(cycle);
+            }
+            let (face, edges) = build_face_from_vertex_cycles(&cycles, true, true);
+            assert_join_touching_loops_parity(&format!("dense random seed {seed}"), &[face], &edges);
+        }
+
+        // 32 medium sparse/clustered graphs (mix of disjoint loops, chains, stars, multi-touches).
+        for seed in 0usize..32usize {
+            let num_loops: usize = 20 + (next_u64() as usize % 61);
+            let num_verts: u32 = 30 + (next_u64() as u32 % 140);
+            let mut cycles: Vec<Vec<u32>> = Vec::with_capacity(num_loops);
+            for _ in 0usize..num_loops {
+                let len: usize = 2 + (next_u64() as usize % 5);
+                let mut cycle: Vec<u32> = Vec::with_capacity(len);
+                for _ in 0usize..len {
+                    cycle.push((next_u64() as u32) % num_verts);
+                }
+                cycles.push(cycle);
+            }
+            let (face, edges) = build_face_from_vertex_cycles(&cycles, true, false);
+            assert_join_touching_loops_parity(&format!("medium random seed {seed}"), &[face], &edges);
+        }
+    }
+
+    #[test]
+    #[ignore = "A+B performance benchmark for #27238; run with --release -- --ignored --nocapture"]
+    fn bench_join_touching_loops_ab() {
+        let measure = |label: &str, base_faces: &[PartFace], edges: &[PartEdge], iters: usize| {
+            // Warmup + bit-exact parity assertion.
+            let mut before_ref = clone_part_faces(base_faces);
+            let mut after_ref = clone_part_faces(base_faces);
+            naive_join_touching_loops(&mut before_ref, edges).unwrap();
+            join_touching_loops(&mut after_ref, edges).unwrap();
+            assert_eq!(snapshot_face_loops(&after_ref), snapshot_face_loops(&before_ref), "{label}: parity mismatch");
+
+            let mut before_total = std::time::Duration::ZERO;
+            let mut after_total = std::time::Duration::ZERO;
+            for _ in 0usize..iters {
+                let mut f_before = clone_part_faces(base_faces);
+                let t0 = web_time::Instant::now();
+                naive_join_touching_loops(std::hint::black_box(f_before.as_mut_slice()), std::hint::black_box(edges)).unwrap();
+                before_total += t0.elapsed();
+                std::hint::black_box(&f_before);
+
+                let mut f_after = clone_part_faces(base_faces);
+                let t1 = web_time::Instant::now();
+                join_touching_loops(std::hint::black_box(f_after.as_mut_slice()), std::hint::black_box(edges)).unwrap();
+                after_total += t1.elapsed();
+                std::hint::black_box(&f_after);
+            }
+
+            let before_ms = before_total.as_secs_f64() * 1000.0 / iters as f64;
+            let after_ms = after_total.as_secs_f64() * 1000.0 / iters as f64;
+            let speedup = if after_ms > 0.0 { before_ms / after_ms } else { f64::INFINITY };
+            println!(
+                "bench_join_touching_loops_ab [{label}]: before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.1}x (loops: {} -> {})",
+                base_faces[0].loops.len(),
+                after_ref[0].loops.len()
+            );
+        };
+
+        // Scenario 1: L = 1000 loops (4 edges each) with 1 touching pair at the end.
+        let mut s1_cycles: Vec<Vec<u32>> = (0u32..1000u32).map(|i: u32| vec![4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3]).collect();
+        s1_cycles[999][2] = s1_cycles[998][1];
+        let (s1_face, s1_edges) = build_face_from_vertex_cycles(&s1_cycles, false, false);
+        measure("L=1000_1_touching_pair", &[s1_face], &s1_edges, 5);
+
+        // Scenario 2: L = 500 loops (4 edges each) with 50 touching merges (10 chains of 5 + 10 pairs).
+        let mut s2_cycles: Vec<Vec<u32>> = (0u32..500u32).map(|i: u32| vec![4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3]).collect();
+        // 10 chains of 5 loops (40 merges), placed near the tail so naive scans heavily.
+        for c in 0usize..10usize {
+            let base = 400 + c * 5;
+            for step in 0usize..4usize {
+                s2_cycles[base + step + 1][0] = s2_cycles[base + step][2];
+            }
+        }
+        // 10 touching pairs (10 merges) spread across the remaining loops.
+        for p in 0usize..10usize {
+            let a = 50 + p * 30;
+            let b = a + 15;
+            s2_cycles[b][1] = s2_cycles[a][3];
+        }
+        let (s2_face, s2_edges) = build_face_from_vertex_cycles(&s2_cycles, false, false);
+        measure("L=500_50_merges_chains_and_pairs", &[s2_face], &s2_edges, 3);
+
+        // Scenario 3: L = 1000 disjoint loops (fast path).
+        let s3_cycles: Vec<Vec<u32>> = (0u32..1000u32).map(|i: u32| vec![4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3]).collect();
+        let (s3_face, s3_edges) = build_face_from_vertex_cycles(&s3_cycles, false, false);
+        measure("L=1000_disjoint_fast_path", &[s3_face], &s3_edges, 20);
     }
 }

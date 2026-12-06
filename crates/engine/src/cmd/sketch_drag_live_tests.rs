@@ -1,8 +1,9 @@
 //! Live drags (`sketch.drag` with `live: true`): each frame solves the sketch once, without a
 //! rank analysis, and evaluates nothing after it; the gesture's end evaluates the model once.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::solve_counts;
@@ -282,6 +283,29 @@ fn a_query_during_a_live_drag_does_not_evaluate_the_model() {
     assert_eq!(s.evaluations, 0);
 }
 
+/// A live drag is open from its first frame until `sketch.drag_end`, which ends it without
+/// changing the design. A query leaves it open, and another change to the design ends it
+/// (#25965).
+#[test]
+fn a_live_drag_is_open_from_its_first_frame_until_its_end() {
+    let (mut s, _) = extruded();
+    assert!(!s.live_drag_open());
+    frames(&mut s, 2, true);
+    assert!(s.live_drag_open());
+    run(&mut s, "parameters.list", json!({}));
+    assert!(s.live_drag_open(), "a query leaves the drag open");
+    let design = s.doc.clone();
+    run(&mut s, "sketch.drag_end", json!({}));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design), "the end changes nothing in the design");
+    assert!(!s.live_drag_open());
+    run(&mut s, "sketch.drag", json!({"entity": "l1.start", "from": [3, 5], "to": [2, 5]}));
+    assert!(!s.live_drag_open(), "a frame without `live` opens no drag");
+    run(&mut s, "sketch.drag", json!({"entity": "l1.start", "from": [2, 5], "to": [1, 5], "live": true}));
+    assert!(s.live_drag_open());
+    run(&mut s, "sketch.point", json!({"point": [40, 40], "connect": false}));
+    assert!(!s.live_drag_open(), "another change to the design ends the drag");
+}
+
 fn sketch_of(s: &Session) -> solidcraft_sketch::Sketch {
     s.active_sketch.and_then(|i| s.doc.sketch(i).ok()).cloned().expect("sketch mode")
 }
@@ -501,5 +525,33 @@ fn untouched_spline_handles_follow_a_dragged_fit_point() {
     let sk = sketch_of(&s);
     for (h, b) in handles.iter().zip(&before) {
         assert!(sk.points[*h].pos.dist(*b) < 1e-6, "a turned spline keeps its handles");
+    }
+}
+
+/// #4069: dragging one member of a group, a point or a curve, live or not, moves the whole group
+/// rigidly: every pair of its points keeps its distance.
+#[test]
+fn dragging_one_member_of_a_group_moves_the_whole_group_rigidly() {
+    for (entity, live) in [("l1.start", true), ("l1.start", false), ("l3", true), ("l3", false)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 5}));
+        run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4", "c1"]}));
+        let points = ["l1.start", "l2.start", "l3.start", "l4.start", "c1.center"];
+        let spans = |s: &Session| -> Vec<f64> { points.iter().flat_map(|a| points.iter().map(move |b| pt(s, a).dist(pt(s, b)))).collect() };
+        let before = spans(&s);
+        let from = pt(&s, if entity == "l3" { "l3.start" } else { "l1.start" });
+        let to = [from.x - 12.0, from.y + 7.0];
+        let dragged = run(&mut s, "sketch.drag", json!({"entity": entity, "from": [from.x, from.y], "to": to, "live": live}));
+        if live {
+            run(&mut s, "sketch.drag_end", json!({}));
+        }
+        assert!(dragged["reached"].as_f64().unwrap() > 0.0, "{entity}: {dragged}");
+        for (a, b) in spans(&s).iter().zip(&before) {
+            assert!((a - b).abs() < 1e-9, "{entity}, live {live}: {a} != {b}");
+        }
+        let start = pt(&s, "l1.start");
+        assert!((start.x - 10.0).hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
     }
 }

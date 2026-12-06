@@ -1,7 +1,7 @@
 //! Text styles: alignment along and up or down, letter and line spacing, a made-up italic, a bold the font lacks, and
 //! text that follows a curve of its sketch; and text measured (`TextMetrics`) by the rule that draws it.
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 use super::*;
 use crate::{CurveKind, Sketch, font_data};

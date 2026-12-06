@@ -2,9 +2,10 @@
 //! across the whole view, a boundary along its whole line, never trimmed, filleted or in a
 //! profile.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::Session;
@@ -555,6 +556,58 @@ fn fillets_and_chamfers_refuse_it_and_mirrors_copy_it() {
     assert!(made.iter().any(|id| curve(&sk, id).infinite), "{r}");
 }
 
+/// #23688: an infinite construction line anchored at a corner is not one of that corner's sides, so
+/// the point form rounds the two ordinary lines that meet there, as naming them as `a` and `b` does.
+/// The guide keeps its start on the virtual sharp corner (#1026).
+#[test]
+fn a_corner_an_infinite_construction_line_starts_at_is_rounded_either_way() {
+    let mut centres = Vec::new();
+    for how in ["point", "lines"] {
+        let mut s = new_sketch();
+        let guide = run(&mut s, "sketch.construction_line", json!({"at": [0, 0], "through": [0, 200]}));
+        let guide = guide["curves"][0].as_str().unwrap().to_string();
+        let made = run(&mut s, "sketch.line", json!({"points": [[200, 200], format!("{guide}.start"), [300, 0]]}));
+        let made: Vec<String> = made["curves"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        let mut p = if how == "point" { json!({"point": format!("{guide}.start")}) } else { json!({"a": made[0], "b": made[1]}) };
+        p["radius"] = json!(100);
+        let f = run(&mut s, "sketch.fillet", p);
+        let sk = sketch(&s);
+        let arc = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+        assert!((sk.radius(arc).unwrap() - 100.0).abs() < 1e-7, "{how}: {f}");
+        centres.push(sk.center(arc).unwrap());
+        let gi = sk.curve_index(&guide).unwrap();
+        assert!(sk.curves[gi].infinite, "{how}: the guide stays infinite");
+        let CurveKind::Line { a, .. } = sk.curves[gi].kind else { panic!("{how}: the guide is a line") };
+        assert!(sk.point(a).unwrap().dist(Vec2::ZERO) < 1e-9, "{how}: the guide's start moved to {:?}", sk.point(a));
+        assert_eq!(run(&mut s, "sketch.inspect", json!({}))["status"], "solved", "{how}");
+    }
+    let want = Vec2::new(100.0 * (1.0 + 2.0_f64.sqrt()), 100.0);
+    assert!(centres.iter().all(|c| c.dist(want) < 1e-6), "{centres:?} vs {want:?}");
+}
+
+/// A corner still refuses an infinite line that is one of its sides, however many other curves meet
+/// there: rounding it would round a line with no end there (#1359). A saved sketch may hold a line
+/// marked infinite and not construction, and only a construction guide is left out of the sides
+/// (#23688).
+#[test]
+fn a_corner_refuses_an_infinite_side_among_other_curves() {
+    let mut s = new_sketch();
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.start", [0, 20]], "ids": ["b"]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 20], "end": "a.start", "through": [15, 5]}));
+    let sk = s.doc_mut().sketch_mut(id).unwrap();
+    let a = sk.curve_index("a").unwrap();
+    sk.curves[a].infinite = true;
+    s.refresh();
+    for (cmd, p) in
+        [("sketch.fillet", json!({"point": "a.start", "radius": 2})), ("sketch.chamfer.equal_distance", json!({"point": "a.start", "distance": 2}))]
+    {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("infinite"), "{cmd}: {e}");
+    }
+}
+
 #[test]
 fn an_offset_of_it_is_infinite_too() {
     let mut s = new_sketch();
@@ -569,4 +622,33 @@ fn an_offset_of_it_is_infinite_too() {
     run(&mut s, "parameters.change", json!({"name": param, "expression": "8 mm"}));
     let sk = sketch(&s);
     assert!(made.iter().all(|id| curve(&sk, id).infinite));
+}
+
+/// Coordinate Crosshairs (#22234): one command adds an infinite horizontal and vertical
+/// construction line through the sketch's origin, both fixed, so the sketch keeps no degrees of
+/// freedom; one Undo takes both away. Outside a sketch it is refused.
+#[test]
+fn coordinate_crosshairs_add_two_fixed_construction_lines_through_the_origin() {
+    let mut s = new_sketch();
+    let before = sketch(&s).curves.len();
+    let out = run(&mut s, "sketch.crosshairs", json!({}));
+    let made: Vec<String> = out["curves"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    assert_eq!(made.len(), 2, "{out}");
+    let sk = sketch(&s);
+    let origin = sk.point_index("origin").unwrap();
+    let mut directions = Vec::new();
+    for id in &made {
+        let c = curve(&sk, id);
+        assert!(c.infinite && c.construction && c.fixed, "{id}: infinite, construction and fixed");
+        let CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        assert_eq!(a, origin, "{id} starts on the origin");
+        let (p, q) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        directions.push((q - p).normalized().unwrap());
+    }
+    assert!(directions.iter().any(|d| (d.y).abs() < 1e-9) && directions.iter().any(|d| (d.x).abs() < 1e-9), "{directions:?}");
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "the crosshairs add no degrees of freedom");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s).curves.len(), before, "one Undo takes both away");
+    let mut outside = Session::default();
+    assert!(outside.execute("sketch.crosshairs", &json!({})).is_err(), "refused outside a sketch");
 }

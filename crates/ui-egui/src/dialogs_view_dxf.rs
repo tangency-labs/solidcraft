@@ -1,6 +1,7 @@
 //! Export the camera at the instant Export is pressed, with a remembered hidden-edge choice
 //! and a remembered zero point (the camera target or the model's origin).
-use crate::dialogs::form_row;
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Accessory, Field, Numeric};
 use crate::{SolveApp, dialogs::Kind, selection::SelInput};
 use serde_json::json;
 
@@ -13,53 +14,73 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, dashed: &mut bool, tolerance: &mut f64, zero_origin: &mut bool) {
-    crate::ui_kit::text(ui, app.tr_label("Hidden edges"), crate::ui_kit::Text::Note("hidden"));
-    for (value, key, label) in [(false, "omit", "Do not export hidden edges"), (true, "dashed", "Export hidden edges as dashed lines")] {
-        let r = crate::ui_kit::list_picker(ui, key, app.tr_label(label), *dashed == value);
-        crate::scenario::publish_handle(&format!("dialog:dxf:{key}"), r.rect.center());
-        if r.clicked() {
-            *dashed = value;
-        }
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, dashed: &mut bool, tolerance: &mut f64, zero_origin: &mut bool) {
+    let (mut edges, mut zero) = (usize::from(*dashed), usize::from(*zero_origin));
+    let managed = |id, locked, fields| Field::accessory(id, Accessory::Managed { locked, children: fields });
+    let edge_choices = [("Do not export hidden edges", "dialog:dxf:omit"), ("Export hidden edges as dashed lines", "dialog:dxf:dashed")];
+    let zero_choices = [("dxf.zero_target", "dialog:dxf:zero_target"), ("dxf.zero_origin", "dialog:dxf:zero_origin")];
+    host.show([
+        managed(
+            "edges_policy",
+            app.policy.locks("view_dxf_dashed"),
+            vec![Field::accessory("hidden", Accessory::PickList { label: "Hidden edges", selected: &mut edges, choices: &edge_choices })],
+        ),
+        managed(
+            "zero_policy",
+            app.policy.locks("view_dxf_zero"),
+            vec![Field::accessory("zero", Accessory::PickList { label: "dxf.zero", selected: &mut zero, choices: &zero_choices })],
+        ),
+        Field::hint("zero_help", tr!(app, "dxf.zero_help")),
+        managed(
+            "tolerance_policy",
+            app.policy.locks("view_dxf_tolerance"),
+            vec![
+                Field::numeric(
+                    "tolerance",
+                    Numeric::BoundedLength(tr!(app, "dxf.tolerance"), tolerance, &app.session.doc.units, 8, 0.0001..=1.0, 0.001),
+                )
+                .target("dialog:dxf:tolerance"),
+            ],
+        ),
+    ]);
+    *dashed = edges == 1;
+    *zero_origin = zero == 1;
+    let projection = app.tr_label(if app.cam.fov > 0.0 { "Current perspective view" } else { "Current orthographic view (1:1 mm)" });
+    let mut fields = vec![Field::hint("projection", projection), Field::hint("tolerance_help", app.tr_label("dxf.tolerance_help"))];
+    if !crate::viewport::section_planes(app).is_empty() {
+        fields.push(Field::hint("sectioned", tr!(app, "dxf.sectioned")));
     }
-    crate::ui_kit::text(ui, app.tr("dxf.zero"), crate::ui_kit::Text::Note("zero"));
-    for (value, key, label) in [(false, "zero_target", "dxf.zero_target"), (true, "zero_origin", "dxf.zero_origin")] {
-        let r = crate::ui_kit::list_picker(ui, key, app.tr(label), *zero_origin == value);
-        crate::scenario::publish_handle(&format!("dialog:dxf:{key}"), r.rect.center());
-        if r.clicked() {
-            *zero_origin = value;
-        }
-    }
-    crate::ui_kit::text(ui, app.tr("dxf.zero_help"), crate::ui_kit::Text::Note("zero help"));
-    form_row(ui, "dxf.tolerance", |ui| {
-        let r = crate::ui_kit::bounded_length_field(ui, tolerance, &app.session.doc.units, 8, 0.0001..=1.0, 0.001);
-        crate::scenario::publish_handle("dialog:dxf:tolerance", r.rect.center());
-    });
-    crate::ui_kit::text(
-        ui,
-        app.tr_label(if app.cam.fov > 0.0 { "Current perspective view" } else { "Current orthographic view (1:1 mm)" }),
-        crate::ui_kit::Text::Note("projection"),
-    );
-    crate::ui_kit::text(ui, app.tr_label("dxf.tolerance_help"), crate::ui_kit::Text::Note("tolerance"));
+    host.show(fields);
 }
 
 pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) -> Result<(), String> {
-    if !crate::viewport::section_planes(app).is_empty() {
-        return Err(app.tr_label("Turn off section analysis before exporting the view.").into());
-    }
+    let tolerance_locked = app.policy.locks("view_dxf_tolerance");
+    let tolerance = if tolerance_locked { app.preferences.view_dxf_tolerance } else { tolerance };
     if !solidcraft_engine::cmd::view_dxf_exportable(&app.session) {
         return Err(app.tr_label("No visible bodies or sketches to export.").into());
     }
     if !tolerance.is_finite() || !(0.0001..=1.0).contains(&tolerance) {
         return Err(app.tr_label("dxf.invalid_tolerance").into());
     }
-    app.preferences.view_dxf_dashed = dashed;
-    app.preferences.view_dxf_tolerance = tolerance;
-    app.preferences.view_dxf_zero = if zero_origin { "origin" } else { "target" }.into();
+    // A locked choice stays the organization's; the person's own one is kept by the policy.
+    if !app.policy.locks("view_dxf_dashed") {
+        app.preferences.view_dxf_dashed = dashed;
+    }
+    if !tolerance_locked {
+        app.preferences.view_dxf_tolerance = tolerance;
+    }
+    if !app.policy.locks("view_dxf_zero") {
+        app.preferences.view_dxf_zero = if zero_origin { "origin" } else { "target" }.into();
+    }
     let camera = app.cam;
+    // The view as it is shown: cut by Section Analysis, or by a sketch's Slice (#22913).
+    let section: Vec<_> = crate::viewport::section_planes(app)
+        .iter()
+        .map(|plane| json!({"origin": [plane.origin.x, plane.origin.y, plane.origin.z], "normal": [plane.normal.x, plane.normal.y, plane.normal.z]}))
+        .collect();
     app.pick_save(&format!("{}-view.dxf", app.session.doc.name), &["dxf"], move |app, path| {
         if let Some(path) = path {
-            let params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"path":path});
+            let params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","section":section,"path":path});
             let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
             request.options = params.as_object().cloned().unwrap_or_default();
             let _ = crate::file_load::begin_request(app, request);
@@ -83,7 +104,7 @@ pub(crate) fn progress_text(work: Option<(&str, usize, usize)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     use solidcraft_viewport::StandardView;
 
     #[test]
@@ -95,7 +116,9 @@ mod tests {
         h.app.cam.set_view(StandardView::Top);
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:folder"}})).unwrap();
-        h.step(&json!({"widget":"Export Current View as DXF…"})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:Export"}})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:CAD & 2D"}})).unwrap();
+        h.step(&json!({"widget":"Current View as DXF…"})).unwrap();
         assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::ViewDxf { dashed: false, .. })));
         h.step(&json!({"click":{"handle":"dialog:dxf:tolerance"},"double":true})).unwrap();
         h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -177,6 +200,53 @@ mod tests {
         h.app.start("file.export_view_dxf");
         h.frames(3);
         assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::ViewDxf { zero_origin: true, .. })));
+    }
+
+    /// #22913: with Section Analysis on, the dialog says the view is exported cut and exports it as the
+    /// section shows it, instead of refusing.
+    #[test]
+    fn view_dxf_exports_the_view_cut_by_section_analysis() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"YZ","at":20})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.cam.distance = 150.;
+        h.app.cam.target = Vec3::new(20., 15., 5.);
+        h.app.cam.set_view(StandardView::Top);
+        h.frames(3);
+        h.app.start("file.export_view_dxf");
+        h.frames(3);
+        let note = tr!(h.app, "dxf.sectioned").to_string();
+        assert!(h.widget(&note).is_some(), "the dialog says the view is exported cut");
+        export_to(&mut h, "cut.dxf");
+        let (lo, hi) = entity_bounds(&std::fs::read_to_string(h.dir.join("cut.dxf")).unwrap());
+        assert!(near(lo, -20., -15.) && near(hi, 0., 15.), "half the plate: {lo:?} {hi:?}");
+        // A script's export with no planes of its own runs on the export worker, cut the same way.
+        let path = h.dir.join("script.dxf").to_string_lossy().into_owned();
+        let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
+        request.options = json!({"camera": h.app.cam, "path": path}).as_object().cloned().unwrap_or_default();
+        let _ = crate::file_load::begin_request(&mut h.app, request);
+        wait_for_export(&mut h);
+        let (lo, hi) = entity_bounds(&std::fs::read_to_string(h.dir.join("script.dxf")).unwrap());
+        assert!(near(lo, -20., -15.) && near(hi, 0., 15.), "half the plate: {lo:?} {hi:?}");
+    }
+
+    /// #17917: the dialog writes a round hole as one `CIRCLE`, not as a ring of line chords, and has
+    /// no setting for it.
+    #[test]
+    fn view_dxf_writes_round_holes_as_circles() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":5,"height":10,"base":[20,15,0],"operation":"cut"})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.cam.set_view(StandardView::Top);
+        h.frames(3);
+        h.app.start("file.export_view_dxf");
+        h.frames(3);
+        assert!(crate::scenario::handle_at("dialog:dxf:curves").is_none(), "no setting for it");
+        export_to(&mut h, "circles.dxf");
+        let circles = std::fs::read_to_string(h.dir.join("circles.dxf")).unwrap();
+        assert!(circles.lines().any(|l| l.trim() == "CIRCLE"), "the hole is one circle");
     }
 
     /// Export the open dialog's drawing into the scenario's folder under this name.
