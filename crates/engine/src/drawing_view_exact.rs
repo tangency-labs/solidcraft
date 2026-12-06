@@ -119,6 +119,25 @@ pub struct PreparedBodies {
     found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
 }
 
+/// What a sheet keeps between drawings, by kind, in the order it lets go of them when it keeps too
+/// much ([`PreparedBodies::shrink`]): what is quickest to make again for the bytes it holds goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptKind {
+    /// What finds the lines of the bodies' meshes: welding and sorting them again is quick.
+    Index,
+    /// The bodies' meshes.
+    Meshes,
+    /// The bodies prepared for `hlr`: preparing a section's cut bodies again takes longest.
+    Prepared,
+    /// What `hlr` drew of scenes: a scale change draws from it at once, and it is small.
+    Found,
+}
+
+impl KeptKind {
+    /// Every kind, in the order a sheet lets go of them.
+    pub(crate) const ALL: [KeptKind; 4] = [KeptKind::Index, KeptKind::Meshes, KeptKind::Prepared, KeptKind::Found];
+}
+
 /// Which hidden-line drawing a view asks `hlr` for: the scene's bodies in its order (each by its
 /// index among the state's bodies, the index of the body its geometry is prepared from, and where
 /// it is from that one, in bits), prepared with their tangent edges left out or not, seen along the
@@ -212,6 +231,33 @@ impl PreparedBodies {
             .map(hlr::Prepared::heap_bytes)
             .chain(self.bodies.values().filter_map(|body| body.as_ref().ok().map(Group::edge_bytes)))
             .fold(0usize, usize::saturating_add)
+    }
+
+    /// The heap what is kept of `kind` holds once these rest.
+    pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
+        match kind {
+            KeptKind::Index => self.body_meshes.index.bytes(),
+            KeptKind::Meshes => self.body_meshes.bytes(),
+            KeptKind::Prepared => self.retained_body_bytes(),
+            KeptKind::Found => self.found.iter().map(|(_, drawing)| found_bytes(drawing)).fold(0, usize::saturating_add),
+        }
+    }
+
+    /// Lets go of what is kept of `kind` until it holds at most `most` bytes: the oldest meshes,
+    /// indexes and scenes first, and the prepared bodies all at once (their edge flags stay while
+    /// they fit, as [`PreparedBodies::rest`] keeps them).
+    pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+        match kind {
+            KeptKind::Index => self.body_meshes.index.trim(most),
+            KeptKind::Meshes => self.body_meshes.trim(most),
+            KeptKind::Prepared => self.rest_within(most),
+            KeptKind::Found => {
+                let mut bytes = self.kept_bytes(KeptKind::Found);
+                while bytes > most && !self.found.is_empty() {
+                    bytes = bytes.saturating_sub(found_bytes(&self.found.remove(0).1));
+                }
+            }
+        }
     }
 
     /// Retained HLR work, counted across the section caches as well as within each one.
@@ -677,6 +723,16 @@ fn shown_as(visibility: Visibility, covered: bool, hidden: bool, covered_count: 
         }
         v => Some(v),
     }
+}
+
+/// The heap a scene `hlr` drew holds: its lines and their pieces.
+fn found_bytes(drawing: &hlr::Drawing) -> usize {
+    use std::mem::size_of;
+    drawing
+        .lines
+        .iter()
+        .map(|line| line.pieces.capacity() * size_of::<hlr::Piece>())
+        .fold(drawing.lines.capacity() * size_of::<hlr::Line>(), usize::saturating_add)
 }
 
 /// Every body still drawn exact that `which` names sent to the mesh: `hlr` couldn't draw them.

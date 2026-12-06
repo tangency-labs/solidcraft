@@ -978,6 +978,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         components,
         occurrences: _,
         assembly: _,
+        // Route centrelines read placements; no feature reads the routes.
+        cable_routes: _,
         // Drawings draw the model; they feed none of it.
         drawings: _,
         sheet,
