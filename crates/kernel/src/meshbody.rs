@@ -370,12 +370,7 @@ impl Body {
     /// retains its facet order and winding, so it can be rebuilt or shaded the usual way.
     pub fn from_packed_flat_mesh_indexed(positions: std::sync::Arc<[f64]>, triangles: std::sync::Arc<[u32]>) -> Result<(Self, Vec<f64>, Vec<u32>)> {
         let _span = solidcraft_profile::span("kernel", "mesh_body");
-        let mesh = weld_mesh(
-            positions.as_chunks::<3>().0.iter().copied().map(Vec3::from),
-            triangles.as_chunks::<3>().0,
-            std::iter::empty(),
-            &[],
-        )?;
+        let mesh = weld_mesh(positions.as_chunks::<3>().0.iter().copied().map(Vec3::from), triangles.as_chunks::<3>().0, std::iter::empty(), &[])?;
         drop(positions);
         drop(triangles);
         let points = mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect();

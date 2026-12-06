@@ -179,14 +179,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
         }
-        out.push(MeshObject {
-            name,
-            positions: mesh.positions,
-            triangles: mesh.triangles,
-            corner_normals,
-            fan_diagonals,
-            ..Default::default()
-        });
+        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() });
     }
     if out.is_empty() {
         return Err(IoError::Invalid("OBJ has no faces".into()));

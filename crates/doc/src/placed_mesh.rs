@@ -264,11 +264,7 @@ fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u
         }
     }
     sides.sort_unstable();
-    let marked: std::collections::HashSet<(u32, u32)> = fan_diagonals
-        .iter()
-        .map(|&[a, b]| (a.min(b), a.max(b)))
-        .filter(|&(a, b)| a != b)
-        .collect();
+    let marked: std::collections::HashSet<(u32, u32)> = fan_diagonals.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|&(a, b)| a != b).collect();
     let cos = 30f64.to_radians().cos();
     let mut edges = Vec::new();
     for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {

@@ -436,23 +436,13 @@ fn decode_mesh_body(bytes: &[u8]) -> Option<solidcraft_kernel::Body> {
             Some([n(0)?, n(24)?, n(48)?])
         })
         .collect::<Option<_>>()?;
-    let diagonals: Vec<[u32; 2]> = marked
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| Some([u32_at(c, 0)?, u32_at(c, 4)?]))
-        .collect::<Option<_>>()?;
+    let diagonals: Vec<[u32; 2]> = marked.as_chunks::<8>().0.iter().map(|c| Some([u32_at(c, 0)?, u32_at(c, 4)?])).collect::<Option<_>>()?;
     let color: Option<[f32; 3]> = serde_json::from_value(header.get("color").cloned().unwrap_or(Value::Null)).ok()?;
     let paint: Option<solidcraft_kernel::Paint> = serde_json::from_value(header.get("paint").cloned().unwrap_or(Value::Null)).ok()?;
     if color.is_some_and(|c| c.iter().any(|x| !x.is_finite())) {
         return None;
     }
-    Some(
-        solidcraft_kernel::mesh_body_with_fan_diagonals(&positions, &triangles, &normals, &diagonals)
-            .ok()?
-            .with_color(color)
-            .with_paint(paint),
-    )
+    Some(solidcraft_kernel::mesh_body_with_fan_diagonals(&positions, &triangles, &normals, &diagonals).ok()?.with_color(color).with_paint(paint))
 }
 
 /// A mesh body decoded is the one encoded: the same vertices, bit for bit, the same triangles,
