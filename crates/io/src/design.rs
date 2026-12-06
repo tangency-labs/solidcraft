@@ -1811,6 +1811,7 @@ fn read_known_document<R: Read + Seek>(
     }
     let mut records_parts = RecordsParts::new(false, record_bodies);
     hydrate_plugin_data(&mut doc, reader);
+    hydrate_markup_images(&mut doc, reader);
     for (index, feature) in doc.features.iter_mut().enumerate() {
         let fref = refs.features.get(&index);
         match &mut feature.kind {
