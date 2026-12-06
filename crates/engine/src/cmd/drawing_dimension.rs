@@ -26,7 +26,7 @@ use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_dimension_paper::{Drag, LineRole, NotDragged, TextDirection, dragged, paper_group};
+use crate::drawing_dimension_paper::{Drag, LineRole, NEAREST_SET_MM, NotDragged, SET_STEP_MM, TextDirection, dragged, paper_group};
 use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
@@ -83,7 +83,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              would overlap moved apart; a target before the origin can't be measured}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point}, {edges: [2 to 16 edges]} or {centre: an edge that is a circle or an arc}, and a face a point on \
              it, {point} or {body, index}, each with path?: the \
-             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall one uses the other side if only that side fits in the drawing space); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
+             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -212,7 +212,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     if drag.is_some() && (request.offset_mm.is_some() || request.text.is_some()) {
         return Err(bad(ADD, "a drag sets `offset_mm` and `text` itself: give the drag or them"));
     }
-    let fit_sheet = drag.is_none() && (is_overall || matches!(kind, DimensionKind::Radial { .. }));
+    let fit_sheet =
+        drag.is_none() && (is_overall || matches!(kind, DimensionKind::Radial { .. } | DimensionKind::Chain { .. } | DimensionKind::Baseline { .. }));
     let new = NewDimension {
         view,
         kind,
@@ -259,7 +260,7 @@ pub(crate) struct NewDimension {
     pub override_text: Option<String>,
     /// A radial dimension whose diameter is left to the default.
     pub choose_diameter: bool,
-    /// A radial or overall dimension placed without a drag.
+    /// A radial, overall, chain or baseline dimension placed without a drag.
     pub fit_sheet: bool,
 }
 
@@ -283,7 +284,8 @@ impl Refused {
 /// refused when its view doesn't draw what it measures or can't measure it; a new id; a radial one
 /// a diameter when it is a whole circle, if left to the default; a linear, length or chain one,
 /// with no offset given, on the side away from what it measures. A single linear, radial or overall
-/// one uses the other side if only that side fits in the drawing space. It is read on `record` itself,
+/// dimension, chain or baseline uses the other side if only that side fits in the drawing space.
+/// A chain or baseline can also move in closer. It is read on `record` itself,
 /// which is left as it was, on the session its view draws from, so on a view that draws its parts
 /// apart it measures them where the view draws them (#13048). One rule for every command that adds
 /// a dimension.
@@ -345,17 +347,17 @@ pub(crate) fn placed(
     }
     if fit_sheet
         && let Some(r) = read.first()
-        && let Some(offset) = opposite_offset(s, record, &dimension, r, cmd)
+        && let Some(offset) = fitting_offset(s, record, &dimension, r, cmd)
     {
         dimension.offset_mm = offset;
     }
     Ok(Ok((dimension, read.into_iter().next())))
 }
 
-/// A new dimension's opposite offset, if its full paper layout fits there and its default side
-/// does not. A radial dimension's offset is relative to its rim, so a negative one goes inside it.
+/// A new dimension's fallback offset when its full paper layout crosses the border. Try the opposite
+/// side first, then try a chain or baseline closer on each side, as for an ordinate set.
 /// A placement we cannot lay out leaves the default alone.
-fn opposite_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Option<f64> {
+fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Option<f64> {
     let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
     // Single linear dimensions also need to clear the title block.
     let room = if matches!(dimension.kind, DimensionKind::Linear { .. }) {
@@ -376,8 +378,28 @@ fn opposite_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &R
     if fits(dimension)? {
         return None;
     }
-    let opposite = Dimension { offset_mm: -dimension.offset_mm, ..dimension.clone() };
-    fits(&opposite)?.then_some(opposite.offset_mm)
+    let mut candidate = dimension.clone();
+    let mut fits_at = |offset| {
+        candidate.offset_mm = offset;
+        fits(&candidate)
+    };
+    let offset = dimension.offset_mm;
+    if fits_at(-offset)? {
+        return Some(-offset);
+    }
+    if matches!(dimension.kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. }) {
+        for side in [offset.signum(), -offset.signum()] {
+            let mut distance = offset.abs() - SET_STEP_MM;
+            while distance >= NEAREST_SET_MM {
+                let offset = side * distance;
+                if fits_at(offset)? {
+                    return Some(offset);
+                }
+                distance -= SET_STEP_MM;
+            }
+        }
+    }
+    None
 }
 
 fn repair(s: &mut Session, p: &Value) -> Result<Value> {

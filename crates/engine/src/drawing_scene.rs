@@ -563,13 +563,29 @@ pub struct LineHit {
 /// can't be drawn, or isn't in the scene, has no lines. A view of another configuration evaluates a
 /// copy of the design; the design is unchanged.
 pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, true)
+}
+
+/// [`line_at`] as the sheet shows it now, drawing nothing: a view out of date has no lines until
+/// the provider has drawn it beside the window. For a pick that follows the pointer, which must
+/// not draw a view on the window's thread each time the pointer moves.
+pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, false)
+}
+
+/// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
+fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
     let d = s.drawing(CMD)?.clone();
-    extract(s, sheet)?;
-    settle(s, &d);
-    let answer = extract(s, sheet)?;
+    let answer = if draw {
+        extract(s, sheet)?;
+        settle(s, &d);
+        extract(s, sheet)?
+    } else {
+        extract(s, sheet)?
+    };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    if !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
