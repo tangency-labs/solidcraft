@@ -51,7 +51,7 @@ impl Test {
     }
     fn focus(&mut self) {
         self.state
-            .apply_effects(&self.ctx, &[(self.d.module.clone(), Effect::FocusRequest { node: self.d.root.id.clone(), reason: FocusReason::Auto })]);
+            .apply_effects(&self.ctx, &[(self.d.instance.clone(), Effect::FocusRequest { node: self.d.root.id.clone(), reason: FocusReason::Auto })]);
         self.frame(vec![]);
         self.frame(vec![]);
     }
@@ -337,7 +337,7 @@ fn touch_status_tab_reveals_an_offscreen_action_and_enter_commits_it_once() {
     assert!(solidcraft_ui_registry::rect_of("status:navigation").is_none(), "the second action must begin offscreen");
     let release = |key| vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() }];
     for node in ["status/units", "status/navigation"] {
-        let id = widget_id(&NodeId::new(node).unwrap());
+        let id = widget_id(&test.d.instance, &NodeId::new(node).unwrap());
         test.touch_status_frame(screen, key(egui::Key::Tab));
         test.touch_status_frame(screen, release(egui::Key::Tab));
         assert!(test.ctx.memory(|m| m.has_focus(id)), "Tab must focus {node} even when initially clipped");
@@ -457,6 +457,130 @@ fn translated_and_user_labels_share_one_stable_action_identity() {
     assert_eq!(name(&test.frame(vec![]), "Cancel"), english);
 }
 
+fn open_menu(test: &mut Test, trigger: &str) {
+    test.frame(vec![]);
+    let pos = solidcraft_ui_registry::rect_of(trigger).unwrap().center();
+    test.frame(pointer(pos, true));
+    test.frame(pointer(pos, false));
+    for _ in 0..3 {
+        test.frame(vec![]);
+    }
+}
+
+#[test]
+fn disabling_a_collection_row_closes_its_badge_menu() {
+    let mut test = Test::new(json!({"collection":{"shape":"list","columns":[],"selection_actions":[],"total_rows":1,
+        "window":{"start":0,"rows":[{"id":"test/row","depth":0,"label":{"user":"Row"},"selected":false,"availability":"enabled",
+            "cells":[],"badges":[{"id":"test/row/menu","kind":{"menu":{"label":{"user":"Options"},"children":[{"id":"test/row/menu/apply","kind":action()}]}}}]}]}}}));
+    open_menu(&mut test, "intent:test/row/menu");
+    let apply = NodeId::new("test/row/menu/apply").unwrap();
+    let pos = test.ctx.read_response(test.state.modules[&test.d.module].widgets[&apply]).unwrap().rect.center();
+    test.frame(pointer(pos, true));
+    let NodeKind::Collection(list) = &mut test.d.root.kind else { panic!("collection fixture") };
+    list.window.rows[0].availability = Availability::Disabled(Text::User("Locked".into()));
+    test.frame(pointer(pos, false));
+    let state = &test.state.modules[&test.d.module];
+    assert!(state.open_menus.is_empty());
+    assert!(!state.widgets.contains_key(&apply));
+    assert!(!test.intents().iter().any(|i| i.act == Act::Activate));
+}
+
+#[test]
+fn a_gallery_command_inside_two_submenus_can_be_activated() {
+    let menu =
+        json!({"id":"test/family/menu","kind":{"menu":{"label":{"user":"Tools"},"children":[{"id":"test/family/menu/apply","kind":action()}]}}});
+    let family = json!({"id":"test/family","kind":{"group":{"purpose":"section","label":{"user":"Family"},"children":[menu]}}});
+    let mut test = Test::new(json!({"action_set":{"purpose":"gallery","children":[family]}}));
+    open_menu(&mut test, "intent:test");
+    for _ in 0..2 {
+        test.frame(key(egui::Key::ArrowRight));
+        test.frame(vec![]);
+        test.frame(vec![]);
+    }
+    test.frame(key(egui::Key::Enter));
+    assert!(test.intents().iter().any(|i| i.node.as_str() == "test/family/menu/apply" && i.act == Act::Activate));
+}
+
+#[test]
+fn replacing_a_focused_subject_isolates_its_draft_and_keyboard_input() {
+    let mut test = Test::new(number("on_submit"));
+    test.focus();
+    test.replace_text("42");
+    let editor = test.ctx.memory(|m| m.focused()).unwrap();
+    assert_eq!(test.draft(), "42");
+    test.frame(vec![]);
+    assert_eq!(test.ctx.memory(|m| m.focused()), Some(editor));
+    test.intents();
+    test.d.instance.instance += 1;
+    test.text("7");
+    assert!(!test.state.modules[&test.d.module].widgets.values().any(|id| *id == editor));
+    assert!(!test.state.modules[&test.d.module].edits.contains_key(&test.d.root.id));
+    assert!(!test.intents().iter().any(|i| matches!(i.act, Act::Set(_) | Act::Focus)));
+}
+
+#[test]
+fn disabled_fields_retain_focus_requests_only_for_the_requesting_instance() {
+    for replace in [false, true] {
+        let mut test = Test::new(number("on_submit"));
+        let NodeKind::Value(v) = &mut test.d.root.kind else { panic!("value fixture") };
+        v.availability = Availability::Disabled(Text::User("Locked".into()));
+        test.focus();
+        assert!(test.ctx.memory(|m| m.focused()).is_none());
+        if replace {
+            test.d.instance.instance += 1;
+        }
+        let NodeKind::Value(v) = &mut test.d.root.kind else { panic!("value fixture") };
+        v.availability = Availability::Enabled;
+        test.frame(vec![]);
+        assert_eq!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))), !replace);
+    }
+}
+
+#[test]
+fn disabled_slider_release_cancels_only_a_live_preview() {
+    for policy in ["on_submit", "on_release"] {
+        let mut test = Test::new(number(policy));
+        test.d.root.hints.continuous = Some(Continuous(true));
+        test.frame(vec![]);
+        let rect = solidcraft_ui_registry::rect_of("intent:test").unwrap();
+        let to = egui::pos2(rect.right() - 10.0, rect.center().y);
+        test.frame(pointer(rect.center(), true));
+        test.frame(vec![egui::Event::PointerMoved(to)]);
+        let preview = policy == "on_release";
+        assert_eq!(test.intents().iter().any(|i| i.phase == Phase::Live), preview);
+        assert!(test.state.modules[&test.d.module].drags.contains_key(&test.d.root.id));
+        let NodeKind::Value(v) = &mut test.d.root.kind else { panic!("value fixture") };
+        v.availability = Availability::Disabled(Text::User("Locked".into()));
+        test.frame(vec![]);
+        test.frame(pointer(to, false));
+        assert!(test.state.modules[&test.d.module].drags.is_empty());
+        let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).map(|i| (i.act, i.phase)).collect();
+        assert_eq!(sets, if preview { vec![(Act::Set(ValueData::Number(1.0)), Phase::Cancel)] } else { vec![] });
+    }
+}
+
+#[test]
+fn forward_tab_wraps_before_a_control_drawn_after_the_modal() {
+    let mut test = Test::new(json!({"modal":{"title":{"user":"Options"},"children":[
+        {"id":"test/first","kind":action()},{"id":"test/last","kind":action()}]}}));
+    test.frame(vec![]);
+    test.frame(vec![]);
+    let widgets = &test.state.modules[&test.d.module].widgets;
+    let first = widgets[&NodeId::new("test/first").unwrap()];
+    let last = widgets[&NodeId::new("test/last").unwrap()];
+    // On the opening pass egui has no modal layer from the preceding pass to block the background.
+    raw_frame(&test.ctx, Default::default(), |_| {});
+    test.ctx.memory_mut(|m| m.request_focus(last));
+    let sink = test.queue.sink(HostInstance::default());
+    raw_frame(&test.ctx, egui::RawInput { events: key(egui::Key::Tab), ..Default::default() }, |ui| {
+        present(ui, &test.d, &mut test.state, &sink);
+        assert!(ui.memory(|m| m.allows_interaction(ui.layer_id())));
+        let sibling = ui.button("Background");
+        assert!(!sibling.has_focus());
+        assert_eq!(ui.memory(|m| m.focused()), Some(first));
+    });
+}
+
 #[test]
 fn menu_rows_route_to_the_action_and_the_embedded_editor() {
     let mut test = Test::new(json!({"menu":{"label":{"user":"Options"},"children":[
@@ -470,7 +594,7 @@ fn menu_rows_route_to_the_action_and_the_embedded_editor() {
         test.frame(vec![]);
     }
     let field = NodeId::new("test/depth").unwrap();
-    test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: field.clone(), reason: FocusReason::User })]);
+    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: field.clone(), reason: FocusReason::User })]);
     test.frame(vec![]);
     test.text("3");
     assert!(test.intents().iter().any(|i| i.node == field && i.phase == Phase::Live));
@@ -485,9 +609,9 @@ fn auto_focus_targets_the_requested_editor_and_reports_focus() {
     let mut test =
         Test::new(json!({"focus_scope":{"children":[{"id":"test/a","kind":number("on_change")},{"id":"test/b","kind":number("on_change")}]}}));
     let id = NodeId::new("test/b").unwrap();
-    test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: id.clone(), reason: FocusReason::Auto })]);
+    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: id.clone(), reason: FocusReason::Auto })]);
     test.frame(vec![]);
-    assert_eq!(test.ctx.memory(|m| m.focused()), Some(widget_id(&id)));
+    assert_eq!(test.ctx.memory(|m| m.focused()), Some(widget_id(&test.d.instance, &id)));
     assert!(test.intents().iter().any(|i| i.node == id && i.act == Act::Focus));
 }
 
@@ -533,7 +657,7 @@ fn revision_controls_focused_draft_replacement() {
     }
     test.frame(vec![]);
     assert_eq!(test.draft(), "98");
-    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.root.id))));
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))));
 }
 
 #[test]
@@ -594,7 +718,7 @@ fn idle_angle_matches_the_kit_angle_field_and_keeps_exact_radians_on_blur() {
     test.frame(pointer(pos, true));
     test.frame(pointer(pos, false));
     test.frame(vec![]);
-    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.root.id))));
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))));
     test.frame(key(egui::Key::Enter));
     assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Angle(0.5))));
 }
@@ -657,11 +781,45 @@ fn slider_releases_the_last_live_value_even_without_a_snapshot_update() {
 }
 
 #[test]
+fn a_slider_hidden_mid_drag_commits_its_last_live_value() {
+    let mut test = Test::new(number("on_release"));
+    test.d.root.hints.continuous = Some(Continuous(true));
+    test.frame(vec![]);
+    let rect = solidcraft_ui_registry::rect_of("intent:test").unwrap();
+    let from = egui::pos2(rect.left() + rect.width() * 0.3, rect.center().y);
+    let to = egui::pos2(rect.left() + rect.width() * 0.7, rect.center().y);
+    test.frame(pointer(from, true));
+    test.frame(vec![egui::Event::PointerMoved(to)]);
+    let live = test.intents().into_iter().rfind(|i| i.phase == Phase::Live).unwrap().act;
+    let NodeKind::Value(value) = &mut test.d.root.kind else { panic!("value fixture") };
+    value.availability = Availability::Hidden;
+    test.frame(vec![]);
+    let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(_))).collect();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].act, live);
+}
+
+#[test]
+fn drafts_accept_the_kits_number_spellings_exactly() {
+    let ctx = context();
+    let value = |ty: Value, data: Value| -> ValueNode {
+        serde_json::from_value(json!({"label":null,"ty":ty,"value":data,"revision":0,"availability":"enabled","commit":"on_submit"})).unwrap()
+    };
+    let integer = value(json!({"integer":{"min":null,"max":null}}), json!({"integer":0}));
+    assert_eq!(values::parse(&ctx, &integer, "\u{2212}12"), Some(ValueData::Integer(-12)));
+    assert_eq!(values::parse(&ctx, &integer, "1 000"), Some(ValueData::Integer(1000)));
+    assert_eq!(values::parse(&ctx, &integer, "9007199254740993"), Some(ValueData::Integer(9_007_199_254_740_993)));
+    assert_eq!(values::parse(&ctx, &integer, "1.5"), None);
+    let length = value(json!("length"), json!({"length":0.0}));
+    assert_eq!(values::parse(&ctx, &length, "2,5"), Some(ValueData::Length(2.5)));
+}
+
+#[test]
 fn blur_submits_the_focused_field() {
     let mut test =
         Test::new(json!({"focus_scope":{"children":[{"id":"test/depth","kind":number("on_submit")},{"id":"test/apply","kind":action()}]}}));
     let depth = NodeId::new("test/depth").unwrap();
-    test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
+    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
     test.frame(vec![]);
     test.text("5");
     let control = solidcraft_ui_registry::rect_of("intent:test/apply").unwrap().center();
@@ -802,7 +960,7 @@ fn leaving_a_tab_finalizes_its_draft_once() {
             {"id":"test/depth","kind":number("on_submit")},{"id":"test/action","kind":action()}
         ]}}));
         let depth = NodeId::new("test/depth").unwrap();
-        test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
+        test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
         test.frame(vec![]);
         test.frame(vec![]);
         test.replace_text(input);

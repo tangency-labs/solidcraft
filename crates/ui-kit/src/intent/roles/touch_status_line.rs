@@ -3,7 +3,7 @@
 use crate::{Container, Edge, Surface};
 use egui::{FontId, Rect, Sense, pos2, vec2};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_intent::{Act, Action, Availability, Described, Intent, IntentSink, Node, NodeKind, Phase};
+use solidcraft_ui_intent::{Act, Action, Availability, Described, InstanceEpoch, Intent, IntentSink, Node, NodeKind, Phase};
 
 use super::super::text::resolve;
 
@@ -42,7 +42,7 @@ pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink, spoken:
                             for node in children {
                                 match &node.kind {
                                     NodeKind::Action(action) if action.availability != Availability::Hidden => {
-                                        let response = action_button(ui, node, action, spoken);
+                                        let response = action_button(ui, &described.instance, node, action, spoken);
                                         if response.clicked()
                                             && action.availability == Availability::Enabled
                                             && let Err(error) = sink.post(Intent {
@@ -55,7 +55,7 @@ pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink, spoken:
                                             log::warn!("Status action {}: {error}", node.id);
                                         }
                                     }
-                                    NodeKind::StatusItem { value, .. } => readout(ui, node, &resolve(value)),
+                                    NodeKind::StatusItem { value, .. } => readout(ui, &described.instance, node, &resolve(value)),
                                     _ => {}
                                 }
                             }
@@ -84,7 +84,13 @@ fn publish(ui: &egui::Ui, node: &Node, rect: Rect) {
     solidcraft_ui_registry::publish_target(&format!("intent:{}", node.id), visible);
 }
 
-fn action_button(ui: &mut egui::Ui, node: &Node, action: &Action, spoken: &dyn Fn(&str, &str) -> Option<String>) -> egui::Response {
+fn action_button(
+    ui: &mut egui::Ui,
+    instance: &InstanceEpoch,
+    node: &Node,
+    action: &Action,
+    spoken: &dyn Fn(&str, &str) -> Option<String>,
+) -> egui::Response {
     let t = Tokens::get();
     let text = resolve(&action.label);
     let label = spoken(node.id.as_str(), &text).unwrap_or_else(|| text.clone());
@@ -94,7 +100,7 @@ fn action_button(ui: &mut egui::Ui, node: &Node, action: &Action, spoken: &dyn F
     let chevron = t.space_12;
     let width = (galley.size().x + t.space_8 * 3.0 + chevron).max(target_size());
     let (_, rect) = ui.allocate_space(vec2(width, target_size()));
-    let response = ui.add_enabled_ui(enabled, |ui| ui.interact(rect, super::super::widget_id(&node.id), Sense::click())).inner;
+    let response = ui.add_enabled_ui(enabled, |ui| ui.interact(rect, super::super::widget_id(instance, &node.id), Sense::click())).inner;
     let selected = action.pressed || action.checked == Some(true);
     ui.painter().rect_filled(rect, t.control_radius, if selected { t.selected_bg } else { t.input_fill() });
     if response.has_focus() {
@@ -123,14 +129,14 @@ fn action_button(ui: &mut egui::Ui, node: &Node, action: &Action, spoken: &dyn F
     response
 }
 
-fn readout(ui: &mut egui::Ui, node: &Node, text: &str) {
+fn readout(ui: &mut egui::Ui, instance: &InstanceEpoch, node: &Node, text: &str) {
     let t = Tokens::get();
     let dot = node.hints.tint.as_ref().map(|solidcraft_ui_intent::Tint(ramp)| super::status_line::colour(&t, &ramp.0));
     let colour = dot.unwrap_or(t.text_dim);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(t.font_body), colour);
     let inset = t.space_8 + if dot.is_some() { t.space_8 + t.space_6 } else { 0.0 };
     let (_, rect) = ui.allocate_space(vec2(galley.size().x + inset + t.space_8, target_size()));
-    let response = ui.interact(rect, super::super::widget_id(&node.id), Sense::hover());
+    let response = ui.interact(rect, super::super::widget_id(instance, &node.id), Sense::hover());
     t.secondary_vline(ui.painter(), rect.left(), (rect.top() + t.space_8)..=(rect.bottom() - t.space_8), t.border);
     if let Some(dot) = dot {
         ui.painter().circle_filled(pos2(rect.left() + t.space_8 + t.space_4, rect.center().y), t.space_3 + 0.5, dot);

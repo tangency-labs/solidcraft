@@ -27,7 +27,7 @@ pub fn present(ui: &mut Ui, described: &Described, state: &mut PresentationState
         host.post(&id, Act::Set(value), phase);
     }
     let now = ui.input(|i| i.time);
-    for (attention, target) in host.reveals {
+    for (attention, target) in std::mem::take(&mut host.reveals) {
         if let Some(rect) = host.state.measured.get(&target).filter(|r| ui.is_rect_visible(**r)) {
             let start = *host.state.attention.entry(attention).or_insert(now);
             let strength = (1.0 - (now - start) as f32).clamp(0.0, 1.0);
@@ -39,7 +39,12 @@ pub fn present(ui: &mut Ui, described: &Described, state: &mut PresentationState
         }
     }
     host.state.attention.retain(|id, _| host.state.measured.contains_key(id));
-    host.state.drags.retain(|id, _| host.state.measured.contains_key(id));
+    let left: Vec<NodeId> = host.state.drags.keys().filter(|id| !host.state.measured.contains_key(*id)).cloned().collect();
+    for id in left {
+        if let Some(data) = host.state.drags.remove(&id) {
+            host.post(&id, Act::Set(data.value), Phase::Commit);
+        }
+    }
     host.state.open_menus.retain(|id| host.state.measured.contains_key(id));
 }
 
@@ -55,7 +60,7 @@ impl Presenter<'_> {
         if matches!(available, Availability::Hidden) {
             return;
         }
-        let id = widget_id(&node.id);
+        let id = widget_id(self.instance, &node.id);
         let title = label(node);
         // A field's editor uses the node ID itself for its caret and IME composition.
         // Composite controls allocate their individual widgets inside the stable node scope.
@@ -175,7 +180,16 @@ impl Presenter<'_> {
         });
         if let Some(id) = target {
             let previous = ui.memory(|m| m.focused());
-            ui.memory_mut(|m| m.request_focus(id));
+            let scope = ui.unique_id();
+            let layer = ui.layer_id();
+            ui.memory_mut(|m| {
+                if tab == Some(false) && m.had_focus_last_frame(*last) {
+                    // Accept egui's pending hand-off inside the modal, including single-control modals.
+                    m.interested_in_focus(scope, layer);
+                    m.ignore_focus(scope);
+                }
+                m.request_focus(id);
+            });
             if previous != Some(id)
                 && let Some((node, _)) = self.state.widgets.iter().find(|(_, widget)| **widget == id)
             {

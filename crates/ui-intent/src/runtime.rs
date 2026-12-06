@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::validate::{validate_tree, validate_window};
 use crate::{
-    Act, Described, Effect, Frame, Host, HostInstance, Intent, IntentQueue, IntentSink, Module, ModuleId, Node, NodeId, NodeKind, Phase, RowWindow,
-    UndoClass, ValidationError,
+    Act, Described, Effect, Frame, Host, HostInstance, InstanceEpoch, Intent, IntentQueue, IntentSink, Module, ModuleId, Node, NodeId, NodeKind,
+    Phase, RowWindow, UndoClass, ValidationError,
 };
 
 #[derive(Debug, PartialEq)]
@@ -28,6 +29,7 @@ pub struct FrameReport {
 
 pub struct Runtime<Cx> {
     modules: BTreeMap<ModuleId, Box<dyn Module<Cx>>>,
+    fetched: RefCell<BTreeMap<ModuleId, (InstanceEpoch, HashSet<NodeId>)>>,
     queue: IntentQueue,
     last_frame: Frame,
     /// Application-selected modules for the presenting host.
@@ -36,7 +38,13 @@ pub struct Runtime<Cx> {
 
 impl<Cx> Default for Runtime<Cx> {
     fn default() -> Self {
-        Self { modules: BTreeMap::new(), queue: IntentQueue::new(), last_frame: Frame::default(), visible: BTreeSet::new() }
+        Self {
+            modules: BTreeMap::new(),
+            fetched: RefCell::default(),
+            queue: IntentQueue::new(),
+            last_frame: Frame::default(),
+            visible: BTreeSet::new(),
+        }
     }
 }
 
@@ -47,6 +55,7 @@ impl<Cx> Runtime<Cx> {
 
     /// A replacement using the same id must supply a new instance epoch.
     pub fn register(&mut self, module: Box<dyn Module<Cx>>) -> Option<Box<dyn Module<Cx>>> {
+        self.fetched.get_mut().remove(module.id());
         self.modules.insert(module.id().clone(), module)
     }
 
@@ -76,20 +85,23 @@ impl<Cx> Runtime<Cx> {
                 continue;
             }
             let root = module.describe(cx);
-            if &root.id != id.as_node_id() {
-                invalid.push((id.clone(), vec![ValidationError::InvalidModuleRoot { module: id.clone(), node: root.id.clone() }]));
-            } else if let Err(errors) = validate_tree(&root, Some(id)) {
-                invalid.push((id.clone(), errors));
-            } else {
-                frame.modules.push(Described { module: id.clone(), role: module.role(), instance: module.instance(), root });
+            match description_ids(id, &root) {
+                Ok(_) => {
+                    frame.modules.push(Described { module: id.clone(), role: module.role(), instance: module.instance(), root });
+                }
+                Err(errors) => {
+                    invalid.push((id.clone(), errors));
+                }
             }
         }
         frame
     }
 
     pub fn fill(&self, cx: &Cx, module: &ModuleId, key: &str) -> Option<Node> {
-        let subtree = self.modules.get(module)?.fill(cx, key)?;
-        validate_tree(&subtree, Some(module)).ok()?;
+        let provider = self.modules.get(module)?;
+        let epoch = provider.instance();
+        let subtree = provider.fill(cx, key)?;
+        self.remember(module, epoch, validate_tree(&subtree, Some(module)).ok()?);
         Some(subtree)
     }
 
@@ -97,9 +109,20 @@ impl<Cx> Runtime<Cx> {
     pub fn rows(&self, cx: &Cx, node: &Node, start: u32, len: u32) -> Option<RowWindow> {
         let NodeKind::Collection(collection) = &node.kind else { return None };
         let module = self.modules.get(node.id.first_segment())?;
+        let epoch = module.instance();
         let window = module.rows(cx, &node.id, start, len)?;
-        validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?;
+        self.remember(module.id(), epoch, validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?);
         Some(window)
+    }
+
+    fn remember(&self, module: &ModuleId, epoch: InstanceEpoch, ids: HashSet<&NodeId>) {
+        let mut fetched = self.fetched.borrow_mut();
+        let (stored_epoch, stored_ids) = fetched.entry(module.clone()).or_insert_with(|| (epoch.clone(), HashSet::new()));
+        if *stored_epoch != epoch {
+            *stored_epoch = epoch;
+            stored_ids.clear();
+        }
+        stored_ids.extend(ids.into_iter().cloned());
     }
 
     pub fn frame(&mut self, cx: &mut Cx, host: &mut dyn Host) -> FrameReport {
@@ -124,22 +147,25 @@ impl<Cx> Runtime<Cx> {
                 continue;
             }
             let id = module.id();
-            let nodes = targets.entry(id.clone()).or_insert_with(|| {
-                if self.visible.contains(id) {
-                    self.last_frame.modules.iter().find(|m| &m.module == id).map(|m| node_ids(&m.root))
-                } else {
-                    let root = module.describe(cx);
-                    (&root.id == id.as_node_id() && validate_tree(&root, Some(id)).is_ok()).then(|| node_ids(&root))
+            let fetched = self.fetched.get_mut().get(id).is_some_and(|(epoch, ids)| epoch == &intent.instance && ids.contains(&intent.node));
+            if !fetched {
+                let nodes = targets.entry(id.clone()).or_insert_with(|| {
+                    if report.handled == 0 && self.visible.contains(id) {
+                        self.last_frame.modules.iter().find(|m| &m.module == id).map(|m| node_ids(&m.root))
+                    } else {
+                        let root = module.describe(cx);
+                        (&root.id == id.as_node_id() && validate_tree(&root, Some(id)).is_ok()).then(|| node_ids(&root))
+                    }
+                });
+                let Some(nodes) = nodes else {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Invalid);
+                    continue;
+                };
+                if !nodes.contains(&intent.node) {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
+                    report.unroutable.push(intent);
+                    continue;
                 }
-            });
-            let Some(nodes) = nodes else {
-                report.outcomes.insert(post.sequence, IntentOutcome::Invalid);
-                continue;
-            };
-            if !nodes.contains(&intent.node) {
-                report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
-                report.unroutable.push(intent);
-                continue;
             }
             if live_set(&intent)
                 && batch
@@ -149,8 +175,14 @@ impl<Cx> Runtime<Cx> {
                 report.outcomes.insert(post.sequence, IntentOutcome::Handled(Vec::new()));
                 continue;
             }
+            let epoch = intent.instance.clone();
             let outcome = module.handle(cx, intent);
+            // A handler can change any module's description through the shared context.
+            targets.clear();
             let id = module.id();
+            if module.instance() != epoch {
+                self.fetched.get_mut().remove(id);
+            }
             report.handled += 1;
             report.undo.push((id.clone(), outcome.undo));
             for effect in &outcome.effects {
@@ -182,6 +214,13 @@ fn node_ids(root: &Node) -> BTreeSet<NodeId> {
         pending.extend(node.children());
     }
     ids
+}
+
+fn description_ids<'a>(id: &ModuleId, root: &'a Node) -> Result<HashSet<&'a NodeId>, Vec<ValidationError>> {
+    if &root.id != id.as_node_id() {
+        return Err(vec![ValidationError::InvalidModuleRoot { module: id.clone(), node: root.id.clone() }]);
+    }
+    validate_tree(root, Some(id))
 }
 
 fn live_set(intent: &Intent) -> bool {

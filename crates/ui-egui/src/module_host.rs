@@ -3,7 +3,7 @@ mod agent;
 
 use crate::SolveApp;
 use crate::ui_intent::{
-    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
+    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
 };
 use crate::ui_kit::{
     PresentationState,
@@ -11,7 +11,7 @@ use crate::ui_kit::{
 };
 pub(crate) use agent::Describe;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Sender;
 
 /// The platform chooses a form factor independently of the user's workspace layout.
@@ -60,8 +60,11 @@ pub(super) struct HostState {
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
     frame: u64,
-    painted: Option<u64>,
+    /// Frame number and document session that produced the snapshot.
+    painted: Option<(u64, u64)>,
     waiting: Option<(egui::Context, bool)>,
+    /// The instance each module last described, which a focus request belongs to.
+    instances: BTreeMap<ModuleId, InstanceEpoch>,
 }
 
 struct ModuleHost<'a> {
@@ -78,6 +81,9 @@ impl Host for ModuleHost<'_> {
     }
 
     fn present(&mut self, frame: &Frame, sink: &IntentSink) {
+        for module in &frame.modules {
+            self.state.instances.insert(module.module.clone(), module.instance.clone());
+        }
         // A settle snapshot follows dispatched input. Paint it on the next pass so
         // the edge only consumes space once and a click only posts one activation.
         let Some(ui) = self.ui.as_deref_mut() else { return };
@@ -102,7 +108,9 @@ impl Host for ModuleHost<'_> {
     }
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
-        self.state.presentation.apply_effects(self.ctx, effects);
+        let effects: Vec<_> =
+            effects.iter().filter_map(|(module, effect)| Some((self.state.instances.get(module)?.clone(), effect.clone()))).collect();
+        self.state.presentation.apply_effects(self.ctx, &effects);
     }
 }
 
@@ -122,8 +130,8 @@ impl SolveApp {
         let state = &self.module_presentation;
         // A page can bypass the module host altogether (e.g. Home). Discard its
         // previous page's visibility once a frame has passed without presentation.
-        let painted =
-            state.painted.is_some_and(|n| ctx.cumulative_frame_nr().saturating_sub(n) <= 1) && ctx.input(|i| i.viewport().visible() != Some(false));
+        let painted = state.painted.is_some_and(|(frame, uid)| uid == self.session.uid && ctx.cumulative_frame_nr().saturating_sub(frame) <= 1)
+            && ctx.input(|i| i.viewport().visible() != Some(false));
         let selected = |id: &ModuleId| query.module.as_ref().is_none_or(|filter| filter == id);
         // A preference can hide a module before the next paint: the cached tree is
         // only reported as visible while the app still wants it shown.
@@ -137,7 +145,7 @@ impl SolveApp {
     /// Whether the app wants a module on screen now (Classic placement, D4).
     fn module_wanted(&self, id: &str) -> bool {
         match id {
-            "status" => crate::status_bar::shown(self),
+            "status" => crate::status_bar::shown(self) && !self.home.open,
             _ => false,
         }
     }
@@ -162,23 +170,31 @@ impl SolveApp {
         self.module_presentation.agent.reply();
     }
 
+    /// Apply queued intents now, without painting (see `ui.intent` in control.rs).
+    pub(crate) fn apply_module_intents(&mut self, ctx: &egui::Context) {
+        self.run_module_frame(ctx, None);
+    }
+
     pub(crate) fn present_modules(&mut self, ui: &mut egui::Ui) {
         self.run_module_frame(&ui.ctx().clone(), Some(ui));
     }
 
     fn run_module_frame(&mut self, ctx: &egui::Context, ui: Option<&mut egui::Ui>) {
         let mut rt = std::mem::take(&mut self.ui_runtime);
-        if ui.is_some() && self.module_wanted("status") {
+        let painting = ui.is_some();
+        if painting && self.module_wanted("status") {
             if !rt.visible.contains("status")
                 && let Ok(id) = ModuleId::new("status")
             {
                 rt.visible.insert(id);
             }
-        } else {
+        } else if painting || !self.module_wanted("status") {
             rt.visible.remove("status");
         }
         let mut state = std::mem::take(&mut self.module_presentation);
-        state.painted = ui.is_some().then(|| ctx.cumulative_frame_nr());
+        if painting {
+            state.painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        }
         let mut host = ModuleHost { ui, ctx, state, presented: false, status_rect: None };
         let mut report = rt.frame(self, &mut host);
         self.ui_runtime = rt;

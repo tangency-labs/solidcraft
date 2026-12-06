@@ -28,6 +28,8 @@ pub enum ValidationError {
     NonFiniteNumber { node: NodeId, field: String },
     #[error("progress fraction at {node} must be between zero and one")]
     ProgressOutOfRange { node: NodeId },
+    #[error("value {node} has a minimum above its maximum")]
+    ReversedBounds { node: NodeId },
     #[error("duplicate id {id}")]
     DuplicateId { id: NodeId },
     #[error("split action set {node} has no child {default}")]
@@ -46,19 +48,26 @@ pub enum ValidationError {
 
 /// Check snapshot identities, content and nesting, stopping each branch at the depth limit.
 pub fn validate(root: &Node) -> Result<(), Vec<ValidationError>> {
-    validate_tree(root, None)
+    validate_tree(root, None).map(|_| ())
 }
 
-pub(crate) fn validate_tree(root: &Node, module: Option<&ModuleId>) -> Result<(), Vec<ValidationError>> {
+pub(crate) fn validate_tree<'a>(root: &'a Node, module: Option<&ModuleId>) -> Result<HashSet<&'a NodeId>, Vec<ValidationError>> {
     validate_nodes(vec![(root, 0)], module, HashSet::new(), Vec::new())
 }
 
-pub(crate) fn validate_window(collection: &NodeId, total_rows: u32, window: &RowWindow, module: &ModuleId) -> Result<(), Vec<ValidationError>> {
+pub(crate) fn validate_window<'a>(
+    collection: &'a NodeId,
+    total_rows: u32,
+    window: &'a RowWindow,
+    module: &ModuleId,
+) -> Result<HashSet<&'a NodeId>, Vec<ValidationError>> {
     let mut seen = HashSet::from([collection]);
     let mut errors = Vec::new();
     check_rows(collection, total_rows, window, Some(module), &mut seen, &mut errors);
     let pending = window.rows.iter().flat_map(|row| row.badges.iter().chain(&row.actions)).map(|node| (node, 1)).collect();
-    validate_nodes(pending, Some(module), seen, errors)
+    let mut ids = validate_nodes(pending, Some(module), seen, errors)?;
+    ids.remove(collection);
+    Ok(ids)
 }
 
 fn validate_nodes<'a>(
@@ -66,7 +75,7 @@ fn validate_nodes<'a>(
     module: Option<&ModuleId>,
     mut seen: HashSet<&'a NodeId>,
     mut errors: Vec<ValidationError>,
-) -> Result<(), Vec<ValidationError>> {
+) -> Result<HashSet<&'a NodeId>, Vec<ValidationError>> {
     while let Some((node, depth)) = pending.pop() {
         let id = &node.id;
         if depth > MAX_DEPTH {
@@ -132,7 +141,7 @@ fn validate_nodes<'a>(
         }
         pending.extend(node.children().rev().map(|child| (child, depth + 1)));
     }
-    if errors.is_empty() { Ok(()) } else { Err(errors) }
+    if errors.is_empty() { Ok(seen) } else { Err(errors) }
 }
 
 fn check_rows<'a>(
@@ -207,6 +216,14 @@ fn check_value(id: &NodeId, value: &ValueNode, errors: &mut Vec<ValidationError>
                 errors.push(ValidationError::NonFiniteNumber { node: id.clone(), field: field.into() });
             }
         }
+    }
+    let reversed = match &value.ty {
+        ValueType::Number { min: Some(min), max: Some(max), .. } => min > max,
+        ValueType::Integer { min: Some(min), max: Some(max) } => min > max,
+        _ => false,
+    };
+    if reversed {
+        errors.push(ValidationError::ReversedBounds { node: id.clone() });
     }
     match (&value.ty, &value.value) {
         (ValueType::Bool, ValueData::Bool(_))
