@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 use cad_values::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
-use solidcore_tess::Mesh;
+use cad_mesh::Mesh;
 use solidcore_tess::TessPlan;
 use solidcore_tess::{EvalCurve, EvalSurface};
 

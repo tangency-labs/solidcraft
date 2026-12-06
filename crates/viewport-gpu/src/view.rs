@@ -566,7 +566,7 @@ pub struct SharedTris {
 impl SharedTris {
     /// `mesh`'s triangles with their vertices shared: by position and normal, or by position
     /// alone when every triangle is flat.
-    pub fn new(mesh: &solidcore_tess::Mesh) -> SharedTris {
+    pub fn new(mesh: &cad_mesh::Mesh) -> SharedTris {
         let corner = |i: u32| Some((mesh.positions.get(i as usize)?.to_f32(), mesh.normals.get(i as usize)?.to_f32()));
         let bits = |v: [f32; 3]| v.map(|x| (x + 0.0).to_bits());
         let flat = mesh.triangles.iter().all(|t| {
@@ -872,7 +872,7 @@ impl SharedEdges {
     /// The edges of `mesh` (`shown`: which of its `edges` are drawn), each polyline's segments
     /// with the B-rep edge they are on, and `levels` coarser copies: `(tolerance, simplified
     /// polylines)` from a caller that knows how it simplifies.
-    pub fn new(mesh: &solidcore_tess::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
+    pub fn new(mesh: &cad_mesh::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
         let mut full = Vec::new();
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
@@ -1752,7 +1752,7 @@ pub const ACCESS_SIZE: u32 = 1024;
 impl AccessMap {
     /// The depth map of `meshes` seen along `dir` (`version`: what the GPU uploads it by):
     /// rasterise the triangles seen along `dir` (orthographic), keeping the highest point per pixel.
-    pub fn build(meshes: &[&solidcore_tess::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
+    pub fn build(meshes: &[&cad_mesh::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
         let d = dir.normalized()?;
         let u = d.cross(if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }).normalized()?;
         let v = d.cross(u);
@@ -7336,7 +7336,7 @@ mod tests {
     fn shared_tris_share_each_vertex_once() {
         use super::{SHARED_SIZE, SharedTris};
         use cad_values::Vec3;
-        use solidcore_tess::Mesh;
+        use cad_mesh::Mesh;
         let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
         // Two triangles of a square, each corner its own vertex (as an STL is read).
         let mut flat = Mesh::default();
@@ -8771,7 +8771,7 @@ mod glass_tests {
         };
         let mut renderer = Renderer::new(&device, target, None);
         for flat in [false, true] {
-            let mesh = solidcore_tess::Mesh {
+            let mesh = cad_mesh::Mesh {
                 positions: vec![Vec3::new(-8.0, -8.0, 0.0), Vec3::new(8.0, -8.0, 0.0), Vec3::new(0.0, 8.0, 0.0)],
                 normals: if flat { vec![Vec3::Z; 3] } else { vec![Vec3::Z, Vec3::new(0.6, 0.0, 0.8), Vec3::new(-0.6, 0.0, 0.8)] },
                 triangles: vec![[0, 1, 2]],
@@ -8918,7 +8918,7 @@ mod glass_tests {
                         {
                             scene.tri(p, [0.0; 3], product_color);
                         }
-                        let mesh = solidcore_tess::Mesh {
+                        let mesh = cad_mesh::Mesh {
                             positions: vec![Vec3::new(-3.5, -4.0, 0.0), Vec3::new(3.5, -4.0, 0.0), Vec3::new(0.0, 4.0, 0.0)],
                             normals: if flat { vec![Vec3::Z; 3] } else { vec![Vec3::Z, Vec3::new(0.6, 0.0, 0.8), Vec3::new(-0.6, 0.0, 0.8)] },
                             triangles: vec![[0, 1, 2]],
@@ -9443,7 +9443,7 @@ mod glass_tests {
         let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false };
         let mut r = Renderer::new(&device, target, None);
         let scene = || {
-            let mesh = solidcore_tess::Mesh {
+            let mesh = cad_mesh::Mesh {
                 positions: vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)],
                 normals: vec![Vec3::Z; 4],
                 triangles: vec![[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]],
@@ -9966,7 +9966,7 @@ mod glass_tests {
     /// it is on, one record per segment of each edge drawn.
     #[test]
     fn an_edge_segment_records_its_ends_and_its_edge() {
-        let mesh = solidcore_tess::Mesh {
+        let mesh = cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 0.0, 3.0)],
             normals: vec![Vec3::Z; 4],
             triangles: vec![[0, 1, 2], [0, 3, 1]],
@@ -9995,7 +9995,7 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-        let mesh = Arc::new(solidcore_tess::Mesh {
+        let mesh = Arc::new(cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
             normals: vec![Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
@@ -10020,7 +10020,7 @@ mod glass_tests {
     /// A part with one edge segment (0,0,0)-(1,0,0), placed at x = 0 and x = 10 with edge and
     /// hidden edge indices `a` and `b`.
     fn two_placed_edges(a: u32, b: u32) -> InstancedMesh {
-        let mesh = solidcore_tess::Mesh {
+        let mesh = cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
             normals: vec![Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],

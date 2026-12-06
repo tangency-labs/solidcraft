@@ -6669,6 +6669,7 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "serde",
  "serde_json",
@@ -7101,11 +7102,11 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "image",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
 ]
 
@@ -7124,6 +7125,7 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "log",
  "naga",
