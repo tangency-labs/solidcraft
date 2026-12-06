@@ -216,7 +216,8 @@ fn a_sloped_corner_takes_a_bend_of_its_own_angle() {
 fn a_copper_acr_route_builds_its_own_tube_and_bend() {
     // ASTM B280 ACR 1-1/8 in: 28.575 mm OD, 1.0 mm wall; EN 1254 bend R 17.0 mm.
     let mut s = Session::default();
-    let r = run(&mut s, "pipe_route.create", json!({"name": "C", "nps": 1.125, "schedule": "ACR", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
+    let r =
+        run(&mut s, "pipe_route.create", json!({"name": "C", "nps": 1.125, "schedule": "ACR", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
     let cut: Vec<f64> = r["cut_list"].as_array().unwrap().iter().map(|c| f(&c["length"])).collect();
     assert_eq!(cut, vec![500.0 - 17.0, 400.0 - 17.0]);
     let ring = ring_area(28.575, 28.575 - 2.0);
