@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use solidcore_ops::bead::{
-    beads, between_angle, inside_corners, meet_angle, pair_angle, weld_among, weld_body, Between,
-    End, Joint, Meet, Placed, Run, Size,
+    beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among, weld_body,
+    Between, End, Joint, Meet, Placed, Run, Size,
 };
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::measure::PointClass;
@@ -1077,4 +1077,93 @@ fn joints_found_from_both_faces_do_not_depend_on_which_is_named_first() {
         before,
         "a part changed"
     );
+}
+
+/// A part that ends mid-weld (T208): a web 140 long (y from -20 to 120) standing on a base 100
+/// long, their faces picked ([`Meet`]). The bead stops at the base's ends: the triangle of legs 6
+/// along the 100 where the web's foot lies on the base, and [`meet_read`] says the joint was cut
+/// short, 100 of the edge's 140 (each end inside the base by a few zone tolerances). In place, and with both
+/// parts turned by 37 degrees about z and about (1, 2, 3) (and moved), each read back from its
+/// record (T216). A point in the bead's triangle over the base is inside it, one past the base's
+/// end outside; neither part changes. A web on the whole base is not cut short.
+#[test]
+fn a_weld_stops_where_the_part_under_it_ends() {
+    let none = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let triangle = LEG * LEG / 2.0;
+    for (name, a, shift) in [
+        ("in place", none, [0.0; 3]),
+        ("z", about_z, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let moved = |b: Body| {
+            let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+            b.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+                .unwrap();
+            let (record, _) = b.to_record().unwrap();
+            Body::from_record(&record, false).unwrap().0
+        };
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let base = moved(make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap());
+        for (from, to) in [(-20.0, 120.0), (0.0, LENGTH)] {
+            let web = moved(make_box([45.0, from, 10.0], [10.0, to - from, 50.0]).unwrap());
+            let (side, web_order) = record_face_at(&web, at([45.0, 50.0, 35.0]));
+            let (top, base_order) = record_face_at(&base, at([30.0, 50.0, 10.0]));
+            let before = [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()];
+            let parts = [(&web, &web_order), (&base, &base_order)];
+            let meet = Meet {
+                parts: [0, 1],
+                faces: [side, top],
+                size: Size::Legs([LEG, LEG]),
+            };
+            let read = meet_read(&parts, &meet)
+                .unwrap_or_else(|e| panic!("{name} {from}: {e:?}"))
+                .unwrap_or_else(|| panic!("{name} {from}: no joint found"));
+            assert!(
+                (read.angle - std::f64::consts::FRAC_PI_2).abs() <= 1e-9,
+                "{name} {from}: {}",
+                read.angle
+            );
+            if from < 0.0 {
+                assert!(
+                    matches!(read.cut_short.as_slice(), [c] if (c.length - LENGTH).abs() <= 1e-4
+                        && (c.edge_length - (to - from)).abs() <= 1e-9),
+                    "{name}: {:?}",
+                    read.cut_short
+                );
+            } else {
+                assert!(read.cut_short.is_empty(), "{name}: {:?}", read.cut_short);
+            }
+            let bead = weld_among(&parts, &[Placed::Meet(meet)], 0.0, &[], [End::Square; 2])
+                .unwrap_or_else(|e| panic!("{name} {from}: {e:?}"));
+            bead.check_solid().unwrap();
+            let v = bead.volume(1e-12).unwrap();
+            // each end inside the base's by at most three times its zone tolerance (3e-5): the
+            // triangle times 6e-5 at most
+            assert!((v - triangle * LENGTH).abs() <= 1e-3, "{name} {from}: {v}");
+            let [inside, past] = [at([43.0, 99.0, 12.0]), at([43.0, 101.0, 12.0])];
+            let got = bead.classify_points(&[inside, past]).unwrap();
+            assert_eq!(
+                got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [PointClass::Inside, PointClass::Outside],
+                "{name} {from}"
+            );
+            assert_eq!(
+                [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
+                before,
+                "{name} {from}: a part changed"
+            );
+        }
+    }
 }
