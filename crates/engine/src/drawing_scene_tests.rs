@@ -9303,6 +9303,7 @@ mod ordinate_layout_probe {
     }
 
     #[allow(dead_code)]
+    #[allow(clippy::duplicate_mod, reason = "The regression overlays this test file on main and counts allocations in the layout source")]
     #[path = "drawing_dimension_paper.rs"]
     pub(super) mod paper;
 }
