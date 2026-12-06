@@ -3666,28 +3666,34 @@ fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option
     samples
 }
 
-/// The point on the screen path `screen` (position, point) at position `t`, between the two
-/// samples either side of it.
-fn path_point_at(screen: &[(f64, Pos2)], t: f64) -> Option<Pos2> {
+/// The point on the screen path `screen` (position, point where it is on screen) at position
+/// `t`, between the two samples either side of it; none where either of them is off screen.
+fn path_point_at(screen: &[(f64, Option<Pos2>)], t: f64) -> Option<Pos2> {
     let (first, last) = (screen.first()?, screen.last()?);
     if t <= first.0 {
-        return Some(first.1);
+        return first.1;
     }
-    screen
-        .windows(2)
-        .find_map(|w| {
-            let [(a, pa), (b, pb)] = w else { return None };
-            (t <= *b && b > a).then(|| *pa + (*pb - *pa) * (((t - a) / (b - a)) as f32))
-        })
-        .or(Some(last.1))
+    for w in screen.windows(2) {
+        let [(a, pa), (b, pb)] = w else { continue };
+        if t <= *b && b > a {
+            let f = (t - a) / (b - a);
+            return match (*pa, *pb) {
+                (Some(pa), Some(pb)) => Some(pa + (pb - pa) * (f as f32)),
+                // On a sample itself, that sample alone decides.
+                (None, Some(pb)) if f >= 1.0 => Some(pb),
+                _ => None,
+            };
+        }
+    }
+    last.1
 }
 
 /// The position on the screen path `screen` nearest `pointer`: the nearest point of the
-/// nearest of its segments, as a position between that segment's two samples.
-fn path_position_near(screen: &[(f64, Pos2)], pointer: Pos2) -> Option<f64> {
+/// nearest of its segments on screen, as a position between that segment's two samples.
+fn path_position_near(screen: &[(f64, Option<Pos2>)], pointer: Pos2) -> Option<f64> {
     let mut best: Option<(f32, f64)> = None;
     for w in screen.windows(2) {
-        let [(a, pa), (b, pb)] = w else { continue };
+        let [(a, Some(pa)), (b, Some(pb))] = w else { continue };
         // The screen helpers the other handles find the pointer on a segment with.
         let gap = to_segment(pointer, *pa, *pb);
         if gap.is_finite() && best.is_none_or(|(old, _)| gap < old) {
@@ -3709,14 +3715,17 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     // A position the plane refuses (outside 0 to 1) shows no handle.
     let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| (0.0..=1.0).contains(v));
     if let (Some(samples), Some(now)) = (samples, now) {
-        let screen: Vec<(f64, Pos2)> =
-            samples.iter().filter_map(|(s, p)| proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()).map(|q| (*s, q))).collect();
-        if screen.len() > 1
-            && let Some(at) = path_point_at(&screen, now)
-        {
-            let tokens = Tokens::get();
-            painter
-                .add(egui::Shape::line(screen.iter().map(|(_, q)| *q).collect(), Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
+        // Samples off screen (behind the eye) keep their place, so no segment bridges them.
+        let screen: Vec<(f64, Option<Pos2>)> =
+            samples.iter().map(|(s, p)| (*s, proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect();
+        let tokens = Tokens::get();
+        for run in screen.split(|(_, q)| q.is_none()).filter(|run| run.len() > 1) {
+            let line = run.iter().filter_map(|(_, q)| *q).collect();
+            painter.add(egui::Shape::line(line, Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
+        }
+        // The handle shows while the plane's point is in the view.
+        let in_view = |t: f64| path_point_at(&screen, t).filter(|at| proj.rect.contains(*at));
+        if let Some(at) = in_view(now) {
             crate::scenario::publish_handle("path_plane", at);
             let grip = egui::Rect::from_center_size(at, vec2(20.0, 20.0));
             let response = crate::motion::handle(ui, grip, egui::Id::unique("sc_path_plane_handle"), egui::Sense::DRAG);
@@ -3730,14 +3739,19 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
                 // A handle drag, not a click: its release picks nothing and it is one undo step.
                 crate::tool_modifiers::set_manipulator_dragging(true);
             }
-            // Only a moved pointer writes: a press that has not moved keeps what was typed.
+            // Only a pointer moved since the press writes: a press that has not moved keeps what
+            // was typed, though the pointer moved on its way to the press. A position whose point
+            // would leave the view is not written, so the handle stays to carry on the drag.
             if response.dragged()
-                && response.drag_delta() != egui::Vec2::ZERO
+                && ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|delta| delta != egui::Vec2::ZERO)
                 && let Some(pointer) = response.interact_pointer_pos()
                 && let Some(moved) = path_position_near(&screen, pointer)
             {
                 let digits: usize = if crate::tool_modifiers::manipulator_free() { 5 } else { 2 };
-                *t = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();
+                let typed = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();
+                if typed.parse::<f64>().ok().and_then(in_view).is_some() {
+                    *t = typed;
+                }
             }
             handle = Some((at, grip));
         }
@@ -4620,7 +4634,7 @@ mod tests {
     fn the_path_plane_handle_reads_and_finds_positions_along_its_screen_path() {
         // An L on the screen: right from (0, 0) to (100, 0) for positions 0 to 0.5, then down to
         // (100, 100) for 0.5 to 1 (#26900).
-        let path = [(0.0, egui::pos2(0.0, 0.0)), (0.5, egui::pos2(100.0, 0.0)), (1.0, egui::pos2(100.0, 100.0))];
+        let path = [(0.0, Some(egui::pos2(0.0, 0.0))), (0.5, Some(egui::pos2(100.0, 0.0))), (1.0, Some(egui::pos2(100.0, 100.0)))];
         assert_eq!(path_point_at(&path, 0.25), Some(egui::pos2(50.0, 0.0)));
         assert_eq!(path_point_at(&path, 0.75), Some(egui::pos2(100.0, 50.0)));
         // Past either end, the handle stays on that end.
@@ -4634,6 +4648,15 @@ mod tests {
         // A path of fewer than two samples has no segment to find a position on.
         assert_eq!(path_position_near(&path[..1], egui::pos2(0.0, 0.0)), None);
         assert_eq!(path_point_at(&[], 0.5), None);
+        // With the corner sample off screen (behind the eye), neither leg is drawn through it:
+        // no handle along either leg, and the pointer finds nothing there.
+        let hidden = [path[0], (0.5, None), path[2]];
+        assert_eq!(path_point_at(&hidden, 0.25), None);
+        assert_eq!(path_point_at(&hidden, 0.75), None);
+        assert_eq!(path_point_at(&hidden, 0.0), Some(egui::pos2(0.0, 0.0)));
+        // A sample on screen is its own point, though the one before it is hidden.
+        assert_eq!(path_point_at(&hidden, 1.0), Some(egui::pos2(100.0, 100.0)));
+        assert_eq!(path_position_near(&hidden, egui::pos2(50.0, -20.0)), None);
     }
 }
 
