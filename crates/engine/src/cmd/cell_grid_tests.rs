@@ -958,9 +958,9 @@ fn timeline_edit_refuses_voronoi_fields_on_another_shape() {
     }
     assert_eq!(s.doc.to_json(), before);
     run(&mut s, "timeline.edit", json!({"feature": f, "set": {"web": 4}}));
-    // A voronoi grid cannot keep its own fields when it is given another shape, unless they are cleared.
-    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"shape": "voronoi", "seed": 2}}));
-    let e = s.execute("timeline.edit", &json!({"feature": f, "set": {"shape": "hexagon"}})).unwrap_err().to_string();
-    assert!(e.contains("`seed` is for `shape: voronoi`"), "{e}");
-    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"shape": "hexagon", "seed": null}}));
+    // Giving a voronoi grid another shape drops its own fields.
+    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"shape": "voronoi", "seed": 2, "corner_radius": 0.5}}));
+    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"shape": "hexagon"}}));
+    let def = run(&mut s, "timeline.inspect", json!({"feature": f})).to_string();
+    assert!(!def.contains("\"seed\":\"") && !def.contains("\"corner_radius\":\""), "{def}");
 }
