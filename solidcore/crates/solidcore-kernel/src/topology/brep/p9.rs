@@ -2885,7 +2885,7 @@ fn cone_outer_loop_lifts_to_disk_or_err(
             .edgeuse(eu)?
             .drop_curve_fail
             .as_deref()
-            .is_some_and(|f| f.fail_status != crate::error::SM_SUCCESS);
+            .is_some_and(|f| f.outcome != crate::surface::surface::p2::DropOutcome::Dropped);
         let Some(edge) = eu1::edge(b, eu)? else {
             return Ok(false);
         };
