@@ -80,7 +80,7 @@ fn discard_owned_stage(temporary: &Path, cause: io::Error) -> io::Error {
     }
 }
 
-fn publish_synced_stage(temporary: &Path, out: &Path) -> io::Result<()> {
+fn publish_synced_stage(temporary: &Path, out: &Path, cancel: &CancelToken) -> io::Result<()> {
     #[cfg(unix)]
     let directory = {
         let parent = out
@@ -89,6 +89,15 @@ fn publish_synced_stage(temporary: &Path, out: &Path) -> io::Result<()> {
             .unwrap_or_else(|| Path::new("."));
         File::open(parent).map_err(|err| discard_owned_stage(temporary, err))?
     };
+    // Observe cancellation immediately before the exclusive link. The
+    // link is the commit boundary; after it, finish publication and never
+    // treat a concurrent cancellation as rolling the complete master back.
+    if cancel.is_cancelled() {
+        return Err(discard_owned_stage(
+            temporary,
+            io::Error::new(io::ErrorKind::Interrupted, "EXR publication cancelled"),
+        ));
+    }
     fs::hard_link(temporary, out).map_err(|err| discard_owned_stage(temporary, err))?;
 
     #[cfg(unix)]
@@ -127,7 +136,9 @@ fn master(
     opt: JobOptions,
     plan: FilmPlan,
     raw_only: bool,
+    cancel: &CancelToken,
 ) -> Result<(), Box<dyn Error>> {
+    cancel.check()?;
     let temporary = out.with_extension("incomplete");
     // Reserve ownership before cleanup so an unrelated incomplete file
     // left by another run is never deleted on create_new failure.
@@ -137,14 +148,13 @@ fn master(
         .open(&temporary)?;
     let started = Instant::now();
     let result = (|| {
-        let cancel = CancelToken::default();
         let mut writer =
             ExrScanlineWriter::new(BufWriter::new(file), req.width, req.height, cancel.clone())?;
         let row = |i, p: &[[f32; 4]]| writer.write_row(i, p);
         if raw_only {
-            render_tiled_linear_scanlines(scene, req, opt, plan, &cancel, row)?;
+            render_tiled_linear_scanlines(scene, req, opt, plan, cancel, row)?;
         } else {
-            render_linear_scanlines(scene, req, opt, plan, &cancel, row)?;
+            render_linear_scanlines(scene, req, opt, plan, cancel, row)?;
         }
         writer.finish()?.get_ref().sync_all()?;
         Ok::<(), Box<dyn Error>>(())
@@ -159,7 +169,7 @@ fn master(
             .into()),
         };
     }
-    publish_synced_stage(&temporary, out)?;
+    publish_synced_stage(&temporary, out, cancel)?;
     println!(
         "{}: {:?} output, {:?} traced, {} tiles, {:.3}s",
         out.display(),
@@ -215,6 +225,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out = Path::new(&args[1]);
     fs::create_dir(out)?;
     let geometry = scene();
+    let publication_cancel = CancelToken::default();
     if args.get(2).is_some_and(|v| v == "raw-8k") {
         let r = request(7680, 4320);
         let options = JobOptions {
@@ -231,6 +242,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             options,
             FilmPlan::new(r.width, r.height, 2)?,
             true,
+            &publication_cancel,
         );
     }
     let tiled = wavefront::tiled_final_host()?;
@@ -315,19 +327,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         opt,
         FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?,
         false,
+        &publication_cancel,
     )?;
     let linear = fs::read(out.join("tiled-2x.exr"))?;
     assert_eq!(fs::read(independent)?, linear);
     let raw = out.join("raw-tiled-2x.exr");
     let plan = FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?;
-    master(&raw, &geometry, &r, opt, plan, true)?;
+    master(&raw, &geometry, &r, opt, plan, true, &publication_cancel)?;
     assert_eq!(fs::read(&raw)?, linear);
     let occupied = out.join("reserved.exr");
     fs::write(
         occupied.with_extension("incomplete"),
         b"owned by another run",
     )?;
-    assert!(master(&occupied, &geometry, &r, opt, plan, true).is_err());
+    assert!(
+        master(
+            &occupied,
+            &geometry,
+            &r,
+            opt,
+            plan,
+            true,
+            &publication_cancel
+        )
+        .is_err()
+    );
     assert_eq!(
         fs::read(occupied.with_extension("incomplete"))?,
         b"owned by another run"
@@ -488,7 +512,7 @@ mod tests {
         let data = b"complete example";
         let stage = dir.stage(data);
         let out = dir.0.join("frame.exr");
-        publish_synced_stage(&stage, &out).unwrap();
+        publish_synced_stage(&stage, &out, &CancelToken::default()).unwrap();
         assert_eq!(fs::read(out).unwrap(), data);
         assert!(!stage.exists());
     }
@@ -499,10 +523,37 @@ mod tests {
         let stage = dir.stage(b"new");
         let out = dir.0.join("frame.exr");
         fs::write(&out, b"existing").unwrap();
-        let error = publish_synced_stage(&stage, &out).unwrap_err();
+        let error = publish_synced_stage(&stage, &out, &CancelToken::default()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(out).unwrap(), b"existing");
         assert!(!stage.exists());
+    }
+
+    #[test]
+    fn pre_link_cancellation_cleans_only_owned_stage_and_does_not_publish() {
+        for existing_destination in [false, true] {
+            let dir = OutputDir::new();
+            let stage = dir.stage(b"finished candidate");
+            let out = dir.0.join("frame.exr");
+            let unrelated = dir.0.join("other.incomplete");
+            fs::write(&unrelated, b"other run").unwrap();
+            if existing_destination {
+                fs::write(&out, b"previous master").unwrap();
+            }
+
+            let cancel = CancelToken::default();
+            cancel.cancel();
+            let error = publish_synced_stage(&stage, &out, &cancel).unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(!stage.exists());
+            assert_eq!(fs::read(unrelated).unwrap(), b"other run");
+            if existing_destination {
+                assert_eq!(fs::read(out).unwrap(), b"previous master");
+            } else {
+                assert!(!out.exists());
+            }
+        }
     }
 
     #[test]

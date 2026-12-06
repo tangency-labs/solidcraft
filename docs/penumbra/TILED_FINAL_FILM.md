@@ -169,12 +169,16 @@ after finishing the EXR. The qualification example opens a new staging
 file, syncs the complete output and links it without overwriting an
 existing destination. An unrelated staging file survives a failed
 exclusive open. This path is not a desktop executor or a resumable job.
-The example syncs the completed file before linking it but does not sync
-the destination directory; its no-overwrite publication is not a
-power-loss durability guarantee. Before production delivery, make the
-directory entry durable on supported filesystems, propagate cancellation
-from the actual job, and validate recovery after interrupted writes,
-device loss, and failure between publication and staging cleanup. A
+On Unix the example syncs the completed file before linking it and
+syncs the destination directory both before and after removing the
+owned stage. Other platforms keep the exclusive link without a
+directory-durability claim. The export accepts the caller's cancel
+token through rendering, writing, and the final check before linking.
+Once the link succeeds, directory sync and stage cleanup finish rather
+than undoing the published master. The example does not wire OS signals
+to the token. Before production delivery, wire cancellation from the
+actual job and validate recovery after interrupted writes, device loss,
+and failure between publication and staging cleanup. A
 resume receipt must bind checkpoints to the immutable shot, film plan,
 integrator/build and sample ordinals; never promote an incomplete master.
 
