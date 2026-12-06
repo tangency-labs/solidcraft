@@ -2510,6 +2510,12 @@ pub fn apply_new_design(app: &mut SolveApp) {
     apply_new_design_units(app, &app.preferences.default_units.clone());
 }
 
+/// Apply new-design defaults (personal materials and preferred units) directly to `session`.
+pub(crate) fn apply_new_design_to_session(session: &mut solidcraft_engine::Session, materials: &[solidcraft_engine::doc::UserMaterial], p: &Prefs) {
+    SolveApp::seed_personal_materials_on(materials, session);
+    apply_new_design_units_on(session, &p.default_units);
+}
+
 /// What `drawing.create` run from the app starts from when it names no template: the preferred
 /// template for a drawing of a part or of an assembly, as the design is one
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
@@ -2542,12 +2548,17 @@ pub(crate) fn default_units_changed(app: &mut SolveApp) {
 
 /// Explicit units for a new-design tile; the user's default preference stays unchanged.
 pub(crate) fn apply_new_design_units(app: &mut SolveApp, units: &str) {
-    if app.session.doc.features.is_empty() && app.session.doc.units != units {
-        let saved = !app.session.is_dirty();
-        if app.session.execute("document.units", &json!({ "units": units })).is_ok() {
-            app.session.undo.pop();
+    apply_new_design_units_on(&mut app.session, units);
+}
+
+/// Apply preferred units to an untouched `session` without creating an undo step.
+pub(crate) fn apply_new_design_units_on(session: &mut solidcraft_engine::Session, units: &str) {
+    if session.doc.features.is_empty() && session.doc.units != units {
+        let saved = !session.is_dirty();
+        if session.execute("document.units", &json!({ "units": units })).is_ok() {
+            session.undo.pop();
             if saved {
-                app.session.mark_saved();
+                session.mark_saved();
             }
         }
     }
