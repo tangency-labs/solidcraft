@@ -182,7 +182,7 @@ impl Transfer {
             match &mut feature.kind {
                 crate::doc::FeatureKind::Move { bodies, .. }
                 | crate::doc::FeatureKind::Scale { bodies, .. }
-                | crate::doc::FeatureKind::Remove { bodies } => {
+                | crate::doc::FeatureKind::Remove { bodies, .. } => {
                     let mut seen = BTreeSet::new();
                     bodies.retain(|body| {
                         let name: &str = body.as_ref();

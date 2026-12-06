@@ -116,7 +116,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => true,
         FeatureKind::Sketch { plane, sketch } => sketch.links.is_empty() && sketch.wires.is_empty() && local_plane(plane, 0),
-        FeatureKind::Extrude { sketch, profiles: _, extent, operation: Operation::NewBody, targets: _, thin: _ } => {
+        FeatureKind::Extrude { sketch, profiles: _, extent, operation: Operation::NewBody, targets: _, target_features: _, thin: _ } => {
             let crate::Extent {
                 distance: _,
                 convention: _,
@@ -400,7 +400,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, before, f, *operation, &[])
         }
-        FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, thin: _ } => {
+        FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, target_features, thin: _ } => {
             let crate::Extent {
                 distance: _,
                 convention: _,
@@ -433,6 +433,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 through_all_by_direction: _,
             } = extent;
             no_attachments(f)
+                && target_features.is_empty()
                 && to.is_none()
                 && from.is_none()
                 && to2.is_none()
@@ -449,6 +450,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             angle: _,
             operation,
             targets,
+            target_features,
             angle2: _,
             symmetric: _,
             convention: _,
@@ -456,6 +458,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             to,
         } => {
             no_attachments(f)
+                && target_features.is_empty()
                 && to.is_none()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && local_axis(doc, components, axis, f.component)
@@ -475,6 +478,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             rail_fit: _,
             operation,
             targets,
+            target_features,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, before, &body.0, f.component),
@@ -484,13 +488,15 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 }
             };
             no_attachments(f)
+                && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
+        FeatureKind::Loft { sections, operation, targets, target_features, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
             no_attachments(f)
+                && target_features.is_empty()
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
                 && rails
@@ -643,16 +649,30 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 local_replayed_features(doc, f, before, after, features)
             }
         }
-        FeatureKind::Move { bodies, translate: _, rotate_axis: _, rotate_about, origin: _, angle: _, copy: _, copy_frames: _, carry, leave } => {
+        FeatureKind::Move {
+            bodies,
+            body_features,
+            translate: _,
+            rotate_axis: _,
+            rotate_about,
+            origin: _,
+            angle: _,
+            copy: _,
+            copy_frames: _,
+            carry,
+            leave,
+        } => {
             no_attachments(f)
+                && body_features.is_empty()
                 && rotate_about.is_none()
                 && carry.is_empty()
                 && leave.is_empty()
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
+        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
             no_attachments(f)
+                && body_features.is_empty()
                 && matches!(about, None | Some(ScaleAbout::Centre))
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
@@ -670,6 +690,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Combine {
             target,
             tools,
+            tool_features,
             operation: _,
             keep_tools: _,
             offset: _,
@@ -680,6 +701,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         } => {
             // A placed tool (#23542) is moved by constraints on references outside its own body.
             placement.is_empty()
+                && tool_features.is_empty()
                 && no_edge_attachments(f)
                 && face_names_owned_by(doc, before, f, f.component)
                 && body_owned_by(doc, before, &target.0, f.component)
@@ -845,12 +867,12 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         // A pipe reads its path (the named curves of one sketch, mapped into the pipe's frame, or a
         // chain of one body's edges) and the bodies it cuts or joins: the inputs of a Sweep without
         // a profile sketch or rails.
-        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, operation, targets } => {
+        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, operation, targets, target_features } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, before, &body.0, f.component),
                 None => own_sketch(doc, components, path_sketch.0, f.component),
             };
-            no_attachments(f) && path_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
+            no_attachments(f) && target_features.is_empty() && path_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         // A coil reads its axis, its section's sketch when it has one, and the bodies it cuts or
         // joins. An axis on the coil's sketch (no sketch named) needs that sketch to be its own. A
@@ -874,6 +896,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_cut: _,
             operation,
             targets,
+            target_features,
         } => {
             let sketch_ok = sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component));
             let axis_ok = match axis_ref {
@@ -882,7 +905,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 Some(AxisRef::World { axis: _ }) => false,
                 Some(axis) => local_axis(doc, components, axis, f.component),
             };
-            no_attachments(f) && sketch_ok && axis_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
+            no_attachments(f) && target_features.is_empty() && sketch_ok && axis_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         // A construction plane given by numbers, or offset, flipped or turned from one, reads
         // nothing of the model and makes no body.
