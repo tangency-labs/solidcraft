@@ -1521,10 +1521,6 @@ fn digest<T: Hash + ?Sized>(value: &T) -> u64 {
     h.finish()
 }
 
-fn canon_f64(v: f64) -> u64 {
-    if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
-}
-
 fn canon_f32(v: f32) -> u32 {
     if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
 }
@@ -1537,15 +1533,7 @@ fn meshes_digest(meshes: &[MeshData]) -> u64 {
     for mesh in meshes {
         mesh.name.hash(&mut h);
         mesh.color.map(|c| c.map(canon_f32)).hash(&mut h);
-        mesh.positions.len().hash(&mut h);
-        for &v in mesh.positions.iter() {
-            canon_f64(v).hash(&mut h);
-        }
-        mesh.triangles.hash(&mut h);
-        mesh.corner_normals.len().hash(&mut h);
-        for &v in mesh.corner_normals.iter() {
-            canon_f64(v).hash(&mut h);
-        }
+        solidcraft_doc::mesh_content_digest(mesh).hash(&mut h);
     }
     h.finish()
 }

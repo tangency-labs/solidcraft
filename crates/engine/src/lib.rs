@@ -3169,16 +3169,18 @@ impl Session {
             Some((entry.world.as_ref().ok().cloned(), entry.placed.clone()))
         });
         let Some((old_world, placed)) = stale else { return };
-        let keep_ids = self.model.held_solid_ids();
+        let held_sources = self.model.held_solid_ids();
+        let mut keep_ids = held_sources.clone();
+        if let Ok(placed_guard) = placed.lock() {
+            placed_guard.retain_reusable_ids(&held_sources, &mut keep_ids);
+            placed_guard.release_superseded(&keep_ids);
+        }
         if let Some(world) = old_world {
             for b in &world.bodies {
                 if !keep_ids.contains(&b.body.solid_id()) {
                     b.body.release_kernel_form();
                 }
             }
-        }
-        if let Ok(placed) = placed.lock() {
-            placed.release_superseded(&keep_ids);
         }
     }
 
