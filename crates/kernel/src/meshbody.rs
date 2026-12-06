@@ -355,12 +355,16 @@ impl Body {
     /// Build from the packed coordinates, corner normals and fan diagonals stored in a design:
     /// `fan_diagonals` are two vertex indices per diagonal, the sides a polygon fan split added
     /// inside a face (an OBJ's `f` with more than three corners). Empty when the source had none.
+    /// An odd count is refused: a half diagonal would be silently dropped.
     pub fn from_packed_mesh_with_fan_diagonals(
         positions: &[[f64; 3]],
         triangles: &[[u32; 3]],
         normals: &[[f64; 9]],
         fan_diagonals: &[u32],
     ) -> Result<Self> {
+        if !fan_diagonals.len().is_multiple_of(2) {
+            return Err(KernelError::Invalid("fan diagonals must be pairs of vertex indices".into()));
+        }
         let positions = positions.iter().copied().map(Vec3::from);
         let normals = normals.iter().map(|&[ax, ay, az, bx, by, bz, cx, cy, cz]| [[ax, ay, az], [bx, by, bz], [cx, cy, cz]].map(Vec3::from));
         build_mesh(positions, triangles, normals, fan_diagonals.as_chunks::<2>().0)

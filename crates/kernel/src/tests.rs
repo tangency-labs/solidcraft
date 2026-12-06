@@ -1496,6 +1496,19 @@ fn fan_diagonals_travel_with_their_vertices_through_welding_and_a_move() {
 }
 
 #[test]
+fn a_packed_mesh_refuses_a_half_fan_diagonal() {
+    // The packed form stores the diagonals flat; an odd count leaves a half pair no consumer
+    // could read, so it is refused instead of silently dropped (#26924).
+    let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
+    let triangles = [[0, 1, 2], [0, 2, 3]];
+    let err = crate::Body::from_packed_mesh_with_fan_diagonals(&positions, &triangles, &[], &[0, 2, 1]).unwrap_err();
+    assert!(matches!(err, crate::KernelError::Invalid(_)), "{err}");
+    // An even count still builds, pairs and all.
+    let body = crate::Body::from_packed_mesh_with_fan_diagonals(&positions, &triangles, &[], &[0, 2]).unwrap();
+    assert_eq!(body.fan_diagonals().unwrap(), &[[0, 2]]);
+}
+
+#[test]
 fn mesh_winding_cannot_close_a_nonorientable_surface() {
     // Six-vertex projective plane. Each side belongs to two triangles, but their
     // directions cannot all be made opposite in one consistent winding.
