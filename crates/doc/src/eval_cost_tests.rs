@@ -66,6 +66,8 @@ pub(crate) struct Counts {
     pub run_on_probes: usize,
     /// Bodies a hole moved into its own frame to measure their box there ([`super::hole_run_on`]).
     pub run_on_frames: usize,
+    /// Kernel intersection booleans run by [`super::hole_run_on_clearing`].
+    pub run_on_intersects: usize,
     pub tight_boxes: usize,
     pub blends: usize,
     pub fit_searches: usize,
@@ -117,6 +119,7 @@ thread_local! {
             hole_tools: 0,
             run_on_probes: 0,
             run_on_frames: 0,
+            run_on_intersects: 0,
             tight_boxes: 0,
             blends: 0,
             fit_searches: 0,
@@ -226,6 +229,7 @@ pub(crate) fn add(delta: Counts) {
         hole_tools,
         run_on_probes,
         run_on_frames,
+        run_on_intersects,
         tight_boxes,
         blends,
         fit_searches,
@@ -268,6 +272,7 @@ pub(crate) fn add(delta: Counts) {
         c.hole_tools += hole_tools;
         c.run_on_probes += run_on_probes;
         c.run_on_frames += run_on_frames;
+        c.run_on_intersects += run_on_intersects;
         c.tight_boxes += tight_boxes;
         c.blends += blends;
         c.fit_searches += fit_searches;
@@ -559,6 +564,53 @@ fn deleting_an_imported_component_reuses_only_matching_pinned_slots() {
         let expected = if change_source { "small" } else { "new" };
         assert_eq!(model.state().bodies[0].name, expected);
     }
+}
+
+/// An inserted assembly skips the later instances of a part it places more than once, and their
+/// slots keep the file's name for the part, the name the first instance's body has. When such
+/// instances are the file's last bodies, deleting another part of the assembly still keeps the
+/// bodies left, without reading the file again: a name stored at a skipped slot before the file's
+/// end is not one the importer keeps for a solid past it.
+#[test]
+fn deleting_a_part_keeps_an_import_whose_last_bodies_are_skipped_repeats() {
+    let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
+    let screw = kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(23.0, 3.0, 8.0)).unwrap();
+    let again = kernel::box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(33.0, 3.0, 8.0)).unwrap();
+    let step: Arc<str> = kernel::step_export(&[&plate, &screw, &again], "test").unwrap().into();
+    let components = kernel::step_import_shared(&step).unwrap().tree.clone();
+    let mut doc = Document::new("skipped repeats");
+    let kind = FeatureKind::Import { file: "station.step".into(), step, components, skip: vec![2], records: None, body_index: None };
+    let id = doc.add_feature(kind, Some("Station")).unwrap();
+    doc.feature_mut(id).unwrap().body_names = vec!["plate".into(), "screw".into(), "screw".into()];
+    let names = |m: &Model| m.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let mut model = Model::new();
+    let (_, work) = measure(|| model.evaluate(&doc));
+    assert_eq!(work.imports_read, 1);
+    assert_eq!(names(&model), ["plate", "screw"]);
+    // An evaluation that reads no file keeps what the file had for the next.
+    let (_, work) = measure(|| model.evaluate(&doc));
+    assert_eq!(work.imports_read, 0);
+    let before = model.state();
+    // The plate's part deleted: its slot is skipped as well.
+    let FeatureKind::Import { skip, .. } = &mut doc.features[0].kind else { panic!("expected the STEP import") };
+    *skip = vec![0, 2];
+    let (_, work) = measure(|| model.evaluate(&doc));
+    assert_eq!(work.imports_read, 0, "the screw is kept, and the file is not read again: {work:?}");
+    assert_eq!(names(&model), ["screw"]);
+    let state = model.state();
+    let kept = state.body("screw").unwrap();
+    assert!(kept.body.same(&before.body("screw").unwrap().body));
+    // As reading the file again makes it.
+    let mut fresh = Model::new();
+    let (_, work) = measure(|| fresh.evaluate(&doc));
+    assert_eq!(work.imports_read, 1);
+    assert_eq!(names(&fresh), ["screw"]);
+    let reference = fresh.state();
+    let read = reference.body("screw").unwrap();
+    assert_eq!(kept.body.exact_bounds().unwrap(), read.body.exact_bounds().unwrap());
+    assert!((kept.body.volume_at(1e-3).unwrap() - read.body.volume_at(1e-3).unwrap()).abs() < 1e-9);
+    assert_eq!(kept.key, read.key);
+    assert_eq!(crate::naming::face_names(kept), crate::naming::face_names(read));
 }
 
 fn line_sketch(plane: PlaneRef, to: Vec2) -> FeatureKind {
@@ -13134,4 +13186,192 @@ fn bench_counterbore_hole_patterns_rect_6x6_and_circular_24() {
         seq_rect_ms / bat_rect_ms.max(0.001),
         seq_circ_ms / bat_circ_ms.max(0.001),
     );
+}
+
+/// A face-based feature with no body named applies to the nearest body to its pick, found by the
+/// distance to each body's exact box. A design of one body has only that body to choose, so no
+/// box is measured: the box of a body whose rounded edge a notch cuts through took 15 s of the
+/// 16 s an Offset Face took (#18294).
+#[test]
+fn a_face_feature_on_the_only_body_measures_no_box() {
+    let mut doc = Document::new("one block");
+    block(&mut doc, "A", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    let kind = FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(10.0, 10.0, 20.0))], distance: "5".into(), body: None };
+    let offset = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(model.result(offset).and_then(|r| r.error.clone()), None);
+    assert_eq!(work.tight_boxes, 0, "{work:?}");
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert!((kernel::measure(&st.bodies[0].body).unwrap().volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
+}
+
+/// Filleted 80 x 60 x 8 plate (`R = 4` on the 4 vertical corners), optionally with joined
+/// cylindrical lugs (`radius = 5`, `height = 12` standing on `z = 8` at `lug_centers`), then a
+/// counterbored through hole (`d = 4`, `cb_d = 8`, `cb_depth = 2.5`) at `(20, 20, 8)` in a 2 x 2
+/// rectangular pattern (`15 x 20` pitch). Returns the document before adding the hole/pattern and
+/// a closure that appends them so tests can isolate the hole + pattern evaluation cost (#2974).
+fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
+    let mut doc = Document::new("cbore-lugs-2974");
+    block(&mut doc, "Plate", Vec3::ZERO, [80.0, 60.0, 8.0]);
+    let fillet = FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: vec![
+            Position(Vec3::new(0.0, 0.0, 4.0)),
+            Position(Vec3::new(80.0, 0.0, 4.0)),
+            Position(Vec3::new(80.0, 60.0, 4.0)),
+            Position(Vec3::new(0.0, 60.0, 4.0)),
+        ],
+        radius: "4".into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: false,
+        edge_radii: Vec::new(),
+    };
+    doc.add_feature(fillet, Some("CornerFillets")).unwrap();
+    for (idx, &[x, y]) in lug_centers.iter().enumerate() {
+        let lug = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(x, y, 8.0)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "5".into(),
+            height: "12".into(),
+            operation: Operation::Join,
+            references: Vec::new(),
+        };
+        doc.add_feature(lug, Some(&format!("Lug{}", idx + 1))).unwrap();
+    }
+    doc
+}
+
+fn add_cbore_pattern(doc: &mut Document) -> (u64, u64) {
+    let hole: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole",
+        "position": [20, 20, 8],
+        "direction": [0, 0, -1],
+        "diameter": "4",
+        "hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "2.5"},
+    }))
+    .unwrap();
+    let hole_id = doc.add_feature(hole, Some("CboreHole")).unwrap();
+    let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern",
+        "features": [hole_id],
+        "pattern": {
+            "type": "rectangular",
+            "dir1": [1, 0, 0], "count1": "2", "spacing1": "15",
+            "dir2": [0, 1, 0], "count2": "2", "spacing2": "20",
+        },
+    }))
+    .unwrap();
+    let pattern_id = doc.add_feature(pattern, Some("CborePattern")).unwrap();
+    (hole_id, pattern_id)
+}
+
+/// A 2 x 2 counterbored hole pattern on a filleted plate keeps the same fast-path when two
+/// non-intersecting cylindrical lugs stand 15+ mm away on the same body (#2974): per-face run-on
+/// clearance skips `hole_run_on_clearing`'s 3D `Intersect` booleans (`run_on_intersects == 0`),
+/// disjoint-component layer batching cuts the 3 pattern copies in 2 batched cuts instead of 6,
+/// and a lug that *does* intersect a hole's run-on column still runs the exact boolean and keeps
+/// its overhanging material protected.
+#[test]
+fn counterbored_hole_pattern_with_distant_cylindrical_lugs_skips_run_on_intersects() {
+    use std::f64::consts::PI;
+
+    let filleted_plate_vol = 80.0 * 60.0 * 8.0 - 4.0 * 8.0 * 16.0 * (1.0 - PI / 4.0);
+    let one_cbore_vol = PI * (2.0 * 2.0 * 8.0 + (4.0 * 4.0 - 2.0 * 2.0) * 2.5);
+    let one_lug_vol = PI * 5.0 * 5.0 * 12.0;
+
+    // 1. Baseline: filleted plate without lugs.
+    let mut doc_plain = filleted_plate_with_lugs(&[]);
+    let mut model_plain = Model::new();
+    model_plain.evaluate(&doc_plain);
+    assert!(model_plain.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model_plain.results);
+    add_cbore_pattern(&mut doc_plain);
+    let work_plain = counted(|| model_plain.evaluate(&doc_plain));
+    assert!(model_plain.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model_plain.results);
+    let state_plain = model_plain.state();
+    let body_plain = &state_plain.body("Plate").unwrap().body;
+    let vol_plain = kernel::measure(body_plain).unwrap().volume;
+    let expect_plain = filleted_plate_vol - 4.0 * one_cbore_vol;
+    assert!((vol_plain - expect_plain).abs() < 1e-4 * expect_plain, "plain vol {vol_plain} vs {expect_plain}");
+    assert_eq!(body_plain.shell_count(), 1);
+    assert_eq!(body_plain.material_region_count(), 1);
+    assert_eq!(work_plain.run_on_intersects, 0, "{work_plain:?}");
+
+    // 2. Same filleted plate with two non-intersecting cylindrical lugs 15+ mm away.
+    let mut doc_lugs = filleted_plate_with_lugs(&[[65.0, 15.0], [65.0, 45.0]]);
+    let mut model_lugs = Model::new();
+    model_lugs.evaluate(&doc_lugs);
+    assert!(model_lugs.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model_lugs.results);
+    add_cbore_pattern(&mut doc_lugs);
+    let work_lugs = counted(|| model_lugs.evaluate(&doc_lugs));
+    assert!(model_lugs.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model_lugs.results);
+    let state_lugs = model_lugs.state();
+    let body_lugs = &state_lugs.body("Plate").unwrap().body;
+    let vol_lugs = kernel::measure(body_lugs).unwrap().volume;
+    let expect_lugs = expect_plain + 2.0 * one_lug_vol;
+    assert!((vol_lugs - expect_lugs).abs() < 1e-4 * expect_lugs, "lugged vol {vol_lugs} vs {expect_lugs}");
+    assert_eq!(body_lugs.face_count(), body_plain.face_count() + 4, "two lugs add 2 walls + 2 top caps");
+    assert_eq!(body_lugs.shell_count(), 1);
+    assert_eq!(body_lugs.material_region_count(), 1);
+    assert_eq!(work_lugs.run_on_intersects, 0, "distant lugs must not trigger run-on intersects: {work_lugs:?}");
+    assert_eq!(work_lugs.cut_tools, work_plain.cut_tools, "{work_lugs:?}");
+
+    // 3. Intersecting lug: lug at (42, 20) (r = 5, x in [37, 47]) overlaps the counterbore rim
+    // (r = 4, x in [31, 39]) of hole copy (35, 20) while leaving its axis on the plate top.
+    let mut doc_hit = filleted_plate_with_lugs(&[[42.0, 20.0]]);
+    let mut model_hit = Model::new();
+    model_hit.evaluate(&doc_hit);
+    assert!(model_hit.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model_hit.results);
+    add_cbore_pattern(&mut doc_hit);
+    let work_hit = counted(|| model_hit.evaluate(&doc_hit));
+    assert!(model_hit.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model_hit.results);
+    let state_hit = model_hit.state();
+    let body_hit = &state_hit.body("Plate").unwrap().body;
+    assert!(work_hit.run_on_intersects >= 1, "intersecting lug must run exact run-on intersect: {work_hit:?}");
+    // The overhanging lug material above z = 8 where the cbore rim overlaps it stays intact.
+    assert_eq!(body_hit.classify_point(Vec3::new(38.0, 20.0, 8.5)).unwrap(), kernel::PointClass::Inside);
+    // The counterbored hole itself is still drilled through the plate below z = 8.
+    assert_eq!(body_hit.classify_point(Vec3::new(35.0, 20.0, 4.0)).unwrap(), kernel::PointClass::Outside);
+    let vol_hit = kernel::measure(body_hit).unwrap().volume;
+    let expect_hit = expect_plain + one_lug_vol;
+    assert!((vol_hit - expect_hit).abs() < 1e-4 * expect_hit, "intersecting lug vol {vol_hit} vs {expect_hit}");
+}
+
+/// A+B benchmark for #2974: compares `boolean_ms` and total elapsed ms of a 2 x 2 counterbored
+/// hole pattern on a filleted plate without vs with two non-intersecting cylindrical lugs 15+ mm
+/// away on the same body. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn bench_2974_counterbored_hole_pattern_with_distant_cylinders() {
+    let run_case = |label: &str, lugs: &[[f64; 2]]| -> (f64, f64, Counts) {
+        let mut doc = filleted_plate_with_lugs(lugs);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{label}: {:?}", model.results);
+        add_cbore_pattern(&mut doc);
+        let t0 = std::time::Instant::now();
+        let (work, ktimes) = kernel::profile::capture(|| counted(|| model.evaluate(&doc)));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{label}: {:?}", model.results);
+        println!(
+            "[#2974] {label}: elapsed_ms={elapsed_ms:.2}, boolean_ms={:.2}, tessellate_ms={:.2}, run_on_intersects={}, cut_tools={}",
+            ktimes.boolean_ms, ktimes.tessellate_ms, work.run_on_intersects, work.cut_tools
+        );
+        (elapsed_ms, ktimes.boolean_ms, work)
+    };
+
+    let (plain_ms, plain_bool_ms, plain_work) = run_case("A_plate_no_lugs", &[]);
+    let (lugs_ms, lugs_bool_ms, lugs_work) = run_case("B_plate_with_2_lugs", &[[65.0, 15.0], [65.0, 45.0]]);
+    let ratio_bool = if plain_bool_ms > 0.0 { lugs_bool_ms / plain_bool_ms } else { 1.0 };
+    let ratio_total = if plain_ms > 0.0 { lugs_ms / plain_ms } else { 1.0 };
+    println!("[#2974] ratio (B / A): boolean_ms={ratio_bool:.2}x, elapsed_ms={ratio_total:.2}x");
+    assert_eq!(plain_work.run_on_intersects, 0);
+    assert_eq!(lugs_work.run_on_intersects, 0);
+    assert_eq!(lugs_work.cut_tools, plain_work.cut_tools);
 }

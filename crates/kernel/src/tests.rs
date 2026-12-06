@@ -3908,6 +3908,181 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     }
 }
 
+/// Two tubes of radius 40 mitred at a right angle on the plane x + z = 80 meet along an ellipse,
+/// smooth all round, that is concave on the inside of the bend (x > 0) and convex on the outside
+/// (x < 0). At (0, ±40, 80) the tubes are tangent: there the ellipse is two edges to the user,
+/// each half gathered whole, so a blend can take either on its own. Each tube is revolved from
+/// a profile lying where its seam is to be, the upright's through (0, 40, 80) and the level
+/// one's through (0, -40, 80), so the ellipse has its vertices at the tangent points (as a part
+/// another CAD made may have them) and each half ends on a seam.
+#[test]
+fn a_mitred_elbows_seam_is_two_edges_where_its_tubes_are_tangent() {
+    let rect = |u0: f64, u1: f64, v0: f64, v1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
+        holes: vec![],
+    };
+    // About the z axis, the profile on the y/z plane at y in [0, 40]: the seam at (0, 40, z).
+    let up = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let upright = revolve(&up, &[rect(0.0, 40.0, 0.0, 120.0)], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    // About the line y = 0, z = 80 along x, the profile on z = 80 at y in [-40, 0]: the seam at
+    // (x, -40, 80).
+    let flat = Plane { origin: Vec3::new(0.0, 0.0, 80.0), x: Vec3::X, y: -Vec3::Y };
+    let level = revolve(&flat, &[rect(-40.0, 80.0, 0.0, 40.0)], Vec2::ZERO, Vec2::X, 2.0 * PI).unwrap().pop().unwrap();
+    // The side x + z >= 80, past both tubes.
+    let outline = Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
+            Seg2::Line { a: Vec2::new(90.0, -10.0), b: Vec2::new(90.0, 130.0) },
+            Seg2::Line { a: Vec2::new(90.0, 130.0), b: Vec2::new(-50.0, 130.0) },
+        ],
+    };
+    let plane = Plane { y: Vec3::Z, ..Plane::XZ };
+    let beyond = extrude(&plane, &[Region2 { outer: outline, holes: vec![] }], -60.0, 60.0).unwrap().pop().unwrap();
+    let low = boolean(&upright, &beyond, BoolOp::Cut).unwrap().unwrap();
+    let high = boolean(&level, &beyond, BoolOp::Intersect).unwrap().unwrap();
+    let elbow = boolean(&low, &high, BoolOp::Union).unwrap().unwrap();
+    assert!(elbow.validity().is_empty(), "{:?}", elbow.validity());
+    let r = elbow.record();
+    let mitre: Vec<usize> =
+        (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
+    assert!(mitre.len() >= 2, "{mitre:?}");
+    let mut halves = std::collections::BTreeSet::new();
+    for &e in &mitre {
+        let whole = whole_edge(&elbow, e);
+        let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(r, *w as u32)).collect();
+        assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "piece {e} gathers {whole:?} past a tangent point");
+        halves.insert(whole);
+    }
+    assert_eq!(halves.len(), 2, "{halves:?}");
+    // A blend's tangent chain from either half stays on that half.
+    let s = 40.0 * 0.5f64.sqrt();
+    for pick in [Vec3::new(40.0, 0.0, 40.0), Vec3::new(-s, s, 80.0 + s)] {
+        let chain = tangent_chain_edges(&elbow, &[pick]).unwrap();
+        let pts: Vec<Vec3> = chain.iter().flat_map(|w| crate::heal::edge_points(r, *w as u32)).collect();
+        assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "the chain from {pick:?} is {chain:?}");
+    }
+    // The tangent points stay vertices.
+    let joins: Vec<Vec3> = running_on_vertices(&elbow).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
+}
+
+/// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
+/// each as `upright` and `level` give them, joined.
+fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+    let outline = Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
+            Seg2::Line { a: Vec2::new(90.0, -10.0), b: Vec2::new(90.0, 130.0) },
+            Seg2::Line { a: Vec2::new(90.0, 130.0), b: Vec2::new(-50.0, 130.0) },
+        ],
+    };
+    let plane = Plane { y: Vec3::Z, ..Plane::XZ };
+    let beyond = extrude(&plane, &[Region2 { outer: outline, holes: vec![] }], -60.0, 60.0).unwrap().pop().unwrap();
+    let low = boolean(upright, &beyond, BoolOp::Cut).unwrap().unwrap();
+    let high = boolean(level, &beyond, BoolOp::Intersect).unwrap().unwrap();
+    boolean(&low, &high, BoolOp::Union).unwrap().unwrap()
+}
+
+/// A mitred elbow's ellipse is cut where its tubes are tangent, at (0, ±40, 80), however the
+/// tubes were made: from cylinders, whose seams cut the ellipse elsewhere and whose join leaves
+/// another vertex on it, or revolved with each tube's seam at one of those points. Each half,
+/// rounded or chamfered alone or with the other in one blend, is one face (the tubes' seams
+/// turned through one end of the half, its pieces joined), and Delete Face takes each off,
+/// both together giving back the elbow.
+#[test]
+fn a_mitred_elbows_halves_are_blended_and_deleted_as_one_face_each() {
+    let rect = |u0: f64, u1: f64, v0: f64, v1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
+        holes: vec![],
+    };
+    let up = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let flat = Plane { origin: Vec3::new(0.0, 0.0, 80.0), x: Vec3::X, y: -Vec3::Y };
+    let elbows = [
+        (
+            "cylinders",
+            mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap()),
+        ),
+        (
+            "seams at the tangent points",
+            mitred_elbow(
+                &revolve(&up, &[rect(0.0, 40.0, 0.0, 120.0)], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap(),
+                &revolve(&flat, &[rect(-40.0, 80.0, 0.0, 40.0)], Vec2::ZERO, Vec2::X, 2.0 * PI).unwrap().pop().unwrap(),
+            ),
+        ),
+    ];
+    for (name, elbow) in &elbows {
+        assert!(elbow.validity().is_empty(), "{name}: {:?}", elbow.validity());
+        let r = elbow.record();
+        let mitre: Vec<usize> =
+            (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
+        // vertices at both tangent points
+        for y in [40.0, -40.0] {
+            let tip = Vec3::new(0.0, y, 80.0);
+            assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "{name}: no vertex at {tip:?}");
+        }
+        let mids: Vec<Vec3> = mitre.iter().map(|&e| crate::heal::edge_points(r, e as u32)[2]).collect();
+        let volume = measure(elbow).unwrap().volume;
+        for size in [5.0, 12.0] {
+            for (what, picks, rounds) in [
+                ("inner", mids.iter().copied().filter(|p| p.x > 1e-6).collect::<Vec<_>>(), 1),
+                ("outer", mids.iter().copied().filter(|p| p.x < -1e-6).collect(), 1),
+                ("both", mids.clone(), 2),
+            ] {
+                for (kind, blended) in [("fillet", fillet(elbow, &picks, size)), ("chamfer", chamfer(elbow, &picks, size / 2.0))] {
+                    let at = format!("{name}, {what} {kind} of {size}");
+                    let b = blended.unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert!(b.validity().is_empty(), "{at}: {:?}", b.validity());
+                    let made: Vec<usize> = b
+                        .history()
+                        .unwrap_or_else(|| panic!("{at}: no history"))
+                        .faces
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.change == crate::history::Change::Generated)
+                        .map(|(i, _)| i)
+                        .collect();
+                    assert_eq!(made.len(), rounds, "{at}: {made:?}");
+                    for f in &made {
+                        let healed = delete_faces(&b, &[*f]).unwrap_or_else(|e| panic!("{at}, deleting face {f}: {e}"));
+                        assert!(healed.validity().is_empty(), "{at}, deleting face {f}: {:?}", healed.validity());
+                    }
+                    let healed = delete_faces(&b, &made).unwrap_or_else(|e| panic!("{at}, deleting all: {e}"));
+                    let got = measure(&healed).unwrap().volume;
+                    assert!(rel(got, volume) < 1e-6, "{at}, deleting all: volume {got}, the elbow's {volume}");
+                }
+            }
+        }
+    }
+}
+
+/// A round built fast and not proved stays unchecked through a boolean whose result has its
+/// edges cut where their crease turns over (a mitre between two tubes): the cut rebuilds the
+/// body, and the faces' certainty goes with them.
+#[test]
+fn a_crease_cut_keeps_an_operands_unchecked_round_unchecked() {
+    use crate::rigor::{Rigor, with_rigor};
+    // a tee low down on the upright tube, its quartic edge rounded fast
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap();
+    let arm = cylinder(Vec3::new(0.0, 0.0, 20.0), Vec3::Y, 15.0, 70.0).unwrap();
+    let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+    let level = cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap();
+    let (upright, elbow) = with_rigor(Rigor::Fast, || {
+        let upright = fillet(&tee, &[Vec3::new(0.0, 40.0, 35.0)], 2.0).unwrap();
+        let elbow = mitred_elbow(&upright, &level);
+        (upright, elbow)
+    });
+    assert!(!upright.unchecked_faces().is_empty(), "the round comes back unchecked");
+    let r = elbow.record();
+    for y in [40.0, -40.0] {
+        let tip = Vec3::new(0.0, y, 80.0);
+        assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "the mitre's edge is cut at {tip:?}");
+    }
+    let unchecked = elbow.unchecked_faces();
+    assert_eq!(unchecked.len(), upright.unchecked_faces().len(), "the round's faces stay unchecked: {unchecked:?}");
+    let blends = crate::rigor::blend_face_indices(r);
+    assert!(unchecked.iter().all(|f| blends.contains(f)), "unchecked {unchecked:?}, blend faces {blends:?}");
+}
+
 /// A round larger than a narrow concave round on its tangent chain is refused at once, naming
 /// that round's radius. A stem whose outline has three slight inward kinks (3, 5 and 9 degrees
 /// where its arcs meet) is joined into a bulged bar and its six corners are rounded at 2: at the

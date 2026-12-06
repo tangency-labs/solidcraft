@@ -879,6 +879,17 @@ fn rgba(c: Rgb) -> [u8; 4] {
 }
 
 pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
+    let mut b = body_scene_bounds(app);
+    // The routes the frame draws share the scene's depth range, so the projection's clip
+    // planes do not cut a route that reaches past the bodies. Product views draw none.
+    b = b.union(&route_bounds(app));
+    b
+}
+
+/// The scene without the route lines: the box picking tolerances and the zoom floor come
+/// from, at the scale of the drawn geometry. A route reaching far past the bodies must not
+/// loosen picking or keep the camera from closing in on them.
+pub(crate) fn body_scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     let mut b = model_bounds(app);
     if !app.preview.bounds.is_empty() {
         b = b.union(&app.preview.bounds);
@@ -887,6 +898,17 @@ pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     let (_, failed) = failed_sketches(app);
     if !failed.is_empty() {
         b = b.union(&failed);
+    }
+    b
+}
+
+/// The box of the route lines the frame draws. Empty in product views, which draw none.
+fn route_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
+    let mut b = solidcraft_engine::geom::Aabb3::EMPTY;
+    for (_, points) in shown_route_lines(app).iter() {
+        for p in points {
+            b.add(*p);
+        }
     }
     b
 }
@@ -901,13 +923,13 @@ fn ao_radius(app: &SolveApp) -> f32 {
 /// How close a perspective eye may come to the target: a small fraction of the scene, so zoom-in
 /// slows there instead of collapsing the view (#16628).
 pub(crate) fn min_zoom_distance(app: &SolveApp) -> f64 {
-    let b = scene_bounds(app);
+    let b = body_scene_bounds(app);
     let r = if b.is_empty() || !b.diagonal().is_finite() { 50.0 } else { b.diagonal() * 0.5 };
     (r * 0.02).clamp(1e-3, 1e6)
 }
 
 pub fn scene_radius(app: &SolveApp) -> f64 {
-    let b = scene_bounds(app);
+    let b = body_scene_bounds(app);
     let r = if b.is_empty() { 50.0 } else { b.diagonal() * 0.5 + b.center().dist(app.cam.target) };
     r.max(app.cam.half_height() * 2.0).max(10.0)
 }
@@ -929,7 +951,7 @@ pub(crate) fn pick_slack(size: f64) -> f64 {
 /// The slack for the whole scene, for picks that belong to no one body (a sketch profile or a
 /// plane against the face it lies on).
 pub(crate) fn scene_pick_slack(app: &SolveApp) -> f64 {
-    let b = scene_bounds(app);
+    let b = body_scene_bounds(app);
     pick_slack(if b.is_empty() { 100.0 } else { b.diagonal() })
 }
 
@@ -5606,13 +5628,6 @@ pub fn model_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     }
     for point in crate::sketch_attachment_ui::guide_lines(app).into_iter().flatten() {
         b.add(point);
-    }
-    // The routes the frame draws share the scene's depth range, so the projection's clip
-    // planes do not cut a route that reaches past the bodies. Product views draw none.
-    for (_, points) in shown_route_lines(app).iter() {
-        for p in points {
-            b.add(*p);
-        }
     }
     b
 }
@@ -14385,7 +14400,8 @@ mod tests {
 
     /// The scene's depth range reaches the routes the frame draws: a healthy route far from
     /// the bodies is inside the projection's clip planes, not cut off at the bodies' own far
-    /// plane.
+    /// plane. The picking tolerances and the zoom floor stay at the bodies' scale, so a
+    /// distant route loosens neither.
     #[test]
     fn the_projection_reaches_a_route_far_from_the_bodies() {
         let mut h = crate::scenario::Harness::new();
@@ -14400,6 +14416,8 @@ mod tests {
         assert!(bounds.min.z <= -10000.0, "the scene's depth range reaches the route: {bounds:?}");
         let (_, far) = h.app.cam.clip_bounds(&solidcraft_engine::render::view_bounds(&bounds));
         assert!(far > 10200.0, "the far plane lies beyond the route: {far}");
+        assert!(scene_radius(&h.app) < 500.0, "the pick radius stays at the bodies' scale: {}", scene_radius(&h.app));
+        assert!(min_zoom_distance(&h.app) < 1.0, "the zoom floor stays at the bodies' scale: {}", min_zoom_distance(&h.app));
     }
 
     #[test]
