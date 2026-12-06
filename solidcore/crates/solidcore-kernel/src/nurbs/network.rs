@@ -1777,12 +1777,12 @@ struct Miss {
 /// it, as on equal spans at `K`: the misfit beside a jump of a derivative depends on the spans
 /// on both sides, and a coarser neighbour makes it larger. A coarser neighbour is split with
 /// it instead, and the miss is judged in a later round. A miss that is judged refuses the
-/// network instead of splitting when
-/// - it is an end span where the curve leans out of a conditioned face by more than its fit
-///   takes there, `LEAN_PEAK h |d1| sin θ` past the tolerance ([`LEAN_PEAK`]): a lean's misfit
-///   falls with `h`, so splitting would build a lean that equal spans refused. It is refused
-///   as leaning where that allowance is at least the misfit past the tolerance, as not fitted
-///   where it is not;
+/// network instead of splitting under the conditions below.
+///
+/// A leaning end whose slope error accounts for the miss is split instead, down to the
+/// numerical floors below: its error is at most `LEAN_PEAK h |d1| sin θ`, so narrowing
+/// the span compensates for an increased tangent strength without widening the tolerance.
+///
 /// - half the target's polyline through the span's ends and its quarter points is shorter than
 ///   `L* = tol / (2 · 0.0766 sin(TANGENT_TOL / 2))` (about 746 tol). A kink of angle `θ` at a
 ///   break of equal spans leaves `2 · 0.0766 · L sin(θ/2)` in a span of length `L`
@@ -2034,27 +2034,14 @@ fn fit_direction(
             let tg = targets
                 .get_mut(ti)
                 .ok_or_else(|| internal("a target index"))?;
-            if let (Fitted::Curve(curve), Some(l)) =
-                (tg.what, end.and_then(|e| tg.lean.get(e).copied().flatten()))
-            {
-                let allowance = LEAN_PEAK * h * l.slope;
-                if allowance > tg.tol {
-                    // named as the cause only where it accounts for the misfit past the
-                    // tolerance, as for the worst misfit
-                    return refuse(if allowance >= off - tg.tol {
-                        NetworkSurfaceRefusal::LeansOffFace {
-                            curve,
-                            boundary: l.boundary,
-                            degrees: l.degrees,
-                            strength: l.strength,
-                        }
-                    } else {
-                        NetworkSurfaceRefusal::NotFitted {
-                            what: tg.what,
-                            off,
-                            joint: named(tg.joint),
-                        }
-                    });
+            if let Some(l) = end.and_then(|e| tg.lean.get(e).copied().flatten()) {
+                // The end derivative differs from the curve by l.slope. Its cubic error
+                // is bounded by LEAN_PEAK * h * l.slope, so halving h reduces the error
+                // even when strength increases the slope. Grade this boundary layer rather
+                // than applying the interior kink's length floor to it. Keep the numerical
+                // floors, and let the sampled fit decide when it is close enough.
+                if !floor && LEAN_PEAK * h * l.slope >= off - tg.tol {
+                    continue;
                 }
             }
             let refusal = NetworkSurfaceRefusal::NotFitted {
@@ -7027,11 +7014,8 @@ mod tests {
                 (s, c),
             )
         };
-        // 0.05°: builds. 0.5°: each curve is fitted with the crossing face's field as its end
-        // derivative, so its own tangent, 0.5° out of the other face, is a misfit at its end
-        // that no number of spans takes (as on main for a crossing curve that leans out of its
-        // face within the 1°): refused as leaning, naming the first u-curve and the first
-        // v-curve's face. Taking the curve's lean into the field is a follow-up.
+        // Graded end spans accommodate both 0.05° and 0.5°; the geometric
+        // one-degree face-compatibility limit still refuses the 5° corner.
         let (us, vs, (sa, ca)) = net(0.05);
         let s = built(us, vs);
         let (du, dv) = domain(&s);
@@ -7057,13 +7041,9 @@ mod tests {
             "{off_u:?}"
         );
         assert!(off_v.iter().all(|a| *a < 0.01), "{off_v:?}");
+        // Grading confines the 0.5° slope error to a narrower end span.
         let (us, vs, _) = net(0.5);
-        let r = refused(us, vs);
-        assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees, .. }
-                if curve == u_id(0) && boundary == v_id(0) && (degrees - 0.5).abs() < 1e-6),
-            "{r:?}"
-        );
+        built(us, vs);
         let (us, vs, _) = net(5.0);
         let r = refused(us, vs);
         assert!(
@@ -7077,12 +7057,11 @@ mod tests {
     /// [`NetworkSurfaceRefusal::LeavesFace`] refuses (#23840): the first u-curve G1 against the
     /// plane z = 0, the first v-curve a straight line rising at `θ` from it. Its fit takes the
     /// face's tangent as end derivative, a slope error of `10 sin θ` per unit, which leaves
-    /// `0.17 h · 10 sin θ` in the end span of width `h` (at least 1/512): within the 1e-5 mm
-    /// fit tolerance for 0.05° (1.4e-6 at 1/128 already), not for 0.5° (2.9e-5 at 1/512). So
-    /// 0.05° builds and 0.5° is refused as leaning, naming both curves and the angle. A curve
-    /// with a kink that meets the face tangent to it is still not fitted.
+    /// `0.17 h · 10 sin θ` in the end span of width `h`. Equal spans stopped at
+    /// 1/512 and refused 0.5°; graded end spans can narrow below that width, keeping
+    /// the same 1e-5 mm tolerance. A kink away from the end is still refused.
     #[test]
-    fn a_curve_leaning_out_of_a_face_is_refused_as_leaning() {
+    fn a_curve_leaning_out_of_a_face_is_fitted_by_grading() {
         let net = |theta: f64, kink: f64| {
             let rise = 10.0 * det::tan(theta.to_radians());
             let u0 = NetworkCurve {
@@ -7102,14 +7081,12 @@ mod tests {
         };
         let (us, vs) = net(0.05, 0.0);
         built(us, vs);
-        let (us, vs) = net(0.5, 0.0);
-        let r = refused(us, vs);
-        assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees, strength }
-                if curve == v_id(0) && boundary == u_id(0) && (degrees - 0.5).abs() < 1e-3
-                    && strength == 1.0),
-            "{r:?}"
-        );
+        // At 0.5°, h < tol / (LEAN_PEAK * 10 tan(0.5°)) suffices:
+        // about 5.7e-4 for tol = 1e-5, attainable by graded end spans.
+        for theta in [0.2, 0.5, 0.9] {
+            let (us, vs) = net(theta, 0.0);
+            built(us, vs);
+        }
         let (us, vs) = net(0.0, 6.0);
         let r = refused(us, vs);
         assert!(
@@ -8072,20 +8049,18 @@ mod tests {
         }
     }
 
-    /// A lean that builds at strength 1 can be refused above 1 (#24168 review): the slope error
+    /// A lean that builds at strength 1 also builds at strengths from 0.1 to 3: the slope error
     /// of the leaning curve's fit is its speed at the crossing times `sin θ`, and the strength
-    /// scales that speed. The refusal carries the strength, so the message can offer lowering
-    /// it. [`a_curve_leaning_out_of_a_face_is_refused_as_leaning`]'s network at 0.15°.
+    /// scales that speed. Grading narrows the end span until its error is within tolerance.
     #[test]
-    fn a_lean_refused_above_strength_one_carries_the_strength() {
-        let net = |sigma: f64| {
-            let theta: f64 = 0.15;
+    fn a_lean_builds_independently_of_tangent_strength() {
+        let net = |sigma: f64, theta: f64, continuity| {
             let rise = 10.0 * det::tan(theta.to_radians());
             let u0 = strong(
                 NetworkCurve {
                     curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
                     condition: Some(Condition::new(
-                        Continuity::G1,
+                        continuity,
                         Box::new(Plane) as Box<dyn CrossFace>,
                     )),
                 },
@@ -8099,17 +8074,15 @@ mod tests {
                 ],
             )
         };
-        for sigma in [0.5, 1.0] {
-            let (us, vs) = net(sigma);
-            built(us, vs);
+        for continuity in [Continuity::G1, Continuity::G2] {
+            for theta in [0.1, 0.15] {
+                for step in 1..=30 {
+                    let sigma = f64::from(step) / 10.0;
+                    let (us, vs) = net(sigma, theta, continuity);
+                    built(us, vs);
+                }
+            }
         }
-        let (us, vs) = net(2.0);
-        let r = refused(us, vs);
-        assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, strength, .. }
-                if curve == v_id(0) && boundary == u_id(0) && strength == 2.0),
-            "{r:?}"
-        );
     }
 
     /// The bow profile of a 10 m hull (#24604): the cubic Bézier with control points
@@ -8776,12 +8749,9 @@ mod tests {
 
     /// A lean is named as the cause of a late miss only where it accounts for it (#24605
     /// review). A line rising at 0.5° from a G1 face, fitted with the face's tangent as its
-    /// end derivative ([`a_curve_leaning_out_of_a_face_is_refused_as_leaning`]'s v-curve, as
-    /// the fit of one direction sees it): its end span's misfit at the last level of equal
-    /// spans is the lean's, within `LEAN_PEAK h |d1| sin θ`, and it is refused as leaning. The
-    /// same line with an undeclared 5° kink 0.01 mm from the face, inside that end span: the
-    /// lean still forbids splitting it, but the misfit there is the kink's, several times the
-    /// lean's allowance, and it is refused as not fitted.
+    /// end derivative: grading fits the slope mismatch within tolerance. The same line
+    /// with an undeclared 5° kink 0.01 mm from the face still refuses: the kink's
+    /// error exceeds the lean allowance, so it is subject to the interior length floor.
     #[test]
     fn a_lean_is_named_only_where_it_accounts_for_the_misfit() {
         let lean = Lean {
@@ -8811,10 +8781,7 @@ mod tests {
             fit_direction(&Kernel::default(), &[0.0, 1.0], [1, 0], &mut targets).map(|_| "fitted")
         };
         let r = fitted(0.0);
-        assert!(
-            matches!(r, Err(Stop::Refused(NetworkSurfaceRefusal::LeansOffFace { curve, .. })) if curve == v_id(0)),
-            "{r:?}"
-        );
+        assert!(r.is_ok(), "{r:?}");
         let r = fitted(kink);
         assert!(
             matches!(
