@@ -18331,6 +18331,7 @@ mod tests {
             triangles: [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
             color: Some([0.8, 0.3, 0.1]),
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         }];
         let id = doc.add_feature(FeatureKind::MeshImport { file: "small.stl".into(), meshes }, Some("Mesh")).unwrap();
         doc.feature_mut(id).unwrap().component = component;
@@ -18402,6 +18403,7 @@ mod tests {
                 triangles: triangles.clone(),
                 color: None,
                 corner_normals: normal.map_or_else(Default::default, |n| [n.x, n.y, n.z].repeat(triangles.len()).into()),
+                fan_diagonals: Default::default(),
             })
             .collect();
         doc.add_feature(FeatureKind::MeshImport { file: "grid.obj".into(), meshes }, Some("Grid")).unwrap();
@@ -18613,6 +18615,7 @@ mod tests {
             triangles: (0..u32::try_from(corners.len()).unwrap()).collect(),
             color: None,
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         }];
         doc.add_feature(FeatureKind::MeshImport { file: "grid.stl".into(), meshes }, Some("Grid")).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
@@ -18764,6 +18767,7 @@ mod tests {
             triangles: (0..u32::try_from(corners.len()).unwrap()).collect(),
             color: None,
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         }];
         doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes }, Some("Scan")).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
@@ -25481,6 +25485,7 @@ mod grid_plane_tests {
                 triangles: vec![0, 1, 2].into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             })
             .collect();
         doc.add_feature(FeatureKind::MeshImport { file: "synthetic.stl".into(), meshes }, Some("Panels")).unwrap();

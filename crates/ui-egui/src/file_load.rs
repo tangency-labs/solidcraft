@@ -3874,6 +3874,7 @@ M30
                 triangles: vec![0, 1, 2].into(),
                 color: Some([0.8, 0.2, 0.1]),
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         };
         let picture = saved_picture(preview).unwrap().picture;
@@ -3891,6 +3892,7 @@ M30
                 triangles: (0..10_000).flat_map(|_| [0, 1, 2]).collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         };
         assert!(saved_picture(preview).is_none());

@@ -586,6 +586,8 @@ fn validate_mesh(mesh: &MeshData) -> Result<()> {
         || !mesh.triangles.len().is_multiple_of(3)
         || mesh.positions.iter().any(|v| !v.is_finite() || v.abs() > 1e9)
         || mesh.triangles.iter().any(|&v| v as usize >= mesh.positions.len() / 3)
+        || !mesh.fan_diagonals.len().is_multiple_of(2)
+        || mesh.fan_diagonals.as_chunks::<2>().0.iter().any(|d| d.iter().any(|&v| v as usize >= mesh.positions.len() / 3))
         || (!mesh.corner_normals.is_empty() && mesh.triangles.len().checked_mul(3) != Some(mesh.corner_normals.len()))
         || mesh.corner_normals.as_chunks::<3>().0.iter().any(|n| {
             let length = n[0].hypot(n[1]).hypot(n[2]);
@@ -981,6 +983,7 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
             triangles: Vec::new().into(),
             color: None,
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         };
         decode_mesh(data.get(offset..end).ok_or_else(|| invalid("truncated preview"))?, &mut mesh)?;
         triangles = triangles.saturating_add(mesh.triangles.len() / 3);
@@ -3623,6 +3626,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_native_cache_carries_a_mesh_bodys_fan_diagonals() {
+        use solidcraft_kernel::api::record::Vec3;
+        // A quad as two triangles with its fan diagonal marked, as an OBJ's reader marks it
+        // (#26924): a design reopened from its cache shows the same edges as before saving.
+        let body = solidcraft_kernel::mesh_body_with_fan_diagonals(
+            &[Vec3::ZERO, Vec3::new(1., 0., 0.), Vec3::new(1., 1., 0.), Vec3::new(0., 1., 0.)],
+            &[[0, 1, 2], [0, 2, 3]],
+            &[],
+            &[[0, 2]],
+        )
+        .unwrap();
+        let model = saved_model(vec![body]);
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+        let read = DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        assert_eq!(read.bodies[0].fan_diagonals().unwrap(), &[[0, 2]]);
+    }
+
     /// The model cache's manifest, written straight from the model's records (not copied into a
     /// JSON tree first), is byte for byte what writing it as a tree wrote: the same keys in the
     /// same (sorted) order, the same numbers.
@@ -4806,6 +4828,30 @@ mod tests {
         assert!(decode_mesh(&bytes[..bytes.len() - 1], &mut restored).is_err());
     }
 
+    #[test]
+    fn fan_diagonals_survive_a_design_save_and_open() {
+        // The container keeps positions, triangles and shading normals in a blob of their own and
+        // empties them in the mesh's metadata; the diagonals stay in the metadata, so a reopened
+        // design marks the same sides the reader marked (#26924).
+        let mut m = mesh();
+        m.fan_diagonals = vec![0, 1, 1, 2].into();
+        let mut doc = Document::new("marked mesh");
+        doc.add_feature(FeatureKind::MeshImport { file: "marked.obj".into(), meshes: vec![m.clone()] }, None).unwrap();
+        for bytes in [crate::write_design(&doc).unwrap(), write_design_container(&doc).unwrap()] {
+            let back = crate::read_design(&bytes).unwrap();
+            assert_eq!(back, doc);
+        }
+        // A diagonal past the mesh's vertices, or one corner short, is refused where the rest
+        // of the mesh is checked.
+        for bad in [vec![0, 99], vec![0], vec![0, 1, 2]] {
+            let mut hostile = m.clone();
+            hostile.fan_diagonals = bad.clone().into();
+            let mut doc = Document::new("hostile diagonal");
+            doc.add_feature(FeatureKind::MeshImport { file: "hostile.obj".into(), meshes: vec![hostile] }, None).unwrap();
+            assert!(write_design_container(&doc).is_err(), "{bad:?}");
+        }
+    }
+
     fn mesh() -> MeshData {
         MeshData {
             name: "Precise mesh".into(),
@@ -4813,6 +4859,7 @@ mod tests {
             triangles: vec![0, 1, 2].into(),
             color: Some([0.25, 0.5, 0.75]),
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         }
     }
 
@@ -5852,6 +5899,7 @@ mod tests {
             triangles: (0..indices).map(|i| (i % 3) as u32).collect(),
             color: None,
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         };
         let mut doc = Document::new("Large mesh");
         doc.add_feature(FeatureKind::MeshImport { file: "large.stl".into(), meshes: vec![mesh] }, None).unwrap();

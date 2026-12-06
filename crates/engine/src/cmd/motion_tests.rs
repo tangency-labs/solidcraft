@@ -3730,6 +3730,7 @@ fn route_check_names_the_mesh_body_it_cannot_measure() {
                     triangles: vec![0, 1, 2].into(),
                     color: None,
                     corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
                 }],
             },
             Some("Imported guard"),

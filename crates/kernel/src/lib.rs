@@ -444,6 +444,7 @@ pub use measure::reach_past;
 pub use measure::reaches_past_plane;
 pub use meshbody::MAX_TRIANGLES;
 pub use meshbody::mesh_body;
+pub use meshbody::mesh_body_with_fan_diagonals;
 pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
 pub use native::body_from_smlib;

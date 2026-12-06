@@ -1796,6 +1796,7 @@ fn shared_imported_mesh_inputs_keep_payload_identity_and_invalidate_replacements
                     triangles: Arc::from([0, 1, 2]),
                     color: None,
                     corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
                 }],
             },
             None,
@@ -1842,6 +1843,7 @@ fn mesh_import_reuses_the_validated_body_only_for_its_input_arrays() {
         positions: vec![0., 0., 0., 1., 0., 0., 0., 1., 0.].into(),
         triangles: vec![0, 1, 2].into(),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
         color: None,
     };
     let mut doc = Document::default();
@@ -2088,6 +2090,7 @@ fn comparing_a_copied_mesh_does_not_read_its_shared_arrays() {
         triangles: Arc::from([0, 1, 2]),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     let copy = mesh.clone();
     assert!(copy == mesh, "a copy shares the arrays and is the same mesh without reading them");
@@ -2104,6 +2107,8 @@ fn comparing_a_copied_mesh_does_not_read_its_shared_arrays() {
     assert!(equal == finite, "equal values in other arrays are the same mesh");
     let flipped = MeshData { triangles: Arc::from([0, 2, 1]), ..finite.clone() };
     assert!(flipped != finite);
+    let marked = MeshData { fan_diagonals: Arc::from([0, 1]), ..finite.clone() };
+    assert!(marked != finite, "fan diagonals are part of the mesh");
 }
 
 /// `blocks` boxes, each its own body, in component `comp`, then a cut box without targets
@@ -4289,6 +4294,7 @@ fn targeted_holes_and_their_copies_classify_only_the_plate() {
         triangles: [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     doc.add_feature(FeatureKind::MeshImport { file: "reference.stl".into(), meshes: vec![reference] }, Some("Reference")).unwrap();
     let plate = doc
@@ -4488,6 +4494,7 @@ fn imported_meshes() -> Document {
             triangles: [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
             color: Some([0.2, 0.4, 0.6]),
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         })
         .collect();
     let id = doc.add_feature(FeatureKind::MeshImport { file: "tetrahedra.stl".into(), meshes }, Some("Meshes")).unwrap();

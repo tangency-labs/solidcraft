@@ -5962,6 +5962,7 @@ fn automatic_marks_skip_mesh_bodies_and_export_sheet_successfully() {
                 positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
                 color: None,
             }],
         },
