@@ -12,7 +12,7 @@
     },
     "field": ".end<ArcEnd>",
     "read": {
-      "path": "curves.1.end_at.0",
+      "path": "curves.1.start_at.0",
       "query": {
         "command": "sketch.inspect",
         "params": {}
@@ -21,7 +21,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 76.2,
+        "number": 0.25,
         "text": "refused",
         "unit": "refused"
       },
