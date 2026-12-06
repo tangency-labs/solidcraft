@@ -1160,17 +1160,71 @@ pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
     on
 }
 
+/// Precomputed lookup structures shared across repeated [`touch_point`] calls on one sketch,
+/// built lazily on the first tangency that falls through to [`contact_through_coincident`].
+pub(crate) struct TouchIndex {
+    /// Compressed `Coincident` union-find root for each point index `< sk.points.len()`.
+    roots: Vec<usize>,
+    /// Points from `on_curve` (`PointOnCurve`) with `p < sk.points.len()`, grouped by curve
+    /// index in exact `on_curve` order.
+    on_curve_by_curve: std::collections::HashMap<usize, Vec<usize>>,
+    /// Non-driven `Midpoint` points with `p < sk.points.len()`, grouped by line index in exact
+    /// constraint order.
+    midpoints_by_line: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl TouchIndex {
+    fn build(sk: &Sketch, on_curve: &[(usize, usize)]) -> Self {
+        let n = sk.points.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        let mut midpoints_by_line: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+        for c in sk.constraints.iter().filter(|c| !c.driven) {
+            match c.kind {
+                ConstraintKind::Coincident { p, q } if p != q && p < n && q < n => {
+                    union(&mut parent, p, q);
+                }
+                ConstraintKind::Midpoint { p, l } if p < n => {
+                    midpoints_by_line.entry(l).or_default().push(p);
+                }
+                _ => {}
+            }
+        }
+        for i in 0..n {
+            let r = find(&mut parent, i);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = r;
+            }
+        }
+        let mut on_curve_by_curve: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+        for &(p, c) in on_curve {
+            if p < n {
+                on_curve_by_curve.entry(c).or_default().push(p);
+            }
+        }
+        Self { roots: parent, on_curve_by_curve, midpoints_by_line }
+    }
+
+    fn root(&self, p: usize) -> usize {
+        self.roots.get(p).copied().unwrap_or(p)
+    }
+
+    fn on_curve(&self, c: usize) -> &[usize] {
+        self.on_curve_by_curve.get(&c).map_or(&[], Vec::as_slice)
+    }
+
+    fn midpoints(&self, c: usize) -> &[usize] {
+        self.midpoints_by_line.get(&c).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// A point where a tangency must happen: an end point shared by the two curves, or a line end
 /// point constrained onto the round curve (`on_curve` from [`points_on_curves`]).
-pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)]) -> Option<usize> {
+pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)], index: &mut Option<TouchIndex>) -> Option<usize> {
     let ConstraintKind::Tangent { a, b } = *k else { return None };
-    let ends = |c: usize| -> Vec<usize> {
-        match sk.curves.get(c).map(|c| &c.kind) {
-            Some(k) => k.ends().map(|(a, b)| vec![a, b]).unwrap_or_default(),
-            None => Vec::new(),
-        }
-    };
-    let (ea, eb) = (ends(a), ends(b));
+    let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends()).map(|(p, q)| [p, q]);
+    let (ea_arr, eb_arr) = (ends(a), ends(b));
+    let ea: &[usize] = ea_arr.as_ref().map_or(&[], <[usize; 2]>::as_slice);
+    let eb: &[usize] = eb_arr.as_ref().map_or(&[], <[usize; 2]>::as_slice);
     if let Some(p) = ea.iter().find(|p| eb.contains(p)) {
         return Some(*p);
     }
@@ -1178,7 +1232,8 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
     if let Some(p) = ea.iter().find(|p| on(**p, b)).or_else(|| eb.iter().find(|p| on(**p, a))) {
         return Some(*p);
     }
-    contact_through_coincident(sk, a, b, &ea, &eb, on_curve)
+    let index = index.get_or_insert_with(|| TouchIndex::build(sk, on_curve));
+    contact_through_coincident(sk, a, b, ea, eb, index)
 }
 
 /// Whether curve `c` is a straight line.
@@ -1197,47 +1252,46 @@ fn is_straight(sk: &Sketch, c: usize) -> bool {
 /// only sqrt(residual) of tangent and drops rank (see the `coincident_tangent_*` tests). The
 /// point returned is the one lying on the round curve (for a free-form curve, its end), so the
 /// radius to it is read from the curve it belongs to.
-fn contact_through_coincident(sk: &Sketch, a: usize, b: usize, ea: &[usize], eb: &[usize], on_curve: &[(usize, usize)]) -> Option<usize> {
+fn contact_through_coincident(sk: &Sketch, a: usize, b: usize, ea: &[usize], eb: &[usize], index: &TouchIndex) -> Option<usize> {
     let n = sk.points.len();
     let free = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
-    // Points lying on a curve: its ends, and (unless free-form) the points constrained onto it.
-    let lying = |c: usize, ends: &[usize]| -> Vec<usize> {
-        let mut v: Vec<usize> = ends.to_vec();
-        if !free(c) {
-            v.extend(on_curve.iter().filter(|(_, cc)| *cc == c).map(|(p, _)| *p));
-            // The midpoint of a line lies on it.
-            v.extend(sk.constraints.iter().filter(|k| !k.driven).filter_map(|k| match k.kind {
-                ConstraintKind::Midpoint { p, l } if l == c => Some(p),
-                _ => None,
-            }));
-        }
-        v.retain(|p| *p < n);
-        v
-    };
-    let (on_a, on_b) = (lying(a, ea), lying(b, eb));
-    if on_a.is_empty() || on_b.is_empty() {
+    let (free_a, free_b) = (free(a), free(b));
+    let (on_a_pts, mid_a_pts) = if free_a { (&[][..], &[][..]) } else { (index.on_curve(a), index.midpoints(a)) };
+    let (on_b_pts, mid_b_pts) = if free_b { (&[][..], &[][..]) } else { (index.on_curve(b), index.midpoints(b)) };
+    let len_a = ea.iter().filter(|&&p| p < n).count() + on_a_pts.len() + mid_a_pts.len();
+    let len_b = eb.iter().filter(|&&p| p < n).count() + on_b_pts.len() + mid_b_pts.len();
+    if len_a == 0 || len_b == 0 {
         return None;
     }
-    let mut parent: Vec<usize> = (0..n).collect();
-    for c in sk.constraints.iter().filter(|c| !c.driven) {
-        if let ConstraintKind::Coincident { p, q } = c.kind
-            && p != q
-            && p < n
-            && q < n
-        {
-            union(&mut parent, p, q);
+    // Points lying on a curve: its ends, and (unless free-form) the points constrained onto it
+    // (including line midpoints), in exact original order.
+    let lying_a = ea.iter().copied().filter(|&p| p < n).chain(on_a_pts.iter().copied()).chain(mid_a_pts.iter().copied());
+    let lying_b = eb.iter().copied().filter(|&p| p < n).chain(on_b_pts.iter().copied()).chain(mid_b_pts.iter().copied());
+    let pick = |p: usize, q: usize| {
+        if free_a {
+            p
+        } else if free_b || is_straight(sk, a) {
+            q
+        } else {
+            p
         }
+    };
+    if len_a > 16 && len_b > 16 {
+        let mut first_b: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(len_b);
+        for q in lying_b {
+            first_b.entry(index.root(q)).or_insert(q);
+        }
+        for p in lying_a {
+            if let Some(&q) = first_b.get(&index.root(p)) {
+                return Some(pick(p, q));
+            }
+        }
+        return None;
     }
-    for &p in &on_a {
-        let root = find(&mut parent, p);
-        if let Some(&q) = on_b.iter().find(|q| find(&mut parent, **q) == root) {
-            return Some(if free(a) {
-                p
-            } else if free(b) || is_straight(sk, a) {
-                q
-            } else {
-                p
-            });
+    for p in lying_a {
+        let root = index.root(p);
+        if let Some(q) = lying_b.clone().find(|&q| index.root(q) == root) {
+            return Some(pick(p, q));
         }
     }
     None
@@ -3132,6 +3186,7 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
         }
     }
     let held = sk.held_mask();
+    let mut touch_index = None;
     for (i, c) in sk.constraints.iter().enumerate() {
         if c.driven
             || matches!(c.kind, ConstraintKind::OffsetDistance { .. })
@@ -3140,7 +3195,7 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
         {
             continue;
         }
-        raw.push(match touch_point(sk, &c.kind, on_curve) {
+        raw.push(match touch_point(sk, &c.kind, on_curve, &mut touch_index) {
             Some(p) => Block::TangentAt(i, &c.kind, p),
             None => Block::User(i, &c.kind),
         });
@@ -4185,11 +4240,12 @@ fn arc_senses(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
     let arc =
         |i: usize| sk.curves.get(i).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }) && !c.fixed && c.link.is_none() && !swept.contains(&i));
     let line = |i: usize| sk.curves.get(i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
-    let on_curve = points_on_curves(sk);
+    let mut on_curve: Option<Vec<(usize, usize)>> = None;
+    let mut touch_index: Option<TouchIndex> = None;
     let mut out: Vec<ArcSense> = Vec::new();
+    let mut out_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven) {
         let ConstraintKind::Tangent { a, b } = c.kind else { continue };
-        let Some(p) = touch_point(sk, &c.kind, &on_curve) else { continue };
         let (arc, line) = if arc(a) && line(b) {
             (a, b)
         } else if arc(b) && line(a) {
@@ -4197,14 +4253,17 @@ fn arc_senses(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
         } else {
             continue;
         };
+        let on_curve = on_curve.get_or_insert_with(|| points_on_curves(sk));
+        let Some(p) = touch_point(sk, &c.kind, on_curve, &mut touch_index) else { continue };
         let sense = tangent_sense(sk, pos, arc, line, p);
-        let entry = match out.iter().position(|e| e.arc == arc) {
-            Some(k) => k,
-            None => {
+        let entry = match out_index.entry(arc) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
                 let CurveKind::Arc { c, a, b } = sk.curves[arc].kind else { continue };
                 let sweep = ((pos(b) - pos(c)).angle() - (pos(a) - pos(c)).angle()).rem_euclid(std::f64::consts::TAU);
+                let k = out.len();
                 out.push(ArcSense { arc, sweep, lines: Vec::new() });
-                out.len() - 1
+                *e.insert(k)
             }
         };
         if let Some(e) = out.get_mut(entry) {
@@ -5463,5 +5522,438 @@ mod lift_unit_tests {
         let first = &arcs[0];
         let want = first.at + first.off * (first.radius * ARC_LIFT);
         assert!((moved - want).len() < 1e-12, "the centre is at {moved:?}, not at {want:?}");
+    }
+}
+
+#[cfg(test)]
+mod touch_index_tests {
+    use super::*;
+
+    /// Exact pre-optimization `touch_point` + `contact_through_coincident` reference logic.
+    fn touch_point_reference(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)]) -> Option<usize> {
+        let ConstraintKind::Tangent { a, b } = *k else { return None };
+        let ends = |c: usize| -> Vec<usize> {
+            match sk.curves.get(c).map(|c| &c.kind) {
+                Some(k) => k.ends().map(|(a, b)| vec![a, b]).unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let (ea, eb) = (ends(a), ends(b));
+        if let Some(p) = ea.iter().find(|p| eb.contains(p)) {
+            return Some(*p);
+        }
+        let on = |p: usize, c: usize| on_curve.binary_search(&(p, c)).is_ok();
+        if let Some(p) = ea.iter().find(|p| on(**p, b)).or_else(|| eb.iter().find(|p| on(**p, a))) {
+            return Some(*p);
+        }
+        let n = sk.points.len();
+        let free = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+        let lying = |c: usize, ends: &[usize]| -> Vec<usize> {
+            let mut v: Vec<usize> = ends.to_vec();
+            if !free(c) {
+                v.extend(on_curve.iter().filter(|(_, cc)| *cc == c).map(|(p, _)| *p));
+                v.extend(sk.constraints.iter().filter(|k| !k.driven).filter_map(|k| match k.kind {
+                    ConstraintKind::Midpoint { p, l } if l == c => Some(p),
+                    _ => None,
+                }));
+            }
+            v.retain(|p| *p < n);
+            v
+        };
+        let (on_a, on_b) = (lying(a, &ea), lying(b, &eb));
+        if on_a.is_empty() || on_b.is_empty() {
+            return None;
+        }
+        let mut parent: Vec<usize> = (0..n).collect();
+        for c in sk.constraints.iter().filter(|c| !c.driven) {
+            if let ConstraintKind::Coincident { p, q } = c.kind
+                && p != q
+                && p < n
+                && q < n
+            {
+                union(&mut parent, p, q);
+            }
+        }
+        for &p in &on_a {
+            let root = find(&mut parent, p);
+            if let Some(&q) = on_b.iter().find(|q| find(&mut parent, **q) == root) {
+                return Some(if free(a) {
+                    p
+                } else if free(b) || is_straight(sk, a) {
+                    q
+                } else {
+                    p
+                });
+            }
+        }
+        None
+    }
+
+    /// Exact pre-optimization `arc_senses` reference logic.
+    fn arc_senses_reference(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
+        let swept: std::collections::BTreeSet<usize> = sk
+            .constraints
+            .iter()
+            .filter(|c| !c.driven)
+            .filter_map(|c| match c.kind {
+                ConstraintKind::ArcSweep { c, .. } => Some(c),
+                _ => None,
+            })
+            .collect();
+        let arc = |i: usize| {
+            sk.curves.get(i).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }) && !c.fixed && c.link.is_none() && !swept.contains(&i))
+        };
+        let line = |i: usize| sk.curves.get(i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
+        let on_curve = points_on_curves(sk);
+        let mut out: Vec<ArcSense> = Vec::new();
+        for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven) {
+            let ConstraintKind::Tangent { a, b } = c.kind else { continue };
+            let Some(p) = touch_point_reference(sk, &c.kind, &on_curve) else { continue };
+            let (arc, line) = if arc(a) && line(b) {
+                (a, b)
+            } else if arc(b) && line(a) {
+                (b, a)
+            } else {
+                continue;
+            };
+            let sense = tangent_sense(sk, pos, arc, line, p);
+            let entry = match out.iter().position(|e| e.arc == arc) {
+                Some(k) => k,
+                None => {
+                    let CurveKind::Arc { c, a, b } = sk.curves[arc].kind else { continue };
+                    let sweep = ((pos(b) - pos(c)).angle() - (pos(a) - pos(c)).angle()).rem_euclid(std::f64::consts::TAU);
+                    out.push(ArcSense { arc, sweep, lines: Vec::new() });
+                    out.len() - 1
+                }
+            };
+            if let Some(e) = out.get_mut(entry) {
+                e.lines.push((line, p, ci, sense));
+            }
+        }
+        out
+    }
+
+    fn arc_sense_bits(senses: &[ArcSense]) -> Vec<(usize, u64, Vec<(usize, usize, usize, Option<u64>)>)> {
+        senses.iter().map(|e| (e.arc, e.sweep.to_bits(), e.lines.iter().map(|&(l, p, ci, s)| (l, p, ci, s.map(f64::to_bits))).collect())).collect()
+    }
+
+    #[test]
+    fn touch_index_matches_reference_and_preserves_solve() {
+        // 1. Laziness: when every tangency resolves by shared endpoint or end-on-curve, `TouchIndex` is never built.
+        {
+            let mut sk = Sketch::new();
+            let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+            let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+            let p2 = sk.add_point(Vec2::new(15.0, 5.0), None).unwrap();
+            let pc = sk.add_point(Vec2::new(10.0, 5.0), None).unwrap();
+            let l_shared = sk.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), Some(p0), Some(p1), None).unwrap();
+            let a_shared =
+                sk.add_arc(Vec2::new(10.0, 5.0), Vec2::new(10.0, 0.0), Vec2::new(15.0, 5.0), [Some(pc), Some(p1), Some(p2)], None).unwrap();
+            let c_end = sk.add_circle(Vec2::new(20.0, 5.0), 5.0, None, None).unwrap();
+            let l_end = sk.add_line(Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0), None, None, None).unwrap();
+            let CurveKind::Line { b: l_end_b, .. } = sk.curves[l_end].kind else { panic!("line") };
+            sk.add_constraint(ConstraintKind::Tangent { a: l_shared, b: a_shared }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: l_end_b, c: c_end }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l_end, b: c_end }, None).unwrap();
+            let on_curve = points_on_curves(&sk);
+            let mut index = None;
+            for c in &sk.constraints {
+                let got = touch_point(&sk, &c.kind, &on_curve, &mut index);
+                let want = touch_point_reference(&sk, &c.kind, &on_curve);
+                assert_eq!(got, want);
+            }
+            assert!(index.is_none(), "TouchIndex must stay unbuilt when no tangency needs contact_through_coincident");
+        }
+
+        // 2. Differential parity across circle-line, circle-circle, Coincident chains, Midpoint (active & driven),
+        //    freeform Conic, large-fanout (>16 lying points on both curves), and multi-Arc `arc_senses`.
+        {
+            let mut sk = Sketch::new();
+
+            // Circle-line touch-free (no contact point).
+            let l_free = sk.add_line(Vec2::new(-5.0, 5.0), Vec2::new(5.0, 5.0), None, None, None).unwrap();
+            let c_free = sk.add_circle(Vec2::new(0.0, 0.0), 5.0, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l_free, b: c_free }, None).unwrap();
+
+            // Circle-line via Coincident chain (3-hop) + free point on circle.
+            let l_chain = sk.add_line(Vec2::new(20.0, 5.0), Vec2::new(28.0, 5.0), None, None, None).unwrap();
+            let CurveKind::Line { b: l_chain_b, .. } = sk.curves[l_chain].kind else { panic!("line") };
+            let c_chain = sk.add_circle(Vec2::new(28.0, 0.0), 5.0, None, None).unwrap();
+            let hop1 = sk.add_point(Vec2::new(28.0, 5.0), None).unwrap();
+            let hop2 = sk.add_point(Vec2::new(28.0, 5.0), None).unwrap();
+            let tp_chain = sk.add_point(Vec2::new(28.0, 5.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: l_chain_b, q: hop1 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: hop1, q: hop2 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: hop2, q: tp_chain }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: tp_chain, c: c_chain }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l_chain, b: c_chain }, None).unwrap();
+
+            // Circle-circle via Coincident chain.
+            let c_a = sk.add_circle(Vec2::new(50.0, 0.0), 5.0, None, None).unwrap();
+            let c_b = sk.add_circle(Vec2::new(60.0, 0.0), 5.0, None, None).unwrap();
+            let pa = sk.add_point(Vec2::new(55.0, 0.0), None).unwrap();
+            let pm = sk.add_point(Vec2::new(55.0, 0.0), None).unwrap();
+            let pb = sk.add_point(Vec2::new(55.0, 0.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: pa, c: c_a }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: pb, c: c_b }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: pa, q: pm }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: pm, q: pb }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: c_a, b: c_b }, None).unwrap();
+
+            // Midpoint tangency (active) vs driven Midpoint & driven Coincident (must be ignored).
+            let l_mid = sk.add_line(Vec2::new(80.0, 5.0), Vec2::new(96.0, 5.0), None, None, None).unwrap();
+            let c_mid = sk.add_circle(Vec2::new(88.0, 0.0), 5.0, None, None).unwrap();
+            let m_pt = sk.add_point(Vec2::new(88.0, 5.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::Midpoint { p: m_pt, l: l_mid }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: m_pt, c: c_mid }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l_mid, b: c_mid }, None).unwrap();
+
+            let l_drv = sk.add_line(Vec2::new(110.0, 5.0), Vec2::new(126.0, 5.0), None, None, None).unwrap();
+            let c_drv = sk.add_circle(Vec2::new(118.0, 0.0), 5.0, None, None).unwrap();
+            let m_drv = sk.add_point(Vec2::new(118.0, 5.0), None).unwrap();
+            let m_drv_c = sk.add_point(Vec2::new(118.0, 5.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::Midpoint { p: m_drv, l: l_drv }, None).unwrap();
+            sk.constraints.last_mut().unwrap().driven = true;
+            sk.add_constraint(ConstraintKind::Coincident { p: m_drv, q: m_drv_c }, None).unwrap();
+            sk.constraints.last_mut().unwrap().driven = true;
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: m_drv_c, c: c_drv }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l_drv, b: c_drv }, None).unwrap();
+
+            // Freeform Conic: PointOnCurve on conic is ignored; endpoint tied by Coincident is found.
+            let ca = sk.add_point(Vec2::new(140.0, 0.0), None).unwrap();
+            let cb = sk.add_point(Vec2::new(150.0, 10.0), None).unwrap();
+            let capex = sk.add_point(Vec2::new(145.0, 2.0), None).unwrap();
+            let conic = sk.add_curve(CurveKind::Conic { a: ca, b: cb, apex: capex, rho: 0.5 }, None).unwrap();
+            let l_conic = sk.add_line(Vec2::new(130.0, 0.0), Vec2::new(140.0, 0.0), None, None, None).unwrap();
+            let CurveKind::Line { b: l_conic_b, .. } = sk.curves[l_conic].kind else { panic!("line") };
+            let conic_mid = sk.add_point(Vec2::new(145.0, 4.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: conic_mid, c: conic }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: l_conic_b, q: ca }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: conic, b: l_conic }, None).unwrap();
+
+            // Large fanout (>16 points on both line and circle) exercising the HashMap fast-path + exact tie-breaking.
+            let l_big = sk.add_line(Vec2::new(170.0, 5.0), Vec2::new(190.0, 5.0), None, None, None).unwrap();
+            let c_big = sk.add_circle(Vec2::new(180.0, 0.0), 5.0, None, None).unwrap();
+            let mut pts_l = Vec::new();
+            let mut pts_c = Vec::new();
+            for i in 0..20 {
+                let pl = sk.add_point(Vec2::new(170.0 + f64::from(i), 5.0), None).unwrap();
+                let pc = sk.add_point(Vec2::new(180.0 + f64::from(i) * 0.1, 5.0), None).unwrap();
+                sk.add_constraint(ConstraintKind::PointOnCurve { p: pl, c: l_big }, None).unwrap();
+                sk.add_constraint(ConstraintKind::PointOnCurve { p: pc, c: c_big }, None).unwrap();
+                pts_l.push(pl);
+                pts_c.push(pc);
+            }
+            // Tie two pairs so first-in-`on_a` and first-in-`on_b` tie-breaking is tested.
+            sk.add_constraint(ConstraintKind::Coincident { p: pts_l[15], q: pts_c[17] }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: pts_l[5], q: pts_c[12] }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: pts_c[12], q: pts_c[3] }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l_big, b: c_big }, None).unwrap();
+
+            // Multiple Arc-Line tangencies (shared end + Coincident chain + two lines on one arc).
+            let a1 = sk.add_arc(Vec2::new(210.0, 5.0), Vec2::new(210.0, 0.0), Vec2::new(215.0, 5.0), [None, None, None], None).unwrap();
+            let CurveKind::Arc { a: a1_s, b: a1_e, .. } = sk.curves[a1].kind else { panic!("arc") };
+            let la1 = sk.add_line(Vec2::new(200.0, 0.0), Vec2::new(210.0, 0.0), None, Some(a1_s), None).unwrap();
+            let la2 = sk.add_line(Vec2::new(215.0, 5.0), Vec2::new(215.0, 15.0), None, None, None).unwrap();
+            let CurveKind::Line { a: la2_a, .. } = sk.curves[la2].kind else { panic!("line") };
+            let a1_hop = sk.add_point(Vec2::new(215.0, 5.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: a1_e, q: a1_hop }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: a1_hop, q: la2_a }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: la1, b: a1 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: a1, b: la2 }, None).unwrap();
+
+            let a2 = sk.add_arc(Vec2::new(240.0, 5.0), Vec2::new(240.0, 0.0), Vec2::new(245.0, 5.0), [None, None, None], None).unwrap();
+            let CurveKind::Arc { a: a2_s, .. } = sk.curves[a2].kind else { panic!("arc") };
+            let lb1 = sk.add_line(Vec2::new(230.0, 0.0), Vec2::new(240.0, 0.0), None, Some(a2_s), None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: a2, b: lb1 }, None).unwrap();
+
+            let on_curve = points_on_curves(&sk);
+            let mut index = None;
+            for c in &sk.constraints {
+                let got = touch_point(&sk, &c.kind, &on_curve, &mut index);
+                let want = touch_point_reference(&sk, &c.kind, &on_curve);
+                assert_eq!(got, want, "touch_point mismatch on {:?}", c.kind);
+                if let ConstraintKind::Tangent { a, b } = c.kind {
+                    let rev = ConstraintKind::Tangent { a: b, b: a };
+                    assert_eq!(
+                        touch_point(&sk, &rev, &on_curve, &mut index),
+                        touch_point_reference(&sk, &rev, &on_curve),
+                        "touch_point mismatch on reversed {rev:?}"
+                    );
+                }
+            }
+            assert!(index.is_some(), "TouchIndex should be populated after coincident tangencies");
+            assert_eq!(touch_point(&sk, &ConstraintKind::Tangent { a: l_drv, b: c_drv }, &on_curve, &mut index), None);
+            assert_eq!(touch_point(&sk, &ConstraintKind::Tangent { a: l_big, b: c_big }, &on_curve, &mut index), Some(pts_c[3]));
+            assert_eq!(touch_point(&sk, &ConstraintKind::Tangent { a: c_big, b: l_big }, &on_curve, &mut index), Some(pts_c[3]));
+            assert_eq!(touch_point(&sk, &ConstraintKind::Tangent { a: conic, b: l_conic }, &on_curve, &mut index), Some(ca));
+            assert_eq!(touch_point(&sk, &ConstraintKind::Tangent { a: l_conic, b: conic }, &on_curve, &mut index), Some(ca));
+
+            let pos = |i: usize| sk.points.get(i).map(|p| p.pos).unwrap_or_default();
+            let got_senses = arc_senses(&sk, &pos);
+            let want_senses = arc_senses_reference(&sk, &pos);
+            assert_eq!(got_senses.len(), 2);
+            assert_eq!(got_senses[0].lines.len(), 2);
+            assert_eq!(arc_sense_bits(&got_senses), arc_sense_bits(&want_senses));
+        }
+
+        // 3. End-to-end solve of all four tangency families together (DOF = 0, tight residuals).
+        {
+            let mut sk = Sketch::new();
+
+            // (a) Circle-line via 2-hop Coincident chain.
+            let l1 = sk.add_line(Vec2::new(0.0, 5.0), Vec2::new(8.02, 5.03), None, None, None).unwrap();
+            let CurveKind::Line { a: l1a, b: l1b } = sk.curves[l1].kind else { panic!("line") };
+            sk.points[l1a].fixed = true;
+            sk.add_constraint(ConstraintKind::Horizontal { l: l1 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Length { l: l1, value: 8.0 }, None).unwrap();
+            let m1 = sk.add_point(Vec2::new(8.01, 5.01), None).unwrap();
+            let tp1 = sk.add_point(Vec2::new(7.99, 4.98), None).unwrap();
+            let c1 = sk.add_circle(Vec2::new(8.03, -0.02), 5.0, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Radius { c: c1, value: 5.0 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: l1b, q: m1 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: m1, q: tp1 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: tp1, c: c1 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l1, b: c1 }, None).unwrap();
+
+            // (b) Circle-circle via 2-hop Coincident chain.
+            let c2a = sk.add_circle(Vec2::new(30.0, 0.0), 5.0, None, None).unwrap();
+            let CurveKind::Circle { c: cc2a, .. } = sk.curves[c2a].kind else { panic!("circle") };
+            sk.points[cc2a].fixed = true;
+            sk.add_constraint(ConstraintKind::Radius { c: c2a, value: 5.0 }, None).unwrap();
+            let p2a = sk.add_point(Vec2::new(35.02, 0.01), None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: p2a, c: c2a }, None).unwrap();
+            sk.add_constraint(ConstraintKind::HorizontalPoints { p: cc2a, q: p2a }, None).unwrap();
+            let br2 = sk.add_point(Vec2::new(34.99, -0.02), None).unwrap();
+            let p2b = sk.add_point(Vec2::new(35.01, 0.02), None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: p2a, q: br2 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: br2, q: p2b }, None).unwrap();
+            let c2b = sk.add_circle(Vec2::new(40.03, -0.02), 5.0, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Radius { c: c2b, value: 5.0 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: p2b, c: c2b }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: c2a, b: c2b }, None).unwrap();
+
+            // (c) Midpoint tangency.
+            let l3 = sk.add_line(Vec2::new(60.0, 5.0), Vec2::new(76.02, 5.03), None, None, None).unwrap();
+            let CurveKind::Line { a: l3a, .. } = sk.curves[l3].kind else { panic!("line") };
+            sk.points[l3a].fixed = true;
+            sk.add_constraint(ConstraintKind::Horizontal { l: l3 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Length { l: l3, value: 16.0 }, None).unwrap();
+            let mid3 = sk.add_point(Vec2::new(68.01, 5.02), None).unwrap();
+            sk.add_constraint(ConstraintKind::Midpoint { p: mid3, l: l3 }, None).unwrap();
+            let c3 = sk.add_circle(Vec2::new(68.03, -0.02), 5.0, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Radius { c: c3, value: 5.0 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: mid3, c: c3 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l3, b: c3 }, None).unwrap();
+
+            // (d) Arc-Line tangent corner with Coincident contacts.
+            let l4 = sk.add_line(Vec2::new(90.0, 0.0), Vec2::new(100.02, 0.01), None, None, None).unwrap();
+            let CurveKind::Line { a: l4a, b: l4b } = sk.curves[l4].kind else { panic!("line") };
+            sk.points[l4a].fixed = true;
+            sk.add_constraint(ConstraintKind::Horizontal { l: l4 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Length { l: l4, value: 10.0 }, None).unwrap();
+            let l5 = sk.add_line(Vec2::new(105.01, 5.02), Vec2::new(105.0, 15.0), None, None, None).unwrap();
+            let CurveKind::Line { a: l5a, b: l5b } = sk.curves[l5].kind else { panic!("line") };
+            sk.points[l5b].fixed = true;
+            sk.add_constraint(ConstraintKind::Vertical { l: l5 }, None).unwrap();
+            let a4 = sk.add_arc(Vec2::new(100.02, 5.01), Vec2::new(100.01, 0.02), Vec2::new(104.99, 5.01), [None, None, None], None).unwrap();
+            let CurveKind::Arc { c: a4_c, a: a4_s, b: a4_e } = sk.curves[a4].kind else { panic!("arc") };
+            sk.add_constraint(ConstraintKind::Coincident { p: l4b, q: a4_s }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: a4_e, q: l5a }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l4, b: a4 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: a4, b: l5 }, None).unwrap();
+
+            let rep = solve(&mut sk);
+            assert!(rep.ok(), "{rep:?}");
+            assert_eq!(rep.dof, 0, "{rep:?}");
+            assert!(rep.redundant.is_empty(), "{rep:?}");
+            assert!(rep.failing.is_empty(), "{rep:?}");
+            assert!(sk.center(c1).unwrap().dist(Vec2::new(8.0, 0.0)) < 1e-8);
+            assert!(sk.center(c2b).unwrap().dist(Vec2::new(40.0, 0.0)) < 1e-8);
+            assert!(sk.center(c3).unwrap().dist(Vec2::new(68.0, 0.0)) < 1e-8);
+            assert!(sk.points[a4_c].pos.dist(Vec2::new(100.0, 5.0)) < 1e-8);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+    fn bench_sketch_solver_touch_point_scaling() {
+        use std::time::Instant;
+
+        let mut base = Sketch::new();
+        let mut first_fixed = 0usize;
+
+        // 250 circle-line tangency units with 2-hop Coincident chains (250 circles, 250 lines).
+        for i in 0..250usize {
+            let ox = (i % 25) as f64 * 40.0;
+            let oy = (i / 25) as f64 * 40.0;
+            let l = base.add_line(Vec2::new(ox - 8.0, oy + 5.0), Vec2::new(ox + 0.02, oy + 5.03), None, None, None).unwrap();
+            let CurveKind::Line { a: la, b: lb } = base.curves[l].kind else { panic!("line") };
+            base.points[la].fixed = true;
+            if i == 0 {
+                first_fixed = la;
+            }
+            base.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+            base.add_constraint(ConstraintKind::Length { l, value: 8.0 }, None).unwrap();
+            let mid = base.add_point(Vec2::new(ox + 0.01, oy + 5.02), None).unwrap();
+            let tp = base.add_point(Vec2::new(ox - 0.01, oy + 4.98), None).unwrap();
+            let c = base.add_circle(Vec2::new(ox + 0.03, oy - 0.02), 5.0, None, None).unwrap();
+            base.add_constraint(ConstraintKind::Radius { c, value: 5.0 }, None).unwrap();
+            base.add_constraint(ConstraintKind::Coincident { p: lb, q: mid }, None).unwrap();
+            base.add_constraint(ConstraintKind::Coincident { p: mid, q: tp }, None).unwrap();
+            base.add_constraint(ConstraintKind::PointOnCurve { p: tp, c }, None).unwrap();
+            base.add_constraint(ConstraintKind::Tangent { a: l, b: c }, None).unwrap();
+        }
+
+        // 250 circle-circle tangency units with 2-hop Coincident chains (500 circles, 250 tangencies).
+        for i in 0..250usize {
+            let ox = (i % 25) as f64 * 40.0;
+            let oy = ((i / 25) + 12) as f64 * 40.0;
+            let c1 = base.add_circle(Vec2::new(ox, oy), 5.0, None, None).unwrap();
+            let CurveKind::Circle { c: cc1, .. } = base.curves[c1].kind else { panic!("circle") };
+            base.points[cc1].fixed = true;
+            base.add_constraint(ConstraintKind::Radius { c: c1, value: 5.0 }, None).unwrap();
+            let p1 = base.add_point(Vec2::new(ox + 5.02, oy + 0.01), None).unwrap();
+            base.add_constraint(ConstraintKind::PointOnCurve { p: p1, c: c1 }, None).unwrap();
+            base.add_constraint(ConstraintKind::HorizontalPoints { p: cc1, q: p1 }, None).unwrap();
+            let bridge = base.add_point(Vec2::new(ox + 4.99, oy - 0.02), None).unwrap();
+            let p2 = base.add_point(Vec2::new(ox + 5.01, oy + 0.02), None).unwrap();
+            base.add_constraint(ConstraintKind::Coincident { p: p1, q: bridge }, None).unwrap();
+            base.add_constraint(ConstraintKind::Coincident { p: bridge, q: p2 }, None).unwrap();
+            let c2 = base.add_circle(Vec2::new(ox + 10.03, oy - 0.02), 5.0, None, None).unwrap();
+            base.add_constraint(ConstraintKind::Radius { c: c2, value: 5.0 }, None).unwrap();
+            base.add_constraint(ConstraintKind::PointOnCurve { p: p2, c: c2 }, None).unwrap();
+            base.add_constraint(ConstraintKind::Tangent { a: c1, b: c2 }, None).unwrap();
+        }
+
+        let hold = Hold { points: vec![first_fixed], radii: Vec::new() };
+        let iters = 10usize;
+        let mut checksum = 0.0_f64;
+        let t0 = Instant::now();
+        for iter in 0..iters {
+            let mut work = base.clone();
+            let rep = if iter.is_multiple_of(2) { solve(&mut work) } else { solve_holding(&mut work, &hold) };
+            assert!(rep.ok(), "iter {iter}: {rep:?}");
+            assert_eq!(rep.dof, 0, "iter {iter}: {rep:?}");
+            for p in &work.points {
+                checksum += p.pos.x + p.pos.y;
+            }
+            for cv in &work.curves {
+                if let CurveKind::Circle { r, .. } = cv.kind {
+                    checksum += r;
+                }
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        println!(
+            "bench_sketch_solver_touch_point_scaling: points={} curves={} constraints={} iters={} total_ms={:.3} per_solve_ms={:.3} checksum={:.9}",
+            base.points.len(),
+            base.curves.len(),
+            base.constraints.len(),
+            iters,
+            elapsed_ms,
+            elapsed_ms / iters as f64,
+            checksum
+        );
     }
 }

@@ -21,16 +21,17 @@ fn holder() -> Body {
 }
 
 /// Integrate the removed horizontal strips analytically across the capsule's width, then
-/// use Simpson integration in height. The chamfer holds its setbacks at every station
-/// (#13710): in the plane square to the lip (x = const), its foot on the top is `distance`
-/// back along the top, at y = 10 - distance, and its foot on the cutter's cylinder (radius 60
-/// about y = 70, z = 60) is a chord `distance` down from the lip (10, 60), the angle
-/// phi = 2 asin(distance / 120) round the axis: y = 70 - 60 cos phi, 60 sin phi below the top.
+/// use Simpson integration in height. The chamfer's distance is the straight line from the
+/// edge to each foot: the top is a plane meeting the cutter's cylinder (radius 60 about the
+/// axis y = 70 at the top, depth 0) at y = 10; the foot on the top is `distance` from there,
+/// at y = 10 - distance, and the foot on the cylinder is the chord `distance` round it, a turn
+/// `2 asin(distance / 120)`: y = 70 - 60 cos(turn) at depth 60 sin(turn). The bevel is the straight line
+/// between the feet.
 fn expected_removed(distance: f64) -> f64 {
-    let phi = 2.0 * (distance / 120.0).asin();
+    let turn = 2.0 * (distance / 120.0).asin();
     let center_y = 10.0 - distance;
-    let contact_y = 70.0 - 60.0 * phi.cos();
-    let depth = 60.0 * phi.sin();
+    let contact_y = 70.0 - 60.0 * turn.cos();
+    let depth = 60.0 * turn.sin();
     let area = |y: f64| {
         let u = (y - 10.0).clamp(-10.0, 0.0);
         u * (100.0 - u * u).sqrt() + 100.0 * (u / 10.0).asin() + 20.0 * (y - 10.0).max(0.0)
