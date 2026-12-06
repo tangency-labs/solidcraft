@@ -91,8 +91,10 @@ impl AppearanceHost for SolveApp {
             self.prefs_window.theme_picker_night = night;
         }
     }
+    /// The theme's options, then the plugin effects that are on, each with an Off switch.
     fn theme_rows(&mut self, ui: &mut egui::Ui) {
         theme_options_row(self, ui);
+        crate::plugins::effects_on(self, ui);
     }
     /// The theme options row edits a theme's options, so the browser badges the themes with some.
     // Nearly every theme has options now (the accent), so the browser no longer badges the ones that do.
