@@ -8338,6 +8338,7 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
     all_fixes();
     let v = |x, y| Vec2 { x, y };
     let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+    let mut counts = Vec::new();
     for degrees in [5.0_f64, 30.0] {
         let t = (degrees - 5.0).to_radians();
         let at = |x: f64, y: f64| {
@@ -8358,23 +8359,22 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
         let d = at(-0.051804, -0.936016);
         let e = at(0.318175, -5.164886);
         let f = at(26.385437, -2.884296);
+        // The arc through a, m and b, from the kernel's three-point circle.
         let arc = |a: Vec2, m: Vec2, b: Vec2| {
-            let u = v(m.x - a.x, m.y - a.y);
-            let w = v(b.x - a.x, b.y - a.y);
-            let det = 2.0 * cross(u, w);
-            let u2 = u.x * u.x + u.y * u.y;
-            let w2 = w.x * w.x + w.y * w.y;
-            let center = v(
-                a.x + (u2 * w.y - w2 * u.y) / det,
-                a.y + (u.x * w2 - w.x * u2) / det,
-            );
-            let start = det::atan2(a.y - center.y, a.x - center.x);
-            let mut sweep = (det::atan2(b.y - center.y, b.x - center.x) - start).rem_euclid(TAU);
-            let middle = (det::atan2(m.y - center.y, m.x - center.x) - start).rem_euclid(TAU);
-            if middle > sweep {
-                sweep -= TAU;
-            }
-            let radius = det::hypot(a.x - center.x, a.y - center.y);
+            let p = |q: Vec2| solidcore::geom::vector3d::Vec3::new(q.x, q.y, 0.0);
+            let circle =
+                solidcore::geom::geom_utility::p1::circle_from_3_points(p(a), p(m), p(b), 2, false)
+                    .unwrap();
+            let (x, y) = (circle.x_axis, circle.y_axis);
+            let turn = if x.x * y.y - x.y * y.x > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let center = v(circle.center.x, circle.center.y);
+            let radius = circle.radius;
+            let start = det::atan2(x.y, x.x);
+            let sweep = turn * (circle.domain.max() - circle.domain.min()).to_radians();
             let area = (cross(center, v(b.x - a.x, b.y - a.y)) + radius * radius * sweep) / 2.0;
             (
                 Seg2::Arc {
@@ -8423,7 +8423,32 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
             (got - want).abs() < 1e-7 * want,
             "{degrees} degrees: {got} vs {want}"
         );
+        // Every vertex lies on the rod's top or bottom plane or the ring's bottom plane, and
+        // outside the shared 4 mm bore.
+        let (_, brep) = common::kernel_copy(&joined);
+        for id in brep.vertices().ids() {
+            let p = brep.vertex(id).unwrap().point;
+            let plane = [2.5, -2.5, -3.175]
+                .iter()
+                .map(|z| (p.z - z).abs())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                plane < 1e-9,
+                "{degrees} degrees: vertex {p:?} is off the planes"
+            );
+            let from_axis = det::hypot(p.x - 35.0, p.y);
+            assert!(
+                from_axis > 4.0 - 1e-9,
+                "{degrees} degrees: vertex {p:?} is inside the bore"
+            );
+        }
+        counts.push(joined.counts().unwrap());
     }
+    // Turning the outline about the bore's axis changes no face, edge or vertex.
+    assert_eq!(
+        counts[0], counts[1],
+        "faces, edges and vertices at 5 and 30 degrees"
+    );
 }
 
 /// The arc of a sketch through `p`, `m` and `q` (in that order) in the plane through `o`
