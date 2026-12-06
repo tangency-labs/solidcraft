@@ -17,7 +17,9 @@ pub fn colour(t: &Tokens, tint: &str) -> Color32 {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink) -> Rect {
+/// `spoken` gives the host's accessible name for a menu item from its node id and shown text;
+/// the kit names none of the host's messages itself.
+pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink, spoken: &dyn Fn(&str, &str) -> Option<String>) -> Rect {
     let t = Tokens::get();
     let host = Container::new(ui.ctx(), Surface::ApplicationBar);
     let panel = host.edge("sc_status_bar", Edge::Bottom).exact_size(HEIGHT).show_separator_line(false);
@@ -30,7 +32,7 @@ pub fn show(ui: &mut egui::Ui, described: &Described, sink: &IntentSink) -> Rect
             for node in children {
                 match &node.kind {
                     NodeKind::Action(action) => {
-                        let (button, clicked) = menu_button(ui, right, node, action);
+                        let (button, clicked) = menu_button(ui, right, node, action, spoken);
                         if clicked
                             && let Err(error) = sink.post(Intent {
                                 node: node.id.clone(),
@@ -86,13 +88,14 @@ fn item(ui: &mut egui::Ui, right: f32, node: &Node, text: String) -> Option<Rect
     Some(item)
 }
 
-fn menu_button(ui: &mut egui::Ui, right: f32, node: &Node, action: &Action) -> (Rect, bool) {
+fn menu_button(ui: &mut egui::Ui, right: f32, node: &Node, action: &Action, spoken: &dyn Fn(&str, &str) -> Option<String>) -> (Rect, bool) {
     let text = resolve(&action.label);
-    let (handle, label) = match node.id.as_str() {
-        "status/units" => ("status:units", solidcraft_ui_text::format("browser.units", &[("units", &text)])),
-        "status/navigation" => ("status:navigation", solidcraft_ui_text::format("status.navigation", &[("mapping", &text)])),
-        id => (id, text.clone()),
+    let handle = match node.id.as_str() {
+        "status/units" => "status:units",
+        "status/navigation" => "status:navigation",
+        id => id,
     };
+    let label = spoken(node.id.as_str(), &text).unwrap_or_else(|| text.clone());
     let t = Tokens::get();
     let r = ui.max_rect();
     let painter = ui.painter();
