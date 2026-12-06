@@ -13441,12 +13441,26 @@ fn ok_takes_its_previews_round_and_only_checks_it() {
     // copy offered the same build builds the round itself.
     m.evaluate(&rounded);
     assert_eq!(m.last_recomputed, 0);
-    let mut other = untouched;
+    let mut other = untouched.clone();
     other.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
     other.prime_also(&preview);
     let again = counted(|| other.evaluate(&rounded));
     assert_eq!((again.blends, again.unchecked_builds_taken), (1, 0));
     assert_eq!(other.state().digest(), fresh.state().digest());
+    // A preview that built the block again under off built the round on another model (its
+    // bodies keyed otherwise), whatever its definitions: its round is not taken.
+    let mut elsewhere = untouched.clone();
+    elsewhere.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    let mut apart = Model::new();
+    apart.set_preview(true);
+    apart.set_validation(kernel::Validation::Off);
+    apart.set_records_unchecked(true);
+    apart.evaluate(&rounded);
+    assert!(apart.result(round).unwrap().unchecked.is_some());
+    elsewhere.prime_also(&apart);
+    let other_model = counted(|| elsewhere.evaluate(&rounded));
+    assert_eq!((other_model.blends, other_model.unchecked_builds_taken), (1, 0));
+    assert_eq!(elsewhere.state().digest(), fresh.state().digest());
 }
 
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
