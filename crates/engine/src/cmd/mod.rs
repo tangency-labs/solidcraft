@@ -37,10 +37,11 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
-mod component_clone;
+pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
 mod construct_auto;
+mod control_net;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 mod dogbone;
@@ -53,11 +54,14 @@ mod drawing_centre_mark;
 mod drawing_check;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
+pub mod drawing_file;
 mod drawing_fill;
+pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_model_dimensions;
 mod drawing_note;
+mod drawing_object;
 mod drawing_revision;
 mod drawing_scene;
 mod drawing_sheet;
@@ -68,6 +72,8 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 mod envelopes;
+mod export_stamp;
+mod extrude_component;
 mod face;
 mod fastener_rationalize;
 mod features;
@@ -83,6 +89,8 @@ pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
 pub(crate) use browser::find_kinds;
 pub(crate) use browser::find_text;
+pub use canvas_sketch::PreparedTrace;
+pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
@@ -100,10 +108,12 @@ pub use construct::picked_plane_refs;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
+pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
+pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::pending_icon as drawing_pending_icon;
 pub(crate) use edit::pick_mode;
@@ -169,6 +179,8 @@ pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
 pub use file::use_step_import_store;
 pub use frame::member_section_view;
+pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
+pub use gears::gear_diameters;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
@@ -220,6 +232,7 @@ mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;
@@ -228,9 +241,12 @@ mod file_locks;
 mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
+mod frame_end_plate;
 mod frame_gusset;
 mod frame_rotate_member;
 mod free_occurrences;
+mod gear_profile;
+mod gears;
 mod generator;
 #[cfg(test)]
 mod generator_tests;
@@ -252,7 +268,9 @@ mod metadata;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
+mod named_selection;
 mod notes;
+mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -281,6 +299,8 @@ pub(crate) use measure_sel::shape_of;
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
+#[cfg(test)]
+mod gears_tests;
 #[cfg(test)]
 mod kernel_heal_tests;
 mod package_flatten;
@@ -322,6 +342,8 @@ pub(crate) use sheet::flat_reply;
 pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
+pub(crate) use sheet::jog_measure;
+pub(crate) use sheet::jog_position;
 pub(crate) use sheet::material_side;
 pub(crate) use sheet::perforation_cut;
 pub(crate) use sheet::perforation_pattern;
@@ -370,8 +392,11 @@ mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;
 mod socket_reach;
+mod split_files;
+pub mod state;
 mod surface;
 mod surface_analysis;
+pub use surface_analysis::ThicknessJob;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
@@ -623,6 +648,21 @@ impl CommandSpec {
             _ => (self.enabled)(s),
         }
     }
+    /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
+    /// a sketch works on that sketch with none open, and leaves the editing state as it was
+    /// (#25959). Listing the command, with no call, still asks for an open sketch.
+    pub fn allowed_for(&self, s: &Session, p: &Value) -> std::result::Result<(), String> {
+        let names_sketch = p.get("sketch").is_some_and(|v| !v.is_null());
+        if names_sketch
+            && self.part != Part::Drawing
+            && !s.sheet_sketching()
+            && std::ptr::fn_addr_eq(self.enabled, in_sketch as Enabled)
+            && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
+        {
+            return Ok(());
+        }
+        self.allowed(s)
+    }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
     pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
@@ -658,13 +698,14 @@ impl CommandSpec {
             shortcut: self.shortcut,
             params: self.params,
             enabled: e.is_ok(),
+            state: state::command_state(s, &state::StateOverlay::default(), self.id),
             disabled_reason: e.err(),
             planned: self.planned,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
     pub label: &'static str,
@@ -674,6 +715,7 @@ pub struct CommandInfo {
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
     pub enabled: bool,
+    pub state: state::CommandState,
     pub disabled_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<&'static str>,
@@ -754,6 +796,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
+    v.extend(control_net::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
@@ -762,6 +805,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame::COMMANDS.iter());
     v.extend(forms_prototype::COMMANDS.iter());
     v.extend(frame_end_cap::COMMANDS.iter());
+    v.extend(frame_end_plate::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
@@ -785,6 +829,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
+    v.extend(gears::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
     v.extend(pulleys::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
@@ -797,6 +842,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
+    v.extend(named_selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());
     v.extend(sketch_clipboard::COMMANDS.iter());
     v.extend(script::COMMANDS.iter());
@@ -825,19 +871,24 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
+    v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
+    v.extend(drawing_gdt::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
     v.extend(drawing_hardware_callout::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());
+    v.extend(drawing_object::COMMANDS.iter());
     v.extend(drawing_symbol::COMMANDS.iter());
     v.extend(drawing_dimension::COMMANDS.iter());
     v.extend(drawing_model_dimensions::COMMANDS.iter());
     v.extend(drawing_export::COMMANDS.iter());
+    v.extend(drawing_file::COMMANDS.iter());
+    v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());

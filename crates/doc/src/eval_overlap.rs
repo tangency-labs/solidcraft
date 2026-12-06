@@ -196,6 +196,11 @@ impl Checks {
         }
     }
 
+    /// The checks run beside the evaluation ([`Checks::detach`] detaches them), not in line.
+    pub fn detaches(&self) -> bool {
+        self.on
+    }
+
     /// The check of the bodies `after` adds to `before`, detached from them so it can run beside
     /// the features after it ([`kernel::detach_kept`]); `None` when it runs in line.
     pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Vec<(String, kernel::KeptCheck)>> {
@@ -254,13 +259,18 @@ impl Checks {
         let taken = shared.clone();
         let stop = self.cancel.stop.clone();
         let finished = self.cancel.clone();
+        // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
+        // certifies. A fast feature's deferred check has to stay fast.
+        let rigor = kernel::rigor::rigor();
         let started = kernel::kernel_thread("feature-check").spawn(move || {
-            stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
-                Some(check) => {
-                    let _finished = Finished(finished.clone());
-                    check()
-                }
-                None => Ok(()),
+            kernel::with_rigor(rigor, || {
+                stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
+                    Some(check) => {
+                        let _finished = Finished(finished.clone());
+                        check()
+                    }
+                    None => Ok(()),
+                })
             })
         });
         match started {
@@ -548,8 +558,9 @@ mod tests {
             lost_projections: None,
             ms: 0.0,
             state: Arc::new(ModelState::default()),
+            unchecked: None,
         };
-        CacheEntry { key, whole, bytes: 1, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
     }
 
     fn checks() -> Checks {

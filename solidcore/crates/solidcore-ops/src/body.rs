@@ -1260,6 +1260,26 @@ pub fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
         .map(|b| Body::primitive(b, Template::Block { origin: o, size }))
 }
 
+/// The wedge of the box `size` = (dx, dy, dz) from `origin`: its face at y = dy spans x in
+/// `top_x` and z in `top_z` (`[low, high]` each, measured from `origin`); a span past the box
+/// flares that face outward, and a collapsed span makes it an edge.
+///
+/// # Errors
+/// [`Error::Refused`] for a size not above zero, a span not ordered, or both spans collapsed (an
+/// apex, which is a pyramid); [`Error::Argument`] for an origin that is not finite.
+pub fn make_wedge(
+    origin: [f64; 3],
+    size: [f64; 3],
+    top_x: [f64; 2],
+    top_z: [f64; 2],
+) -> Result<Body> {
+    let o = point(origin)?;
+    run("create_wedge", |k| {
+        primitives::create_wedge(k, o, size, top_x, top_z)
+    })
+    .map(Body::new)
+}
+
 /// A cylinder about +Z from its base centre, radius and height positive (`SmApiCreateCylinder`).
 ///
 /// # Errors
