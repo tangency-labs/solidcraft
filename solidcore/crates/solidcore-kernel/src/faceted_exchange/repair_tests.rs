@@ -363,6 +363,50 @@ fn a_cavity_stays_a_cavity_when_its_hole_is_filled() {
 }
 
 #[test]
+fn a_needle_given_looking_in_inside_a_void_is_a_solid_and_inside_material_a_cavity() {
+    // A review case on #26759: the box with a cavity whose missing face is filled (above),
+    // and a needle given inside out, whose short edge is within the weld (so it is held and
+    // put back after the fill). In the cavity's void (at 14, 14, 14) it lies inside two shells,
+    // the box and the cavity, so in space: it is a solid, turned out, and adds its volume. In
+    // the box's material (at 3, 3, 3) it lies inside one shell: it stays a cavity, and takes
+    // its volume away. Before, a shell given looking in stayed so once it lay inside any shell,
+    // so the needle in the void was kept looking in, and its volume taken away.
+    for (at, solid) in [([14.0, 14.0, 14.0], true), ([3.0, 3.0, 3.0], false)] {
+        let (mut points, mut triangles) = cuboid([0.0; 3], [30.0, 30.0, 30.0]);
+        let (inner, inner_triangles) = cuboid([10.0; 3], [20.0; 3]);
+        let base = points.len() as u32;
+        points.extend(inner);
+        triangles.extend(
+            inner_triangles
+                .iter()
+                .skip(2)
+                .map(|&[a, b, c]| [a + base, c + base, b + base]),
+        );
+        let (needle_points, needle_triangles) = needle(0.0005);
+        let whole = volume(&needle_points, &needle_triangles);
+        assert!(whole > 0.0);
+        let base = points.len() as u32;
+        points.extend(
+            needle_points
+                .iter()
+                .map(|p| [p[0] + at[0], p[1] + at[1], p[2] + at[2]]),
+        );
+        triangles.extend(
+            needle_triangles
+                .iter()
+                .map(|&[a, b, c]| [a + base, c + base, b + base]),
+        );
+        let r = repaired(&points, &triangles);
+        let expected = if solid {
+            27000.0 - 1000.0 + whole
+        } else {
+            27000.0 - 1000.0 - whole
+        };
+        assert_solid(&r, expected, 1e-9);
+    }
+}
+
+#[test]
 fn a_closed_cavity_stays_a_cavity() {
     // Every edge has two facets, so the cavity is a closed shell of its own, looking into it.
     let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
@@ -2380,19 +2424,14 @@ fn a_piece_with_two_corners_at_one_place_says_nothing_of_the_way() {
     // CodeRabbit's case: the base A-B-C of a tetrahedron is split on A-B at two corners, M1
     // and M2, 0.9 µm below and above its midpoint. The pieces A-M1-C, M1-M2-C and M2-B-C, as
     // the split recorded them, all run the base's way (M1-M2-C, with two corners at one place
-    // round the edge, could not tell its way by where its corners lie), so the base votes. The tetrahedron lies in a
-    // cavity of a box (two deep), its base given against the way it runs and two of its four
-    // sides reversed: the base's vote is the one that tells it was given inside out, and it
-    // stays so (without that vote, a tie, parity would turn it out).
-    let (mut points, mut box_tris) = cuboid([0.0; 3], [10.0; 3]);
-    let (hole_points, hole_triangles) = cuboid([1.0; 3], [9.0; 3]);
-    let base = points.len() as u32;
-    points.extend(hole_points);
-    box_tris.extend(
-        hole_triangles
-            .iter()
-            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
-    );
+    // round the edge, could not tell its way by where its corners lie), so the base votes. The
+    // tetrahedron lies in a box's material (one deep), its base given the way it runs and two
+    // of its four sides reversed: the base's vote is the one that tells it was given looking
+    // out, and it stays so (without that vote, a tie, parity would make it a cavity). (It lay
+    // in a cavity of the box before, given inside out, and stayed so: a review on #26759 made a
+    // shell in a void a solid whatever its votes, so the case moved into material, where the
+    // votes still decide.)
+    let (mut points, box_tris) = cuboid([0.0; 3], [10.0; 3]);
     let base = points.len() as u32;
     let (a, b, c, d, m1, m2) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
     points.extend([
@@ -2421,7 +2460,6 @@ fn a_piece_with_two_corners_at_one_place_says_nothing_of_the_way() {
     }
     let solid = volume(&points, &closed);
     let splits = split_records(tetra[0], a, b, &[m1, m2]);
-    tetra[0].swap(1, 2);
     for t in tetra.iter_mut().skip(1).step_by(2) {
         t.swap(1, 2);
     }
@@ -2431,7 +2469,7 @@ fn a_piece_with_two_corners_at_one_place_says_nothing_of_the_way() {
     tris.extend(&closed);
     by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
     let v = volume(&points, &tris);
-    let held = 1000.0 - 512.0 - solid;
+    let held = 1000.0 + solid;
     assert!((v - held).abs() < 1e-9, "{v} vs {held}");
 }
 

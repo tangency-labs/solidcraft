@@ -3116,39 +3116,36 @@ fn by_nesting(
         }
         // The way it was given: most of its given facets, against the way it runs now.
         let votes = given_votes.get(me).copied().unwrap_or(0).signum();
-        let inward = if votes == -1 {
-            // Given looking in, it looks in once it lies inside one shell, and where that
-            // cannot be told (the way it was given): the rest need not be looked at.
-            count_round(me, true, &mut grids, &mut work)?.is_none_or(|d| d > 0)
-        } else {
-            // Votes tied: inside an odd number of shells, it is a cavity. The shells it lies
-            // right inside are followed out (each a shell larger than the last) until one whose
-            // count is known, and each on the way counts one more than the next.
-            let mut chain = Vec::new();
-            let mut at = me;
-            let mut known = loop {
-                if let Some(d) = depths.get(&at) {
-                    break *d;
-                }
-                match parent(at, &mut grids, &mut work)? {
-                    Ok(next) => {
-                        chain.push(at);
-                        at = next;
-                    }
-                    Err(d) => {
-                        depths.insert(at, d);
-                        break d;
-                    }
-                }
-            };
-            for shell in chain.iter().rev() {
-                known = known.map(|d| d.saturating_add(1));
-                depths.insert(*shell, known);
+        // Inside an odd number of shells, it lies in material: a cavity. Inside an even
+        // number, it lies in space (outside all, or in a void), so it is a solid, given
+        // looking in or not (a review case on #26759: a needle given looking in inside a
+        // box's void was kept looking in, as it lay inside a shell). The shells it lies
+        // right inside are followed out (each a shell larger than the last) until one whose
+        // count is known, and each on the way counts one more than the next.
+        let mut chain = Vec::new();
+        let mut at = me;
+        let mut known = loop {
+            if let Some(d) = depths.get(&at) {
+                break *d;
             }
-            // Where it lies could not be told for every shell round it: the way it was given
-            // (here, tied, out).
-            known.is_some_and(|d| d % 2 == 1)
+            match parent(at, &mut grids, &mut work)? {
+                Ok(next) => {
+                    chain.push(at);
+                    at = next;
+                }
+                Err(d) => {
+                    depths.insert(at, d);
+                    break d;
+                }
+            }
         };
+        for shell in chain.iter().rev() {
+            known = known.map(|d| d.saturating_add(1));
+            depths.insert(*shell, known);
+        }
+        // Where it lies could not be told for every shell round it: the way it was given
+        // (looking in, or tied, out).
+        let inward = known.map_or(votes == -1, |d| d % 2 == 1);
         if inward {
             flip.insert(*k);
         }
