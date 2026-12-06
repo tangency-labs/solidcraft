@@ -407,6 +407,8 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
     if !s.show
+        || app.agent.busy()
+        || crate::control_job::is_read_only_request(req)
         || req.design_guard.is_some()
         || params.get("animate").and_then(Value::as_bool) == Some(false)
         || crate::control::request_scope_for_control(&app.session, req).is_err()

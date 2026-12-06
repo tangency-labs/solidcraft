@@ -1744,7 +1744,14 @@ impl OffsetExecutive {
                         super::p1::ignored_unless_defect(Err::<(), _>(e))?;
                     }
                 }
-                Ok(())
+                self.mate_pending_periodic_edges(
+                    kernel,
+                    original,
+                    mark_type,
+                    &marked,
+                    notifications,
+                    OP_SOLID,
+                )
             })??;
 
             // cpp:745–753: ruled side walls for lamina edges (SE).
@@ -1865,6 +1872,10 @@ impl OffsetExecutive {
             None
         };
         self.allocate_offset_brep(kernel, notifications)?;
+        // (not upstream, solidcraft#18252) the recesses the move covers, before any reach
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.find_covered_recesses(kernel, original)?;
+        }
         let faces = bp1::faces(original, None)?;
         for id in faces {
             kernel.check_cancelled(OP_EXTENDED)?;
@@ -2111,6 +2122,15 @@ impl OffsetExecutive {
                 )?;
             }
 
+            self.mate_pending_periodic_edges(
+                kernel,
+                original,
+                mark_type,
+                &marked,
+                notifications,
+                OP_EXTENDED,
+            )?;
+
             for tube in opening_tubes {
                 kernel.check_cancelled(OP_EXTENDED)?;
                 self.build_opening_tube(kernel, &tube, notifications)?;
@@ -2156,6 +2176,8 @@ impl OffsetExecutive {
             // (not upstream, #24625) past an edge where an open face's tangent step and
             // another neighbour part, the offsets rebuilt with the step carried on
             self.rebuild_around_open_lenses(kernel, original, notifications)?;
+            // (not upstream, solidcraft#18252) the recesses the move covers, closed
+            self.rebuild_covered_recesses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
@@ -2564,7 +2586,10 @@ impl OffsetExecutive {
     /// finds nothing reads as no move, which keeps the vertex). (#24992) A touch whose walls
     /// on both sides (a wall the operation moves too: its new surface) pass within the
     /// vertex's tolerance of the point of the new surface nearest the vertex is kept whole,
-    /// and noted (`kept_pinches`) for the edges' trims.
+    /// and noted (`kept_pinches`) for the edges' trims. (not upstream) Then the same on the
+    /// faces that keep their surfaces, where a moved face takes one side's corner off the
+    /// vertex and leaves the other's on it
+    /// ([`crate::topology::brep::vertex_fans::split_kept_face_pinches`]).
     ///
     /// # Errors
     ///
@@ -2679,6 +2704,30 @@ impl OffsetExecutive {
             &mut walls_meet,
         )?;
         self.kept_pinches.extend(met);
+        // (not upstream) a face that keeps its surface, whose outline touches itself at a
+        // vertex where a moved face takes one side's corner off the vertex and leaves the
+        // other's on it (a boss's wall moved in, beside a notch's corner): the vertex is split
+        // there too, one per fan (`split_kept_face_pinches`)
+        let kept: Vec<FaceId> = faces
+            .iter()
+            .copied()
+            .filter(|f| !moved.contains(f))
+            .collect();
+        let mut parts = |k: &Kernel, b: &Brep, v: VertexId, sides: [&[FaceId]; 2]| {
+            let tolerance = b.vertex(v)?.tolerance;
+            let mut moves_side = [false; 2];
+            for (side, moves_it) in sides.iter().zip(&mut moves_side) {
+                for &g in *side {
+                    if moved.contains(&g) && moves(k, b, g, v)?.abs() > tolerance {
+                        *moves_it = true;
+                    }
+                }
+            }
+            Ok(moves_side[0] != moves_side[1])
+        };
+        crate::topology::brep::vertex_fans::split_kept_face_pinches(
+            kernel, original, &kept, &mut parts,
+        )?;
         Ok(())
     }
 
@@ -2833,6 +2882,11 @@ impl OffsetExecutive {
         extended: bool,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
+        // Not upstream (solidcraft#19904): a band the local operation's move closes
+        // (`set_eliminated_bands`) gets no offset face: its neighbours are mated across it
+        if self.operation() == OffsetOperation::LocalOperation && self.is_collapsed_face(id) {
+            return Ok(());
+        }
         let operation = if extended { OP_EXTENDED } else { OP_SOLID };
         let faceuse = select_offset_faceuse(original, id, extended, self.inset(), operation)?;
         // Not upstream: the margin this face's surface is extended by, from its edges'
@@ -3271,6 +3325,76 @@ impl OffsetExecutive {
         Ok(())
     }
 
+    /// Not upstream (#22792): mate again, once every other edge is mated, each edge left
+    /// unmated only because a seam end of it waited for the boundaries at its far corner
+    /// (`PeriodicEnd::Pending`). Its branch is then the one those boundaries own. A far
+    /// boundary may itself be such an edge: one that waits for it is noted again while it is
+    /// unmated, so the noted edges are taken again after any pass that mates one of them,
+    /// until a pass mates none, whatever their order. An edge that still cannot be mated
+    /// stays unmated, as before.
+    fn mate_pending_periodic_edges(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mark_type: MarkType,
+        marked: &BTreeSet<EdgeuseId>,
+        notifications: &mut OffsetNotifications<'_>,
+        operation: &'static str,
+    ) -> Result<()> {
+        loop {
+            let pending = std::mem::take(&mut self.pending_periodic_mates);
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let mut mated = false;
+            for (edgeuse, other) in pending {
+                kernel.check_cancelled(operation)?;
+                if !self.unmated_edgeuses.contains(&edgeuse) {
+                    continue;
+                }
+                let (Some(offset), Some(offset_other)) =
+                    (self.offset_edgeuse(edgeuse), self.offset_edgeuse(other))
+                else {
+                    continue;
+                };
+                let mut stores = NotificationStores {
+                    records: &mut *notifications.records,
+                    attributes: &mut *notifications.attributes,
+                    key_of: notifications.original_key_of,
+                };
+                match self.mate_edges_across_with_marked(
+                    kernel,
+                    original,
+                    edgeuse,
+                    other,
+                    offset,
+                    offset_other,
+                    mark_type,
+                    marked,
+                    &mut stores,
+                    notifications.result_key_of,
+                ) {
+                    Ok(()) => {
+                        mated = true;
+                        let edge = input_edgeuse_edge(original, edgeuse, operation)?;
+                        for u in crate::topology::edge::edgeuses(original, edge, None, None)? {
+                            self.unmated_edgeuses.remove(&u);
+                        }
+                    }
+                    // (a seam end that waits again is noted again and cuts no curve)
+                    Err(e) => {
+                        super::p1::ignored_unless_defect(Err::<(), _>(e))?;
+                    }
+                }
+            }
+            // a pass that mates none leaves the noted edges unmated; each pass that goes on
+            // mates one more of the finitely many noted edges, which is never taken again
+            if !mated {
+                return Ok(());
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mapped_edge_prefix(
         &mut self,
@@ -3316,7 +3440,10 @@ impl OffsetExecutive {
                 if record.is_marked(&kernel.context, mark_type) {
                     continue;
                 }
-                if self.closing_faces().contains(&id) {
+                // (not upstream, #27064) a kept face of a local operation lies on its own
+                // surface within its own trims, its edges and vertices those of the input:
+                // nothing meets it past its rim, so it is not extended and keeps its trims.
+                if self.closing_faces().contains(&id) || self.is_kept_offset_face(id) {
                     continue;
                 }
                 record.mark(Some(&kernel.context), mark_type);
@@ -3367,11 +3494,11 @@ impl OffsetExecutive {
                     .domain;
                 let original_surface =
                     present(original_surface, OP_EXTENDED, OLD_SURFACE_NOT_KEPT)?;
-                let _ = self.choose_extended_domain_for_face(
-                    id,
+                let _ = choose_extended_domain(
                     &trim_domain,
                     &original_domain,
                     &extension_domain,
+                    crate::math::EFF_ZERO,
                     || {
                         let restored = crate::geom::context::Context::with_notification_context(
                             kernel,
@@ -3402,37 +3529,6 @@ impl OffsetExecutive {
         })();
         self.set_offset_brep(temporary);
         status
-    }
-
-    fn choose_extended_domain_for_face(
-        &mut self,
-        face: FaceId,
-        trim: &Extent2d,
-        original: &Extent2d,
-        extension: &Extent2d,
-        restore_original: impl FnOnce() -> Result<()>,
-    ) -> Result<ExtendedDomainChoice> {
-        match choose_extended_domain(
-            trim,
-            original,
-            extension,
-            crate::math::EFF_ZERO,
-            restore_original,
-        ) {
-            Ok(choice) => Ok(choice),
-            Err(err)
-                if matches!(err.offset_failure(), Some(OffsetFailure::TrimPastExtension))
-                    && self.is_kept_offset_face(face) =>
-            {
-                // (not upstream, #22806) `choose_extended_domain` already restored
-                // `original_surface` (without UV trims). Record the face so
-                // `resolve_crossing_loops_of_face` skips it until `restore_kept_edges`
-                // puts back every original kept edge and UV trim curve.
-                self.kept_extension_restored.insert(face);
-                Ok(ExtendedDomainChoice::Original)
-            }
-            Err(err) => Err(err),
-        }
     }
 }
 
@@ -3864,7 +3960,9 @@ pub struct SimpleShell {
 /// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
 /// Where that still fails, ring-torus bands can also turn their meridians clear of a
 /// notched rim (#25115). Each retry must turn a new seam. The first shell that builds
-/// is kept, and if none builds the first refusal stands, unless a retry was cancelled.
+/// is kept, and if none builds the first refusal stands, unless a retry was cancelled; the
+/// last retry's own refusal follows its message, so a reader sees how far the retry got
+/// (#22792).
 ///
 /// # Errors
 ///
@@ -3885,41 +3983,53 @@ pub fn shell_brep_simple_reporting(
         }
     };
     match shell_with_rim_clearance(kernel, original, options, faces) {
-        Ok(Some(shell)) => Ok(shell),
+        Ok(Ok(shell)) => Ok(shell),
         Err(e) if e.is_cancelled() => Err(e),
+        Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
         _ => Err(refused),
     }
 }
 
 /// Try the cone and cylinder rim clearance first so a shell it can already build keeps
 /// its parameterisation. Apply the toroidal clearance to the same working copy only
-/// after that attempt. `None` means neither clearance provides a further shell to try.
+/// after that attempt. `Ok(Err(_))` means no further shell was built: it holds the last
+/// retry's refusal, `None` where neither clearance turned a seam to try or no try was
+/// refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
-) -> Result<Option<SimpleShell>> {
+) -> Result<core::result::Result<SimpleShell, Option<SolidError>>> {
     use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
     let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Features)?;
+    let mut refusal = None;
     if cleared.features > 0 {
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
-            Err(e) if !e.is_unported_or_cancelled() => {}
-            r => return r.map(Some),
+            Err(e) if !e.is_unported_or_cancelled() => refusal = Some(e),
+            r => return r.map(Ok),
         }
     }
-    let tori = seams_clear_of_loops(
+    let tori = match seams_clear_of_loops(
         kernel,
         &mut source,
         faces,
         Clearance::TorusRims(options.offset.distance),
-    )?;
+    ) {
+        Err(e) if !e.is_cancelled() => return Ok(Err(refusal)),
+        r => r?,
+    };
     if tori.features == 0 {
-        return Ok(None);
+        return Ok(Err(refusal));
     }
     cleared.turned.extend(tori.turned);
     cleared.not_cleared.extend(tori.not_cleared);
-    shell_of_cleared(kernel, &mut source, &mut cleared, options, faces).map(Some)
+    match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
+        Ok(shell) => Ok(Ok(shell)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(e) if e.is_unported_or_cancelled() => Ok(Err(refusal)),
+        Err(e) => Ok(Err(Some(e))),
+    }
 }
 
 /// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
@@ -6665,107 +6775,83 @@ mod tests {
         assert!(log.0.is_empty());
     }
 
-    /// #22806: in a local operation, `extend_result_faces_prefix` runs the normal extension
-    /// path on kept offset faces (leaving faces whose extension succeeds unchanged from
-    /// `main`), and if `choose_extended_domain` restores the original surface and fails with
-    /// [`OffsetFailure::TrimPastExtension`], a kept offset face records that restoration and
-    /// succeeds while non-kept, non-local-operation, and inverted faces still fail with
-    /// [`OffsetFailure::TrimPastExtension`].
+    /// #27064: in a local operation, an offset face whose sources all keep their surfaces and
+    /// every edge and vertex (a wall of an earlier thread beside the moved face) already lies
+    /// on its own surface within its own trims. `extend_result_faces_prefix` leaves it as it
+    /// is: no extended surface swapped in and back, its trims not dropped. A face that is not
+    /// kept is still extended: one with no kept source, one with only one of two sources
+    /// kept, and an inverted one.
     #[test]
-    fn kept_face_extension_runs_normally_and_recovers_from_trim_past_extension() {
-        let mut kernel = Kernel::default();
-        let (mut result, face_id) = one_face(true);
-        let key = result_key(EntityRef::Face(face_id));
-        result.set_key(result_key(EntityRef::Brep(BrepId::from_index(0))).key);
-        result.face_mut(face_id).unwrap().rectangular_trim = 1;
-        let mut fixture = NotificationFixture::new(&source_brep());
-        let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
+    fn kept_faces_are_not_extended_again() {
         let source_fu = FaceuseId::from_index(0);
-        exec.relate_faceuse(source_fu, face_id);
-        exec.kept_faceuses.insert(source_fu);
-        exec.insert_extended_surface(
-            key.key.0,
-            Surface::from(Plane::from_normal(Vec3::Z, Vec3::Z)),
-        );
-        exec.set_offset_brep(result);
-
-        // When extension succeeds, kept local-op faces run the normal path and are not
-        // marked as restored.
-        assert_eq!(
-            exec.extend_result_faces_prefix(&mut kernel, MarkType::Mark, &mut fixture.context()),
-            Ok(())
-        );
-        let after = exec.offset_brep().unwrap();
-        assert_eq!(
-            after.face(face_id).unwrap().rectangular_trim,
-            crate::topology::face::p2::UNSURE
-        );
-        assert!(!exec.is_kept_extension_restored(face_id));
-
-        // When `choose_extended_domain` fails with `TrimPastExtension` on a kept local-op
-        // face, `restore_original` runs, the face is recorded in `kept_extension_restored`,
-        // and the step succeeds.
-        let original = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        let extension = Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0);
-        let outside = Extent2d::from_bounds(-2.0, -2.0, 3.0, 3.0);
-        let mut restored = false;
-        assert_eq!(
-            exec.choose_extended_domain_for_face(face_id, &outside, &original, &extension, || {
-                restored = true;
+        let other_fu = FaceuseId::from_index(1);
+        // the face's `rectangular_trim` and `uv_domain` after the step, with its record's
+        // notifications, for an executive `setup` relates to it
+        let run = |setup: &dyn Fn(&mut OffsetExecutive, FaceId)| {
+            let mut kernel = Kernel::default();
+            kernel
+                .context
+                .set_user_notify_callback(Some(Box::<NotificationLog>::default()));
+            let (mut result, face_id) = one_face(true);
+            let key = result_key(EntityRef::Face(face_id));
+            result.set_key(result_key(EntityRef::Brep(BrepId::from_index(0))).key);
+            result.face_mut(face_id).unwrap().rectangular_trim = 1;
+            let original_domain = result.face(face_id).unwrap().uv_domain;
+            let mut fixture = NotificationFixture::new(&source_brep());
+            let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
+            setup(&mut exec, face_id);
+            exec.insert_extended_surface(
+                key.key.0,
+                Surface::from(Plane::from_normal(Vec3::Z, Vec3::Z)),
+            );
+            exec.set_offset_brep(result);
+            assert_eq!(
+                exec.extend_result_faces_prefix(
+                    &mut kernel,
+                    MarkType::Mark,
+                    &mut fixture.context()
+                ),
                 Ok(())
-            })
-            .unwrap(),
-            ExtendedDomainChoice::Original
-        );
-        assert!(restored);
-        assert!(exec.is_kept_extension_restored(face_id));
+            );
+            let face = exec.offset_brep().unwrap().face(face_id).unwrap();
+            let notified = !kernel
+                .context
+                .user_notify_callback()
+                .unwrap()
+                .as_any()
+                .unwrap()
+                .downcast_ref::<NotificationLog>()
+                .unwrap()
+                .0
+                .is_empty();
+            (
+                face.rectangular_trim,
+                face.uv_domain == original_domain,
+                notified,
+            )
+        };
 
-        // If restoring the original surface itself fails, that error is not swallowed.
-        exec.kept_extension_restored.clear();
-        let restore_error = SolidError::invalid_input(OP_EXTENDED, "restore failed");
-        assert!(matches!(
-            exec.choose_extended_domain_for_face(face_id, &outside, &original, &extension, || {
-                Err(restore_error.clone())
-            }),
-            Err(SolidError::InvalidInput { .. })
-        ));
-        assert!(!exec.is_kept_extension_restored(face_id));
+        let kept = |exec: &mut OffsetExecutive, face: FaceId| {
+            exec.relate_faceuse(source_fu, face);
+            exec.kept_faceuses.insert(source_fu);
+        };
+        assert_eq!(run(&kept), (1, true, false));
 
-        // An inverted face is no longer kept and still fails with `TrimPastExtension`.
-        exec.inverted_faces.insert(face_id);
-        let err = exec
-            .choose_extended_domain_for_face(face_id, &outside, &original, &extension, || Ok(()))
-            .unwrap_err();
-        assert_eq!(
-            err.offset_failure(),
-            Some(&OffsetFailure::TrimPastExtension)
-        );
-        assert!(!exec.is_kept_extension_restored(face_id));
-
-        // A non-kept face (outside `LocalOperation` or without kept source faceuses) still
-        // fails with `TrimPastExtension`.
-        let mut non_local = OffsetExecutive::new(OffsetOperation::SolidOffset, 0.125, 1.0e-6);
-        non_local.relate_faceuse(source_fu, face_id);
-        non_local.kept_faceuses.insert(source_fu);
-        let err = non_local
-            .choose_extended_domain_for_face(face_id, &outside, &original, &extension, || Ok(()))
-            .unwrap_err();
-        assert_eq!(
-            err.offset_failure(),
-            Some(&OffsetFailure::TrimPastExtension)
-        );
-        assert!(!non_local.is_kept_extension_restored(face_id));
-
-        let mut unkept_local = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
-        unkept_local.relate_faceuse(source_fu, face_id);
-        let err = unkept_local
-            .choose_extended_domain_for_face(face_id, &outside, &original, &extension, || Ok(()))
-            .unwrap_err();
-        assert_eq!(
-            err.offset_failure(),
-            Some(&OffsetFailure::TrimPastExtension)
-        );
-        assert!(!unkept_local.is_kept_extension_restored(face_id));
+        let unsure = crate::topology::face::p2::UNSURE;
+        let not_kept = |exec: &mut OffsetExecutive, face: FaceId| {
+            exec.relate_faceuse(source_fu, face);
+        };
+        assert_eq!(run(&not_kept).0, unsure);
+        let half_kept = |exec: &mut OffsetExecutive, face: FaceId| {
+            kept(exec, face);
+            exec.relate_faceuse(other_fu, face);
+        };
+        assert_eq!(run(&half_kept).0, unsure);
+        let inverted = |exec: &mut OffsetExecutive, face: FaceId| {
+            kept(exec, face);
+            exec.inverted_faces.insert(face);
+        };
+        assert_eq!(run(&inverted).0, unsure);
     }
 
     #[test]
