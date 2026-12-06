@@ -204,7 +204,7 @@ pub(super) fn groups(
             // its rims is excluded.
             for line in lines.iter().filter(|line| !is_excluded(&line.sources)) {
                 let [a, b] = line.ends.map(|end| frame.to_paper(end) + *at);
-                let drawn = drawing_centre_mark::centre_line(a, b, AUTO_OVERSHOOT_MM).map(|segment| Group {
+                let drawn = drawing_centre_mark::centre_line(a, b, CENTRE_MARK_OVERSHOOT_MM).map(|segment| Group {
                     object: *id,
                     kind: ObjectKind::CentreMark,
                     items: vec![stroke(segment, view.line_group.value, iso)],
