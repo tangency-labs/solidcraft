@@ -627,15 +627,16 @@ design with imports, keep the `.sc` container and set up textconv as below. The 
 `.json` design written by an earlier version puts its short lists of numbers on one line, so commit
 that save on its own.
 
-A `.sc` design or a `.scdwg` drawing is a container (a ZIP file), which Git shows only as changed
-binary data. To see its changes as text in `git diff`, `git log -p` and `git show`, have Git run
-`solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
+A `.sc` design, a `.scdwg` drawing or a `.scdwgt` drawing template is a container (a ZIP file),
+which Git shows only as changed binary data. To see its changes as text in `git diff`,
+`git log -p` and `git show`, have Git run `solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
 them.
 
 ```text
 *.sc diff=solidcraft
 *.solidcraft diff=solidcraft
 *.scdwg diff=solidcraft
+*.scdwgt diff=solidcraft
 ```
 
 Then run this once on each computer.
