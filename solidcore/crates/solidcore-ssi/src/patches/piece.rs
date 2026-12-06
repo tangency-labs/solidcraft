@@ -4,6 +4,9 @@
 use solidcore::math::det;
 use std::cell::OnceCell;
 
+/// Outward coordinate interval bounds `[x_lo..x_hi, y_lo..y_hi, z_lo..z_hi]`.
+pub type Bounds3 = [(f64, f64); 3];
+
 /// A homogeneous point (w x, w y, w z, w).
 pub type H = [f64; 4];
 /// A point or direction in space.
@@ -428,6 +431,118 @@ impl Piece {
             })
             .collect()
     }
+
+    /// Outward interval bounds on `∂P/∂s` and `∂P/∂t` over `[0, 1]^2`.
+    pub fn deriv_bounds(&self) -> (Bounds3, Bounds3) {
+        let w0 = self.c.first().map_or(1.0, |h| h[3]);
+        let rational = self.c.iter().any(|h| (h[3] - w0).abs() > 1e-12 * w0.abs());
+        let (w_min, w_max) = self.c.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| {
+            (lo.min(h[3]), hi.max(h[3]))
+        });
+        let bound = |dir: usize| {
+            let deg = if dir == 0 { self.du } else { self.dv } as f64;
+            if rational {
+                let nums = derivative_numerator(self, dir);
+                scaled_rational_bounds(&nums, deg, w_min, w_max)
+            } else {
+                let diffs = differences(self, dir);
+                scaled_poly_bounds(&diffs, deg)
+            }
+        };
+        (bound(0), bound(1))
+    }
+}
+
+fn scaled_poly_bounds(vecs: &[V3], deg: f64) -> [(f64, f64); 3] {
+    let mut out = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    if vecs.is_empty() {
+        return [(0.0, 0.0); 3];
+    }
+    for v in vecs {
+        for (slot, &vk) in out.iter_mut().zip(v) {
+            let val = deg * vk;
+            slot.0 = slot.0.min(val);
+            slot.1 = slot.1.max(val);
+        }
+    }
+    for slot in &mut out {
+        let pad = 64.0 * f64::EPSILON * slot.0.abs().max(slot.1.abs());
+        slot.0 -= pad;
+        slot.1 += pad;
+    }
+    out
+}
+
+fn scaled_rational_bounds(nums: &[V3], deg: f64, w_min: f64, w_max: f64) -> [(f64, f64); 3] {
+    if nums.is_empty() || !(w_min > 0.0) {
+        return [(f64::NEG_INFINITY, f64::INFINITY); 3];
+    }
+    let (w2_lo, w2_hi) = (w_min * w_min, w_max * w_max);
+    let mut out = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    for v in nums {
+        for (slot, &vk) in out.iter_mut().zip(v) {
+            let val = deg * vk;
+            slot.0 = slot.0.min(val);
+            slot.1 = slot.1.max(val);
+        }
+    }
+    for slot in &mut out {
+        let lo = if slot.0 >= 0.0 {
+            slot.0 / w2_hi
+        } else {
+            slot.0 / w2_lo
+        };
+        let hi = if slot.1 >= 0.0 {
+            slot.1 / w2_lo
+        } else {
+            slot.1 / w2_hi
+        };
+        let pad = 64.0 * f64::EPSILON * lo.abs().max(hi.abs());
+        *slot = (lo - pad, hi + pad);
+    }
+    out
+}
+
+/// Outward interval bounds on the first derivative `E'(t)` of a rational Bézier
+/// curve `c` over `[0, 1]`.
+pub fn curve_deriv_bounds(c: &[H]) -> [(f64, f64); 3] {
+    let n = c.len().saturating_sub(1);
+    if n == 0 {
+        return [(0.0, 0.0); 3];
+    }
+    let w0 = c.first().map_or(1.0, |h| h[3]);
+    let rational = c.iter().any(|h| (h[3] - w0).abs() > 1e-12 * w0.abs());
+    if !rational {
+        let diffs: Vec<V3> = c
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some(sub(project(*b), project(*a))),
+                _ => None,
+            })
+            .collect();
+        return scaled_poly_bounds(&diffs, n as f64);
+    }
+    let (w_min, w_max) = c.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| {
+        (lo.min(h[3]), hi.max(h[3]))
+    });
+    let k_deg = n - 1;
+    let out_deg = n + k_deg;
+    let mut nums = vec![[0.0; 3]; out_deg + 1];
+    for (i, &hi) in c.iter().enumerate() {
+        for (k, pair) in c.windows(2).enumerate() {
+            let [a, b] = pair else {
+                continue;
+            };
+            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]];
+            let alpha = binomial(n, i) * binomial(k_deg, k) / binomial(out_deg, i + k);
+            if let Some(o) = nums.get_mut(i + k) {
+                for ((om, &dm), &hm) in o.iter_mut().zip(&d).zip(&hi) {
+                    *om += alpha * (hi[3] * dm - d[3] * hm);
+                }
+            }
+        }
+    }
+    scaled_rational_bounds(&nums, n as f64, w_min, w_max)
 }
 
 /// [min x, min y, min z, max x, max y, max z] of the points.

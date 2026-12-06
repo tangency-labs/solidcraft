@@ -27,11 +27,11 @@
 use crate::patches::coincide::{sample_points, Spacing};
 use crate::patches::field::{casteljau, compose_plane, elevate1, roots, split1, Bern, Field};
 use crate::patches::intersect::{Arc, CurveKind, CurvePoint, Param};
-use crate::patches::invert::{piece_boundary_carriers, BoundaryCarriers, Side};
+use crate::patches::invert::{BoundaryCarriers, Side};
 use crate::patches::patch::Patch;
 use crate::patches::piece::{
-    box_of, boxes_apart, cross, curve_at, curve_hull, dot, norm, slab_apart, split_curve, sub,
-    Piece, H, V3,
+    box_of, boxes_apart, cross, curve_at, curve_deriv_bounds, curve_hull, dot, norm, slab_apart,
+    split_curve, sub, Piece, H, V3,
 };
 use crate::patches::small::{solve_damped, System};
 use crate::patches::Error;
@@ -272,7 +272,13 @@ pub(crate) fn trace_local(
         &local_settings,
         Some((local.gradient, local.hessian)),
     )?;
-    let carriers = piece_boundary_carriers(b);
+    // In `trace_local`, clip directly against B's exact 3D boundary edges rather
+    // than composing planes against the Taylor field `g_T`, so Taylor remainder
+    // cannot shift or erase grazing boundary entries.
+    let carriers = BoundaryCarriers {
+        planes: Vec::new(),
+        edges: (0..4).map(|e| b.edge(e)).collect(),
+    };
     let pad = 1e-9 * a.size().max(b.size()).max(1.0);
     let ctx = Emit::new(
         a,
@@ -1500,6 +1506,34 @@ impl Sweep {
             self.cell_t.0 + ct * (self.cell_t.1 - self.cell_t.0),
         )
     }
+
+    /// Whether a cell-local point `(x, y)` (swept `x`, solved `y`) lies on this
+    /// sweep's certified branch bracket: `Whole` owns the entire cell,
+    /// `Below(valley)` owns `y <= y_valley(x)`, and `Above(valley)` owns
+    /// `y >= y_valley(x)`.
+    fn owns_branch(&self, x: f64, y: f64) -> bool {
+        match &self.bracket {
+            Bracket::Whole => true,
+            Bracket::Below(valley) => {
+                let (s, t) = valley.at(x);
+                let yv = if self.dir == 0 {
+                    (t - self.cell_t.0) / (self.cell_t.1 - self.cell_t.0)
+                } else {
+                    (s - self.cell_s.0) / (self.cell_s.1 - self.cell_s.0)
+                };
+                y <= yv + 1e-12
+            }
+            Bracket::Above(valley) => {
+                let (s, t) = valley.at(x);
+                let yv = if self.dir == 0 {
+                    (t - self.cell_t.0) / (self.cell_t.1 - self.cell_t.0)
+                } else {
+                    (s - self.cell_s.0) / (self.cell_s.1 - self.cell_s.0)
+                };
+                y >= yv - 1e-12
+            }
+        }
+    }
 }
 
 /// The 3D size of a cell of a piece: its longer diagonal.
@@ -2167,157 +2201,10 @@ impl<'e> Emit<'e> {
         edge_box: &[f64; 6],
         events: &mut Vec<f64>,
     ) {
-        let span = sweep.x1 - sweep.x0;
-        if !(span > 0.0) || boxes_apart(edge_box, self.piece.bounds(), self.pad) {
+        if boxes_apart(edge_box, self.piece.bounds(), self.pad) {
             return;
         }
-        let (u0, u1, v0, v1) = if sweep.dir == 0 {
-            (sweep.x0, sweep.x1, 0.0, 1.0)
-        } else {
-            (0.0, 1.0, sweep.x0, sweep.x1)
-        };
-        let ps0 = sweep.cell_s.0 + u0 * (sweep.cell_s.1 - sweep.cell_s.0);
-        let ps1 = sweep.cell_s.0 + u1 * (sweep.cell_s.1 - sweep.cell_s.0);
-        let pt0 = sweep.cell_t.0 + v0 * (sweep.cell_t.1 - sweep.cell_t.0);
-        let pt1 = sweep.cell_t.0 + v1 * (sweep.cell_t.1 - sweep.cell_t.0);
-        let piece_size = self.piece.size().max(f64::MIN_POSITIVE);
-        let res = (1e-6 * piece_size).max(1e-12);
-        let tol = 1e-10 * piece_size;
-
-        let newton = |tau: f64, s: f64, t: f64| -> Option<[f64; 3]> {
-            let mut x = [tau, s, t];
-            let mut best = x;
-            let mut best_res = f64::INFINITY;
-            for _ in 0..40 {
-                let (c, cd) = curve_at(edge, x[0]);
-                let e = self.piece.evaluate(x[1], x[2]);
-                let residual = norm(sub(c, e.point));
-                if residual < best_res {
-                    best = x;
-                    best_res = residual;
-                }
-                if residual == 0.0 {
-                    break;
-                }
-                let mut system = System::new(3, 3);
-                let r = sub(e.point, c);
-                for ((row, rk), (((&ck, &sk), &tk), &rv)) in system
-                    .j
-                    .iter_mut()
-                    .zip(&mut system.r)
-                    .zip(cd.iter().zip(&e.ds).zip(&e.dt).zip(&r))
-                {
-                    *row = [ck, -sk, -tk, 0.0];
-                    *rk = rv;
-                }
-                let step = solve_damped(&system)?;
-                x = [x[0] + step[0], x[1] + step[1], x[2] + step[2]];
-                if x.iter().any(|v| !v.is_finite() || *v < -0.25 || *v > 1.25) {
-                    break;
-                }
-                if step[0].abs().max(step[1].abs()).max(step[2].abs()) < 1e-15 {
-                    let last = norm(sub(
-                        curve_at(edge, x[0]).0,
-                        self.piece.evaluate(x[1], x[2]).point,
-                    ));
-                    if last < best_res {
-                        best = x;
-                        best_res = last;
-                    }
-                    break;
-                }
-            }
-            let (c, _) = curve_at(edge, best[0]);
-            let rounding = 64.0 * f64::EPSILON * c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-            (best_res <= tol.max(rounding)).then_some(best)
-        };
-
-        let mut stack: Vec<(Vec<H>, f64, f64, &Piece, usize)> =
-            vec![(edge.to_vec(), 0.0, 1.0, self.piece, 0)];
-        let mut budget = 4096usize;
-        while let Some((sub_curve, tau0, tau1, sub_piece, depth)) = stack.pop() {
-            let (s_lo, t_lo) = self.piece.local_of(sub_piece, 0.0, 0.0);
-            let (s_hi, t_hi) = self.piece.local_of(sub_piece, 1.0, 1.0);
-            if s_hi < ps0 - 1e-12 || s_lo > ps1 + 1e-12 || t_hi < pt0 - 1e-12 || t_lo > pt1 + 1e-12
-            {
-                continue;
-            }
-            let hull = curve_hull(&sub_curve);
-            if boxes_apart(&hull.bounds, sub_piece.bounds(), self.pad) {
-                continue;
-            }
-            if let Some(cone) = sub_piece.cone() {
-                if slab_apart(&hull.points, sub_piece.points(), cone.axis, self.pad) {
-                    continue;
-                }
-            }
-            let small = hull.size <= res && sub_piece.size() <= res;
-            let transversal = match (hull.cone, sub_piece.cone()) {
-                (Some(hc), Some(pc)) if hc.angle < 0.25 && pc.angle < 0.25 => {
-                    let theta = det::acos(dot(hc.axis, pc.axis).clamp(-1.0, 1.0));
-                    let spread = hc.angle + pc.angle;
-                    theta + spread < std::f64::consts::FRAC_PI_2 - 1e-9
-                        || theta - spread > std::f64::consts::FRAC_PI_2 + 1e-9
-                }
-                _ => false,
-            };
-            if transversal || small || depth >= 36 || budget == 0 {
-                let s_mid = 0.5 * (s_lo.max(ps0) + s_hi.min(ps1));
-                let t_mid = 0.5 * (t_lo.max(pt0) + t_hi.min(pt1));
-                if let Some([rtau, rs, rt]) = newton(0.5 * (tau0 + tau1), s_mid, t_mid) {
-                    if (-1e-9..=1.0 + 1e-9).contains(&rtau)
-                        && (s_lo - 1e-9..=s_hi + 1e-9).contains(&rs)
-                        && (t_lo - 1e-9..=t_hi + 1e-9).contains(&rt)
-                    {
-                        let cs = (rs - sweep.cell_s.0) / (sweep.cell_s.1 - sweep.cell_s.0);
-                        let ct = (rt - sweep.cell_t.0) / (sweep.cell_t.1 - sweep.cell_t.0);
-                        let (rx, ry) = if sweep.dir == 0 { (cs, ct) } else { (ct, cs) };
-                        if rx >= sweep.x0 - 1e-9 && rx <= sweep.x1 + 1e-9 {
-                            let xc = rx.clamp(sweep.x0, sweep.x1);
-                            let (bs, bt) = sweep.at(xc);
-                            let y_br = if sweep.dir == 0 {
-                                (bt - sweep.cell_t.0) / (sweep.cell_t.1 - sweep.cell_t.0)
-                            } else {
-                                (bs - sweep.cell_s.0) / (sweep.cell_s.1 - sweep.cell_s.0)
-                            };
-                            if (ry - y_br).abs() <= 1e-4 {
-                                events.push(((xc - sweep.x0) / span).clamp(0.0, 1.0));
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if small || depth >= 36 || budget == 0 {
-                    let (box_lo, box_hi) = if sweep.dir == 0 {
-                        (
-                            ((s_lo - ps0) / (ps1 - ps0)).clamp(0.0, 1.0),
-                            ((s_hi - ps0) / (ps1 - ps0)).clamp(0.0, 1.0),
-                        )
-                    } else {
-                        (
-                            ((t_lo - pt0) / (pt1 - pt0)).clamp(0.0, 1.0),
-                            ((t_hi - pt0) / (pt1 - pt0)).clamp(0.0, 1.0),
-                        )
-                    };
-                    events.push(box_lo);
-                    events.push(0.5 * (box_lo + box_hi));
-                    events.push(box_hi);
-                    continue;
-                }
-            }
-            budget -= 1;
-            if hull.size >= sub_piece.size() {
-                let (l, r) = split_curve(&sub_curve);
-                let tm = 0.5 * (tau0 + tau1);
-                stack.push((r, tm, tau1, sub_piece, depth + 1));
-                stack.push((l, tau0, tm, sub_piece, depth + 1));
-            } else {
-                let split_dir = usize::from(!(sub_piece.extent(0) >= sub_piece.extent(1)));
-                for half in sub_piece.halves(split_dir) {
-                    stack.push((sub_curve.clone(), tau0, tau1, half, depth + 1));
-                }
-            }
-        }
+        solve_edge_piece(self.piece, sweep, edge, self.pad, events);
     }
 
     /// The sweep's arcs inside the other patch's domain, partitioned at every
@@ -2337,7 +2224,7 @@ impl<'e> Emit<'e> {
             self.edge_piece_events(sweep, edge, edge_box, &mut events);
         }
         events.sort_by(f64::total_cmp);
-        events.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
+        events.dedup_by(|a, b| (*a - *b).abs() <= 4.0 * f64::EPSILON);
         if let Some(first) = events.first_mut() {
             *first = 0.0;
         }
@@ -2362,7 +2249,7 @@ impl<'e> Emit<'e> {
                 .is_some_and(|(_, m, _)| m >= -1e-12);
             if is_in {
                 match inside_runs.last_mut() {
-                    Some((_, end)) if (*end - l0).abs() <= 1e-13 => *end = l1,
+                    Some((_, end)) if (*end - l0).abs() <= 4.0 * f64::EPSILON => *end = l1,
                     _ => inside_runs.push((l0, l1)),
                 }
             }
@@ -2371,7 +2258,7 @@ impl<'e> Emit<'e> {
         let mut runs = Vec::new();
         for (l_start, l_end) in inside_runs {
             let run_span = l_end - l_start;
-            if !(run_span > 1e-14) {
+            if !(run_span > 0.0) {
                 continue;
             }
             let curve = |u: f64| {
@@ -2584,16 +2471,24 @@ impl<'e> Emit<'e> {
     }
 }
 
-/// Exact coefficient interval `[lo, hi]` of a Bernstein polynomial.
-fn bern_range(b: &Bern) -> (f64, f64) {
-    b.c.iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
-            (lo.min(x), hi.max(x))
-        })
+/// Outward coefficient interval `[lo, hi]` of a Bernstein polynomial,
+/// inflated by at least 64 ulps of its scale to bound evaluation/restriction error.
+fn bern_range_outward(b: &Bern, extra_err: f64) -> (f64, f64) {
+    let (lo, hi) =
+        b.c.iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
+                (lo.min(x), hi.max(x))
+            });
+    let pad = extra_err.max(64.0 * f64::EPSILON * lo.abs().max(hi.abs()));
+    (lo - pad, hi + pad)
 }
 
 fn max_abs_ivl((lo, hi): (f64, f64)) -> f64 {
     lo.abs().max(hi.abs())
+}
+
+fn add_ivl((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
+    (a0 + b0, a1 + b1)
 }
 
 fn mul_ivl((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
@@ -2608,17 +2503,264 @@ fn sub_ivl((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
     (a0 - b1, a1 - b0)
 }
 
+fn scale_ivl(s: f64, (a0, a1): (f64, f64)) -> (f64, f64) {
+    if s >= 0.0 {
+        (s * a0, s * a1)
+    } else {
+        (s * a1, s * a0)
+    }
+}
+
+/// Invert a 3×3 matrix given by its three columns `[c0, c1, c2]` (Cramer's rule).
+fn invert_3x3_cols(c0: V3, c1: V3, c2: V3) -> Option<[[f64; 3]; 3]> {
+    let r0 = cross(c1, c2);
+    let r1 = cross(c2, c0);
+    let r2 = cross(c0, c1);
+    let det = dot(c0, r0);
+    let scale = norm(c0) * norm(c1) * norm(c2);
+    if !det.is_finite() || !(scale > 0.0) || det.abs() <= 1e-14 * scale {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let out = [
+        [r0[0] * inv, r0[1] * inv, r0[2] * inv],
+        [r1[0] * inv, r1[1] * inv, r1[2] * inv],
+        [r2[0] * inv, r2[1] * inv, r2[2] * inv],
+    ];
+    out.iter().flatten().all(|v| v.is_finite()).then_some(out)
+}
+
+/// Certified 3×3 Krawczyk contraction/exclusion/inclusion for `E(u) - P(v, w) = 0`
+/// over the local unit cube `[0, 1]³` of `(sub_curve, sub_piece)`.
+enum Krawczyk3 {
+    /// Proved no root exists in `[0, 1]³`.
+    Excluded,
+    /// Proved a unique root exists in `[0, 1]³`, at local `(u, v, w)`.
+    Unique([f64; 3]),
+    /// Not proved excluded or unique; subdivide further.
+    Unknown,
+}
+
+fn krawczyk_edge_piece(sub_curve: &[H], sub_piece: &Piece) -> Krawczyk3 {
+    let (em, edm) = curve_at(sub_curve, 0.5);
+    let pm = sub_piece.evaluate(0.5, 0.5);
+    let neg = |v: V3| [-v[0], -v[1], -v[2]];
+    let Some(c_inv) = invert_3x3_cols(edm, neg(pm.ds), neg(pm.dt)) else {
+        return Krawczyk3::Unknown;
+    };
+    let e_bnd = curve_deriv_bounds(sub_curve);
+    let (ps_bnd, pt_bnd) = sub_piece.deriv_bounds();
+    let j_cols: [[(f64, f64); 3]; 3] = [
+        e_bnd,
+        ps_bnd.map(|(lo, hi)| (-hi, -lo)),
+        pt_bnd.map(|(lo, hi)| (-hi, -lo)),
+    ];
+    // M = I - C * [J]
+    let mut m_mat = [[(0.0, 0.0); 3]; 3];
+    let mut alpha = 0.0_f64;
+    for (i, (c_row, m_row)) in c_inv.iter().zip(&mut m_mat).enumerate() {
+        let mut row_sum = 0.0_f64;
+        for (j, (j_col, m_slot)) in j_cols.iter().zip(m_row.iter_mut()).enumerate() {
+            let sum = c_row
+                .iter()
+                .zip(j_col)
+                .fold((0.0, 0.0), |acc, (&cik, &jk)| {
+                    add_ivl(acc, scale_ivl(cik, jk))
+                });
+            let entry = if i == j {
+                sub_ivl((1.0, 1.0), sum)
+            } else {
+                (-sum.1, -sum.0)
+            };
+            *m_slot = entry;
+            row_sum += max_abs_ivl(entry);
+        }
+        alpha = alpha.max(row_sum);
+    }
+    if !(alpha < 0.9) {
+        return Krawczyk3::Unknown;
+    }
+
+    // Krawczyk exclusion on [0, 1]³ about midpoint (0.5, 0.5, 0.5).
+    let fm = sub(em, pm.point);
+    let fm_scale = em
+        .iter()
+        .chain(&pm.point)
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let fm_err = 64.0 * f64::EPSILON * fm_scale.max(f64::MIN_POSITIVE);
+    let fm_ivl = fm.map(|v| (v - fm_err, v + fm_err));
+    for (c_row, m_row) in c_inv.iter().zip(&m_mat) {
+        let cf = c_row
+            .iter()
+            .zip(&fm_ivl)
+            .fold((0.0, 0.0), |acc, (&cik, &fk)| {
+                add_ivl(acc, scale_ivl(cik, fk))
+            });
+        let mx = m_row.iter().fold((0.0, 0.0), |acc, &mik| {
+            add_ivl(acc, mul_ivl(mik, (-0.5, 0.5)))
+        });
+        let ki = add_ivl(sub_ivl((0.5, 0.5), cf), mx);
+        if ki.1 < 0.0 || ki.0 > 1.0 {
+            return Krawczyk3::Excluded;
+        }
+    }
+
+    // Newton seed inside [0, 1]³ followed by verified Krawczyk inclusion on B_r ⊆ [0, 1]³.
+    let mut x = [0.5_f64, 0.5, 0.5];
+    let mut converged = false;
+    for _ in 0..24 {
+        let (ec, ed) = curve_at(sub_curve, x[0]);
+        let pe = sub_piece.evaluate(x[1], x[2]);
+        let r = sub(pe.point, ec);
+        let mut sys = System::new(3, 3);
+        for ((row, rk), (((&ck, &sk), &tk), &rv)) in sys
+            .j
+            .iter_mut()
+            .zip(&mut sys.r)
+            .zip(ed.iter().zip(&pe.ds).zip(&pe.dt).zip(&r))
+        {
+            *row = [ck, -sk, -tk, 0.0];
+            *rk = rv;
+        }
+        let Some(step) = solve_damped(&sys) else {
+            break;
+        };
+        x = [x[0] + step[0], x[1] + step[1], x[2] + step[2]];
+        if !x.iter().all(|v| v.is_finite() && (-0.5..=1.5).contains(v)) {
+            break;
+        }
+        if step[0].abs().max(step[1].abs()).max(step[2].abs()) <= 1e-14 {
+            converged = true;
+            break;
+        }
+    }
+    if !converged || !x.iter().all(|v| (0.0..=1.0).contains(v)) {
+        return Krawczyk3::Unknown;
+    }
+    let ec = curve_at(sub_curve, x[0]).0;
+    let pe = sub_piece.evaluate(x[1], x[2]).point;
+    let f0 = sub(ec, pe);
+    let f0_scale = ec.iter().chain(&pe).fold(0.0_f64, |m, v| m.max(v.abs()));
+    let f0_err = 64.0 * f64::EPSILON * f0_scale.max(f64::MIN_POSITIVE);
+    let f0_ivl = f0.map(|v| (v - f0_err, v + f0_err));
+    let mut r0 = 0.0_f64;
+    for c_row in &c_inv {
+        let cf = c_row
+            .iter()
+            .zip(&f0_ivl)
+            .fold((0.0, 0.0), |acc, (&cik, &fk)| {
+                add_ivl(acc, scale_ivl(cik, fk))
+            });
+        r0 = r0.max(max_abs_ivl(cf));
+    }
+    let rad = (4.0 * r0).max(1e-12);
+    let inside = x.iter().all(|&v| v - rad >= 0.0 && v + rad <= 1.0);
+    if inside && r0 + alpha * rad < rad {
+        Krawczyk3::Unique(x)
+    } else {
+        Krawczyk3::Unknown
+    }
+}
+
+/// All sweep parameters `l` in `[0, 1]` where a rational Bézier boundary edge
+/// meets `piece` on `sweep`'s branch, certified via 3×3 Krawczyk contraction.
+fn solve_edge_piece(piece: &Piece, sweep: &Sweep, edge: &[H], pad: f64, events: &mut Vec<f64>) {
+    let span = sweep.x1 - sweep.x0;
+    if !(span > 0.0) {
+        return;
+    }
+    let (u0, u1, v0, v1) = if sweep.dir == 0 {
+        (sweep.x0, sweep.x1, 0.0, 1.0)
+    } else {
+        (0.0, 1.0, sweep.x0, sweep.x1)
+    };
+    let ps0 = sweep.cell_s.0 + u0 * (sweep.cell_s.1 - sweep.cell_s.0);
+    let ps1 = sweep.cell_s.0 + u1 * (sweep.cell_s.1 - sweep.cell_s.0);
+    let pt0 = sweep.cell_t.0 + v0 * (sweep.cell_t.1 - sweep.cell_t.0);
+    let pt1 = sweep.cell_t.0 + v1 * (sweep.cell_t.1 - sweep.cell_t.0);
+    let piece_size = piece.size().max(f64::MIN_POSITIVE);
+    let res = (1e-6 * piece_size).max(1e-12);
+
+    let mut stack: Vec<(Vec<H>, f64, f64, &Piece, usize)> =
+        vec![(edge.to_vec(), 0.0, 1.0, piece, 0)];
+    let mut budget = 4096usize;
+    while let Some((sub_curve, tau0, tau1, sub_piece, depth)) = stack.pop() {
+        let (s_lo, t_lo) = piece.local_of(sub_piece, 0.0, 0.0);
+        let (s_hi, t_hi) = piece.local_of(sub_piece, 1.0, 1.0);
+        if s_hi < ps0 - 1e-12 || s_lo > ps1 + 1e-12 || t_hi < pt0 - 1e-12 || t_lo > pt1 + 1e-12 {
+            continue;
+        }
+        let hull = curve_hull(&sub_curve);
+        if boxes_apart(&hull.bounds, sub_piece.bounds(), pad) {
+            continue;
+        }
+        if let Some(cone) = sub_piece.cone() {
+            if slab_apart(&hull.points, sub_piece.points(), cone.axis, pad) {
+                continue;
+            }
+        }
+        match krawczyk_edge_piece(&sub_curve, sub_piece) {
+            Krawczyk3::Excluded => continue,
+            Krawczyk3::Unique([_, lv, lw]) => {
+                let (rs, rt) = piece.local_of(sub_piece, lv, lw);
+                let cs = (rs - sweep.cell_s.0) / (sweep.cell_s.1 - sweep.cell_s.0);
+                let ct = (rt - sweep.cell_t.0) / (sweep.cell_t.1 - sweep.cell_t.0);
+                let (rx, ry) = if sweep.dir == 0 { (cs, ct) } else { (ct, cs) };
+                if rx >= sweep.x0 && rx <= sweep.x1 && sweep.owns_branch(rx, ry) {
+                    events.push(((rx - sweep.x0) / span).clamp(0.0, 1.0));
+                }
+                // `krawczyk_edge_piece` certified at most one root in this 3D box,
+                // so retiring even an off-branch root is sound.
+                continue;
+            }
+            Krawczyk3::Unknown => {}
+        }
+        let small = hull.size <= res && sub_piece.size() <= res;
+        if small || depth >= 36 || budget == 0 {
+            let (box_lo, box_hi) = if sweep.dir == 0 {
+                (
+                    ((s_lo - ps0) / (ps1 - ps0)).clamp(0.0, 1.0),
+                    ((s_hi - ps0) / (ps1 - ps0)).clamp(0.0, 1.0),
+                )
+            } else {
+                (
+                    ((t_lo - pt0) / (pt1 - pt0)).clamp(0.0, 1.0),
+                    ((t_hi - pt0) / (pt1 - pt0)).clamp(0.0, 1.0),
+                )
+            };
+            events.push(box_lo);
+            events.push(0.5 * (box_lo + box_hi));
+            events.push(box_hi);
+            continue;
+        }
+        budget -= 1;
+        if hull.size >= sub_piece.size() {
+            let (l, r) = split_curve(&sub_curve);
+            let tm = 0.5 * (tau0 + tau1);
+            stack.push((r, tm, tau1, sub_piece, depth + 1));
+            stack.push((l, tau0, tm, sub_piece, depth + 1));
+        } else {
+            let split_dir = usize::from(!(sub_piece.extent(0) >= sub_piece.extent(1)));
+            for half in sub_piece.halves(split_dir) {
+                stack.push((sub_curve.clone(), tau0, tau1, half, depth + 1));
+            }
+        }
+    }
+}
+
 /// All sweep parameters `l` in `[0, 1]` where the sweep's zero curve `g = 0`
 /// meets a boundary plane `b = 0`.
 ///
 /// Uses 2D Bernstein subdivision over the sweep's box `[u0, u1] × [v0, v1]`:
-/// - `g.one_sign` or `b.one_sign` proves no root in the box;
-/// - `b.max_abs() <= clear_b` stops on coincident-boundary / grazing bands
-///   and emits the box's swept bracket;
-/// - row-independent interval Jacobian non-singularity `0 ∉ [gs]*[bt] - [gt]*[bs]`
-///   proves at most one root in the closed box by scalar MVT, certified by 2D Newton;
+/// - `g.one_sign` or `b.one_sign` with outward rounding bounds proves exclusion;
+/// - coordinate-edge sweeps (`edge_sweep`) reduce directly to 1D Bernstein roots;
+/// - exact zero (`all == 0.0`) short-circuits true coincident planes without
+///   dropping small non-zero dips;
+/// - row-independent outward interval Jacobian non-singularity proves at most
+///   one root in `[0, 1]²`, paired with 2D Krawczyk exclusion and verified
+///   in-box inclusion (no out-of-box clamping) and exact valley branch ownership;
 /// - unresolved boxes at depth/budget limits emit their swept bracket so no
-///   tangency or closely-spaced crossing is ever missed.
+///   tangency or closely-spaced crossing is ever silently dropped.
 fn solve_gb(sweep: &Sweep, b_piece: &Bern, clear_b: f64, events: &mut Vec<f64>) {
     let span = sweep.x1 - sweep.x0;
     if !(span > 0.0) {
@@ -2637,8 +2779,7 @@ fn solve_gb(sweep: &Sweep, b_piece: &Bern, clear_b: f64, events: &mut Vec<f64>) 
     if b0.one_sign(clear_b) {
         return;
     }
-    if b0.max_abs() <= clear_b {
-        events.push(0.5);
+    if b0.c.iter().all(|&x| x == 0.0) {
         return;
     }
     let g0 = if u0 == 0.0 && u1 == 1.0 && v0 == 0.0 && v1 == 1.0 {
@@ -2646,8 +2787,31 @@ fn solve_gb(sweep: &Sweep, b_piece: &Bern, clear_b: f64, events: &mut Vec<f64>) 
     } else {
         sweep.g.restrict(u0, u1, v0, v1)
     };
-    let clear_g = sweep.clear.max(64.0 * f64::EPSILON * g0.max_abs());
+    // Coordinate-edge sweeps (`edge_sweep`) lie identically on s = 0/1 or t = 0/1:
+    // solve the 1D restricted boundary polynomial directly.
+    let edge_idx = if g0.du == 1 && g0.dv == 0 && sweep.dir == 1 {
+        Some(usize::from(g0.c.first().copied().unwrap_or(1.0) != 0.0))
+    } else if g0.du == 0 && g0.dv == 1 && sweep.dir == 0 {
+        Some(if g0.c.first().copied().unwrap_or(1.0) == 0.0 {
+            2
+        } else {
+            3
+        })
+    } else {
+        None
+    };
+    if let Some(e) = edge_idx {
+        let edge_b = b0.edge(e);
+        let edge_max = edge_b.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        if edge_max > 0.0 {
+            if let Some(rs) = roots(&edge_b, 64.0 * f64::EPSILON * edge_max) {
+                events.extend(rs);
+            }
+        }
+        return;
+    }
 
+    let clear_g = sweep.clear.max(64.0 * f64::EPSILON * g0.max_abs());
     let mut stack = vec![(g0, b0, 0.0_f64, 1.0_f64, 0.0_f64, 1.0_f64, 0usize)];
     let mut budget = 4096usize;
     while let Some((g, b, u_lo, u_hi, v_lo, v_hi, depth)) = stack.pop() {
@@ -2659,24 +2823,76 @@ fn solve_gb(sweep: &Sweep, b_piece: &Bern, clear_b: f64, events: &mut Vec<f64>) 
         } else {
             (v_lo, v_hi)
         };
-        if b.max_abs() <= clear_b {
-            events.push(l_lo);
-            events.push(0.5 * (l_lo + l_hi));
-            events.push(l_hi);
+        if b.c.iter().all(|&x| x == 0.0) {
             continue;
         }
         let gs = g.derivative(0);
         let gt = g.derivative(1);
         let bs = b.derivative(0);
         let bt = b.derivative(1);
-        let r_gs = bern_range(&gs);
-        let r_gt = bern_range(&gt);
-        let r_bs = bern_range(&bs);
-        let r_bt = bern_range(&bt);
+        let r_gs = bern_range_outward(&gs, 0.0);
+        let r_gt = bern_range_outward(&gt, 0.0);
+        let r_bs = bern_range_outward(&bs, 0.0);
+        let r_bt = bern_range_outward(&bt, 0.0);
         let det_ivl = sub_ivl(mul_ivl(r_gs, r_bt), mul_ivl(r_gt, r_bs));
         let j_scale = max_abs_ivl(r_gs) * max_abs_ivl(r_bt) + max_abs_ivl(r_gt) * max_abs_ivl(r_bs);
-        let unique = j_scale > 0.0 && (det_ivl.0 > 1e-12 * j_scale || det_ivl.1 < -1e-12 * j_scale);
+        let unique = j_scale > 0.0 && (det_ivl.0 > 0.0 || det_ivl.1 < 0.0);
         if unique {
+            // 2D Krawczyk exclusion on [0, 1]² about midpoint (0.5, 0.5).
+            let (am, cm, dm, em) = (
+                gs.at(0.5, 0.5),
+                gt.at(0.5, 0.5),
+                bs.at(0.5, 0.5),
+                bt.at(0.5, 0.5),
+            );
+            let det_m = am * em - cm * dm;
+            if det_m.is_finite() && det_m.abs() > 1e-300 {
+                let c00 = em / det_m;
+                let c01 = -cm / det_m;
+                let c10 = -dm / det_m;
+                let c11 = am / det_m;
+                let m00 = sub_ivl(
+                    (1.0, 1.0),
+                    add_ivl(scale_ivl(c00, r_gs), scale_ivl(c01, r_bs)),
+                );
+                let m01 = {
+                    let s = add_ivl(scale_ivl(c00, r_gt), scale_ivl(c01, r_bt));
+                    (-s.1, -s.0)
+                };
+                let m10 = {
+                    let s = add_ivl(scale_ivl(c10, r_gs), scale_ivl(c11, r_bs));
+                    (-s.1, -s.0)
+                };
+                let m11 = sub_ivl(
+                    (1.0, 1.0),
+                    add_ivl(scale_ivl(c10, r_gt), scale_ivl(c11, r_bt)),
+                );
+                let gm = g.at(0.5, 0.5);
+                let bm = b.at(0.5, 0.5);
+                let err_g = clear_g.max(64.0 * f64::EPSILON * g.max_abs());
+                let err_b = clear_b.max(64.0 * f64::EPSILON * b.max_abs());
+                let gm_i = (gm - err_g, gm + err_g);
+                let bm_i = (bm - err_b, bm + err_b);
+                let ku = add_ivl(
+                    sub_ivl(
+                        (0.5, 0.5),
+                        add_ivl(scale_ivl(c00, gm_i), scale_ivl(c01, bm_i)),
+                    ),
+                    add_ivl(mul_ivl(m00, (-0.5, 0.5)), mul_ivl(m01, (-0.5, 0.5))),
+                );
+                let kv = add_ivl(
+                    sub_ivl(
+                        (0.5, 0.5),
+                        add_ivl(scale_ivl(c10, gm_i), scale_ivl(c11, bm_i)),
+                    ),
+                    add_ivl(mul_ivl(m10, (-0.5, 0.5)), mul_ivl(m11, (-0.5, 0.5))),
+                );
+                if ku.1 < 0.0 || ku.0 > 1.0 || kv.1 < 0.0 || kv.0 > 1.0 {
+                    continue;
+                }
+            }
+
+            // Newton seed + verified 2D Krawczyk inclusion inside [0, 1]² (no clamping).
             let (mut su, mut sv) = (0.5_f64, 0.5_f64);
             let mut converged = false;
             for _ in 0..24 {
@@ -2706,38 +2922,59 @@ fn solve_gb(sweep: &Sweep, b_piece: &Bern, clear_b: f64, events: &mut Vec<f64>) 
                     break;
                 }
             }
-            if converged
-                && (-1e-13..=1.0 + 1e-13).contains(&su)
-                && (-1e-13..=1.0 + 1e-13).contains(&sv)
-            {
-                let su_c = su.clamp(0.0, 1.0);
-                let sv_c = sv.clamp(0.0, 1.0);
-                let g_tol = clear_g.max(1e-11 * g.max_abs());
-                let b_tol = clear_b.max(1e-11 * b.max_abs());
-                if g.at(su_c, sv_c).abs() <= g_tol && b.at(su_c, sv_c).abs() <= b_tol {
-                    let root_u = u_lo + su_c * (u_hi - u_lo);
-                    let root_v = v_lo + sv_c * (v_hi - v_lo);
-                    let (l_root, y_root) = if sweep.dir == 0 {
-                        (root_u, root_v)
-                    } else {
-                        (root_v, root_u)
+            if converged && (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv) {
+                let (a, c, d, e) = (gs.at(su, sv), gt.at(su, sv), bs.at(su, sv), bt.at(su, sv));
+                let det = a * e - c * d;
+                if det.is_finite() && det.abs() > 1e-300 {
+                    let (c00, c01, c10, c11) = (e / det, -c / det, -d / det, a / det);
+                    let m00 = sub_ivl(
+                        (1.0, 1.0),
+                        add_ivl(scale_ivl(c00, r_gs), scale_ivl(c01, r_bs)),
+                    );
+                    let m01 = {
+                        let s = add_ivl(scale_ivl(c00, r_gt), scale_ivl(c01, r_bt));
+                        (-s.1, -s.0)
                     };
-                    let on_branch = if matches!(sweep.bracket, Bracket::Whole) {
-                        true
-                    } else {
-                        let x = sweep.x0 + l_root.clamp(0.0, 1.0) * span;
-                        let (bs_at, bt_at) = sweep.at(x);
-                        let y_br = if sweep.dir == 0 {
-                            (bt_at - sweep.cell_t.0) / (sweep.cell_t.1 - sweep.cell_t.0)
+                    let m10 = {
+                        let s = add_ivl(scale_ivl(c10, r_gs), scale_ivl(c11, r_bs));
+                        (-s.1, -s.0)
+                    };
+                    let m11 = sub_ivl(
+                        (1.0, 1.0),
+                        add_ivl(scale_ivl(c10, r_gt), scale_ivl(c11, r_bt)),
+                    );
+                    let alpha = (max_abs_ivl(m00) + max_abs_ivl(m01))
+                        .max(max_abs_ivl(m10) + max_abs_ivl(m11));
+                    let f0 = g.at(su, sv);
+                    let b0v = b.at(su, sv);
+                    let ef_g = 64.0 * f64::EPSILON * g.max_abs().max(f64::MIN_POSITIVE);
+                    let ef_b = 64.0 * f64::EPSILON * b.max_abs().max(f64::MIN_POSITIVE);
+                    let cf_u = add_ivl(
+                        scale_ivl(c00, (f0 - ef_g, f0 + ef_g)),
+                        scale_ivl(c01, (b0v - ef_b, b0v + ef_b)),
+                    );
+                    let cf_v = add_ivl(
+                        scale_ivl(c10, (f0 - ef_g, f0 + ef_g)),
+                        scale_ivl(c11, (b0v - ef_b, b0v + ef_b)),
+                    );
+                    let r0 = max_abs_ivl(cf_u).max(max_abs_ivl(cf_v));
+                    let rad = (4.0 * r0).max(1e-12);
+                    let inside =
+                        su - rad >= 0.0 && su + rad <= 1.0 && sv - rad >= 0.0 && sv + rad <= 1.0;
+                    if alpha < 1.0 && inside && r0 + alpha * rad < rad {
+                        let root_u = u_lo + su * (u_hi - u_lo);
+                        let root_v = v_lo + sv * (v_hi - v_lo);
+                        let (l_root, y_root) = if sweep.dir == 0 {
+                            (root_u, root_v)
                         } else {
-                            (bs_at - sweep.cell_s.0) / (sweep.cell_s.1 - sweep.cell_s.0)
+                            (root_v, root_u)
                         };
-                        (y_root - y_br).abs() <= 1e-4
-                    };
-                    if on_branch {
-                        events.push(l_root.clamp(0.0, 1.0));
+                        let x = sweep.x0 + l_root.clamp(0.0, 1.0) * span;
+                        if sweep.owns_branch(x, y_root) {
+                            events.push(l_root.clamp(0.0, 1.0));
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
         }
@@ -2998,5 +3235,124 @@ mod tests {
             let (s, t) = sweep.at(sweep.x1 * f64::from(k) / 64.0);
             assert!((s * s + t * t - 0.5).abs() < 1e-15, "s {s} t {t}");
         }
+    }
+
+    /// Doot Round 7a #1a: a small polynomial `b = eps*(x - 1/8)*(x - 3/16)` with
+    /// `|b_ij| <= clear_b` must NOT be treated as a coincident boundary; both
+    /// roots `1/8` and `3/16` must be recovered.
+    #[test]
+    fn doot_r7_tiny_two_root_b_is_not_dropped_as_coincident() {
+        let g = Bern {
+            du: 0,
+            dv: 1,
+            c: vec![-0.5, 0.5],
+        };
+        let dg = g.derivative(1);
+        let sweep = Sweep {
+            cell_s: (0.0, 1.0),
+            cell_t: (0.0, 1.0),
+            g,
+            dg,
+            clear: 1e-14,
+            dir: 0,
+            x0: 0.0,
+            x1: 1.0,
+            bracket: Bracket::Whole,
+        };
+        let eps = 1e-15;
+        let b = Bern {
+            du: 2,
+            dv: 0,
+            c: vec![3.0 / 128.0 * eps, -17.0 / 128.0 * eps, 91.0 / 128.0 * eps],
+        };
+        let mut events = Vec::new();
+        solve_gb(&sweep, &b, 1e-14, &mut events);
+        events.sort_by(f64::total_cmp);
+        assert!(
+            events.iter().any(|&x| (x - 0.125).abs() < 1e-11),
+            "missing root 1/8 in {events:?}"
+        );
+        assert!(
+            events.iter().any(|&x| (x - 0.1875).abs() < 1e-11),
+            "missing root 3/16 in {events:?}"
+        );
+    }
+
+    /// Doot Round 7a #1b: `g = y - 1/2`, `b = x + 2^-45` has its root strictly
+    /// outside `[0, 1]^2`; Newton + Krawczyk must exclude it without clamping
+    /// a fake in-box event at `x = 0`.
+    #[test]
+    fn doot_r7_out_of_box_root_is_excluded_without_clamping() {
+        let g = Bern {
+            du: 0,
+            dv: 1,
+            c: vec![-0.5, 0.5],
+        };
+        let dg = g.derivative(1);
+        let sweep = Sweep {
+            cell_s: (0.0, 1.0),
+            cell_t: (0.0, 1.0),
+            g,
+            dg,
+            clear: 1e-14,
+            dir: 0,
+            x0: 0.0,
+            x1: 1.0,
+            bracket: Bracket::Whole,
+        };
+        let off = det::powi(2.0, -45);
+        let b = Bern {
+            du: 1,
+            dv: 0,
+            c: vec![off, 1.0 + off],
+        };
+        let mut events = Vec::new();
+        solve_gb(&sweep, &b, 64.0 * f64::EPSILON, &mut events);
+        assert!(
+            events.is_empty(),
+            "out-of-box root x = -2^-45 invented in-box event(s): {events:?}"
+        );
+    }
+
+    /// Doot Round 7a #2: a flat piece `P(s, t) = (s, t, 0)` pierced twice by a
+    /// shallow parabolic edge `E(u) = (u, 1/2, eps*((2u - 1)^2 - 1/4))` in one
+    /// box must recover BOTH hits `u = 1/4` and `u = 3/4`.
+    #[test]
+    fn doot_r7_two_hit_curved_edge_in_one_box_finds_both_roots() {
+        let piece = flat_piece();
+        let g = Bern {
+            du: 0,
+            dv: 1,
+            c: vec![-0.5, 0.5],
+        };
+        let dg = g.derivative(1);
+        let sweep = Sweep {
+            cell_s: (0.0, 1.0),
+            cell_t: (0.0, 1.0),
+            g,
+            dg,
+            clear: 1e-14,
+            dir: 0,
+            x0: 0.0,
+            x1: 1.0,
+            bracket: Bracket::Whole,
+        };
+        let eps = 1e-3;
+        let edge: Vec<H> = vec![
+            [0.0, 0.5, 0.75 * eps, 1.0],
+            [0.5, 0.5, -1.25 * eps, 1.0],
+            [1.0, 0.5, 0.75 * eps, 1.0],
+        ];
+        let mut events = Vec::new();
+        solve_edge_piece(&piece, &sweep, &edge, 1e-12, &mut events);
+        events.sort_by(f64::total_cmp);
+        assert!(
+            events.iter().any(|&x| (x - 0.25).abs() < 1e-11),
+            "missing first hit u = 0.25 in {events:?}"
+        );
+        assert!(
+            events.iter().any(|&x| (x - 0.75).abs() < 1e-11),
+            "missing second hit u = 0.75 in {events:?}"
+        );
     }
 }

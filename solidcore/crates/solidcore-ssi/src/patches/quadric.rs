@@ -26,7 +26,7 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::patches::algebraic::{Algebraic, Fitter};
-use crate::patches::field::{roots, Bern, Field};
+use crate::patches::field::{casteljau, roots, split1, Bern, Field};
 use crate::patches::geom3::{Frame, V3 as Exact3};
 use crate::patches::intersect::{Arc, Curve, CurveKind, CurvePoint, Param};
 use crate::patches::invert::Side;
@@ -333,7 +333,7 @@ fn touch(sides: &[Side; 2], p: V3) -> Option<CurvePoint> {
 
 fn wrap_angle(t: f64) -> f64 {
     let w = t.rem_euclid(TAU);
-    if !w.is_finite() || w >= TAU || TAU - w <= 1e-14 {
+    if !w.is_finite() || w >= TAU {
         0.0
     } else {
         w
@@ -341,11 +341,11 @@ fn wrap_angle(t: f64) -> f64 {
 }
 
 /// All angles `t` in `[0, TAU)` where the ellipse meets the plane `(origin, normal)`,
-/// solving `A cos t + B sin t = C` with compensated arithmetic and `atan2` so
-/// grazing tangencies keep full precision.
+/// scaling `(A, B, C)` first and solving `A cos t + B sin t = C` with compensated
+/// arithmetic and `atan2` so grazing arcs retain full precision.
 fn ellipse_plane_events(c: &Ellipse, origin: V3, normal: V3, events: &mut Vec<f64>) {
-    let a = c.r1 * dot(normal, c.e1);
-    let b = c.r2 * dot(normal, c.e2);
+    let a = c.r1 * dot2(&normal, &c.e1);
+    let b = c.r2 * dot2(&normal, &c.e2);
     let parts = [
         two_sum(c.center[0], -origin[0]),
         two_sum(c.center[1], -origin[1]),
@@ -359,121 +359,188 @@ fn ellipse_plane_events(c: &Ellipse, origin: V3, normal: V3, events: &mut Vec<f6
             normal[0], normal[1], normal[2], normal[0], normal[1], normal[2],
         ],
     );
-    let r = det::hypot(a, b);
-    let scale = r.max(rhs.abs()).max(f64::MIN_POSITIVE);
-    if !(r > 1e-14 * scale) {
-        // Plane parallel to the ellipse's plane: constant sign around the loop.
+    let scale = a.abs().max(b.abs()).max(rhs.abs());
+    if !(scale > 0.0) {
         return;
     }
-    let phi = det::atan2(b, a);
-    let disc = dot2(&[a, b, -rhs], &[a, b, rhs]);
-    let band = 32.0 * f64::EPSILON * (a * a + b * b + rhs * rhs);
+    let inv = 1.0 / scale;
+    let (sa, sb, sc) = (a * inv, b * inv, rhs * inv);
+    let r = det::hypot(sa, sb);
+    if !(r > 64.0 * f64::EPSILON) {
+        // Plane parallel to the ellipse's plane: constant sign (or identically zero).
+        return;
+    }
+    let phi = det::atan2(sb, sa);
+    let disc = dot2(&[sa, sb, -sc], &[sa, sb, sc]);
+    let band = 16.0 * f64::EPSILON * (sa * sa + sb * sb + sc * sc);
     if disc < -band {
         return;
     }
-    if disc.abs() <= band {
-        events.push(wrap_angle(if rhs >= 0.0 { phi } else { phi + PI }));
-    }
     if disc > 0.0 {
         let s = disc.sqrt();
-        if rhs >= 0.0 {
-            let delta = det::atan2(s, rhs);
+        if sc >= 0.0 {
+            let delta = det::atan2(s, sc);
             events.push(wrap_angle(phi - delta));
             events.push(wrap_angle(phi + delta));
         } else {
-            let eps = det::atan2(s, -rhs);
+            let eps = det::atan2(s, -sc);
             let center = phi + PI;
             events.push(wrap_angle(center - eps));
             events.push(wrap_angle(center + eps));
         }
     }
+    if disc.abs() <= band {
+        events.push(wrap_angle(if sc >= 0.0 { phi } else { phi + PI }));
+    }
+}
+
+fn single_sign_change(b: &[f64]) -> bool {
+    let changes = b
+        .windows(2)
+        .filter(|w| matches!(w, [x, y] if (*x > 0.0) != (*y > 0.0)))
+        .count();
+    let pos = |x: Option<&f64>| x.is_some_and(|&v| v > 0.0);
+    changes == 1 && pos(b.first()) != pos(b.last())
+}
+
+fn bisect_bern1(b: &[f64]) -> f64 {
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    let f0 = casteljau(b, 0.0);
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if (casteljau(b, mid) > 0.0) == (f0 > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// All angles `t` in `[0, TAU)` where a rational Bézier boundary curve meets
-/// the ellipse, solved via exact 1D Bernstein roots.
+/// the ellipse, solved as certified common 1D Bernstein roots of the plane
+/// pullback `h(τ) = n_ell · (X(τ) - o W(τ)) = 0` and the conic pullback
+/// `g_ell(τ) = u(τ)² + v(τ)² - w(τ)² = 0`.
 fn ellipse_edge_events(c: &Ellipse, edge: &[H], events: &mut Vec<f64>) {
     if edge.len() < 2 {
         return;
     }
+    let deg = edge.len() - 1;
     let n_ell = cross(c.e1, c.e2);
     let o_mag = c.center[0].abs() + c.center[1].abs() + c.center[2].abs();
     let mut h_poly = Vec::with_capacity(edge.len());
     let mut h_scale = 0.0_f64;
+    let (mut uc, mut vc, mut wc) = (
+        Vec::with_capacity(edge.len()),
+        Vec::with_capacity(edge.len()),
+        Vec::with_capacity(edge.len()),
+    );
     for pt in edge {
-        let dx = pt[0] - c.center[0] * pt[3];
-        let dy = pt[1] - c.center[1] * pt[3];
-        let dz = pt[2] - c.center[2] * pt[3];
-        h_poly.push(n_ell[0] * dx + n_ell[1] * dy + n_ell[2] * dz);
+        let d = [
+            pt[0] - c.center[0] * pt[3],
+            pt[1] - c.center[1] * pt[3],
+            pt[2] - c.center[2] * pt[3],
+        ];
+        h_poly.push(dot(n_ell, d));
         let term = pt[0].abs() + pt[1].abs() + pt[2].abs() + o_mag * pt[3].abs();
         h_scale = h_scale.max(term);
+        uc.push(dot(c.e1, d) / c.r1);
+        vc.push(dot(c.e2, d) / c.r2);
+        wc.push(pt[3]);
     }
-    let h_clear = 64.0 * f64::EPSILON * h_scale.max(f64::MIN_POSITIVE);
-    let push_if_on_ellipse = |p: V3, out: &mut Vec<f64>| {
+    let h_err = 64.0 * f64::EPSILON * h_scale.max(f64::MIN_POSITIVE);
+    let u_b = Bern {
+        du: deg,
+        dv: 0,
+        c: uc,
+    };
+    let v_b = Bern {
+        du: deg,
+        dv: 0,
+        c: vc,
+    };
+    let w_b = Bern {
+        du: deg,
+        dv: 0,
+        c: wc,
+    };
+    let g_ell = Bern::sum(&[
+        (1.0, &u_b.mul(&u_b)),
+        (1.0, &v_b.mul(&v_b)),
+        (-1.0, &w_b.mul(&w_b)),
+    ]);
+    let g_scale = (u_b.max_abs() * u_b.max_abs())
+        .max(v_b.max_abs() * v_b.max_abs())
+        .max(w_b.max_abs() * w_b.max_abs())
+        .max(f64::MIN_POSITIVE);
+    let g_err = 64.0 * f64::EPSILON * g_scale;
+
+    let push_angle = |tau: f64, out: &mut Vec<f64>| {
+        let p = curve_at(edge, tau).0;
         let d = sub(p, c.center);
         let (u, v) = (dot(d, c.e1) / c.r1, dot(d, c.e2) / c.r2);
-        let r2 = u * u + v * v;
-        if r2.is_finite() && (r2 - 1.0).abs() <= 1e-3 {
+        if u.is_finite() && v.is_finite() && (u != 0.0 || v != 0.0) {
             out.push(wrap_angle(det::atan2(v, u)));
         }
     };
-    if let Some(taus) = roots(&h_poly, h_clear) {
-        for tau in taus {
-            push_if_on_ellipse(curve_at(edge, tau).0, events);
-        }
-    } else {
-        // The curved boundary edge lies in the ellipse's own plane:
-        // solve u(τ)² + v(τ)² - w(τ)² = 0 as a 1D Bernstein polynomial.
-        let deg = edge.len() - 1;
-        let (mut uc, mut vc, mut wc) = (
-            Vec::with_capacity(edge.len()),
-            Vec::with_capacity(edge.len()),
-            Vec::with_capacity(edge.len()),
-        );
-        for pt in edge {
-            let d = [
-                pt[0] - c.center[0] * pt[3],
-                pt[1] - c.center[1] * pt[3],
-                pt[2] - c.center[2] * pt[3],
-            ];
-            uc.push(dot(c.e1, d) / c.r1);
-            vc.push(dot(c.e2, d) / c.r2);
-            wc.push(pt[3]);
-        }
-        let u_b = Bern {
-            du: deg,
-            dv: 0,
-            c: uc,
-        };
-        let v_b = Bern {
-            du: deg,
-            dv: 0,
-            c: vc,
-        };
-        let w_b = Bern {
-            du: deg,
-            dv: 0,
-            c: wc,
-        };
-        let g_ell = Bern::sum(&[
-            (1.0, &u_b.mul(&u_b)),
-            (1.0, &v_b.mul(&v_b)),
-            (-1.0, &w_b.mul(&w_b)),
-        ]);
-        let g_scale = (u_b.max_abs() * u_b.max_abs())
-            .max(v_b.max_abs() * v_b.max_abs())
-            .max(w_b.max_abs() * w_b.max_abs())
-            .max(f64::MIN_POSITIVE);
-        if let Some(taus) = roots(&g_ell.c, 64.0 * f64::EPSILON * g_scale) {
+
+    if h_poly.iter().all(|&x| x == 0.0) {
+        if let Some(taus) = roots(&g_ell.c, g_err) {
             for tau in taus {
-                push_if_on_ellipse(curve_at(edge, tau).0, events);
+                push_angle(tau, events);
             }
         }
+    } else if g_ell.c.iter().all(|&x| x == 0.0) {
+        if let Some(taus) = roots(&h_poly, h_err) {
+            for tau in taus {
+                push_angle(tau, events);
+            }
+        }
+    } else {
+        let mut stack = vec![(h_poly.clone(), g_ell.c.clone(), 0.0_f64, 1.0_f64, 0usize)];
+        let mut budget = 4096usize;
+        while let Some((hb, gb, t0, t1, depth)) = stack.pop() {
+            let h_clear = hb.iter().all(|&x| x > h_err) || hb.iter().all(|&x| x < -h_err);
+            let g_clear = gb.iter().all(|&x| x > g_err) || gb.iter().all(|&x| x < -g_err);
+            if h_clear || g_clear {
+                continue;
+            }
+            if single_sign_change(&hb) {
+                let loc = bisect_bern1(&hb);
+                let g_tol =
+                    g_err.max(64.0 * f64::EPSILON * gb.iter().fold(0.0_f64, |m, x| m.max(x.abs())));
+                if casteljau(&gb, loc).abs() <= g_tol {
+                    push_angle(t0 + loc * (t1 - t0), events);
+                }
+                continue;
+            }
+            if single_sign_change(&gb) {
+                let loc = bisect_bern1(&gb);
+                let h_tol =
+                    h_err.max(64.0 * f64::EPSILON * hb.iter().fold(0.0_f64, |m, x| m.max(x.abs())));
+                if casteljau(&hb, loc).abs() <= h_tol {
+                    push_angle(t0 + loc * (t1 - t0), events);
+                }
+                continue;
+            }
+            if depth >= 48 || (t1 - t0) <= 1e-13 || budget == 0 {
+                push_angle(t0, events);
+                push_angle(0.5 * (t0 + t1), events);
+                push_angle(t1, events);
+                continue;
+            }
+            budget -= 1;
+            let tm = 0.5 * (t0 + t1);
+            let (hl, hr) = split1(&hb);
+            let (gl, gr) = split1(&gb);
+            stack.push((hr, gr, tm, t1, depth + 1));
+            stack.push((hl, gl, t0, tm, depth + 1));
+        }
     }
-    // Always include endpoints that lie on the ellipse (handles coincident arcs).
+
     for tau in [0.0, 1.0] {
-        let p = curve_at(edge, tau).0;
-        if dot(n_ell, sub(p, c.center)).abs() <= 1e-9 * h_scale.max(1.0) {
-            push_if_on_ellipse(p, events);
+        if casteljau(&h_poly, tau).abs() <= h_err && casteljau(&g_ell.c, tau).abs() <= g_err {
+            push_angle(tau, events);
         }
     }
 }
@@ -500,10 +567,10 @@ fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
         }
     }
     events.sort_by(f64::total_cmp);
-    events.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
+    events.dedup_by(|a, b| (*a - *b).abs() <= 4.0 * f64::EPSILON);
     if events.len() > 1 {
         if let (Some(&first), Some(&last)) = (events.first(), events.last()) {
-            if TAU - last + first <= 1e-13 {
+            if TAU - last + first <= 4.0 * f64::EPSILON {
                 events.pop();
             }
         }
@@ -591,7 +658,7 @@ fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
 
     for (t_start, t_end) in runs {
         let span = t_end - t_start;
-        if !(span > 1e-14) {
+        if !(span > 0.0) {
             continue;
         }
         let steps = (span * (long / short) / settings.max_turn)
@@ -701,5 +768,104 @@ fn orient(sides: &[Side; 2], points: &mut [CurvePoint]) {
         .sum();
     if along < 0.0 {
         points.reverse();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::patches::geom3::{Frame, V3 as Exact3};
+
+    /// Doot Round 7a #4: unit circle clipped against `x >= 1 - 2^-50` must NOT
+    /// swallow the two real roots (`disc = 2^-49 - 2^-100`) into a single
+    /// tangency angle `t = 0`; it must emit both roots enclosing the `8.43e-8 rad` arc.
+    #[test]
+    fn doot_r7_discriminant_band_unit_circle_keeps_micro_arc() {
+        let c = Ellipse {
+            center: [0.0, 0.0, 0.0],
+            e1: [1.0, 0.0, 0.0],
+            e2: [0.0, 1.0, 0.0],
+            r1: 1.0,
+            r2: 1.0,
+        };
+        let x_cut = 1.0 - det::powi(2.0, -50);
+        let mut events = Vec::new();
+        ellipse_plane_events(&c, [x_cut, 0.0, 0.0], [1.0, 0.0, 0.0], &mut events);
+        events.sort_by(f64::total_cmp);
+        let expected = det::acos(x_cut);
+        assert!(
+            events.iter().any(|&t| (t - expected).abs() < 1e-12),
+            "missing +delta ({expected}) in {events:?}"
+        );
+        assert!(
+            events.iter().any(|&t| (t - (TAU - expected)).abs() < 1e-12),
+            "missing -delta ({}) in {events:?}",
+            TAU - expected
+        );
+
+        // Full `quadric::clip` against a plane `[x_cut, 2] x [-2, 2]` and unit sphere.
+        let plane = Patch {
+            u_degree: 1,
+            v_degree: 1,
+            u_count: 2,
+            v_count: 2,
+            poles: vec![
+                [x_cut, -2.0, 0.0],
+                [x_cut, 2.0, 0.0],
+                [2.0, -2.0, 0.0],
+                [2.0, 2.0, 0.0],
+            ],
+            weights: None,
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            analytic: Some(Surf::Plane {
+                f: Frame {
+                    o: Exact3::new(0.0, 0.0, 0.0),
+                    z: Exact3::new(0.0, 0.0, 1.0),
+                    x: Exact3::new(1.0, 0.0, 0.0),
+                },
+            }),
+        };
+        let sphere = crate::patches::shapes::sphere(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            1.0,
+            [0.0, 360.0],
+            [-90.0, 90.0],
+        );
+        let sides = [
+            Side::with_pieces(&plane, 0, plane.bezier_pieces(0).unwrap()).unwrap(),
+            Side::with_pieces(&sphere, 0, sphere.bezier_pieces(0).unwrap()).unwrap(),
+        ];
+        // Also verify Doot Round 7a #3: an outside query (-1e-11) on `plane` stays strictly outside.
+        let out_uv = sides[0]
+            .place([x_cut - 1e-11, 0.0, 0.0], None)
+            .expect("invert near plane edge");
+        assert!(
+            sides[0].margin(out_uv, 0.0) < 0.0,
+            "outside query (-1e-11) turned inside: {out_uv:?}"
+        );
+
+        let mut closed = Closed::default();
+        let settings = Settings {
+            contact: 1e-11,
+            max_step: 0.02,
+            max_turn: 0.06,
+        };
+        clip(&c, &sides, &settings, &mut closed);
+        assert_eq!(
+            closed.arcs.len(),
+            1,
+            "unit circle with x >= 1 - 2^-50 must preserve 1 micro-arc, got {}",
+            closed.arcs.len()
+        );
+        let pts = &closed.arcs[0].points;
+        let span_y = (pts.last().unwrap().p[1] - pts.first().unwrap().p[1]).abs();
+        assert!(
+            (span_y - 2.0 * expected).abs() < 1e-9,
+            "micro-arc y-span {span_y} != expected {}",
+            2.0 * expected
+        );
     }
 }

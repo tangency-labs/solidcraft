@@ -33,6 +33,8 @@ pub(crate) struct Side {
     pub domain: [f64; 4],
     /// Whether the patch closes on itself in u and in v (a seam).
     pub closed: [bool; 2],
+    /// Which of the four domain edges (u=u0, u=u1, v=v0, v=v1) are collapsed to a single point.
+    collapsed: [bool; 4],
     /// The patch's size, for the inversion's own check.
     pub size: f64,
 }
@@ -58,6 +60,7 @@ impl Side {
                 "patch {index}: its knots are too few for its poles"
             ))
         })?;
+        let collapsed = detect_collapsed_edges(&pieces, domain, size);
         Ok(Side {
             index,
             pieces,
@@ -65,6 +68,7 @@ impl Side {
             analytic: patch.analytic.clone(),
             domain,
             closed: patch.closed(),
+            collapsed,
             size,
         })
     }
@@ -158,13 +162,23 @@ impl Side {
             .nurbs
             .closest(Exact3::new(p[0], p[1], p[2]), f64::INFINITY)?;
         // Newton from the certified hit runs on past the boundary where it must.
-        // Where it does not reproduce the point the parameters are unknown: not
-        // the hit's, which a point outside the patch has clamped to its boundary,
-        // and which would read as inside it (spurious curves on two overlapping
-        // sphere patches, ssi-corpus c6_spheres_overlap).
+        // Where it does not reproduce the point the parameters are unknown: never
+        // accept a boundary-clamped closest point on a non-collapsed edge (which
+        // would turn an outside point (-delta, v) into u = 0 inside). Only accept
+        // `hit` directly when strictly interior or on a collapsed pole/apex edge
+        // where Newton's Jacobian degenerates.
         match self.newton_from(p, hit.u, hit.v) {
             Some((uv, true)) => Some(uv),
-            _ if norm(sub(self.at(hit.u, hit.v).0, p)) <= 1e-10 * self.size => Some((hit.u, hit.v)),
+            _ if self.margin((hit.u, hit.v), 0.0) > 1e-9
+                && norm(sub(self.at(hit.u, hit.v).0, p)) <= 1e-10 * self.size =>
+            {
+                Some((hit.u, hit.v))
+            }
+            _ if self.on_collapsed_edge((hit.u, hit.v))
+                && norm(sub(self.at(hit.u, hit.v).0, p)) <= 1e-12 * self.size =>
+            {
+                Some((hit.u, hit.v))
+            }
             _ => None,
         }
     }
@@ -221,23 +235,41 @@ impl Side {
         }
     }
 
+    /// Whether `(u, v)` lies on one of the patch's collapsed pole/apex edges.
+    fn on_collapsed_edge(&self, (u, v): (f64, f64)) -> bool {
+        let d = self.domain;
+        let (su, sv) = ((d[1] - d[0]).abs().max(1.0), (d[3] - d[2]).abs().max(1.0));
+        (self.collapsed[0] && (u - d[0]).abs() <= 1e-12 * su)
+            || (self.collapsed[1] && (u - d[1]).abs() <= 1e-12 * su)
+            || (self.collapsed[2] && (v - d[2]).abs() <= 1e-12 * sv)
+            || (self.collapsed[3] && (v - d[3]).abs() <= 1e-12 * sv)
+    }
+
     /// Exact boundary carriers for every non-seam boundary side of this patch:
-    /// verified transversal planes `(origin, unit_normal)` and any residual
-    /// curved or non-planar rational Bézier edge segments.
+    /// verified transversal planes `(origin, unit_normal)` whose homogeneous
+    /// residual vanishes to rounding on every boundary control point, and any
+    /// residual curved or non-planar rational Bézier edge segments.
     pub fn boundary_carriers(&self) -> BoundaryCarriers {
-        let tol = 1e-11 * self.size;
+        let fit_tol = 64.0 * f64::EPSILON * self.size;
         let d = self.domain;
         let eps_u = 1e-12 * (d[1] - d[0]).abs().max(1.0);
         let eps_v = 1e-12 * (d[3] - d[2]).abs().max(1.0);
         let planar_patch = match &self.analytic {
             Some(Surf::Plane { f }) => Some([f.z.x, f.z.y, f.z.z]),
             None => {
+                let all_h: Vec<H> = self
+                    .pieces
+                    .iter()
+                    .flat_map(|p| p.c.iter().copied())
+                    .collect();
                 let all_poles: Vec<V3> = self
                     .pieces
                     .iter()
                     .flat_map(|p| p.points().iter().copied())
                     .collect();
-                fit_plane(&all_poles, tol).map(|(_, n)| n)
+                fit_plane(&all_poles, fit_tol)
+                    .filter(|&(o, n)| all_h_in_plane(&all_h, o, n))
+                    .map(|(_, n)| n)
             }
             Some(_) => None,
         };
@@ -258,22 +290,19 @@ impl Side {
                 })
                 .map(|p| p.edge(e))
                 .collect();
-            let pts: Vec<V3> = segs
+            let all_h: Vec<H> = segs.iter().flat_map(|seg| seg.iter().copied()).collect();
+            let pts: Vec<V3> = all_h
                 .iter()
-                .flat_map(|seg| seg.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]))
+                .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
                 .collect();
             let Some(&p0) = pts.first() else {
                 continue;
             };
-            let max_r = pts
-                .iter()
-                .map(|&p| norm(sub(p, p0)))
-                .fold(0.0_f64, f64::max);
-            if max_r <= 1e-12 * self.size {
+            if self.collapsed.get(e).copied().unwrap_or(false) {
                 // Collapsed pole or cone apex: add an axial separator plane so
                 // curves crossing the apex (e.g. cone nappes) get an exact event.
                 if let Some(f) = self.analytic.as_ref().and_then(Surf::frame) {
-                    push_unique_plane(&mut out.planes, p0, [f.z.x, f.z.y, f.z.z], tol);
+                    push_unique_plane(&mut out.planes, p0, [f.z.x, f.z.y, f.z.z], self.size);
                 } else {
                     let (mut sum, mut count) = ([0.0; 3], 0usize);
                     for piece in &self.pieces {
@@ -286,8 +315,8 @@ impl Side {
                         let inv = 1.0 / count as f64;
                         let centroid = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
                         let axis = sub(centroid, p0);
-                        if norm(axis) > tol {
-                            push_unique_plane(&mut out.planes, p0, axis, tol);
+                        if norm(axis) > fit_tol {
+                            push_unique_plane(&mut out.planes, p0, axis, self.size);
                         }
                     }
                 }
@@ -304,17 +333,17 @@ impl Side {
                     let (u, v) = side_uv(t);
                     let ns = self.at(u, v).1;
                     let len = norm(ns);
-                    len > 1e-12 && dot(n, ns).abs() < 0.99 * len
+                    len > f64::MIN_POSITIVE && dot(n, ns).abs() < 0.99 * len
                 })
             };
             if let Some(n_patch) = planar_patch {
-                if let Some((o, dir)) = fit_line(&pts, tol) {
+                if let Some((o, dir)) = fit_line(&pts, fit_tol) {
                     let n_edge = cross(n_patch, dir);
                     let len = norm(n_edge);
-                    if len > 1e-12 {
+                    if len > f64::MIN_POSITIVE {
                         let n_unit = scale(n_edge, 1.0 / len);
-                        if all_in_plane(&pts, o, n_unit, tol) {
-                            push_unique_plane(&mut out.planes, o, n_unit, tol);
+                        if all_h_in_plane(&all_h, o, n_unit) {
+                            push_unique_plane(&mut out.planes, o, n_unit, self.size);
                             continue;
                         }
                     }
@@ -325,8 +354,8 @@ impl Side {
             if let Some(f) = self.analytic.as_ref().and_then(Surf::frame) {
                 let axis = [f.z.x, f.z.y, f.z.z];
                 let orig = [f.o.x, f.o.y, f.o.z];
-                if all_in_plane(&pts, p0, axis, tol) && transversal(axis) {
-                    push_unique_plane(&mut out.planes, p0, axis, tol);
+                if all_h_in_plane(&all_h, p0, axis) && transversal(axis) {
+                    push_unique_plane(&mut out.planes, p0, axis, self.size);
                     continue;
                 }
                 let p_far = pts
@@ -338,19 +367,19 @@ impl Side {
                     .unwrap_or(p0);
                 let n_raw = cross(axis, sub(p_far, orig));
                 let len = norm(n_raw);
-                if len > tol {
+                if len > fit_tol {
                     let n_mer = scale(n_raw, 1.0 / len);
-                    if all_in_plane(&pts, orig, n_mer, tol) && transversal(n_mer) {
-                        push_unique_plane(&mut out.planes, orig, n_mer, tol);
+                    if all_h_in_plane(&all_h, orig, n_mer) && transversal(n_mer) {
+                        push_unique_plane(&mut out.planes, orig, n_mer, self.size);
                         continue;
                     }
                 }
                 out.edges.extend(segs);
                 continue;
             }
-            if let Some((o, n)) = fit_plane(&pts, tol) {
-                if transversal(n) {
-                    push_unique_plane(&mut out.planes, o, n, tol);
+            if let Some((o, n)) = fit_plane(&pts, fit_tol) {
+                if all_h_in_plane(&all_h, o, n) && transversal(n) {
+                    push_unique_plane(&mut out.planes, o, n, self.size);
                     continue;
                 }
             }
@@ -360,81 +389,61 @@ impl Side {
     }
 }
 
-/// Exact boundary carriers for a single rational Bézier piece (used by `trace_local`,
-/// which clips against one piece's parameter square).
-pub(crate) fn piece_boundary_carriers(piece: &Piece) -> BoundaryCarriers {
-    let size = piece.size().max(f64::MIN_POSITIVE);
-    let tol = 1e-11 * size;
-    let planar_piece = fit_plane(piece.points(), tol).map(|(_, n)| n);
-    let mut out = BoundaryCarriers::default();
-    for e in 0..4 {
-        let seg = piece.edge(e);
-        let pts: Vec<V3> = seg
+fn detect_collapsed_edges(pieces: &[Piece], d: [f64; 4], size: f64) -> [bool; 4] {
+    let eps_u = 1e-12 * (d[1] - d[0]).abs().max(1.0);
+    let eps_v = 1e-12 * (d[3] - d[2]).abs().max(1.0);
+    let mut out = [false; 4];
+    for (e, slot) in out.iter_mut().enumerate() {
+        let pts: Vec<V3> = pieces
             .iter()
+            .filter(|p| match e {
+                0 => (p.u0 - d[0]).abs() <= eps_u,
+                1 => (p.u1 - d[1]).abs() <= eps_u,
+                2 => (p.v0 - d[2]).abs() <= eps_v,
+                _ => (p.v1 - d[3]).abs() <= eps_v,
+            })
+            .flat_map(|p| p.edge(e))
             .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
             .collect();
-        let Some(&p0) = pts.first() else {
-            continue;
-        };
-        let max_r = pts
-            .iter()
-            .map(|&p| norm(sub(p, p0)))
-            .fold(0.0_f64, f64::max);
-        if max_r <= 1e-12 * size {
-            continue;
+        if let Some(&p0) = pts.first() {
+            let max_r = pts
+                .iter()
+                .map(|&p| norm(sub(p, p0)))
+                .fold(0.0_f64, f64::max);
+            *slot = max_r <= 64.0 * f64::EPSILON * size;
         }
-        let transversal = |n: V3| {
-            [0.15, 0.5, 0.85].iter().all(|&t| {
-                let (s, u) = match e {
-                    0 => (0.0, t),
-                    1 => (1.0, t),
-                    2 => (t, 0.0),
-                    _ => (t, 1.0),
-                };
-                let ev = piece.evaluate(s, u);
-                let ns = cross(ev.ds, ev.dt);
-                let len = norm(ns);
-                len > 1e-12 && dot(n, ns).abs() < 0.99 * len
-            })
-        };
-        if let Some(n_patch) = planar_piece {
-            if let Some((o, dir)) = fit_line(&pts, tol) {
-                let n_edge = cross(n_patch, dir);
-                let len = norm(n_edge);
-                if len > 1e-12 {
-                    let n_unit = scale(n_edge, 1.0 / len);
-                    if all_in_plane(&pts, o, n_unit, tol) {
-                        push_unique_plane(&mut out.planes, o, n_unit, tol);
-                        continue;
-                    }
-                }
-            }
-            out.edges.push(seg);
-            continue;
-        }
-        if let Some((o, n)) = fit_plane(&pts, tol) {
-            if transversal(n) {
-                push_unique_plane(&mut out.planes, o, n, tol);
-                continue;
-            }
-        }
-        out.edges.push(seg);
     }
     out
 }
 
-fn push_unique_plane(planes: &mut Vec<(V3, V3)>, origin: V3, normal: V3, tol: f64) {
+fn push_unique_plane(planes: &mut Vec<(V3, V3)>, origin: V3, normal: V3, size: f64) {
     let len = norm(normal);
-    if !(len > 1e-12) {
+    if !(len > f64::MIN_POSITIVE) {
         return;
     }
     let n = scale(normal, 1.0 / len);
-    let dup = planes
-        .iter()
-        .any(|&(eo, en)| dot(en, n).abs() >= 1.0 - 1e-12 && dot(en, sub(origin, eo)).abs() <= tol);
+    let tol = 64.0 * f64::EPSILON * size;
+    let dup = planes.iter().any(|&(eo, en)| {
+        dot(en, n).abs() >= 1.0 - 64.0 * f64::EPSILON && dot(en, sub(origin, eo)).abs() <= tol
+    });
     if !dup {
         planes.push((origin, n));
     }
+}
+
+/// Exact homogeneous plane identity test: `|n · (X_k - o W_k)| <= 64 * eps * coord_scale`
+/// for every homogeneous control point. Rejects slightly curved edges so only
+/// true algebraic planes become planar carriers.
+fn all_h_in_plane(hs: &[H], origin: V3, normal: V3) -> bool {
+    let o_mag = origin[0].abs() + origin[1].abs() + origin[2].abs();
+    hs.iter().all(|h| {
+        let dx = h[0] - origin[0] * h[3];
+        let dy = h[1] - origin[1] * h[3];
+        let dz = h[2] - origin[2] * h[3];
+        let residual = (normal[0] * dx + normal[1] * dy + normal[2] * dz).abs();
+        let coord_scale = h[0].abs() + h[1].abs() + h[2].abs() + o_mag * h[3].abs();
+        residual <= 64.0 * f64::EPSILON * coord_scale.max(f64::MIN_POSITIVE)
+    })
 }
 
 fn all_in_plane(pts: &[V3], origin: V3, normal: V3, tol: f64) -> bool {
