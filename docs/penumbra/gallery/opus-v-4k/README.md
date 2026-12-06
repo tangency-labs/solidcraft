@@ -6,3 +6,4 @@ Verified headless Penumbra renders on Radeon RX 9070 XT. These are display JPEGs
 - [Guitar detail — image](03-guitar-detail.jpg) · [render statistics](03-guitar-detail.md)
 - [Oblique overview — image](04-oblique-overview.jpg) · [render statistics](04-oblique-overview.md)
 - [Circuit — image](05-circuit.jpg) · [render statistics](05-circuit.md)
+- [Optical assembly, reframed — image](06-optics-reframed.jpg) · [render statistics](06-optics-reframed.md)
