@@ -35,7 +35,7 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
 use crate::weld::{WeldRecord, WeldSettings};
-use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
+use crate::weld_edge::{EdgeAsked, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
@@ -946,9 +946,30 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
         return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
     }
     let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
-    let face = if s.face == "flat" { Some(EdgeFace::Flush) } else { None };
-    let e = edge_weld_found(pair, &joint, face, s, level)?;
-    Ok(BuiltWeld { bodies: vec![e.body], notices: e.notices.into_iter().map(WeldNotice::Edge).collect() })
+    // convex: the height `h` given, else a quarter of the stack (Q169); concave: the depth `h`
+    let h = s.size.get("h").copied();
+    let face = match s.face.as_str() {
+        "flat" => Some(EdgeFace::Flush),
+        "concave" => Some(EdgeFace::Concave { depth: h.unwrap_or(FACE_HEIGHT) }),
+        _ => h.map(|height| EdgeFace::Convex { height }),
+    };
+    let end = match s.ends.as_str() {
+        "tapered" => EdgeEnd::Taper,
+        "rounded" => EdgeEnd::Round,
+        _ => EdgeEnd::Square,
+    };
+    let side = match (s.both_sides, s.side.as_str()) {
+        (true, _) => EdgeSide::Both,
+        (false, "other") => EdgeSide::Other,
+        _ => EdgeSide::Arrow,
+    };
+    let welds = edge_weld_found_as(pair, &joint, &EdgeAsked { face, ends: [end; 2], side }, s, level)?;
+    let (mut bodies, mut notices) = (Vec::new(), Vec::new());
+    for e in welds {
+        bodies.push(e.body);
+        notices.extend(e.notices.into_iter().map(WeldNotice::Edge));
+    }
+    Ok(BuiltWeld { bodies, notices })
 }
 
 fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
