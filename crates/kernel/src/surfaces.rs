@@ -1374,12 +1374,6 @@ pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) 
     if let Some(made) = crate::route::held_make_named("extrude sheet", |k| k.extrude_sheet(plane, chains, start, end)) {
         return made;
     }
-    solidcore_extrude_sheet(plane, chains, lo, hi)
-}
-
-/// solidcore's [`extrude_sheet`] of checked input, from `lo` to `hi` (`lo < hi`): what the
-/// loopback kernel runs on its own.
-pub(crate) fn solidcore_extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], lo: f64, hi: f64) -> Result<Body> {
     let base = plane.offset(lo);
     let n = plane.normal().normalized().ok_or_else(|| invalid("extrude frame has no normal"))?;
     let pieces = numbered(chains)
@@ -1503,20 +1497,6 @@ fn revolved_sheet(plane: &Plane, chains: &[Vec<Seg2>], (axis_origin, axis_dir): 
     if let Some(made) = crate::route::held_make_named("revolve sheet", |k| k.revolve_sheet(plane, chains, axis, start, sweep, faced)) {
         return made;
     }
-    solidcore_revolve_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, faced)
-}
-
-/// solidcore's [`revolve_sheet`] (or [`revolve_sheet_legacy_sides`] when not `faced`) of
-/// checked input: what the loopback kernel runs on its own.
-pub(crate) fn solidcore_revolve_sheet(
-    plane: &Plane,
-    chains: &[Vec<Seg2>],
-    (axis_origin, axis_dir): (Vec2, Vec2),
-    start: f64,
-    sweep: f64,
-    faced: bool,
-) -> Result<Body> {
-    use std::f64::consts::TAU;
     let d = axis_dir.normalized().ok_or_else(|| invalid("revolve axis has no direction"))?;
     let side = |p: Vec2| d.cross(p - axis_origin);
     let on_axis = |p: Vec2| side(p).abs() < 1e-7;
@@ -1573,11 +1553,6 @@ pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::Path
     }) {
         return made;
     }
-    solidcore_sweep_sheet(plane, chains, path, ctl)
-}
-
-/// solidcore's [`sweep_sheet_with`] of checked input: what the loopback kernel runs on its own.
-pub(crate) fn solidcore_sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
     let runs = smooth_runs(path)?;
     let controlled = ctl.varies() || matches!(ctl.orientation, crate::SweepOrientation::Direction(_));
     if controlled && runs.len() > 1 {
@@ -1659,11 +1634,6 @@ pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>
     if let Some(made) = crate::route::held_make_named("loft sheet", |k| k.loft_sheet(sections, rails, fit)) {
         return made;
     }
-    solidcore_loft_sheet(sections, rails, fit)
-}
-
-/// solidcore's [`loft_sheet_with_rails`]: what the loopback kernel runs on its own.
-pub(crate) fn solidcore_loft_sheet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
     lofted_sheet(sections, None, rails, fit, true, &LoftShape::default())
 }
 

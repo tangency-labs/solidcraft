@@ -313,8 +313,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         start: f64,
         end: f64,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        let (lo, hi) = if end >= start { (start, end) } else { (end, start) };
-        Self::held(crate::surfaces::solidcore_extrude_sheet(plane, chains, lo, hi))
+        Self::held(crate::held_kernel::bypassed(|| crate::extrude_sheet(plane, chains, start, end)))
     }
 
     fn revolve_sheet(
@@ -326,7 +325,13 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         sweep: f64,
         faced: bool,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::surfaces::solidcore_revolve_sheet(plane, chains, (axis.origin, axis.dir), start, sweep, faced))
+        Self::held(crate::held_kernel::bypassed(|| {
+            if faced {
+                crate::revolve_sheet(plane, chains, axis.origin, axis.dir, start, sweep)
+            } else {
+                crate::revolve_sheet_legacy_sides(plane, chains, axis.origin, axis.dir, start, sweep)
+            }
+        }))
     }
 
     fn sweep_sheet(
@@ -337,7 +342,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         options: &solidcraft_kernel_api::SweepOptions,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let made = crate::sweep_api::segs(path)
-            .and_then(|path| crate::surfaces::solidcore_sweep_sheet(plane, chains, &path, &crate::sweep_api::control(options)));
+            .and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, &crate::sweep_api::control(options))));
         Self::held(made)
     }
 
@@ -347,7 +352,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         rails: &[Vec<solidcore_record::Vec3>],
         fit: solidcraft_kernel_api::RailFit,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::surfaces::solidcore_loft_sheet(sections, rails, fit))
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_with_rails(sections, rails, fit)))
     }
 
     fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -1216,7 +1221,10 @@ mod tests {
                     "loft_sheet",
                     crate::loft_sheet(&[
                         (Plane::XY, line.clone()),
-                        (Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY }, vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }]),
+                        (
+                            Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY },
+                            vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }],
+                        ),
                     ])
                     .unwrap(),
                 ),
