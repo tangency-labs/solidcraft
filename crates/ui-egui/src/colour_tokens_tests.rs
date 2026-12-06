@@ -162,6 +162,7 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("tool_form/catalog.rs", 1, "a library appearance swatch: RGB is authored catalog data"),
     ("render_ui/scene.rs", 2, "Browser appearance swatches: the colours are document data"),
     ("browser.rs", 1, "a component identification swatch in the Browser: the colour is document data (#16677)"),
+    ("sketch_state.rs", 1, "a sketch icon in the sketch's own colour: the colour is document data (#18115)"),
     ("render_workspace_library.rs", 1, "a catalog appearance preview: the colour is authored data"),
     ("render_workspace_materials.rs", 1, "an authored material swatch: the displayed colour is the material data"),
     ("render_workspace_quality.rs", 1, "the denoise guide legend reproduces categorical mask pixels; colour is exported image data"),
@@ -192,9 +193,10 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("issue_report.rs", 1, "a shrunk screenshot's averaged pixels: image data"),
     (
         "viewport.rs",
-        14,
+        15,
         "colours from data (a component's, a face's or a body's appearance, the analysis legend), tokens given an alpha or \
-         blended (the selected origin plane, the section rim, the faded edges of what Isolate shows as wireframe), the grey ring of the origin point and of a component's origin, the white \
+         blended (the selected origin plane, the section rim, the faded edges of what Isolate shows as wireframe, a finished \
+         sketch's standalone points faded with its curves outside what you work in), the grey ring of the origin point and of a component's origin, the white \
          outline of the orbit mark, and the yellow of a sketch path's first point, which should become a token; the guard now also counts \
          the literals below viewport.rs's mid-file test items (#13497), and the black used to shade the ink highlight token",
     ),

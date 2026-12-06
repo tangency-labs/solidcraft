@@ -1370,6 +1370,9 @@ fn delete_on_the_selection_checks_off_the_window_thread() {
 fn a_confirmed_delete_runs_with_what_its_check_kept() {
     let mut h = Harness::new();
     h.app.home.open = false;
+    // Include a structural deletion: sketch-only deletes defer later failures to Finish Sketch.
+    let spare = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
     let sk = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     let side = h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true})).unwrap()["curves"][0]
         .as_str()
@@ -1380,10 +1383,10 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     for i in 0..3 {
         h.app.run("solid.cylinder", json!({"base": [12 + 6 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"})).unwrap();
     }
-    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 2})).unwrap();
     h.app.run("sketch.edit", json!({"sketch": sk})).unwrap();
     h.app.apply_off_thread = Some(Duration::ZERO);
-    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}]}));
+    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}, {"type": "feature", "id": spare}]}));
     assert!(h.app.computing_since().is_some(), "checking");
     until_settled(&mut h);
     let pending = h.app.menu.confirm.clone().expect("what the delete breaks after the marker is confirmed first");
@@ -1394,6 +1397,7 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     assert!(crate::delete::confirm(&mut h.app, true));
     let curves = |h: &Harness| h.app.session.model.state().sketch(sk).map(|s| s.sketch.curves.len()).unwrap_or(0);
     assert_eq!(curves(&h), 3, "deleted");
+    assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
     assert_eq!(kept.len(), built, "the delete built nothing the check had not kept");
 }
 

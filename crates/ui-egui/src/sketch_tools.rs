@@ -61,6 +61,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "inspect.minimum_radius", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.center_of_mass", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.isocurve", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "inspect.control_net", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "canvas.insert", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "canvas.decal", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.trim", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -341,10 +342,21 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     let same = match (id, app.session.analysis) {
         ("inspect.zebra", Some(A::Zebra { .. })) => Some(true),
         ("inspect.draft", Some(A::Draft { .. })) => Some(true),
+        ("inspect.overhang", Some(A::Overhang { .. })) => Some(true),
         ("inspect.curvature_map", Some(A::Curvature { .. })) => Some(true),
         ("inspect.environment_map", Some(A::Environment)) => Some(true),
         ("inspect.accessibility", Some(A::Access { .. })) => Some(true),
-        ("inspect.zebra" | "inspect.draft" | "inspect.curvature_map" | "inspect.environment_map" | "inspect.accessibility", _) => Some(false),
+        ("inspect.thickness", Some(A::Thickness { .. })) => Some(true),
+        (
+            "inspect.zebra"
+            | "inspect.draft"
+            | "inspect.overhang"
+            | "inspect.curvature_map"
+            | "inspect.environment_map"
+            | "inspect.accessibility"
+            | "inspect.thickness",
+            _,
+        ) => Some(false),
         _ => None,
     };
     if let Some(on) = same {
@@ -396,6 +408,13 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     }
     if id == "inspect.isocurve" && !app.session.isocurves.is_empty() {
         // With curves shown, the button turns the analysis off; otherwise the tool picks faces.
+        if app.run(id, json!({"clear": true})).is_ok() {
+            app.set_status("Analysis off", false);
+        }
+        return false;
+    }
+    if id == "inspect.control_net" && !app.session.control_nets.is_empty() {
+        // With nets shown, the button turns them off; otherwise the tool picks faces.
         if app.run(id, json!({"clear": true})).is_ok() {
             app.set_status("Analysis off", false);
         }
@@ -659,13 +678,28 @@ enum SnapTarget {
 #[derive(Clone, Debug)]
 struct SnapState {
     at: Vec2,
+    reference: bool,
     labels: Vec<&'static str>,
     targets: Vec<SnapTarget>,
 }
 
+/// Clear the source cue before a new drawing-point query, including a direct own-point hit.
+pub(crate) fn clear_reference_snap() {
+    SNAP.with(|snap| {
+        if let Some(snap) = snap.borrow_mut().as_mut() {
+            snap.reference = false;
+        }
+    });
+}
+
+/// The actual drawing snap at `at` came from a point woken on another sketch.
+pub(crate) fn reference_snap_at(at: Vec2) -> bool {
+    SNAP.with(|snap| snap.borrow().as_ref().is_some_and(|snap| snap.reference && snap.at == at))
+}
+
 impl SnapState {
     fn new(at: Vec2) -> Self {
-        Self { at, labels: Vec::new(), targets: Vec::new() }
+        Self { at, reference: false, labels: Vec::new(), targets: Vec::new() }
     }
 
     fn push_label(&mut self, label: &'static str) {
@@ -811,10 +845,8 @@ pub fn refine_snap(
         }
         None => TOOL.with(|c| c.borrow().clone()),
     };
-    // With `sketch_align_points` off, a click takes the Line tool's inferences, as before.
     // The 3-Point Arc takes none of them, on hover or on click, when its tangent snap is on (#20719).
     let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;
-    let line_tool = if app.preferences.sketch_align_points { line_tool } else { app.tool.as_ref().is_none_or(|t| t.cmd == "sketch.line") };
     let line_tool = line_tool && !arc_snap;
     let prev = own.last().copied();
     let mid_only = crate::tool_modifiers::target_midpoint();
@@ -843,6 +875,7 @@ pub fn refine_snap(
 
     // 1. Locked positional snaps: model/sketch vertices, curve crossings, midpoints, recent tracking
     // crossings, off-circle tangent points, and circle centers/rims.
+    let mut reference_point = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
     for h in pick(app, proj, a) {
         if let Hit::Vertex { point, body } = h {
@@ -856,6 +889,8 @@ pub fn refine_snap(
                 Some(SnapKind::Vertex) | None => ("Pt", vertex),
             };
             let local = plane.to_local(point);
+            reference_point = matches!(app.viewport.woken.item.as_ref(), Some(solidcraft_engine::Sel::ExternalSketchCurve { sketch, .. }) if Some(*sketch) != active_sketch(app))
+                && crate::snap_wake::woken_at(app, point).is_some();
             locked = Some((local, label, arg, vec![SnapTarget::Point(local)], None));
             break;
         }
@@ -948,6 +983,7 @@ pub fn refine_snap(
     }
     if let Some((p, label, arg, lock_targets, inf)) = locked {
         let mut state = SnapState::new(p);
+        state.reference = reference_point && !arc_locked;
         state.push_label(label);
         for t in lock_targets {
             match t {
@@ -1375,7 +1411,7 @@ fn selected_detach_curve(app: &SolveApp, sid: u64, sk: &solidcraft_engine::sketc
     })
 }
 
-fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
+pub(crate) fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
     if !sk.curves.get(ci).is_some_and(|c| c.kind.uses(pi)) {
         return false;
     }
@@ -1476,7 +1512,7 @@ fn mode(id: &str) -> Option<Mode> {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.fit_curves_to_section" | "sketch.isoparametric_curve" => Mode::ModelRef,
         "sketch.repair_link" => Mode::ModelRef,
         "inspect.curvature_comb" | "canvas.insert" | "canvas.decal" => Mode::ModelRef,
-        "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.isocurve" | "inspect.continuity" => Mode::ModelRef,
+        "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.isocurve" | "inspect.control_net" | "inspect.continuity" => Mode::ModelRef,
         "sketch.trim" | "sketch.extend" | "sketch.break" => Mode::CurveAt,
         "sketch.line.midpoint" => Mode::Points(2),
         "sketch.arc.tangent" => Mode::Points(2),
@@ -1529,6 +1565,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         finished: false,
         spline_handles: Vec::new(),
         brush: Default::default(),
+        dimension_orientation: Default::default(),
     })
 }
 
@@ -1553,6 +1590,7 @@ pub fn hint(id: &str) -> Option<String> {
             "inspect.minimum_radius" => "Minimum radius: click sketch curves, edges or faces",
             "inspect.center_of_mass" => "Center of mass of all bodies; click a body for its own",
             "inspect.isocurve" => "Isocurves: click faces",
+            "inspect.control_net" => tr!("inspect.hint.control_net"),
             "inspect.continuity" => "Continuity: click an edge for its numbers (the button again turns the colours off)",
             "canvas.insert" => tr!("canvas.place_hint"),
             "canvas.decal" => tr!("canvas.decal_place_hint"),
@@ -1896,6 +1934,14 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 let _ = app.run(cmd, json!({"faces": [[at.x, at.y, at.z]], "add": true}));
             }
         }
+        Mode::ModelRef if cmd == "inspect.control_net" => {
+            let face = hits.iter().find_map(|h| if let Hit::Face { point, .. } = h { Some(*point) } else { None });
+            // The face's net joins those shown (the viewport draws them, `Session::control_nets`);
+            // a face with no control net says why on the status line.
+            if let Some(at) = face {
+                let _ = app.run(cmd, json!({"faces": [[at.x, at.y, at.z]], "add": true}));
+            }
+        }
         Mode::ModelRef if cmd == "inspect.continuity" => {
             // The edge measured again, added to the seams shown, and its numbers pinned there.
             let edge = hits.iter().filter(|h| takes(cmd, h)).find_map(|h| if let Hit::Edge { mid, .. } = h { Some(*mid) } else { None });
@@ -2214,6 +2260,14 @@ pub(crate) fn place_point(app: &mut SolveApp, tool: &mut Tool, p: (Vec2, Option<
     // failing at the second click on a point the command can't take (#10653).
     if tool.cmd == "sketch.arc.tangent" && tool.pts.is_empty() && !tangent_start(app, &p) {
         app.set_status(hint(tool.cmd).unwrap_or_default(), true);
+        return;
+    }
+    // A spline's neighbouring points must differ: a second click on the same spot (an accidental
+    // double click) is dropped, where it used to lose the whole spline on finishing (#26644).
+    if matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && !crate::sketch3d::drawing(app)
+        && tool.pts.last().is_some_and(|last| last.0.dist(p.0) < 1e-9)
+    {
         return;
     }
     tool.pts.push(p);
@@ -2851,7 +2905,7 @@ fn glyph_group_visible_when_selected(
 }
 
 /// Pixels on screen for one millimetre along the sketch plane's U axis, near the plane origin.
-fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
+pub(crate) fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
     let a = proj.to_screen(plane.to_world(Vec2::ZERO))?;
     let b = proj.to_screen(plane.to_world(Vec2::new(1.0, 0.0)))?;
     Some(a.distance(b))
@@ -3402,7 +3456,13 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
             SnapTarget::Point(pt) => {
                 if let Some(pt_sp) = proj.to_screen(ss.plane.to_world(*pt)) {
-                    crate::tools::highlight_point(painter, pt_sp);
+                    if snap.reference && *pt == snap.at {
+                        let t = solidcraft_theme::Tokens::view();
+                        painter.circle_filled(pt_sp, 4.0, t.sketch_projected);
+                        painter.circle_stroke(pt_sp, 6.0, Stroke::new(2.0, t.sketch_projected));
+                    } else {
+                        crate::tools::highlight_point(painter, pt_sp);
+                    }
                 }
             }
             SnapTarget::Curve(_) => {}

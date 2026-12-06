@@ -1250,3 +1250,45 @@ fn paste_new_copies_a_component_whose_sketch_sits_on_its_own_extruded_face() {
         near(volume(&mut s, new), disc);
     }
 }
+
+/// Paste New of a component whose face feature names no body (the only body of the design when the
+/// feature was made, so a script or agent left it out). The copy starts exactly where its source
+/// is, and its feature used to take the source's body, the first one under the pick: "copied
+/// feature failed: no face at". Each copy holds what its source holds, its feature names the
+/// copy's own body, and changing its size changes the copy alone.
+#[test]
+fn paste_new_copies_face_features_that_name_no_body() {
+    for (cmd, params) in [
+        ("solid.shell", json!({"faces":[[30,30,5]],"thickness":1})),
+        ("solid.shell", json!({"faces":[],"thickness":1})),
+        ("solid.offset_face", json!({"faces":[[30,30,5]],"distance":2})),
+        ("solid.draft", json!({"faces":[[0,30,2.5]],"neutral":"XY","angle":5})),
+        ("solid.dome", json!({"face":[30,30,5],"height":3})),
+        ("solid.split_face", json!({"faces":[[30,30,5]],"plane":{"origin":[20,0,0],"normal":[1,0,0]}})),
+        ("face.delete", json!({"faces":[[30,59.5,4.5]]})),
+    ] {
+        let mut s = Session::default();
+        let part = component(&mut s, "Post");
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":60,"height":5,"body_name":"Body"}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[30,60,5]],"distance":1}));
+        let feature = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+        let name = |s: &Session, id: u64| s.doc.feature(id).unwrap().kind.face_body().map(str::to_string);
+        assert_eq!(name(&s, feature), None, "{cmd} named its body");
+        let built = volume(&mut s, part);
+        run(&mut s, "component.activate", json!({"component":0}));
+        let copied = s.execute("component.paste_new", &json!({"component":part})).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        let new = copied["component"].as_u64().unwrap();
+        near(volume(&mut s, new), built);
+        let kind = std::mem::discriminant(&s.doc.feature(feature).unwrap().kind);
+        let own = s.doc.features.iter().find(|f| f.component == new && std::mem::discriminant(&f.kind) == kind).unwrap();
+        let (id, parameter) = (own.id, own.param_names.first().cloned());
+        let body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap().name.clone();
+        assert_eq!(name(&s, id), Some(body), "{cmd}");
+        // Split Face and Delete Face have no size.
+        let Some(parameter) = parameter else { continue };
+        run(&mut s, "parameters.change", json!({"name":parameter,"expression":"1.5"}));
+        near(volume(&mut s, part), built);
+        let changed = volume(&mut s, new);
+        assert!((changed - built).abs() > 1.0, "{cmd}: {changed}");
+    }
+}

@@ -124,6 +124,8 @@ pub mod teeth;
 pub mod threads;
 pub mod topology;
 
+pub use solidcore_failure::{ErrorKind, Response};
+
 use crate::math::Point3;
 use crate::topology::{
     BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopId, LoopuseId, RegionId, ShellId, VertexId,
@@ -483,7 +485,7 @@ pub enum SolidError {
 // The one definition of every `SmStatus` number; other modules re-export or `use` these.
 // The values are pinned against `SmMessages.h` by `tests::status_codes_match_upstream`.
 
-/// Upstream `SmStatus` value `SM_SUCCESS` (`1000L`, `SmMessages.h`): success: the status every `SE`/`SER` macro tests against. No [`SolidError`] carries it; it is the value of status fields such as `DropCurveFail::fail_status` on success.
+/// Upstream `SmStatus` value `SM_SUCCESS` (`1000L`, `SmMessages.h`): success: the status every `SE`/`SER` macro tests against. No [`SolidError`] carries it; it is the status of a curve drop's outcome `DropOutcome::Dropped`.
 pub const SM_SUCCESS: i32 = 1000;
 
 /// Upstream `SmStatus` value `SM_ERR` (`1001L`, `SmMessages.h`): generic failure.
@@ -860,8 +862,9 @@ impl core::fmt::Debug for Origin {
 /// Build one with [`Failure::new`] and its `at` and `caused_by` methods, then make it a
 /// [`SolidError`] with [`Failure::into_error`]. Its message is
 /// `"{operation}: {reason}"`, followed by the site and the fit when known and
-/// `"; caused by {cause}"` when it keeps the error of the stage it comes from. The cause is
-/// also its [`std::error::Error::source`].
+/// `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
+/// `"; {what}: {retry}"` when a retry that ran after it was refused too ([`Failure::retry`]).
+/// The cause is also its [`std::error::Error::source`].
 ///
 /// Its class is [`Failure::kind`], derived from the reason, so class and cause cannot
 /// disagree. It also records, privately, the status the pinned C++ reports for the same
@@ -883,6 +886,11 @@ pub struct Failure {
     /// The error of the stage this failure comes from, kept where a caller reports a
     /// stage's failure as its own, generic one (#2511).
     pub cause: Option<SolidError>,
+    /// The refusal of a retry that ran after this failure, with the phrase that names the
+    /// retry (e.g. "with the seams turned clear"): shown after the failure's message so a
+    /// reader sees how far the retry got (#22792). It is not a cause: no decision reads it,
+    /// and the failure's reason, class and status stay this failure's own.
+    pub retry: Option<(&'static str, SolidError)>,
     /// The entity a site not yet moved onto [`Failure::site`] names, untyped (its body is
     /// not known to be the caller's): read through [`SolidError::entity`], and by the
     /// decisions that read it before the record existed. [`SolidError::or_at`] never
@@ -913,6 +921,7 @@ impl Failure {
             site: Site::default(),
             fit: None,
             cause: None,
+            retry: None,
             origin: Origin(core::panic::Location::caller()),
         }
     }
@@ -1008,6 +1017,9 @@ impl core::fmt::Display for Failure {
         }
         if let Some(cause) = &self.cause {
             write!(f, "; caused by {cause}")?;
+        }
+        if let Some((what, retry)) = &self.retry {
+            write!(f, "; {what}: {retry}")?;
         }
         Ok(())
     }
@@ -1361,345 +1373,20 @@ impl From<threads::ThreadFailure> for Reason {
     }
 }
 
-/// A stable solidcore code for the kind of an error, from [`SolidError::kind`]: match
-/// on it (or on its [`ErrorKind::code`] or [`ErrorKind::name`]) instead of message
-/// text. Codes and names never change meaning once released; new kinds are added as
-/// subsystems describe their failures. General kinds are numbered from 1, solidcore's
-/// own (no upstream status) from 90, blend kinds from 100 and offset kinds from 200.
-///
-/// Each kind is also a class: [`ErrorKind::is_defect`] (the kernel's fault: report it),
-/// [`ErrorKind::is_refusal`] (a fact of the geometry: change the input) and
-/// [`ErrorKind::sized`] (a size that builds is the way out).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-#[repr(u16)]
-pub enum ErrorKind {
-    /// An argument was out of range, malformed or inconsistent.
-    InvalidInput = 1,
-    /// A typed id did not refer to a live entity.
-    NotFound = 2,
-    /// Geometry was degenerate where it may not be.
-    Degenerate = 3,
-    /// An iterative solve did not converge.
-    NotConverged = 4,
-    /// The inputs are a combination the operation does not support.
-    Unsupported = 5,
-    /// The operation failed, and the error does not describe how yet (a generic
-    /// status of a subsystem not converted yet, or a stage's generic failure whose
-    /// cause says more).
-    Failed = 6,
-    /// A required entity, geometry or value was missing.
-    Missing = 7,
-    /// A parameter was outside its domain.
-    OutsideDomain = 8,
-    /// A result was not within tolerance.
-    NotWithinTolerance = 9,
-    /// A port-side invariant or adapter failure (no upstream status).
-    PortInvariant = 90,
-    /// A call into a part of the kernel not ported yet.
-    Unported = 91,
-    /// The caller cancelled the operation.
-    Cancelled = 92,
-    /// A read-only solve needs its caller to prepare geometry first.
-    PreparationRequired = 93,
-    /// A face's trims could not be used while its B-rep is edited.
-    FaceTrimsUnavailable = 94,
-    /// The operation spent the fuel (work budget) its caller gave it.
-    OutOfFuel = 95,
-    /// A fillet or chamfer is too large to build; the error names the largest size
-    /// that builds.
-    FilletTooLarge = 100,
-    // The blend's classes, 101 to 133 (the classes of the typed blend failure record,
-    // `error::blend`), in their order: the record's numbers less 200, then the classes added
-    // after them.
-    /// The rolling ball does not fit a face it rolls on.
-    BallDoesNotFit = 101,
-    /// A contact line leaves the face it rolls on, and the kernel does not build over the cliff beyond.
-    RailLeavesFace = 102,
-    /// The blends take the whole of a face they roll on.
-    FaceConsumed = 103,
-    /// One blend's contact line runs inside the band another takes off a face they share.
-    BandsOverlap = 104,
-    /// The balls fold over one another along the edge.
-    BallsFold = 105,
-    /// A face curves tighter than a chamfer's offset along it: the blend's counterpart of the
-    /// offset's [`ErrorKind::OffsetFolds`] (200), the same geometric event with a different way
-    /// out (a smaller chamfer, not a thinner wall).
-    ChamferOffsetFolds = 106,
-    /// The blend would take all of the part between its contact lines and cut it in pieces.
-    CutsThePart = 107,
-    /// The blend's section would break through a wall into the hollow behind it.
-    BreaksThrough = 108,
-    /// The ball is as wide as a face it rolls on, so its centre stays put: the blend's
-    /// counterpart of the offset's [`ErrorKind::OffsetCollapses`] (204), the same geometric
-    /// event with a different way out (a smaller ball, not a shorter distance).
-    BallOffsetCollapses = 109,
-    /// The blend's corners take the whole of its edge.
-    CornersTakeWholeEdge = 110,
-    /// A blend past its faces runs off a face into the material.
-    RunsIntoMaterial = 111,
-    /// A blend whose contact line leaves its face while other blends, or a rollover, decide the overflow against it.
-    CliffOverflowRefused = 112,
-    /// A blend that overflows its face ends on a face that is not planar.
-    CliffEndFaceNotPlanar = 113,
-    /// A blend that overflows its face in a shape the kernel does not decide.
-    CliffOverflowShape = 114,
-    /// Removing the overflow left no manifold solid: a defect.
-    CliffSubtractionLeavesNoSolid = 115,
-    /// A blend past its faces creases a face that runs on tangentially.
-    CreaseAcrossTangentEdge = 116,
-    /// A rail would end within the part's resolution of its start without closing.
-    RailBelowResolution = 117,
-    /// A rail would lie on the far side of an arc's axis from its edge.
-    RailPastAxis = 118,
-    /// Two blends running on into each other with different offsets.
-    JoinOffsetsDiffer = 119,
-    /// The blend would leave a strip of the body thinner than the part resolves.
-    StripBelowResolution = 120,
-    /// An End's rail runs past its side edge's far end, onto the faces beyond.
-    EndPastSideEdge = 121,
-    /// An End of mixed convexity whose rail misses the side edge of the other convexity.
-    EndOverflowsSideEdge = 122,
-    /// An End's rail rolls over its face's tangent edge where the round ends at a smooth vertex.
-    EndRollsIntoSmoothEnd = 123,
-    /// A round's edge runs on across a seam's vertex into an edge that is not blended.
-    EndAtSeamVertex = 124,
-    /// The solve of the ball's position at a station of the blend did not converge: a defect.
-    StationDidNotConverge = 125,
-    /// The faces the blend's rails enclose reach past its rails: a defect.
-    TrimLeaks = 126,
-    /// A stage failed with no reason the kernel names: a defect. The blend's class 127, also
-    /// the class of the other areas' stage failures (`CurveFailure::StageFailed`, ...); the
-    /// failure's operation says which stage.
-    StageFailed = 127,
-    /// A round that ends where its edge runs on tangentially into an edge that is not
-    /// blended, in a shape the kernel does not build. Not a matter of size: the way out is to
-    /// blend the edge it runs on into with it
-    /// ([`crate::error::blend::BlendRefusal::ContinuesInto`]).
-    TangentContinuationEnd = 128,
-    /// A blend past its faces keeps no length of its edge, no corner taking any of it: the
-    /// trim takes the whole of it.
-    OverflowKeepsNothing = 129,
-    /// Removing a fillet would continue a face or an edge past its geometry, which only a
-    /// plane or a line continues exactly (for example a face that would grow past its
-    /// surface's domain): the removal refuses rather than build an approximate face. Not a
-    /// matter of size ([`crate::error::blend::RemovalRefusal`]).
-    RemovalNotExact = 130,
-    /// The face asked to be removed is not a fillet the removal recognises: its edges, the
-    /// faces across them or their surfaces are not those of a fillet between two faces. Not a
-    /// matter of size ([`crate::error::blend::RemovalRefusal`]).
-    NotARemovableFillet = 131,
-    /// A side edge of the body has a degenerate parametrization where a blend's end meets it:
-    /// its curve's derivative there has no length, so the end has no direction to leave the
-    /// edge along. Not a matter of size: the way out is a side edge whose curve is not
-    /// degenerate there ([`crate::error::blend::BlendFailure::SideEdgeTangentVanishes`]).
-    SideEdgeDegenerate = 132,
-    /// A four-face bevel's split end lies on a curved support face and an end of its side
-    /// edge lies off that face: the split end is cut by the face's own surface, which holds
-    /// the side curve only where both of the edge's ends lie on the face. Not a matter of
-    /// size: no radius moves the edge's end onto the face, so the way out is a planar
-    /// support, or a side edge that stays on the curved face
-    /// ([`crate::error::blend::BlendFailure::SplitEndSupportNotPlanar`]).
-    SplitEndNotPlanar = 133,
-    /// An offset face's offset folds: the wall is thicker than a radius of curvature.
-    OffsetFolds = 200,
-    /// Loops of an offset face touch without crossing: the offset walls would meet.
-    OffsetWallsTouch = 201,
-    /// Loops of an offset face cross in a way the offset does not resolve.
-    OffsetLoopsCross = 202,
-    /// An offset would move a vertex to or past the other end of its edge.
-    OffsetEdgeVanishes = 203,
-    /// An offset face's offset collapses onto a line or point: the distance is a radius
-    /// of curvature of the face on that side (a round inset by its radius).
-    OffsetCollapses = 204,
-}
-
-impl ErrorKind {
-    /// The kind's stable number.
-    #[must_use]
-    pub const fn code(self) -> u16 {
-        self as u16
-    }
-
-    /// True for a solidcore-side failure, not a failure of the operation on its input: a
-    /// port invariant that did not hold, a call into a part not ported yet, a solve that
-    /// needs its caller to prepare geometry, or trims unavailable while editing. A caller
-    /// that skips an entity where the operation fails on it must not skip on these
-    /// (#1452). A cancellation is the caller's own and is not one.
-    #[must_use]
-    pub const fn is_port_failure(self) -> bool {
-        matches!(
-            self,
-            Self::PortInvariant
-                | Self::Unported
-                | Self::PreparationRequired
-                | Self::FaceTrimsUnavailable
-        )
-    }
-
-    /// True for a failure that is the kernel's fault, not a fact of the geometry: report it.
-    /// The blend's defect classes, and a port invariant that did not hold.
-    /// [`ErrorKind::StageFailed`] is one, in every area: a stage failed with no reason the
-    /// kernel names.
-    #[must_use]
-    pub const fn is_defect(self) -> bool {
-        matches!(
-            self,
-            Self::CliffSubtractionLeavesNoSolid
-                | Self::StationDidNotConverge
-                | Self::TrimLeaks
-                | Self::StageFailed
-                | Self::PortInvariant
-        )
-    }
-
-    /// True for a refusal: the operation does not build on this input, a fact of the
-    /// geometry, so the way out is a different input. The blend's refusal classes, a fillet
-    /// too large, and the offset's refusals.
-    #[must_use]
-    pub const fn is_refusal(self) -> bool {
-        matches!(
-            self,
-            Self::FilletTooLarge
-                | Self::BallDoesNotFit
-                | Self::RailLeavesFace
-                | Self::FaceConsumed
-                | Self::BandsOverlap
-                | Self::BallsFold
-                | Self::ChamferOffsetFolds
-                | Self::CutsThePart
-                | Self::BreaksThrough
-                | Self::BallOffsetCollapses
-                | Self::CornersTakeWholeEdge
-                | Self::RunsIntoMaterial
-                | Self::CliffOverflowRefused
-                | Self::CliffEndFaceNotPlanar
-                | Self::CliffOverflowShape
-                | Self::CreaseAcrossTangentEdge
-                | Self::RailBelowResolution
-                | Self::RailPastAxis
-                | Self::JoinOffsetsDiffer
-                | Self::StripBelowResolution
-                | Self::EndPastSideEdge
-                | Self::EndOverflowsSideEdge
-                | Self::EndRollsIntoSmoothEnd
-                | Self::EndAtSeamVertex
-                | Self::TangentContinuationEnd
-                | Self::OverflowKeepsNothing
-                | Self::RemovalNotExact
-                | Self::NotARemovableFillet
-                | Self::SideEdgeDegenerate
-                | Self::SplitEndNotPlanar
-                | Self::OffsetFolds
-                | Self::OffsetWallsTouch
-                | Self::OffsetLoopsCross
-                | Self::OffsetEdgeVanishes
-                | Self::OffsetCollapses
-        )
-    }
-
-    /// True for a refusal a size that builds is the way out of (false for a missing
-    /// construction and for a defect): every refusal class but a contact line that leaves its
-    /// face, a round that ends where its edge runs on tangentially, a fillet removal's
-    /// refusals, and the offset's that the size of its wall does not decide.
-    #[must_use]
-    pub const fn sized(self) -> bool {
-        self.is_refusal()
-            && !matches!(
-                self,
-                Self::RailLeavesFace
-                    | Self::TangentContinuationEnd
-                    | Self::RemovalNotExact
-                    | Self::NotARemovableFillet
-                    | Self::SideEdgeDegenerate
-                    | Self::SplitEndNotPlanar
-                    | Self::OffsetWallsTouch
-                    | Self::OffsetLoopsCross
-                    | Self::OffsetEdgeVanishes
-            )
-    }
-
-    /// The kind's stable name (`snake_case`).
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::InvalidInput => "invalid_input",
-            Self::NotFound => "not_found",
-            Self::Degenerate => "degenerate",
-            Self::NotConverged => "not_converged",
-            Self::Unsupported => "unsupported",
-            Self::Failed => "failed",
-            Self::Missing => "missing",
-            Self::OutsideDomain => "outside_domain",
-            Self::NotWithinTolerance => "not_within_tolerance",
-            Self::PortInvariant => "port_invariant",
-            Self::Unported => "unported",
-            Self::Cancelled => "cancelled",
-            Self::PreparationRequired => "preparation_required",
-            Self::FaceTrimsUnavailable => "face_trims_unavailable",
-            Self::OutOfFuel => "out_of_fuel",
-            Self::FilletTooLarge => "fillet_too_large",
-            Self::BallDoesNotFit => "ball_does_not_fit",
-            Self::RailLeavesFace => "rail_leaves_face",
-            Self::FaceConsumed => "face_consumed",
-            Self::BandsOverlap => "bands_overlap",
-            Self::BallsFold => "balls_fold",
-            Self::ChamferOffsetFolds => "chamfer_offset_folds",
-            Self::CutsThePart => "cuts_the_part",
-            Self::BreaksThrough => "breaks_through",
-            Self::BallOffsetCollapses => "ball_offset_collapses",
-            Self::CornersTakeWholeEdge => "corners_take_whole_edge",
-            Self::RunsIntoMaterial => "runs_into_material",
-            Self::CliffOverflowRefused => "cliff_overflow_refused",
-            Self::CliffEndFaceNotPlanar => "cliff_end_face_not_planar",
-            Self::CliffOverflowShape => "cliff_overflow_shape",
-            Self::CliffSubtractionLeavesNoSolid => "cliff_subtraction_leaves_no_solid",
-            Self::CreaseAcrossTangentEdge => "crease_across_tangent_edge",
-            Self::RailBelowResolution => "rail_below_resolution",
-            Self::RailPastAxis => "rail_past_axis",
-            Self::JoinOffsetsDiffer => "join_offsets_differ",
-            Self::StripBelowResolution => "strip_below_resolution",
-            Self::EndPastSideEdge => "end_past_side_edge",
-            Self::EndOverflowsSideEdge => "end_overflows_side_edge",
-            Self::EndRollsIntoSmoothEnd => "end_rolls_into_smooth_end",
-            Self::EndAtSeamVertex => "end_at_seam_vertex",
-            Self::StationDidNotConverge => "station_did_not_converge",
-            Self::TrimLeaks => "trim_leaks",
-            Self::StageFailed => "stage_failed",
-            Self::TangentContinuationEnd => "tangent_continuation_end",
-            Self::OverflowKeepsNothing => "overflow_keeps_nothing",
-            Self::RemovalNotExact => "removal_not_exact",
-            Self::NotARemovableFillet => "not_a_removable_fillet",
-            Self::SideEdgeDegenerate => "side_edge_degenerate",
-            Self::SplitEndNotPlanar => "split_end_not_planar",
-            Self::OffsetFolds => "offset_folds",
-            Self::OffsetWallsTouch => "offset_walls_touch",
-            Self::OffsetLoopsCross => "offset_loops_cross",
-            Self::OffsetEdgeVanishes => "offset_edge_vanishes",
-            Self::OffsetCollapses => "offset_collapses",
-        }
-    }
-
-    /// The kind of an error that carries only a C++ status ([`SolidError::Upstream`],
-    /// until it is retired): the status's kind where solidcore has one for it,
-    /// [`ErrorKind::Failed`] otherwise.
-    pub const fn of_status(status: i32) -> Self {
-        match status {
-            SM_ERR_INVALID_INPUT => Self::InvalidInput,
-            SM_ERR_NULL_POINTER => Self::Missing,
-            SM_ERR_OUTSIDE_OF_DOMAIN => Self::OutsideDomain,
-            SM_ERR_NOT_WITHIN_TOLERANCE => Self::NotWithinTolerance,
-            SM_ERR_NOT_CONVERGING => Self::NotConverged,
-            SM_ERR_OFFSET_WALLS_TOUCH => Self::OffsetWallsTouch,
-            SM_ERR_OFFSET_EDGE_VANISHES => Self::OffsetEdgeVanishes,
-            _ => Self::Failed,
-        }
-    }
-}
-
-impl core::fmt::Display for ErrorKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.name())
+/// The kind of an error that carries only a C++ status ([`SolidError::Upstream`],
+/// until it is retired): the status's kind where solidcore has one for it,
+/// [`ErrorKind::Failed`] otherwise. The kernel's, not a method of [`ErrorKind`]: the shared
+/// crate the kind lives in holds no status numbers.
+pub const fn kind_of_status(status: i32) -> ErrorKind {
+    match status {
+        SM_ERR_INVALID_INPUT => ErrorKind::InvalidInput,
+        SM_ERR_NULL_POINTER => ErrorKind::Missing,
+        SM_ERR_OUTSIDE_OF_DOMAIN => ErrorKind::OutsideDomain,
+        SM_ERR_NOT_WITHIN_TOLERANCE => ErrorKind::NotWithinTolerance,
+        SM_ERR_NOT_CONVERGING => ErrorKind::NotConverged,
+        SM_ERR_OFFSET_WALLS_TOUCH => ErrorKind::OffsetWallsTouch,
+        SM_ERR_OFFSET_EDGE_VANISHES => ErrorKind::OffsetEdgeVanishes,
+        _ => ErrorKind::Failed,
     }
 }
 
@@ -1890,6 +1577,67 @@ impl SolidError {
         }
     }
 
+    /// True when the error is a routine's failure that answers with an `SmStatus` the way a
+    /// [`SolidError::Upstream`] does: an `Upstream` (a status not typed yet), or a
+    /// [`SolidError::Failed`] whose reason replaced an `Upstream` site (the reasons
+    /// [`SolidError::upstream_status`] lists). Named on the variant and the reason without
+    /// reading the status, and `upstream_status()` reads the status through it, so it is
+    /// true exactly when `upstream_status()` is `Some`. Unlike
+    /// [`SolidError::is_operation_failure`] it is false for a [`Reason::Failed`] phrase, the
+    /// refused blends and the causes that never replaced a status. Callers that skip a call failing
+    /// this way use it (RFC 0024 step 2d). Both matches are exhaustive, so a new variant or
+    /// reason is decided here.
+    #[must_use]
+    pub const fn is_failed_routine(&self) -> bool {
+        match self {
+            Self::Upstream { .. } => true,
+            Self::Failed(f) => match &f.reason {
+                Reason::Nurbs(nurbs::NurbsFailure::BSpline(_))
+                | Reason::Intersect(_)
+                | Reason::Primitive(_)
+                | Reason::Mass(_)
+                | Reason::Heal(_)
+                | Reason::Geom(_)
+                | Reason::Query(_)
+                | Reason::Topology(_)
+                | Reason::Surface(_) => true,
+                Reason::Sweep(w) => w.replaces_upstream_status(),
+                Reason::Curve(c) => c.replaces_upstream_status(),
+                Reason::Offset(o) => o.replaces_upstream_status(),
+                Reason::Blend(b) => b.replaces_upstream_status(),
+                Reason::Failed(_)
+                | Reason::Nurbs(_)
+                | Reason::Boolean(_)
+                | Reason::Defeature(_)
+                | Reason::Datum(_)
+                | Reason::Develop(_)
+                | Reason::Fill(_)
+                | Reason::Teeth(_)
+                | Reason::Threads(_)
+                | Reason::FootPastDomainEnd { .. }
+                | Reason::EdgeOffItsFaces { .. } => false,
+            },
+            Self::FilletRefused { .. }
+            | Self::BlendRefused { .. }
+            | Self::RoundRefused { .. }
+            | Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
+            | Self::NotFound { .. }
+            | Self::Degenerate { .. }
+            | Self::NotConverged { .. }
+            | Self::Unsupported { .. }
+            | Self::PortInvariant { .. }
+            | Self::PreparationRequired { .. }
+            | Self::Cancelled { .. }
+            | Self::OutOfFuel { .. }
+            | Self::FaceTrimsUnavailable { .. }
+            | Self::UnsureRegion { .. }
+            | Self::ExtendRefused { .. }
+            | Self::DefinitionNotCertified { .. }
+            | Self::Unported { .. } => false,
+        }
+    }
+
     /// The status of an error that answers with an `SmStatus` the way a
     /// [`SolidError::Upstream`] does: its `code`, or the status of a failure that replaced
     /// an `Upstream` site ([`nurbs::BSplineFailure`], [`intersect::IntersectFailure`],
@@ -1902,28 +1650,14 @@ impl SolidError {
     /// [`offset::OffsetFailure::replaces_upstream_status`],
     /// [`blend::BlendFailure::replaces_upstream_status`])). The callers that branch on an
     /// upstream status use it so that they treat both alike; it goes with `Upstream` in
-    /// the last PR of the typed-errors work.
+    /// the last PR of the typed-errors work. Which errors have one is
+    /// [`SolidError::is_failed_routine`]; the status is then [`SolidError::sm_status`]'s.
     #[must_use]
     pub fn upstream_status(&self) -> Option<i32> {
-        match self {
-            Self::Upstream { code, .. } => Some(*code),
-            Self::Failed(f) => match &f.reason {
-                Reason::Nurbs(nurbs::NurbsFailure::BSpline(_))
-                | Reason::Intersect(_)
-                | Reason::Primitive(_)
-                | Reason::Mass(_)
-                | Reason::Heal(_)
-                | Reason::Geom(_)
-                | Reason::Query(_)
-                | Reason::Topology(_)
-                | Reason::Surface(_) => Some(f.status),
-                Reason::Sweep(w) if w.replaces_upstream_status() => Some(f.status),
-                Reason::Curve(c) if c.replaces_upstream_status() => Some(f.status),
-                Reason::Offset(o) if o.replaces_upstream_status() => Some(f.status),
-                Reason::Blend(b) if b.replaces_upstream_status() => Some(f.status),
-                _ => None,
-            },
-            _ => None,
+        if self.is_failed_routine() {
+            self.sm_status()
+        } else {
+            None
         }
     }
 
@@ -2019,9 +1753,7 @@ impl SolidError {
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
             // an error that carries only a status, and a blend refusal, whose status varies
             // with the site for one refusal (#21871)
-            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => {
-                ErrorKind::of_status(*code)
-            }
+            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => kind_of_status(*code),
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
@@ -2122,6 +1854,21 @@ impl SolidError {
     #[must_use]
     pub fn fit(&self) -> Option<Fit> {
         self.failure().and_then(|f| f.fit)
+    }
+
+    /// This error followed by the refusal of a retry that ran after it, which `what` names
+    /// ([`Failure::retry`]), for a [`SolidError::Failed`] whose message the retry's does not
+    /// repeat. What failed, its class and its status stay this error's own; other errors,
+    /// and a retry with the same message, are returned as they are.
+    #[must_use]
+    pub fn with_retry(self, what: &'static str, retry: Self) -> Self {
+        match self {
+            Self::Failed(mut f) if retry.to_string() != f.to_string() => {
+                f.retry = Some((what, retry));
+                Self::Failed(f)
+            }
+            other => other,
+        }
     }
 
     /// This error with the empty slots of its site filled from `site` (a
@@ -2352,7 +2099,7 @@ mod tests {
     /// Each `(cause, kind)`: the cause's error is of class `kind` whatever status it is
     /// recorded with, so its class is a function of the typed cause alone (#21871), and the
     /// status it is recorded with is kept for the goldens. `kind` is also the kind of the
-    /// status the cause's sites record (`ErrorKind::of_status` of its comparison status),
+    /// status the cause's sites record (`kind_of_status` of its comparison status),
     /// the kind it had while the kind was read from the status, so no listed cause changes
     /// kind (#25045).
     pub(in crate::error) fn assert_kind_of_cause<R>(cases: &[(R, ErrorKind)])
@@ -2362,7 +2109,7 @@ mod tests {
         for (cause, kind) in cases {
             let reason: Reason = cause.clone().into();
             assert_eq!(
-                ErrorKind::of_status(reason.comparison_status()),
+                kind_of_status(reason.comparison_status()),
                 *kind,
                 "{cause:?}: the kind of the status its sites record"
             );
@@ -2566,6 +2313,40 @@ mod tests {
              offset face run along one another, so the offset walls would meet there"
         );
         assert_eq!(walls_touch(None).entity(), None);
+    }
+
+    #[test]
+    fn a_failure_shows_the_refusal_of_the_retry_after_it_without_taking_its_class() {
+        let first = walls_touch(Some(FaceId::from_index(3)));
+        let retry = walls_touch(Some(FaceId::from_index(5)));
+        let e = first
+            .clone()
+            .with_retry("with the seams turned clear", retry.clone());
+        assert_eq!(
+            e.to_string(),
+            format!("{first}; with the seams turned clear: {retry}")
+        );
+        // what failed stays the first failure's: its class, status, entity and causes
+        assert_eq!(e.kind(), first.kind());
+        assert_eq!(e.sm_status(), first.sm_status());
+        assert_eq!(e.entity(), first.entity());
+        assert_eq!(e.cause(), None);
+        assert_eq!(e.root_cause(), &e);
+        // a retry refused with the same message adds nothing
+        assert_eq!(
+            first
+                .clone()
+                .with_retry("with the seams turned clear", first.clone()),
+            first
+        );
+        // an error that is not a failure carries no retry
+        let cancelled = SolidError::Cancelled { operation: "shell" };
+        assert_eq!(
+            cancelled
+                .clone()
+                .with_retry("with the seams turned clear", retry),
+            cancelled
+        );
     }
 
     #[test]
@@ -2813,213 +2594,11 @@ mod tests {
         assert_eq!(leak.entity(), Some(EntityRef::Face(face)));
     }
 
-    /// Every kind's code and name, pinned: a code or name never changes meaning once
-    /// released. A new kind adds its row here (the match below does not compile without it).
+    /// A round that ends where its edge runs on tangentially is refused whatever its size,
+    /// and its failure, as the cause builds it, offers no size that fits.
     #[test]
-    fn every_kind_keeps_its_code_and_name() {
-        const PINNED: &[(ErrorKind, u16, &str)] = &[
-            (ErrorKind::InvalidInput, 1, "invalid_input"),
-            (ErrorKind::NotFound, 2, "not_found"),
-            (ErrorKind::Degenerate, 3, "degenerate"),
-            (ErrorKind::NotConverged, 4, "not_converged"),
-            (ErrorKind::Unsupported, 5, "unsupported"),
-            (ErrorKind::Failed, 6, "failed"),
-            (ErrorKind::Missing, 7, "missing"),
-            (ErrorKind::OutsideDomain, 8, "outside_domain"),
-            (ErrorKind::NotWithinTolerance, 9, "not_within_tolerance"),
-            (ErrorKind::PortInvariant, 90, "port_invariant"),
-            (ErrorKind::Unported, 91, "unported"),
-            (ErrorKind::Cancelled, 92, "cancelled"),
-            (ErrorKind::PreparationRequired, 93, "preparation_required"),
-            (
-                ErrorKind::FaceTrimsUnavailable,
-                94,
-                "face_trims_unavailable",
-            ),
-            (ErrorKind::OutOfFuel, 95, "out_of_fuel"),
-            (ErrorKind::FilletTooLarge, 100, "fillet_too_large"),
-            (ErrorKind::BallDoesNotFit, 101, "ball_does_not_fit"),
-            (ErrorKind::RailLeavesFace, 102, "rail_leaves_face"),
-            (ErrorKind::FaceConsumed, 103, "face_consumed"),
-            (ErrorKind::BandsOverlap, 104, "bands_overlap"),
-            (ErrorKind::BallsFold, 105, "balls_fold"),
-            (ErrorKind::ChamferOffsetFolds, 106, "chamfer_offset_folds"),
-            (ErrorKind::CutsThePart, 107, "cuts_the_part"),
-            (ErrorKind::BreaksThrough, 108, "breaks_through"),
-            (ErrorKind::BallOffsetCollapses, 109, "ball_offset_collapses"),
-            (
-                ErrorKind::CornersTakeWholeEdge,
-                110,
-                "corners_take_whole_edge",
-            ),
-            (ErrorKind::RunsIntoMaterial, 111, "runs_into_material"),
-            (
-                ErrorKind::CliffOverflowRefused,
-                112,
-                "cliff_overflow_refused",
-            ),
-            (
-                ErrorKind::CliffEndFaceNotPlanar,
-                113,
-                "cliff_end_face_not_planar",
-            ),
-            (ErrorKind::CliffOverflowShape, 114, "cliff_overflow_shape"),
-            (
-                ErrorKind::CliffSubtractionLeavesNoSolid,
-                115,
-                "cliff_subtraction_leaves_no_solid",
-            ),
-            (
-                ErrorKind::CreaseAcrossTangentEdge,
-                116,
-                "crease_across_tangent_edge",
-            ),
-            (ErrorKind::RailBelowResolution, 117, "rail_below_resolution"),
-            (ErrorKind::RailPastAxis, 118, "rail_past_axis"),
-            (ErrorKind::JoinOffsetsDiffer, 119, "join_offsets_differ"),
-            (
-                ErrorKind::StripBelowResolution,
-                120,
-                "strip_below_resolution",
-            ),
-            (ErrorKind::EndPastSideEdge, 121, "end_past_side_edge"),
-            (
-                ErrorKind::EndOverflowsSideEdge,
-                122,
-                "end_overflows_side_edge",
-            ),
-            (
-                ErrorKind::EndRollsIntoSmoothEnd,
-                123,
-                "end_rolls_into_smooth_end",
-            ),
-            (ErrorKind::EndAtSeamVertex, 124, "end_at_seam_vertex"),
-            (
-                ErrorKind::StationDidNotConverge,
-                125,
-                "station_did_not_converge",
-            ),
-            (ErrorKind::TrimLeaks, 126, "trim_leaks"),
-            (ErrorKind::StageFailed, 127, "stage_failed"),
-            (
-                ErrorKind::TangentContinuationEnd,
-                128,
-                "tangent_continuation_end",
-            ),
-            (
-                ErrorKind::OverflowKeepsNothing,
-                129,
-                "overflow_keeps_nothing",
-            ),
-            (ErrorKind::RemovalNotExact, 130, "removal_not_exact"),
-            (
-                ErrorKind::NotARemovableFillet,
-                131,
-                "not_a_removable_fillet",
-            ),
-            (ErrorKind::SideEdgeDegenerate, 132, "side_edge_degenerate"),
-            (ErrorKind::SplitEndNotPlanar, 133, "split_end_not_planar"),
-            (ErrorKind::OffsetFolds, 200, "offset_folds"),
-            (ErrorKind::OffsetWallsTouch, 201, "offset_walls_touch"),
-            (ErrorKind::OffsetLoopsCross, 202, "offset_loops_cross"),
-            (ErrorKind::OffsetEdgeVanishes, 203, "offset_edge_vanishes"),
-            (ErrorKind::OffsetCollapses, 204, "offset_collapses"),
-        ];
-        let row = |k: ErrorKind| -> usize {
-            match k {
-                ErrorKind::InvalidInput => 0,
-                ErrorKind::NotFound => 1,
-                ErrorKind::Degenerate => 2,
-                ErrorKind::NotConverged => 3,
-                ErrorKind::Unsupported => 4,
-                ErrorKind::Failed => 5,
-                ErrorKind::Missing => 6,
-                ErrorKind::OutsideDomain => 7,
-                ErrorKind::NotWithinTolerance => 8,
-                ErrorKind::PortInvariant => 9,
-                ErrorKind::Unported => 10,
-                ErrorKind::Cancelled => 11,
-                ErrorKind::PreparationRequired => 12,
-                ErrorKind::FaceTrimsUnavailable => 13,
-                ErrorKind::OutOfFuel => 14,
-                ErrorKind::FilletTooLarge => 15,
-                ErrorKind::BallDoesNotFit => 16,
-                ErrorKind::RailLeavesFace => 17,
-                ErrorKind::FaceConsumed => 18,
-                ErrorKind::BandsOverlap => 19,
-                ErrorKind::BallsFold => 20,
-                ErrorKind::ChamferOffsetFolds => 21,
-                ErrorKind::CutsThePart => 22,
-                ErrorKind::BreaksThrough => 23,
-                ErrorKind::BallOffsetCollapses => 24,
-                ErrorKind::CornersTakeWholeEdge => 25,
-                ErrorKind::RunsIntoMaterial => 26,
-                ErrorKind::CliffOverflowRefused => 27,
-                ErrorKind::CliffEndFaceNotPlanar => 28,
-                ErrorKind::CliffOverflowShape => 29,
-                ErrorKind::CliffSubtractionLeavesNoSolid => 30,
-                ErrorKind::CreaseAcrossTangentEdge => 31,
-                ErrorKind::RailBelowResolution => 32,
-                ErrorKind::RailPastAxis => 33,
-                ErrorKind::JoinOffsetsDiffer => 34,
-                ErrorKind::StripBelowResolution => 35,
-                ErrorKind::EndPastSideEdge => 36,
-                ErrorKind::EndOverflowsSideEdge => 37,
-                ErrorKind::EndRollsIntoSmoothEnd => 38,
-                ErrorKind::EndAtSeamVertex => 39,
-                ErrorKind::StationDidNotConverge => 40,
-                ErrorKind::TrimLeaks => 41,
-                ErrorKind::StageFailed => 42,
-                ErrorKind::TangentContinuationEnd => 43,
-                ErrorKind::OverflowKeepsNothing => 44,
-                ErrorKind::RemovalNotExact => 45,
-                ErrorKind::NotARemovableFillet => 46,
-                ErrorKind::SideEdgeDegenerate => 47,
-                ErrorKind::SplitEndNotPlanar => 48,
-                ErrorKind::OffsetFolds => 49,
-                ErrorKind::OffsetWallsTouch => 50,
-                ErrorKind::OffsetLoopsCross => 51,
-                ErrorKind::OffsetEdgeVanishes => 52,
-                ErrorKind::OffsetCollapses => 53,
-            }
-        };
-        for (i, &(kind, code, name)) in PINNED.iter().enumerate() {
-            assert_eq!(row(kind), i, "{kind:?} is listed once, in order");
-            assert_eq!(kind.code(), code, "{kind:?}");
-            assert_eq!(kind.name(), name, "{kind:?}");
-            assert_eq!(kind.to_string(), name);
-        }
-        assert!(
-            PINNED.windows(2).all(|w| w[0].1 < w[1].1),
-            "codes are unique and ascending"
-        );
-        // the blend's classes: 101 to 127 are the record's numbers less 200, with no gap; 128
-        // to 133 follow them
-        let blend: Vec<u16> = PINNED
-            .iter()
-            .map(|r| r.1)
-            .filter(|c| (101..200).contains(c))
-            .collect();
-        assert_eq!(blend, (101..=133).collect::<Vec<u16>>());
-        // defects, refusals and the sized ones
-        let defects = [115, 125, 126, 127];
-        let unsized_refusals = [102, 128, 130, 131, 132, 133];
-        for &(kind, code, _) in PINNED.iter().filter(|r| (101..=133).contains(&r.1)) {
-            assert_eq!(kind.is_defect(), defects.contains(&code), "{kind:?}");
-            assert_eq!(kind.is_refusal(), !defects.contains(&code), "{kind:?}");
-            assert_eq!(
-                kind.sized(),
-                !defects.contains(&code) && !unsized_refusals.contains(&code),
-                "{kind:?}"
-            );
-            assert!(!kind.is_port_failure(), "{kind:?}");
-        }
-        // 128, a round that ends where its edge runs on tangentially, is refused whatever its
-        // size (the way out is to blend the edge it runs on into with it): it is not sized,
-        // and its failure, as the cause builds it, offers no size that fits
+    fn a_tangent_continuation_end_offers_no_size() {
         let tangent = ErrorKind::TangentContinuationEnd;
-        assert_eq!(tangent.code(), 128);
-        assert!(tangent.is_refusal() && !tangent.sized());
         let refused = SolidError::blend(
             "blend::op",
             blend::BlendFailure::NoRoom(blend::NoRoomReason::TangentContinuationEndUnsupported),
@@ -3027,21 +2606,6 @@ mod tests {
         assert_eq!(refused.kind(), tangent);
         assert!(refused.is_refusal() && !refused.sized());
         assert_eq!(refused.fit(), None);
-        assert!(ErrorKind::OffsetFolds.sized() && ErrorKind::OffsetCollapses.sized());
-        assert!(ErrorKind::FilletTooLarge.sized());
-        assert!(ErrorKind::PortInvariant.is_defect());
-        for kind in [
-            ErrorKind::Failed,
-            ErrorKind::Missing,
-            ErrorKind::Unported,
-            ErrorKind::Cancelled,
-            ErrorKind::OutOfFuel,
-        ] {
-            assert!(
-                !kind.is_defect() && !kind.is_refusal() && !kind.sized(),
-                "{kind:?}"
-            );
-        }
     }
 
     #[test]
@@ -3731,6 +3295,161 @@ mod tests {
         }
     }
 
+    /// `is_failed_routine` names, without reading a status, the errors `upstream_status()`
+    /// gave a status before it read it through the predicate: `Upstream`, and a `Failed`
+    /// whose reason replaced an `Upstream` site. One error per variant and per reason (a
+    /// sweep, curve and offset cause on each side of its own predicate; every blend cause
+    /// replaced a status), and `upstream_status()` is the status exactly for those (RFC 0024
+    /// step 2d).
+    #[test]
+    fn a_failed_routine_is_what_upstream_status_reads() {
+        use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::{BlendRefusal, FitKind, FitSize};
+        use crate::surface::extend::ExtendRefusal;
+
+        let (op, edge, face) = ("op", EdgeId::from_index(3), FaceId::from_index(4));
+        let failed = |reason: Reason| Failure::new(op, reason).into_error();
+        let routines = [
+            SolidError::Upstream {
+                operation: op,
+                code: SM_ERR_INVALID_INPUT,
+                entity: None,
+            },
+            failed(nurbs::NurbsFailure::BSpline(nurbs::BSplineFailure::ArcKindUnsupported).into()),
+            failed(intersect::IntersectFailure::AbstractLocalSolver.into()),
+            failed(primitive::PrimitiveFailure::AxisInsideFace.into()),
+            failed(mass::MassFailure::EdgeCurveSingular.into()),
+            failed(heal::HealFailure::ChangesStillTracked.into()),
+            failed(geom::GeomFailure::BoxNotSetUp.into()),
+            failed(query::QueryFailure::BoundOverflows.into()),
+            failed(topology::TopologyFailure::AbsorbedCurveAtNoFiniteDistance.into()),
+            failed(surface::SurfaceFailure::AltCachesFull.into()),
+            failed(sweep::SweepFailure::BaseCurveEndsCoincide.into()),
+            failed(curve::CurveFailure::AuxiliaryVectorZero.into()),
+            failed(offset::OffsetFailure::Failed("x").into()),
+            failed(blend::BlendFailure::Failed("x").into()),
+        ];
+        let others = [
+            failed(Reason::Failed("x")),
+            failed(nurbs::NurbsFailure::Knots.into()),
+            failed(boolean::BooleanFailure::CoincidenceUnresolved.into()),
+            failed(defeature::DefeatureFailure::LoopNotPlanar.into()),
+            failed(datum::DatumFailure::ParallelPlanes.into()),
+            failed(develop::DevelopFailure::NotExactClass.into()),
+            failed(fill::FillFailure::NoTouchingLine.into()),
+            failed(
+                teeth::TeethFailure::OutOfRange {
+                    what: "module",
+                    value: -1.0,
+                    above: 0.0,
+                    up_to: 100.0,
+                }
+                .into(),
+            ),
+            failed(threads::ThreadFailure::NotFinite { what: "diameter" }.into()),
+            failed(Reason::FootPastDomainEnd {
+                support: 0,
+                s: [0.0, 1.0],
+                uv: [[0.0, 1.0], [0.0, 1.0]],
+                domain: [[0.0, 0.5], [0.0, 1.0]],
+            }),
+            failed(Reason::EdgeOffItsFaces {
+                gap: 1e-3,
+                bound: 1e-4,
+                tolerance: 1e-6,
+            }),
+            failed(sweep::SweepFailure::LoftEndAngle { end: 0, angle: 2.0 }.into()),
+            failed(curve::CurveFailure::OffsetCurveOutsideModel.into()),
+            failed(offset::OffsetFailure::FacesApart { face }.into()),
+            SolidError::FilletRefused {
+                operation: op,
+                code: SM_ERR,
+                entity: Some(EntityRef::Edge(edge)),
+                reason: None,
+                fit: FitSize {
+                    size: 3.0,
+                    edge: Some(edge),
+                    kind: FitKind::Radius,
+                },
+            },
+            BlendRefusal::RoundTooSmall {
+                edge,
+                turn: 0.1,
+                tolerance: 1e-6,
+                smallest_radius: 1e-5,
+            }
+            .error(op, SM_ERR_INVALID_INPUT),
+            SolidError::RoundRefused {
+                operation: op,
+                code: SM_ERR,
+                refusal: RoundRefusal::LawRadiusUnusable {
+                    at: 2.0,
+                    radius: f64::INFINITY,
+                },
+            },
+            SolidError::invalid_input(op, "x"),
+            SolidError::MeshTopology {
+                open: 1,
+                nonmanifold: 0,
+                inconsistent: 0,
+                start: [0.0; 3],
+                end: [1.0, 0.0, 0.0],
+            },
+            SolidError::NotFound {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::Degenerate {
+                operation: op,
+                entity: None,
+            },
+            SolidError::NotConverged {
+                operation: op,
+                iterations: 9,
+            },
+            SolidError::UnsureRegion {
+                operation: op,
+                region: RegionId::from_index(1),
+            },
+            SolidError::Unsupported {
+                operation: op,
+                reason: "x",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::port_invariant(op, "owner"),
+            SolidError::PreparationRequired { operation: op },
+            SolidError::cancelled(op),
+            SolidError::OutOfFuel {
+                operation: op,
+                spent: 11,
+                limit: 10,
+            },
+            SolidError::ExtendRefused {
+                operation: op,
+                refusal: ExtendRefusal::WeightVanishes,
+                distance: Some(1.0),
+            },
+            SolidError::DefinitionNotCertified {
+                operation: op,
+                face: EntityRef::Face(face),
+                eps: 1e-9,
+            },
+            SolidError::unported("X::y", "geom.x"),
+        ];
+        for e in &routines {
+            assert!(e.is_failed_routine(), "{e:?}");
+            assert!(e.sm_status().is_some(), "{e:?}");
+            assert_eq!(e.upstream_status(), e.sm_status(), "{e:?}");
+        }
+        for e in &others {
+            assert!(!e.is_failed_routine(), "{e:?}");
+            assert_eq!(e.upstream_status(), None, "{e:?}");
+        }
+    }
+
     /// A round's refusal is of class `Failed` whatever status it carries (it is built with
     /// `SM_ERR` only), and the status is kept; a blend refusal still takes its status's
     /// class, which varies with the site for one refusal (#21871).
@@ -3765,6 +3484,7 @@ mod tests {
             face,
             distance: -11.0,
             largest: 10.0,
+            at: None,
         };
         assert_eq!(folds.comparison_status(), SM_ERR);
         assert_eq!(folds.kind(), ErrorKind::OffsetFolds);

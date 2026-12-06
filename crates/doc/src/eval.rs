@@ -105,6 +105,11 @@ pub struct ModelBody {
     /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
     /// is worked out from, guard direct replacement.
     running_on: Arc<OnceLock<(Body, Arc<kernel::RunningOn>)>>,
+    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
+    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
+    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
+    /// snapshots of this geometry; the body's shape guards direct replacement.
+    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -172,6 +177,9 @@ pub struct ModelBody {
     /// What a section view's cut left of it (see [`ModelBody::section`]), the latest first;
     /// shared like the mesh.
     sections: Arc<std::sync::Mutex<Vec<(u64, Option<ModelBody>)>>>,
+    /// Counts `ModelBody::clone` calls in evaluation-cost tests.
+    #[cfg(test)]
+    _clone_counter: cost_tests::CountedBodyClone,
 }
 
 /// A cut remembered by a body: the recipe of the tools and the body's name (its faces are
@@ -358,6 +366,7 @@ impl ModelBody {
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(OnceLock::new()),
+            blend_edge_lines: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -381,6 +390,8 @@ impl ModelBody {
             iso: Default::default(),
             cuts: Default::default(),
             sections: Default::default(),
+            #[cfg(test)]
+            _clone_counter: Default::default(),
         }
     }
 
@@ -591,6 +602,18 @@ impl ModelBody {
         let work = || Arc::new(kernel::RunningOn::of(&self.body));
         let (body, points) = self.running_on.get_or_init(|| (self.body.clone(), work()));
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
+    }
+
+    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
+    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
+    /// them. Worked out once and shared by the snapshots of this geometry.
+    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
+        let work = || {
+            let size = self.body.size();
+            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
+        };
+        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
+        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -966,9 +989,6 @@ fn fillet_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
-    if fit == crate::FilletFit::KeepEdge {
-        return kernel::fillet_keep_edge(body, edges, r).map(|b| (b, None, Vec::new()));
-    }
     match kernel::fillet_removing(body, edges, r, turn) {
         Ok((b, gone)) => Ok((b, None, gone)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
@@ -1061,6 +1081,9 @@ impl Drop for EvalValidationGuard {
 /// Record only an unchanged final thread output after its native check succeeded.
 fn remember_checked_thread_output(name: &str, body: &Body) {
     if EVAL_VALIDATION.get() != kernel::Validation::EachFeature {
+        // `each_feature` would take this check for the body's own: a build recorded under off is
+        // not its build ([`kernel::validating_recorded`]).
+        kernel::not_recordable();
         return;
     }
     CHECKED_THREAD_OUTPUTS.with(|cell| {
@@ -1106,6 +1129,7 @@ fn with_largest_fit(
     search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
 ) -> kernel::KernelError {
     if EVAL_VALIDATION.get() == kernel::Validation::Off {
+        kernel::not_recordable();
         return kernel::KernelError::TooLarge(without_unusable_fit(&why, f64::INFINITY));
     }
     match search() {
@@ -1373,7 +1397,9 @@ impl ModelState {
         self.tab_slots.get(&feature)
     }
 
-    /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out.
+    /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out;
+    /// for an Endplate Connector, the body-name slots it left empty
+    /// ([`crate::Feature::body_name_slots_left_out`]).
     pub fn pattern_left_out(&self, feature: u64) -> &[usize] {
         self.pattern_left_out.get(&feature).map_or(&[], Vec::as_slice)
     }
@@ -1456,6 +1482,9 @@ pub struct ModelState {
     pub(crate) origin_frames: OriginFrames,
     /// Cosmetic threads (from Thread features and threaded holes).
     pub threads: Vec<ThreadInfo>,
+    /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
+    /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
+    pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
     pub bodies: Vec<ModelBody>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
@@ -1508,8 +1537,9 @@ pub struct ModelState {
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
     /// feature id), so the session keeps the names stored for their copies in their places
-    /// ([`crate::Feature::pattern_pins`]).
-    pattern_left_out: BTreeMap<u64, Vec<usize>>,
+    /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
+    /// empty ([`crate::Feature::body_name_slots_left_out`]).
+    pub(crate) pattern_left_out: BTreeMap<u64, Vec<usize>>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
     /// How each Frame Member feature finished its members' ends (by feature id, #4003): each body it made with its
@@ -1668,6 +1698,7 @@ impl ModelState {
             frame_bodies,
             origin_frames,
             threads,
+            modelled_threads,
             bodies: _,
             sketches,
             sketch_copies,
@@ -1698,6 +1729,7 @@ impl ModelState {
             frame_bodies: frame_bodies.clone(),
             origin_frames: origin_frames.clone(),
             threads: threads.clone(),
+            modelled_threads: modelled_threads.clone(),
             bodies,
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
@@ -1799,6 +1831,9 @@ impl ModelState {
             }
         }
         serde_json::to_string(&self.threads).unwrap_or_default().hash(&mut h);
+        if !self.modelled_threads.is_empty() {
+            serde_json::to_string(&self.modelled_threads).unwrap_or_default().hash(&mut h);
+        }
         serde_json::to_string(&self.surface_sheets).unwrap_or_default().hash(&mut h);
         // Construction axes, planes and points so far: features find them here by name, and a
         // result taken from the cache brings back the ones it was made with, so one moved past
@@ -1878,7 +1913,17 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        b.names = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        if f.id == b.feature
+                            && matches!(
+                                &f.kind,
+                                FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                            )
+                            && olds.is_empty()
+                        {
+                            cell.cached_construction = Some(f.id);
+                        }
+                        b.names = cell;
                     }
                     // Faces split on purpose stay split through later features (for export).
                     if b.body.split_lines().is_none()
@@ -2031,19 +2076,47 @@ pub struct EvalCache {
     /// What a feature changed, by what it read ([`EvalKey::reads`]): made again on the model as
     /// it is now.
     changes: Store<CachedEval<Change>>,
+    /// What each import feature appended, by feature id, with the key it was stored under and
+    /// what it holds: kept outside `changes` and its byte budget while the feature is in the
+    /// design. A design's imported parts can hold more than the whole of `changes`, which then
+    /// dropped some of them on every replay and parsed their STEP text again ([`Model::evaluate`]
+    /// lets an entry go back to `changes` once its feature is no longer in the design).
+    imports: std::collections::HashMap<u64, PinnedImport>,
     /// The bodies of the states the models sharing this cache evaluated, to let go of their
     /// kernel forms ([`Model::release_left`]).
     noted: release::Noted,
     pub hits: usize,
+    /// How many times the models sharing this cache built a feature (ran its kernel work; a
+    /// certified run after a fast one counts again): for tests and diagnostics, as `hits` is.
+    pub built: usize,
     /// How many times kernel forms were let go here ([`Model::release_left`] found it due): for
     /// tests and diagnostics, as `hits` is.
     pub release_passes: usize,
+    /// What each state stored keeps alive of the states before it, worked out once per state.
+    ancestry: ancestry::Ancestry,
 }
 
 impl Default for EvalCache {
     fn default() -> Self {
-        EvalCache { states: Store::new(CACHE_BYTES), changes: Store::new(CHANGE_BYTES), noted: release::Noted::default(), hits: 0, release_passes: 0 }
+        EvalCache {
+            states: Store::new(CACHE_BYTES),
+            changes: Store::new(change_bytes()),
+            imports: std::collections::HashMap::new(),
+            noted: release::Noted::default(),
+            hits: 0,
+            built: 0,
+            release_passes: 0,
+            ancestry: ancestry::Ancestry::default(),
+        }
     }
+}
+
+/// An import's change held for its feature ([`EvalCache::imports`]).
+#[derive(Debug)]
+struct PinnedImport {
+    key: u64,
+    change: CachedEval<Change>,
+    bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -2056,6 +2129,57 @@ struct CachedEval<S> {
     lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
     ms: f64,
     state: S,
+    /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
+    unchecked: Option<Arc<UncheckedBuild>>,
+}
+
+/// A feature a live preview built under `Validation::Off` with its steps recorded
+/// ([`Model::set_records_unchecked`], [`kernel::validating_recorded`]): its bodies keep what each
+/// step combined, unchecked, as an `each_feature` build keeps them. An `each_feature` evaluation
+/// of the same feature on the same model takes the build and only checks it, as its own build
+/// would have been checked, beside the features after it ([`Model::evaluate`], #27101).
+#[derive(Debug)]
+pub(crate) struct UncheckedBuild {
+    /// The digest of the model it was built on ([`ModelState::digest`]): the bodies before it by
+    /// key, which an earlier feature built again under `Validation::Off` changes.
+    input: u64,
+    /// A step left its check to the end of the feature: the bodies it made are checked.
+    deferred: bool,
+    /// The key the bodies it made were stamped with ([`ModelState::stamp`]), and which of its
+    /// cache keys that was: they are stamped again with the evaluation's own.
+    stamped: u64,
+    stamped_by: StampedBy,
+    /// Its warning as it stood when its check would have started: what a refusal of the check
+    /// ends with.
+    check_warning: Option<String>,
+    /// Its warning as the cache keeps it (without the notes that follow the sketches).
+    warning: Option<String>,
+}
+
+/// Which cache key of a feature its new bodies were stamped with ([`ModelState::stamp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StampedBy {
+    Whole,
+    Reads,
+    Relative,
+}
+
+impl StampedBy {
+    /// The key of `key` it names, `None` when `key` has none.
+    fn of(self, key: &EvalKey) -> Option<u64> {
+        match self {
+            StampedBy::Whole => Some(key.whole),
+            StampedBy::Reads => key.reads.as_ref().map(|(k, _)| *k),
+            StampedBy::Relative => key.relative,
+        }
+    }
+}
+
+/// The features whose preview build an `each_feature` evaluation takes ([`UncheckedBuild`]):
+/// rounds and chamfers, the builds that take seconds on splines (#27101). The rest are built
+/// again on OK, as before.
+fn takes_unchecked_build(f: &Feature) -> bool {
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })
 }
 
 impl EvalCache {
@@ -2080,6 +2204,39 @@ impl EvalCache {
         self.states = Store::new(self.states.budget);
     }
 
+    /// Imports held for their features ([`EvalCache::imports`]), and the bytes they hold.
+    pub fn pinned_imports(&self) -> (usize, usize) {
+        (self.imports.len(), self.imports.values().map(|p| p.bytes).sum())
+    }
+
+    /// Keep import feature `feature`'s change under `key`. An earlier change of the same feature
+    /// (its file or settings since edited) goes back to the byte-bounded changes, where an undo
+    /// can still find it while it is worth keeping.
+    fn pin_import(&mut self, feature: u64, key: u64, change: CachedEval<Change>, bytes: usize) {
+        if let Some(old) = self.imports.insert(feature, PinnedImport { key, change, bytes })
+            && old.key != key
+        {
+            let ms = old.change.ms;
+            self.changes.put(old.key, old.change, old.bytes, ms);
+        }
+        // The same key may also sit in `changes` from before it was pinned: one copy is enough.
+        if let Some(stale) = self.changes.map.remove(&key) {
+            self.changes.by_worth.remove(&(stale.worth.to_bits(), key));
+            self.changes.bytes = self.changes.bytes.saturating_sub(stale.bytes);
+        }
+    }
+
+    /// Let the imports of features `live` does not hold go back to the byte-bounded changes.
+    fn unpin_imports_except(&mut self, live: &std::collections::HashSet<u64>) {
+        let gone: Vec<u64> = self.imports.keys().filter(|f| !live.contains(f)).copied().collect();
+        for f in gone {
+            if let Some(old) = self.imports.remove(&f) {
+                let ms = old.change.ms;
+                self.changes.put(old.key, old.change, old.bytes, ms);
+            }
+        }
+    }
+
     /// The byte budget of whole-model results.
     pub fn budget(&self) -> usize {
         self.states.budget
@@ -2102,36 +2259,91 @@ impl EvalCache {
 /// and the run computed it all again, on the window thread. A result made from a partial one
 /// ([`EvalKey::reads`]) is kept whole too.
 #[derive(Debug, Default)]
-pub struct KeptResults(std::sync::Mutex<std::collections::HashMap<u64, CachedEval<Arc<ModelState>>>>);
+pub struct KeptResults(std::sync::Mutex<Kept>);
+
+/// The results [`KeptResults`] holds, and the bytes they add up to.
+#[derive(Debug, Default)]
+struct Kept {
+    map: std::collections::HashMap<u64, (CachedEval<Arc<ModelState>>, usize)>,
+    bytes: usize,
+    attached: AttachedCaches,
+}
+
+#[derive(Default)]
+struct AttachedCaches(Vec<Box<dyn std::any::Any + Send>>);
+
+impl std::fmt::Debug for AttachedCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AttachedCaches").field(&self.0.len()).finish()
+    }
+}
 
 impl KeptResults {
     /// Results kept.
     pub fn len(&self) -> usize {
-        self.0.lock().map_or(0, |m| m.len())
+        self.0.lock().map_or(0, |m| m.map.len())
+    }
+
+    /// The bytes the results kept hold (each charged what it added to the model before it).
+    pub fn bytes(&self) -> usize {
+        self.0.lock().map_or(0, |m| m.bytes)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn get(&self, key: u64) -> Option<CachedEval<Arc<ModelState>>> {
-        self.0.lock().ok().and_then(|m| m.get(&key).cloned())
+    /// Access a per-command side cache of type `T` attached to this [`KeptResults`] scope,
+    /// creating it on first use. Lives for one ahead-evaluation plus its window-thread repeat
+    /// and is dropped automatically when the command finishes or is cancelled.
+    pub fn with_attached<T: Default + Send + 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut m = self.0.lock().ok()?;
+        if let Some(idx) = m.attached.0.iter().position(|b| b.is::<T>()) {
+            return m.attached.0.get_mut(idx)?.downcast_mut::<T>().map(f);
+        }
+        m.attached.0.push(Box::new(T::default()));
+        m.attached.0.last_mut()?.downcast_mut::<T>().map(f)
     }
 
-    fn put(&self, key: u64, e: &CachedEval<Arc<ModelState>>) {
-        if let Ok(mut m) = self.0.lock()
-            && (m.len() < CACHE_ENTRIES || m.contains_key(&key))
-        {
-            m.insert(key, e.clone());
+    fn get(&self, key: u64) -> Option<CachedEval<Arc<ModelState>>> {
+        self.0.lock().ok().and_then(|m| m.map.get(&key).map(|(e, _)| e.clone()))
+    }
+
+    /// Keep `e`, which adds `bytes` to the model before it, while there is room: past
+    /// [`CACHE_ENTRIES`] results or [`kept_bytes`] bytes nothing more is kept (the run then
+    /// finds the rest in the cache, or computes it), so one long evaluation ahead of a large
+    /// design cannot hold every state it went through.
+    fn put(&self, key: u64, e: &CachedEval<Arc<ModelState>>, bytes: usize) {
+        if let Ok(mut m) = self.0.lock() {
+            if let Some((old, old_bytes)) = m.map.get_mut(&key) {
+                *old = e.clone();
+                let was = std::mem::replace(old_bytes, bytes);
+                m.bytes = m.bytes.saturating_sub(was).saturating_add(bytes);
+                return;
+            }
+            // The first result is always kept, as the cache always keeps one.
+            if m.map.len() < CACHE_ENTRIES && (m.map.is_empty() || m.bytes.saturating_add(bytes) <= kept_bytes()) {
+                m.map.insert(key, (e.clone(), bytes));
+                m.bytes = m.bytes.saturating_add(bytes);
+            }
         }
     }
 }
+
+/// A model's evaluation kept with an undo or redo step ([`Model::kept_evaluation`]), offered
+/// back when the step is taken ([`Model::offer`]): undoing an edit in the middle of a long
+/// timeline takes the results the features had before it instead of evaluating them again.
+#[derive(Clone, Debug)]
+pub struct KeptEvaluation(Arc<Primed>);
 
 /// The results of another copy of a model offered to its evaluation ([`Model::prime_also`]).
 #[derive(Clone, Debug)]
 struct Primed {
     /// That copy's context ([`context_digest`] and the rest of what `evaluate` mixes in).
     context: u64,
+    /// The validation that copy evaluated under: a preview's builds under `Validation::Off` are
+    /// taken by an `each_feature` evaluation only where it recorded them ([`UncheckedBuild`]).
+    validation: kernel::Validation,
     results: Arc<std::collections::HashMap<u64, FeatureResult>>,
     /// The pose each of its pose-only features was evaluated at.
     poses: Arc<std::collections::HashMap<u64, u64>>,
@@ -2160,8 +2372,30 @@ const CACHE_ENTRIES: usize = 4096;
 const CACHE_BYTES: usize = 64 << 20;
 
 /// Bytes of changes kept. A change holds only the bodies its feature made, so many more are
-/// kept than whole models: in a large design one model fills [`CACHE_BYTES`].
-const CHANGE_BYTES: usize = 256 << 20;
+/// kept than whole models: in a large design one model fills [`CACHE_BYTES`]. 2 GiB: a design
+/// with large imported parts and features after them held only part of one edit's changes in
+/// the 256 MiB it was, so each edit rebuilt what the one before had just built.
+const CHANGE_BYTES: usize = 2 << 30;
+
+/// Bytes of results [`KeptResults`] holds for the run after an evaluation ahead.
+const KEPT_BYTES: usize = 2 << 30;
+
+/// A byte budget given in MiB by environment variable `var` (a positive whole number), else
+/// `default`: for trying a larger or smaller cache on a large design without a new build.
+fn budget_from_env(var: &str, default: usize) -> usize {
+    std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|mb| *mb > 0).map_or(default, |mb| mb.saturating_mul(1 << 20))
+}
+
+/// [`CHANGE_BYTES`], or `SOLIDCRAFT_CHANGE_CACHE_MB`.
+fn change_bytes() -> usize {
+    budget_from_env("SOLIDCRAFT_CHANGE_CACHE_MB", CHANGE_BYTES)
+}
+
+/// [`KEPT_BYTES`], or `SOLIDCRAFT_KEPT_RESULTS_MB`.
+fn kept_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| budget_from_env("SOLIDCRAFT_KEPT_RESULTS_MB", KEPT_BYTES))
+}
 
 /// Values by key, kept by what losing them would cost (GreedyDual-Size): past
 /// [`CACHE_ENTRIES`] values or `budget` bytes, the one worth least goes first. A value is worth
@@ -2243,6 +2477,7 @@ impl<S> CachedEval<S> {
             lost_projections: self.lost_projections.clone(),
             ms: self.ms,
             state,
+            unchecked: self.unchecked.clone(),
         }
     }
 }
@@ -2252,20 +2487,34 @@ impl<S> CachedEval<S> {
 #[derive(Debug)]
 struct CacheEntry {
     key: u64,
+    /// The feature evaluated.
+    feature: u64,
     whole: CachedEval<Arc<ModelState>>,
     bytes: usize,
     change: Option<(u64, CachedEval<Change>)>,
 }
 
+/// The model a feature computed again starts from: `state`, with the names the design must not
+/// use again (#4957, #4302) and the model's frame bodies, and every body as made before it.
+fn start_from(state: &ModelState, reserved: &std::collections::BTreeSet<String>, frame_bodies: &Arc<std::sync::Mutex<FrameBodies>>) -> ModelState {
+    let mut next = state.clone();
+    next.reserved_body_names.clone_from(reserved);
+    next.frame_bodies = Arc::downgrade(frame_bodies);
+    for b in &mut next.bodies {
+        b.made = crate::lineage::Made::Before;
+    }
+    next
+}
+
 /// Returns a cache-safe copy of `state` whose bodies detach `NamingOrigin` / `copy_of` chains
-/// whenever exact face names can be materialized without meshing, plus the retained body bytes of
-/// any earlier `ModelState`s still pinned by bodies that could not be detached.
-fn detach_state_for_cache(state: &Arc<ModelState>) -> (Arc<ModelState>, usize) {
+/// whenever exact face names can be materialized without meshing. What the bodies that could not
+/// be detached still pin of earlier `ModelState`s is [`ancestry::Ancestry::pinned`].
+fn detach_state_for_cache(state: &Arc<ModelState>) -> Arc<ModelState> {
     let needs_copy = state
         .bodies
         .iter()
         .any(|b| b.names.retains_ancestors() || b.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.sections.try_lock().is_ok_and(|s| !s.is_empty()));
-    let cached = if needs_copy {
+    if needs_copy {
         let mut detached = (**state).clone();
         for b in &mut detached.bodies {
             b.cuts = Arc::default();
@@ -2281,13 +2530,13 @@ fn detach_state_for_cache(state: &Arc<ModelState>) -> (Arc<ModelState>, usize) {
         Arc::new(detached)
     } else {
         state.clone()
-    };
-    let pinned = pinned_ancestor_bytes(&cached);
-    (cached, pinned)
+    }
 }
 
 /// Retained body bytes of earlier `ModelState`s still reachable through un-detached `NameCell`
-/// origins or `copy_of` chains on `state`.
+/// origins or `copy_of` chains on `state`, by walking them all: what [`ancestry::Ancestry::pinned`]
+/// gives without walking them again for every state (the tests check they agree).
+#[cfg(test)]
 fn pinned_ancestor_bytes(state: &ModelState) -> usize {
     let mut seen_states = std::collections::HashSet::new();
     let mut seen_solids: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
@@ -2338,15 +2587,19 @@ impl CacheEntry {
     /// Stores the entry in `cache`, and its whole result in `kept`.
     fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
         if let Some(k) = &kept.0 {
-            k.put(self.key, &self.whole);
+            k.put(self.key, &self.whole, self.bytes);
         }
-        let (cached_state, pinned_bytes) = detach_state_for_cache(&self.whole.state);
-        let whole = self.whole.with(cached_state);
+        let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
         if let Ok(mut m) = cache.lock() {
             let ms = whole.ms;
+            let pinned_bytes = m.ancestry.pinned(&whole.state);
             if let Some((k, change)) = self.change {
                 let bytes = change.state.retained_bytes();
-                m.changes.put(k, change, bytes, ms);
+                if matches!(change.state, Change::Import(_)) && change.error.is_none() {
+                    m.pin_import(self.feature, k, change, bytes);
+                } else {
+                    m.changes.put(k, change, bytes, ms);
+                }
             }
             let total_bytes = self.bytes.saturating_add(pinned_bytes);
             // Never pin an un-detached multi-state ancestor chain past the cache budget:
@@ -2366,9 +2619,15 @@ impl EvalCache {
         r
     }
     fn change(&mut self, key: u64) -> Option<CachedEval<Change>> {
-        let r = self.changes.get(key);
+        let r = self.changes.get(key).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| p.change.clone()));
         self.hits += usize::from(r.is_some());
         r
+    }
+    /// The change [`EvalCache::change`] finds under `key`, among the cached changes or the imports
+    /// held for their features, without counting a hit or marking the entry used: for the work
+    /// done ahead of the timeline, which must skip what the timeline will reuse.
+    fn peek_change(&self, key: u64) -> Option<&CachedEval<Change>> {
+        self.changes.map.get(&key).map(|s| &s.value).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| &p.change))
     }
 }
 
@@ -2388,29 +2647,61 @@ impl SolvedSketch {
     /// The curves `ids` in order along the open chain they make, from one free end to the other,
     /// whatever order they were given in. Refused unless they join end to end into one open chain.
     pub fn chain_order(&self, ids: &[String]) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Err(DocError::Invalid("the curves close into a loop: an open chain is needed".into()));
+        }
         let tol = 1e-5;
+        let mut curve_indices = std::collections::HashMap::with_capacity(self.sketch.curves.len());
+        for (ci, curve) in self.sketch.curves.iter().enumerate() {
+            curve_indices.entry(curve.id.as_str()).or_insert(ci);
+        }
         let mut ends = Vec::with_capacity(ids.len());
         for id in ids {
-            let ci = self.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+            let ci = curve_indices.get(id.as_str()).copied().ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
             let segs = self.sketch.segs(ci);
             let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Err(DocError::Invalid(format!("curve `{id}` has no length"))) };
             ends.push((id.clone(), first.start(), last.end()));
         }
-        let joined = |p: Vec2, skip: usize| ends.iter().enumerate().any(|(k, e)| k != skip && (e.1.dist(p) < tol || e.2.dist(p) < tol));
+        let grid = ChainGrid2::build(&ends, tol);
+        let joined = |p: Vec2, skip: usize| match &grid {
+            Some(g) => g.has_other_near(&ends, p, skip, tol),
+            None => ends.iter().enumerate().any(|(k, e)| k != skip && (e.1.dist(p) < tol || e.2.dist(p) < tol)),
+        };
         // Start at a curve with a free end, walking away from it.
-        let Some((start, at)) = ends.iter().enumerate().find_map(|(k, e)| match (joined(e.1, k), joined(e.2, k)) {
-            (false, _) => Some((k, e.2)),
-            (_, false) => Some((k, e.1)),
-            _ => None,
+        let Some((start, mut at)) = ends.iter().enumerate().find_map(|(k, e)| {
+            if !joined(e.1, k) {
+                Some((k, e.2))
+            } else if !joined(e.2, k) {
+                Some((k, e.1))
+            } else {
+                None
+            }
         }) else {
             return Err(DocError::Invalid("the curves close into a loop: an open chain is needed".into()));
         };
-        let (mut order, mut at) = (vec![start], at);
+        let mut used = vec![false; ends.len()];
+        if let Some(slot) = used.get_mut(start) {
+            *slot = true;
+        }
+        let mut order = Vec::with_capacity(ends.len());
+        order.push(start);
         while order.len() < ends.len() {
-            let Some((k, e)) = ends.iter().enumerate().find(|(k, e)| !order.contains(k) && (e.1.dist(at) < tol || e.2.dist(at) < tol)) else {
+            let next = match &grid {
+                Some(g) => g.min_unused_near(&ends, &used, at, tol),
+                None => {
+                    ends.iter().enumerate().find(|(k, e)| used.get(*k) == Some(&false) && (e.1.dist(at) < tol || e.2.dist(at) < tol)).map(|(k, _)| k)
+                }
+            };
+            let Some(k) = next else {
+                return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
+            };
+            let Some(e) = ends.get(k) else {
                 return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
             };
             at = if e.1.dist(at) < tol { e.2 } else { e.1 };
+            if let Some(slot) = used.get_mut(k) {
+                *slot = true;
+            }
             order.push(k);
         }
         Ok(order.iter().filter_map(|k| ends.get(*k).map(|e| e.0.clone())).collect())
@@ -2424,6 +2715,87 @@ impl SolvedSketch {
     }
 }
 
+/// Uniform 2D spatial hash grid for [`SolvedSketch::chain_order`]: each cell spans `2 * tol`,
+/// so every endpoint within `< tol` of a query point lies in its 3×3 cell neighborhood.
+/// Entries in each bucket are stored in ascending curve index order so candidate lookup preserves
+/// exact minimum-index tie-breaking.
+struct ChainGrid2 {
+    cell: f64,
+    buckets: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl ChainGrid2 {
+    fn build(ends: &[(String, Vec2, Vec2)], tol: f64) -> Option<Self> {
+        let cell = 2.0 * tol;
+        let limit = 1e11 * tol;
+        if !(cell > 0.0 && cell.is_finite() && limit.is_finite()) {
+            return None;
+        }
+        if ends
+            .iter()
+            .any(|(_, a, b)| !(a.is_finite() && b.is_finite() && a.x.abs() < limit && a.y.abs() < limit && b.x.abs() < limit && b.y.abs() < limit))
+        {
+            return None;
+        }
+        let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::with_capacity(ends.len().saturating_mul(2));
+        for (k, (_, a, b)) in ends.iter().enumerate() {
+            let ca = Self::cell_of(*a, cell);
+            buckets.entry(ca).or_default().push(k);
+            let cb = Self::cell_of(*b, cell);
+            if cb != ca {
+                buckets.entry(cb).or_default().push(k);
+            }
+        }
+        Some(Self { cell, buckets })
+    }
+
+    #[inline]
+    fn cell_of(p: Vec2, cell: f64) -> (i64, i64) {
+        ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64)
+    }
+
+    fn has_other_near(&self, ends: &[(String, Vec2, Vec2)], p: Vec2, skip: usize, tol: f64) -> bool {
+        let (gx, gy) = Self::cell_of(p, self.cell);
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy)) else { continue };
+                for &k in bucket {
+                    if k != skip
+                        && let Some((_, a, b)) = ends.get(k)
+                        && (a.dist(p) < tol || b.dist(p) < tol)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn min_unused_near(&self, ends: &[(String, Vec2, Vec2)], used: &[bool], p: Vec2, tol: f64) -> Option<usize> {
+        let (gx, gy) = Self::cell_of(p, self.cell);
+        let mut best: Option<usize> = None;
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy)) else { continue };
+                for &k in bucket {
+                    if best.is_some_and(|b| k >= b) {
+                        break;
+                    }
+                    if used.get(k) == Some(&false)
+                        && let Some((_, a, b)) = ends.get(k)
+                        && (a.dist(p) < tol || b.dist(p) < tol)
+                    {
+                        best = Some(k);
+                        break;
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 impl ModelState {
     /// Rough heap footprint, for the evaluation cache's byte budget. The bodies' B-rep
     /// topology is what makes a kept timeline snapshot expensive, so it dominates; sketches
@@ -2431,7 +2803,12 @@ impl ModelState {
     pub fn retained_bytes(&self) -> usize {
         let bodies: usize = self.bodies.iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let sketches: usize = self.sketches.iter().map(|s| s.retained_bytes()).sum();
-        bodies + sketches + self.surface_sheets.len() * 4096 + self.threads.len() * 192 + self.construct.len() * 192
+        bodies
+            + sketches
+            + self.surface_sheets.len() * 4096
+            + self.threads.len() * 192
+            + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
+            + self.construct.len() * 192
     }
 
     /// [`ModelState::retained_bytes`] of what this state holds that `before` does not: bodies
@@ -2450,13 +2827,27 @@ impl ModelState {
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // A state holds its sheets made from surfaces as it holds its threads, a copy of its own:
         // each is charged.
-        bodies + sketches + self.surface_sheets.len() * 4096 + self.threads.len() * 192 + self.construct.len() * 192
+        bodies
+            + sketches
+            + self.surface_sheets.len() * 4096
+            + self.threads.len() * 192
+            + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
+            + self.construct.len() * 192
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {
         #[cfg(test)]
         cost_tests::count(|c| c.body_searches += 1);
         self.bodies.iter().find(|b| b.name == name)
+    }
+
+    /// Index `self.bodies` by name, preserving the first-match semantics of [`Self::body`].
+    fn bodies_by_name(&self) -> std::collections::HashMap<&str, &ModelBody> {
+        let mut by_name = std::collections::HashMap::with_capacity(self.bodies.len());
+        for body in &self.bodies {
+            by_name.entry(body.name.as_str()).or_insert(body);
+        }
+        by_name
     }
 
     /// Update the names of an already placed body's copies after a name-only edit. The caller
@@ -2579,6 +2970,9 @@ pub struct FeatureResult {
     unkept_error: bool,
     #[serde(skip)]
     pub state: Arc<ModelState>,
+    /// A live preview's build, not checked yet ([`UncheckedBuild`]).
+    #[serde(skip)]
+    unchecked: Option<Arc<UncheckedBuild>>,
 }
 
 impl FeatureResult {
@@ -2671,6 +3065,11 @@ pub struct Model {
     fingerprinted: Option<(usize, u64)>,
     /// The document context the last `evaluate` ran in ([`context_digest`]).
     context: u64,
+    /// The Certify geometry digest of the results now held ([`certify_digest`]). A feature's
+    /// fingerprint does not include it. Other changes to [`context`] stay on the cache key and
+    /// on the features that read them; dropping every result when those change rebuilds bodies
+    /// whose inputs did not change.
+    certify_at: u64,
     /// The last active result of each feature hidden by the history marker, with its document
     /// context and reached-component digest. These share the existing states, so rolling back does
     /// not surrender them to the bounded cache. A result leaves this map when its feature is active
@@ -2704,6 +3103,13 @@ pub struct Model {
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
+    /// A live preview's evaluation ([`Model::set_preview`]): a feature that fails with "Certify
+    /// geometry" off is not run again certified, and that refusal is not cached unless the
+    /// certified run would not change it (`proofs_cannot_change`).
+    preview: bool,
+    /// Under `Validation::Off`, record each feature's steps for a later check
+    /// ([`Model::set_records_unchecked`]).
+    records_unchecked: bool,
     /// The checks the last `evaluate` left running ([`Model::settle_feature_checks`]).
     feature_checks: Option<Arc<overlap::Pending>>,
     /// A check refusal settled after its evaluation returned, for the next `evaluate` to fail the
@@ -2784,6 +3190,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // without rails.
         "loft-pairing-16528".hash(&mut h);
     }
+    if let FeatureKind::Loft { sections, .. } = &f.kind
+        && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
+    {
+        // Saved lofts through a section of another component, read in the loft's own frame
+        // before #26197, rebuild once.
+        "loft-section-frame-26197".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -2805,6 +3218,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
                     v.mass.hash(&mut h);
                 }
             }
+            // A text built from parameters (#26038) hashes what it comes to, so a feature that
+            // reads it rebuilds when a parameter it is built from changes.
+            (None, Some(p)) if p.built => doc.text_value(n, vals).map_err(|e| e.to_string()).hash(&mut h),
             (None, Some(p)) => p.text.hash(&mut h),
             (None, None) => 0u8.hash(&mut h),
         }
@@ -2861,33 +3277,49 @@ impl HeldReads {
 }
 
 /// The reads of the imports the evaluation on this thread made, whose check runs on after them
-/// ([`HeldReads`]): collected only while a [`Model::evaluate`] runs here (`None` otherwise, so a
-/// worker thread that evaluates a feature keeps nothing).
+/// ([`HeldReads`]), and how many bodies each file it read has ([`ImportLayout::bodies`]):
+/// collected only while a [`Model::evaluate`] runs here (`None` otherwise, so a worker thread
+/// that evaluates a feature keeps nothing).
 struct ImportReads {
-    outer: Option<Vec<(u64, Arc<kernel::StepImport>)>>,
+    outer: Option<ImportsRead>,
+}
+
+/// What [`ImportReads`] collected.
+#[derive(Default)]
+struct ImportsRead {
+    /// The reads whose check runs on after them, by import feature.
+    checked: Vec<(u64, Arc<kernel::StepImport>)>,
+    /// How many bodies each file read has, by import feature.
+    bodies: Vec<(u64, usize)>,
 }
 
 impl ImportReads {
     /// Collect the reads from here until [`Self::finish`]; an evaluation already collecting on
     /// this thread (a linked design's, inside the design's) gets its own back after.
     fn begin() -> ImportReads {
-        ImportReads { outer: IMPORT_READS.with(|r| r.borrow_mut().replace(Vec::new())) }
+        ImportReads { outer: IMPORT_READS.with(|r| r.borrow_mut().replace(ImportsRead::default())) }
+    }
+
+    /// How many bodies each file read since [`Self::begin`] has, by import feature: taken, so a
+    /// later call gives only the files read after it.
+    fn take_bodies(&self) -> Vec<(u64, usize)> {
+        IMPORT_READS.with(|r| r.borrow_mut().as_mut().map(|reads| std::mem::take(&mut reads.bodies))).unwrap_or_default()
     }
 
     fn finish(mut self) -> Vec<(u64, Arc<kernel::StepImport>)> {
         let outer = self.outer.take();
-        IMPORT_READS.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default()
+        IMPORT_READS.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer)).unwrap_or_default().checked
     }
 
-    /// Note the read `imp` of import `feature`, when an evaluation collects them and its check
-    /// runs on after it.
+    /// Note the read `imp` of import `feature`, when an evaluation collects them: how many bodies
+    /// its file has, and the read itself when its check runs on after it.
     fn note(feature: u64, imp: &Arc<kernel::StepImport>) {
-        if imp.report.checks.is_empty() {
-            return;
-        }
         IMPORT_READS.with(|r| {
             if let Some(reads) = r.borrow_mut().as_mut() {
-                reads.push((feature, imp.clone()));
+                reads.bodies.push((feature, imp.bodies.len()));
+                if !imp.report.checks.is_empty() {
+                    reads.checked.push((feature, imp.clone()));
+                }
             }
         });
     }
@@ -2909,6 +3341,10 @@ struct ImportLayout {
     input: u64,
     result: u64,
     skip: Vec<u64>,
+    /// How many bodies the file has, as the last read of it found (the same file while `input`
+    /// is the same); `None` when this process has not read it (an import taken from a saved
+    /// model).
+    bodies: Option<usize>,
 }
 
 impl ImportLayout {
@@ -2924,7 +3360,7 @@ impl ImportLayout {
             skip.clear();
         }
         let input = fingerprint(doc, shared, &source, vals, false, digests);
-        Some(Self { input, result: 0, skip: skip.clone() })
+        Some(Self { input, result: 0, skip: skip.clone(), bodies: None })
     }
 
     /// Reuse only pinned, previously visible slots. Replacing the source, restoring an unseen
@@ -2954,7 +3390,10 @@ impl ImportLayout {
         }
         let names: HashSet<_> = kept.iter().map(|b| b.name.as_str()).collect();
         // The ordinary importer reserves pins past the file's bodies before assigning names.
-        // The last previously visible slot gives a conservative bound when its tail was skipped.
+        // The last previously visible slot gives a conservative bound when its tail was skipped;
+        // the file's own count, when known, is exact: a skipped part's stored name before it (a
+        // later instance of a repeated part keeps the file's name) is no pin.
+        let end = self.bodies.filter(|n| *n >= end).unwrap_or(end);
         if names.len() != kept.len()
             || st.bodies.iter().any(|b| names.contains(b.name.as_str()))
             || f.body_names.iter().skip(end).any(|name| names.contains(name.trim()))
@@ -3025,6 +3464,7 @@ struct MeshDigest {
     positions: Arc<[f64]>,
     triangles: Arc<[u32]>,
     corner_normals: Arc<[f64]>,
+    fan_diagonals: Arc<[u32]>,
     digest: u64,
 }
 
@@ -3033,6 +3473,7 @@ impl MeshDigest {
         Arc::ptr_eq(&self.positions, &mesh.positions)
             && Arc::ptr_eq(&self.triangles, &mesh.triangles)
             && Arc::ptr_eq(&self.corner_normals, &mesh.corner_normals)
+            && Arc::ptr_eq(&self.fan_diagonals, &mesh.fan_diagonals)
     }
 }
 
@@ -3067,6 +3508,7 @@ impl ImportDigests {
                                 positions: mesh.positions.clone(),
                                 triangles: mesh.triangles.clone(),
                                 corner_normals: mesh.corner_normals.clone(),
+                                fan_diagonals: mesh.fan_diagonals.clone(),
                                 digest,
                             }
                         })
@@ -3119,6 +3561,9 @@ fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
     for n in mesh.corner_normals.iter() {
         n.to_bits().hash(&mut h);
     }
+    for d in mesh.fan_diagonals.iter() {
+        d.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -3168,10 +3613,13 @@ fn quantize(sk: &mut solidcraft_sketch::Sketch) {
 }
 
 /// The stored solve as a cache key: on the [`QUANTUM`] grid, without the editor state
-/// (see [`solidcraft_sketch::Sketch::clear_id_counters`]).
+/// (see [`solidcraft_sketch::Sketch::clear_id_counters`]), and without the sketch's own colour
+/// (#18115), which only display reads, from the design (`Document::sketch_color`): a new colour
+/// rebuilds nothing.
 fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
     quantize(sk);
     sk.clear_id_counters();
+    sk.view.color = None;
 }
 
 /// A feature as fingerprinted: its definition, a sketch's stored solve quantized, an imported
@@ -3445,11 +3893,33 @@ fn chain_fingerprint(
     steps: &ImportDigests,
     st: Option<&ModelState>,
     constructions: &[usize],
+    components: &FeatureComponents,
 ) -> u64 {
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
-    let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st) };
+    let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
     let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions);
+    // When a referenced sketch is absent from the state before this feature (e.g. reordered later
+    // in the timeline), the diagnostic names that sketch; hash its current document name so
+    // renaming it refreshes the cached error without changing valid features' fingerprints (#9076).
+    if !rolled_back
+        && !f.suppressed
+        && let Some(st) = st
+    {
+        let missing: Vec<(u64, &str)> = f
+            .kind
+            .input_sketches()
+            .into_iter()
+            .filter(|&sk| st.sketch(sk).is_none())
+            .filter_map(|sk| doc.feature(sk).map(|g| (sk, g.name.as_str())))
+            .collect();
+        if !missing.is_empty() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            fp.hash(&mut h);
+            missing.hash(&mut h);
+            fp = h.finish();
+        }
+    }
     // A pose-only copy's geometry can change without changing its own chain entry. Preserve that
     // dependency at an object-relative extrude: a later replay still reads this input even if
     // the reference body and the extrude's result are both gone by the time it runs.
@@ -4391,6 +4861,19 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     starts.hash(h);
 }
 
+fn missing_sketches_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for id in f.kind.input_sketches() {
+        if st.sketch(id).is_none() {
+            any = true;
+            id.hash(&mut h);
+            doc.feature(id).map(|g| g.name.as_str()).hash(&mut h);
+        }
+    }
+    if any { h.finish() } else { 0 }
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -4407,14 +4890,15 @@ impl EvalKey {
     ) -> EvalKey {
         // A frame member is built turned by the Rotate steps after it.
         let local = fingerprint(doc, 0, f, vals, false, steps)
-            ^ placement_digest(doc, f, Some(st))
+            ^ placement_digest(doc, f, Some(st), &FeatureComponents::new(doc))
             ^ construct_digest(doc, vals, f, Some(st), constructions)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
-            ^ depth_digest(st);
+            ^ depth_digest(st)
+            ^ missing_sketches_digest(doc, f, st);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st);
-        let read = f.reads(doc, st);
+        let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
         let profile_key = read.as_ref().and_then(|_| whole_extrude_sketch_key(f, st));
         let sketch_key = |id: &u64| profile_key.filter(|(s, _)| s == id).map(|(_, key)| key).or_else(|| st.sketch_keys.get(id).copied());
         let body_names_set: Option<std::collections::HashSet<&str>> =
@@ -4454,6 +4938,7 @@ impl EvalKey {
                 sketch_key(id).hash(&mut h);
             }
             st.body_counter.hash(&mut h);
+            read.extra.hash(&mut h);
             // A body numbered from the counter skips the numbers reserved past it.
             if f.body_names.is_empty() || f.body_names.iter().any(|n| n.is_empty() || has_body(n)) {
                 for n in st.reserved_body_names.iter().filter(|n| crate::is_counted_body_name(n)) {
@@ -4477,6 +4962,7 @@ impl EvalKey {
             // ancestors, not every component of the design: a component deleted or added
             // elsewhere, or a display-only change, changes nothing it reads.
             components.reads_digest(doc, f, st, read).hash(&mut h);
+            read.extra.hash(&mut h);
             // The bodies it reads by name, not by where they stand: bodies before them come and go.
             let mut names = Vec::with_capacity(read.bodies.len());
             for &i in &read.bodies {
@@ -4560,10 +5046,96 @@ struct Reads {
     bodies: Vec<usize>,
     sketches: Vec<u64>,
     import: bool,
+    /// A digest of whatever else of the model the feature's result depends on (0: nothing):
+    /// a hole read by its drill line hashes the model's size and the bodies' chord reach here.
+    extra: u64,
+}
+
+/// What a Hole drilled at a position reads of `st`, when that can be told: the bodies its drill
+/// line passes near, and the body its position's face name is found on. Everything a hole looks
+/// at (where it starts on a face, which way it drills into it, the tool it cuts, the bodies it
+/// cuts, whether it removes material) lies on its axis or within its widest radius of it, so a
+/// body farther from the axis line than twice that radius plus every tolerance involved changes
+/// none of it, and an edit of such a body need not drill the hole again. Only for an axis-aligned
+/// hole at a position (not at sketch points, not To Object, no reference edges, no edge names),
+/// in a model whose bodies are all of the hole's component and has no sheets made from surfaces:
+/// `None` otherwise (it may read anything). The model's size and the bodies' chord reach, which
+/// set its tolerances, and whether the bodies it reads are envelopes or meshes, are in
+/// [`Reads::extra`]. A body it does not read and its cut would change makes no reusable change
+/// anyway ([`ModelState::change_from`] refuses it).
+fn hole_reads(vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Option<Reads> {
+    let FeatureKind::Hole { position, at, direction: d, diameter, hole, points: None, to: None, references, .. } = &f.kind else {
+        return None;
+    };
+    if !references.is_empty() || !f.edge_refs.is_empty() || f.edge_names.iter().any(|n| !n.is_empty()) || !st.surface_sheets.is_empty() {
+        return None;
+    }
+    if st.bodies.iter().any(|b| b.component != f.component) {
+        return None;
+    }
+    let dir = direction(vals, d, "direction").ok()?;
+    if [dir.x, dir.y, dir.z].iter().filter(|c| **c != 0.0).count() != 1 {
+        return None;
+    }
+    let p = hole_position(vals, position, at).ok()?;
+    let half = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v / 2.0);
+    let r = match hole {
+        crate::HoleKind::Counterbore { cb_diameter, .. } => half(diameter)?.max(half(cb_diameter)?),
+        crate::HoleKind::Countersink { cs_diameter, .. } => half(diameter)?.max(half(cs_diameter)?),
+        crate::HoleKind::Simple | crate::HoleKind::Drilled { .. } => half(diameter)?,
+    };
+    let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
+    let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
+    if !size.is_finite() || !reach.is_finite() {
+        return None;
+    }
+    let pad = 2.0 * r + reach + 1.0 + size * 1e-4;
+    let mut read: Vec<usize> = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+            bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() || line_meets_box(p, dir, &bb.inflated(pad))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    // The face the position is named on, found on one body whatever the others are.
+    for name in f.face_names.iter().filter(|n| !n.is_empty()) {
+        read.push(crate::name_lookup::sole_exact_face_body(st, name, p)?);
+    }
+    read.sort_unstable();
+    read.dedup();
+    let extra = hole_extra(st, f, size, reach, &read);
+    Some(Reads { bodies: read, sketches: Vec::new(), import: false, extra })
+}
+
+/// What a hole's result depends on besides the bodies and sketches it reads ([`Reads::extra`]), for
+/// [`hole_reads`] and the Hole arm of [`Feature::reads`]: the model's size and the bodies' chord
+/// reach (`size`, `reach`), which set its tolerances, whether it has bodies to cut, and whether the
+/// bodies it reads (`read`) are envelopes or meshes.
+fn hole_extra(st: &ModelState, f: &Feature, size: f64, reach: f64, read: &[usize]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "hole along its axis".hash(&mut h);
+    size.to_bits().hash(&mut h);
+    reach.to_bits().hash(&mut h);
+    hole_targets(st, f).is_empty().hash(&mut h);
+    for &i in read {
+        st.bodies.get(i).map(|b| (b.envelope, b.body.is_mesh())).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// A primitive or a coil of its own section: tools from numbers alone. A coil sweeping a
 /// sketch's profile reads that sketch.
+/// A Wedge feature's body: its corner, its size (length, width, height) and the x and z spans of
+/// its narrowed face (`[x min, x max, z min, z max]`), each evaluated.
+fn wedge_body(vals: &BTreeMap<String, Value>, corner: &crate::PointExpr, [l, w, h]: [&str; 3], [x0, x1, z0, z1]: [&str; 4]) -> Result<Body> {
+    let len = |e: &str| val(vals, e, Kind::Length);
+    let size = Vec3::new(len(l)?, len(w)?, len(h)?);
+    Ok(kernel::wedge(point(vals, corner)?, size, [len(x0)?, len(x1)?], [len(z0)?, len(z1)?])?)
+}
+
 fn numeric_tool(kind: &FeatureKind) -> bool {
     matches!(
         kind,
@@ -4571,6 +5143,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
     )
 }
@@ -4681,13 +5254,16 @@ impl Feature {
     /// numbers or a construction plane (its projections reading the bodies and sketches they
     /// name), an extrude or revolve from a sketch of its component on the bodies it names or its
     /// component's bodies (no To / From Object or taper; Through All only when it names its
-    /// target bodies), a fillet or chamfer of
+    /// target bodies), a pipe along curves of a sketch of its component on the same bodies, a
+    /// fillet or chamfer of
     /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
-    /// model), a boundary surface through curves of a sketch of its component. Construction geometry it names is in its key already
+    /// model), a boundary surface through curves of a sketch of its component, a hole at points of
+    /// a sketch of its component on the bodies it names and those about its axes
+    /// ([`hole_axis_reads`]). Construction geometry it names is in its key already
     /// ([`construct_digest`]). Never with a face picked by name, or an edge picked by name outside
     /// a fillet or chamfer; everything else may read anything (faces, To Object, `*` for every
     /// body).
-    fn reads(&self, doc: &Document, st: &ModelState) -> Option<Reads> {
+    fn reads(&self, doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Reads> {
         let no_edge_names = |f: &Feature| f.edge_names.iter().all(String::is_empty) && f.edge_refs.is_empty();
         let no_face_names = |f: &Feature| f.face_names.iter().all(String::is_empty);
         let by_name = |f: &Feature| no_face_names(f) && no_edge_names(f);
@@ -4695,6 +5271,7 @@ impl Feature {
         let scoped_faces = matches!(
             self.kind,
             FeatureKind::Thread { .. }
+                | FeatureKind::Fillet { body: Some(_), .. }
                 | FeatureKind::Shell { body: Some(_), .. }
                 | FeatureKind::Draft { body: Some(_), .. }
                 | FeatureKind::OffsetFace { body: Some(_), .. }
@@ -4767,10 +5344,10 @@ impl Feature {
                 st.bodies.iter().enumerate().filter(|(_, b)| targets.iter().any(|n| n.as_ref() == b.name.as_str())).map(|(i, _)| i).collect();
             (!matched.is_empty()).then_some(matched)
         };
-        let bodies = |bodies| Some(Reads { bodies, sketches: Vec::new(), import: false });
+        let bodies = |bodies| Some(Reads { bodies, sketches: Vec::new(), import: false, extra: 0 });
         let sketch = |s: &crate::SketchId| {
             let own = doc.feature(s.0).is_some_and(|x| x.component == self.component);
-            own.then(|| Reads { bodies: Vec::new(), sketches: vec![s.0], import: false })
+            own.then(|| Reads { bodies: Vec::new(), sketches: vec![s.0], import: false, extra: 0 })
         };
         let revolve_axis_reads = |axis: &crate::AxisRef, read: &mut Reads| -> Option<()> {
             match axis {
@@ -4970,6 +5547,13 @@ impl Feature {
                 }
                 Some(Reads { bodies: read_bodies, ..sketch(s)? })
             }
+            // A pipe along curves of a sketch of its component reads that sketch and the bodies it
+            // cuts or joins (a new body: none), as an extrude of such a sketch does: its path is
+            // mapped into its frame as the extrude's profile is, and how it is placed is in its key
+            // ([`placement_digest`]). A pipe along a body's edges (`path_body`) may read anything.
+            FeatureKind::Pipe { path_sketch, path_body: None, .. } => {
+                Some(Reads { bodies: operated(self, feature_op(self))?, ..sketch(path_sketch)? })
+            }
             // About an edge or round face of the model: that geometry is read too.
             FeatureKind::Revolve { axis: crate::AxisRef::Model { .. }, .. } => None,
             FeatureKind::Revolve { sketch: s, axis, to: None, .. } => {
@@ -4979,7 +5563,21 @@ impl Feature {
                 read.sketches.dedup();
                 Some(read)
             }
-            FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => {
+            FeatureKind::Fillet { edges, faces, body, .. } => {
+                // A blend whose stored names reference a suppressed upstream feature depends on
+                // whether that feature is suppressed versus deleted, not only on the live bodies.
+                if blend_suppressed_makers_digest(doc, self).is_some() {
+                    return None;
+                }
+                match body {
+                    Some(n) if !faces.is_empty() => bodies(body_with_scoped_faces(n)?),
+                    Some(n) => bodies(named(std::slice::from_ref(&n.0))?),
+                    // A face-picked fillet without a named body scans every body in `st`.
+                    None if !faces.is_empty() => None,
+                    None => bodies(blend_candidates(st, &crate::plain(edges))?),
+                }
+            }
+            FeatureKind::Chamfer { edges, body, .. } => {
                 // A blend whose stored names reference a suppressed upstream feature depends on
                 // whether that feature is suppressed versus deleted, not only on the live bodies.
                 if blend_suppressed_makers_digest(doc, self).is_some() {
@@ -4994,6 +5592,34 @@ impl Feature {
             // sketch leaves it as it was (#17714: a delete in a later sketch rebuilt a patch
             // whose edge tolerances take most of a second to prove, twice per check).
             FeatureKind::SurfaceBoundary { sketch: s, .. } => sketch(s),
+            // A hole at points of a sketch of its component that names the bodies it cuts reads
+            // that sketch, those bodies (where it drills, which way, where each spot starts) and
+            // the other bodies its tools look at, all about its axes ([`hole_axis_reads`]). Not
+            // tapped, not to a face, not at a free position or by reference edges, each of which
+            // looks further. Without, every hole was drilled again after any change before it,
+            // whatever it read.
+            FeatureKind::Hole {
+                points: Some(sp), thread: None, to: None, from_position: false, position_in_component: false, references, ..
+            } if !sp.single && references.is_empty() && !self.participants.is_empty() && !self.participants.iter().any(|n| n == "*") => {
+                let mut read = Reads { bodies: operated(self, feature_op(self))?, ..sketch(&sp.sketch)? };
+                // The bodies it cuts are moved into its tools' frame to be drilled when placed
+                // otherwise ([`targets_as_shown`]), where the bodies about its axes are not.
+                let frame = doc.component_transform(self.component);
+                if read.bodies.iter().any(|&i| st.bodies.get(i).is_none_or(|b| body_world(doc, b) != frame)) {
+                    return None;
+                }
+                read.bodies.extend(hole_axis_reads(self, vals, st)?);
+                read.bodies.sort_unstable();
+                read.bodies.dedup();
+                // What else its result depends on, as for a hole at a position ([`hole_reads`]).
+                let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
+                let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
+                if !size.is_finite() || !reach.is_finite() {
+                    return None;
+                }
+                read.extra = hole_extra(st, self, size, reach, &read.bodies);
+                Some(read)
+            }
             _ => None,
         }
     }
@@ -5035,6 +5661,8 @@ struct ModelChange {
     named_faces: Option<Vec<Vec3>>,
     /// Cosmetic threads appended by this feature (`t.feature == feature`), in order.
     added_threads: Arc<[ThreadInfo]>,
+    /// Modelled threads this feature made (`t.feature == feature`), in order.
+    modelled_threads: Option<Vec<ThreadInfo>>,
     /// Inflated exact bounds of bodies this feature made or changed whose face names may fall
     /// back to geometry: replaying is sound only while no unread non-mesh body overlaps them.
     clear_of: Arc<[solidcraft_geom::Aabb3]>,
@@ -5070,9 +5698,9 @@ struct ImportChange {
     bodies: Arc<[ModelBody]>,
     threads: Arc<[ThreadInfo]>,
     /// Predecessor names (`base`, `base (2)`..`base (i-1)`) that were present in the state before
-    /// the import for any appended body named `base (i)` (`i >= 2`). Replaying onto another state
-    /// yields the exact same names iff none of `bodies`'s names exist there and every name in
-    /// `blocked` still exists there.
+    /// the import for any appended body named `base (i)` (`i >= 2`) other than its stored name
+    /// ([`import_names_stored`]). Replaying onto another state yields the exact same names when
+    /// none of `bodies`'s names exist there and every name in `blocked` still exists there.
     blocked: Arc<[String]>,
 }
 
@@ -5097,7 +5725,10 @@ impl Change {
                         Changed::Kept(_) => 0,
                     })
                     .sum();
-                made + c.bodies.len() * 64 + c.sketch.as_ref().map_or(0, |s| s.retained_bytes()) + c.added_threads.len() * 128
+                made + c.bodies.len() * 64
+                    + c.sketch.as_ref().map_or(0, |s| s.retained_bytes())
+                    + c.added_threads.len() * 128
+                    + c.modelled_threads.as_ref().map_or(0, |t| t.len()) * 128
             }
             Change::Import(c) => {
                 let made: usize = c.bodies.iter().map(|b| b.body.retained_bytes()).sum();
@@ -5140,10 +5771,14 @@ fn split_unique_suffix(name: &str) -> Option<(&str, usize)> {
 }
 
 /// Names in `before.bodies` that are strict predecessors (`base` or `base (2)`..`base (i-1)`) of
-/// any body name `base (i)` (`i >= 2`) in `made`.
-fn import_blocked_names(before: &ModelState, made: &[ModelBody]) -> Arc<[String]> {
+/// any body name `base (i)` (`i >= 2`) in `made` that did not take its stored name (`stored`, by
+/// index: see [`import_names_stored`]).
+fn import_blocked_names(before: &ModelState, made: &[ModelBody], stored: &[bool]) -> Arc<[String]> {
     let mut max_suffix: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for b in made {
+    for (k, b) in made.iter().enumerate() {
+        if stored.get(k).copied().unwrap_or(false) {
+            continue;
+        }
         if let Some((base, i)) = split_unique_suffix(&b.name) {
             let entry = max_suffix.entry(base).or_insert(0);
             *entry = (*entry).max(i);
@@ -5163,6 +5798,29 @@ fn import_blocked_names(before: &ModelState, made: &[ModelBody]) -> Arc<[String]
     blocked.sort();
     blocked.dedup();
     blocked.into()
+}
+
+/// Which of `made`, the bodies Import feature `f` appended (the file's, in its order, past the
+/// ones it skips), took the name `f` stores for them. [`import_body_names`] gives a body its
+/// stored name whenever that name is free, whatever names the bodies before it have, so such a
+/// body comes back under the same name wherever its name is free, as replaying an
+/// [`ImportChange`] checks: the names numbered before it need not stand. A design saved after its
+/// imports were read stores every name, so deleting a part whose name a later import's names were
+/// numbered after no longer reads that import's file again. A body whose stored name was taken,
+/// and so was numbered, still needs the names numbered before it.
+fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
+    let FeatureKind::Import { skip, .. } = &f.kind else {
+        return vec![false; made.len()];
+    };
+    let skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
+    (0u64..)
+        .filter(|k| !skip.contains(k))
+        .zip(made)
+        .map(|(k, b)| {
+            let stored = usize::try_from(k).ok().and_then(|k| f.body_names.get(k)).map(|n| n.trim());
+            stored.is_some_and(|n| !n.is_empty() && n == b.name)
+        })
+        .collect()
 }
 
 /// Copies a body produced by feature `f` for an [`EvalCache`] change entry without retaining the
@@ -5354,9 +6012,10 @@ fn unread_bodies_clear<'a>(bodies: impl Iterator<Item = &'a ModelBody>, clear_of
 }
 
 impl ModelState {
-    /// How an independent Import feature `feature` took `before` to this state: only appending its
+    /// How an independent Import feature `f` took `before` to this state: only appending its
     /// own bodies and cosmetic threads, leaving the rest of `before` untouched.
-    fn import_change_from(&self, before: &ModelState, feature: u64) -> Option<Change> {
+    fn import_change_from(&self, before: &ModelState, f: &Feature) -> Option<Change> {
+        let feature = f.id;
         let same_rest = self.surface_sheets == before.surface_sheets
             && self.sketches.len() == before.sketches.len()
             && self.sketches.iter().zip(&before.sketches).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -5370,7 +6029,9 @@ impl ModelState {
             && self.kept_separate == before.kept_separate
             && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
+            && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
+            && self.modelled_threads == before.modelled_threads
             && self.cut_extents.len() == before.cut_extents.len();
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
             return None;
@@ -5392,7 +6053,7 @@ impl ModelState {
                 return None;
             }
         }
-        let blocked = import_blocked_names(before, added_bodies);
+        let blocked = import_blocked_names(before, added_bodies, &import_names_stored(f, added_bodies));
         Some(Change::Import(ImportChange { bodies: Arc::from(added_bodies.to_vec()), threads: Arc::from(added_threads.to_vec()), blocked }))
     }
 
@@ -5402,7 +6063,7 @@ impl ModelState {
     fn change_from(&self, before: &ModelState, f: &Feature, read: &Reads) -> Option<Change> {
         let feature = f.id;
         if read.import {
-            return self.import_change_from(before, feature);
+            return self.import_change_from(before, f);
         }
         let (kept, sketch) = match self.sketches.split_last() {
             Some((last, rest)) if last.feature == feature => (rest, Some(last.clone())),
@@ -5424,7 +6085,8 @@ impl ModelState {
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
-            && others_same(&self.named_faces, &before.named_faces, feature);
+            && others_same(&self.named_faces, &before.named_faces, feature)
+            && others_same(&self.modelled_threads, &before.modelled_threads, feature);
         if !same_rest {
             return None;
         }
@@ -5494,6 +6156,7 @@ impl ModelState {
             member_ends: self.member_ends.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
             added_threads: Arc::from(added_threads.to_vec()),
+            modelled_threads: self.modelled_threads.get(&feature).cloned(),
             clear_of: Arc::from(clear_boxes),
             clear_read_indices,
             relative: Relative::of(before, self, f, read, clear_checked).map(Arc::new),
@@ -5518,9 +6181,10 @@ impl ModelState {
                 let mut bodies = Vec::with_capacity(self.bodies.len() + imp.bodies.len());
                 bodies.extend(self.bodies.iter().map(|b| ModelBody { made: crate::lineage::Made::Before, ..b.clone() }));
                 bodies.extend(imp.bodies.iter().cloned());
-                let mut threads = self.threads.clone();
-                threads.extend(imp.threads.iter().cloned());
-                return Some(ModelState { bodies, threads, ..self.clone() });
+                // Copy the rest of the state once instead of cloning every body a second time only to drop them.
+                let mut next = self.with_bodies(bodies);
+                next.threads.extend(imp.threads.iter().cloned());
+                return Some(next);
             }
             Change::Model(c) => c,
         };
@@ -5558,9 +6222,18 @@ impl ModelState {
         {
             return None;
         }
+        let single_made = match relative.made.as_slice() {
+            [only] => Some(only.name.as_str()),
+            _ => None,
+        };
+        let made_names: Option<std::collections::HashSet<&str>> =
+            (relative.made.len() > 1).then(|| relative.made.iter().map(|m| m.name.as_str()).collect());
         let mut seen = std::collections::HashSet::with_capacity(relative.read.len());
         let mut bodies = Vec::with_capacity(self.bodies.len() + relative.made.len());
         for b in &self.bodies {
+            if single_made.is_some_and(|n| b.name == n) || made_names.as_ref().is_some_and(|m| m.contains(b.name.as_str())) {
+                return None;
+            }
             let before = || ModelBody { made: crate::lineage::Made::Before, ..b.clone() };
             match fates.get(b.name.as_str()) {
                 None => bodies.push(before()),
@@ -5577,7 +6250,7 @@ impl ModelState {
             }
         }
         // Each body it read once, and no body under a name it made.
-        if seen.len() != relative.read.len() || relative.made.iter().any(|m| self.body(&m.name).is_some()) {
+        if seen.len() != relative.read.len() {
             return None;
         }
         bodies.extend(relative.made.iter().cloned());
@@ -5586,14 +6259,19 @@ impl ModelState {
 
     /// This state with `bodies` and the rest of `change` (feature `feature`'s) made to it.
     fn with_changed_bodies(&self, change: &ModelChange, feature: u64, bodies: Vec<ModelBody>, body_counter: usize) -> ModelState {
-        let mut sketches = self.sketches.clone();
+        // Copy the rest of the state once via `with_bodies` so carried bodies and sketches are not cloned twice.
+        let mut next = self.with_bodies(bodies);
         if let Some(s) = &change.sketch {
-            sketches.retain(|s| s.feature != feature);
-            sketches.push(s.clone());
+            next.sketches.retain(|s| s.feature != feature);
+            next.sketches.push(s.clone());
         }
-        let mut next = ModelState { bodies, sketches, body_counter, ..self.clone() };
+        next.body_counter = body_counter;
         if !change.added_threads.is_empty() {
             next.threads.extend(change.added_threads.iter().cloned());
+        }
+        next.modelled_threads.remove(&feature);
+        if let Some(t) = &change.modelled_threads {
+            next.modelled_threads.insert(feature, t.clone());
         }
         next.blend_edges.remove(&feature);
         next.fitted.remove(&feature);
@@ -6189,7 +6867,7 @@ fn hash_object_faces_pinned(
 /// relative to it (a sketch projecting a face of another part, To Object, a mirror of a placed
 /// body) is evaluated again. `st` is the model the feature starts from, which says what
 /// component a body it names belongs to (without it, every component is taken as read).
-fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
+fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     use crate::walk::Walk;
     if let FeatureKind::FrameGusset { supports, .. } = &f.kind {
         return gusset_placements_digest(doc, f, st, supports);
@@ -6328,7 +7006,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         FeatureKind::FrameMember { path_sketch: Some(p), .. } => {
             read_mapped_sketch(&mut reads, p.0);
         }
-        FeatureKind::Loft { rails, centerline, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, .. } => {
+            for sec in sections {
+                read_mapped_sketch(&mut reads, sec.sketch.0);
+            }
             for sketch in rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches) {
                 read_mapped_sketch(&mut reads, sketch.0);
             }
@@ -6591,7 +7272,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                     (Some(st), Some(inverse)) => {
                         let (_, targets, scope) = copy_targets(st, f, src);
                         each.targets(st, &scope, &targets);
-                        hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, &mut h);
+                        hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, components, &mut h);
                         copied |= !each.bodies.is_empty();
                     }
                     _ => each.all = true,
@@ -6730,8 +7411,13 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         // Each end is read as a sketch on a face is: in the frame it was capped in, its member
         // through the placement it was picked at, so moving that occurrence rebuilds the cap
         // unless the anchor captured its relative placement.
-        FeatureKind::FrameEndCap { ends, .. } => {
-            for anchor in ends.iter().filter_map(|end| crate::face_anchor::plane_face_anchor(&end.plane)) {
+        FeatureKind::FrameEndCap { .. } | FeatureKind::FrameEndPlate { .. } => {
+            let planes: Vec<&PlaneRef> = match &f.kind {
+                FeatureKind::FrameEndCap { ends, .. } => ends.iter().map(|end| &end.plane).collect(),
+                FeatureKind::FrameEndPlate { ends, .. } => ends.iter().map(|end| &end.plane).collect(),
+                _ => Vec::new(),
+            };
+            for anchor in planes.into_iter().filter_map(crate::face_anchor::plane_face_anchor) {
                 if anchor.placement.is_some() {
                     hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
                     has_captured_anchor = true;
@@ -6922,7 +7608,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
             None => u8::MAX.hash(&mut h),
         }
     }
-    hash_placed_bodies(doc, st, &reads.bodies, &inverse, &mut h);
+    hash_placed_bodies(doc, st, &reads.bodies, &inverse, components, &mut h);
     if reads.unlisted {
         placements_hash(doc).hash(&mut h);
     }
@@ -6935,29 +7621,79 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     h.finish() | 1
 }
 
+/// The component of each feature of one document, for finding the component of a body
+/// ([`Document::model_body_component_with`]) while walking its timeline. The timeline is mapped
+/// the first time a body needs it, and once for the whole walk: mapped for each feature that read
+/// a body, a walk over a large assembly cost its features squared. Asked about another document
+/// (the copy a capture position steps), it searches that document's timeline.
+pub(crate) struct FeatureComponents<'a> {
+    doc: &'a Document,
+    map: std::cell::OnceCell<std::collections::HashMap<u64, u64>>,
+}
+
+impl<'a> FeatureComponents<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        FeatureComponents { doc, map: std::cell::OnceCell::new() }
+    }
+
+    /// The component of `doc`'s feature `feature`, as [`Document::feature`] finds it (the first
+    /// feature with that id).
+    fn component(&self, doc: &Document, feature: u64) -> Option<u64> {
+        if !std::ptr::eq(doc, self.doc) {
+            return doc.feature(feature).map(|f| f.component);
+        }
+        self.map
+            .get_or_init(|| {
+                #[cfg(test)]
+                cost_tests::count(|c| c.feature_maps += 1);
+                self.doc.features.iter().rev().map(|f| (f.id, f.component)).collect()
+            })
+            .get(&feature)
+            .copied()
+    }
+}
+
 /// The bodies part of [`placement_digest`]: each body read, in name order, and where it is placed
 /// relative to the reading frame `inverse` (`u8::MAX` for one not in `st`), as [`body_world`]
 /// places it. The bodies, their components and the components' frames are looked up once: a
 /// join or cut without targets reads every body of its component, and searching the model, the
 /// timeline and the placements again for each of them made every evaluation, even one served
 /// from the cache, quadratic in the bodies.
-fn hash_placed_bodies(doc: &Document, st: Option<&ModelState>, names: &std::collections::BTreeSet<String>, inverse: &Mat, h: &mut impl Hasher) {
+fn hash_placed_bodies(
+    doc: &Document,
+    st: Option<&ModelState>,
+    names: &std::collections::BTreeSet<String>,
+    inverse: &Mat,
+    components: &FeatureComponents,
+    h: &mut impl Hasher,
+) {
     let (Some(st), false) = (st, names.is_empty()) else {
         names.iter().for_each(|name| (name, u8::MAX).hash(h));
         return;
     };
-    // The first body of a name, as `ModelState::body` finds it.
-    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(st.bodies.len());
-    for (i, b) in st.bodies.iter().enumerate() {
-        index.entry(b.name.as_str()).or_insert(i);
+    // The first body of a name, as `ModelState::body` finds it. One name (a body transfer or a
+    // move reads one body) takes one pass over the bodies, as building the index would.
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    if names.len() > 1 {
+        index.reserve(st.bodies.len());
+        for (i, b) in st.bodies.iter().enumerate() {
+            index.entry(b.name.as_str()).or_insert(i);
+        }
     }
-    let components = doc.model_body_components(st);
+    // Each body's component as [`Document::model_body_component`] gives it, for the bodies read
+    // only, through the walk's map of the timeline (built for the first body that needs it: not
+    // transferred, not placed from a source, not in `body_components`). Mapping every feature and
+    // every body here, for each pose-only feature, made adding one feature to a large assembly
+    // cost its timeline times its bodies.
+    let component_of = |b: &ModelBody| doc.model_body_component_with(b, |id| components.component(doc, id));
     let mut frames: std::collections::HashMap<u64, Mat> = std::collections::HashMap::new();
     for name in names {
         name.hash(h);
-        let found = index.get(name.as_str()).and_then(|&i| Some((st.bodies.get(i)?, *components.get(i)?)));
+        let found =
+            if names.len() > 1 { index.get(name.as_str()).and_then(|&i| st.bodies.get(i)) } else { st.bodies.iter().find(|b| b.name == *name) };
         match found {
-            Some((b, component)) => {
+            Some(b) => {
+                let component = component_of(b);
                 let m = *frames.entry(component).or_insert_with(|| doc.component_transform(component));
                 let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
                 hash_placement(&crate::mat_mul(inverse, &world), h);
@@ -7024,6 +7760,38 @@ fn now() -> web_time::Instant {
     web_time::Instant::now()
 }
 
+/// Whether a feature whose run with "Certify geometry" off failed with `error` fails the same way,
+/// word for word, when run again certified, so the evaluation reports the fast run's failure
+/// instead of running the feature a second time, which doubled the time of every such refusal
+/// (the fillet audit of 2026-12-04). Decided by the error's type, never its words. The rule is
+/// one of measurement, not a proof: the proofs decide how the work's approximations are bounded,
+/// and a refusal of these types can follow work they reach (a fit noted after a step that
+/// failed, a corner refused after its surfaces were built), but these types came back the same
+/// every time they were measured:
+/// - the input a feature reads before it builds anything (a name that is unknown, a reference
+///   to reselect, a projection whose source is gone);
+/// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
+///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
+///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
+/// - a blend whose corner's edges the kernel could not compute
+///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
+///   certified run built one, and where its words differed it had spent its time proving a
+///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
+///   the fast run's cause, the corner, is the more useful refusal.
+///
+/// Every other failure keeps its certified run: a step that failed (a check of the result, a
+/// blend whose session failed, a trim that leaked) may be one the proofs refine away. The kinds
+/// that skip it gave the same failure every time, run fast and then certified, across the kernel
+/// rig's recipes, the designs from reports and the fillet audit's ticket designs, where a shell
+/// refused by the check of its result came back with other numbers.
+fn proofs_cannot_change(error: &DocError) -> bool {
+    use kernel::KernelError as K;
+    matches!(
+        error,
+        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
+    )
+}
+
 /// A feature may recover from a kernel call before failing for a different reason. Only
 /// associate a code when the returned kernel error matches the recorded failure.
 fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
@@ -7048,6 +7816,33 @@ impl Model {
     /// ([`Model::saved_now`]), and the next `evaluate` waits for them before it starts.
     pub fn set_background_checks(&mut self, on: bool) {
         self.background_checks = on;
+    }
+
+    /// Evaluate for a live preview (T-4536): a feature that fails with "Certify geometry" off
+    /// shows the fast run's refusal, worded in full, instead of being run again certified, which
+    /// took as long again on every pick and radius a dialog tried. The refusal is held out of the
+    /// cache the model shares with its copies, so the feature's OK still runs it again certified
+    /// and reports that run, unless the certified run cannot change it (`proofs_cannot_change`):
+    /// that refusal is the feature's result, cached as any other. A result that builds is the
+    /// same either way, and is cached as before.
+    pub fn set_preview(&mut self, on: bool) {
+        self.preview = on;
+    }
+
+    /// Under `Validation::Off`, build the rounds and chamfers as `each_feature` builds them, with
+    /// what each step combined kept on its result, unchecked ([`kernel::validating_recorded`]): a
+    /// live preview's. An `each_feature` model offered this one's results
+    /// ([`Model::prime_also`]) then takes such a build for the same feature on the same model
+    /// and only checks it, as its own build would have been checked (#27101): OK after a preview
+    /// does not build the feature again.
+    pub fn set_records_unchecked(&mut self, on: bool) {
+        self.records_unchecked = on;
+    }
+
+    /// Offer the results `other` was offered ([`Model::prime_also`]) as well: a model that
+    /// takes another's place keeps what was offered to the one it replaces.
+    pub fn prime_as(&mut self, other: &Model) {
+        self.primed.extend(other.primed.iter().cloned());
     }
 
     /// The SMLib checks the last evaluation left running have not been settled yet
@@ -7329,6 +8124,26 @@ impl Model {
         std::mem::take(&mut self.import_notices)
     }
 
+    /// Take the parts `from`'s imports' checks healed ([`Self::settle_import_checks`]), before
+    /// this model first evaluates a design made from `from`'s, whose features keep their ids
+    /// (Extract to File's new design): an import of the same text is then evaluated healed from
+    /// the start, as `from` has it, rather than as read until a check of its own ends. A heal
+    /// `from` holds only as its digest (restored from a saved model cache) has no parts to take.
+    pub fn take_import_heals(&mut self, from: &Model) {
+        for (id, (text, heal)) in &from.import_digests.heals {
+            if heal.bodies().is_some() {
+                self.import_digests.heals.insert(*id, (*text, heal.clone()));
+            }
+        }
+    }
+
+    /// The digest of the heals import `id` is evaluated with ([`Self::settle_import_checks`]),
+    /// whether its healed parts are in memory or were restored as a digest from a saved model
+    /// cache; `None` for an import as read.
+    pub fn import_heal_digest(&self, id: u64) -> Option<u64> {
+        self.import_digests.heal_digest(id)
+    }
+
     /// The final model state.
     pub fn state(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
@@ -7554,6 +8369,7 @@ impl Model {
                 }
             }
         }
+        let components = FeatureComponents::new(doc);
         let mut prev_fp = first.checked_sub(1).and_then(|i| self.results.get(i)).map_or(0, |r| r.fingerprint);
         for (i, f) in doc.features.iter().enumerate().skip(first) {
             let before = self.state_before(f.id);
@@ -7563,7 +8379,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions);
+            prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
             if let Some(r) = self.results.get_mut(i).filter(|r| r.id == f.id) {
                 r.refingerprint(prev_fp, &mut self.import_layouts);
                 if i < marker && !f.suppressed && !r.skipped && r.error.is_none() {
@@ -7624,6 +8440,7 @@ impl Model {
             if has_driven { evaluation_values_for_state(doc, 0, &self.empty, &param_defs, &driven_meta).0 } else { evaluation_values(doc).0 };
         // as the next evaluation would fingerprint them: under the preference as it is now
         let steps = ImportDigests::of(doc, &self.import_digests, kernel::heals_tolerance_defects());
+        let components = FeatureComponents::new(doc);
         let constructions = construction_indices(doc);
         let marker = doc.marker.unwrap_or(usize::MAX);
         let mut prev = 0;
@@ -7638,8 +8455,8 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &state, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions);
-            let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state)));
+            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
+            let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state), &components));
             if !r.skipped {
                 let prev_state = state.clone();
                 state = r.state.clone();
@@ -7673,10 +8490,50 @@ impl Model {
         let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale).map(|r| (r.id, r.clone())).collect();
         self.primed.push(Primed {
             context: ahead.context,
+            validation: ahead.validation,
             results: Arc::new(results),
             poses: Arc::new(ahead.poses.clone()),
             component_keys: Arc::new(ahead.component_keys.clone()),
         });
+    }
+
+    /// This model's evaluation, kept with an undo or redo step ([`Model::offer`]): its results
+    /// share the states the model holds, so keeping one costs only the states a later change
+    /// replaces. `None` while the model is not one settled evaluation: never evaluated, stale,
+    /// shown only, or with a feature's or an import's check still running (what that check finds
+    /// is part of the result).
+    pub fn kept_evaluation(&self) -> Option<KeptEvaluation> {
+        if self.results.is_empty() || self.shown_only || self.is_stale() || self.checking_features() || self.checking_imports() {
+            return None;
+        }
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, r.clone())).collect();
+        Some(KeptEvaluation(Arc::new(Primed {
+            context: self.context,
+            validation: self.validation,
+            results: Arc::new(results),
+            poses: Arc::new(self.poses.clone()),
+            component_keys: Arc::new(self.component_keys.clone()),
+        })))
+    }
+
+    /// Offer `kept` to the evaluations from now on, as [`Model::prime_also`] offers a model's
+    /// results: a feature whose inputs are the ones it had there takes its result instead of being
+    /// evaluated again, and every other feature is evaluated as usual. Nothing is offered when
+    /// this model already holds every result `kept` has (a step that only moved a part): an
+    /// offer would only stop the evaluation from keeping the model as it is. Returns
+    /// [`Model::primed_count`] before it, for [`Model::unprime_after`].
+    pub fn offer(&mut self, kept: &KeptEvaluation) -> usize {
+        let count = self.primed.len();
+        let held: std::collections::HashMap<u64, &FeatureResult> = self.results.iter().map(|r| (r.id, r)).collect();
+        let lacks = kept
+            .0
+            .results
+            .values()
+            .any(|k| held.get(&k.id).is_none_or(|r| r.fingerprint != k.fingerprint || r.error != k.error || !Arc::ptr_eq(&r.state, &k.state)));
+        if lacks {
+            self.primed.push((*kept.0).clone());
+        }
+        count
     }
 
     /// How many models' results are offered ([`Model::prime_also`]).
@@ -7772,31 +8629,56 @@ impl Model {
         // read once: the context, the fingerprints and the model's record agree
         let heal = kernel::heals_tolerance_defects();
         self.heal_off = !heal;
-        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
-        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
+        let certify = certify_digest(rigor);
+        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        // The context the results already on the model were built at, before this pass replaces it.
+        // A feature rolled behind the history marker keeps that context with its result.
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
-        // untouched while a scratch copy evaluates (#19629).
-        let kept_before: std::collections::HashSet<usize> = self
-            .results
-            .iter()
-            .map(|r| &r.state)
-            .chain(rolled_results.values().map(|(_, _, r)| &r.state))
-            .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
-            .collect();
+        // untouched while a scratch copy evaluates (#19629). Built lazily only when a feature
+        // actually supersedes a body in this pass, avoiding an O(features × bodies) scan on
+        // every incremental edit (#24011).
+        let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
+        let mut kept_before: Option<std::collections::HashSet<usize>> = None;
         self.context = base_ctx;
+        // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
+        // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
+        // them when it is turned off. A model that has not been evaluated yet has nothing to reuse.
+        if !self.results.is_empty() && self.certify_at != certify {
+            reuse = false;
+        }
+        self.certify_at = certify;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
-        let mut import_layouts: BTreeMap<_, _> =
-            doc.features.iter().filter_map(|f| Some((f.id, ImportLayout::of(doc, &base_vals, f, base_shared_ctx, &self.import_digests)?))).collect();
+        let mut import_layouts: BTreeMap<_, _> = doc
+            .features
+            .iter()
+            .filter_map(|f| {
+                let mut layout = ImportLayout::of(doc, &base_vals, f, base_shared_ctx, &self.import_digests)?;
+                // The same file as the last evaluation's has as many bodies.
+                layout.bodies = self.import_layouts.get(&f.id).filter(|old| old.input == layout.input).and_then(|old| old.bodies);
+                Some((f.id, layout))
+            })
+            .collect();
         let primed: Vec<Primed> = self.primed.iter().filter(|p| !self.no_cache && p.context == base_ctx).cloned().collect();
+        // Copies evaluated under `Validation::Off` in this same context otherwise (a live
+        // preview's): their recorded builds of rounds and chamfers are taken and checked here
+        // ([`UncheckedBuild`]).
+        let primed_unchecked: Vec<Primed> = if validation == kernel::Validation::EachFeature && !self.no_cache {
+            let off = validation_digest(kernel::Validation::Off) ^ validation_digest(validation);
+            self.primed.iter().filter(|p| p.validation == kernel::Validation::Off && p.context ^ off == base_ctx).cloned().collect()
+        } else {
+            Vec::new()
+        };
         // Per-component ancestor-chain digests and feature->component map, built once per pass.
         let component_digests = ComponentDigests::of(doc);
         let feature_component = &component_digests.feature_component;
         // The component envelopes' features: the bodies they made are marked after every feature.
         let envelopes: std::collections::HashSet<u64> =
             doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })).map(|f| f.id).collect();
+        let components = FeatureComponents::new(doc);
         let constructions = construction_indices(doc);
         let watched = crate::progress::begin(doc.features.len());
         let prefetch_limit = doc.features.len().min(marker).min(watched.hold_limit());
@@ -7962,9 +8844,10 @@ impl Model {
                 };
                 // Opening was cancelled: the rest is skipped and the result discarded.
                 let cancelled = watched.step(i);
-                let mut fp = chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions);
+                let mut fp =
+                    chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions, &components);
                 prev_fp = fp;
-                let pose = pose_only(f).then(|| placement_digest(eval_doc, f, Some(&state)));
+                let pose = pose_only(f).then(|| placement_digest(eval_doc, f, Some(&state), &components));
                 if let Some(pose) = pose {
                     poses.insert(f.id, pose);
                 }
@@ -8033,6 +8916,7 @@ impl Model {
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
+                        unchecked: None,
                     });
                     continue;
                 }
@@ -8070,6 +8954,7 @@ impl Model {
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
+                        unchecked: None,
                     });
                     continue;
                 }
@@ -8114,7 +8999,9 @@ impl Model {
                                 lost_projections: r.lost_projections.clone(),
                                 ms: r.ms,
                                 state: r.state.clone(),
+                                unchecked: r.unchecked.clone(),
                             },
+                            r.state.added_bytes(&state),
                         );
                     }
                     restored += 1;
@@ -8142,7 +9029,7 @@ impl Model {
                         .filter(|c| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
                 {
                     if let Some(k) = kept {
-                        k.put(key.whole, &c);
+                        k.put(key.whole, &c, c.state.added_bytes(&state));
                     }
                     restored += 1;
                     let before_cache = stepper.is_some().then(|| state.clone());
@@ -8181,11 +9068,134 @@ impl Model {
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
+                        unchecked: c.unchecked,
                     });
                     if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
                         s.advance(&mut resolved_joints, vals, f, before_cache, &state);
                     }
                     continue;
+                }
+                // A live preview's build of this feature on this same model, made under
+                // `Validation::Off` with its steps recorded ([`UncheckedBuild`], #27101): taken
+                // instead of built again, its bodies stamped with this evaluation's key, and
+                // checked beside the features after it as this evaluation's own build would be. A
+                // refusal takes the evaluation back here, and the feature fails with the check's
+                // error and warning, as it would have. Not where the checks run in line (one
+                // core), nor where the check could not run beside the evaluation.
+                let offered = if primed_unchecked.is_empty()
+                    || !moved.is_empty()
+                    || checks.refused_at(i).is_some()
+                    || !checks.detaches()
+                    || !takes_unchecked_build(f)
+                    || param_names(f).iter().any(|n| perr.contains_key(n))
+                {
+                    None
+                } else {
+                    let input = state.digest();
+                    primed_unchecked.iter().find_map(|p| {
+                        let posed_there = pose.is_none_or(|pose| p.poses.get(&f.id) == Some(&pose));
+                        let comp_ok = p.component_keys.get(&f.id) == Some(&key.reached);
+                        let r = p.results.get(&f.id).filter(current).filter(|r| posed_there && comp_ok && r.error.is_none())?;
+                        let build = r.unchecked.as_ref().filter(|b| b.input == input)?;
+                        let stamp = build.stamped_by.of(&key)?;
+                        // Its steps' operands not taken by another check of it yet.
+                        let before = ShapeIndex::new(&state.bodies);
+                        let intact = r.state.bodies.iter().filter(|b| !before.contains(&b.body)).all(|b| kernel::kept_check_intact(&b.body));
+                        (intact && legacy_current(eval_doc, f, &state, &r.state)).then(|| (r.clone(), build.clone(), stamp))
+                    })
+                };
+                if let Some((r, build, stamp)) = offered {
+                    let mut next = (*r.state).clone();
+                    for b in &mut next.bodies {
+                        if b.key == made_body_key(build.stamped, &b.name) {
+                            b.key = made_body_key(stamp, &b.name);
+                        }
+                    }
+                    let next = Arc::new(next);
+                    let detached = if build.deferred { checks.detach(&state, &next).map(|after| (after, replaced(&state, &next))) } else { None };
+                    let taken = match detached {
+                        Some((after, inputs)) => {
+                            let saved = overlap::Saved {
+                                state: state.clone(),
+                                reserved: reserved.clone(),
+                                out_len: out.len(),
+                                reuse: reuse_in,
+                                prev_fp: prev_fp_in,
+                                recomputed,
+                                restored,
+                                poses: poses.clone(),
+                                component_keys: component_keys.clone(),
+                                moved: moved.clone(),
+                                failed: failed.clone(),
+                                rolled_results: rolled_results.clone(),
+                                occurrence_transforms: stepper.as_ref().map(CaptureStepper::occurrence_transforms),
+                                joint_states: stepper.as_ref().map(CaptureStepper::joint_states),
+                                joints_dirty: stepper.as_ref().is_some_and(CaptureStepper::joints_dirty),
+                                all_joints_resolved: stepper.as_ref().is_some_and(CaptureStepper::all_joints_resolved),
+                                resolved_joints: resolved_joints.clone(),
+                            };
+                            let failure = overlap::Failure {
+                                error: kernel::KernelError::Failed(String::new()),
+                                warning: build.check_warning.clone(),
+                                import_report: r.import_report.clone(),
+                                repair: r.repair.clone(),
+                                ms: r.ms,
+                            };
+                            let name = f.name.clone();
+                            // (a check that could not start beside the evaluation ran here: the
+                            // feature is built and checked as usual instead)
+                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs))).is_ok()
+                        }
+                        None => !build.deferred,
+                    };
+                    if taken {
+                        #[cfg(test)]
+                        cost_tests::count(|c| c.unchecked_builds_taken += 1);
+                        if !watched.cancelled() {
+                            let whole = CachedEval {
+                                error: None,
+                                error_code: None,
+                                warning: build.warning.clone(),
+                                import_report: r.import_report.clone(),
+                                repair: r.repair.clone(),
+                                lost_projections: None,
+                                ms: r.ms,
+                                state: next.clone(),
+                                unchecked: None,
+                            };
+                            // Held while a check before it, or its own, runs.
+                            let entry = CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), whole, change: None };
+                            checks.store(i, entry, &self.cache, &self.kept);
+                        }
+                        restored += 1;
+                        component_keys.insert(f.id, key.reached);
+                        let before_taken = stepper.is_some().then(|| state.clone());
+                        state = next;
+                        reuse &= !unkept_error;
+                        out.push(FeatureResult {
+                            id: f.id,
+                            name: f.name.clone(),
+                            error: None,
+                            error_code: None,
+                            internal: false,
+                            warning: with_retained_notes(doc, build.warning.clone(), f, &state),
+                            import_report: r.import_report.clone(),
+                            repair: r.repair.clone(),
+                            lost_projections: None,
+                            ms: r.ms,
+                            skipped: false,
+                            stale: false,
+                            fingerprint: fp,
+                            unkept: false,
+                            unkept_error: false,
+                            state: state.clone(),
+                            unchecked: None,
+                        });
+                        if let (Some(s), Some(before_taken)) = (stepper.as_mut(), before_taken.as_ref()) {
+                            s.advance(&mut resolved_joints, vals, f, before_taken, &state);
+                        }
+                        continue;
+                    }
                 }
                 // Or what it changed when what it reads was as it is now, made again on the rest of the
                 // model as it is now. Never in place of a result a check refused.
@@ -8207,7 +9217,17 @@ impl Model {
                 // that digest so it evaluates unhealed and its check can heal and settle it anew.
                 if reused.is_none() && self.import_digests.has_digest_only_heal(f.id) {
                     self.import_digests.heals.remove(&f.id);
-                    fp = chain_fingerprint(eval_doc, vals, f, prev_fp_in, rolled_back, &self.import_digests, Some(&state), &constructions);
+                    fp = chain_fingerprint(
+                        eval_doc,
+                        vals,
+                        f,
+                        prev_fp_in,
+                        rolled_back,
+                        &self.import_digests,
+                        Some(&state),
+                        &constructions,
+                        &components,
+                    );
                     prev_fp = fp;
                     key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
                 }
@@ -8244,16 +9264,12 @@ impl Model {
                     }
                     (None, None) => {
                         recomputed += 1;
-                        let mut next = (*state).clone();
-                        // The names the design must not use again travel with the state (#4957, #4302).
-                        next.reserved_body_names.clone_from(&reserved);
-                        next.frame_bodies = Arc::downgrade(&self.frame_bodies);
-                        for b in &mut next.bodies {
-                            b.made = crate::lineage::Made::Before;
-                        }
-                        (next, None, None)
+                        (start_from(&state, &reserved, &self.frame_bodies), None, None)
                     }
                 };
+                // The face points this feature's references by name moved, put on the state it
+                // starts from: a certified run after a fast one starts from that state again.
+                let mut start_faces = None;
                 let mut warning = cached.as_ref().and_then(|c| c.warning.clone());
                 let mut import_report = cached.as_ref().and_then(|c| c.import_report.clone());
                 let mut repair = cached.as_ref().and_then(|c| c.repair.clone());
@@ -8267,7 +9283,9 @@ impl Model {
                         if !notes.is_empty() {
                             warning = Some(notes.join("; "));
                         }
-                        next.named_faces.insert(f.id, g.kind.face_points());
+                        let points = g.kind.face_points();
+                        start_faces = Some(points.clone());
+                        next.named_faces.insert(f.id, points);
                         renamed = g;
                         &renamed
                     }
@@ -8282,9 +9300,16 @@ impl Model {
                 // The bodies whose check runs beside the features after this one.
                 let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(String, Body, bool)>)> = None;
                 let refused = checks.refused(i);
+                let was_refused = refused.is_some();
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
+                // A fast run's refusal a preview did not run again certified: not cached.
+                let mut unretried = false;
+                // A live preview's round or chamfer, recorded for an `each_feature` evaluation
+                // to take and only check ([`UncheckedBuild`]), and what its steps left.
+                let records = validation == kernel::Validation::Off && self.records_unchecked && takes_unchecked_build(f);
+                let mut recorded: Option<kernel::Recorded> = None;
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
@@ -8303,13 +9328,25 @@ impl Model {
                         // certified, from the state it started from: what the sampled bounds let
                         // through, the proofs may refine (kernel::rigor).
                         let first = feature_rigor(doc, f);
-                        let retry = (first == kernel::rigor::Rigor::Fast).then(|| (next.clone(), warning.clone()));
+                        // The notes it starts with: the state it starts from is made again only
+                        // for a retry, not copied ahead of every feature.
+                        // A preview shows the fast run's refusal ([`Model::set_preview`]).
+                        let retry = (first == kernel::rigor::Rigor::Fast && !self.preview).then(|| warning.clone());
+                        unretried = first == kernel::rigor::Rigor::Fast && self.preview;
                         let mut at = first;
                         loop {
+                            // A fast run's refusal is dropped for the certified run: it need not be
+                            // worded beyond its cause (kernel::rigor::CertifiedRetry).
+                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
+                            // The run failed in a way its certified run gives again word for word.
+                            let mut settled = false;
                             let r = kernel::with_rigor(at, || {
                                 kernel::guard(&f.name, || {
                                     let _val_guard = EvalValidationGuard::new(validation);
-                                    let (r, deferred) = kernel::validating(validation, || {
+                                    if let Ok(mut c) = self.cache.lock() {
+                                        c.built += 1;
+                                    }
+                                    let (r, steps) = kernel::validating_recorded(validation, records, || {
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
                                         let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
                                         let r = eval_feature(
@@ -8333,11 +9370,17 @@ impl Model {
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
                                         r
                                     });
+                                    recorded = Some(steps);
+                                    // Recorded under off, the steps are checked only where an
+                                    // `each_feature` evaluation takes the build.
+                                    let deferred = steps.deferred && validation != kernel::Validation::Off;
                                     r.map_err(|e| match e {
                                         // A panic the kernel caught stays one.
                                         crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                                         e => {
                                             kernel_error_code = feature_failure_code(&e);
+                                            settled = proofs_cannot_change(&e)
+                                                || kernel_error_code.as_ref().is_some_and(kernel::ErrorCode::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
                                             }
@@ -8355,21 +9398,40 @@ impl Model {
                                     }
                                 })
                             });
-                            let again =
-                                r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
+                            // A refusal the fast run worded by its rigor (a shell's thinner-wall
+                            // hint) is not the certified run's, whatever its kind.
+                            let settled = settled && !retried.worded_by_rigor();
+                            drop(retried);
+                            let again = r.is_err()
+                                && !settled
+                                && at == kernel::rigor::Rigor::Fast
+                                && !kernel::watch::cancelled()
+                                && !crate::progress::cancelled();
                             match retry.as_ref().filter(|_| again) {
-                                Some((start, notes)) => {
-                                    next = start.clone();
+                                Some(notes) => {
+                                    next = start_from(&state, &reserved, &self.frame_bodies);
+                                    if let Some(points) = &start_faces {
+                                        next.named_faces.insert(f.id, points.clone());
+                                    }
                                     warning = notes.clone();
                                     (import_report, repair, lost_projections, kernel_error_code, apart) = (None, None, None, None, None);
                                     kernel::failure::clear();
                                     at = kernel::rigor::Rigor::Certified;
                                 }
-                                None => break r,
+                                None => {
+                                    // A preview's refusal that the certified run would give again
+                                    // is the feature's result: cached as any other.
+                                    unretried &= !settled;
+                                    break r;
+                                }
                             }
                         }
                     }
                 };
+                // What a refusal of the check this feature leaves to its end ends with, and the
+                // bodies that check runs on: the bodies as its steps left them.
+                let check_warning = warning.clone();
+                let checked_bodies: Option<Vec<Body>> = records.then(|| next.bodies.iter().map(|b| b.body.clone()).collect());
                 if r.is_ok()
                     && let Some(after) = apart.take()
                 {
@@ -8443,11 +9505,29 @@ impl Model {
                 // A change that holds whatever the bodies it did not read is known by the key
                 // without them, and so are the bodies it made.
                 let relative = relative.filter(|_| hit_relative || change.as_ref().is_some_and(|c| c.relative().is_some()));
-                let stamp_key = match (reads, relative) {
-                    (Some(_), Some(k)) => k,
-                    (Some((k, _)), None) if cached.is_some() || change.is_some() => *k,
-                    _ => key.whole,
+                let (stamp_key, stamped_by) = match (reads, relative) {
+                    (Some(_), Some(k)) => (k, StampedBy::Relative),
+                    (Some((k, _)), None) if cached.is_some() || change.is_some() => (*k, StampedBy::Reads),
+                    _ => (key.whole, StampedBy::Whole),
                 };
+                // Built on its own and recorded whole: an `each_feature` evaluation may take it.
+                // Not when what came after its check (a sheet's cut absorbed) changed its bodies:
+                // taken, they would be checked as they are now, not as its steps left them.
+                let kept_as_checked = checked_bodies
+                    .as_ref()
+                    .is_some_and(|c| c.len() == next.bodies.len() && c.iter().zip(&next.bodies).all(|(a, b)| a.same_shape(&b.body)));
+                let unchecked = recorded
+                    .filter(|steps| records && kept_as_checked && !steps.diverged && r.is_ok() && cached.is_none() && !was_refused)
+                    .map(|steps| {
+                        Arc::new(UncheckedBuild {
+                            input: before.digest(),
+                            deferred: steps.deferred,
+                            stamped: stamp_key,
+                            stamped_by,
+                            check_warning: check_warning.clone(),
+                            warning: warning.clone(),
+                        })
+                    });
                 let error = match r {
                     Ok(()) => {
                         // Copies are named after their sources through the instance transforms.
@@ -8491,21 +9571,40 @@ impl Model {
                         if let Some(s) = stepper.as_mut() {
                             s.advance(&mut resolved_joints, vals, f, &before, &state);
                         }
-                        // Release kernel forms of bodies newly built in this pass once a later
-                        // feature supersedes them so long timelines do not keep every intermediate
+                        // Release kernel forms of bodies superseded by this feature (and not already
+                        // kept by an earlier pass) so long timelines do not keep every intermediate
                         // SMLib/ops form live simultaneously.
-                        for prev in &before.bodies {
-                            let mut cur = Some(&prev.body);
-                            while let Some(body) = cur {
-                                let id = body.solid_id();
-                                if !kept_before.contains(&id) && !state.bodies.iter().any(|b| b.body.solid_id() == id) {
-                                    body.release_kernel_form();
-                                    // A check still running may make this form again: see `let_go`.
-                                    if checks.running() {
-                                        let_go.push((id, body.kernel_forms()));
+                        // Nothing to release when this feature kept every earlier body in place.
+                        let unchanged_prefix = state.bodies.len() >= before.bodies.len()
+                            && before.bodies.iter().zip(&state.bodies).all(|(a, b)| a.body.solid_id() == b.body.solid_id());
+                        if !unchanged_prefix {
+                            // The solids the model holds now, gathered once, not searched for every earlier body.
+                            let held_now: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+                            for prev in &before.bodies {
+                                let mut cur = Some(&prev.body);
+                                while let Some(body) = cur {
+                                    let id = body.solid_id();
+                                    if !held_now.contains(&id) {
+                                        let kept = kept_before.get_or_insert_with(|| {
+                                            #[cfg(test)]
+                                            cost_tests::count(|c| c.kept_before_scanned += self.results.len());
+                                            self.results
+                                                .iter()
+                                                .map(|r| &r.state)
+                                                .chain(rolled_states.iter())
+                                                .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
+                                                .collect()
+                                        });
+                                        if !kept.contains(&id) {
+                                            body.release_kernel_form();
+                                            // A check still running may make this form again: see `let_go`.
+                                            if checks.running() {
+                                                let_go.push((id, body.kernel_forms()));
+                                            }
+                                        }
                                     }
+                                    cur = body.rounds().map(|(earlier, _, _)| earlier);
                                 }
-                                cur = body.rounds().map(|(earlier, _)| earlier);
                             }
                         }
                         // A window opening the design can show what is built so far.
@@ -8530,7 +9629,7 @@ impl Model {
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
-                if !self.no_cache && !watched.cancelled() && !internal {
+                if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) {
                     let whole = CachedEval {
                         error: error.clone(),
                         error_code: error_code.clone(),
@@ -8540,9 +9639,12 @@ impl Model {
                         lost_projections: lost_projections.clone(),
                         ms,
                         state: state.clone(),
+                        unchecked: unchecked.clone(),
                     };
-                    let change = reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), whole.with(change)));
-                    let entry = CacheEntry { key: key.whole, bytes: state.added_bytes(&before), whole, change };
+                    // (a change is made again on other bodies: never a build to take unchecked)
+                    let change =
+                        reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), CachedEval { unchecked: None, ..whole.with(change) }));
+                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
@@ -8575,6 +9677,7 @@ impl Model {
                     unkept: false,
                     unkept_error: false,
                     state: state.clone(),
+                    unchecked,
                 });
             }
             // Every check still running ends before the results stand, unless they are left to end
@@ -8641,6 +9744,11 @@ impl Model {
                 layout.result = r.fingerprint;
             }
         }
+        for (feature, bodies) in reads.take_bodies() {
+            if let Some(layout) = import_layouts.get_mut(&feature) {
+                layout.bodies = Some(bodies);
+            }
+        }
         self.import_layouts = import_layouts;
         self.note_states();
         for (feature, read) in reads.finish() {
@@ -8649,6 +9757,13 @@ impl Model {
         self.held_reads.keep_current(&self.results);
         // A cached import's result is as its check left it, not as the import first showed.
         self.settle_import_checks();
+        // Imports held for features no longer in the design go back to the bounded changes.
+        if let Ok(mut m) = self.cache.lock()
+            && !m.imports.is_empty()
+        {
+            let live: std::collections::HashSet<u64> = doc.features.iter().map(|f| f.id).collect();
+            m.unpin_imports_except(&live);
+        }
         self.last_recomputed = recomputed;
         self.recomputed += recomputed;
         self.last_restored = restored;
@@ -9072,7 +10187,7 @@ impl CaptureStepper {
     }
 
     fn feature_reads_placements(&self, f: &Feature, st: &ModelState) -> bool {
-        if placement_digest(&self.doc, f, Some(st)) != 0 {
+        if placement_digest(&self.doc, f, Some(st), &FeatureComponents::new(&self.doc)) != 0 {
             return true;
         }
         // Kinds that can read placements during evaluation even when `placement_digest` returns 0.
@@ -9165,17 +10280,18 @@ impl Model {
     /// Follow a rename of feature `id` to `doc`'s name for it without evaluating anything: a
     /// feature's name labels it (its result, its sketch, its construction geometry) but builds
     /// nothing. False, leaving the model as it was, when the model isn't the design's, the
-    /// feature failed, or a later failed feature's error quotes its old name: evaluate then.
+    /// feature failed, or any failed feature's error quotes its old name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
             return false;
         }
         let Some(name) = doc.feature(id).map(|f| f.name.clone()) else { return false };
         let Some(at) = self.results.iter().position(|r| r.id == id) else { return false };
-        // An error may quote the old name: the feature's own, or a later one's that refers to it
-        // by id (a pattern of it: "{name} cannot be patterned or mirrored yet").
+        // An error may quote the old name: the feature's own, a later one's that refers to it by
+        // id (a pattern of it: "{name} cannot be patterned or mirrored yet"), or an earlier one's
+        // reordered ahead of the sketch it needs.
         let old = self.results.get(at).map(|r| r.name.clone()).unwrap_or_default();
-        if self.results.iter().skip(at).any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
+        if self.results.iter().any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
             return false;
         }
         if let Some(r) = self.results.get_mut(at) {
@@ -9245,12 +10361,13 @@ impl Model {
         }
         // The results must be `previous`'s: each keeps the fingerprint evaluating `previous` gives
         // it ([`Model::refingerprint_from`]'s chain, over the states the results keep).
+        let components = FeatureComponents::new(previous);
         let constructions = construction_indices(previous);
         let marker = previous.marker.unwrap_or(usize::MAX);
         let (empty, mut prev) = (ModelState::default(), 0);
         let mut st = &empty;
         for (i, (r, f)) in self.results.iter().zip(&previous.features).enumerate() {
-            prev = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions);
+            prev = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions, &components);
             if r.fingerprint != prev {
                 return false;
             }
@@ -9399,6 +10516,7 @@ impl Model {
         let last = start.checked_sub(1).and_then(|i| self.results.get(i));
         let mut prev = last.map_or(0, |r| r.fingerprint);
         // Each feature's fingerprint reads the model it starts from, as evaluating does.
+        let components = FeatureComponents::new(doc);
         let mut before = last.map_or_else(|| Arc::new(ModelState::default()), |r| r.state.clone());
         for (i, (r, f)) in self.results.iter_mut().zip(&doc.features).enumerate().skip(start) {
             if let Some(s) = stepper.as_mut() {
@@ -9407,7 +10525,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions);
+            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
             r.refingerprint(prev, &mut self.import_layouts);
             let prev_state = before;
             before = r.state.clone();
@@ -9556,7 +10674,7 @@ mod largest_fit_tests {
 
     /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
     /// of refusing it as too large is refused naming the scale of its sizes that builds. The
-    /// chamfer is 6 mm along the plate and 12 mm along the boss at the boss's base edge of a plate
+    /// chamfer is 5 mm along the plate and 16 mm along the boss at the boss's base edge of a plate
     /// with a 16 mm round and a boss (the kernel's `boss_on_rounded_plate`): its contact on the
     /// boss reaches past the rails, and carrying the plate's face on does not change that.
     #[test]
@@ -9568,10 +10686,10 @@ mod largest_fit_tests {
         let cut = kernel::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
         let body = kernel::boolean(&body, &cut, kernel::BoolOp::Cut).unwrap().unwrap();
         let edge = Vec3::new(26.796894836538296, -10.5, -12.0);
-        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 6.0, kernel::ChamferSide::Distance(12.0), false).unwrap_err();
+        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 5.0, kernel::ChamferSide::Distance(16.0), false).unwrap_err();
         assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
-        let twelve = Some(crate::Expr::new("12 mm"));
-        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 6.0, &twelve, &None, false).unwrap_err().to_string();
+        let sixteen = Some(crate::Expr::new("16 mm"));
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
         let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
@@ -9977,7 +11095,8 @@ fn absorb_sheet_cuts(
     warning: &mut Option<String>,
 ) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
-    let letters = more::cut_letters(after, f);
+    // Only a sheet that takes the cut reads its letters: without one they would be worked out and dropped.
+    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(after, f) };
     // What takes material away that the sheet can't hold (a cut, a hole, a chamfer or fillet on
     // a face's edge) is refused; any other change (a join, a mirror into it, a modelled thread)
     // stays on the body, and marks the sheet (see `SurfaceSheet::altered_by`).
@@ -10092,6 +11211,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -10186,11 +11306,12 @@ fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &
 /// Says so, with the volume the cut took, when a feature's Cut leaves a body with more closed
 /// voids than it had.
 fn note_cut_cavity(before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    if feature_operation(f) != Some(Operation::Cut) {
+    if feature_operation(f) != Some(Operation::Cut) || before.bodies.is_empty() || after.bodies.is_empty() {
         return;
     }
+    let after_by_name = after.bodies_by_name();
     for was in &before.bodies {
-        let Some(now) = after.body(&was.name) else { continue };
+        let Some(now) = after_by_name.get(was.name.as_str()).copied() else { continue };
         // Only a body with more shells can have gained a void, and it is the cheap test.
         if now.body.shell_count() <= was.body.shell_count() || now.body.same_shape(&was.body) || voids(&now.body) <= voids(&was.body) {
             continue;
@@ -10227,6 +11348,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -10242,12 +11364,16 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
 /// their piece counts now: empty when the joined material made one body with what it touched
 /// (or bridged pieces). A lid closing a cavity adds a void, not a piece.
 pub fn join_pieces_added(before: &ModelState, after: &ModelState) -> Vec<(String, usize)> {
+    if before.bodies.is_empty() || after.bodies.is_empty() {
+        return Vec::new();
+    }
+    let after_by_name = after.bodies_by_name();
     let pieces = |b: &Body| b.lumps().map_or(1, |l| l.len());
     // Pieces of the bodies the join changed or absorbed before it, and of those it kept after.
     let (mut had, mut have) = (0usize, 0usize);
     let mut grown: Vec<(String, usize)> = Vec::new();
     for was in &before.bodies {
-        match after.body(&was.name) {
+        match after_by_name.get(was.name.as_str()).copied() {
             Some(now) if now.body.same_shape(&was.body) => {}
             Some(now) => {
                 let (old, new) = (pieces(&was.body), pieces(&now.body));
@@ -10430,6 +11556,86 @@ fn clear_tools_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     }
 }
 
+/// [`clear_tools_as_one`] when `tools` consists of `k` consecutive instances of `slots` sub-tools
+/// each (such as a counterbored or countersunk hole pattern's `[cbore_0, bore_0, cbore_1, bore_1,
+/// ...]`). Within one instance, sub-tools like `cbore_i` and `bore_i` overlap concentrically, so
+/// passing the flat interleaved list to [`clear_tools_as_one`] fails disjointness and falls back
+/// to `k * slots` sequential booleans (plus wasted `union_all` calls in [`tools_clearly_apart`]).
+/// Transposing by slot batches all disjoint copies of slot 0 (`cbore`s), then slot 1 (`bore`s),
+/// preserving per-instance sub-tool order, lineage, and persistent face names. If any slot has
+/// overlapping copies, falls back to the original interleaved order unchanged.
+fn clear_tools_as_one_slotted(tools: Vec<Traced>, slots: usize) -> Result<Vec<Traced>> {
+    let limit = joined_tools_limit().max(1);
+    if slots < 2 || limit <= 1 || tools.len() < 2 * slots || !tools.len().is_multiple_of(slots) {
+        return clear_tools_as_one(tools);
+    }
+    let count = tools.len() / slots;
+    let mut by_slot: Vec<Vec<Traced>> = (0..slots).map(|_| Vec::with_capacity(count)).collect();
+    for (idx, tool) in tools.into_iter().enumerate() {
+        by_slot[idx % slots].push(tool);
+    }
+    let mut batched = Vec::new();
+    let mut all_batched = true;
+    for slot in &by_slot {
+        match try_clear_slot(slot, limit)? {
+            Some(joined) => batched.extend(joined),
+            None => {
+                all_batched = false;
+                break;
+            }
+        }
+    }
+    if all_batched {
+        #[cfg(test)]
+        cost_tests::count(|c| c.cut_tools += batched.len());
+        return Ok(batched);
+    }
+    // At least one slot had overlapping copies: restore the exact original interleaved order so
+    // sequential execution matches unbatched replay identically.
+    let mut restored = Vec::with_capacity(count * slots);
+    let mut iters: Vec<_> = by_slot.into_iter().map(Vec::into_iter).collect();
+    for _ in 0..count {
+        for iter in &mut iters {
+            if let Some(tool) = iter.next() {
+                restored.push(tool);
+            }
+        }
+    }
+    #[cfg(test)]
+    cost_tests::count(|c| c.cut_tools += restored.len());
+    Ok(restored)
+}
+
+/// Try to join one slot's tools into even groups of at most `limit` mutually-apart tools,
+/// returning `Ok(Some(joined))` only if every multi-tool group collapsed into one joined tool.
+fn try_clear_slot(slot: &[Traced], limit: usize) -> Result<Option<Vec<Traced>>> {
+    if slot.len() < 2 {
+        return Ok(Some(slot.to_vec()));
+    }
+    let groups = slot.len().div_ceil(limit);
+    let size = slot.len().div_ceil(groups);
+    let mut out = Vec::with_capacity(groups);
+    for group in slot.chunks(size) {
+        if group.len() < 2 {
+            out.extend(group.iter().cloned());
+            continue;
+        }
+        let bodies: Vec<Body> = group.iter().map(|t| t.body.clone()).collect();
+        let one = match kernel::union_apart(&bodies)? {
+            Some(one) => Some(one),
+            None if group.len() >= 8 && tools_clearly_apart(&bodies) => kernel::join_apart(&bodies).ok().flatten(),
+            None => None,
+        };
+        let Some(one) = one else {
+            return Ok(None);
+        };
+        let recipe = recipe_of(group);
+        let refs: Vec<&Traced> = group.iter().collect();
+        out.push(Traced::step(one, &refs).with_recipe(recipe));
+    }
+    Ok(Some(out))
+}
+
 /// [`clear_tools_as_one`] for one group of tools.
 fn clear_group_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     if tools.len() < 2 {
@@ -10550,7 +11756,7 @@ thread_local! {
     /// ([`ImportDigests::heals`]); set by [`Model::evaluate`] for that one feature.
     static IMPORT_HEALS: std::cell::RefCell<Option<Arc<kernel::ImportHeals>>> = const { std::cell::RefCell::new(None) };
     /// The reads [`ImportReads`] collects for the evaluation running on this thread.
-    static IMPORT_READS: std::cell::RefCell<Option<Vec<(u64, Arc<kernel::StepImport>)>>> = const { std::cell::RefCell::new(None) };
+    static IMPORT_READS: std::cell::RefCell<Option<ImportsRead>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The body that the target `name`, gone from the model, is part of now: a Combine before `f`
@@ -10715,7 +11921,21 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
 
 /// [`apply_op`] with tools whose lineage is known: the bodies it makes or changes keep theirs.
 pub(crate) fn apply_traced(doc: &Document, state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Operation, targets: &[String]) -> Result<()> {
-    apply_traced_with(doc, state, f, tools, op, targets, &[], &[])
+    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], 1)
+}
+
+/// [`apply_traced`] for multi-slot cut tools (`cut_slots` sub-tools per repeated hole/instance,
+/// such as counterbore + bore), so disjoint copies batch per slot.
+fn apply_traced_slotted(
+    doc: &Document,
+    state: &mut ModelState,
+    f: &Feature,
+    tools: Vec<Traced>,
+    op: Operation,
+    targets: &[String],
+    cut_slots: usize,
+) -> Result<()> {
+    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], cut_slots)
 }
 
 /// [`apply_traced`] with bodies that take part in the boolean besides the feature's targets:
@@ -10731,6 +11951,7 @@ fn apply_traced_with(
     targets: &[String],
     extra: &[String],
     name_slots: &[usize],
+    cut_slots: usize,
 ) -> Result<()> {
     // Participants: the feature's own targets, else its explicit participants, else the bodies
     // of its component (and what it made itself): other components are left alone.
@@ -10785,13 +12006,13 @@ fn apply_traced_with(
         }
         for (k, t) in tools.into_iter().enumerate() {
             let name = new_name(state, f, name_slots.get(k).copied().unwrap_or(k));
-            // A pipe that is a body of its own, and a pattern's or mirror's copy of one, still
-            // answers to the numbered names it was saved under (#12485).
-            let pipe = |id: u64| {
+            // A standalone pipe or sphere, including a patterned or mirrored copy, still answers
+            // to the numbered names used before its faces had roles.
+            let was_numbered = |id: u64| {
                 let g = if id == f.id { Some(f) } else { doc.feature(id) };
-                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. }))
+                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. } | FeatureKind::Sphere { .. }))
             };
-            let t = t.with_numbered_names(f.id, pipe);
+            let t = t.with_numbered_names(f.id, was_numbered);
             state.bodies.push(ModelBody::traced_new(name, t, f.id));
         }
         return Ok(());
@@ -10869,7 +12090,7 @@ fn apply_traced_with(
         }
         Operation::Cut | Operation::Intersect => {
             let bop = if op == Operation::Cut { BoolOp::Cut } else { BoolOp::Intersect };
-            let tools = if op == Operation::Cut { clear_tools_as_one(tools)? } else { tools };
+            let tools = if op == Operation::Cut { clear_tools_as_one_slotted(tools, cut_slots)? } else { tools };
             let mut remove = Vec::new();
             // A cut hands a body its tools cannot reach back as it was, but only after a whole
             // boolean: in a design of many bodies that was most of a hole's time (#10225). A body
@@ -11189,13 +12410,16 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let mut met: Vec<String> = Vec::new();
         let mut tool_box: Option<Option<solidcraft_geom::Aabb3>> = None;
         let mut world_tool: Option<Body> = None;
+        let by_name = state.bodies_by_name();
+        let sheet_names: Option<std::collections::HashSet<&str>> =
+            (!state.surface_sheets.is_empty()).then(|| state.surface_sheets.iter().map(|s| s.body.as_str()).collect());
         // Which bodies the tool meets picks the one it joins and those joined with it. A single
         // body takes the tool whether it meets it or not, so it is not asked: the test meshes
         // the body finely, and that took longer than the join itself on a part of a few hundred
         // faces.
         for name in &live {
-            let Some(mb) = state.body(name) else { continue };
-            let sheet = state.surface_sheets.iter().any(|s| &s.body == name);
+            let Some(mb) = by_name.get(name.as_str()).copied() else { continue };
+            let sheet = sheet_names.as_ref().is_some_and(|s| s.contains(name.as_str()));
             if mb.body.is_mesh() || (!met.is_empty() && sheet) {
                 continue;
             }
@@ -11240,7 +12464,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let Some(keep) = met.first().or(live.first()).cloned() else {
             return Ok(Joined { names: joined, all_apart: false });
         };
-        if state.body(&keep).is_none() {
+        if !by_name.contains_key(keep.as_str()) {
             continue;
         }
         if !joined.contains(&keep) {
@@ -11259,7 +12483,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         // This tool bridges two or more targets: union `keep`, its queued tools, this tool, and
         // every absorbed target (with its queued tools) in one batched call.
-        let Some(base) = state.body(&keep).map(ModelBody::traced) else { continue };
+        let Some(base) = by_name.get(keep.as_str()).copied().map(ModelBody::traced) else { continue };
         let into_keep = tool_frame(&keep);
         let mut operands = Vec::new();
         if let Some(pos) = pending.iter().position(|p| p.keep == keep) {
@@ -11269,7 +12493,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         operands.push(tool_in(&tool, into_keep)?);
         for name in met.iter().skip(1) {
-            if let Some(b) = state.body(name) {
+            if let Some(b) = by_name.get(name.as_str()).copied() {
                 // A body placed differently from the one kept joins it where it is shown.
                 let from = match tool_frame(name) {
                     Some(m) => crate::mat_inverse(&m),
@@ -11596,6 +12820,11 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
         return st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
     }
     let p = points.first().ok_or_else(|| DocError::Invalid("no faces selected".into()))?;
+    // Only one body to choose from: its box cannot change the answer, and measuring the exact box of
+    // a body with a rounded edge a notch cuts through took 15 s of an Offset Face's 17 s (#18294).
+    if let [_] = st.bodies.as_slice() {
+        return Ok(0);
+    }
     st.bodies
         .iter()
         .enumerate()
@@ -12076,13 +13305,12 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Vec<kernel::EdgeInfo>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
+    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
     let mut out = Vec::with_capacity(pts.len());
     for (p, ti) in pts.iter().zip(on) {
         let found = seen.entry(ti).or_insert_with(|| {
             let mb = st.bodies.get(ti)?;
-            let size = mb.body.size();
-            Some((mb.body.edges((size * 1e-3).max(1e-3)).ok()?, mb.mesh().bounds()))
+            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
         });
         let Some((edges, bb)) = found else { return Vec::new() };
         let e = edges.iter().min_by(|x, y| {
@@ -12428,8 +13656,11 @@ fn named_body(st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
         }
         if let Ok(hit) = crate::name_lookup::locate_projected_edge(b, name, p) {
             hits.push((i, hit.on_point));
-        } else if crate::name_lookup::recover_split_closed_edge(b, name, p).is_some() {
-            hits.push((i, true));
+        } else if let Some(pieces) = crate::name_lookup::recover_split_edge(b, name, p) {
+            let on_point = pieces.iter().any(|hit| {
+                kernel::edge_distance(&b.body, hit.edge, p).ok().flatten().is_some_and(|distance| distance <= crate::name_lookup::pick_reach(b))
+            });
+            hits.push((i, on_point));
         }
     }
     match hits.as_slice() {
@@ -12617,6 +13848,8 @@ pub(crate) struct ResolvedBlendEdges {
     pub(crate) suppressed_makers: Vec<String>,
     pub(crate) suppressed_count: usize,
     pub(crate) unnamed_lost: usize,
+    /// With `collect_lost`: every pick (index in `edges`) that finds no edge, named or not.
+    pub(crate) lost: Vec<usize>,
 }
 
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
@@ -12624,6 +13857,8 @@ pub(crate) struct ResolvedBlendEdges {
 /// a name that otherwise no longer finds its edge fails the blend, asking for the edge to be picked
 /// again; so does a name a build stored for the wrong body (see `trusted_edge_name`).
 /// `placed`: an earlier feature can have moved the body whole ([`bodies_placed_before`]).
+/// `collect_lost`: such a name is listed in `lost` instead, and the lookup goes on, so the editor
+/// can show every pick that is gone at once (#26245).
 pub(crate) fn blend_edges_on(
     doc: &Document,
     mb: &ModelBody,
@@ -12632,6 +13867,7 @@ pub(crate) fn blend_edges_on(
     idx: &[usize],
     placed: bool,
     sole_solid: bool,
+    collect_lost: bool,
 ) -> Result<ResolvedBlendEdges> {
     let pick = |i: usize| edges.get(i).map(|p| p.0).unwrap_or(Vec3::ZERO);
     let explicit_body = matches!(
@@ -12646,12 +13882,16 @@ pub(crate) fn blend_edges_on(
         let points: Vec<(usize, Vec3)> =
             resolve_edges(&mb.body, &pts, &refs, allow_nearest, &mut warning)?.into_iter().map(|(k, p)| (idx[k], p)).collect();
         let unnamed_lost = idx.len().saturating_sub(points.len());
-        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost });
+        let lost = if collect_lost { idx.iter().copied().filter(|i| !points.iter().any(|(k, _)| k == i)).collect() } else { Vec::new() };
+        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost });
     }
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     let mut suppressed_makers = Vec::new();
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
+    let mut lost = Vec::new();
+    // The edges lost names were moved to (see `replaced_blend_edge`).
+    let mut replaced: Vec<usize> = Vec::new();
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -12662,12 +13902,14 @@ pub(crate) fn blend_edges_on(
             let skipped = "edge `?` no longer exists and was skipped";
             if pick_lies_on_a_round_axis(&mb.body, p) {
                 unnamed_lost += 1;
+                lost.push(i);
                 notes.push(skipped.into());
             } else if let Ok(q) = resolve_edges(&mb.body, &[p], &refs, allow_nearest, &mut w) {
                 out.extend(q.into_iter().map(|(_, pt)| (i, pt)));
                 notes.push("an edge reference without a name was found by its point".into());
             } else {
                 unnamed_lost += 1;
+                lost.push(i);
                 notes.push(skipped.into());
             }
             continue;
@@ -12682,18 +13924,25 @@ pub(crate) fn blend_edges_on(
         let moved = moved_since.unwrap_or(false);
         let named = trusted_edge_name(f, i, p);
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
-        // numbers is that edge: the numbers moved, not the edge (#22230). An unchanged box does
+        // numbers is that edge: the numbers moved, not the edge (#22230). So is a pick on an edge
+        // named by its faces' numbers, past the naming depth limit, that runs the way the picked
+        // edge ran: builds have numbered a body's faces otherwise (#26833). An unchanged box does
         // not show the body unmoved where an earlier feature places it whole.
         let unmoved = moved_since == Some(false) && !placed;
+        let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
+        let at_pick = |name: &str, found: Option<usize>| {
+            let m = mb.mesh();
+            crate::name_lookup::retied_edge(mb, &m, name, found, p)
+                .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
+        };
         let Some(hit) = named.and_then(|n| crate::name_lookup::locate_projected_edge(mb, n, p).ok()) else {
-            // #21997: the saved whole closed edge can now exist as the pieces a whole-turn
-            // revolve join's turned seam split it into. Every piece is blended, as a pick made
-            // today stores one name per piece.
-            let Some(pieces) = named.and_then(|n| crate::name_lookup::recover_split_closed_edge(mb, n, p)) else {
+            // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
+            // pieces. Every piece is blended, as a pick made today stores one name per piece.
+            let Some(pieces) = named.and_then(|n| crate::name_lookup::recover_split_edge(mb, n, p)) else {
                 // #22418: with the other number, the name can find no edge at all, where only one
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
-                if named.filter(|_| unmoved).and_then(|n| crate::name_lookup::retied_edge(mb, &mb.mesh(), n, None, p)).is_some() {
+                if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
                     out.push((i, p));
                     continue;
                 }
@@ -12709,16 +13958,29 @@ pub(crate) fn blend_edges_on(
                         continue;
                     }
                 }
+                // Both faces are still there but no longer meet: the edge that took its place.
+                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced) {
+                    replaced.push(hit.edge);
+                    out.push((i, hit.point));
+                    notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
+                    continue;
+                }
+                if collect_lost {
+                    lost.push(i);
+                    continue;
+                }
                 return Err(DocError::reselect(stored.as_str()));
             };
             out.extend(pieces.iter().map(|hit| (i, if moved { off_the_ends(mb, hit.edge, hit.point) } else { hit.point })));
             notes.push(format!("the saved edge `{stored}` now exists as {} pieces; every piece is blended", pieces.len()));
             continue;
         };
-        // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230).
+        // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230),
+        // or by other numbers of its faces (#26833).
         let hit = match hit.on_point {
-            false if unmoved => crate::name_lookup::retied_edge(mb, &mb.mesh(), stored, Some(hit.edge), p)
-                .map_or(hit, |edge| crate::name_lookup::EdgeHit { edge, point: p, verified: false, on_point: true }),
+            false if unmoved => {
+                at_pick(stored, Some(hit.edge)).map_or(hit, |edge| crate::name_lookup::EdgeHit { edge, point: p, verified: false, on_point: true })
+            }
             _ => hit,
         };
         if let Some(note) = hit.note(stored) {
@@ -12726,12 +13988,98 @@ pub(crate) fn blend_edges_on(
         }
         out.push((i, if moved { off_the_ends(mb, hit.edge, hit.point) } else { hit.point }));
     }
-    if out.is_empty() && suppressed_count == 0 {
+    if out.is_empty() && suppressed_count == 0 && !collect_lost {
         let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
-    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost })
+    let lost = if collect_lost { lost } else { Vec::new() };
+    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost })
+}
+
+/// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
+/// bodies in `st`, the model as it was before `f`: those whose name finds none, and those saved
+/// without a name whose point is on no edge. A pick whose edge's maker is suppressed is not lost:
+/// it comes back with its maker. Empty for a feature that is not a Fillet or Chamfer. The Fillet
+/// and Chamfer editor shows these picks apart, so that they can be removed by hand (#26245).
+pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<Vec<usize>> {
+    let (edges, body) = match &f.kind {
+        FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
+        _ => return Ok(Vec::new()),
+    };
+    let (targets, _, _) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
+    let mut lost = Vec::new();
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, target) in targets.into_iter().enumerate() {
+        match target {
+            BlendPickTarget::Body(ti) => match groups.iter_mut().find(|(b, _)| *b == ti) {
+                Some((_, idx)) => idx.push(i),
+                None => groups.push((ti, vec![i])),
+            },
+            BlendPickTarget::Suppressed(_) => {}
+            BlendPickTarget::Lost => lost.push(i),
+        }
+    }
+    let single_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
+    for (ti, idx) in &groups {
+        let Some(mb) = st.bodies.get(*ti) else { continue };
+        let placed = bodies_placed_before(doc, f, mb);
+        lost.extend(blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), true)?.lost);
+    }
+    lost.sort_unstable();
+    lost.dedup();
+    Ok(lost)
+}
+
+/// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
+/// on body `mb` when its stored name finds nothing although both its faces are still there (see
+/// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
+/// nor one in `replaced`, which earlier lost names took.
+fn replaced_blend_edge(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    i: usize,
+    replaced: &[usize],
+) -> Option<crate::naming::EdgeHit> {
+    let pick = |j: usize| edges.get(j).map(|p| p.0);
+    let p = pick(i)?;
+    let name = trusted_edge_name(f, i, p)?;
+    let dir = f.edge_refs.get(i)?.dir;
+    let mut taken: Vec<usize> = idx
+        .iter()
+        .filter(|j| **j != i)
+        .filter_map(|j| {
+            let q = pick(*j)?;
+            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, *j, q)?, q).ok().map(|h| h.edge)
+        })
+        .collect();
+    taken.extend_from_slice(replaced);
+    crate::naming::successor_edge(mb, name, p, dir, &taken)
+}
+
+/// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it
+/// does: the named edge, or, when the name finds nothing although both its faces are still
+/// there, the edge that took its place. An edit dialog shows that edge rather than whatever the
+/// stale pick now lies on (a corner where three edges meet, or another edge). `None`: not by name.
+pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
+    let p = edges.get(i)?.0;
+    let name = trusted_edge_name(f, i, p)?;
+    if let Ok(hit) = crate::name_lookup::locate_projected_edge(mb, name, p) {
+        return Some(hit);
+    }
+    // Lost names before this one take their replacements first, as evaluating the blend does.
+    let all: Vec<usize> = (0..edges.len()).collect();
+    let mut replaced = Vec::new();
+    for j in 0..i {
+        let Some(q) = edges.get(j).map(|q| q.0) else { continue };
+        let lost = trusted_edge_name(f, j, q).is_some_and(|n| crate::name_lookup::locate_projected_edge(mb, n, q).is_err());
+        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced) {
+            replaced.push(hit.edge);
+        }
+    }
+    replaced_blend_edge(mb, f, edges, &all, i, &replaced)
 }
 
 /// Whether an earlier step places this body's definition or one of its source bodies whole.
@@ -13091,13 +14439,15 @@ fn blend_raw(
 ) -> Result<(kernel::Body, Traced, Option<Vec<f64>>, Tapered)> {
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
-    if let FeatureKind::Fillet { turn: crate::FilletTurn::Swept, style, fit, corner, setbacks, .. } = &f.kind
-        && (!style.is_constant() || *fit == crate::FilletFit::Taper || !corner.is_rolling() || !setbacks.is_empty())
-    {
-        return Err(DocError::Invalid(crate::SWEPT_TAKES.into()));
-    }
     // The blended body, and the lineage of what the last blend started from.
     let (nb, from) = match &f.kind {
+        FeatureKind::Fillet { style: crate::FilletStyle::TwoDistance { distance2, flip }, fit, corner, setbacks, .. } => {
+            if !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() {
+                return Err(DocError::Invalid("a two-distance fillet takes exact fit and no corner setbacks".into()));
+            }
+            let d2 = val(vals, distance2, Kind::Length)?;
+            (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
+        }
         // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: SMLib's
         // own corner patch is only tangent to its rounds.
         FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
@@ -13874,6 +15224,17 @@ pub(crate) fn hole_point_role(id: &str) -> String {
     }
 }
 
+/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076).
+pub(crate) fn require_sketch<'a>(doc: &Document, st: &'a ModelState, id: u64, what: &str) -> Result<&'a SolvedSketch> {
+    st.sketch(id).ok_or_else(|| {
+        let target = match doc.feature(id) {
+            Some(f) => format!("`{}`", f.name),
+            None => id.to_string(),
+        };
+        DocError::Unknown(format!("{what} {target} (it must come earlier in the timeline)"))
+    })
+}
+
 /// Where a hole feature drills (each on the surface) and in which direction: at its sketch
 /// points perpendicular to the sketch (into the material), else at its position. A point gone
 /// from the sketch drops only its own hole ([`hole_points_gone`]); with none left it fails.
@@ -13891,8 +15252,7 @@ pub(crate) fn hole_spots<'a>(
     }
     let (mut spots, dir) = match points {
         Some(sp) if !sp.single => {
-            let ss =
-                st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
+            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_001);
             if v.is_empty() && !sp.ids.is_empty() {
                 return Err(DocError::Unknown(format!("sketch point(s) {} (none of the hole's points is left in its sketch)", backticked(&sp.ids))));
@@ -13903,7 +15263,7 @@ pub(crate) fn hole_spots<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points)?;
             if *from_position {
                 // The start is the position, in the air by intent; only one inside the material
                 // (a sealed void nobody can see) is said, as for a free start in a component.
@@ -14018,6 +15378,7 @@ pub(crate) fn hole_axis_shift(given: Vec3, at: Vec3, dir: Vec3) -> f64 {
 /// (the hole's spots moved onto its surface, along `dir`); none for a hole measured from its entry
 /// face, whose depths are used as given.
 pub(crate) fn hole_measure_shifts(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
@@ -14027,7 +15388,7 @@ pub(crate) fn hole_measure_shifts(
     if !matches!(&f.kind, FeatureKind::Hole { measure_from: crate::HoleMeasure::Position, .. }) {
         return Ok(Vec::new());
     }
-    let (given, _) = hole_spots_raw(vals, st, f, None)?;
+    let (given, _) = hole_spots_raw(doc, vals, st, f, None)?;
     Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
 }
 
@@ -14061,6 +15422,7 @@ pub(crate) fn hole_kind_shifted(vals: &BTreeMap<String, Value>, hole: &HoleKind,
 /// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
 /// reference edges are found in `placed_in`, the model the hole was placed in, when given.
 fn hole_spots_raw<'a>(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &'a Feature,
@@ -14071,7 +15433,7 @@ fn hole_spots_raw<'a>(
     };
     match points {
         Some(sp) if !sp.single => {
-            let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", sp.sketch)))?;
+            let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_000);
             let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
             let dir = if sp.flip { -dir } else { dir };
@@ -14079,7 +15441,7 @@ fn hole_spots_raw<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points)?;
             if *from_position {
                 return Ok((vec![HoleSpot { at: p, point: None }], dir));
             }
@@ -14106,6 +15468,7 @@ fn hole_spots_raw<'a>(
 /// Where a hole placed by position is drilled: at its sketch point where the sketch has it now,
 /// for a Single hole snapped to one (#2110), else as [`hole_position`].
 fn single_hole_position(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     position: &crate::FacePick,
@@ -14113,7 +15476,7 @@ fn single_hole_position(
     points: &Option<crate::SketchPoints>,
 ) -> Result<Vec3> {
     let Some(sp) = points else { return hole_position(vals, position, at) };
-    let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
+    let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
     let id = sp.ids.first().ok_or_else(|| DocError::Invalid("a Single hole needs its sketch point".into()))?;
     let p = ss.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
     Ok(ss.plane.to_world(p.pos))
@@ -14281,7 +15644,7 @@ fn hole_feature_tools(
     st: &ModelState,
     f: &Feature,
     report: &mut StartReport,
-) -> Result<Vec<HoleTool>> {
+) -> Result<(Vec<HoleTool>, usize)> {
     let FeatureKind::Hole { diameter, depth, hole, to, far, from_position, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
@@ -14305,11 +15668,12 @@ fn hole_feature_tools(
     let bodies = if *from_position { hole_targets(st, f) } else { Vec::new() };
     let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     // A hole measured from its position counts its depths from the entry face all the same (#21556).
-    let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
+    let shifts = hole_measure_shifts(doc, vals, st, f, &spots, dir)?;
     // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
     let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
     let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
     let mut tools = Vec::new();
+    let mut slot_stride: Option<usize> = None;
     for (i, spot) in spots.into_iter().enumerate() {
         let shift = shifts.get(i).copied().unwrap_or(0.0);
         if bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| matches!(b.body.classify_point(spot.at), Ok(kernel::PointClass::OnBoundary))) {
@@ -14329,13 +15693,22 @@ fn hole_feature_tools(
         if depth.is_some() && reach.bottom.abs() <= shallow {
             report.shallow += 1;
         }
-        tools.extend(
-            hole_tools_reaching(vals, st, &spot.at, dir, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?
-                .into_iter()
-                .map(|(tool, prism)| HoleTool { traced: tool.with_part_prefix(prefix.as_deref()), prism, point_role: prefix.clone() }),
-        );
+        let spot_tools = hole_tools_reaching(vals, st, &spot.at, dir, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?;
+        if !spot_tools.is_empty() {
+            let count = spot_tools.len();
+            slot_stride = Some(match slot_stride {
+                None => count,
+                Some(prev) if prev == count => prev,
+                Some(_) => 1,
+            });
+        }
+        tools.extend(spot_tools.into_iter().map(|(tool, prism)| HoleTool {
+            traced: tool.with_part_prefix(prefix.as_deref()),
+            prism,
+            point_role: prefix.clone(),
+        }));
     }
-    Ok(tools)
+    Ok((tools, slot_stride.unwrap_or(1)))
 }
 
 /// A pattern copy's hole tools ([`hole_tools_reaching`]) at `at`, kept for the next copy drilled
@@ -14380,32 +15753,89 @@ fn hole_point_classes<'a>(st: &'a ModelState, p: Vec3, mesh_scope: &'a [String])
     })
 }
 
-fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
-    let along = |b: &ModelBody| {
-        // The axis (an unbounded line) against the body's exact box, grown by the display tolerance.
-        let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
-        if bb.is_empty() {
-            return false;
-        }
-        let pad = 2.0 * b.display_tol();
-        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
-        for (o, d, min, max) in
-            [(position.x, dir.x, bb.min.x, bb.max.x), (position.y, dir.y, bb.min.y, bb.max.y), (position.z, dir.z, bb.min.z, bb.max.z)]
-        {
-            if d.abs() < 1e-12 {
-                if o < min - pad || o > max + pad {
-                    return false;
-                }
-            } else {
-                let (a, c) = ((min - pad - o) / d, (max + pad - o) / d);
-                lo = lo.max(a.min(c));
-                hi = hi.min(a.max(c));
+/// Whether a hole's axis through `position` along `dir` (an unbounded line) meets body `b`'s
+/// exact box, grown by twice the body's display tolerance less `slack` ([`hole_axis_size`]).
+fn hole_axis_meets(b: &ModelBody, position: &Vec3, dir: Vec3, slack: f64) -> bool {
+    let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+    if bb.is_empty() {
+        return false;
+    }
+    let pad = 2.0 * b.display_tol() - slack;
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (o, d, min, max) in
+        [(position.x, dir.x, bb.min.x, bb.max.x), (position.y, dir.y, bb.min.y, bb.max.y), (position.z, dir.z, bb.min.z, bb.max.z)]
+    {
+        if d.abs() < 1e-12 {
+            if o < min - pad || o > max + pad {
+                return false;
             }
+        } else {
+            let (a, c) = ((min - pad - o) / d, (max + pad - o) / d);
+            lo = lo.max(a.min(c));
+            hi = hi.min(a.max(c));
         }
-        lo <= hi
-    };
-    let met = st.bodies.iter().filter(|b| along(b)).map(|b| b.body.size()).fold(0.0, f64::max);
+    }
+    lo <= hi
+}
+
+/// The largest body a hole's axis meets ([`hole_axis_meets`]), 0 when it meets none.
+fn hole_axis_met_size(st: &ModelState, position: &Vec3, dir: Vec3, slack: f64) -> f64 {
+    st.bodies.iter().filter(|b| hole_axis_meets(b, position, dir, slack)).map(|b| b.body.size()).fold(0.0, f64::max)
+}
+
+fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
+    // The axis (an unbounded line) against the bodies' exact boxes, grown by the display tolerance.
+    let met = hole_axis_met_size(st, position, dir, 0.0);
     if met > 0.0 { met } else { st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max) }
+}
+
+/// The bodies besides those it cuts that a hole at points of a sketch reads (the Hole arm of
+/// [`Feature::reads`]): every body about one of its axes, the lines through its points across the
+/// sketch. Its tools are sized by the bodies an axis meets ([`hole_axis_size`]), it classifies
+/// points along an axis ([`hole_point_classes`]) and finds where it enters on one
+/// ([`entry_face_rise`]), and it clears the material in a column about an axis as wide as its
+/// widest tool, at the entry and at a far seat ([`hole_run_on_clearing`]), which looks at a body
+/// whose exact box meets the column's. Every body whose exact box, grown by more than any of these
+/// grows it (by the widest diameter in each world direction: more than a column's box reaches past
+/// its radius, however a circle is bounded or its axis tilts), an axis line passes through, and
+/// every body whose box is not known, is read. `None` when an axis meets no body (the tools are
+/// then sized by the largest body of the model), or when a diameter does not evaluate. The bodies
+/// it cuts decide where along an axis each spot starts, so only where along it a column stands is
+/// theirs.
+fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Vec<usize>> {
+    let FeatureKind::Hole { diameter, hole, far, points: Some(sp), .. } = &f.kind else { return None };
+    let ss = st.sketch(sp.sketch.0)?;
+    let spots: Vec<Vec3> = sketch_hole_spots(sp, ss, 10_001).into_iter().map(|spot| spot.at).collect();
+    let n = ss.plane.normal();
+    // A start moved along an axis lies on it to rounding: an axis met by a body only at the very
+    // edge of its grown box may miss it from there.
+    if spots.is_empty() || spots.iter().any(|p| hole_axis_met_size(st, p, n, 1e-6) <= 0.0) {
+        return None;
+    }
+    let width = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|w| w.is_finite() && *w > 0.0);
+    let mut wide = width(diameter)?;
+    match hole {
+        HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => wide = wide.max(width(w)?),
+        HoleKind::Simple | HoleKind::Drilled { .. } => {}
+    }
+    if let Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }) = far {
+        wide = wide.max(width(w)?);
+    }
+    Some(
+        st.bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                let Ok(bb) = b.body.exact_bounds() else { return true };
+                if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+                    return true;
+                }
+                let pad = wide + 2.0 * b.display_tol() + 4.0 * b.body.tolerance() + 1e-3;
+                spots.iter().any(|p| line_meets_box(*p, n, &bb.inflated(pad)))
+            })
+            .map(|(i, _)| i)
+            .collect(),
+    )
 }
 
 /// How close to a hole's entry face material above it may come and still only shorten the
@@ -14457,6 +15887,21 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
         {
             continue;
         }
+        // Per-face clearance (#2974): when a distant feature (such as cylindrical lugs 15 mm away)
+        // lifts the whole body's box above the entry plane, check each face individually before
+        // running a 3D intersection boolean. When every face is proved clear of the run-on column
+        // above `2 * slack` and a point inside that upper column classifies outside the body, the
+        // column holds no material of this body.
+        let plane_limit = 2.0 * slack;
+        if top > plane_limit
+            && let Some(cbox) = column_box
+            && b.body.faces_clear_above_plane_in_box(o, n, reach, top, cbox, plane_limit, slack)
+        {
+            let probe = o + n * (0.5 * (plane_limit + top));
+            if matches!(b.body.classify_point(probe), Ok(kernel::PointClass::Outside)) {
+                continue;
+            }
+        }
         // The same in the hole's frame, where the box is tight about its axis: a convex face (a
         // radial hole into a round bar) has all its body below the face's plane. Much cheaper
         // than the intersect below; unknown goes on to it. Along a world axis the exact box's
@@ -14476,6 +15921,8 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
         // The piece(s) of the body in the column and how high each piece's lowest point is.
         let mut reentry_floor = f64::INFINITY;
         let found = |reentry_floor: &mut f64| -> Result<Vec<(Body, f64)>> {
+            #[cfg(test)]
+            cost_tests::count(|c| c.run_on_intersects += 1);
             let Some(piece) = kernel::boolean(&b.body, &column, BoolOp::Intersect)? else { return Ok(Vec::new()) };
             // The body being drilled, around the entry point: drilled as before. The entry point
             // lies on the face, or just inside the body under a curved face's rim: the entry face's
@@ -14806,6 +16253,71 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
 }
 
+/// For a through-all counterbore or countersink with head clearance, check that the recess stops
+/// strictly before the far exit face of the material the hole cuts (#9088). Called only on new
+/// input (`solid.hole` and hole edits), never during document evaluation, so older saved designs
+/// keep building as before.
+pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -> Result<()> {
+    let FeatureKind::Hole { depth, hole, to, from_position, .. } = &f.kind else {
+        return Ok(());
+    };
+    if depth.is_some() || to.is_some() {
+        return Ok(());
+    }
+    if !matches!(hole, HoleKind::Counterbore { .. } | HoleKind::Countersink { head_clearance: Some(_), .. }) {
+        return Ok(());
+    }
+    let mut vals = doc.evaluation_values();
+    for (k, v) in st.driven_params() {
+        vals.entry(k).or_insert(v);
+    }
+    let shown = targets_as_shown(st, f, &[])?;
+    let st: &ModelState = &shown;
+    let (spots, dir, _) = hole_spots(doc, &vals, st, f)?;
+    if spots.is_empty() || spots.len() > 10_000 {
+        return Ok(());
+    }
+    let shifts = hole_measure_shifts(doc, &vals, st, f, &spots, dir)?;
+    let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+    if cut.is_empty() {
+        return Ok(());
+    }
+    for (i, spot) in spots.iter().enumerate() {
+        let shift = shifts.get(i).copied().unwrap_or(0.0);
+        let hole = hole_kind_shifted(&vals, hole, shift)?;
+        let (recess, msg) = match &hole {
+            HoleKind::Counterbore { cb_depth, .. } => {
+                let dc = val(&vals, cb_depth, Kind::Length)?;
+                if !(dc > 0.0) {
+                    continue;
+                }
+                (dc, "the counterbore must be wider than the hole and shallower than it")
+            }
+            HoleKind::Countersink { head_clearance: Some(hc), .. } => {
+                let hc = val(&vals, hc, Kind::Length)?;
+                if !(hc > 0.0) {
+                    continue;
+                }
+                (hc, "the countersink head clearance must be shallower than the hole")
+            }
+            _ => continue,
+        };
+        let reach = if *from_position {
+            let Some(plane) = Plane::from_normal(spot.at, -dir) else { continue };
+            let (ahead, _) = through_all_side_reaches(st, &plane, 0.0, &cut)?;
+            ahead * 1.02 + 1.0
+        } else {
+            hole_axis_size(st, &spot.at, dir) * 2.0 + 1.0
+        };
+        if let FarExit::At(exit) = hole_last_exit(st, &spot.at, dir, reach, &cut)
+            && !(recess < exit)
+        {
+            return Err(DocError::Invalid(msg.into()));
+        }
+    }
+    Ok(())
+}
+
 /// How far a planar or curved face the hole enters by at `position` rises above `plane` (the
 /// hole's frame at the entry point, its normal out of the material) within `reach` of the axis.
 /// Exact: decided in the kernel (`solidcore`) directly on the B-rep's surfaces and trims without
@@ -14955,6 +16467,12 @@ fn hole_tools_reaching(
                     .into_iter()
                     .map(|tool| (crate::lineage::part_tool(tool, "csink"), None)),
             );
+            // The cone's seam is where its profile was revolved from (`rp`'s x axis). The bore's
+            // circle starts there too, so where the cone meets the bore is one circle edge with
+            // one vertex, not two at different angles (#14424). `disc` adds its step first.
+            let cone_seam = solidcraft_kernel::affine::signed_unit_angle(plane.normal().into(), plane.x.into(), rp.x.into())
+                .map_err(|_| DocError::Invalid("hole axis".into()))?;
+            seam.set(cone_seam - 0.613);
             tools.extend(bore(tip_angle.as_ref())?);
         }
     }
@@ -15763,11 +17281,7 @@ fn feature_tools_with_constructor(
     match &f.kind {
         FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let regions = match thin {
                 Some(thin) => thin_regions(vals, &ss, thin)?,
                 None if SLIVERS.with(|s| s.wanted.get()) => {
@@ -16704,11 +18218,7 @@ fn feature_tools_with_constructor(
             Ok(tools)
         }
         FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, join_profile_arcs, to, .. } => {
-            let ss = constructor_profile_in_frame(
-                doc,
-                st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-                f,
-            )?;
+            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
             let (o, d) = revolve_axis(
                 Some(doc),
@@ -16722,8 +18232,7 @@ fn feature_tools_with_constructor(
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);
                     }
-                    let solved =
-                        st.sketch(owner).ok_or_else(|| DocError::Unknown(format!("sketch {owner} (it must come earlier in the timeline)")))?;
+                    let solved = require_sketch(doc, st, owner, "sketch")?;
                     sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
                 },
             )?;
@@ -16881,11 +18390,15 @@ fn feature_tools_with_constructor(
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
             let (prof, pt) = if a.point.is_some() { (b, a) } else { (a, b) };
-            let ss = st.sketch(prof.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", prof.sketch)))?;
+            let ss = require_sketch(doc, st, prof.sketch.0, "sketch")?;
+            let ss_framed = sketch_in_feature_frame(doc, ss, f.component)?;
+            let ss = &ss_framed;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &prof.profiles)?);
             let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
             refuse_loft_holes(r)?;
-            let ps = st.sketch(pt.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", pt.sketch)))?;
+            let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
+            let ps_framed = sketch_in_feature_frame(doc, ps, f.component)?;
+            let ps = &ps_framed;
             let id = pt.point.as_deref().unwrap_or_default();
             let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
             let apex = ps.plane.to_world(q.pos);
@@ -16982,8 +18495,7 @@ fn feature_tools_with_constructor(
                 Some(AxisRef::SketchLine { curve, sketch: owner }) => {
                     let owner =
                         owner.or(sketch.map(|id| id.0)).ok_or_else(|| DocError::Invalid("a sketch-line axis needs its owning sketch".into()))?;
-                    let solved =
-                        st.sketch(owner).ok_or_else(|| DocError::Unknown(format!("sketch {owner} (it must come earlier in the timeline)")))?;
+                    let solved = require_sketch(doc, st, owner, "sketch")?;
                     sketch_line_world(&constructor_profile_in_frame(doc, solved, f)?, curve)?
                 }
                 Some(AxisRef::World { axis }) => {
@@ -17032,7 +18544,7 @@ fn feature_tools_with_constructor(
                 return Err(DocError::Invalid("a coil's `profiles` need a `sketch`".into()));
             }
             if let Some(sk) = sketch {
-                let stored = st.sketch(sk.0).ok_or_else(|| DocError::Unknown(format!("sketch {sk} (it must come earlier in the timeline)")))?;
+                let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
                 let regions = select_profiles(&ss, profiles)?;
                 if regions.iter().any(|r| !r.holes.is_empty()) {
@@ -17113,10 +18625,14 @@ fn feature_tools_with_constructor(
             // Which segments come from the drawn curve of the segment before them, outline then
             // holes, section after section (#17014).
             let mut joins: Vec<bool> = Vec::new();
-            for sec in sections {
-                let ss = st
-                    .sketch(sec.sketch.0)
-                    .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
+            let mapped = sections
+                .iter()
+                .map(|sec| {
+                    let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
+                    sketch_in_feature_frame(doc, ss, f.component)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (sec, ss) in sections.iter().zip(&mapped) {
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
                 for lp in std::iter::once(&r.outer).chain(&r.holes) {
@@ -17178,7 +18694,7 @@ fn feature_tools_with_constructor(
             Ok(vec![roles.tool(body)])
         }
         FeatureKind::Sweep { sketch, profiles, path_sketch, path, path_body, path_edges, orientation, twist, scale, rails, rail_fit, .. } => {
-            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?;
+            let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
@@ -17235,9 +18751,7 @@ fn feature_tools_with_constructor(
             let segs = match path_body {
                 Some(body) => edge_path_segments(st, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
                 None => {
-                    let ps = st
-                        .sketch(path_sketch.0)
-                        .ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+                    let ps = require_sketch(doc, st, path_sketch.0, "sketch")?;
                     let mapped = path_in_frame(doc, ps, f.component)?;
                     let ps = mapped.as_ref();
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
@@ -17277,9 +18791,16 @@ fn feature_tools_with_constructor(
                 .with_recipe(tool_recipe(doc, f, vals)),
             ])
         }
-        FeatureKind::Sphere { center, radius, .. } => Ok(unnamed(vec![kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?])),
+        FeatureKind::Sphere { center, radius, .. } => {
+            let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
+            Ok(vec![crate::lineage::sphere_tool(b)])
+        }
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
+        }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, turn, .. } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            Ok(unnamed(vec![turned_box(b, point(vals, corner)?, turn.as_ref())?]))
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
             let axis = direction(vals, axis, "axis")?;
@@ -17292,7 +18813,7 @@ fn feature_tools_with_constructor(
             )?])
         }
         FeatureKind::Hole { .. } => {
-            Ok(hole_feature_tools(doc, vals, st, f, &mut StartReport::default())?.into_iter().map(|tool| tool.traced).collect())
+            Ok(hole_feature_tools(doc, vals, st, f, &mut StartReport::default())?.0.into_iter().map(|tool| tool.traced).collect())
         }
         // A pattern's or mirror's copy of a Combine combines a copy of its tools.
         FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
@@ -17353,8 +18874,7 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
             let mut mapped: Vec<(crate::SketchId, std::rc::Rc<SolvedSketch>)> = Vec::new();
             for sketch in rail.sketches() {
-                let rs =
-                    st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch} (it must come earlier in the timeline)")))?;
+                let rs = require_sketch(doc, st, sketch.0, "rail sketch")?;
                 mapped.push((sketch, std::rc::Rc::new(path_in_frame(doc, rs, consumer)?.into_owned())));
             }
             let mut curves: Vec<PathCurve> = Vec::with_capacity(rail.curves.len());
@@ -17377,9 +18897,7 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
     }
-    let cs = st
-        .sketch(line.sketch.0)
-        .ok_or_else(|| DocError::Unknown(format!("centerline sketch {} (it must come earlier in the timeline)", line.sketch)))?;
+    let cs = require_sketch(doc, st, line.sketch.0, "centerline sketch")?;
     let mapped = path_in_frame(doc, cs, consumer)?;
     // A centerline is one sketch's chain: its entries are curves of that sketch.
     let ids = line
@@ -17573,7 +19091,7 @@ fn path_curves(
     for entry in path {
         let (sid, _) = entry.split(path_sketch);
         if !mapped.iter().any(|(s, _)| *s == sid.0) {
-            let sk = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid} (it must come earlier in the timeline)")))?;
+            let sk = require_sketch(doc, st, sid.0, "sketch")?;
             let owner = doc.feature(sid.0).map(|f| f.component).unwrap_or(0);
             let sketch = std::rc::Rc::new(path_with_frame(sk, &frames.relative(doc, owner)?, &inverse)?.into_owned());
             mapped.push((sid.0, sketch));
@@ -17968,6 +19486,102 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
     Ok(segs)
 }
 
+/// Uniform 3D spatial hash grid for [`chain_order`]: each cell spans `2 * joint`, so every
+/// endpoint within `<= joint` of a query point lies in its 3×3×3 cell neighborhood.
+/// Entries in each bucket are stored in ascending curve index order so candidate lookup preserves
+/// exact minimum-index tie-breaking.
+struct ChainGrid3 {
+    cell: f64,
+    buckets: std::collections::HashMap<(i64, i64, i64), Vec<usize>>,
+}
+
+impl ChainGrid3 {
+    fn build(ends: &[Option<(Vec3, Vec3)>], joint: f64) -> Option<Self> {
+        if !(joint > 0.0 && joint.is_finite()) {
+            return None;
+        }
+        let cell = 2.0 * joint;
+        let limit = 1e11 * joint;
+        if !(cell > 0.0 && cell.is_finite() && limit.is_finite()) {
+            return None;
+        }
+        if ends.iter().flatten().any(|&(a, b)| {
+            !(a.is_finite()
+                && b.is_finite()
+                && a.x.abs() < limit
+                && a.y.abs() < limit
+                && a.z.abs() < limit
+                && b.x.abs() < limit
+                && b.y.abs() < limit
+                && b.z.abs() < limit)
+        }) {
+            return None;
+        }
+        let mut buckets: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
+            std::collections::HashMap::with_capacity(ends.len().saturating_mul(2));
+        for (i, end) in ends.iter().enumerate() {
+            let Some((a, b)) = *end else { continue };
+            let ca = Self::cell_of(a, cell);
+            buckets.entry(ca).or_default().push(i);
+            let cb = Self::cell_of(b, cell);
+            if cb != ca {
+                buckets.entry(cb).or_default().push(i);
+            }
+        }
+        Some(Self { cell, buckets })
+    }
+
+    #[inline]
+    fn cell_of(p: Vec3, cell: f64) -> (i64, i64, i64) {
+        ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64)
+    }
+
+    fn has_other_near(&self, ends: &[Option<(Vec3, Vec3)>], skip: usize, p: Vec3, joint: f64) -> bool {
+        let (gx, gy, gz) = Self::cell_of(p, self.cell);
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                for dz in [0, -1, 1] {
+                    let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy, gz + dz)) else { continue };
+                    for &j in bucket {
+                        if j != skip
+                            && let Some(Some((a, b))) = ends.get(j)
+                            && (a.dist(p) <= joint || b.dist(p) <= joint)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn min_unused_near(&self, ends: &[Option<(Vec3, Vec3)>], used: &[bool], p: Vec3, joint: f64) -> Option<usize> {
+        let (gx, gy, gz) = Self::cell_of(p, self.cell);
+        let mut best: Option<usize> = None;
+        for dx in [0, -1, 1] {
+            for dy in [0, -1, 1] {
+                for dz in [0, -1, 1] {
+                    let Some(bucket) = self.buckets.get(&(gx + dx, gy + dy, gz + dz)) else { continue };
+                    for &j in bucket {
+                        if best.is_some_and(|b| j >= b) {
+                            break;
+                        }
+                        if used.get(j) == Some(&false)
+                            && let Some(Some((a, b))) = ends.get(j)
+                            && (a.dist(p) <= joint || b.dist(p) <= joint)
+                        {
+                            best = Some(j);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 /// `curves` (each a run of segments) put into one chain, when they are not end to end as listed.
 /// The chain starts at the first listed curve with an end that touches no other curve (the first
 /// curve when they close into a ring) and goes on with the first listed unused curve that meets
@@ -17986,26 +19600,48 @@ fn chain_order<T: Clone>(curves: Vec<T>, joint: f64, ends: impl Fn(&T) -> Option
         return curves;
     }
     let n = curves.len();
+    let grid = ChainGrid3::build(&ends, joint);
     // Whether end `p` of curve `i` meets an end of any other curve.
-    let shared = |i: usize, p: Vec3| (0..n).any(|j| j != i && ends[j].is_some_and(|(a, b)| meets(a, p) || meets(b, p)));
-    let head = (0..n).find(|&i| ends[i].is_some_and(|(a, b)| !shared(i, a) || !shared(i, b))).or_else(|| (0..n).find(|&i| ends[i].is_some()));
-    let Some(head) = head else { return curves };
-    let mut used = vec![false; n];
-    let mut order = vec![head];
-    used[head] = true;
-    // The head's open end is where the chain begins; it runs toward the other.
-    let mut tail = match ends[head] {
-        Some((a, b)) if !shared(head, a) => b,
-        Some((a, _)) => a,
-        None => return curves,
+    let shared = |i: usize, p: Vec3| match &grid {
+        Some(g) => g.has_other_near(&ends, i, p, joint),
+        None => (0..n).any(|j| j != i && ends.get(j).copied().flatten().is_some_and(|(a, b)| meets(a, p) || meets(b, p))),
     };
-    while let Some(next) = (0..n).find(|&j| !used[j] && ends[j].is_some_and(|(a, b)| meets(a, tail) || meets(b, tail))) {
-        let Some((a, b)) = ends[next] else { break };
+    // The head's open end is where the chain begins; it runs toward the other.
+    let start = ends
+        .iter()
+        .enumerate()
+        .find_map(|(i, end)| {
+            let (a, b) = (*end)?;
+            if !shared(i, a) {
+                Some((i, b))
+            } else if !shared(i, b) {
+                Some((i, a))
+            } else {
+                None
+            }
+        })
+        .or_else(|| ends.iter().enumerate().find_map(|(i, end)| end.map(|(a, _)| (i, a))));
+    let Some((head, mut tail)) = start else { return curves };
+    let mut used = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    order.push(head);
+    if let Some(slot) = used.get_mut(head) {
+        *slot = true;
+    }
+    while let Some(next) = match &grid {
+        Some(g) => g.min_unused_near(&ends, &used, tail, joint),
+        None => {
+            (0..n).find(|&j| used.get(j) == Some(&false) && ends.get(j).copied().flatten().is_some_and(|(a, b)| meets(a, tail) || meets(b, tail)))
+        }
+    } {
+        let Some((a, b)) = ends.get(next).copied().flatten() else { break };
         tail = if meets(a, tail) { b } else { a };
-        used[next] = true;
+        if let Some(slot) = used.get_mut(next) {
+            *slot = true;
+        }
         order.push(next);
     }
-    order.extend((0..n).filter(|&j| !used[j]));
+    order.extend((0..n).filter(|&j| used.get(j) == Some(&false)));
     let mut slots: Vec<Option<T>> = curves.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots.get_mut(i).and_then(Option::take)).collect()
 }
@@ -18116,7 +19752,8 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
-        | FeatureKind::Cone { operation, .. } => (*operation, Vec::new()),
+        | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
         FeatureKind::Pipe { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Loft { operation, targets, .. } | FeatureKind::Sweep { operation, targets, .. } => (*operation, crate::plain(targets)),
@@ -19134,7 +20771,7 @@ pub fn pattern_marker_info(
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
-            let (spots, dir) = hole_spots_raw(&vals, st, src, None)?;
+            let (spots, dir) = hole_spots_raw(doc, &vals, st, src, None)?;
             let side = pattern_hole_side(st, src);
             for copy in &copies {
                 let d = pattern_hole_direction(st, src, &copy.transform, &spots, dir, side)?;
@@ -19220,7 +20857,7 @@ fn pattern_seed_center(
                 continue;
             }
             if matches!(src.kind, FeatureKind::Hole { .. }) {
-                let (spots, _) = hole_spots_raw(vals, st, src, None)?;
+                let (spots, _) = hole_spots_raw(doc, vals, st, src, None)?;
                 for spot in spots {
                     bounds.add(spot.at);
                 }
@@ -19816,7 +21453,10 @@ fn source_pattern_transforms(
                 spacing_list: spacing_list1,
                 copy_at_end: *copy_at_end1,
             };
-            let d1 = dir1.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?;
+            let unit_dir = |d: &crate::Dir, which: &str| {
+                d.normalized().ok_or_else(|| DocError::Invalid(format!("the {which} pattern direction must be non-zero and finite")))
+            };
+            let d1 = unit_dir(dir1, "first")?;
             let reference_data = if reference1.is_some() || reference2.is_some() {
                 if bodies.is_empty() && !features.is_empty() && features.iter().all(|id| doc.feature(id.0).is_some_and(|f| f.suppressed)) {
                     return Ok(Vec::new());
@@ -19849,13 +21489,11 @@ fn source_pattern_transforms(
             };
             let (row2, d2) = match (dir2, reference2, count2) {
                 (Some(d), Some(end), Some(c)) => {
-                    let d = d.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?;
+                    let d = unit_dir(d, "second")?;
                     (reference_row(end, d, count(c)?)?, d)
                 }
                 (_, Some(_), _) => return Err(DocError::Invalid("the second reference needs a direction and quantity".into())),
-                (Some(d), None, _) if complete => {
-                    (pattern_row(vals, values2, *alignment2)?, d.normalized().ok_or_else(|| DocError::Invalid("pattern direction".into()))?)
-                }
+                (Some(d), None, _) if complete => (pattern_row(vals, values2, *alignment2)?, unit_dir(d, "second")?),
                 _ => (PatternRow { count: 1, step: 0.0, end: None, gaps: Vec::new() }, Vec3::Y),
             };
             if row1.count.saturating_mul(row2.count) > MAX_INSTANCES {
@@ -19907,7 +21545,7 @@ fn source_pattern_transforms(
                     (segs, normal.unwrap_or(Vec3::Z))
                 }
                 None => {
-                    let ps = st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("path sketch {path_sketch}")))?;
+                    let ps = require_sketch(doc, st, path_sketch.0, "path sketch")?;
                     let mapped = path_in_frame(doc, ps, component)?;
                     let ps = mapped.as_ref();
                     (kernel::PathSeg::flattened(&path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?), ps.plane.normal())
@@ -21143,10 +22781,16 @@ fn copy_plan<'a>(
         features.sort_by_cached_key(|id| doc.features.iter().position(|x| x.id == id.0).unwrap_or(usize::MAX));
         features.dedup();
         // A sketch picked with the features built from it is carried along by them, not copied
-        // itself (#24969): it is left out. A pick of sketches alone still fails, naming one.
-        let sketch = |id: &FeatureId| doc.feature(id.0).is_some_and(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
-        if features.iter().any(|id| !sketch(id)) {
-            features.retain(|id| !sketch(id));
+        // itself (#24969): it is left out. A pick of sketches alone is refused, saying what copies
+        // it instead (#26200): a later feature can only be built on a sketch of its own.
+        let sketch = |id: &FeatureId| doc.feature(id.0).filter(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
+        if features.iter().any(|id| sketch(id).is_none()) {
+            features.retain(|id| sketch(id).is_none());
+        } else if let Some(f) = features.first().and_then(sketch) {
+            return Err(DocError::Invalid(format!(
+                "{} is a sketch, which a mirror or pattern cannot copy: pick the features built from it (such as its extrude), or repeat its curves with the sketch's own Mirror or Pattern",
+                f.name
+            )));
         }
         for id in &features {
             if doc.feature(id.0).is_some_and(|x| x.suppressed) {
@@ -21533,6 +23177,119 @@ fn pattern_hole_direction(
     Ok(if flip { -side } else { side })
 }
 
+/// The tools source `src` of a pattern or mirror builds, where it built them, in `st` (an
+/// extrude, a revolve, a primitive: not a hole or a rib, whose tools are built at each spot).
+/// Its face points follow their named faces, to where the feature found them before it ran; a
+/// finite To Object source is built from its seed's inputs, before a later feature consumed its
+/// reference face.
+fn source_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    inputs: &ReplayInputs<'_>,
+    src: &Feature,
+    sources: Option<&SourceStates>,
+    separate: bool,
+) -> Result<Vec<Traced>> {
+    // A point alone does not define a curved end. Use the seed's input bodies before
+    // the seed (or a later feature) cut, joined, or removed its reference face.
+    let historical = replays_finite_to_object(src).then(|| inputs.history.seed_inputs(vals, src)).flatten();
+    let (seed_doc, seed_state, resolved) = match &historical {
+        Some((stepper, before, after)) => (stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), *before, *after),
+        None => (doc, st, st),
+    };
+    let moved = match resolved.named_faces.get(&src.id) {
+        Some(points) => {
+            let mut g = src.clone();
+            for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
+                *p = *q;
+            }
+            Some(g)
+        }
+        None => {
+            let picks = if historical.is_some() { seed_state } else { inputs.named_from.unwrap_or(st) };
+            with_named_face_points(seed_doc, vals, picks, src)?.map(|(g, _)| g)
+        }
+    };
+    let source = moved.as_ref().unwrap_or(src);
+    let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
+    let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
+    let tools = if historical.is_some() {
+        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None, !separate)?
+    } else {
+        match feature_tools_with_constructor(
+            doc,
+            vals,
+            moved.as_ref().unwrap_or(src),
+            st,
+            &mut None,
+            ModelBody::traced,
+            &mut Vec::new(),
+            &mut None,
+            !separate,
+        ) {
+            Ok(tools) => tools,
+            // The source's own result changed the model the copy is built against: a join of
+            // its own took the face its To Object points at, and the copy cannot be cut back
+            // to a face that is gone. The copy is built where the source was built, against
+            // the model as it was then, so that it is the source's own tool, moved (#14305).
+            Err(e) => {
+                let Some(before) = sources.and_then(|s| s.get(&src.id)) else { return Err(e) };
+                // The retry is built against the model as it was before the source ran, with
+                // that model's frames: a target the source's own result consumed is measured
+                // where it is shown, and not in the frames of the model as it is now (#14305).
+                let _retry_frames = ToolFrames::install(doc, src, before);
+                feature_tools_with_constructor(
+                    doc,
+                    vals,
+                    moved.as_ref().unwrap_or(src),
+                    before,
+                    &mut None,
+                    ModelBody::traced,
+                    &mut Vec::new(),
+                    &mut None,
+                    !separate,
+                )?
+            }
+        }
+    };
+    Ok(tools)
+}
+
+/// The tools of cut `src` of a pattern or mirror, where it made them and named as its own faces,
+/// to cut again before its copies when the copies of an earlier join of the same pattern or mirror
+/// (their boxes `joined`, `None` where one has none) may have filled in what it cut (#23564). The
+/// copies come after the cut in the model, but a copy of the join stands for the join, which came
+/// before the cut: a post patterned about its own axis, with a slot cut in its wall, kept only the
+/// copies' slots. `None` when no tool's box meets a join copy's, for holes and ribs, which are
+/// built at each spot, and for a Form, whose tool is the one it saved.
+fn refilled_cut_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    inputs: &ReplayInputs<'_>,
+    src: &Feature,
+    joined: &[Option<solidcraft_geom::Aabb3>],
+    sources: Option<&SourceStates>,
+    separate: bool,
+) -> Result<Option<Vec<Traced>>> {
+    if joined.is_empty() || matches!(src.kind, FeatureKind::Hole { .. } | FeatureKind::Rib { .. } | FeatureKind::Form { .. }) {
+        return Ok(None);
+    }
+    let _frames = ToolFrames::install(doc, src, st);
+    // A tool the cut cannot build again here leaves the cut as it was made: the copies still cut.
+    let Ok(tools) = source_tools(doc, vals, st, inputs, src, sources, separate) else { return Ok(None) };
+    let meets = |t: &Traced| match tool_cut_box(&t.body, 0.0) {
+        Some(b) => joined.iter().any(|j| j.as_ref().is_none_or(|j| j.meets(&b))),
+        None => true,
+    };
+    if !tools.iter().any(meets) {
+        return Ok(None);
+    }
+    // Not remembered by the cut's recipe: the body it cuts is not the one the cut was made in.
+    Ok(Some(tools.into_iter().map(|t| t.rebuilt(src.id).with_recipe(None)).collect()))
+}
+
 /// Exact box of a cut tool, grown by twice its tolerance plus `extra_tol`: tools whose boxes are
 /// apart cannot meet or affect each other's surface probes. `None` for meshes or unmeasurable tools.
 fn tool_cut_box(body: &Body, extra_tol: f64) -> Option<solidcraft_geom::Aabb3> {
@@ -21590,6 +23347,9 @@ struct ReplayBuilt {
     copies: Vec<Traced>,
     output_slots: Vec<usize>,
     tools_per_placement: usize,
+    /// Uniform sub-tool stride per repeated hole spot (`2` for counterbore/countersink, `1`
+    /// otherwise), so [`apply_traced_slotted`] can batch disjoint copies per slot.
+    cut_slots: usize,
     instances: Vec<std::ops::Range<usize>>,
     axes: Vec<Vec<(Vec3, Vec3)>>,
     reaches: Vec<Vec<f64>>,
@@ -21765,6 +23525,7 @@ fn replay_planned(
         let mut copies = Vec::new();
         let mut output_slots = Vec::new();
         let mut tools_per_placement = 0;
+        let mut cut_slots = 1;
         let mut instances = Vec::with_capacity(placements.len());
         // Each hole copy's axes (spot and direction), where the check for copies that miss looks
         // for material first.
@@ -21790,7 +23551,7 @@ fn replay_planned(
                 }
                 None => None,
             };
-            let (spots, dir) = hole_spots_raw(vals, &from, src, placed_in.as_deref())?;
+            let (spots, dir) = hole_spots_raw(doc, vals, &from, src, placed_in.as_deref())?;
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
@@ -21860,6 +23621,7 @@ fn replay_planned(
             };
             let named = |b: &ModelBody, q: Vec3| (scope.is_empty() || scope.contains(&b.name)).then(|| box_dist(b, q));
             let keys = if placements.iter().any(|p| !p.skipped.is_empty()) { pattern_members::hole_keys(st, src) } else { Vec::new() };
+            let mut slot_stride: Option<usize> = None;
             for placement in placements {
                 let base = carried_frames
                     .as_ref()
@@ -21929,6 +23691,14 @@ fn replay_planned(
                             tools
                         }
                     };
+                    if !tools.is_empty() {
+                        let count = tools.len();
+                        slot_stride = Some(match slot_stride {
+                            None => count,
+                            Some(prev) if prev == count => prev,
+                            Some(_) => 1,
+                        });
+                    }
                     // Apply the point name after reusing the shape, which may be another point's.
                     copies.extend(tools.into_iter().map(|tool| {
                         let tool = tool.with_part_prefix(prefix.as_deref());
@@ -21939,6 +23709,7 @@ fn replay_planned(
                 axes.push(on);
                 reaches.push(reach_of);
             }
+            cut_slots = slot_stride.unwrap_or(1);
         } else if let FeatureKind::Rib { .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
@@ -21985,78 +23756,7 @@ fn replay_planned(
                 };
                 feature_tools_with_constructor(doc, vals, src, before, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
             } else {
-                // A point alone does not define a curved end. Use the seed's input bodies before
-                // the seed (or a later feature) cut, joined, or removed its reference face.
-                let historical = replays_finite_to_object(src).then(|| inputs.history.seed_inputs(vals, src)).flatten();
-                let (seed_doc, seed_state, resolved) = match &historical {
-                    Some((stepper, before, after)) => (stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), *before, *after),
-                    None => (doc, st, st),
-                };
-                let moved = match resolved.named_faces.get(&src.id) {
-                    Some(points) => {
-                        let mut g = (*src).clone();
-                        for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
-                            *p = *q;
-                        }
-                        Some(g)
-                    }
-                    None => {
-                        let picks = if historical.is_some() { seed_state } else { inputs.named_from.unwrap_or(st) };
-                        with_named_face_points(seed_doc, vals, picks, src)?.map(|(g, _)| g)
-                    }
-                };
-                let source = moved.as_ref().unwrap_or(src);
-                let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
-                let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
-                if historical.is_some() {
-                    feature_tools_with_constructor(
-                        seed_doc,
-                        vals,
-                        source,
-                        seed_state,
-                        &mut None,
-                        trim_operand,
-                        &mut Vec::new(),
-                        &mut None,
-                        !separate,
-                    )?
-                } else {
-                    match feature_tools_with_constructor(
-                        doc,
-                        vals,
-                        moved.as_ref().unwrap_or(src),
-                        st,
-                        &mut None,
-                        ModelBody::traced,
-                        &mut Vec::new(),
-                        &mut None,
-                        !separate,
-                    ) {
-                        Ok(tools) => tools,
-                        // The source's own result changed the model the copy is built against: a join of
-                        // its own took the face its To Object points at, and the copy cannot be cut back
-                        // to a face that is gone. The copy is built where the source was built, against
-                        // the model as it was then, so that it is the source's own tool, moved (#14305).
-                        Err(e) => {
-                            let Some(before) = sources.and_then(|s| s.get(&src.id)) else { return Err(e) };
-                            // The retry is built against the model as it was before the source ran, with
-                            // that model's frames: a target the source's own result consumed is measured
-                            // where it is shown, and not in the frames of the model as it is now (#14305).
-                            let _retry_frames = ToolFrames::install(doc, src, before);
-                            feature_tools_with_constructor(
-                                doc,
-                                vals,
-                                moved.as_ref().unwrap_or(src),
-                                before,
-                                &mut None,
-                                ModelBody::traced,
-                                &mut Vec::new(),
-                                &mut None,
-                                !separate,
-                            )?
-                        }
-                    }
-                }
+                source_tools(doc, vals, st, inputs, src, sources, separate)?
             };
             let keys = if separate { pattern_members::tool_keys(st, src, &tools) } else { Vec::new() };
             tools_per_placement = tools.len();
@@ -22079,7 +23779,7 @@ fn replay_planned(
                 instances.push(start..copies.len());
             }
         }
-        Ok(ReplayBuilt { copies, output_slots, tools_per_placement, instances, axes, reaches, probe_boxes, probe_rays })
+        Ok(ReplayBuilt { copies, output_slots, tools_per_placement, cut_slots, instances, axes, reaches, probe_boxes, probe_rays })
     }
 
     /// Resolve the operation, present targets and scope for `src` against `st`.
@@ -22129,7 +23829,7 @@ fn replay_planned(
         };
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, instances, axes, reaches, .. } = built;
+        let ReplayBuilt { copies, cut_slots, instances, axes, reaches, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -22167,12 +23867,12 @@ fn replay_planned(
                 apply_traced(doc, st, f, rest, op, &scope_targets)?;
             }
         } else if f.body_names.is_empty() {
-            apply_traced(doc, st, f, copies, op, &targets)?;
+            apply_traced_slotted(doc, st, f, copies, op, &targets, cut_slots)?;
         } else {
             let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
             let mut named = f.clone();
             named.body_names = f.body_names.iter().skip(start).cloned().collect();
-            apply_traced(doc, st, &named, copies, op, &targets)?;
+            apply_traced_slotted(doc, st, &named, copies, op, &targets, cut_slots)?;
         }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
@@ -22312,6 +24012,8 @@ fn replay_planned(
     };
 
     let mut pending: Option<ReplayCutBatch<'_>> = None;
+    // The boxes of the copies joins of `plan` have joined so far (`None`: not known).
+    let mut joined: Vec<Option<solidcraft_geom::Aabb3>> = Vec::new();
     for (src, mats, placement_count) in &plan {
         if track_identity {
             record(&mut previous, &mut produced, st);
@@ -22658,6 +24360,19 @@ fn replay_planned(
         }
         let tools_comp = tools_component(doc, src);
         let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
+        if op == Operation::Cut
+            && let Some(tools) = refilled_cut_tools(doc, vals, st, &inputs, src, &joined, sources, mats.iter().any(|p| !p.skipped.is_empty()))?
+        {
+            // The cut is made again before its copies, after the cuts waiting to be made.
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+                (_, targets, scoped) = resolve_replay_targets(doc, st, f, src);
+            }
+            let frames = ToolFrames::install(doc, src, st);
+            apply_traced(doc, st, &scoped, tools, Operation::Cut, &targets)?;
+            drop(frames);
+            (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
+        }
         // Copies that change copies of their targets (see `instance_targets`) are applied one
         // instance at a time, never batched, and built against the copies too.
         let retarget = |st: &ModelState, op: Operation, targets: &[String]| {
@@ -22694,6 +24409,9 @@ fn replay_planned(
             can_batch && pending.is_some(),
             sources,
         )?;
+        if op == Operation::Join {
+            joined.extend(built.copies.iter().map(|t| tool_cut_box(&t.body, 0.0)));
+        }
         if can_batch && !built.copies.is_empty() {
             let fits_pending = pending.as_ref().is_some_and(|batch| batch.copies.len() + built.copies.len() <= batch_limit);
             let mut new_boxes: Option<Vec<solidcraft_geom::Aabb3>> = if fits_pending || (pending.is_none() && built.copies.len() < batch_limit) {
@@ -22771,7 +24489,7 @@ fn replay_planned(
             let before = st.bodies.len();
             if !built.copies.is_empty() {
                 let _frames = ToolFrames::install(doc, src, st);
-                apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots)?;
+                apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, 1)?;
             }
             let per_copy = placements_per_copy * built.tools_per_placement;
             if let Some((named, _)) = &mut produced {
@@ -22993,6 +24711,8 @@ mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
 pub use model_cache::{PendingChecks, SavedModel};
+#[path = "eval_ancestry.rs"]
+mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
 #[path = "eval_frame.rs"]
@@ -23144,7 +24864,7 @@ fn hole_threads(
             return Ok(0);
         }
         if !own.failed
-            && let Some(next) = thread::cut_apart_taps(st, &own.ons)?
+            && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
         {
             *st = next;
             return Ok(0);
@@ -23199,7 +24919,7 @@ fn hole_threads_copies(
             }
         }
         if !batch.failed
-            && let Some(next) = thread::cut_apart_taps(st, &batch.ons)?
+            && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
         {
             *st = next;
             return Ok(0);
@@ -24911,8 +26631,11 @@ fn eval_feature_kind(
             }
             let mut candidate = st.clone();
             let result = apply_traced(doc, &mut candidate, f, tools.clone(), *operation, &targets).and_then(|()| {
-                let made: Vec<_> = candidate.bodies.iter().filter(|b| st.body(&b.name).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
-                let removed = st.bodies.iter().any(|b| candidate.body(&b.name).is_none());
+                let st_by_name = st.bodies_by_name();
+                let made: Vec<_> =
+                    candidate.bodies.iter().filter(|b| st_by_name.get(b.name.as_str()).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
+                let candidate_by_name = candidate.bodies_by_name();
+                let removed = st.bodies.iter().any(|b| !candidate_by_name.contains_key(b.name.as_str()));
                 if made.is_empty() {
                     return if removed && *operation == Operation::Cut {
                         Ok(())
@@ -24959,6 +26682,7 @@ fn eval_feature_kind(
         | FeatureKind::SheetPerforate { .. }
         | FeatureKind::SheetFold { .. }
         | FeatureKind::SheetPath { .. }
+        | FeatureKind::SheetJog { .. }
         | FeatureKind::SheetTab { .. }
         | FeatureKind::SheetBead { .. }
         | FeatureKind::SheetUnfold { .. }
@@ -25078,7 +26802,7 @@ fn eval_feature_kind(
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
-            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[])?;
+            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], 1)?;
             unchanged(st, warning);
             Ok(())
         }
@@ -25159,7 +26883,7 @@ fn eval_feature_kind(
             // How deep each hole goes (through all: as far as the wall goes), read before the cut:
             // the pieces of a wall the thread runs along lie within it.
             let reaches: Vec<f64> = if thread.is_some() {
-                let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
+                let shifts = hole_measure_shifts(doc, vals, st, f, &spots, dir)?;
                 spots
                     .iter()
                     .enumerate()
@@ -25174,7 +26898,7 @@ fn eval_feature_kind(
             } else {
                 Vec::new()
             };
-            let tools = hole_feature_tools(doc, vals, st, f, &mut report)?;
+            let (tools, cut_slots) = hole_feature_tools(doc, vals, st, f, &mut report)?;
             // A drill square through a flat panel of a sheet made from surfaces the hole cuts goes
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
@@ -25189,7 +26913,7 @@ fn eval_feature_kind(
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
-                apply_traced(doc, st, f, tools, Operation::Cut, &[])?;
+                apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
                     (0, _) if removed_nothing => {
@@ -25546,7 +27270,7 @@ fn eval_feature_kind(
                     kernel::SplitTool::Face { body: &tb.body, face }
                 }
                 (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
-                    let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
+                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
                     // The 3D curves, and the direction (given in this feature's frame), in the
                     // frame the target body is stored in (its component's placement and its own
                     // offset), each curve as its exact segments.
@@ -25559,7 +27283,7 @@ fn eval_feature_kind(
                     kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
                 }
                 (None, Some(sid)) => {
-                    let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
+                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
                     // Each curve's exact segments (lines and arcs split by their own plane and cylinder),
                     // or with `loops` the curves joined end to end: a closed chain is not extended.
                     let curves: Vec<Vec<solidcore_record::Seg2>> = if *loops {
@@ -25619,13 +27343,13 @@ fn eval_feature_kind(
                     }
                     match ids.as_slice() {
                         [] => return Err(DocError::Invalid("a sketch tool needs its line or its curves".into())),
-                        [one] if *extend && !mb.is_surface() && sketch_curve_is_line(st, sketch.0, one)? => {
-                            split_by_plane_traced(&input, &sketch_line_plane(st, sketch.0, one)?)?
+                        [one] if *extend && !mb.is_surface() && sketch_curve_is_line(doc, st, sketch.0, one)? => {
+                            split_by_plane_traced(&input, &sketch_line_plane_in(doc, st, sketch.0, one)?)?
                         }
                         _ => {
                             // In the sketch's own frame, as a straight line's plane is read, so a
                             // line cuts at the same place whatever `extend` says.
-                            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+                            let ss = require_sketch(doc, st, sketch.0, "sketch")?;
                             let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend)?;
                             // A surface body, even split by one straight line, is cut into its
                             // regions, each a surface body, as by a whole surface body tool
@@ -26073,7 +27797,13 @@ fn eval_feature_kind(
             // Each picked edge at its own radius: one value per pick, for the blend that supports it.
             let each_r: Option<Vec<f64>> = match &f.kind {
                 FeatureKind::Fillet { edge_radii, style, fit, corner, setbacks, turn, tangent_chain, .. } if !edge_radii.is_empty() => {
-                    if !style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.is_mitre() || *tangent_chain {
+                    if !style.is_constant()
+                        || !fit.is_exact()
+                        || !corner.is_rolling()
+                        || !setbacks.is_empty()
+                        || !turn.takes_edge_radii()
+                        || *tangent_chain
+                    {
                         return Err(DocError::Invalid(crate::EDGE_RADII_TAKE.into()));
                     }
                     if edge_radii.len() != edges.len() {
@@ -26091,7 +27821,12 @@ fn eval_feature_kind(
                 }
                 _ => None,
             };
-            let (targets, on_several, lost_at_body) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
+            let (targets, on_several, lost_at_body) = if edges.is_empty() && matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
+            {
+                (Vec::new(), Vec::new(), 0)
+            } else {
+                blend_bodies(doc, st, f, body, &crate::plain(edges))?
+            };
             let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut suppressed_makers: Vec<String> = Vec::new();
             let mut suppressed_count: usize = 0;
@@ -26124,7 +27859,7 @@ fn eval_feature_kind(
                 FeatureKind::Chamfer { tangent_chain, .. } => *tangent_chain,
                 _ => false,
             };
-            let mut picks = Vec::with_capacity(groups.len());
+            let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
             let key = |ti: usize, p: &Vec3| (ti, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -26136,7 +27871,7 @@ fn eval_feature_kind(
             for (ti, idx) in &groups {
                 let Some(mb) = st.bodies.get(*ti) else { return Err(DocError::Invalid("body".into())) };
                 let placed = bodies_placed_before(doc, f, mb);
-                let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh())?;
+                let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), false)?;
                 suppressed_count += res.suppressed_count;
                 unnamed_lost += res.unnamed_lost;
                 for m in res.suppressed_makers {
@@ -26162,6 +27897,59 @@ fn eval_feature_kind(
                     }
                 }
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
+            }
+            // Face picks retain their intent: cuts earlier in the timeline can add new
+            // boundary edges. Use the current exact topology after persistent face replay.
+            if let FeatureKind::Fillet { faces, .. } = &f.kind {
+                for (slot, face) in faces.iter().enumerate() {
+                    let mut hit = None;
+                    for (ti, mb) in st.bodies.iter().enumerate() {
+                        if body.as_ref().is_some_and(|b| b.0 != mb.name) {
+                            continue;
+                        }
+                        let index = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
+                            Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0)
+                                .filter(|hit| hit.body == ti)
+                                .map(|hit| hit.face),
+                            None => mb.body.face_at_point(face.0)?,
+                        };
+                        if let Some(fi) = index {
+                            if hit.is_some() {
+                                return Err(DocError::Invalid("fillet face is shared by several bodies: name its body".into()));
+                            }
+                            hit = Some((ti, fi));
+                        }
+                    }
+                    let (ti, fi) = hit.ok_or_else(|| DocError::Invalid("fillet face no longer exists".into()))?;
+                    let mb = st.bodies.get(ti).ok_or_else(|| DocError::Invalid("fillet body".into()))?;
+                    let mut points = Vec::new();
+                    let topology = mb.body.topology();
+                    for edge in 0..topology.edge_count() {
+                        let adjacent = topology.edge_faces(edge);
+                        if adjacent.len() > 1
+                            && adjacent.contains(&fi)
+                            && let Some(p) = kernel::edge_middle(&mb.body, edge)?
+                        {
+                            points.push(p);
+                        }
+                    }
+                    if each_r.is_some() {
+                        for p in &points {
+                            // Explicit picks keep their radius and ordering when also on a face.
+                            let next = edges.len() + radius_of.len();
+                            radius_of.entry(key(ti, p)).or_insert((next, r));
+                        }
+                    }
+                    if let Some((_, old)) = picks.iter_mut().find(|(b, _)| *b == ti) {
+                        for p in points {
+                            if !old.contains(&p) {
+                                old.push(p);
+                            }
+                        }
+                    } else {
+                        picks.push((ti, points));
+                    }
+                }
             }
             if each_r.is_some() && unnamed_lost > 0 {
                 return Err(DocError::Invalid(
@@ -26300,10 +28088,15 @@ fn eval_feature_kind(
         }
         FeatureKind::Sphere { center, radius, operation } => {
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
-            apply_op(doc, st, f, vec![b], *operation, &[])
+            apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[])
         }
         FeatureKind::Torus { center, major, minor, operation } => {
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
+            apply_op(doc, st, f, vec![b], *operation, &[])
+        }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
+            let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
+            let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
             apply_op(doc, st, f, vec![b], *operation, &[])
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
@@ -26345,6 +28138,18 @@ fn eval_feature_kind(
                 }
                 _ => ModelState::default(),
             };
+            // Consuming a part's first placement deletes every other placement, silently.
+            if !keep_tools {
+                let target_component = st.body(target).map(|b| b.component);
+                for t in tools {
+                    let Some(b) = st.body(t) else { continue };
+                    if Some(b.component) != target_component && doc.occurrences.iter().filter(|o| o.component == b.component).count() > 1 {
+                        return Err(DocError::Invalid(format!(
+                            "`{t}` is placed more than once, and combining it would remove all of its placements: keep the tools"
+                        )));
+                    }
+                }
+            }
             let mut tb = Vec::new();
             for t in tools {
                 match st.body(t) {
@@ -26596,6 +28401,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::FrameEndCap { .. } => crate::end_cap::evaluate(doc, vals, f, st),
+        FeatureKind::FrameEndPlate { .. } => crate::end_plate::evaluate(doc, vals, f, st, warning),
         FeatureKind::Dogbone { .. } => crate::dogbone::evaluate(doc, vals, f, st, warning),
         FeatureKind::VertexChamfer { vertices, distance, distance2, distance3, body } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -26739,7 +28545,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, repair } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -26747,14 +28553,30 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            // Repair first, when asked, then convert the repaired mesh by either method.
             let repaired = if *repair { Some(repair_mesh(positions, triangles)?) } else { None };
             let (positions, triangles) = match &repaired {
                 Some(solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. }) => (positions.as_slice(), triangles.as_slice()),
                 None => (positions, triangles),
             };
-            let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
-            let converted = converted.with_color(source.body.color());
-            let converted = crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind);
+            let converted = match method {
+                crate::MeshConvertMethod::Standard => {
+                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
+                    let converted = converted.with_color(source.body.color());
+                    crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
+                }
+                crate::MeshConvertMethod::Reconstruct => {
+                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance)?;
+                    if made.facet_faces > 0 {
+                        *warning = Some(format!(
+                            "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",
+                            made.surface_faces, made.facet_faces, made.tolerance
+                        ));
+                    }
+                    let converted = made.body.with_color(source.body.color());
+                    crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
+                }
+            };
             let result = ModelBody::traced_new(source.name.clone(), converted, f.id);
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = result;
@@ -26864,7 +28686,8 @@ fn eval_feature_kind(
                 let healed = heals.as_ref().and_then(|h| h.body(k));
                 let body = healed.map_or(&b.body, |h| &h.body);
                 let source = healed.map(|h| h.face_source.as_slice());
-                let b = crate::lineage::linked_tool_from(body.clone().with_import_certificate(&digest, f.id)?, f.id, carried, source);
+                let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
+                let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()
                         || !record.start.is_finite()
@@ -26920,19 +28743,24 @@ fn eval_sketch(
     lost_names: crate::project::LostNames,
 ) -> Result<()> {
     let anchor = crate::face_anchor::plane_face_anchor(plane);
-    let anchor_only = |anchor: &crate::FaceAnchor| {
-        !plane_outer_reads_geometry(plane)
-            && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
-            && sketch.links.iter().all(|l| {
-                link_reads_own_frames(l)
-                    || (l.auto_face
-                        && l.placement.is_none()
-                        && l.sketch_placements.is_empty()
-                        && matches!(&l.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == anchor.target.body))
-            })
+    let link_named: Vec<&str> = sketch.links.iter().filter(|l| !l.frozen).flat_map(|l| l.source.bodies()).collect();
+    let link_bodies_known = |l: &solidcraft_sketch::Link| {
+        link_reads_own_frames(l)
+            || match &l.source {
+                solidcraft_sketch::LinkSource::Edge { body, .. }
+                | solidcraft_sketch::LinkSource::Face { body, .. }
+                | solidcraft_sketch::LinkSource::Body { body }
+                | solidcraft_sketch::LinkSource::Vertex { body, .. } => !body.is_empty(),
+                solidcraft_sketch::LinkSource::Origin => true,
+                _ => false,
+            }
     };
+    let anchor_bodies_only = !plane_outer_reads_geometry(plane)
+        && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
+        && sketch.links.iter().all(link_bodies_known)
+        && link_named.iter().all(|name| !name.is_empty() && st.body(name).is_some());
     let fst = match anchor {
-        Some(anchor) if anchor_only(anchor) => crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?,
+        Some(anchor) if anchor_bodies_only => crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &link_named)?,
         Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,
         // A sketch that reads no geometry (a fixed plane, no projections) needs no other
         // component's bodies moved into its frame: placing every body of a large
@@ -26946,7 +28774,7 @@ fn eval_sketch(
         }
         None => state_in_frame(doc, st, f.component)?,
     };
-    // A further placement a link reads is placed in its frame too (#9957).
+    // A further placement a link (or 3D wire constraint) reads is placed in its frame too (#9957).
     let named = sketch.linked_bodies();
     let fst = match anchor.map(|anchor| anchor.author_frame(doc, f.component)) {
         _ if named.is_empty() => fst,
@@ -27065,7 +28893,9 @@ impl PreparedMeshImport {
     /// Keep an indexed source for the flat mesh that the STL reader has just validated.
     /// The feature and its prepared body share the same source identity.
     pub fn build_indexed_flat(mesh: &mut crate::MeshData) -> Result<Self> {
-        if !mesh.corner_normals.is_empty() {
+        // Only a triangle source with no marked sides takes this path; a marked side is
+        // rebuilt through the shared builder so the body keeps what the source says.
+        if !mesh.corner_normals.is_empty() || !mesh.fan_diagonals.is_empty() {
             return Self::build(std::slice::from_ref(mesh));
         }
         let crate::MeshData { name, positions, triangles, .. } = mesh;
@@ -27082,7 +28912,8 @@ impl PreparedMeshImport {
         // Keep the input arrays to prove that the body was built from these exact values.
         (Arc::ptr_eq(&input.positions, &mesh.positions)
             && Arc::ptr_eq(&input.triangles, &mesh.triangles)
-            && Arc::ptr_eq(&input.corner_normals, &mesh.corner_normals))
+            && Arc::ptr_eq(&input.corner_normals, &mesh.corner_normals)
+            && Arc::ptr_eq(&input.fan_diagonals, &mesh.fan_diagonals))
         .then_some(body)
     }
 }
@@ -27091,8 +28922,13 @@ fn build_import_mesh(mesh: &crate::MeshData) -> Result<Body> {
     if !mesh.corner_normals.is_empty() && mesh.corner_normals.len() != mesh.triangles.len().saturating_mul(3) {
         return Err(DocError::Invalid(format!("mesh `{}`: invalid shading normal count", mesh.name)));
     }
-    Body::from_packed_mesh(mesh.positions.as_chunks::<3>().0, mesh.triangles.as_chunks::<3>().0, mesh.corner_normals.as_chunks::<9>().0)
-        .map_err(|e| DocError::Invalid(format!("mesh `{}`: {e}", mesh.name)))
+    Body::from_packed_mesh_with_fan_diagonals(
+        mesh.positions.as_chunks::<3>().0,
+        mesh.triangles.as_chunks::<3>().0,
+        mesh.corner_normals.as_chunks::<9>().0,
+        &mesh.fan_diagonals,
+    )
+    .map_err(|e| DocError::Invalid(format!("mesh `{}`: {e}", mesh.name)))
 }
 
 /// Mesh bodies of a MeshImport feature.
@@ -27443,6 +29279,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Loft { operation, .. }
@@ -27691,7 +29528,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
     Ok(pts
         .iter()
         .map(|p| {
-            let hit = fst
+            let mut at: Vec<(f64, usize, usize)> = fst
                 .bodies
                 .iter()
                 .enumerate()
@@ -27700,8 +29537,25 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                     let (d, fi) = nearest_object_face(b, *p, normal)?;
                     (d <= (b.body.size() * 1e-3).max(1e-3)).then_some((d, bi, fi))
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let Some((_, bi, fi)) = hit else { return String::new() };
+                .collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Faces of several bodies at the point (bodies made from one sketch, a cut that kept its
+            // tool) are all as near as rounding: which is nearest is chance (#26084). The face kept is
+            // the nearest whose name finds it again, as the feature looks it up when it is built; a
+            // name two of them carry (a kept tool's face and the face it cut) finds neither.
+            let found_again = |&&(_, bi, fi): &&(f64, usize, usize)| {
+                let Some(name) = fst.bodies.get(bi).and_then(|b| crate::naming::face_names(b).get(fi).cloned()).filter(|n| !n.is_empty()) else {
+                    return false;
+                };
+                let hit = if matches!(kind, FeatureKind::Extrude { .. }) {
+                    crate::name_lookup::locate_level_face_on_body(&fst, None, &name, *p)
+                } else {
+                    crate::name_lookup::locate_face_on_body(&fst, None, &name, *p)
+                };
+                hit.is_some_and(|hit| (hit.body, hit.face) == (bi, fi))
+            };
+            let hit = if at.len() > 1 { at.iter().find(found_again).or(at.first()) } else { at.first() };
+            let Some(&(_, bi, fi)) = hit else { return String::new() };
             // A vertex or an edge point names no face: the name would move the point onto one of
             // the faces that meet there when the design is rebuilt (#12968).
             if normal.is_some_and(|n| on_edge_without_cap(&fst, (bi, fi), *p, n)) {
@@ -27730,6 +29584,19 @@ pub fn state_in_frame_pinned_to<'a>(
     state_in_frame_pinned(doc, st, comp, doc.component_transform(comp), pins)
 }
 
+/// Relative transform placing `body` into `comp`'s frame `frame` (with precomputed inverse `inv`
+/// and optional pinned placements `pins`), including any body offset. Shared by
+/// [`state_in_frame_pinned`] and [`crate::anchor_frame::state_for_face_anchor_bodies`].
+pub(crate) fn body_frame_in(doc: &Document, comp: u64, frame: &Mat, inv: &Mat, pins: &[crate::PickedPlacement], body: &ModelBody) -> Mat {
+    let c = doc.model_body_component(body);
+    let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
+    let m = match pinned {
+        Some(p) => p.placement,
+        None => crate::mat_mul(inv, &if c == comp { *frame } else { doc.component_transform(c) }),
+    };
+    doc.model_body_offset(body).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
+}
+
 fn state_in_frame_pinned<'a>(
     doc: &Document,
     st: &'a ModelState,
@@ -27743,26 +29610,15 @@ fn state_in_frame_pinned<'a>(
     }
     let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
     let comp_of_feature = |id: u64| doc.feature(id).map(|f| f.component).unwrap_or(0);
-    let rel = |c: u64, body: Option<&str>| {
+    let rel = |c: u64| {
         let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
-        let m = match pinned {
+        match pinned {
             Some(p) => p.placement,
             None => crate::mat_mul(&inv, &if c == comp { frame } else { doc.component_transform(c) }),
-        };
-        match body.and_then(|b| doc.body_offsets.get(b)) {
-            Some(o) => crate::mat_mul(&m, o),
-            None => m,
         }
     };
-    let body_m: Vec<Mat> = st
-        .bodies
-        .iter()
-        .map(|b| {
-            let m = rel(doc.model_body_component(b), None);
-            doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
-        })
-        .collect();
-    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature), None)).collect();
+    let body_m: Vec<Mat> = st.bodies.iter().map(|b| body_frame_in(doc, comp, &frame, &inv, pins, b)).collect();
+    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature))).collect();
     let world_wires_need_mapping = !crate::is_identity(&inv)
         && st.sketches.iter().any(|sketch| sketch.sketch.wires.iter().any(|wire| wire.space == solidcraft_sketch::WireSpace::World));
     if body_m.iter().chain(&sketch_m).all(crate::is_identity) && !world_wires_need_mapping {
@@ -28079,6 +29935,15 @@ fn world_state_placed(
         };
         threads_by_comp.entry(owner).or_default().push((t, offset));
     }
+    // A modelled thread is the body's groove: it travels with its body like a cosmetic one.
+    let mut modelled_by_comp: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+    for t in st.modelled_threads.values().flatten() {
+        let (owner, offset) = match first_body.get(t.body.as_str()) {
+            Some((body, owner)) => (*owner, doc.model_body_offset(body)),
+            None => (comp_of_feature(t.feature), None),
+        };
+        modelled_by_comp.entry(owner).or_default().push((t, offset));
+    }
     for (comp, path, m) in &placements {
         for b in bodies_of(*comp) {
             let bm = body_matrix(b, m);
@@ -28181,6 +30046,15 @@ fn world_state_placed(
             t2.axis_point = crate::apply_point(&frame, t.axis_point);
             t2.axis = crate::apply_vector(&frame, *t.axis).unit().ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
             out.threads.push(t2);
+        }
+        // A modelled thread is real geometry, so each occurrence carries its record too.
+        for (t, offset) in modelled_by_comp.get(&comp).into_iter().flatten().copied() {
+            let mut t2 = t.clone();
+            t2.body = names.name(&t.body, comp, &path);
+            let frame = offset.map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
+            t2.axis_point = crate::apply_point(&frame, t.axis_point);
+            t2.axis = crate::apply_vector(&frame, *t.axis).unit().ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
+            out.modelled_threads.entry(t.feature).or_default().push(t2);
         }
     }
     *placed_before = placed_now;
@@ -28724,6 +30598,7 @@ mod chain_tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(20.0, 0.0, 20.0))],
                 radius: "4".into(),
                 body: None,
@@ -28800,6 +30675,7 @@ mod chain_tests {
 
     fn fillet(at: Vec3, radius: &str, tangent_chain: bool) -> FeatureKind {
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![crate::Position(at)],
             radius: radius.into(),
             body: None,
@@ -29243,8 +31119,8 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
 
 /// Whether curve `id` of sketch `sketch` is one straight line, which splits as a plane
 /// ([`sketch_line_plane`]).
-fn sketch_curve_is_line(st: &ModelState, sketch: u64, id: &str) -> Result<bool> {
-    let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+fn sketch_curve_is_line(doc: &Document, st: &ModelState, sketch: u64, id: &str) -> Result<bool> {
+    let ss = require_sketch(doc, st, sketch, "sketch")?;
     let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
     Ok(matches!(ss.sketch.segs(ci).as_slice(), [solidcore_record::Seg2::Line { .. }]))
 }
@@ -29323,6 +31199,11 @@ pub fn sketch_line_plane(st: &ModelState, sketch: u64, line: &str) -> Result<Pla
     let (wa, wb) = (ss.plane.to_world(a), ss.plane.to_world(b));
     let x = (wb - wa).normalized().ok_or_else(|| DocError::Invalid(format!("`{line}` has no length")))?;
     Ok(Plane { origin: wa, x, y: ss.plane.normal() })
+}
+
+fn sketch_line_plane_in(doc: &Document, st: &ModelState, sketch: u64, line: &str) -> Result<Plane> {
+    let _ = require_sketch(doc, st, sketch, "sketch")?;
+    sketch_line_plane(st, sketch, line)
 }
 
 #[cfg(test)]
@@ -29792,6 +31673,34 @@ mod cache_retention_tests {
         replay.evaluate(&doc);
         assert!(replay.results.iter().all(|r| r.error.is_none()));
         assert_eq!(crate::naming::face_names(&replay.state().bodies[0]), live_names);
+    }
+
+    #[test]
+    fn ancestry_charges_what_walking_the_chain_charges() {
+        let doc = multi_feature_plate();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let mut states: Vec<Arc<ModelState>> = model.results.iter().map(|r| r.state.clone()).collect();
+        // A moved copy of an earlier body reaches that body and its chain too.
+        let mut with_copy = (*states[3]).clone();
+        let mut copy = states[1].bodies[0].clone();
+        copy.names = crate::naming::NameCell::same(&states[2].bodies[0]);
+        with_copy.bodies.push(copy);
+        states.push(Arc::new(with_copy));
+        assert!(states.iter().any(|s| pinned_ancestor_bytes(s) > 0), "the live states pin the ones before them");
+        // In timeline order, backwards, and again with sets kept from the first pass.
+        let mut forward = ancestry::Ancestry::default();
+        for (i, s) in states.iter().enumerate() {
+            assert_eq!(forward.pinned(s), pinned_ancestor_bytes(s), "state {i}, in order");
+        }
+        let mut backward = ancestry::Ancestry::default();
+        for (i, s) in states.iter().enumerate().rev() {
+            assert_eq!(backward.pinned(s), pinned_ancestor_bytes(s), "state {i}, backwards");
+        }
+        for (i, s) in states.iter().enumerate() {
+            assert_eq!(forward.pinned(s), pinned_ancestor_bytes(s), "state {i}, kept");
+        }
     }
 
     #[test]

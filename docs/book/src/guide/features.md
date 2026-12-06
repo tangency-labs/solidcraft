@@ -45,8 +45,10 @@ dialog opens. Type 20 and press Enter. Everything after it (shell, fillet, hole 
 rebuilds on the taller block. The Extrude window's **Name** row (the first one) shows what the
 feature is called, the name it will get while you make it: type another to name it yourself, or
 change it when editing (the rename is a step of its own to undo; a name another feature has is
-refused). Left blank it keeps the default name. Right-click › Rename (F2) on the timeline does
-the same for any feature.
+refused). Left blank it keeps the default name. The Fillet, Chamfer, Shell, Offset Face and
+Mirror windows have a **Name** row while you make the feature too: leave it empty for the
+default. Editing, every feature window has one, and Right-click › Rename (F2) on the timeline
+does the same.
 
 <video src="../media/features/edit.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Double-clicking Extrude1 on the timeline, changing its distance to 20: the shell, fillet, hole and pattern rebuild"></video>
 
@@ -92,6 +94,18 @@ makes; it changes only when that check is in, and OK waits for it. An operation 
 and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body.
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
+
+Extrude and Revolve also offer **New Component**, which they never choose by themselves. It makes a New Body in a
+new component under the active one, and the active component stays as it was. Every body the
+Extrude or Revolve makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
+default name (`Component1`, `Component2` and so on). When you edit the feature you can change
+between New Body and New Component. SolidCraft refuses the change when it would move a body or give
+a later feature another result, and names that feature: a later cut that names no bodies, for
+example, reaches the bodies of the active component, or every body when that component has none, so
+moving a body into a new component can change what it cuts. It also refuses to take the feature out of a component
+that has been moved or turned, by a step in the history or now, or has a joint. A feature made with New Component shows
+it when you edit it. Choosing another operation takes it back to the parent component, and removes
+the component if nothing else uses it.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
@@ -392,6 +406,11 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 {"command": "solid.fillet", "params": {"edges": [[20, 0, 10]], "radius": 2, "type": "curvature"}}
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
+
+**Two distances** gives each adjacent face its own setback on straight edges between
+planes and circular rims between a cylinder and its cap. The conic is tangent to both
+faces and becomes circular when the distances are equal. Distance 1 starts on the
+more upward-facing face. **Flip sides** exchanges the two setbacks.
 
 To round several edges at different radii in one fillet (where rounding them one after another
 cannot meet at their shared corners), scripts give `edge_radii`: one radius per picked edge, in
