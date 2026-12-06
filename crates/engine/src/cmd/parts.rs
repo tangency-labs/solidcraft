@@ -1880,20 +1880,30 @@ fn resolve_insert_pick(
     let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
     let (_, source, component, path, _) =
         placements.iter().find(|(name, ..)| name == &pick.body).ok_or_else(|| bad(cmd, "the picked placement is missing"))?;
-    if let Some((wall, face)) = picked_wall(body, pick) {
+    if let Some((wall, face)) = picked_wall(body, pick, false) {
         let origin = named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd).map_or(SeatOrigin::At(None), SeatOrigin::Named);
         return Ok((wall, path.clone(), origin));
     }
-    if matches!(pick.kind, BorePickKind::Face)
-        && let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, pick.index)
-    {
-        let tol = body.display_tol().max(1e-6);
-        if let Some(on) = body.body.point_lies_on_face(pick.index, pick.point.0, tol).ok().flatten() {
+    let planar_faces: Vec<usize> = match pick.kind {
+        BorePickKind::Face => vec![pick.index],
+        BorePickKind::Edge => {
+            let mut faces: Vec<usize> =
+                body.body.record().edges.get(pick.index).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default();
+            faces.sort_unstable();
+            faces.dedup();
+            faces
+        }
+    };
+    let tol = body.display_tol().max(1e-6);
+    for face in planar_faces {
+        if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, face)
+            && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
+        {
             let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
             return Ok((wall, path.clone(), SeatOrigin::At(Some(normal.vec()))));
         }
     }
-    Err(bad(cmd, format!("pick {} must be on a bore wall, bore rim, or flat face", index + 1)))
+    Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1923,27 +1933,26 @@ fn named_bore_origin(
     Some(value)
 }
 
-/// Project `a` onto the exact cylindrical wall `c`, inset slightly from either rim so `joint.create`
-/// binds to the cylinder cleanly.
-fn project_onto_cylinder(c: solidcraft_kernel::CylinderFace, a: Vec3) -> Option<Vec3> {
-    let v = a - c.axis_point;
-    let along = v.dot(c.axis);
-    let radial = v - c.axis * along;
-    let r_len = radial.len();
-    if r_len <= 1e-12 || c.end <= c.start {
-        return None;
-    }
-    let margin = ((c.end - c.start) * 0.01).min(1e-3);
-    let inset = (c.end - c.start).min(1.0) * 0.1;
-    let along_on = if along > c.start + margin && along < c.end - margin { along } else { along.clamp(c.start + inset, c.end - inset) };
-    Some(c.axis_point + c.axis * along_on + radial * (c.radius / r_len))
-}
-
 /// The wall of the hole at `a`, a little in from the picked rim, and whether that rim is an open
 /// end of the hole: the centre of its rim lies in free space. Also returns the exact occurrence
 /// path of the placed body whose cylindrical face was hit. Refuses a coordinate pick that is
 /// equidistant from multiple distinct holes.
 fn hole_wall(s: &Session, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    // Project `a` onto the exact cylindrical wall `c`, inset slightly from either rim so
+    // `joint.create` binds to the cylinder cleanly.
+    let project = |c: solidcraft_kernel::CylinderFace| -> Option<Vec3> {
+        let v = a - c.axis_point;
+        let along = v.dot(c.axis);
+        let radial = v - c.axis * along;
+        let r_len = radial.len();
+        if r_len <= 1e-12 || c.end <= c.start {
+            return None;
+        }
+        let margin = ((c.end - c.start) * 0.01).min(1e-3);
+        let inset = (c.end - c.start).min(1.0) * 0.1;
+        let along_on = if along > c.start + margin && along < c.end - margin { along } else { along.clamp(c.start + inset, c.end - inset) };
+        Some(c.axis_point + c.axis * along_on + radial * (c.radius / r_len))
+    };
     // Picks are in world coordinates, including rims on already placed standard parts.
     let Ok(world) = s.world_state() else {
         return Ok(None);
@@ -1986,7 +1995,7 @@ fn hole_wall(s: &Session, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
                         if radial_err <= *tol
                             && along >= c.start - *tol
                             && along <= c.end + *tol
-                            && let Some(q) = project_onto_cylinder(c, a)
+                            && let Some(q) = project(c)
                         {
                             direct_hits.push((dist, wall_from_cylinder(b, c, q), path.clone()));
                             found_on_body = true;
@@ -2008,7 +2017,7 @@ fn hole_wall(s: &Session, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
             if radial_err <= *tol
                 && along >= c.start - *tol
                 && along <= c.end + *tol
-                && let Some(q) = project_onto_cylinder(c, a)
+                && let Some(q) = project(c)
             {
                 direct_hits.push((c.off(a), wall_from_cylinder(b, c, q), path.clone()));
             }
@@ -2107,7 +2116,7 @@ fn countersink_bore(body: &solidcraft_kernel::Body, face: usize) -> Option<(usiz
 }
 
 /// A structured pick identifies the surface and placement, including coincident copies.
-fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(HoleWall, usize)> {
+fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick, require_internal: bool) -> Option<(HoleWall, usize)> {
     let tol = body.display_tol().max(1e-6);
     let faces: Vec<usize> = match pick.kind {
         BorePickKind::Face => vec![pick.index],
@@ -2130,7 +2139,7 @@ fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Hol
     });
     let (face, c, on) = countersink.or_else(|| {
         faces.into_iter().find_map(|face| {
-            let c = solidcraft_kernel::cylinder_between_rims(&body.body, face).filter(|c| c.internal)?;
+            let c = solidcraft_kernel::cylinder_between_rims(&body.body, face).filter(|c| !require_internal || c.internal)?;
             Some((face, c, on_face(face)?))
         })
     })?;
@@ -2157,7 +2166,7 @@ fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {
     let mut distinct = Vec::new();
     for (i, pick) in args.picks.iter().enumerate() {
         let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
-        let (wall, face) = picked_wall(body, pick).ok_or_else(|| bad(cmd, format!("pick {} must be on a bore wall or its rim", i + 1)))?;
+        let (wall, face) = picked_wall(body, pick, true).ok_or_else(|| bad(cmd, format!("pick {} must be on a bore wall or its rim", i + 1)))?;
         add_seat(&mut distinct, i, &pick.body, wall, face);
     }
     let mut seats = Vec::new();
@@ -4317,5 +4326,52 @@ mod tests {
                 )
                 .is_err()
         );
+
+        // Structured `picks` on an exterior cylinder (shaft) face and its rim edge still seat
+        // shaft-mounted parts, while `parts.seats` keeps rejecting exterior cylinders.
+        let mut shaft = Session::default();
+        run(&mut shaft, "solid.cylinder", json!({"radius": 3.0, "height": 12.0, "base": [0, 0, 0], "axis": "Z", "body_name": "Shaft"}));
+        let world = shaft.world_state().unwrap();
+        let sb = world.body("Shaft").unwrap();
+        let cyl_face = (0..sb.body.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&sb.body, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        let rim_edge = solidcraft_kernel::face_edge_indices(&sb.body, cyl_face)
+            .into_iter()
+            .find(|&e| solidcraft_kernel::edge_circle(&sb.body, e).is_some_and(|c| (c.center.z - 12.0).abs() < 1e-6))
+            .unwrap();
+        drop(world);
+        for pick in [
+            json!({"type": "face", "body": "Shaft", "index": cyl_face, "point": [3.0, 0.0, 9.0]}),
+            json!({"type": "edge", "body": "Shaft", "index": rim_edge, "point": [3.0, 0.0, 12.0]}),
+        ] {
+            let r = run(&mut shaft, "parts.fastener", json!({"family": "washer", "size": "M6", "picks": [pick]}));
+            assert!(r["joint"].is_number(), "{r}");
+            let (lo, hi) = bbox(&shaft, "Washer M6");
+            assert!(((lo.x + hi.x) / 2.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0).abs() < 1e-5, "{lo:?} {hi:?}");
+            run(&mut shaft, "edit.undo", json!({}));
+        }
+
+        // Structured `picks` on a straight box edge fall back deterministically to an incident
+        // planar face instead of failing.
+        let mut block = Session::default();
+        run(&mut block, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 6, "body_name": "Block"}));
+        let world = block.world_state().unwrap();
+        let bb = world.body("Block").unwrap();
+        let straight_edge = (0..bb.body.edge_count())
+            .find(|&e| {
+                solidcraft_kernel::edge_circle(&bb.body, e).is_none()
+                    && bb.body.record().edges.get(e).is_some_and(|edge| {
+                        edge.uses.iter().all(|u| bb.body.point_lies_on_face(u.face as usize, Vec3::new(5.0, 0.0, 6.0), 1e-3).ok().flatten().is_some())
+                    })
+            })
+            .unwrap();
+        drop(world);
+        let r = run(
+            &mut block,
+            "parts.fastener",
+            json!({"family": "socket_head_cap_screw", "size": "M2", "length": 8, "picks": [{"type": "edge", "body": "Block", "index": straight_edge, "point": [5.0, 0.0, 6.0]}]}),
+        );
+        assert!(r["joint"].is_number(), "{r}");
     }
 }
