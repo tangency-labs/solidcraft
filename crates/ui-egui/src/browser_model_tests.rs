@@ -626,13 +626,17 @@ fn browser_rows_still_fold_or_select_when_move_copy_is_not_open() {
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
 }
 
-/// A part placed twice lists its features under each placement, and each row is keyed by its
-/// own placement (`o:<id>/f:<feature>`): the eye, a click and a double-click on the second
-/// placement's feature row act on the second placement, not the first. The rows shared one key
-/// `f:<feature>` before, so the second placement's clicks landed on the first's row.
+/// A part placed twice lists its features under each placement (the preference that keeps that
+/// listing, #21458), and each row is keyed by its own placement (`o:<id>/f:<feature>`): the eye,
+/// a click and a double-click on the second placement's feature row act on the second placement,
+/// not the first. The rows shared one key `f:<feature>` before, so the second placement's clicks
+/// landed on the first's row.
 #[test]
 fn a_part_placed_twice_feature_rows_act_on_the_placement_clicked() {
     let mut h = crate::scenario::Harness::new();
+    // A further placement lists no contents of its own unless this is on (#21458); the rows this
+    // test acts on are a further placement's.
+    h.app.preferences.browser_instances_list_contents = true;
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
     let component = part["component"].as_u64().unwrap();
     let first = part["occurrence"].as_u64().unwrap();

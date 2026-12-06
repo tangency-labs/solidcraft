@@ -37,6 +37,7 @@ Source today: Interface page (`prefs/interface.rs`, `prefs/navbar.rs`).
 | Feature menus act on the whole selection | Checkbox | `Prefs.feature_menus_act_on_selection` | `true` | "With several features selected, an entry in a feature's menu acts on all of them, or is greyed out when it takes only one feature." | none | Off: the menus as they were before #18626. |
 | Origin and bodies on top | Checkbox | `Prefs.timeline_origin_bodies` | `false` | "Vertical history only." | none | |
 | Eye beside the fold arrow | Checkbox | `Prefs.browser_eye_left` | `false` | none | none | |
+| Every placement lists its contents | Checkbox | `Prefs.browser_instances_list_contents` | `false` | "A component placed more than once lists its bodies, sketches, construction geometry and features under its first placement only. Each further placement shows an instance badge and lists its own placements and joints." | none | On: every placement lists them again, as before #21458. |
 
 ## Dialogs
 
