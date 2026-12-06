@@ -1949,6 +1949,26 @@ impl Body {
         }
     }
 
+    /// [`Body::ops_body`] for a look that need not keep the form: the form the body holds, or one
+    /// made from the record for the caller alone and let go with it, so a body asked once (a
+    /// boolean's result looked over for creases that turn) still holds the record alone until a
+    /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
+    /// not converted now.
+    pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        if let Some(own) = self.own() {
+            return own.ops_body_unkept();
+        }
+        if self.is_mesh() || self.ops.refusal().is_some() {
+            return None;
+        }
+        if let Some(form) = self.ops.get() {
+            return Some(form);
+        }
+        solidcraft_smlib::start();
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
+    }
+
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         if self.is_mesh() {
