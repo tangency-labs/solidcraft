@@ -37,6 +37,7 @@ use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::sweep::api_surfaces::create_skin_primitive;
+use solidcore::topology::brep::p1::shells;
 use solidcore::topology::Brep;
 use solidcore::Kernel;
 
@@ -230,6 +231,5 @@ fn a_circular_loft_that_widens_at_its_base_stays_above_its_first_section() {
     assert_eq!(body.face_list().len(), 3); // one wall and two caps
     assert_eq!(body.edge_list().len(), 3); // two rims and one seam
     assert_eq!(body.vertex_list().len(), 2); // one seam endpoint on each rim
-    let shells = solidcore::topology::brep::shells(&mut k, &body, None).unwrap();
-    assert_eq!(shells.len(), 1);
+    assert_eq!(shells(&mut k, &body, None).unwrap().len(), 1);
 }
