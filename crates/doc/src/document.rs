@@ -2084,6 +2084,12 @@ pub enum FeatureKind {
         /// faces at it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<Dir>,
+        /// With `sketch`, each curve on its own (no `loops`, no `wires`): its splines, ellipses
+        /// and conics split along the polylines they are drawn with. Only designs saved before
+        /// curves split as their exact shapes set it, so they rebuild as they were saved; new
+        /// splits leave it off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drawn_polylines: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {
