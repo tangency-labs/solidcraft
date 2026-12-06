@@ -64,12 +64,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LoadImageW, NCCALCSIZE_PARAMS,
-    SC_RESTORE, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TITLEBARINFOEX,
-    WA_INACTIVE, WINDOWPLACEMENT, WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_GETDPISCALEDSIZE, WM_GETTITLEBARINFOEX, WM_MOUSEMOVE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
-    WNDPROC, WS_THICKFRAME,
+    SC_RESTORE, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    TITLEBARINFOEX, WA_INACTIVE, WINDOWPLACEMENT, WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_GETDPISCALEDSIZE, WM_GETTITLEBARINFOEX, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGED, WNDPROC, WS_THICKFRAME,
 };
 // windows-sys has SetClassLongPtrW only on 64-bit targets; on 32-bit Windows it is SetClassLongW.
 #[cfg(target_pointer_width = "64")]
@@ -443,7 +443,7 @@ fn recover_if_offscreen(hwnd: HWND) -> bool {
     };
     let normal_screen = workspace_to_screen(placement.rcNormalPosition, monitor_rc, work_rc);
     let recovered = recovered_offscreen_rect(normal_screen, work_rc, scale);
-    placement.showCmd = SW_SHOWNORMAL as u32;
+    placement.showCmd = SW_SHOWNOACTIVATE as u32;
     placement.rcNormalPosition = screen_to_workspace(recovered, monitor_rc, work_rc);
 
     struct Guard;
@@ -1018,20 +1018,44 @@ mod tests {
         unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0) };
         let mut recovered = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: valid HWND and RECT.
-        let on_monitor = unsafe {
+        let (monitor, work) = unsafe {
             GetWindowRect(hwnd, &mut recovered);
-            !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null()
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let got_info = !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0;
+            (monitor, got_info.then_some(info.rcWork))
         };
         assert!(
-            on_monitor,
+            !monitor.is_null(),
             "activating a stuck (-32000, -32000) window must recover it onto a monitor, got rect=({}, {})..({}, {})",
-            recovered.left, recovered.top, recovered.right, recovered.bottom
+            recovered.left,
+            recovered.top,
+            recovered.right,
+            recovered.bottom
+        );
+        let work = work.expect("GetMonitorInfoW must succeed for the recovered window's monitor");
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        assert!(
+            recovered.left >= work.left && recovered.top >= work.top && recovered.right <= work.right && recovered.bottom <= work.bottom,
+            "recovered window ({}, {})..({}, {}) must fit within monitor work area ({}, {})..({}, {})",
+            recovered.left,
+            recovered.top,
+            recovered.right,
+            recovered.bottom,
+            work.left,
+            work.top,
+            work.right,
+            work.bottom
         );
         assert!(
-            recovered.right - recovered.left >= 960 && recovered.bottom - recovered.top >= 600,
-            "recovered window must have usable dimensions, got {}x{}",
+            recovered.right - recovered.left >= 960.min(work_w) && recovered.bottom - recovered.top >= 600.min(work_h),
+            "recovered window must have usable dimensions, got {}x{} on work area {}x{}",
             recovered.right - recovered.left,
-            recovered.bottom - recovered.top
+            recovered.bottom - recovered.top,
+            work_w,
+            work_h
         );
 
         // Scenario 2: an already on-screen window must not be moved by recovery.
