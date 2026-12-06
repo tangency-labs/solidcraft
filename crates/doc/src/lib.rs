@@ -174,6 +174,7 @@ pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;
 pub mod weld_float;
+pub mod weld_follow;
 pub mod weld_fusion;
 pub mod weld_groove;
 pub mod weld_groove_bent;
