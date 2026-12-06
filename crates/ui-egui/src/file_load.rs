@@ -2015,14 +2015,55 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     start_staged(app);
     update_running_summary(&app.file_load);
-    if app.file_load.busy() || !app.file_load.waiting.is_empty() {
+    run_after_rebuild(app);
+    if app.file_load.busy() || !app.file_load.waiting.is_empty() || !app.rebuild_queue.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 }
 
+/// Most commands that wait for one tab's rebuild: past this, one is refused as before.
+const MAX_WAITING_FOR_REBUILD: usize = 1000;
+
+/// Keep the command `id` asked for in the active tab, which shows its saved model while this
+/// build rebuilds the design ([`Session::provisional`]): it runs once the rebuilt design is in
+/// ([`run_after_rebuild`]), after those asked for before it.
+pub(crate) fn wait_for_rebuild(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+    let tab = app.docs.current_tab();
+    if app.rebuild_queue.iter().filter(|(t, _, _)| *t == tab).count() >= MAX_WAITING_FOR_REBUILD {
+        return Err(solidcraft_engine::PROVISIONAL_REFUSAL.to_string());
+    }
+    app.rebuild_queue.push((tab, id.to_string(), params));
+    let name = app.session.doc.name.clone();
+    app.set_localized_status(tr!("file_load.waits_for_rebuild", name = &name), false);
+    Ok(json!({"waiting_for_rebuild": true}))
+}
+
+/// Run the commands waiting for the active tab's rebuild once its rebuilt design is in, in the
+/// order they were asked for; one that fails says so as any command does. Those of a tab closed
+/// meanwhile are dropped.
+pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
+    if app.rebuild_queue.is_empty() {
+        return;
+    }
+    let closed: Vec<u64> = app.rebuild_queue.iter().map(|(tab, _, _)| *tab).filter(|tab| !app.docs.tab_open(*tab)).collect();
+    app.rebuild_queue.retain(|(tab, _, _)| !closed.contains(tab));
+    let tab = app.docs.current_tab();
+    if app.session.provisional || app.file_load_holds() || !app.rebuild_queue.iter().any(|(t, _, _)| *t == tab) {
+        return;
+    }
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
+    app.rebuild_queue = rest;
+    for (_, id, params) in mine {
+        if let Err(e) = app.run(&id, params) {
+            app.set_status(crate::friendly_error(&id, &e), true);
+        }
+    }
+}
+
 /// The design as the file's model cache from another build has it, shown the moment the file is
-/// read, while the open rebuilds it: view only ([`Session::provisional`]), until the rebuilt
-/// design takes its tab ([`land_now`]). Only when it can land now, as the open would.
+/// read, while the open rebuilds it ([`Session::provisional`]): what is asked of it meanwhile
+/// runs once the rebuilt design takes its tab ([`land_now`], [`run_after_rebuild`]). Only when it
+/// can land now, as the open would.
 fn show_provisional(app: &mut SolveApp) {
     let Some(r) = app.file_load.running.as_mut() else { return };
     let Some(session) = r.provisional.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
@@ -2048,7 +2089,7 @@ fn show_provisional(app: &mut SolveApp) {
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
     }
-    app.set_localized_status(tr!("file_load.provisional", name = &name), false);
+    app.set_localized_status(tr!("file_load.provisional_waits", name = &name), false);
 }
 
 /// Close the tab `tab` while it still shows a provisional design: its open did not finish.
@@ -3815,9 +3856,12 @@ M30
             assert_eq!(app.docs.count(), 2, "the saved model is shown in a tab of its own at once");
             assert!(app.session.provisional && app.session.read_only);
             let status = app.status.clone().unwrap_or_default().0;
-            assert!(status.starts_with("Rebuilding") && status.contains("view only"), "{status}");
+            assert!(status.starts_with("Rebuilding") && !status.contains("view only"), "{status}");
             let tab = app.docs.current_tab();
-            assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).is_err(), "view only");
+            // An edit asked for meanwhile is not refused: it waits for the rebuild, in order.
+            let waits = app.run("solid.box", json!({"corner": [20, 0, 0], "length": 1, "width": 1, "height": 1, "operation": "new_body"})).unwrap();
+            assert_eq!(waits["waiting_for_rebuild"], true, "{waits}");
+            assert_eq!(app.rebuild_queue.len(), 1);
             app.cam.yaw += 0.5;
             let turned = app.cam;
             if cancel {
@@ -3834,6 +3878,8 @@ M30
             if cancel {
                 assert_eq!(app.docs.count(), 1, "a cancelled open leaves no saved model behind");
                 assert!(!app.session.provisional);
+                assert!(app.rebuild_queue.is_empty(), "what waited for a tab that closed is dropped");
+                assert_eq!(app.session.model.state().bodies.len(), 1);
                 continue;
             }
             assert_eq!(app.docs.count(), 2, "the rebuilt design takes the same tab");
@@ -3842,7 +3888,10 @@ M30
                 assert!(crate::documents::select_tab(&mut app, tab), "the tab is still there");
             }
             assert_eq!(app.docs.current_tab(), tab);
+            tick(&mut app, &ctx);
             assert!(!app.session.provisional && !app.session.read_only);
+            assert!(app.rebuild_queue.is_empty());
+            assert_eq!(app.session.model.state().bodies.len(), 2, "the edit that waited ran on the rebuilt design");
             assert_eq!(app.session.path.as_deref(), Some("part.sc"));
             assert_eq!(app.cam, turned, "the view the person turned stays");
             assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new_body"})).is_ok());
@@ -3897,7 +3946,7 @@ M30
             stale_tx.send(saved).unwrap();
             tick(&mut app, &ctx);
             let status = status_line(&app);
-            assert_eq!(status, tr!("file_load.provisional", name = sentence), "{status}");
+            assert_eq!(status, tr!("file_load.provisional_waits", name = sentence), "{status}");
             assert!(!status.contains(&stitch), "{status}");
             if behind {
                 let first = app.docs.active.saturating_sub(1);

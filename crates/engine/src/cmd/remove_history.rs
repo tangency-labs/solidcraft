@@ -55,7 +55,7 @@ pub(super) struct Frozen {
     /// uniquely identified.
     pub(super) faces: Vec<Option<usize>>,
     pub(super) names: std::sync::Arc<Vec<String>>,
-    component: u64,
+    pub(super) component: u64,
 }
 
 fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
