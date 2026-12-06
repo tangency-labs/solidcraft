@@ -9,17 +9,18 @@ version bump and no patch release for every merge.
 ## Names and deployment
 
 Every release asset, binary, installer product name and package uses the SolidCraft name
-(`solidcraft-<version>-linux-<arch>.AppImage`, `SolidCraft-<version>-windows-x64.exe`,
+(`solidcraft-<version>-linux-<arch>.AppImage`, `solidcraft-<version>-windows-x64.msi`,
 `solidcraft-cli` archives, …). The old name survives only in the shims listed in
 [compatibility.md](compatibility.md) (the end-of-life Flatpak refs of the old Linux app ID, the legacy `.zsync` and `.flatpakrepo`
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
-The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
-because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
-the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
-`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
-that updater shipped (from 0.56), and say so in that release's notes.
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is no longer published,
+from 0.58.0 on. From 0.54 the updater updates a standalone `.exe` from the same `solidcraft.exe` in
+`solidcraft-windows-x64-portable.zip`, and reads the raw `.exe` only from older releases that have
+no zip; keep that fallback. SolidCraft 0.53 and older look only for the raw `.exe`, so their
+Download button opens the release page: those installs download a newer version once by hand
+(the `.msi`, or the portable zip's `solidcraft.exe`). The 0.58.0 release notes say so.
 
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
@@ -387,7 +388,7 @@ and zipped alone as `solidcraft-cli.exe`.
 | `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
 | `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
 | `packaging/windows/package.ps1` | `solidcraft-cli-<version>-windows-<arch>.zip` |
-| the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
+| the macOS jobs | `solidcraft-cli-<version>-macos-<arch>.zip`, as it is |
 
 `wheels.sh` copies the Linux, FreeBSD and Windows archives and generates the bindings from the
 Linux x86_64 one.
@@ -428,7 +429,7 @@ The workflow does nothing until the owner turns it on, once:
 3. Set the repository variable: `gh variable set PYTHON_PUBLISH -R tangency-labs/solidcraft --body true`.
 
 A platform wheel holds the whole `solidcraft-cli`. PyPI's default limit is 100 MB per file, and the
-universal macOS binary may come close to it: the `python` job's log lists every wheel's size. If one
+macOS binary may come close to it: the `python` job's log lists every wheel's size. If one
 is over the limit, ask PyPI for a larger limit for the project
 (<https://github.com/pypi/support>), and upload the wheels again with `pypi.yml` once it is granted.
 
@@ -529,8 +530,9 @@ macOS users install with `brew install --cask tangency-labs/tap/solidcraft` from
 Homebrew's own cask repository only takes signed and notarized apps, so the tap stays until the
 macOS signing work lands.
 
-After publishing a stable release, bump the cask: set `version` and the `sha256` of
-`solidcraft-<version>-macos-universal.dmg` (the line for that file in the release's
+After publishing a stable release, bump the cask: set `version`, and the `sha256` of
+`solidcraft-<version>-macos-aarch64.dmg` under `on_arm` and of
+`solidcraft-<version>-macos-x86_64.dmg` under `on_intel` (their lines in the release's
 `SHA256SUMS.txt`), run `brew style Casks/solidcraft.rb`, and push to the tap's `main`. The cask's
 `livecheck` follows the latest GitHub release, so `brew livecheck --cask tangency-labs/tap/solidcraft`
 shows when the tap is behind. Skip prereleases and nightlies.
