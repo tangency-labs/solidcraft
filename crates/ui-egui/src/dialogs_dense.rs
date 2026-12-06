@@ -568,6 +568,35 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
 }
 
+/// Delete's two modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
+/// whole bodies, Faces takes faces out and heals the gap. Choosing the other mode turns the dialog
+/// into the other command, its picks starting again, and Repeat then repeats that command. An edit
+/// of either feature keeps its command.
+fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let faces = match d.kind {
+        Kind::Remove => false,
+        Kind::DeleteFaces { .. } => true,
+        _ => return,
+    };
+    if d.editing.is_some() {
+        return;
+    }
+    let mut selected = usize::from(faces);
+    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, &["Bodies", "Faces"], &[])]);
+    if selected == usize::from(faces) {
+        return;
+    }
+    let command = if selected == 1 { "face.delete" } else { "solid.remove" };
+    let Some(other) = Dialog::for_command(app, command) else { return };
+    if let Some(spec) = solidcraft_engine::find_command(command) {
+        app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
+    }
+    d.kind = other.kind;
+    d.inputs = other.inputs;
+    d.active = 0;
+    d.error = None;
+}
+
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -734,11 +763,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(key) = manage_hint {
         render(host, [crate::tool_form::Field::hint("manage", tr(key))]);
     }
-    // Plane, Axis or Point: which method its picks chose, and that more picks choose again.
+    // Plane, Axis or Point: which method the window stands in for, and the Type row to change it
+    // here rather than cancelling the window and running another command (#17274).
     if let Some(hint) = d.auto.as_ref().map(super::auto::hint) {
         render(host, [crate::tool_form::Field::hint("auto", &hint)]);
+        super::auto::type_row(app, d, host);
     }
     placement_row(d, host, app);
+    delete_mode_row(app, d, host);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -997,7 +1029,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
             }
-            if crate::op_auto::extrude_op_row(host, "ex_op", operation, &mut d.op_auto) {
+            if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
             }
@@ -1661,7 +1693,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "rv_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough

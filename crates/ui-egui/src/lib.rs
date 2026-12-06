@@ -511,6 +511,7 @@ pub mod weld_symbol_paint;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
+pub(crate) mod worker;
 pub mod workshop;
 pub mod workspace;
 
@@ -2180,7 +2181,7 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() {
+        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
@@ -2797,6 +2798,16 @@ impl SolveApp {
     /// What follows a command's run, whether it ran here or on a worker (a save): its echo,
     /// the status line when it failed, what opening and saving update, and the toolbar tab.
     pub(crate) fn finish_command(&mut self, id: &str, r: &Result<Value, String>) {
+        self.finish_command_inner(id, r, true);
+    }
+
+    /// Host-save variant of [`finish_command`]: `save_job::finish_host` already reported the
+    /// exact saved snapshot to `edit_in_place`, so do not overwrite it with the live document.
+    pub(crate) fn finish_host_command(&mut self, id: &str, r: &Result<Value, String>) {
+        self.finish_command_inner(id, r, false);
+    }
+
+    fn finish_command_inner(&mut self, id: &str, r: &Result<Value, String>, notify_live_save: bool) {
         let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
         issue_report::ticket::record_step(self, id, r);
         match r {
@@ -2887,6 +2898,9 @@ impl SolveApp {
                 {
                     self.home.add_recent(&p);
                     if matches!(id, "file.save" | "file.save_as") {
+                        if id == "file.save" && notify_live_save {
+                            edit_in_place::on_file_saved(self, &p, &self.session.doc.clone());
+                        }
                         home::remember_session(&mut self.home, &self.session);
                         // Say where it went, as an export does (#8693), who signed it, and when
                         // an earlier signature is in the file but does not cover this save.
@@ -2906,6 +2920,7 @@ impl SolveApp {
                             None => tr!(self, "ui.design_saved", path = shown),
                         };
                         self.set_localized_status(saved, false);
+                        self.say_link_open_warning(v);
                     }
                 }
             }
@@ -3245,10 +3260,19 @@ impl SolveApp {
             self.repeat_last();
             return;
         }
-        // Modify ▸ Delete deletes what is selected, as the Delete key does (#9079); with nothing
-        // selected it says what to pick instead of running with no features.
+        // Modify ▸ Delete deletes what is selected, as the Delete key does (#9079). With nothing
+        // selected it opens Delete in its Bodies mode, beside Faces (#22513), or with no body to
+        // pick says what to pick instead of running with no features.
         if id == "timeline.delete" {
             if delete::nothing_to_delete(self) && self.tree.picked_timeline_groups.is_empty() {
+                if self.session.active_sketch.is_none()
+                    && self.dialog.is_none()
+                    && self.tool.is_none()
+                    && !crate::open_meshing::session_world(&self.session).bodies.is_empty()
+                {
+                    self.start("solid.remove");
+                    return;
+                }
                 self.set_status(tr!(self, "ui.delete_select_first"), false);
             } else if !timeline_left::delete_selected_folders(self) {
                 delete::delete_selection(self);
@@ -4749,7 +4773,8 @@ impl SolveApp {
         }
     }
 
-    /// Say why an opened design kept its saved linked bodies.
+    /// Say why an opened design kept its saved linked bodies, or that the link check for an
+    /// opened or newly saved design stopped at its limit.
     pub(crate) fn say_link_open_warning(&mut self, result: &Value) {
         if let Some(warning) = result.get("link_warning").and_then(Value::as_str) {
             let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
@@ -5607,6 +5632,7 @@ impl SolveApp {
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
@@ -5640,6 +5666,7 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
@@ -5651,6 +5678,7 @@ impl SolveApp {
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
     /// down): Pencil mode first keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
+        select_other::area_chip_input(self, raw);
         pencil::filter(self, ctx, raw, &taps);
         pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
@@ -5658,6 +5686,7 @@ impl SolveApp {
 
     /// Process a frame with a platform-identified pen-tip release in egui coordinates.
     pub fn raw_input_hook_with_pen(&mut self, raw: &mut egui::RawInput, pen_release: Option<egui::Pos2>) {
+        select_other::area_chip_input(self, raw);
         self.pen_release = pen_release;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);

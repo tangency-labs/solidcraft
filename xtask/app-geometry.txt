@@ -140,10 +140,10 @@ crates/doc/src/eval_frame.rs:add_corner dot,normalized
 crates/doc/src/eval_frame.rs:along dot
 crates/doc/src/eval_frame.rs:built dot
 crates/doc/src/eval_frame.rs:cut_members dot
+crates/doc/src/eval_frame.rs:laid_sections dot,normalized
 crates/doc/src/eval_frame.rs:ordered dot
 crates/doc/src/eval_frame.rs:plane_up cross,dot,normalized
 crates/doc/src/eval_frame.rs:section_view normalized
-crates/doc/src/eval_frame.rs:untrimmed_member_section dot,normalized
 crates/doc/src/eval_more.rs:FaceSlice::outline dot,triangles
 crates/doc/src/eval_more.rs:chain_loops cross
 crates/doc/src/eval_more.rs:cone cross,normalized
@@ -662,6 +662,7 @@ crates/geom/src/arcfit.rs:Seg2::tangent_in normalized
 crates/geom/src/arcfit.rs:Seg2::tangent_out normalized
 crates/geom/src/arcfit.rs:arc_from dot
 crates/geom/src/arcfit.rs:biarc cross,dot
+crates/geom/src/arcfit.rs:bound dot
 crates/geom/src/arcfit.rs:dist_to dot
 crates/geom/src/ball.rs:circumcentre3 cross
 crates/geom/src/ball.rs:circumcentre4 cross,dot
@@ -741,7 +742,6 @@ crates/geom/src/mesh.rs:Mesh::circular_rim cross,dot,normalized,tangent_chain
 crates/geom/src/mesh.rs:Mesh::crease_corner_normals cross,dot,normalized,triangles
 crates/geom/src/mesh.rs:Mesh::crosses_except triangles
 crates/geom/src/mesh.rs:Mesh::inside_index cross,dot,triangles
-crates/geom/src/mesh.rs:Mesh::mass_properties cross,dot,triangles
 crates/geom/src/mesh.rs:Mesh::measure cross,dot,triangles
 crates/geom/src/mesh.rs:Mesh::ray_crossings triangles
 crates/geom/src/mesh.rs:Mesh::tangent_chain dot,normalized

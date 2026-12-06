@@ -4023,3 +4023,154 @@ fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
         assert!(at_smooth > 0 && at_corner > 0, "{profile:?}");
     }
 }
+
+/// The cubic Béziers (one a span) of the centripetal Catmull-Rom spline through `fit`, its
+/// ends mirrored (`P(-1) = 2 P(0) - P(1)`), as SolidCraft's 3D sketch spline hands a path to
+/// the sweep: between `P1` and `P2` the points `P1`, `P1 + m1 h / 3`, `P2 - m2 h / 3`, `P2`,
+/// with the knots `t(i+1) = t(i) + |P(i+1) - P(i)|^(1/2)`, `h = t2 - t1` and
+/// `m1 = (P1 - P0) / (t1 - t0) - (P2 - P0) / (t2 - t0) + (P2 - P1) / (t2 - t1)` (`m2` the same
+/// one point on).
+fn catmull_rom_beziers(fit: &[[f64; 3]]) -> Vec<[[f64; 3]; 4]> {
+    let comb = |terms: &[([f64; 3], f64)]| -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for (p, w) in terms {
+            for (o, x) in out.iter_mut().zip(p) {
+                *o += w * x;
+            }
+        }
+        out
+    };
+    let n = fit.len();
+    let at = |i: isize| -> [f64; 3] {
+        if i < 0 {
+            comb(&[(fit[0], 2.0), (fit[1], -1.0)])
+        } else if (i as usize) < n {
+            fit[i as usize]
+        } else {
+            comb(&[(fit[n - 1], 2.0), (fit[n - 2], -1.0)])
+        }
+    };
+    let step = |a: [f64; 3], b: [f64; 3]| {
+        let d = comb(&[(b, 1.0), (a, -1.0)]);
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().sqrt()
+    };
+    (0..n - 1)
+        .map(|k| {
+            let k = k as isize;
+            let (p0, p1, p2, p3) = (at(k - 1), at(k), at(k + 1), at(k + 2));
+            let (a, h, c) = (step(p0, p1), step(p1, p2), step(p2, p3));
+            // m1 and m2, each as weights of its three points
+            let m1 = comb(&[
+                (p1, 1.0 / a - 1.0 / h),
+                (p0, 1.0 / (a + h) - 1.0 / a),
+                (p2, 1.0 / h - 1.0 / (a + h)),
+            ]);
+            let m2 = comb(&[
+                (p2, 1.0 / h - 1.0 / c),
+                (p1, 1.0 / (h + c) - 1.0 / h),
+                (p3, 1.0 / c - 1.0 / (h + c)),
+            ]);
+            [
+                p1,
+                comb(&[(p1, 1.0), (m1, h / 3.0)]),
+                comb(&[(p2, 1.0), (m2, -h / 3.0)]),
+                p2,
+            ]
+        })
+        .collect()
+}
+
+/// The length of the cubic Bézier `b`: Simpson's rule on its speed over 2000 intervals (the
+/// speed is smooth and stays above zero on these spans; the rule's error is far below 1e-9
+/// of the length).
+fn bezier_length(b: &[[f64; 3]; 4]) -> f64 {
+    let speed = |s: f64| {
+        let w = [
+            3.0 * (1.0 - s) * (1.0 - s),
+            6.0 * (1.0 - s) * s,
+            3.0 * s * s,
+        ];
+        let along = |i: usize| -> f64 { (0..3).map(|j| w[j] * (b[j + 1][i] - b[j][i])).sum() };
+        (0..3).map(|i| along(i) * along(i)).sum::<f64>().sqrt()
+    };
+    let n = 2000;
+    let mut sum = speed(0.0) + speed(1.0);
+    for i in 1..n {
+        sum += speed(f64::from(i) / f64::from(n)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum / (3.0 * f64::from(n))
+}
+
+/// tangency-labs/solidcraft#20501: a circle of radius 2 along a 3D spline whose tightest bend
+/// (radius 2.624, where its last span starts) lies between the circle's radius and its control
+/// polygon's corners (2 sqrt(2) = 2.83, the circle a rational quadratic of four arcs). The tube
+/// does not fold, but the row of a corner control point steps back inside the bend, and the
+/// check's control-net test refused the wall (`NotSolidBecause(Invalid)`). The sweep now reads
+/// that wall with knots inserted along the profile (the same surface, its net nearer to it).
+///
+/// The sections are discs square to the path and centred on it, and their radius is below the
+/// path's smallest radius of curvature, so no two of them meet: the volume is the disc's area
+/// times the path's length, `pi r^2 L`, whatever the frame turns the disc by. The same at a
+/// quarter and at four times the size and far from the origin; a radius of 1 builds as it
+/// did; a radius of 3, past the bend, folds through itself and stays refused.
+#[test]
+fn a_circle_along_a_spline_with_a_bend_between_its_radius_and_its_control_polygon_builds() {
+    const FIT: [[f64; 3]; 10] = [
+        [0.0, 0.0, 0.0],
+        [0.0, 6.45, 0.0],
+        [-4.3408, 10.85, -0.7195],
+        [-32.8404, 10.85, -5.4436],
+        [-48.625, -5.15, -8.06],
+        [-48.625, -139.2158, -8.06],
+        [-62.3017, -153.15, -5.3933],
+        [-85.7631, -153.15, -0.8188],
+        [-89.655, -149.1848, -0.06],
+        [-89.655, -145.18, -0.06],
+    ];
+    rig_fixes();
+    let tube = |radius: f64, scale: f64, by: f64| {
+        let fit: Vec<[f64; 3]> = FIT.iter().map(|p| p.map(|x| x * scale + by)).collect();
+        let spans = catmull_rom_beziers(&fit);
+        let length: f64 = spans.iter().map(bezier_length).sum();
+        let path: Vec<Curve> = spans
+            .iter()
+            .map(|b| Curve::Nurbs {
+                degree: 3,
+                points: b.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            })
+            .collect();
+        // the path sets out along +y: the circle lies in the plane square to it there
+        let r = radius * scale;
+        let profile = [circle([by, by, by], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], r)];
+        (
+            sweep_placed(&profile, &path, SweepFrame::Follow, true),
+            PI * r * r * length,
+        )
+    };
+    // the helpers' length of the path, against one computed apart from them (the midpoint rule
+    // on the same spans, 20000 steps a span): L = 254.7384982
+    let (_, unit) = tube(1.0, 1.0, 0.0);
+    assert!(rel(unit, PI * 254.738_498_2) < 1e-9, "pi L = {unit}");
+    for (radius, scale, by) in [
+        (2.0, 1.0, 0.0),
+        (2.0, 0.25, 0.0),
+        (2.0, 4.0, 0.0),
+        (2.0, 1.0, 5000.0),
+        (1.0, 1.0, 0.0),
+    ] {
+        let what = format!("radius {radius} at scale {scale}, moved by {by}");
+        let (made, expected) = tube(radius, scale, by);
+        let (body, _, route) = made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow), "{what}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            rel(got, expected) < 1e-6,
+            "{what}: volume {got} vs {expected}"
+        );
+    }
+    let (folded, _) = tube(3.0, 1.0, 0.0);
+    assert!(folded.is_err(), "a radius past the tightest bend folds");
+}
