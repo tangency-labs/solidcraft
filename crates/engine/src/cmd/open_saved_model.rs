@@ -18,13 +18,15 @@
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
-use super::remove_history::{FrozenPayload, freeze, moved};
+use super::remove_history::{Frozen, FrozenPayload, freeze, moved};
 use crate::{Session, Snapshot};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
 const LABEL: &str = "Keep Saved Model";
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
+/// How many rim points of a face its inside points are spread towards.
+const MAX_SPREAD: usize = 6;
 
 /// How the rebuilt body `rebuilt` differs from `saved`, in plain words; `None` when it is the
 /// same shape within tolerance.
@@ -108,23 +110,30 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
     None
 }
 
-/// Points inside face `face` of `body`, exactly: points between the middles of its edges, put on
-/// its surface and kept when they lie on the face itself; the middles of its edges when none does.
+/// Points inside face `face` of `body`, exactly: up to 19 points spread between its centre and
+/// its edges' points (a quarter, half and three quarters along each), put on its surface and
+/// kept when they lie on the face itself; its edges' points when none does.
 fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
-    let middles: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().filter_map(|e| edge_points(body, *e).get(1).copied()).collect();
-    if middles.is_empty() {
+    let rim: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
+    if rim.is_empty() {
         return Vec::new();
     }
-    let n = middles.len();
-    let mean = |ps: &[[f64; 3]]| {
-        let k = ps.len().max(1) as f64;
-        let s = ps.iter().fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
-        [s[0] / k, s[1] / k, s[2] / k]
-    };
-    let mut guesses = vec![mean(&middles)];
-    for k in 0..n.min(3) {
-        if let (Some(p), Some(q)) = (middles.get(k), middles.get((k + n / 2) % n)) {
-            guesses.push(mean(&[*p, *q]));
+    let n = rim.len();
+    let k = n as f64;
+    let sum = rim.iter().fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
+    let centre = [sum[0] / k, sum[1] / k, sum[2] / k];
+    let between = |p: [f64; 3], q: [f64; 3], t: f64| [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2])];
+    // The centre, points a third and two thirds of the way from it to rim points spread around
+    // the face, and points between rim points across it: up to 1 + 2 x 6 + 6 guesses.
+    let mut guesses = vec![centre];
+    let spread: Vec<usize> = (0..n.min(MAX_SPREAD)).map(|i| i * n / n.min(MAX_SPREAD)).collect();
+    for &i in &spread {
+        if let Some(p) = rim.get(i) {
+            guesses.push(between(centre, *p, 1.0 / 3.0));
+            guesses.push(between(centre, *p, 2.0 / 3.0));
+        }
+        if let (Some(p), Some(q)) = (rim.get(i), rim.get((i + n / 2) % n)) {
+            guesses.push(between(*p, *q, 0.5));
         }
     }
     let query = solidcraft_kernel::query::Query::of(body);
@@ -145,7 +154,7 @@ fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usiz
                 .collect()
         })
         .unwrap_or_default();
-    if inside.is_empty() { middles } else { inside }
+    if inside.is_empty() { rim } else { inside }
 }
 
 /// For each face of `body`, its edges.
@@ -273,57 +282,92 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
         return Vec::new();
     }
     let before = Snapshot::of(s, LABEL);
-    let mut doc: Document = (*s.doc).clone();
-    let mut kept: Vec<Kept> = Vec::new();
     let mut warnings = Vec::new();
     let not_kept = |name: &str, why: &str, how: &str| {
         format!(
             "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
         )
     };
-    for (body, why, still_built) in &changes {
-        let why = why.clone().unwrap_or_default();
-        match keep_body(s, &mut doc, body, *still_built) {
-            Ok(k) => kept.push(Kept { why, ..k }),
+    // Each body as saved, frozen once.
+    let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
+    for (body, why, still_built) in changes {
+        let why = why.unwrap_or_default();
+        match freeze(s, body) {
+            Ok(frozen) => candidates.push((body, why, still_built, frozen)),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
-    if kept.is_empty() {
-        return warnings;
-    }
-    s.set_doc(doc);
-    s.refresh();
-    // Each kept body must now be its saved shape. One that is not keeps its rebuild: its features
-    // go again, and the rest are checked once more.
-    loop {
-        let now = s.model.state();
-        let bad: Vec<usize> = kept
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| saved_state.body(&k.body).is_none_or(|body| difference(body, now.body(&k.body)).is_some()))
-            .map(|(i, _)| i)
-            .collect();
-        if bad.is_empty() {
-            break;
-        }
-        let mut doc: Document = (*s.doc).clone();
-        for i in bad.iter().rev() {
-            let k = kept.remove(*i);
-            warnings.push(not_kept(&k.body, &k.why, "it did not come back the same"));
-            doc.features.retain(|f| !k.features.contains(&f.id));
-            if let Some(marker) = doc.marker.as_mut() {
-                *marker = marker.saturating_sub(k.features.len());
+    // Put them in the design as it opened; one whose saved shape does not come back keeps its
+    // rebuild, and the rest are put in again from the design as it opened, so nothing of it
+    // stays (its features, its face references).
+    let kept = loop {
+        let mut doc: Document = (*before.doc).clone();
+        let mut kept: Vec<Kept> = Vec::new();
+        let mut failed: Vec<usize> = Vec::new();
+        for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
+            match keep_body(&mut doc, body, *still_built, frozen) {
+                Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
+                Err(e) => {
+                    warnings.push(not_kept(&body.name, why, &e.to_string()));
+                    failed.push(i);
+                }
             }
         }
         if kept.is_empty() {
-            // Nothing is kept: the design is as it opened, nothing to undo.
             s.set_doc((*before.doc).clone());
             s.refresh();
             return warnings;
         }
         s.set_doc(doc);
         s.refresh();
+        let now = s.model.state();
+        for k in &kept {
+            if saved_state.body(&k.body).is_none_or(|body| difference(body, now.body(&k.body)).is_some()) {
+                warnings.push(not_kept(&k.body, &k.why, "it did not come back the same"));
+                failed.push(k.index);
+            }
+        }
+        if failed.is_empty() {
+            break kept;
+        }
+        let mut index = 0;
+        candidates.retain(|_| {
+            index += 1;
+            !failed.contains(&(index - 1))
+        });
+    };
+    // What names the kept bodies' faces (a print face, a face's appearance, a configured face, a
+    // joint) moves to the base features' faces, certified on the faces as they are now.
+    let now = s.model.state();
+    let mut doc: Document = (*s.doc).clone();
+    for k in &kept {
+        let renamed: std::collections::BTreeMap<String, String> = k.map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
+        for note in doc.rebind_frozen_faces(&before.doc, &k.body, k.base_id, &renamed, &rebuilt, &now) {
+            warnings.push(format!("{}: {note}", k.body));
+        }
+        let none = std::collections::BTreeMap::new();
+        let none_bodies = std::collections::BTreeMap::new();
+        let rename = |text: &str| -> Option<String> {
+            if k.map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
+                return None;
+            }
+            let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+            let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &k.map).ok()?;
+            (mapped != baseline).then_some(mapped)
+        };
+        for joint in &mut doc.assembly.joints {
+            if let Err(e) = moved(joint, &rename) {
+                warnings.push(format!("{}: a joint on it could not move to its saved faces: {e}", k.body));
+            }
+        }
+        for face in doc.appearances.faces.iter_mut().filter(|face| face.body == k.body) {
+            if let Some(new) = face.name.as_deref().and_then(rename) {
+                face.name = Some(new);
+            }
+        }
     }
+    s.set_doc(doc);
+    s.refresh();
     s.undo.push(before);
     for k in kept {
         warnings.push(format!(
@@ -334,22 +378,23 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     warnings
 }
 
-/// A body kept as it was saved: its name, how its rebuild differed, the base feature's name and
-/// the features added for it.
+/// A body kept as it was saved: its place among the candidates, its name, how its rebuild
+/// differed, the base feature (name and id), and its face names, each to the base feature's face
+/// it became.
 #[derive(Default)]
 struct Kept {
+    index: usize,
     body: String,
     why: String,
     base: String,
-    features: Vec<u64>,
+    base_id: u64,
+    map: std::collections::BTreeMap<String, Option<String>>,
 }
 
-/// Put the saved `body` in `doc` where the history marker is: a Remove feature for the rebuilt
-/// one (when `still_built`) and a base feature with its B-rep, with what names its faces (an
-/// appearance, a print face, a joint) moved to the base feature's faces. All or nothing: on an
-/// error `doc` is as it was.
-fn keep_body(s: &Session, doc: &mut Document, body: &ModelBody, still_built: bool) -> crate::Result<Kept> {
-    let frozen = freeze(s, body)?;
+/// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
+/// does: a Remove feature for the rebuilt one (when `still_built`) and a base feature with its
+/// B-rep. All or nothing: on an error `doc` is as it was.
+fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &Frozen) -> crate::Result<Kept> {
     let (step, records) = match &frozen.payload {
         FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
         FrozenPayload::Step(st) => (st.clone(), None),
@@ -368,20 +413,13 @@ fn keep_body(s: &Session, doc: &mut Document, body: &ModelBody, still_built: boo
         Some(&base_name),
     )?;
     added.push(base);
-    // Added at the end: they go where the history marker is, in the order they were added.
-    let mut at = next.marker.unwrap_or(next.features.len()).min(next.features.len());
-    let placed: Vec<_> = added.iter().filter_map(|id| next.feature(*id).cloned()).collect();
-    next.features.retain(|f| !added.contains(&f.id));
-    for mut f in placed {
-        f.component = frozen.component;
-        if f.id == base {
-            f.body_names = vec![body.name.clone()];
+    for id in &added {
+        if let Some(f) = next.feature_mut(*id) {
+            f.component = frozen.component;
+            if *id == base {
+                f.body_names = vec![body.name.clone()];
+            }
         }
-        next.features.insert(at.min(next.features.len()), f);
-        at += 1;
-    }
-    if let Some(marker) = next.marker.as_mut() {
-        *marker = at;
     }
     // The saved body's face names, each to the base feature's face it became (a name two faces
     // share is left alone).
@@ -393,32 +431,7 @@ fn keep_body(s: &Session, doc: &mut Document, body: &ModelBody, still_built: boo
         let new = frozen.faces.get(k).copied().flatten().map(|i| format!("F{base}:face:{i}"));
         map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
     }
-    let map: std::collections::BTreeMap<String, Option<String>> = map.into_iter().filter(|(_, new)| new.is_some()).collect();
-    let none = std::collections::BTreeMap::new();
-    let none_bodies = std::collections::BTreeMap::new();
-    let rename = |text: &str| -> Option<String> {
-        if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
-            return None;
-        }
-        let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
-        let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok()?;
-        (mapped != baseline).then_some(mapped)
-    };
-    for joint in &mut next.assembly.joints {
-        moved(joint, &rename)?;
-    }
-    for face in next.appearances.faces.iter_mut().filter(|face| face.body == body.name) {
-        if let Some(new) = face.name.as_deref().and_then(rename) {
-            face.name = Some(new);
-        }
-    }
-    for target in next.print_faces.values_mut().filter(|target| target.body == body.name) {
-        if let Some(new) = rename(&target.name) {
-            target.name = new;
-            target.origin_feature = base;
-            target.certificate = None;
-        }
-    }
+    map.retain(|_, new| new.is_some());
     *doc = next;
-    Ok(Kept { body: body.name.clone(), why: String::new(), base: base_name, features: added })
+    Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
 }
