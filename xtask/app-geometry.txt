@@ -1393,7 +1393,6 @@ crates/ui-egui/src/view_pick.rs:cloud_candidates distance
 crates/ui-egui/src/view_pick.rs:near_edges distance,dot
 crates/ui-egui/src/view_pick.rs:pick_command normalized
 crates/ui-egui/src/view_pick.rs:refine cross,dot,normalized,triangles
-crates/ui-egui/src/view_pick.rs:section_entry dot
 crates/ui-egui/src/view_pick.rs:seg_param dot
 crates/ui-egui/src/view_window_drag.rs:morph distance
 crates/ui-egui/src/viewport.rs:BodyDraw::build triangles

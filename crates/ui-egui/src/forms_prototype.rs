@@ -132,6 +132,9 @@ pub struct State {
     combination: combine_preview::State,
     show_combination: bool,
     context: context::State,
+    browser: Option<bool>,
+    reference_key: Option<u64>,
+    section: Vec<solidcraft_engine::SectionPlane>,
     curves: curves::State,
     diagnostics: diagnostics::State,
     extrusion: extrusion::State,
@@ -171,7 +174,7 @@ pub struct State {
     tools: tools::State,
     tool_panel: Option<tool_panel::State>,
     slot: SceneSlot,
-    // Sketch, face highlights and preview: only the middle slot has Form geometry.
+    // Document sketch references, Form face highlights, and the empty preview.
     overlay_slots: [SceneSlot; 3],
     uploaded: u64,
     /// Logical ID, evaluated world point and screen position from the same paint.
@@ -185,6 +188,9 @@ impl Default for State {
             combination: Default::default(),
             show_combination: true,
             context: Default::default(),
+            browser: None,
+            reference_key: None,
+            section: Vec::new(),
             curves: Default::default(),
             diagnostics: Default::default(),
             extrusion: Default::default(),
@@ -406,6 +412,7 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
     // GPU callbacks consume these upload slots. Another tab replaces the shared
     // renderer's batches, even though this tab's authored Form has not changed.
     app.forms_prototype.uploaded = 0;
+    app.forms_prototype.reference_key = None;
     for slot in &app.forms_prototype.overlay_slots {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
@@ -538,12 +545,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     context::tick(app, ui.ctx());
     panel::show(app, ui);
+    app.forms_prototype.section = crate::viewport::section_planes(app);
     live_cad::restore_fixed_profile_handles(app);
     if app.session.forms_prototype.is_none() {
         ui.ctx().request_repaint();
         return;
     }
-    let busy = app.forms_prototype.pending.is_some()
+    let busy = app.dialog.is_some()
+        || app.forms_prototype.pending.is_some()
         || app.forms_prototype.interchange.is_some()
         || extrusion::released(app)
         || transform_job::released(app)
@@ -558,7 +567,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.rect = Some(rect);
     crate::viewport::refresh_layout(app, ui.ctx());
     face_press::before_input(app, ui);
-    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape = app.dialog.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
     let drag_id = transform_drag_id(app, ui);
     if escape {
         cancel_transform_gesture(app, ui.ctx(), drag_id);
@@ -703,11 +712,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         || transform_job::active(app);
     app.forms_prototype.hover = input.hover.filter(|_| input.inside && !hover_blocked).and_then(|p| surface::nearest(app, &proj, p));
     render(app, ui, &proj);
+    crate::viewport::paint_standalone_sketch_points(app, ui.painter(), &proj, &app.forms_prototype.section);
     surface::overlay(app, ui, &proj);
     soft_selection::paint(app, ui, &proj);
     transform_feedback::paint(app, ui, &proj);
     selection::paint_region(app, ui);
-    tool_panel::pointer(app, ui, &proj, &input);
+    if app.dialog.is_none() {
+        tool_panel::pointer(app, ui, &proj, &input);
+    }
     if insertion_active && !busy {
         tools::pointer(app, ui, &proj, &input);
     }
@@ -1310,12 +1322,40 @@ fn render(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     if app.viewport.gpu.is_none() {
         let tokens = Tokens::get();
         for entry in context::render_entries(app) {
-            let color = if entry.detached_companion { entry.display_color(&tokens) } else { tokens.body };
-            fallback(ui, proj, &entry.mesh, color);
+            let color = entry.display_color(&tokens);
+            if entry.mesh_reference {
+                entry.lines(|a, b| {
+                    fallback_line(ui, app, proj, a, b, color);
+                });
+            } else {
+                fallback(ui, proj, &entry.mesh, color, &app.forms_prototype.section);
+            }
         }
         if !combined {
-            fallback(ui, proj, ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
+            fallback(
+                ui,
+                proj,
+                ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh),
+                tokens.body,
+                &app.forms_prototype.section,
+            );
             extrusion::scene_submitted(app, proj);
+        }
+        let world = crate::open_meshing::shown_world(app);
+        let visible = crate::viewport::visible_sketches(app);
+        for sketch in &world.sketches {
+            let frames = crate::viewport::sketch_frames(app, &world, sketch.feature, visible.contains(&sketch.feature));
+            if frames.is_empty() {
+                continue;
+            }
+            for (curve, _, _) in solidcraft_engine::view::sketch_lines(&sketch.sketch, &sketch.plane, false, &sketch.report.curve_determined) {
+                for frame in &frames {
+                    for segment in curve.windows(2) {
+                        let at = |p| solidcraft_engine::doc::apply_point(frame, p);
+                        fallback_line(ui, app, proj, at(segment[0]), at(segment[1]), tokens.sketch);
+                    }
+                }
+            }
         }
         return;
     }
@@ -1414,6 +1454,15 @@ fn render(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     // GPU renderer's batches. Forget the Design viewport's cached upload keys so
     // the next Design frame re-uploads its scenes even if the document is unchanged.
     app.viewport.invalidate_view_uploads();
+    let mut sketch_hash = std::collections::hash_map::DefaultHasher::new();
+    "forms-document-sketches".hash(&mut sketch_hash);
+    crate::viewport::sketch_scene_key(app, proj).hash(&mut sketch_hash);
+    let reference_key = sketch_hash.finish();
+    if app.forms_prototype.reference_key != Some(reference_key) {
+        let sketches = crate::viewport::document_sketches(app, proj, GpuScene::default());
+        *app.forms_prototype.overlay_slots[0].lock().unwrap_or_else(|e| e.into_inner()) = Some(sketches);
+        app.forms_prototype.reference_key = Some(reference_key);
+    }
     let frame = viewport_frame(app, proj, ui.ctx().pixels_per_point(), key);
     ui.painter().add(egui_wgpu::Callback::new_paint_callback(proj.rect, ViewportCallback(frame)));
     if !combined {
@@ -1429,13 +1478,16 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
     let eye = app.cam.eye();
     let rect = proj.rect;
 
+    let (clip, clip_hatch) = crate::viewport::section_clip(app);
+    let tokens = Tokens::get();
+    let [r, g, b, _] = tokens.section_cap.to_normalized_gamma_f32();
     Frame {
         product_lights: None,
         product: false,
         upload_error: None,
         key,
         slot,
-        sketch_key: empty_key,
+        sketch_key: app.forms_prototype.reference_key.unwrap_or(empty_key),
         sketch_slot: sketch,
         hl_key: key,
         hl_slot: highlight,
@@ -1448,9 +1500,9 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         turned_depth: Some(proj.vp.turned_depth_f32()),
         back: app.cam.back().to_f32(),
         size_px: [rect.width() * ppp, rect.height() * ppp],
-        clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
-        clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
-        cap: [0.0; 4],
+        clip,
+        clip_hatch,
+        cap: [r, g, b, if crate::viewport::section_hatch(app) { 1.0 } else { 0.0 }],
         images: Vec::new(),
         clouds: Vec::new(),
         analysis: [0.0; 8],
@@ -1466,14 +1518,29 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         selection_tint: [0.0; 3],
         selection_all: false,
         occlusion: false,
-        hatch: Default::default(),
+        hatch: std::array::from_fn(|i| {
+            let color = i.checked_sub(1).and_then(|i| tokens.section_hatch.get(i)).unwrap_or(&tokens.section_cap);
+            let [r, g, b, _] = color.to_normalized_gamma_f32();
+            [r, g, b]
+        }),
         sky: crate::viewport::sky_uniform(app.preferences.dark_parts_shading, app.preferences.viewport_material_finish, proj.cam.up),
         moving: None,
         motions: Default::default(),
         ground: None,
     }
 }
-fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
+fn fallback_line(ui: &egui::Ui, app: &SolveApp, proj: &Proj, a: Vec3, b: Vec3, color: egui::Color32) {
+    let Some([a, b]) = solidcraft_kernel::services::forms_view_queries::section_segment([a, b], |o, d| {
+        crate::view_pick::section_ray(&app.forms_prototype.section, o, d).map(|(span, _)| span)
+    }) else {
+        return;
+    };
+    if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+        ui.painter().line_segment([a, b], Stroke::new(1.0, color));
+    }
+}
+
+fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32, section: &[solidcraft_engine::SectionPlane]) {
     let mut triangles: Vec<_> = mesh
         .triangle_indices()
         .iter()
@@ -1484,13 +1551,25 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
         .collect();
     triangles.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, p) in triangles {
-        if let [Some(a), Some(b), Some(c)] = p.map(|p| proj.to_screen(p)) {
+        if section.is_empty()
+            && let [Some(a), Some(b), Some(c)] = p.map(|p| proj.to_screen(p))
+        {
             let mut triangle = egui::Mesh::default();
             for point in [a, b, c] {
                 triangle.colored_vertex(point, color);
             }
             triangle.add_triangle(0, 1, 2);
             ui.painter().add(egui::Shape::mesh(triangle));
+        } else if !section.is_empty() {
+            let polygon = solidcraft_kernel::services::forms_view_queries::section_triangle(
+                p,
+                section.iter().map(|plane| (plane.origin, plane.normal)),
+                solidcraft_viewport::MAX_SECTION_PLANES,
+            );
+            let points: Vec<_> = polygon.into_iter().filter_map(|p| proj.to_screen(p)).collect();
+            if points.len() >= 3 {
+                ui.painter().add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+            }
         }
     }
 }
@@ -3595,8 +3674,88 @@ mod tests {
     }
     use egui::Rect;
     #[test]
+    fn design_browser_visibility_and_sections_work_during_sculpting() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("solid.box", json!({"length":10,"width":8,"height":4,"body_name":"Reference"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[-12,0],[12,0]],"infer":false})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"box","levels":1})).unwrap();
+        h.app.tree.open_row("root");
+        h.frames(3);
+        let rect = h.app.viewport.rect.unwrap();
+        let browser_eye = crate::scenario::handle_at("eye:Reference").unwrap();
+        assert!(browser_eye.x < rect.left());
+        assert!(crate::scenario::handle_at("forms_pick_edge").unwrap().x > rect.right());
+        h.step(&json!({"click":{"handle":"eye:Reference"}})).unwrap();
+        assert!(!h.app.session.body_visible("Reference"));
+        assert!(h.app.forms_prototype.elements.is_empty());
+        h.step(&json!({"click":{"handle":"eye:Reference"}})).unwrap();
+        assert!(h.app.session.body_visible("Reference"));
+
+        let proj = crate::viewport::projection(&h.app, rect);
+        let scene = |app: &SolveApp| crate::viewport::document_sketches(app, &proj, GpuScene::default());
+        let has_lines = |s: GpuScene| !s.lines.is_empty() || !s.overlay.is_empty();
+        crate::browser::set_sketch_visible(&mut h.app, sketch, true);
+        assert!(has_lines(scene(&h.app)));
+        crate::browser::set_sketch_visible(&mut h.app, sketch, false);
+        assert!(!has_lines(scene(&h.app)));
+
+        h.step(&json!({"click":{"handle":"forms_section_analysis"}})).unwrap();
+        assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })));
+        if crate::scenario::handle_at("row:YZ").is_none() {
+            h.step(&json!({"click":{"handle":"row:Origin"}})).unwrap();
+        }
+        h.step(&json!({"click":{"handle":"row:YZ"}})).unwrap();
+        h.step(&json!({"widget":"Save"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        let cut = h.app.session.section[0].id;
+        h.frames(1);
+        assert_eq!(viewport_frame(&h.app, &proj, 1.0, 0).clip, crate::viewport::section_clip(&h.app).0);
+        assert!(!crate::view_pick::section_keeps(&h.app.forms_prototype.section, Vec3::X * 5.0));
+        h.app.run("inspect.section", json!({"hide":cut})).unwrap();
+        h.frames(1);
+        assert!(h.app.forms_prototype.section.is_empty());
+
+        h.call("ui.resize", json!({"width":800,"height":600}));
+        h.frames(2);
+        let small = h.app.viewport.rect.unwrap();
+        h.step(&json!({"click":{"handle":"forms_browser_toggle"}})).unwrap();
+        assert!(crate::scenario::handle_at("eye:Reference").unwrap().x > small.right());
+        assert_eq!(h.app.viewport.rect.unwrap(), small);
+        h.step(&json!({"click":{"handle":"forms_browser_back"}})).unwrap();
+        h.step(&json!({"click":{"handle":"forms_pick_edge"}})).unwrap();
+        assert!(h.app.forms_prototype.pick == Pick::Edge);
+    }
+
+    #[test]
+    fn point_only_reference_appears_and_disappears_with_its_browser_eye() {
+        let mut h = crate::scenario::Harness::new();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.point", json!({"point":[5,4]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"box","levels":1})).unwrap();
+        for visible in [true, false, true] {
+            crate::browser::set_sketch_visible(&mut h.app, sketch, visible);
+            h.frames(2);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let center = proj.to_screen(Vec3::new(5.0, 4.0, 0.0)).unwrap();
+            let dot = Rect::from_center_size(center, egui::vec2(4.0, 4.0));
+            let [r, g, b, a] = crate::viewport::standalone_point_colour(&h.app, sketch);
+            let color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+            let painted = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == dot && r.fill == color));
+            assert_eq!(painted, visible, "the standalone point follows sketch visibility in Forms");
+        }
+    }
+
+    #[test]
     fn model_upload_is_never_shared_with_cached_overlay_batches() {
         let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        app.run("sketch.line", json!({"points":[[-12,0],[12,0]],"infer":false})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        crate::browser::set_sketch_visible(&mut app, sketch, true);
         app.session.execute("form.prototype.create", &json!({})).unwrap();
         let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
         let frame = viewport_frame(&app, &proj, 1.0, 123);
@@ -3627,6 +3786,14 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Face(0));
         app.forms_prototype.hover = Some(Element::Face(1));
         let highlighted = draw(&mut app);
+        let take_sketch = |frame: &Frame| frame.sketch_slot.lock().unwrap().take().unwrap();
+        let reference = take_sketch(&highlighted);
+        assert!(!reference.lines.is_empty() || !reference.overlay.is_empty());
+        resume_document(&mut app);
+        let resumed = draw(&mut app);
+        let restored = take_sketch(&resumed);
+        assert_eq!(restored.lines, reference.lines);
+        assert_eq!(restored.overlay, reference.overlay);
         let body = highlighted.slot.lock().unwrap().as_ref().unwrap().tris.clone();
         let tint = highlighted.hl_slot.lock().unwrap().as_ref().unwrap().tris.clone();
         let expected = app.session.forms_prototype.as_ref().unwrap().surface.mesh.tri_face.iter().filter(|&&face| face == 0 || face == 1).count()
