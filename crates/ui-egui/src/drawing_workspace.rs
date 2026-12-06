@@ -21,6 +21,7 @@ pub(crate) mod note;
 mod panels;
 pub(crate) mod placement;
 pub(crate) mod print;
+pub(crate) mod section;
 mod view_bodies;
 
 use panels::Tool;
@@ -37,6 +38,7 @@ pub struct State {
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
+    section: Option<section::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
@@ -105,6 +107,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
+        app.drawing_workspace.section = None;
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
@@ -326,6 +329,10 @@ pub(crate) fn placing_detail(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Detail)
 }
 
+pub(crate) fn placing_section(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Section)
+}
+
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
 }
@@ -371,6 +378,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.note = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
+    app.drawing_workspace.section = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
@@ -1411,6 +1419,10 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if detail::panel(app, ui) {
             close_panel(app);
         }
+    } else if app.drawing_workspace.options == Some(Tool::Section) {
+        if section::panel(app, ui) {
+            close_panel(app);
+        }
     } else if app.drawing_workspace.options == Some(Tool::Export) {
         if export::panel(app, ui) {
             close_panel(app);
@@ -2072,6 +2084,7 @@ mod tests {
         h.frames(6);
         for (tab, id, tool) in [
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
+            ("DRAWING LAYOUT", "drawing.view.section.planned", Tool::Section),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING ANNOTATE", "drawing.gdt", Tool::Gdt(None)),
@@ -2089,7 +2102,7 @@ mod tests {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
         }
-        for id in ["drawing.update.planned", "drawing.view.section.planned"] {
+        for id in ["drawing.update.planned", "drawing.view.auxiliary.planned"] {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(crate::toolbar::coming_soon(&h.app, spec), "{id} opens nothing yet: faded, coming soon");
         }
