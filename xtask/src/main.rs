@@ -207,7 +207,7 @@ commands:
                   solidcore's adapter crates), each with its chain; with none left, cargo check of
                   the roots' `--no-default-features --features kernel-stub` build. Fails until
                   that build compiles. Not run in CI
-  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel use exact
+  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel-solidcore use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)

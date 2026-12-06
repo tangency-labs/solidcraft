@@ -1975,7 +1975,7 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
 }
 
-/// Orbit drag for the custom Navigation Cube: rotates about `Origin` when configured, otherwise
+/// Orbit drag for the custom Navigator: rotates about `Origin` when configured, otherwise
 /// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
 pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
     let free_style = app.preferences.free_orbit;

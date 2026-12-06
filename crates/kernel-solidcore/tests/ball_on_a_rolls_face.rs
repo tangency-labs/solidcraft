@@ -17,6 +17,9 @@
 //! With `BALL_DUMP_DIR` set, each case writes its operands as SMLib reads them (`<case>-roll.smb`,
 //! `<case>-ball.smb`), for `solidcore/crates/solidcore/tests/ball_operands_from_solidcraft.rs`.
 
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
 use std::f64::consts::PI;
 use std::path::Path;
 
