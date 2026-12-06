@@ -8,8 +8,8 @@
 
 use std::sync::Arc;
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     Candidate, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, SetKind,

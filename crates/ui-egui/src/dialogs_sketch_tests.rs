@@ -828,6 +828,36 @@ fn sketch_pattern_dialog_preserves_expression_text_when_applying_and_editing() {
     }
 }
 
+#[test]
+fn a_driven_pattern_spacing_shows_its_value_and_takes_a_new_quantity() {
+    let mut h = fixture();
+    let created = |r: &serde_json::Value| r["created"]["curves"][0].as_str().unwrap().to_string();
+    let circle = created(&h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 2})).unwrap());
+    h.app.run("sketch.constraint.fix", json!({"entity": circle, "fixed": true})).unwrap();
+    let made = h.app.run("sketch.pattern.rectangular", json!({"entities": [circle], "count": 4, "spacing": 10, "dir": [1, 0]})).unwrap();
+    let (pattern, k) = (made["pattern"].as_str().unwrap().to_string(), made["dimensions"][0].as_str().unwrap().to_string());
+    // A line between the seed and the first copy, made equal to a 12 mm line, sets the spacing.
+    let bridge = created(&h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true})).unwrap());
+    let line = created(&h.app.run("sketch.line", json!({"points": [[0, -10], [12, -10]]})).unwrap());
+    h.app.run("sketch.constraint.horizontal", json!({"line": line})).unwrap();
+    h.app.run("sketch.constraint.fix", json!({"entity": format!("{line}.start"), "fixed": true})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities": [line], "type": "length", "value": 12})).unwrap();
+    h.app.run("sketch.toggle_driven", json!({"constraint": k, "driven": true})).unwrap();
+    h.app.run("sketch.constraint.equal", json!({"a": bridge, "b": line})).unwrap();
+    assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern));
+    let mut d = h.app.dialog.take().unwrap();
+    let Kind::SketchModify(Mod::PatternRect { count, spacing, .. }) = &mut d.kind else { panic!("expected a sketch pattern dialog") };
+    assert_eq!(spacing, "12 mm");
+    *count = "5".into();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].1["pattern"], pattern.as_str());
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sk.patterns.iter().find(|p| p.id == pattern).map(|p| p.instances.len()), Some(4));
+    let driven = sk.constraints.iter().find(|c| c.id == k).unwrap();
+    assert!(driven.driven && driven.kind.value().is_some_and(|v| (v - 12.0).abs() < 1e-6), "{driven:?}");
+}
+
 /// Transform scales, turns and moves what is picked as one, by handles on its box or by the
 /// window's numbers, and OK applies it in a single step.
 #[test]

@@ -477,16 +477,136 @@ impl BodyNameChange {
     }
 }
 
+/// Minimal per-feature evaluation metadata retained in [`CopiedModel`] for pasting components
+/// into another design.
+#[derive(Clone, Debug)]
+pub struct CopiedFeatureResult {
+    pub skipped: bool,
+    pub has_error: bool,
+    /// Body names created by this feature in the source design.
+    pub created_bodies: Vec<String>,
+    /// The single body changed by this feature on the full source model, if uniquely identified.
+    pub edited_body: Option<String>,
+    /// Slim state just after this feature, keeping only externally-transferred bodies needed when
+    /// freezing transferred geometry into the copy.
+    pub external_after: Option<Arc<solidcraft_doc::ModelState>>,
+    /// Slim state just before this feature, keeping only externally-transferred bodies.
+    pub external_before: Option<Arc<solidcraft_doc::ModelState>>,
+}
+
+/// Minimal evaluated snapshot of copied components for [`ForeignCopy`]: drops `Model::cache`
+/// (`EvalCache`), `HeldReads`, `KeptSlot`, `rolled_results`, `primed`, `frame_bodies`, and every
+/// unrelated feature result or body from the source design.
+#[derive(Clone, Debug, Default)]
+pub struct CopiedModel {
+    /// Final bodies belonging to the copied components or created by their features.
+    pub state: Option<Arc<solidcraft_doc::ModelState>>,
+    /// Total final body count of the source design (for copy work-limit parity).
+    pub source_body_count: usize,
+    /// Per-feature results for features belonging to the copied component subgraphs.
+    pub results: std::collections::BTreeMap<u64, CopiedFeatureResult>,
+}
+
+fn model_state_with_bodies(bodies: Vec<solidcraft_doc::ModelBody>) -> Arc<solidcraft_doc::ModelState> {
+    let mut state = solidcraft_doc::ModelState::default();
+    state.bodies = bodies;
+    Arc::new(state)
+}
+
+impl CopiedModel {
+    /// Final slim state of the copied components (empty when no bodies were copied).
+    pub fn state(&self) -> Arc<solidcraft_doc::ModelState> {
+        self.state.clone().unwrap_or_default()
+    }
+
+    /// Whether this snapshot holds no copied component state or feature results.
+    pub fn is_empty(&self) -> bool {
+        self.state.is_none() && self.results.is_empty()
+    }
+
+    fn filter_bodies(state: &solidcraft_doc::ModelState, names: &std::collections::BTreeSet<String>) -> Option<Arc<solidcraft_doc::ModelState>> {
+        if names.is_empty() {
+            return None;
+        }
+        let bodies: Vec<_> = state.bodies.iter().filter(|b| names.contains(&b.name)).cloned().collect();
+        if bodies.is_empty() {
+            return None;
+        }
+        Some(model_state_with_bodies(bodies))
+    }
+
+    pub(crate) fn of(session: &Session, placed: &[(u64, u64, solidcraft_doc::Mat)]) -> CopiedModel {
+        use std::collections::{BTreeMap, BTreeSet};
+        if placed.is_empty() {
+            return CopiedModel::default();
+        }
+        let mut selected_all: BTreeSet<u64> = BTreeSet::new();
+        let mut selected_sets: Vec<BTreeSet<u64>> = Vec::with_capacity(placed.len());
+        for (component, _, _) in placed {
+            if let Ok(defs) = cmd::component_clone::graph(&session.doc, *component) {
+                let set: BTreeSet<u64> = defs.into_iter().collect();
+                selected_all.extend(&set);
+                selected_sets.push(set);
+            }
+        }
+        let owned_all: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_all.contains(&f.component)).map(|f| f.id).collect();
+        let full_state = session.model.state();
+        let source_body_count = full_state.bodies.len();
+        let slim_bodies: Vec<_> = full_state
+            .bodies
+            .iter()
+            .filter(|b| selected_all.contains(&session.doc.model_body_component(b)) || owned_all.contains(&b.feature))
+            .cloned()
+            .collect();
+        let mut external_body_names: BTreeSet<String> = BTreeSet::new();
+        for selected_i in &selected_sets {
+            let owned_i: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_i.contains(&f.component)).map(|f| f.id).collect();
+            for body in &slim_bodies {
+                if selected_i.contains(&session.doc.model_body_component(body)) && !owned_i.contains(&body.feature) {
+                    external_body_names.insert(body.name.clone());
+                }
+            }
+        }
+        let mut results: BTreeMap<u64, CopiedFeatureResult> = BTreeMap::new();
+        for f in &session.doc.features {
+            if !owned_all.contains(&f.id) {
+                continue;
+            }
+            if let Some(r) = session.model.result(f.id) {
+                let created_bodies = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+                let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
+                let external_after = Self::filter_bodies(&r.state, &external_body_names);
+                let external_before =
+                    if external_body_names.is_empty() { None } else { Self::filter_bodies(&session.model.state_before(f.id), &external_body_names) };
+                results.insert(
+                    f.id,
+                    CopiedFeatureResult {
+                        skipped: r.skipped,
+                        has_error: r.error.is_some(),
+                        created_bodies,
+                        edited_body,
+                        external_after,
+                        external_before,
+                    },
+                );
+            }
+        }
+        let state = if slim_bodies.is_empty() { None } else { Some(model_state_with_bodies(slim_bodies)) };
+        CopiedModel { state, source_body_count, results }
+    }
+}
+
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:
-/// that design's model as it was when they were copied,
-/// so the copy is what was copied, whatever happens to that design (or its tab) after.
+/// only the minimal copied bodies/features and component state needed on paste,
+/// so the copy is what was copied without retaining the source tab's full `EvalCache` or unrelated
+/// evaluated geometry.
 #[derive(Clone, Debug)]
 pub struct ForeignCopy {
     /// The design's name (it names what the paste adds).
     pub design: String,
     /// Timeline features, in their original order (`timeline.paste` with `from_design`).
     pub features: Vec<solidcraft_doc::Feature>,
-    /// Its placed model: what its Browser and view showed.
+    /// Copied bodies in world coordinates (only the copied bodies, never unrelated bodies).
     pub world: Arc<solidcraft_doc::ModelState>,
     /// The bodies copied, as its Browser names them (a body seen in another placement under the
     /// name it has there).
@@ -498,45 +618,70 @@ pub struct ForeignCopy {
     pub placements: Vec<Vec<u64>>,
     /// Each of `placements`: the component placed, the occurrence and where it is in the world.
     pub placed: Vec<(u64, u64, solidcraft_doc::Mat)>,
-    /// The design, its evaluated model and its placements moved but not yet applied: what a
-    /// pasted component's history is copied from.
+    /// The design, its minimal copied model snapshot and its placements moved but not yet applied:
+    /// what a pasted component's history or pasted sketch is copied from.
     pub doc: Arc<Document>,
-    pub model: Model,
+    pub model: CopiedModel,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
 }
 
 impl ForeignCopy {
     /// What `session` copies when `bodies` and `placements` are copied in it now.
     pub fn of(session: &Session, bodies: Vec<String>, placements: Vec<Vec<u64>>) -> Result<ForeignCopy> {
-        let frames = session.placed_document().body_frames_with_source(&session.model.state());
-        let names = bodies.iter().map(|b| frames.iter().find(|f| f.0 == *b).map_or_else(|| b.clone(), |f| f.1.clone())).collect();
-        let placed = placements.iter().filter_map(|p| session.occurrence_placement(p).ok()).map(|p| (p.component, p.occurrence, p.world)).collect();
+        let names = if bodies.is_empty() {
+            Vec::new()
+        } else {
+            let frames = session.placed_document().body_frames_with_source(&session.model.state());
+            bodies.iter().map(|b| frames.iter().find(|f| f.0 == *b).map_or_else(|| b.clone(), |f| f.1.clone())).collect()
+        };
+        let placed: Vec<_> =
+            placements.iter().filter_map(|p| session.occurrence_placement(p).ok()).map(|p| (p.component, p.occurrence, p.world)).collect();
+        let world = if bodies.is_empty() {
+            Arc::new(solidcraft_doc::ModelState::default())
+        } else {
+            let full = session.world_state()?;
+            let mut copied_bodies = Vec::with_capacity(bodies.len());
+            for seen in &bodies {
+                if let Some(body) = full.body(seen)
+                    && !copied_bodies.iter().any(|existing: &solidcraft_doc::ModelBody| existing.name == body.name)
+                {
+                    copied_bodies.push(body.clone());
+                }
+            }
+            model_state_with_bodies(copied_bodies)
+        };
+        let model = CopiedModel::of(session, &placed);
+        let (doc, pending_moves) = if placed.is_empty() {
+            (Arc::new(Document::new(&session.doc.name)), std::collections::BTreeMap::new())
+        } else {
+            (session.doc.clone(), session.pending_moves.clone())
+        };
         Ok(ForeignCopy {
             design: session.doc.name.clone(),
             features: Vec::new(),
-            world: session.world_state()?,
+            world,
             bodies,
             names,
             placements,
             placed,
-            doc: session.doc.clone(),
-            model: session.model.clone(),
-            pending_moves: session.pending_moves.clone(),
+            doc,
+            model,
+            pending_moves,
         })
     }
 
-    /// Timeline Copy's snapshot. No placed body geometry is needed to paste sketches.
+    /// Timeline Copy's snapshot. No placed body geometry or evaluation cache is needed to paste sketches.
     pub fn of_features(session: &Session) -> ForeignCopy {
         ForeignCopy {
             design: session.doc.name.clone(),
             features: session.clipboard.clone(),
-            world: session.model.state(),
+            world: Arc::new(solidcraft_doc::ModelState::default()),
             bodies: Vec::new(),
             names: Vec::new(),
             placements: Vec::new(),
             placed: Vec::new(),
             doc: session.doc.clone(),
-            model: session.model.clone(),
+            model: CopiedModel::default(),
             pending_moves: session.pending_moves.clone(),
         }
     }
@@ -665,6 +810,28 @@ impl Snapshot {
             visibility: Default::default(),
             part: None,
             section: None,
+            evaluated: None,
+        }
+    }
+
+    /// A copy of this step without its cached model evaluation, so long-lived checkpoints never
+    /// retain evaluated body geometry.
+    pub(crate) fn clone_without_evaluated(&self) -> Snapshot {
+        Snapshot {
+            label: self.label.clone(),
+            doc: self.doc.clone(),
+            active_sketch: self.active_sketch,
+            sketching_view: self.sketching_view,
+            sketch_restore_marker: self.sketch_restore_marker,
+            sketch_entry: self.sketch_entry.clone(),
+            active_sheet_sketch: self.active_sheet_sketch.clone(),
+            pending_moves: self.pending_moves.clone(),
+            pending_move_records: self.pending_move_records.clone(),
+            pending_joint_bases: self.pending_joint_bases.clone(),
+            last_capture_state: self.last_capture_state.clone(),
+            visibility: self.visibility.clone(),
+            part: self.part,
+            section: self.section.clone(),
             evaluated: None,
         }
     }
@@ -1467,6 +1634,14 @@ pub(crate) struct Checkpoint {
     pub section: SectionState,
 }
 
+impl Checkpoint {
+    fn strip_evaluations(&mut self) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.evaluated = None;
+        }
+    }
+}
+
 /// Written out because a Form editor is not `Debug`: its cage and history are large. The
 /// checkpoint says only whether it holds an editor.
 impl std::fmt::Debug for Checkpoint {
@@ -1829,6 +2004,38 @@ pub fn waits_for_rebuild(id: &str) -> bool {
 pub const PROVISIONAL_REFUSAL: &str = "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only (no edits, picks, measurements or exports), until the rebuild is done";
 
 const MAX_UNDO: usize = 200;
+/// Maximum bytes of superseded STEP text and `SharedRecords` payloads retained across `Session::undo`
+/// (payloads no longer shared with `self.doc`, deduplicated by `Arc` pointer).
+const MAX_UNDO_SUPERSEDED_BYTES: usize = 512 * 1024 * 1024;
+/// Minimum number of newest undo steps always preserved even when their superseded payloads exceed
+/// [`MAX_UNDO_SUPERSEDED_BYTES`].
+const MIN_UNDO_STEPS: usize = 4;
+
+fn doc_has_import_payload(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
+}
+
+fn collect_doc_import_payloads(
+    doc: &Document,
+    seen_steps: &mut std::collections::HashSet<(usize, usize)>,
+    seen_records: &mut std::collections::HashSet<usize>,
+) -> usize {
+    let mut added = 0usize;
+    for feature in &doc.features {
+        if let solidcraft_doc::FeatureKind::Import { step, records, .. } = &feature.kind {
+            if !step.is_empty() && seen_steps.insert((step.as_ptr() as usize, step.len())) {
+                added = added.saturating_add(step.len());
+            }
+            if let Some(records) = records
+                && seen_records.insert(Arc::as_ptr(records.as_arc()) as usize)
+            {
+                let bytes = records.digest().map_or(0, |d| d.bytes);
+                added = added.saturating_add(bytes);
+            }
+        }
+    }
+    added
+}
 
 /// Undo steps that keep the model's evaluation, and as many redo steps
 /// ([`Session::trim_step_evaluations`]).
@@ -2170,7 +2377,10 @@ impl Session {
         let appearance_library = self.appearance_library.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
-        let checkpoints = std::mem::take(&mut self.checkpoints);
+        let mut checkpoints = std::mem::take(&mut self.checkpoints);
+        for checkpoint in &mut checkpoints {
+            checkpoint.strip_evaluations();
+        }
         let next_checkpoint = self.next_checkpoint;
         let ids = self.ids.clone();
         // The design on screen stays journaled for crash reports at once, not from the app's
@@ -3499,6 +3709,10 @@ impl Session {
                 for b in self.visibility.locked_bodies.iter_mut().filter(|b| **b == *old) {
                     *b = new.clone();
                 }
+                // So do the faces Control Net Analysis shows.
+                for k in self.control_nets.iter_mut().filter(|k| k.body == *old) {
+                    k.body.clone_from(new);
+                }
             }
         }
         let before_model = self.model.state();
@@ -4747,9 +4961,7 @@ impl Session {
                         // steps still hold, as undo puts back only the part a step changed.
                         let part = before.part;
                         self.undo.push(before);
-                        if self.undo.len() > MAX_UNDO {
-                            self.undo.remove(0);
-                        }
+                        self.trim_undo_history();
                         self.redo.retain(|step| step.part != part);
                         self.trim_step_evaluations();
                     }
@@ -4793,9 +5005,7 @@ impl Session {
                 } else if sectioned && spec.undoable {
                     let part = before.part;
                     self.undo.push(before);
-                    if self.undo.len() > MAX_UNDO {
-                        self.undo.remove(0);
-                    }
+                    self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
                 }
                 if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
@@ -5028,13 +5238,13 @@ impl Session {
             sketch_entry: self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).cloned(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
-            undo: self.undo.clone(),
+            undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
             pending_moves: self.pending_moves.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
             visibility: self.visibility.clone(),
-            redo: self.redo.clone(),
+            redo: self.redo.iter().map(Snapshot::clone_without_evaluated).collect(),
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
         });
@@ -5733,16 +5943,77 @@ impl Session {
     }
 
     /// Keeps the model's evaluation only with the newest [`STEP_EVALUATIONS`] undo steps and
-    /// the newest as many redo steps. An evaluation holds the states its features left, which
-    /// it shares with the model and the other steps except where an edit changed them: a step
-    /// that keeps one costs at most one more evaluated model. Older steps are undone as before,
-    /// through the evaluation cache.
+    /// the newest as many redo steps, and never inside checkpoints. An evaluation holds the states
+    /// its features left, which it shares with the model and the other steps except where an edit
+    /// changed them: a step that keeps one costs at most one more evaluated model. Older steps are
+    /// undone as before, through the evaluation cache.
     pub fn trim_step_evaluations(&mut self) {
         for steps in [&mut self.undo, &mut self.redo] {
             for step in steps.iter_mut().rev().filter(|step| step.evaluated.is_some()).skip(STEP_EVALUATIONS) {
                 step.evaluated = None;
             }
         }
+        for checkpoint in &mut self.checkpoints {
+            checkpoint.strip_evaluations();
+        }
+    }
+
+    /// Total bytes of superseded `FeatureKind::Import` payloads (`Arc<str>` STEP text and
+    /// `SharedRecords`) retained in `self.undo` that are not shared with `self.doc`, deduplicated
+    /// by `Arc` pointer.
+    pub fn undo_superseded_payload_bytes(&self) -> usize {
+        if !self.undo.iter().any(|step| doc_has_import_payload(&step.doc)) {
+            return 0;
+        }
+        let mut seen_docs = std::collections::HashSet::new();
+        let mut seen_steps = std::collections::HashSet::new();
+        let mut seen_records = std::collections::HashSet::new();
+        seen_docs.insert(Arc::as_ptr(&self.doc) as usize);
+        let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
+        let mut total = 0usize;
+        for step in &self.undo {
+            if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
+                total = total.saturating_add(collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records));
+            }
+        }
+        total
+    }
+
+    /// Enforce both [`MAX_UNDO`] and [`MAX_UNDO_SUPERSEDED_BYTES`] on `self.undo`, evicting the
+    /// oldest steps first while keeping at least [`MIN_UNDO_STEPS`]. Returns the number of evicted
+    /// steps.
+    pub(crate) fn trim_undo_history(&mut self) -> usize {
+        self.trim_undo_history_with(MAX_UNDO, MAX_UNDO_SUPERSEDED_BYTES, MIN_UNDO_STEPS)
+    }
+
+    pub(crate) fn trim_undo_history_with(&mut self, max_steps: usize, max_superseded_bytes: usize, min_steps: usize) -> usize {
+        let mut evict = self.undo.len().saturating_sub(max_steps);
+        let remaining = &self.undo[evict..];
+        if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
+            let mut seen_docs = std::collections::HashSet::new();
+            let mut seen_steps = std::collections::HashSet::new();
+            let mut seen_records = std::collections::HashSet::new();
+            seen_docs.insert(Arc::as_ptr(&self.doc) as usize);
+            let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
+            let mut retained_bytes = 0usize;
+            for (offset_from_end, step) in remaining.iter().rev().enumerate() {
+                let kept_from_newest = offset_from_end + 1;
+                let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
+                    collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+                } else {
+                    0
+                };
+                if kept_from_newest > min_steps && added > 0 && retained_bytes.saturating_add(added) > max_superseded_bytes {
+                    evict += remaining.len() - offset_from_end;
+                    break;
+                }
+                retained_bytes = retained_bytes.saturating_add(added);
+            }
+        }
+        if evict > 0 {
+            self.undo.drain(..evict);
+        }
+        evict
     }
 
     /// Retain scratch provenance for relevant owners even after MAX_UNDO eviction.
@@ -5963,6 +6234,19 @@ impl Session {
         self.redo.append(&mut computed.redo);
         self.undo.append(&mut computed.undo);
         self.undo.drain(..trimmed);
+        let extra_trimmed = self.trim_undo_history();
+        if extra_trimmed > 0 {
+            for entry in self
+                .undo
+                .iter_mut()
+                .chain(&mut self.redo)
+                .filter_map(|step| step.sketch_entry.as_mut())
+                .chain(computed.sketch_entry.as_mut())
+                .chain(self.sketch_entry.as_mut())
+            {
+                entry.undo_len = entry.undo_len.saturating_sub(extra_trimmed);
+            }
+        }
         self.active_sketch = computed.active_sketch;
         self.sketching_view = computed.sketching_view;
         self.sketch_entry = computed

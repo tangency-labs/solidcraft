@@ -6343,6 +6343,7 @@ version = "0.57.0"
 name = "solidcraft-doc"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "log",
  "serde",
  "serde_json",
@@ -6388,6 +6389,7 @@ name = "solidcraft-engine"
 version = "0.57.0"
 dependencies = [
  "backtrace",
+ "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
  "craft-script",
@@ -6636,6 +6638,7 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "solidcore-record",

@@ -2143,6 +2143,14 @@ pub(crate) fn edit_at<'a>(app: &'a SolveApp, path: &str) -> Option<&'a crate::ed
     app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).and_then(|s| s.edit_in_place.as_ref())
 }
 
+/// [`edit_at`], to update it.
+pub(crate) fn edit_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'a mut crate::edit_in_place::PartContext> {
+    if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
+        return app.edit_in_place.active.as_mut();
+    }
+    app.docs.slots.iter_mut().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).and_then(|s| s.edit_in_place.as_mut())
+}
+
 /// Whether the open design saved at `path` has an open dialog, sketch, tool, pending edit or background job.
 pub(crate) fn slot_busy_at(app: &SolveApp, path: &str) -> bool {
     if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
@@ -2458,7 +2466,11 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
         app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
     };
     let Some(index) = index else { return Ok(false) };
-    if index != app.docs.active && !app.preferences.agent_follow_opened_tabs && app.agent_chat.following_document {
+    if index != app.docs.active
+        && !app.preferences.agent_follow_opened_tabs
+        && app.agent_chat.following_document
+        && !app.edit_in_place.pending_matches(path)
+    {
         let Some(tab_id) = app.docs.slots[index].as_ref().map(|slot| slot.tab) else {
             return Ok(false);
         };

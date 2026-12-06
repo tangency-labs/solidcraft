@@ -32,6 +32,13 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
     primitive(&Primitive::Torus { center, major, minor })
 }
 
+/// The wedge of the axis-aligned box `size` from `corner`. Its face at y = `size.y` spans x in
+/// `top_x` and z in `top_z`, each `[low, high]` measured from `corner`; a span past the box flares
+/// that face outward, and a collapsed span makes it an edge ([`Primitive::Wedge`]).
+pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Result<Body> {
+    primitive(&Primitive::Wedge { corner, size, top_x, top_z })
+}
+
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
         let body = Body::held(held);
@@ -91,7 +98,7 @@ fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
 
 /// Another kernel's primitive with the history and construction sources solidcore gives its own:
 /// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
-/// box keeps what came back.
+/// box or a wedge keeps what came back.
 #[cfg(feature = "backend-occt")]
 fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
     match *p {
@@ -100,7 +107,7 @@ fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
             crate::smlib_sweeps::name_cylinder(body, &c.plane, c.lo, c.hi, &c.region)
         }
         Primitive::Sphere { .. } | Primitive::Torus { .. } => crate::smlib_sweeps::name_revolved_primitive(body),
-        Primitive::Box { .. } => Ok(body),
+        Primitive::Box { .. } | Primitive::Wedge { .. } => Ok(body),
     }
 }
 
