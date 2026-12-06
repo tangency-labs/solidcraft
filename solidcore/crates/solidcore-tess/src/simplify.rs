@@ -756,5 +756,84 @@ impl Collapser {
     }
 }
 
+/// Two triangles whose normals turn by more than this (cosine of 35°) meet at a crease, not on a
+/// curved surface: [`Level::smoothed`] keeps that edge sharp. A display mesh's neighbouring
+/// facets turn by 20° at most, so a curved face stays smooth.
+const CREASE_COS: f64 = 0.819_152_044_288_991_8;
+
+/// Whether every triangle of `mesh` has one normal at its three corners (a mesh of flat facets,
+/// such as an imported STL), so its levels are lit flat too.
+pub fn is_flat_lit(mesh: &crate::Mesh) -> bool {
+    mesh.triangles.iter().all(|t| {
+        let n = |i: u32| {
+            mesh.normals
+                .get(i as usize)
+                .map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()])
+        };
+        n(t[0]) == n(t[1]) && n(t[1]) == n(t[2])
+    })
+}
+
+impl Level {
+    /// This level as a mesh with a normal at each corner, for a level of a smooth mesh: the sum
+    /// of the normals of the triangles meeting at the vertex that turn from this triangle's by
+    /// less than 35°. A curved surface is then lit smoothly, not facet by facet, and a sharp
+    /// edge stays sharp. Triangles with an index out of range or no area are left out.
+    #[must_use]
+    pub fn smoothed(&self) -> crate::Mesh {
+        let corners = |t: &[u32; 3]| -> Option<[Vec3; 3]> {
+            Some([
+                *self.positions.get(t[0] as usize)?,
+                *self.positions.get(t[1] as usize)?,
+                *self.positions.get(t[2] as usize)?,
+            ])
+        };
+        // Each triangle's area-weighted normal (twice its area long), and the triangles at each
+        // vertex.
+        let normals: Vec<Option<Vec3>> = self
+            .triangles
+            .iter()
+            .map(|t| corners(t).map(|[a, b, c]| (b - a).cross(c - a)))
+            .collect();
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); self.positions.len()];
+        for (i, t) in self.triangles.iter().enumerate() {
+            if corners(t).is_some() {
+                for v in t {
+                    if let Some(list) = at.get_mut(*v as usize) {
+                        list.push(i);
+                    }
+                }
+            }
+        }
+        let mut out = crate::Mesh::default();
+        for (i, t) in self.triangles.iter().enumerate() {
+            let (Some(points), Some(own)) = (corners(t), normals.get(i).copied().flatten()) else {
+                continue;
+            };
+            let Some(unit) = own.normalized() else {
+                continue;
+            };
+            let base = u32::try_from(out.positions.len()).unwrap_or(u32::MAX);
+            for (point, v) in points.into_iter().zip(t) {
+                let mut sum = own;
+                for &j in at.get(*v as usize).map_or(&[][..], Vec::as_slice) {
+                    if j != i
+                        && let Some(other) = normals.get(j).copied().flatten()
+                        && other
+                            .normalized()
+                            .is_some_and(|u| u.dot(unit) >= CREASE_COS)
+                    {
+                        sum = sum + other;
+                    }
+                }
+                out.positions.push(point);
+                out.normals.push(sum.normalized().unwrap_or(unit));
+            }
+            out.triangles.push([base, base + 1, base + 2]);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests;

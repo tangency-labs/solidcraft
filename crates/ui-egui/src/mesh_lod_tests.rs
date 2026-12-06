@@ -184,3 +184,40 @@ fn a_failed_worker_start_leaves_jobs_for_an_active_worker() {
         assert!(state.by_mesh[&key].1.as_ref().unwrap().is_empty(), "without a worker the mesh draws in full");
     }
 }
+
+/// A copy of a curved part (a pattern's, a placed component's) is drawn from a level when it is
+/// small on screen. A level of a smooth mesh is lit smoothly too, not facet by facet: a cylinder
+/// copy was drawn banded beside its smooth original (#27344). A mesh of flat facets stays flat.
+#[test]
+fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
+    use solidcore_record::Vec3;
+    let smooth = {
+        let flat = sphere(40);
+        let mut m = Mesh::default();
+        for t in &flat.triangles {
+            let k = m.positions.len() as u32;
+            for i in t {
+                let p = flat.positions[*i as usize];
+                m.positions.push(p);
+                m.normals.push(p.normalized().unwrap_or(Vec3::Z));
+            }
+            m.triangles.push([k, k + 1, k + 2]);
+        }
+        m
+    };
+    let levels = make(&smooth, None);
+    assert!(!levels.is_empty());
+    for (tris, error) in &levels {
+        assert!(!tris.flat, "error {error}");
+        for tri in tris.corners() {
+            for (p, n) in tri {
+                let radial = Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])).normalized().unwrap_or(Vec3::Z);
+                let n = Vec3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2]));
+                assert!(n.dot(radial) > 0.9, "a corner at {p:?} is lit by {n:?}, error {error}");
+            }
+        }
+    }
+    for (tris, _) in make(&sphere(40), None) {
+        assert!(tris.flat, "a mesh of flat facets keeps its levels flat");
+    }
+}

@@ -190,7 +190,10 @@ fn make(mesh: &Mesh, indexed: Option<&Body>) -> Vec<(Arc<SharedTris>, f32)> {
         Some((positions, triangles)) => simplify::levels_from_indexed_facets(positions, triangles, &targets),
         None => simplify::levels(&mesh.positions, &mesh.triangles, &targets),
     };
-    levels.iter().map(|l| (Arc::new(SharedTris::from_level(l)), l.error as f32)).collect()
+    // A smooth mesh (a B-rep part's) keeps its smooth look in its levels; only a mesh whose
+    // triangles are lit flat already (an imported STL) is drawn flat (#27344).
+    let smooth = !simplify::is_flat_lit(mesh);
+    levels.iter().map(|l| (Arc::new(if smooth { SharedTris::new(&l.smoothed()) } else { SharedTris::from_level(l) }), l.error as f32)).collect()
 }
 
 #[cfg(test)]
