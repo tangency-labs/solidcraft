@@ -13903,7 +13903,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                     false,
                 )
             };
-            app.viewport.layout = Some(layout.beneath(&full));
+            let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
+            app.viewport.layout = Some(layout.axis_left_of(beside).beneath(&full));
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };

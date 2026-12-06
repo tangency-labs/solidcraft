@@ -842,7 +842,7 @@ fn end_plate_dialog_and_its_edit_plate_window_keep_the_axis_view_to_their_left()
     let dialog = h.app.viewport.dialog_rect.expect("the dialog is drawn");
     let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
     assert!(axis.is_positive(), "the axis view is shown");
-    assert!(axis.right() <= dialog.left(), "the axis view is left of the dialog: {axis:?} {dialog:?}");
+    crate::viewport_layout::tests::assert_top_left_of(axis, dialog);
     let top = crate::shell::tool_drag_rect(&h.app, h.app.viewport.rect.unwrap()).top();
     assert!((dialog.top() - top).abs() <= 1.0, "the dialog starts at the top of the room below the ribbon, {top}: {dialog:?}");
     open_window(&mut h);
@@ -850,7 +850,7 @@ fn end_plate_dialog_and_its_edit_plate_window_keep_the_axis_view_to_their_left()
     let window = canvas(&h, "window").1.window_rect.unwrap();
     let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
     assert!(axis.is_positive(), "the axis view is still shown");
-    assert!(axis.right() <= window.left(), "the axis view is left of the Edit Plate window: {axis:?} {window:?}");
+    crate::viewport_layout::tests::assert_top_left_of(axis, window.union(dialog));
 }
 
 #[test]

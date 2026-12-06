@@ -175,8 +175,41 @@ fn edit_frame_member_keeps_the_axis_view_to_its_left_and_takes_the_full_height()
     h.frames_after_preview(10);
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(_))), "Edit Frame Member is open");
     let (axis, dialog, top) = axis_view_and_dialog(&mut h);
-    assert!(axis.right() <= dialog.left(), "the axis view is left of the dialog: {axis:?} {dialog:?}");
+    assert_top_left_of(axis, dialog);
     assert!((dialog.top() - top).abs() <= 1.0, "the dialog starts at the top of the room below the ribbon, {top}: {dialog:?}");
+}
+
+/// The axis view sits at the top of the view, right against the left of `beside`.
+pub(crate) fn assert_top_left_of(axis: Rect, beside: Rect) {
+    let gap = solidcraft_theme::Tokens::get().space_4;
+    assert!((axis.right() - (beside.left() - gap)).abs() <= 1.0, "the axis view is right against the left of {beside:?}: {axis:?}");
+    assert!(axis.top() <= beside.top() + gap + 1.0, "the axis view is at the top, not below: {axis:?} {beside:?}");
+}
+
+/// Beside a dialog that takes the view's full height, the axis view goes to the top of the view
+/// right against the dialog's left, also where the free spot nearest the corner is below a short
+/// dialog or right of one standing away from the edge; with no room left of it, it stays put.
+#[test]
+fn the_axis_view_goes_top_left_of_a_full_height_dialog_whatever_its_shape() {
+    use crate::panel_runtime::{logical_rect, resolve_usable_region};
+    let viewport = Rect::from_min_max(pos2(0.0, 34.0), pos2(1600.0, 1000.0));
+    let placed = |dialog: Rect| {
+        let usable = resolve_usable_region(logical_rect(viewport), &[logical_rect(dialog)]).unwrap();
+        let general = Layout::host(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, Rect::NOTHING);
+        let general_axis = general.axis_view;
+        (general_axis, general.axis_left_of(Some(dialog)).axis_view)
+    };
+    let short = Rect::from_min_max(pos2(1300.0, 34.0), pos2(1600.0, 200.0));
+    let off_the_edge = Rect::from_min_max(pos2(1000.0, 34.0), pos2(1300.0, 900.0));
+    for dialog in [short, off_the_edge] {
+        let (general, axis) = placed(dialog);
+        assert!(general.top() >= dialog.bottom() || general.left() >= dialog.right(), "the nearest free spot is below or right: {general:?}");
+        assert_top_left_of(axis, dialog);
+    }
+    let too_wide = Rect::from_min_max(pos2(60.0, 34.0), pos2(1600.0, 200.0));
+    let (general, axis) = placed(too_wide);
+    assert!(axis.is_positive());
+    assert_eq!(axis, general, "with no room left of the dialog the axis view keeps its general place");
 }
 
 #[test]
