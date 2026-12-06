@@ -36,11 +36,13 @@
 //!    flat neighbour), the flat patch round the fold is laid again over its rim; it is flat, so
 //!    its shape stays.
 //! 7. Each closed shell is turned by where it lies ([`by_nesting`]): a shell inside no other
-//!    looks out of its material, and a shell inside another keeps the way most of its given
-//!    facets ran, so a cavity's facets look out of the material round it into the void, and a
-//!    solid given inside another stays a solid. A nested shell whose given facets do not
-//!    decide (none left, or a tie) is turned by parity, and one whose place cannot be told
-//!    keeps the way it was given; [`by_nesting`] has the details. When the repaired mesh
+//!    looks out of its material. A shell inside others that most of its given facets show
+//!    looking out stays so, as a solid given inside another stays a solid. Any other shell (given
+//!    looking in, or with no vote, or a tie) is a cavity where it lies in material (the shells
+//!    round it, each looking out counted one and each looking in minus one, wind above 0) and
+//!    a solid where it lies in space (outside all, or in a void), so a cavity's facets look out
+//!    of the material round it into the void. One whose place cannot be told keeps the way it
+//!    was given; [`by_nesting`] has the details. When the repaired mesh
 //!    stays open, its shells cannot be told inside from outside, so the closed pieces held
 //!    whole ([`keep_whole`]) are turned among themselves alone: a held piece is turned as if
 //!    no shell of the open rest lay round it.
@@ -307,8 +309,10 @@ fn keep_whole(
     }
     // The whole, the repaired mesh and the held pieces together, is turned once more by where
     // each shell lies ([`by_nesting`]), with the way each facet was given: a shell inside no
-    // other looks out, and one inside another keeps the way it was given. So a held piece given
-    // as a cavity stays one, beside the repaired mesh or inside another held piece; a shell of
+    // other looks out, one inside another given looking out stays so, and any other is a cavity
+    // in material and a solid in space (a void included). So a held piece given as a cavity in
+    // material stays one, beside the repaired mesh or inside another held piece; one given
+    // inside out in a void is a solid; a shell of
     // the repaired mesh that lies inside a held piece is a cavity of it; and an outer shell
     // given inside out is turned whatever its cavities.
     // When the rest stays open, the held pieces (closed) are turned among themselves alone.
@@ -2670,14 +2674,20 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 
 /// Each closed edge-connected shell of `tris` turned by where it lies and how it was given
 /// (`given`: the facets as given, over the same corners): a shell inside no other looks out of
-/// its material; a shell inside others keeps the way the file gave it, so a cavity stays a
-/// cavity and a solid given inside another (material over material) stays a solid. The way a
+/// its material; a shell inside others given looking out stays so, as a solid given inside
+/// another (material over material) stays a solid; any other is a cavity in material and a
+/// solid in space (below). The way a
 /// shell was given is the way most of its given facets run: each counts once, against the
 /// shell's facet over the same corners, or, where the passes split it, against its pieces
 /// (`splits`: each split as made, the facet and a piece of it, as [`split_at_corners`] and
 /// [`remove_slivers`] record them), so a facet split at T-junctions, on any of its sides, still counts, and copies given
-/// both ways cancel. Only a nested shell with no given facet left to count, or a tie, is turned
-/// by parity: inside an odd number of shells it looks in. Whether one shell lies inside another
+/// both ways cancel. A nested shell given looking in, with no given facet left to count, or with
+/// a tie, is turned by where it lies: the winding of the shells round it (each looking out
+/// counts one, each looking in minus one, found by following the shells right round it out)
+/// above 0 is material, where it looks in; 0 or less is space (a void included), where it
+/// looks out. Where only how many shells hold it can be told, they are taken to alternate (an
+/// odd number is material), and where its place cannot be told it keeps the way it was given.
+/// Whether one shell lies inside another
 /// is its [`winding`] number at a point of the first.
 ///
 /// A shell can lie inside another only within its bounds, so the shells that could hold one are
@@ -3107,26 +3117,41 @@ fn by_nesting(
         })
     };
     // How many shells each shell looked at lies inside (`None` where it could not be told).
-    let mut depths: HashMap<usize, Option<u64>> = HashMap::new();
+    // Where each shell looked at lies, and its way: the winding number of the shells round it
+    // (each looking out counts one, each looking in minus one; `None` where it could not be
+    // told), and whether it looks out.
+    let mut placed: HashMap<usize, (Option<i64>, bool)> = HashMap::new();
+    // The way of shell `at` lying where the shells round it wind `wind`. Given looking out
+    // (most of its facets): out wherever it lies, as a solid may lie inside another. Else, in
+    // material (a winding above 0) it is a cavity, and in space (0 or less: outside all, or in
+    // a void) a solid, whichever way most of its facets were given; where that could not be
+    // told, the way it was given (looking in, or tied, out).
+    let looks_out = |at: usize, wind: Option<i64>| {
+        let votes = given_votes.get(at).copied().unwrap_or(0).signum();
+        if votes > 0 {
+            return true;
+        }
+        wind.map_or(votes != -1, |w| w <= 0)
+    };
     for (me, (k, _)) in shell_tris.iter().enumerate() {
         // Given looking out: it stays so wherever it lies, so where it lies is not looked for
         // (it is still in the tree, as a shell that may hold others).
         if given_votes.get(me).is_some_and(|v| *v > 0) {
             continue;
         }
-        // The way it was given: most of its given facets, against the way it runs now.
-        let votes = given_votes.get(me).copied().unwrap_or(0).signum();
-        // Inside an odd number of shells, it lies in material: a cavity. Inside an even
-        // number, it lies in space (outside all, or in a void), so it is a solid, given
-        // looking in or not (a review case on #26759: a needle given looking in inside a
-        // box's void was kept looking in, as it lay inside a shell). The shells it lies
-        // right inside are followed out (each a shell larger than the last) until one whose
-        // count is known, and each on the way counts one more than the next.
+        // The shells it lies right inside are followed out (each a shell larger than the
+        // last) until one already placed, or one that lies inside no other. The winding there
+        // is then carried back in, each shell adding its own way for the next (a review case
+        // on #26759: a needle given looking in inside a box's void lies in space, and one
+        // inside two solids, one in the other, in material; the parity of the shells round it
+        // gets the second wrong). Where only how many shells hold it could be told (no single
+        // shell right round it), the shells round it are taken to alternate, solid and cavity,
+        // so an odd number is material.
         let mut chain = Vec::new();
         let mut at = me;
-        let mut known = loop {
-            if let Some(d) = depths.get(&at) {
-                break *d;
+        let (mut wind, mut out) = loop {
+            if let Some(known) = placed.get(&at) {
+                break *known;
             }
             match parent(at, &mut grids, &mut work)? {
                 Ok(next) => {
@@ -3134,18 +3159,19 @@ fn by_nesting(
                     at = next;
                 }
                 Err(d) => {
-                    depths.insert(at, d);
-                    break d;
+                    let wind = d.map(|n| i64::from(n % 2 == 1));
+                    let known = (wind, looks_out(at, wind));
+                    placed.insert(at, known);
+                    break known;
                 }
             }
         };
         for shell in chain.iter().rev() {
-            known = known.map(|d| d.saturating_add(1));
-            depths.insert(*shell, known);
+            wind = wind.map(|w| w.saturating_add(if out { 1 } else { -1 }));
+            out = looks_out(*shell, wind);
+            placed.insert(*shell, (wind, out));
         }
-        // Where it lies could not be told for every shell round it: the way it was given
-        // (looking in, or tied, out).
-        let inward = known.map_or(votes == -1, |d| d % 2 == 1);
+        let inward = !out;
         if inward {
             flip.insert(*k);
         }
