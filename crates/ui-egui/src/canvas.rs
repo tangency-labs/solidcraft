@@ -23,7 +23,6 @@ use solidcraft_theme::Tokens;
 /// Where the dialog's geometry is: a base point and, for values that can be dragged, the
 /// direction a growing value points.
 pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
-    let st = crate::open_meshing::session_world(&app.session);
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
@@ -35,6 +34,9 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
+    // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
+    // over a drag's frames) would place the whole world again at every frame.
+    let st = crate::open_meshing::session_world(&app.session);
     // Move/Copy's triad sits on a picked 3D sketch curve too, at the middle of its box: such a
     // curve is a wire, not one of the sketch's own curves (#26629).
     if let (Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }), Sel::SketchCurve { id, sketch }) = (&d.kind, first)
